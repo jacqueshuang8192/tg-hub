@@ -2,7 +2,7 @@
 /**
  * 批量群发视图：支持纯文本/富文本、多图轮询（copy_media 复用）、隐藏来源转发、多号并发、静默窗口、定时计划与草稿暂存。
  */
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { CalendarClock, ChevronDown, ChevronUp, Copy, Eye, FileUp, FolderOpen, ImagePlus, RotateCcw, Send, SlidersHorizontal, Sparkles, X } from 'lucide-vue-next'
 import {
   accountLabel,
@@ -108,7 +108,7 @@ const standbyTagOptions = computed(() =>
 watch(
   standbyTagOptions,
   (opts) => {
-    if (store.accounts.length === 0 && !store.authenticated) return
+    if (store.accounts.length === 0 && !store.dashboard) return
     if (standbyTag.value && !opts.some((o) => o.value === standbyTag.value)) {
       standbyTag.value = ''
     }
@@ -122,6 +122,12 @@ const showAltTexts = ref<boolean>(Boolean(altTextsRaw.value.trim()))
 const aiGeneratingVariants = ref(false)
 const showTopicEditor = ref<boolean>(false)
 const showAdvancedStrategy = ref<boolean>(false)
+let isUnmounted = false
+let draftResetSeq = 0
+
+onBeforeUnmount(() => {
+  isUnmounted = true
+})
 
 const activeStrategySummaryChips = computed(() => {
   const chips: string[] = []
@@ -133,28 +139,33 @@ const activeStrategySummaryChips = computed(() => {
   if (autoLeave.value) chips.push('禁言自动退群')
   if (noWebpage.value) chips.push('无链接预览')
   if (silent.value) chips.push('静默推送')
-  if ((Number(dailyLimitPerAccount.value) || 0) > 0) {
-    chips.push(`日上限 ${Number(dailyLimitPerAccount.value)}`)
+  const dailyCap = Math.min(10000, Math.max(0, Math.floor(Number(dailyLimitPerAccount.value) || 0)))
+  if (dailyCap > 0) {
+    chips.push(`日上限 ${dailyCap}`)
   }
   if (standbyTag.value) chips.push(`热备 #${standbyTag.value}`)
-  const slowSecs = Math.max(0, Number(slowmodeSkipSecs.value) || 0)
+  const slowSecs = Math.min(86400, Math.max(0, Math.floor(Number(slowmodeSkipSecs.value) || 0)))
   if (slowSecs > 0) chips.push(`慢速跳过 >${slowSecs}s`)
   return chips
 })
 
 async function generateAiAltVariants() {
-  if (aiGeneratingVariants.value) return
+  if (aiGeneratingVariants.value || creatingTask.value || uploadingImg.value || uploadingMedia.value) return
   if (!text.value.trim()) return toast('请先在主文案框输入原始文案，再点击 AI 扩写变体', 'error')
+  const gen = draftResetSeq
   aiGeneratingVariants.value = true
   try {
     const res = await api.generateAiVariants(text.value, 3, 'broadcast')
+    if (isUnmounted || gen !== draftResetSeq) return
     showAltTexts.value = true
     const existing = altTextsRaw.value.trim()
     const appended = res.variants.join('\n---\n')
     altTextsRaw.value = existing ? `${existing}\n---\n${appended}` : appended
     toast(`AI 已生成 ${res.count} 套防重群发变体并填入轮播池`, 'success')
   } catch (e: any) {
-    toast(e.message || 'AI 扩写失败', 'error')
+    if (!isUnmounted && gen === draftResetSeq) {
+      toast(e.message || 'AI 扩写失败', 'error')
+    }
   } finally {
     aiGeneratingVariants.value = false
   }
@@ -211,6 +222,8 @@ const broadcastEstimateSummary = computed(() => {
 })
 
 function clearBroadcastDraft() {
+  if (isComposerBusy.value) return
+  draftResetSeq += 1
   draftCtrl.runSilently(() => {
     removeSessionDraft(DRAFT_KEY)
     taskName.value = ''
@@ -344,6 +357,9 @@ function toggleSchedWeekday(d: number) {
 }
 // 防连点提交锁，避免连续点击触发重复群发任务
 const creatingTask = ref(false)
+const isComposerBusy = computed(
+  () => uploadingImg.value || uploadingMedia.value || aiGeneratingVariants.value || creatingTask.value,
+)
 
 // Rename modal state
 const renameTarget = ref<{ id: string; name: string } | null>(null)
@@ -353,6 +369,12 @@ const showTestSend = ref(false)
 const testSendAccountId = ref('')
 const testSending = ref(false)
 const healthyAccounts = computed(() => store.accounts.filter((a) => !isAccountUnavailable(a.status)))
+
+watch(healthyAccounts, (list) => {
+  if (testSendAccountId.value && !list.some((a) => a.id === testSendAccountId.value)) {
+    testSendAccountId.value = list[0]?.id || ''
+  }
+})
 
 useEscapeKey(
   () => Boolean(renameTarget.value || showTestSend.value || showSchedule.value),
@@ -364,13 +386,17 @@ useEscapeKey(
 )
 
 function openTestSendModal() {
-  if (uploadingImg.value || uploadingMedia.value) {
-    return toast('配图或附件正在上传中，请稍候完成后再预览', 'info')
+  if (isComposerBusy.value) {
+    return toast('当前正在上传附件、扩写文案或提交任务，请稍候完成后再预览', 'info')
   }
   const contentErr = validateBroadcastContentClient()
   if (contentErr) return toast(contentErr, 'error')
   if (!testSendAccountId.value || !healthyAccounts.value.some((a) => a.id === testSendAccountId.value)) {
-    testSendAccountId.value = targets.value[0]?.account_id || healthyAccounts.value[0]?.id || ''
+    const healthySet = new Set(healthyAccounts.value.map((a) => a.id))
+    testSendAccountId.value =
+      targets.value.find((t) => healthySet.has(t.account_id))?.account_id ||
+      healthyAccounts.value[0]?.id ||
+      ''
   }
   showTestSend.value = true
 }
@@ -405,57 +431,73 @@ const targetAccountsCount = computed(() => new Set(targets.value.map((t) => t.ac
 async function onUploadPhotos(e: Event) {
   const input = e.target as HTMLInputElement
   const files = Array.from(input.files || [])
-  if (files.length === 0 || uploadingImg.value) {
+  if (files.length === 0 || uploadingImg.value || creatingTask.value) {
     input.value = ''
     return
   }
   const remaining = Math.max(0, 12 - uploadedImages.value.length)
   if (remaining === 0) {
-    ;(e.target as HTMLInputElement).value = ''
+    input.value = ''
     return toast('群发配图池最多支持 12 张图片，请先移除旧图再上传', 'info')
   }
+  const oversized = files.find((f) => f.size > 20 * 1024 * 1024)
+  if (oversized) {
+    input.value = ''
+    return toast(`图片「${oversized.name}」超过 20MB 限制`, 'error')
+  }
   const batch = files.slice(0, remaining)
+  const gen = draftResetSeq
   uploadingImg.value = true
   try {
+    let added = 0
     for (const f of batch) {
       const fd = new FormData()
       fd.append('file', f, f.name)
       const res = await api.uploadBroadcastImage(fd)
+      if (isUnmounted || gen !== draftResetSeq) return
       uploadedImages.value.push({ path: res.path, preview: res.preview_data_url })
+      added += 1
     }
     const clipped = files.length > batch.length ? `（已达 12 张上限，忽略其余 ${files.length - batch.length} 张）` : ''
-    toast(`已添加 ${batch.length} 张群发配图${clipped}`, 'success')
+    toast(`已添加 ${added} 张群发配图${clipped}`, 'success')
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted && gen === draftResetSeq) toast(e.message, 'error')
   } finally {
     uploadingImg.value = false
-    ;(e.target as HTMLInputElement).value = ''
+    input.value = ''
   }
 }
 
 function removeImage(idx: number) {
+  if (uploadingImg.value || creatingTask.value) return
   uploadedImages.value.splice(idx, 1)
 }
 
 async function onUploadMedia(e: Event) {
   const input = e.target as HTMLInputElement
   const f = input.files?.[0]
-  if (!f || uploadingMedia.value) {
+  if (!f || uploadingMedia.value || creatingTask.value) {
     input.value = ''
     return
   }
+  if (f.size > 25 * 1024 * 1024) {
+    input.value = ''
+    return toast('视频或文档附件大小不能超过 25MB', 'error')
+  }
+  const gen = draftResetSeq
   uploadingMedia.value = true
   try {
     const fd = new FormData()
     fd.append('file', f, f.name)
     const res = await api.uploadBroadcastMedia(fd)
+    if (isUnmounted || gen !== draftResetSeq) return
     uploadedMedia.value = res
     toast(`已上传${res.is_video ? '视频' : '文档'}「${res.filename}」`, 'success')
   } catch (err: any) {
-    toast(err.message || '附件上传失败', 'error')
+    if (!isUnmounted && gen === draftResetSeq) toast(err.message || '附件上传失败', 'error')
   } finally {
     uploadingMedia.value = false
-    ;(e.target as HTMLInputElement).value = ''
+    input.value = ''
   }
 }
 
@@ -512,7 +554,7 @@ function buildBroadcastPayload() {
 watch(
   () => store.accounts,
   (accs) => {
-    if (accs.length === 0 && !store.authenticated) return
+    if (accs.length === 0 && !store.dashboard) return
     if (targets.value.length === 0) return
     const valid = new Set(accs.map((a) => a.id))
     const filtered = targets.value.filter((t) => valid.has(t.account_id))
@@ -529,17 +571,30 @@ function validateBroadcastTiming(): string | null {
   if ((start && !end) || (!start && end)) {
     return '活跃时段需同时填写开始和结束时间，或全部留空表示全天运行'
   }
-  const baseIv = Number(sendInterval.value)
+  const baseIvRaw = String(sendInterval.value ?? '').trim()
+  const baseIv = baseIvRaw === '' ? NaN : Number(baseIvRaw)
   if (!Number.isFinite(baseIv) || baseIv < 1 || baseIv > 86400) {
     return '基础发送间隔需在 1–86400 秒之间'
   }
-  const r = Number(rounds.value)
+  const roundsRaw = String(rounds.value ?? '').trim()
+  const r = roundsRaw === '' ? NaN : Number(roundsRaw)
   if (!Number.isFinite(r) || r < 0 || r > 10000) {
-    return '群发轮数需在 0–10000 之间（0 表示无限循环）'
+    return '群发轮数需在 0–10000 之间（明确填 0 表示无限循环，不可留空）'
   }
-  const roundIv = Number(roundInterval.value)
+  const roundIvRaw = String(roundInterval.value ?? '').trim()
+  const roundIv = roundIvRaw === '' ? NaN : Number(roundIvRaw)
   if (!Number.isFinite(roundIv) || roundIv < 0 || roundIv > 86400) {
     return '轮次间隔需在 0–86400 秒之间'
+  }
+  const dailyRaw = String(dailyLimitPerAccount.value ?? '').trim()
+  const dailyLim = dailyRaw === '' ? 0 : Number(dailyRaw)
+  if (!Number.isFinite(dailyLim) || dailyLim < 0 || dailyLim > 10000) {
+    return '单号日上限需在 0–10000 条之间（0 表示不限）'
+  }
+  const slowRaw = String(slowmodeSkipSecs.value ?? '').trim()
+  const slowVal = slowRaw === '' ? 0 : Number(slowRaw)
+  if (!Number.isFinite(slowVal) || slowVal < 0 || slowVal > 86400) {
+    return '慢速跳过阈值需在 0–86400 秒之间'
   }
   const maxVal =
     sendIntervalMax.value === '' || sendIntervalMax.value === null
@@ -570,6 +625,9 @@ function validateBroadcastContentClient(): string | null {
     if (textUtf16Len.value > textUtf16Limit.value) {
       return `主文案长度 (${textUtf16Len.value}) 超过 Telegram 上限（${textUtf16Limit.value} UTF-16），请精简后再发`
     }
+    if (parsedAltTexts.value.length > 50) {
+      return `备用轮播文案最多支持 50 条（当前 ${parsedAltTexts.value.length} 条），请精简后再提交`
+    }
     if (overLimitAltCount.value > 0) {
       return `有 ${overLimitAltCount.value} 条轮播候选文案超过 ${textUtf16Limit.value} 字符上限，请精简后再发`
     }
@@ -590,8 +648,8 @@ function removeBroadcastTarget(idx: number) {
 
 async function createTask() {
   if (creatingTask.value) return
-  if (uploadingImg.value || uploadingMedia.value) {
-    return toast('配图或附件正在上传中，请稍候完成后再启动群发', 'info')
+  if (uploadingImg.value || uploadingMedia.value || aiGeneratingVariants.value) {
+    return toast('配图、附件上传或 AI 扩写尚未完成，请稍候再启动群发', 'info')
   }
   if (targets.value.length === 0) return toast('请先选择发送账号与已加入群组 / 频道', 'error')
   const contentErr = validateBroadcastContentClient()
@@ -649,15 +707,15 @@ async function createTask() {
 }
 
 function openScheduleModal() {
-  if (uploadingImg.value || uploadingMedia.value) {
-    return toast('配图或附件正在上传中，请稍候完成后再设定定时计划', 'info')
+  if (isComposerBusy.value) {
+    return toast('当前正在上传附件、扩写文案或提交任务，请稍候完成后再设定定时计划', 'info')
   }
   if (targets.value.length === 0) return toast('请先选择发送目标与文案后再设定定时任务', 'error')
   const contentErr = validateBroadcastContentClient()
   if (contentErr) return toast(contentErr, 'error')
   const timingErr = validateBroadcastTiming()
   if (timingErr) return toast(timingErr, 'error')
-  schedName.value = taskName.value.trim() || `定时群发 (${targets.value.length} 群)`
+  schedName.value = (taskName.value.trim() || `定时群发 (${targets.value.length} 群)`).slice(0, 80)
   const next = new Date(Date.now() + 30 * 60000)
   const pad = (n: number) => String(n).padStart(2, '0')
   schedRunAt.value = `${next.getFullYear()}-${pad(next.getMonth() + 1)}-${pad(next.getDate())}T${pad(next.getHours())}:${pad(next.getMinutes())}`
@@ -666,14 +724,26 @@ function openScheduleModal() {
 
 async function submitSchedule() {
   if (schedBusy.value) return
-  if (uploadingImg.value || uploadingMedia.value) {
-    return toast('配图或附件正在上传中，请稍候完成后再保存定时计划', 'info')
+  if (uploadingImg.value || uploadingMedia.value || aiGeneratingVariants.value) {
+    return toast('配图、附件上传或 AI 扩写尚未完成，请稍候再保存定时计划', 'info')
+  }
+  if (targets.value.length === 0) {
+    return toast('发送目标已清空，请先选择发送目标后再保存定时计划', 'error')
   }
   if (schedKind.value === 'once' && !schedRunAt.value.trim()) {
     return toast('请选择计划启动时间', 'error')
   }
   if (schedKind.value === 'daily' && !schedDailyTime.value.trim()) {
     return toast('请选择每日启动时刻', 'error')
+  }
+  let jitterMins = 0
+  if (schedKind.value === 'daily') {
+    const rawJit = String(schedJitter.value ?? '').trim()
+    const parsedJit = rawJit === '' ? 0 : Number(rawJit)
+    if (!Number.isFinite(parsedJit) || parsedJit < 0 || parsedJit > 180) {
+      return toast('随机抖动需在 0–180 分钟之间', 'error')
+    }
+    jitterMins = Math.floor(parsedJit)
   }
   const contentErr = validateBroadcastContentClient()
   if (contentErr) return toast(contentErr, 'error')
@@ -683,10 +753,7 @@ async function submitSchedule() {
   try {
     const payload = {
       ...buildBroadcastPayload(),
-      jitter_minutes:
-        schedKind.value === 'daily'
-          ? Math.max(0, Math.min(180, Math.floor(Number(schedJitter.value) || 0)))
-          : 0,
+      jitter_minutes: jitterMins,
       weekdays: schedKind.value === 'daily' ? [...schedWeekdays.value] : [],
     }
     await api.saveSchedule({
@@ -711,11 +778,27 @@ async function submitSchedule() {
 const broadcastTasks = computed(() => store.tasks.filter((t) => t.kind === 'broadcast'))
 
 const renamingTask = ref(false)
+const taskActionBusy = ref(false)
+const isTaskMutating = computed(() => taskActionBusy.value || renamingTask.value)
+
+watch(
+  () => store.tasks,
+  (list) => {
+    if (renameTarget.value && !list.some((t) => t.id === renameTarget.value?.id)) {
+      renameTarget.value = null
+    }
+  },
+)
+
 async function submitRename() {
-  if (renamingTask.value || !renameTarget.value || !renameTarget.value.name.trim()) return
+  if (isTaskMutating.value || !renameTarget.value || !renameTarget.value.name.trim()) return
+  const cleanName = renameTarget.value.name.trim()
+  if (Array.from(cleanName).length > 120) {
+    return toast('任务名称不能超过 120 个字符', 'error')
+  }
   renamingTask.value = true
   try {
-    await api.renameTask(renameTarget.value.id, renameTarget.value.name.trim())
+    await api.renameTask(renameTarget.value.id, cleanName)
     renameTarget.value = null
     toast('任务名称已修改', 'success')
   } catch (e: any) {
@@ -725,9 +808,8 @@ async function submitRename() {
   }
 }
 
-const taskActionBusy = ref(false)
 async function stop(id: string) {
-  if (taskActionBusy.value) return
+  if (isTaskMutating.value) return
   taskActionBusy.value = true
   try {
     await api.stopTask(id)
@@ -738,7 +820,7 @@ async function stop(id: string) {
   }
 }
 async function resume(id: string) {
-  if (taskActionBusy.value) return
+  if (isTaskMutating.value) return
   taskActionBusy.value = true
   try {
     await api.resumeTask(id)
@@ -749,7 +831,7 @@ async function resume(id: string) {
   }
 }
 async function cloneTask(id: string) {
-  if (taskActionBusy.value) return
+  if (isTaskMutating.value) return
   taskActionBusy.value = true
   try {
     const t = await api.cloneTask(id)
@@ -762,7 +844,7 @@ async function cloneTask(id: string) {
   }
 }
 async function retryFailed(id: string) {
-  if (taskActionBusy.value) return
+  if (isTaskMutating.value) return
   taskActionBusy.value = true
   try {
     const t = await api.retryFailedTask(id)
@@ -775,7 +857,7 @@ async function retryFailed(id: string) {
   }
 }
 async function del(id: string) {
-  if (taskActionBusy.value) return
+  if (isTaskMutating.value) return
   taskActionBusy.value = true
   try {
     const ok = await askConfirm({
@@ -806,13 +888,14 @@ async function del(id: string) {
           </p>
         </div>
         <div class="flex items-center gap-2">
-          <button class="btn btn-primary" @click="pickerOpen = true">
+          <button class="btn btn-primary" :disabled="creatingTask" @click="pickerOpen = true">
             <FolderOpen class="h-3.5 w-3.5" />
             选择发送目标（已选 {{ targets.length }}）
           </button>
           <button
             v-if="hasDraftContent"
             class="btn btn-ghost btn-sm"
+            :disabled="isComposerBusy"
             title="清空当前表单内容与暂存草稿"
             @click="clearBroadcastDraft"
           >
@@ -832,7 +915,7 @@ async function del(id: string) {
             class="badge badge-blue inline-flex items-center gap-1"
           >
             <span>
-              {{ t.account_label }} → {{ t.group_title }}<template v-if="t.topic_id"> #{{ t.topic_id }}</template>
+              {{ t.account_label }} → {{ t.group_title }}<template v-if="t.topic_id && Number(t.topic_id) > 0 && Number.isFinite(Number(t.topic_id))"> #{{ Math.floor(Number(t.topic_id)) }}</template>
             </span>
             <button
               type="button"
@@ -885,7 +968,8 @@ async function del(id: string) {
               ]"
               :key="m.k"
               type="button"
-              class="segmented-btn flex-1 whitespace-nowrap"
+              :disabled="uploadingImg || uploadingMedia || creatingTask"
+              class="segmented-btn flex-1 whitespace-nowrap disabled:opacity-50"
               :class="mode === m.k ? 'segmented-btn-active' : ''"
               @click="mode = m.k as any"
             >
@@ -895,7 +979,7 @@ async function del(id: string) {
         </div>
         <div class="md:col-span-6">
           <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">任务名称（可选）</label>
-          <input v-model="taskName" class="input" placeholder="留空自动生成，例如：群发任务 12:30:00" />
+          <input v-model="taskName" maxlength="80" class="input" placeholder="留空自动生成，例如：群发任务 12:30:00" />
         </div>
       </div>
 
@@ -959,7 +1043,7 @@ async function del(id: string) {
             <button
               type="button"
               class="btn btn-xs text-[var(--accent)]"
-              :disabled="aiGeneratingVariants || !text.trim()"
+              :disabled="isComposerBusy || !text.trim()"
               title="借助大模型将主文案一键扩写为 3 套不同表达的防重变体，自动填入下方轮播池"
               @click="generateAiAltVariants"
             >
@@ -1036,7 +1120,8 @@ async function del(id: string) {
             </div>
             <button
               type="button"
-              class="ml-1 inline-flex h-5 w-5 items-center justify-center rounded bg-black/10 text-[var(--ink)] hover:bg-black/20"
+              class="ml-1 inline-flex h-5 w-5 items-center justify-center rounded bg-black/10 text-[var(--ink)] hover:bg-black/20 disabled:opacity-45 dark:bg-white/10 dark:hover:bg-white/20"
+              :disabled="uploadingMedia || creatingTask"
               title="移除附件"
               @click="uploadedMedia = null"
             >
@@ -1069,7 +1154,7 @@ async function del(id: string) {
             <button
               type="button"
               class="btn btn-xs text-[var(--accent)]"
-              :disabled="aiGeneratingVariants || !text.trim()"
+              :disabled="isComposerBusy || !text.trim()"
               @click="generateAiAltVariants"
             >
               <Sparkles class="h-3 w-3" :class="aiGeneratingVariants ? 'animate-spin' : ''" />
@@ -1125,7 +1210,8 @@ async function del(id: string) {
             <img :src="img.preview" alt="群发配图预览" class="h-full w-full object-cover" />
             <button
               type="button"
-              class="absolute right-1 top-1 inline-flex h-5 w-5 items-center justify-center rounded bg-black/65 text-white hover:bg-black"
+              class="absolute right-1 top-1 inline-flex h-5 w-5 items-center justify-center rounded bg-black/65 text-white hover:bg-black disabled:opacity-45"
+              :disabled="uploadingImg || creatingTask"
               title="移除该图"
               @click="removeImage(idx)"
             >
@@ -1146,7 +1232,7 @@ async function del(id: string) {
             <button
               type="button"
               class="btn btn-xs text-[var(--accent)]"
-              :disabled="aiGeneratingVariants || !text.trim()"
+              :disabled="isComposerBusy || !text.trim()"
               title="借助大模型将配文一键扩写为 3 套不同表达的防重变体"
               @click="generateAiAltVariants"
             >
@@ -1342,20 +1428,20 @@ async function del(id: string) {
           <button
             type="button"
             class="btn"
-            :disabled="healthyAccounts.length === 0 || uploadingImg || uploadingMedia"
+            :disabled="healthyAccounts.length === 0 || isComposerBusy"
             title="发 1 条完整渲染效果到自己账号的「收藏夹 (Saved Messages)」，先验排版/配图/视频再批量群发"
             @click="openTestSendModal"
           >
             <Eye class="h-3.5 w-3.5 text-[var(--accent)]" />
             收藏夹预览
           </button>
-          <button class="btn" :disabled="targets.length === 0 || uploadingImg || uploadingMedia" @click="openScheduleModal">
+          <button class="btn" :disabled="targets.length === 0 || isComposerBusy" @click="openScheduleModal">
             <CalendarClock class="h-3.5 w-3.5" />
             加入定时计划
           </button>
           <button
             class="btn btn-primary"
-            :disabled="targets.length === 0 || creatingTask || uploadingImg || uploadingMedia"
+            :disabled="targets.length === 0 || isComposerBusy"
             @click="createTask"
           >
             <Send class="h-3.5 w-3.5" />
@@ -1404,24 +1490,24 @@ async function del(id: string) {
               <td class="text-right">
                 <div class="inline-flex flex-wrap justify-end gap-1.5">
                   <button class="btn btn-xs" @click="store.detailTaskId = t.id">明细</button>
-                  <button class="btn btn-xs" :disabled="taskActionBusy" title="一键复刻配置再发一次" @click="cloneTask(t.id)">
+                  <button class="btn btn-xs" :disabled="isTaskMutating" title="一键复刻配置再发一次" @click="cloneTask(t.id)">
                     <Copy class="h-3 w-3" />
                     克隆
                   </button>
                   <button
                     v-if="canRetryFailedTask(t)"
                     class="btn btn-xs"
-                    :disabled="taskActionBusy"
+                    :disabled="isTaskMutating"
                     title="仅重跑明确失败的目标"
                     @click="retryFailed(t.id)"
                   >
                     <RotateCcw class="h-3 w-3" />
                     重跑失败
                   </button>
-                  <button class="btn btn-xs" @click="renameTarget = { id: t.id, name: t.name }">改名</button>
-                  <button v-if="isTaskRunning(t.status)" class="btn btn-danger btn-xs" :disabled="taskActionBusy" @click="stop(t.id)">停止</button>
-                  <button v-else-if="canResumeTask(t)" class="btn btn-primary btn-xs" :disabled="taskActionBusy" @click="resume(t.id)">恢复</button>
-                  <button v-if="!isTaskRunning(t.status)" class="btn btn-ghost btn-xs" :disabled="taskActionBusy" @click="del(t.id)">删除</button>
+                  <button class="btn btn-xs" :disabled="isTaskMutating" @click="renameTarget = { id: t.id, name: t.name }">改名</button>
+                  <button v-if="isTaskRunning(t.status)" class="btn btn-danger btn-xs" :disabled="isTaskMutating" @click="stop(t.id)">停止</button>
+                  <button v-else-if="canResumeTask(t)" class="btn btn-primary btn-xs" :disabled="isTaskMutating" @click="resume(t.id)">恢复</button>
+                  <button v-if="!isTaskRunning(t.status)" class="btn btn-ghost btn-xs" :disabled="isTaskMutating" @click="del(t.id)">删除</button>
                 </div>
               </td>
             </tr>
@@ -1439,12 +1525,13 @@ async function del(id: string) {
         </div>
         <div>
           <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">计划名称</label>
-          <input v-model="schedName" class="input" placeholder="例如：每日早间社群公告" />
+          <input v-model="schedName" maxlength="80" :disabled="schedBusy" class="input" placeholder="例如：每日早间社群公告" />
         </div>
         <div class="segmented w-full">
           <button
             type="button"
-            class="segmented-btn flex-1"
+            :disabled="schedBusy"
+            class="segmented-btn flex-1 disabled:opacity-50"
             :class="schedKind === 'once' ? 'segmented-btn-active' : ''"
             @click="schedKind = 'once'"
           >
@@ -1452,7 +1539,8 @@ async function del(id: string) {
           </button>
           <button
             type="button"
-            class="segmented-btn flex-1"
+            :disabled="schedBusy"
+            class="segmented-btn flex-1 disabled:opacity-50"
             :class="schedKind === 'daily' ? 'segmented-btn-active' : ''"
             @click="schedKind = 'daily'"
           >
@@ -1461,17 +1549,17 @@ async function del(id: string) {
         </div>
         <div v-if="schedKind === 'once'">
           <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">计划启动时间（服务器本地时区）</label>
-          <input v-model="schedRunAt" type="datetime-local" class="input" />
+          <input v-model="schedRunAt" :disabled="schedBusy" type="datetime-local" class="input" />
         </div>
         <div v-else class="space-y-2.5">
           <div class="grid grid-cols-2 gap-3">
             <div>
               <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">每日启动时刻（HH:MM）</label>
-              <input v-model="schedDailyTime" type="time" class="input" />
+              <input v-model="schedDailyTime" :disabled="schedBusy" type="time" class="input" />
             </div>
             <div>
               <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">随机抖动（±分钟）</label>
-              <input v-model.number="schedJitter" type="number" min="0" max="180" class="input tabular-nums" />
+              <input v-model.number="schedJitter" :disabled="schedBusy" type="number" min="0" max="180" class="input tabular-nums" />
             </div>
           </div>
           <div class="flex flex-wrap items-center gap-1.5 text-xs">
@@ -1488,6 +1576,7 @@ async function del(id: string) {
               ]"
               :key="w.d"
               type="button"
+              :disabled="schedBusy"
               class="btn btn-xs !px-2"
               :class="schedWeekdays.includes(w.d) ? '!bg-[var(--ink-field)] !text-[var(--ink-field-text)]' : ''"
               @click="toggleSchedWeekday(w.d)"
@@ -1519,6 +1608,7 @@ async function del(id: string) {
           <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">选择预览接收账号</label>
           <AppSelect
             v-model="testSendAccountId"
+            :disabled="testSending"
             :options="healthyAccounts.map((a) => ({ value: a.id, label: `${accountLabel(a)} (${a.status})` }))"
             placeholder="请选择健康账号…"
             empty-text="暂无可用账号"
@@ -1538,7 +1628,7 @@ async function del(id: string) {
     <div v-if="renameTarget" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="!renamingTask && (renameTarget = null)">
       <div class="modal-panel w-full max-w-md p-6">
         <h3 class="text-[15px] font-semibold text-[var(--ink)]">修改任务名称</h3>
-        <input v-model="renameTarget.name" class="input mt-3.5" @keyup.enter="(e) => { if (!e.isComposing) submitRename() }" />
+        <input v-model="renameTarget.name" maxlength="120" :disabled="renamingTask" class="input mt-3.5" @keyup.enter="(e) => { if (!e.isComposing) submitRename() }" />
         <div class="mt-5 flex justify-end gap-2">
           <button class="btn" :disabled="renamingTask" @click="renameTarget = null">取消</button>
           <button class="btn btn-primary" :disabled="renamingTask || !renameTarget.name.trim()" @click="submitRename">

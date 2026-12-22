@@ -7,7 +7,7 @@
  * 2. AI 对话洞察与意向评级卡片（支持一键将摘要与标签写入 CRM）；
  * 3. 可展开的客服协同备注、定时回访提醒（+2h / 明早 10:00 / 24h）与拉黑防重栏。
  */
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import {
   Ban,
   CheckCircle2,
@@ -40,11 +40,13 @@ const props = defineProps<{
   isPrivateCustomer: boolean
   showCrmBar: boolean
   aiSummary: InboxSummaryResult | null
+  externalNoteSaving?: boolean
 }>()
 
 const emit = defineEmits<{
   (e: 'note-saved', note: DialogNoteRecord): void
   (e: 'note-cleared', payload: { accountId: string; dialogId: number }): void
+  (e: 'note-saving', val: boolean): void
   (e: 'lead-updated', lead: LeadPoolEntry): void
   (e: 'blacklisted-changed', val: boolean): void
   (e: 'open-in-crm'): void
@@ -64,6 +66,8 @@ const crmNoteDraft = ref('')
 const crmQuickTagDraft = ref('')
 const crmFollowUpDraft = ref('')
 const crmSaving = ref(false)
+const isNoteSaving = computed(() => crmSaving.value || Boolean(props.externalNoteSaving))
+watch(crmSaving, (val) => emit('note-saving', val))
 const quickSavingLead = ref(false)
 const blacklisting = ref(false)
 const savingSummaryToCrm = ref(false)
@@ -144,7 +148,7 @@ watch(
 )
 
 async function saveDialogFollowUp(value: string) {
-  if (!props.accountId || crmSaving.value) return
+  if (!props.accountId || isNoteSaving.value) return
   const reqAccountId = props.accountId
   const reqDialogId = props.dialog.dialog_id
   const reqKey = `${reqAccountId}:${reqDialogId}`
@@ -190,7 +194,7 @@ function applyQuickFollowUp(preset: '2h' | 'tomorrow10' | '24h' | 'clear') {
 }
 
 async function saveDialogCrmNote() {
-  if (!props.accountId || crmSaving.value) return
+  if (!props.accountId || isNoteSaving.value) return
   crmSaving.value = true
   try {
     const cur = props.dialogNote
@@ -212,7 +216,7 @@ async function saveDialogCrmNote() {
 }
 
 async function clearDialogCrmNote() {
-  if (!props.accountId || crmSaving.value) return
+  if (!props.accountId || isNoteSaving.value) return
   const reqAccountId = props.accountId
   const reqDialogId = props.dialog.dialog_id
   const reqKey = `${reqAccountId}:${reqDialogId}`
@@ -222,7 +226,7 @@ async function clearDialogCrmNote() {
     confirmText: '确认清空',
     danger: true,
   })
-  if (!ok) return
+  if (!ok || isNoteSaving.value) return
   crmSaving.value = true
   try {
     await api.deleteInboxNote(reqAccountId, reqDialogId)
@@ -583,13 +587,13 @@ function intentLabel(level: string): string {
           placeholder="输入客户跟进备注（所有客服可见）…"
           @keyup.enter="(e) => { if (!e.isComposing) saveDialogCrmNote() }"
         />
-        <button class="btn btn-primary btn-xs shrink-0" :disabled="crmSaving" @click="saveDialogCrmNote">
+        <button class="btn btn-primary btn-xs shrink-0" :disabled="isNoteSaving" @click="saveDialogCrmNote">
           存备注
         </button>
         <button
           v-if="dialogNote"
           class="btn btn-ghost btn-xs shrink-0 text-rose-600 dark:text-rose-400"
-          :disabled="crmSaving"
+          :disabled="isNoteSaving"
           title="删除该会话的协同备注与跟进认领记录"
           @click="clearDialogCrmNote"
         >
@@ -629,13 +633,13 @@ function intentLabel(level: string): string {
         <Clock class="h-3 w-3" />
         回访提醒
       </span>
-      <button type="button" class="btn btn-xs" :disabled="crmSaving" @click="applyQuickFollowUp('2h')">
+      <button type="button" class="btn btn-xs" :disabled="isNoteSaving" @click="applyQuickFollowUp('2h')">
         +2 小时
       </button>
-      <button type="button" class="btn btn-xs" :disabled="crmSaving" @click="applyQuickFollowUp('tomorrow10')">
+      <button type="button" class="btn btn-xs" :disabled="isNoteSaving" @click="applyQuickFollowUp('tomorrow10')">
         明早 10:00
       </button>
-      <button type="button" class="btn btn-xs" :disabled="crmSaving" @click="applyQuickFollowUp('24h')">
+      <button type="button" class="btn btn-xs" :disabled="isNoteSaving" @click="applyQuickFollowUp('24h')">
         24 小时后
       </button>
       <input
@@ -646,7 +650,7 @@ function intentLabel(level: string): string {
       <button
         type="button"
         class="btn btn-xs"
-        :disabled="crmSaving || !crmFollowUpDraft"
+        :disabled="isNoteSaving || !crmFollowUpDraft"
         @click="saveDialogFollowUp(crmFollowUpDraft)"
       >
         设提醒
@@ -655,7 +659,7 @@ function intentLabel(level: string): string {
         v-if="dialogNote?.follow_up_at"
         type="button"
         class="btn btn-ghost btn-xs text-rose-600 dark:text-rose-400"
-        :disabled="crmSaving"
+        :disabled="isNoteSaving"
         @click="applyQuickFollowUp('clear')"
       >
         清除提醒

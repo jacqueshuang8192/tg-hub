@@ -155,6 +155,8 @@ const activeLeadBlacklisted = ref(false)
 const loadingActiveLead = ref(false)
 const showCrmBar = ref(false)
 const crmSaving = ref(false)
+const crmPanelSaving = ref(false)
+const isCrmNoteBusy = computed(() => crmSaving.value || crmPanelSaving.value)
 const editingMsg = ref<ChatMessageItem | null>(null)
 const editingMsgText = ref('')
 const editingMsgBusy = ref(false)
@@ -199,9 +201,14 @@ const isPrivateCustomerDialog = computed(
     (activeDialog.value?.dialog_id ?? 0) > 0,
 )
 
+let isUnmounted = false
+let notesLoadSeq = 0
+
 async function loadDialogNotes() {
+  const reqSeq = ++notesLoadSeq
   try {
     const list = await api.listInboxNotes()
+    if (isUnmounted || reqSeq !== notesLoadSeq) return
     const next: Record<string, DialogNoteRecord> = {}
     for (const r of list) {
       next[`${r.account_id}:${r.dialog_id}`] = r
@@ -215,6 +222,7 @@ async function loadDialogNotes() {
 async function loadInboxAgents() {
   try {
     const res = await api.listInboxAgents()
+    if (isUnmounted) return
     inboxAgents.value = res.agents || []
   } catch {
     // non-fatal
@@ -225,26 +233,26 @@ let leadLoadSeq = 0
 
 async function loadActiveLead(userId: number | null) {
   const reqSeq = ++leadLoadSeq
+  activeLead.value = null
+  activeLeadBlacklisted.value = false
   if (!userId || userId <= 0) {
-    activeLead.value = null
-    activeLeadBlacklisted.value = false
     loadingActiveLead.value = false
     return
   }
   loadingActiveLead.value = true
   try {
     const res = await api.getInboxLead(userId)
-    if (reqSeq === leadLoadSeq && activeDialog.value?.dialog_id === userId) {
+    if (!isUnmounted && reqSeq === leadLoadSeq && activeDialog.value?.dialog_id === userId) {
       activeLead.value = res.lead || null
       activeLeadBlacklisted.value = Boolean(res.blacklisted)
     }
   } catch {
-    if (reqSeq === leadLoadSeq && activeDialog.value?.dialog_id === userId) {
+    if (!isUnmounted && reqSeq === leadLoadSeq && activeDialog.value?.dialog_id === userId) {
       activeLead.value = null
       activeLeadBlacklisted.value = false
     }
   } finally {
-    if (reqSeq === leadLoadSeq) {
+    if (!isUnmounted && reqSeq === leadLoadSeq) {
       loadingActiveLead.value = false
     }
   }
@@ -261,6 +269,7 @@ function openActiveLeadInCrm() {
 }
 
 function onNotesUpdated(notes: DialogNoteRecord[]) {
+  notesLoadSeq += 1
   const next = { ...dialogNotesMap.value }
   for (const r of notes) {
     next[`${r.account_id}:${r.dialog_id}`] = r
@@ -276,10 +285,12 @@ function isFollowUpOverdue(raw?: string): boolean {
 }
 
 function onCrmNoteSaved(saved: DialogNoteRecord) {
+  notesLoadSeq += 1
   dialogNotesMap.value[`${saved.account_id}:${saved.dialog_id}`] = saved
 }
 
 function onCrmNoteCleared(payload: { accountId: string; dialogId: number }) {
+  notesLoadSeq += 1
   delete dialogNotesMap.value[`${payload.accountId}:${payload.dialogId}`]
 }
 
@@ -289,14 +300,13 @@ watch(
     if (isPrivateCustomerDialog.value && activeDialog.value) {
       loadActiveLead(activeDialog.value.dialog_id)
     } else {
-      activeLead.value = null
-      activeLeadBlacklisted.value = false
+      loadActiveLead(null)
     }
   },
 )
 
 async function assignDialogToAgent(targetAssignee: string) {
-  if (!selectedAccountId.value || !activeDialog.value || crmSaving.value) return
+  if (!selectedAccountId.value || !activeDialog.value || isCrmNoteBusy.value) return
   crmSaving.value = true
   try {
     const cur = activeDialogNote.value
@@ -308,6 +318,7 @@ async function assignDialogToAgent(targetAssignee: string) {
       status: targetAssignee ? 'following' : 'open',
       follow_up_at: cur?.follow_up_at || undefined,
     })
+    notesLoadSeq += 1
     dialogNotesMap.value[`${saved.account_id}:${saved.dialog_id}`] = saved
     toast(
       targetAssignee
@@ -323,7 +334,7 @@ async function assignDialogToAgent(targetAssignee: string) {
 }
 
 async function toggleClaimDialog() {
-  if (!selectedAccountId.value || !activeDialog.value || crmSaving.value) return
+  if (!selectedAccountId.value || !activeDialog.value || isCrmNoteBusy.value) return
   crmSaving.value = true
   try {
     const cur = activeDialogNote.value
@@ -340,6 +351,7 @@ async function toggleClaimDialog() {
       status: alreadyMine ? 'open' : 'following',
       follow_up_at: cur?.follow_up_at || undefined,
     })
+    notesLoadSeq += 1
     dialogNotesMap.value[`${saved.account_id}:${saved.dialog_id}`] = saved
     toast(alreadyMine ? '已取消认领该对话' : `已认领该对话（跟进人：${saved.assignee}）`, 'success')
   } catch (e: any) {
@@ -350,6 +362,7 @@ async function toggleClaimDialog() {
 }
 
 function openEditOwnMessage(m: ChatMessageItem) {
+  if (deletingMsgId.value === m.id) return
   editingMsg.value = m
   editingMsgText.value = m.text || ''
 }
@@ -375,10 +388,18 @@ async function submitEditOwnMessage() {
       text: trimmed,
       dialog_title: reqTitle,
     })
-    targetMsg.text = trimmed
-    targetMsg.edited = true
-    if (editingMsg.value?.id === targetMsg.id) {
-      editingMsg.value = null
+    if (selectedAccountId.value === reqAccId && activeDialog.value?.dialog_id === reqDialogId) {
+      const liveMsg = messages.value.find((x) => x.id === targetMsg.id) || targetMsg
+      liveMsg.text = trimmed
+      liveMsg.edited = true
+      if (translatedMap.value[targetMsg.id]) {
+        const nextMap = { ...translatedMap.value }
+        delete nextMap[targetMsg.id]
+        translatedMap.value = nextMap
+      }
+      if (editingMsg.value?.id === targetMsg.id) {
+        editingMsg.value = null
+      }
     }
     toast('消息已修改', 'success')
   } catch (e: any) {
@@ -392,6 +413,7 @@ async function submitEditOwnMessage() {
 const MAX_LIVE_MESSAGES = 600
 const livePoll = ref(true)
 let pollTimer: ReturnType<typeof setInterval> | null = null
+let highlightTimer: ReturnType<typeof setTimeout> | null = null
 let pollingInFlight = false
 let dialogsLoadSeq = 0
 let messagesLoadSeq = 0
@@ -409,8 +431,10 @@ function jumpToMessage(msgId: number) {
   }
   el.scrollIntoView({ behavior: 'smooth', block: 'center' })
   highlightedMsgId.value = msgId
-  setTimeout(() => {
+  if (highlightTimer) clearTimeout(highlightTimer)
+  highlightTimer = setTimeout(() => {
     if (highlightedMsgId.value === msgId) highlightedMsgId.value = null
+    highlightTimer = null
   }, 1800)
 }
 
@@ -436,13 +460,25 @@ async function deleteOwnMessage(m: ChatMessageItem) {
     confirmText: '确认删除',
     danger: true,
   })
-  if (!ok) return
+  if (!ok || deletingMsgId.value !== null) return
   if (selectedAccountId.value !== reqAccId || activeDialog.value?.dialog_id !== reqDialogId) return
   deletingMsgId.value = m.id
   try {
     await api.deleteAccountMessage(reqAccId, m.id, reqDialogId, reqHash)
     if (selectedAccountId.value === reqAccId && activeDialog.value?.dialog_id === reqDialogId) {
       messages.value = messages.value.filter((x) => x.id !== m.id)
+      if (replyTarget.value?.id === m.id) replyTarget.value = null
+      if (editingMsg.value?.id === m.id) {
+        editingMsg.value = null
+        editingMsgText.value = ''
+      }
+      if (forwardingMsg.value?.id === m.id) forwardingMsg.value = null
+      if (reactPickerMsgId.value === m.id) reactPickerMsgId.value = null
+      if (translatedMap.value[m.id]) {
+        const nextMap = { ...translatedMap.value }
+        delete nextMap[m.id]
+        translatedMap.value = nextMap
+      }
     }
     toast('消息已删除', 'success')
   } catch (e: any) {
@@ -454,20 +490,35 @@ async function deleteOwnMessage(m: ChatMessageItem) {
 
 const QUICK_REACTIONS = ['👍', '❤️', '🔥', '👌', '🎉', '😂']
 const reactPickerMsgId = ref<number | null>(null)
-const reactingMsgId = ref<number | null>(null)
-const pinningMsgId = ref<number | null>(null)
+const reactingMsgIds = ref<Set<number>>(new Set())
+const pinningMsgIds = ref<Set<number>>(new Set())
+
+function setMsgBusyFlag(setRef: { value: Set<number> }, id: number, busy: boolean) {
+  const next = new Set(setRef.value)
+  if (busy) next.add(id)
+  else next.delete(id)
+  setRef.value = next
+}
 
 async function reactToMessage(m: ChatMessageItem, emoji: string) {
-  if (!selectedAccountId.value || !activeDialog.value || reactingMsgId.value === m.id) return
+  if (
+    !selectedAccountId.value ||
+    !activeDialog.value ||
+    reactingMsgIds.value.has(m.id) ||
+    deletingMsgId.value === m.id
+  ) {
+    return
+  }
   const reqAccId = selectedAccountId.value
   const reqDialogId = activeDialog.value.dialog_id
+  const reqKey = `${reqAccId}:${reqDialogId}`
   const reqHash = activeDialog.value.access_hash
   const reqTitle = activeDialog.value.title
   const prev = (m.reactions || []).map((r) => ({ ...r }))
   const alreadyChosen = prev.find((r) => r.chosen && r.emoji === emoji)
   const targetEmoji = alreadyChosen ? '' : emoji
   reactPickerMsgId.value = null
-  reactingMsgId.value = m.id
+  setMsgBusyFlag(reactingMsgIds, m.id, true)
 
   // 乐观更新本地气泡表态列表
   const next = prev
@@ -493,21 +544,34 @@ async function reactToMessage(m: ChatMessageItem, emoji: string) {
       dialog_title: reqTitle,
     })
   } catch (e: any) {
-    m.reactions = prev
-    toast(e.message || '发送表态失败', 'error')
+    if (`${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey) {
+      const liveMsg = messages.value.find((x) => x.id === m.id) || m
+      liveMsg.reactions = prev
+      toast(e.message || '发送表态失败', 'error')
+    }
   } finally {
-    if (reactingMsgId.value === m.id) reactingMsgId.value = null
+    if (`${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey) {
+      setMsgBusyFlag(reactingMsgIds, m.id, false)
+    }
   }
 }
 
 async function togglePinMessage(m: ChatMessageItem) {
-  if (!selectedAccountId.value || !activeDialog.value || pinningMsgId.value === m.id) return
+  if (
+    !selectedAccountId.value ||
+    !activeDialog.value ||
+    pinningMsgIds.value.has(m.id) ||
+    deletingMsgId.value === m.id
+  ) {
+    return
+  }
   const reqAccId = selectedAccountId.value
   const reqDialogId = activeDialog.value.dialog_id
+  const reqKey = `${reqAccId}:${reqDialogId}`
   const reqHash = activeDialog.value.access_hash
   const reqTitle = activeDialog.value.title
   const wantUnpin = Boolean(m.pinned)
-  pinningMsgId.value = m.id
+  setMsgBusyFlag(pinningMsgIds, m.id, true)
   try {
     await api.pinChatMessage(reqAccId, {
       dialog_id: reqDialogId,
@@ -517,17 +581,25 @@ async function togglePinMessage(m: ChatMessageItem) {
       silent: true,
       dialog_title: reqTitle,
     })
-    m.pinned = !wantUnpin
+    if (`${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey) {
+      const liveMsg = messages.value.find((x) => x.id === m.id) || m
+      liveMsg.pinned = !wantUnpin
+    }
     toast(wantUnpin ? '已取消置顶该条消息' : '已静默置顶该条消息', 'success')
   } catch (e: any) {
-    toast(e.message || (wantUnpin ? '取消置顶失败' : '置顶消息失败（可能无管理员权限）'), 'error')
+    if (`${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey) {
+      toast(e.message || (wantUnpin ? '取消置顶失败' : '置顶消息失败（可能无管理员权限）'), 'error')
+    }
   } finally {
-    if (pinningMsgId.value === m.id) pinningMsgId.value = null
+    if (`${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey) {
+      setMsgBusyFlag(pinningMsgIds, m.id, false)
+    }
   }
 }
 
 async function pollNewMessages() {
   if (
+    isUnmounted ||
     !livePoll.value ||
     pollingInFlight ||
     loadingMessages.value ||
@@ -540,7 +612,8 @@ async function pollNewMessages() {
   }
   const pollAccountId = selectedAccountId.value
   const pollDialogId = activeDialog.value.dialog_id
-  const maxId = messages.value.length > 0 ? messages.value[messages.value.length - 1].id : 0
+  const pollSeq = messagesLoadSeq
+  const maxId = messages.value.reduce((max, m) => Math.max(max, m.id), 0)
   if (maxId <= 0) return
   pollingInFlight = true
   try {
@@ -551,6 +624,10 @@ async function pollNewMessages() {
       min_id: maxId,
     })
     if (
+      isUnmounted ||
+      pollSeq !== messagesLoadSeq ||
+      hasActiveMsgFilter.value ||
+      loadingMessages.value ||
       selectedAccountId.value !== pollAccountId ||
       activeDialog.value?.dialog_id !== pollDialogId
     ) {
@@ -737,20 +814,33 @@ async function loadDialogs(reconnect = false) {
   }
 }
 
-async function openDialog(d: DialogSummary) {
+async function openDialog(d: DialogSummary): Promise<boolean> {
   const targetAccountId = selectedAccountId.value
+  messagesLoadSeq += 1
+  loadingMessages.value = false
+  loadingOlder.value = false
   activeDialog.value = d
+  messages.value = []
+  oldestId.value = null
+  hasMore.value = false
+  messageError.value = ''
+  activePinnedIdx.value = 0
+  showJumpToBottom.value = false
+  unreadBelowCount.value = 0
   replyTarget.value = null
   editingMsg.value = null
+  editingMsgText.value = ''
   reactPickerMsgId.value = null
   forwardingMsg.value = null
+  lightbox.value = null
   highlightedMsgId.value = null
   imageLoaded.value = {}
   imageError.value = {}
   imageRetry.value = {}
-  await loadMessages(true)
-  // 若加载期间用户已快速切换其他对话或账号，不再误将前一个会话标记为已读
+  const loaded = await loadMessages(true)
+  // 仅当消息真正拉取成功且用户仍停留在当前对话时才标记已读，避免拉取失败或快速切换时误消未读红点
   if (
+    loaded &&
     d.unread_count > 0 &&
     targetAccountId &&
     selectedAccountId.value === targetAccountId &&
@@ -759,23 +849,25 @@ async function openDialog(d: DialogSummary) {
     d.unread_count = 0
     api.markDialogRead(targetAccountId, d.dialog_id, d.access_hash).catch(() => {})
   }
+  return loaded
 }
 
-async function loadMessages(reset = true) {
-  if (!selectedAccountId.value || !activeDialog.value) return
+async function loadMessages(reset = true): Promise<boolean> {
+  if (!selectedAccountId.value || !activeDialog.value) return false
   const { date_from, date_to } = resolveTimeBounds()
   if (date_from !== null && date_to !== null && date_from > date_to) {
     toast('开始时间不能晚于结束时间', 'error')
-    return
+    return false
   }
   if (reset) {
     loadingMessages.value = true
+    loadingOlder.value = false
     messageError.value = ''
     activePinnedIdx.value = 0
     showJumpToBottom.value = false
     unreadBelowCount.value = 0
   } else {
-    if (!hasMore.value || !oldestId.value || loadingOlder.value) return
+    if (!hasMore.value || !oldestId.value || loadingOlder.value || loadingMessages.value) return false
     loadingOlder.value = true
   }
 
@@ -796,11 +888,12 @@ async function loadMessages(reset = true) {
     })
 
     if (
+      isUnmounted ||
       reqSeq !== messagesLoadSeq ||
       selectedAccountId.value !== reqAccountId ||
       activeDialog.value?.dialog_id !== reqDialogId
     ) {
-      return
+      return false
     }
 
     if (reset) {
@@ -819,10 +912,22 @@ async function loadMessages(reset = true) {
         scrollBox.value.scrollTop = scrollBox.value.scrollHeight - prevHeight
       }
     }
+    return true
   } catch (e: any) {
-    if (reqSeq !== messagesLoadSeq) return
-    messageError.value = e.message || '读取历史消息失败'
-    toast(messageError.value, 'error')
+    if (
+      isUnmounted ||
+      reqSeq !== messagesLoadSeq ||
+      selectedAccountId.value !== reqAccountId ||
+      activeDialog.value?.dialog_id !== reqDialogId
+    ) {
+      return false
+    }
+    const errMsg = e.message || '读取历史消息失败'
+    if (reset) {
+      messageError.value = errMsg
+    }
+    toast(errMsg, 'error')
+    return false
   } finally {
     if (reqSeq === messagesLoadSeq) {
       loadingMessages.value = false
@@ -832,11 +937,15 @@ async function loadMessages(reset = true) {
 }
 
 function resetMessageFilters() {
+  const presetChanged = timePreset.value !== 'all'
   msgQuery.value = ''
   timePreset.value = 'all'
   customFrom.value = ''
   customTo.value = ''
-  loadMessages(true)
+  // 当 timePreset 从非 all 切回 all 时，watch(timePreset) 会自动触发一次 loadMessages(true)，避免重复 RPC
+  if (!presetChanged) {
+    void loadMessages(true)
+  }
 }
 
 const exportingMessages = ref(false)
@@ -878,13 +987,21 @@ async function onComposerSent(payload: {
   autoClaimed?: DialogNoteRecord | null
   crmAdvanced?: boolean
 }) {
-  messages.value.push(payload.message)
+  if (!messages.value.some((m) => m.id === payload.message.id)) {
+    messages.value.push(payload.message)
+    if (!hasActiveMsgFilter.value && messages.value.length > MAX_LIVE_MESSAGES) {
+      messages.value = messages.value.slice(-MAX_LIVE_MESSAGES)
+      oldestId.value = messages.value[0]?.id ?? oldestId.value
+      hasMore.value = true
+    }
+  }
   if (activeDialog.value) {
     activeDialog.value.last_message_text = payload.previewText
     activeDialog.value.last_message_time = payload.message.date
     activeDialog.value.last_message_ts = payload.message.date_ts
   }
   if (payload.autoClaimed) {
+    notesLoadSeq += 1
     dialogNotesMap.value[`${payload.autoClaimed.account_id}:${payload.autoClaimed.dialog_id}`] =
       payload.autoClaimed
   }
@@ -928,25 +1045,39 @@ const activeAccountLabel = computed(() => {
 
 // 消息实时翻译结果缓存（切对话自动清空）
 const translatedMap = ref<Record<number, string>>({})
-const translatingMsgId = ref<number | null>(null)
+const translatingMsgIds = ref<Set<number>>(new Set())
 const translateEnabled = computed(() => Boolean(store.settings?.translate_enabled))
 
 // AI 对话摘要与客户意向评级状态（切对话自动清空）
 const aiSummary = ref<InboxSummaryResult | null>(null)
 const summarizingDialog = ref(false)
+let aiSummarySeq = 0
+let resolveSeq = 0
 
 watch(
   () => `${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}`,
   () => {
     translatedMap.value = {}
-    translatingMsgId.value = null
+    translatingMsgIds.value = new Set()
+    reactingMsgIds.value = new Set()
+    pinningMsgIds.value = new Set()
+    aiSummarySeq += 1
     aiSummary.value = null
     summarizingDialog.value = false
   },
 )
 
 async function runAiSummary() {
-  if (!activeDialog.value || !selectedAccountId.value || summarizingDialog.value) return
+  if (
+    !activeDialog.value ||
+    !selectedAccountId.value ||
+    summarizingDialog.value ||
+    loadingMessages.value ||
+    messages.value.length === 0
+  ) {
+    return
+  }
+  const reqSeq = ++aiSummarySeq
   const reqKey = `${selectedAccountId.value}:${activeDialog.value.dialog_id}`
   summarizingDialog.value = true
   try {
@@ -961,42 +1092,50 @@ async function runAiSummary() {
       sender_name: activeDialog.value.title,
       recent_messages: recent,
     })
-    if (`${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey) {
+    if (
+      !isUnmounted &&
+      reqSeq === aiSummarySeq &&
+      `${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey
+    ) {
       aiSummary.value = res
     }
   } catch (e: any) {
-    if (`${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey) {
+    if (
+      !isUnmounted &&
+      reqSeq === aiSummarySeq &&
+      `${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey
+    ) {
       toast(e.message || 'AI 对话摘要生成失败', 'error')
     }
   } finally {
-    if (`${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey) {
+    if (
+      reqSeq === aiSummarySeq &&
+      `${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey
+    ) {
       summarizingDialog.value = false
     }
   }
 }
 
 async function translateMessage(msg: ChatMessageItem) {
-  if (!msg.text?.trim() || translatingMsgId.value === msg.id) return
+  if (!msg.text?.trim() || translatingMsgIds.value.has(msg.id) || deletingMsgId.value === msg.id) return
   const reqKey = `${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}`
-  translatingMsgId.value = msg.id
+  setMsgBusyFlag(translatingMsgIds, msg.id, true)
   try {
     const res = await api.translateInboxText(
       msg.text,
       store.settings?.translate_default_target || 'zh-CN',
     )
-    if (`${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey) {
+    if (!isUnmounted && `${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey) {
       translatedMap.value = { ...translatedMap.value, [msg.id]: res.translated }
     }
   } catch (e: any) {
-    if (`${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey) {
+    if (!isUnmounted && `${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey) {
       toast(e.message || '翻译失败', 'error')
     }
   } finally {
-    if (
-      `${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey &&
-      translatingMsgId.value === msg.id
-    ) {
-      translatingMsgId.value = null
+    if (`${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey) {
+      setMsgBusyFlag(translatingMsgIds, msg.id, false)
     }
   }
 }
@@ -1028,11 +1167,20 @@ async function openInboxItem(item: UnifiedInboxItem) {
     selectedAccountId.value = item.account_id
     store.historyAccountId = item.account_id
   }
-  item.unread_count = 0
-  await openDialog(summary)
+  const loaded = await openDialog(summary)
+  if (loaded) {
+    item.unread_count = 0
+  }
 }
 
 watch(selectedAccountId, (nextId) => {
+  // 无论是否由聚合收件箱触发切号，均先失效旧账号的单号对话列表缓存与在途拉取
+  dialogsLoadSeq += 1
+  loadingDialogs.value = false
+  dialogs.value = []
+  dialogCounts.value = { all: 0, private: 0, group: 0, channel: 0, bot: 0 }
+  loadedDialogsAccountId = ''
+  dialogError.value = ''
   if (suppressNextAccountReset) {
     suppressNextAccountReset = false
     if (nextId) {
@@ -1044,16 +1192,28 @@ watch(selectedAccountId, (nextId) => {
     }
     return
   }
-  dialogs.value = []
-  dialogCounts.value = { all: 0, private: 0, group: 0, channel: 0, bot: 0 }
-  loadedDialogsAccountId = ''
+  messagesLoadSeq += 1
+  resolveSeq += 1
+  loadingMessages.value = false
+  loadingOlder.value = false
   activeDialog.value = null
   messages.value = []
   oldestId.value = null
   hasMore.value = false
-  dialogError.value = ''
   messageError.value = ''
+  activePinnedIdx.value = 0
+  showJumpToBottom.value = false
+  unreadBelowCount.value = 0
   replyTarget.value = null
+  editingMsg.value = null
+  editingMsgText.value = ''
+  forwardingMsg.value = null
+  lightbox.value = null
+  reactPickerMsgId.value = null
+  highlightedMsgId.value = null
+  imageLoaded.value = {}
+  imageError.value = {}
+  imageRetry.value = {}
   if (nextId) {
     store.historyAccountId = nextId
     if (sidebarMode.value === 'single') {
@@ -1061,6 +1221,26 @@ watch(selectedAccountId, (nextId) => {
     }
   }
 })
+
+/** 监听账号列表变化：剔除已被删除/失权的选中账号，或在首次同步完成后自动选中默认账号。 */
+watch(
+  () => store.accounts,
+  (list) => {
+    if (selectedAccountId.value && !list.some((a) => a.id === selectedAccountId.value)) {
+      if (store.historyAccountId === selectedAccountId.value) {
+        store.historyAccountId = ''
+      }
+      selectedAccountId.value = ''
+    }
+    if (sidebarMode.value === 'single' && !selectedAccountId.value && list.length > 0) {
+      const preferred =
+        store.historyAccountId && list.some((a) => a.id === store.historyAccountId)
+          ? store.historyAccountId
+          : (list.find((a) => a.status === '可用') || list[0]).id
+      selectedAccountId.value = preferred
+    }
+  },
+)
 
 /** 当侧边栏由「聚合收件箱」切回「单号会话」时，按需懒加载当前选中账号的完整对话列表。 */
 watch(sidebarMode, (mode) => {
@@ -1116,13 +1296,14 @@ async function consumeResolveUsername() {
     accId = preferred.id
     selectedAccountId.value = accId
   }
+  const reqSeq = ++resolveSeq
   try {
     const res = await api.resolveAccountDialog(accId, uname)
-    if (selectedAccountId.value !== accId) return
+    if (isUnmounted || reqSeq !== resolveSeq || selectedAccountId.value !== accId) return
     await onDialogResolved(res.dialog)
     toast(`已打开与 ${res.dialog.title} 的私聊对话`, 'success')
   } catch (e: any) {
-    if (selectedAccountId.value !== accId) return
+    if (isUnmounted || reqSeq !== resolveSeq || selectedAccountId.value !== accId) return
     toast(e.message || `解析 @${uname} 发起对话失败`, 'error')
   }
 }
@@ -1157,7 +1338,15 @@ watch(timePreset, (val) => {
 })
 
 function onInboxKeydown(e: KeyboardEvent) {
-  if (e.defaultPrevented || store.confirmDialog || lightbox.value || forwardingMsg.value) return
+  if (
+    e.defaultPrevented ||
+    store.confirmDialog ||
+    lightbox.value ||
+    forwardingMsg.value ||
+    editingMsg.value
+  ) {
+    return
+  }
   if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
     if (sidebarRef.value?.stepDialog(e.key === 'ArrowDown' ? 1 : -1)) {
       e.preventDefault()
@@ -1195,10 +1384,15 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  isUnmounted = true
   window.removeEventListener('keydown', onInboxKeydown)
   if (pollTimer) {
     clearInterval(pollTimer)
     pollTimer = null
+  }
+  if (highlightTimer) {
+    clearTimeout(highlightTimer)
+    highlightTimer = null
   }
 })
 </script>
@@ -1328,7 +1522,7 @@ onBeforeUnmount(() => {
                   ? '!bg-[#dcf2e7] !text-[#0a6b48] dark:!bg-emerald-500/20 dark:!text-emerald-200'
                   : ''
               "
-              :disabled="crmSaving"
+              :disabled="isCrmNoteBusy"
               :title="
                 activeDialogNote?.assignee
                   ? `当前跟进客服：${activeDialogNote.assignee}（点击切换认领）`
@@ -1348,14 +1542,14 @@ onBeforeUnmount(() => {
               fit
               align="right"
               :menu-min-width="156"
-              :disabled="crmSaving"
+              :disabled="isCrmNoteBusy"
               title="将当前对话转派给其他团队客服跟进"
               @update:model-value="assignDialogToAgent"
             />
             <button
               class="btn btn-xs"
               :class="aiSummary ? '!bg-violet-100 !text-violet-700 dark:!bg-violet-500/20 dark:!text-violet-200' : ''"
-              :disabled="summarizingDialog || messages.length === 0"
+              :disabled="summarizingDialog || loadingMessages || messages.length === 0"
               title="使用大模型提炼本段聊天核心摘要、客户意向等级与建议下一步动作（支持一键写入 CRM）"
               @click="runAiSummary"
             >
@@ -1384,7 +1578,7 @@ onBeforeUnmount(() => {
               class="btn btn-xs"
               :class="
                 showFilterBar || hasActiveMsgFilter
-                  ? '!bg-[var(--accent)] !text-white'
+                  ? '!bg-[var(--accent)] !text-[var(--accent-ink)]'
                   : ''
               "
               @click="showFilterBar = !showFilterBar"
@@ -1418,8 +1612,10 @@ onBeforeUnmount(() => {
           :is-private-customer="isPrivateCustomerDialog"
           :show-crm-bar="showCrmBar"
           :ai-summary="aiSummary"
+          :external-note-saving="crmSaving"
           @note-saved="onCrmNoteSaved"
           @note-cleared="onCrmNoteCleared"
+          @note-saving="(v) => (crmPanelSaving = v)"
           @lead-updated="activeLead = $event"
           @blacklisted-changed="activeLeadBlacklisted = $event"
           @open-in-crm="openActiveLeadInCrm"
@@ -1522,7 +1718,7 @@ onBeforeUnmount(() => {
             class="h-full overflow-y-auto bg-[var(--chat-canvas)] px-4 py-4 sm:px-6"
             @scroll="onChatScroll"
           >
-          <div v-if="hasMore" class="mb-4 flex justify-center">
+          <div v-if="hasMore && !loadingMessages" class="mb-4 flex justify-center">
             <button
               class="btn btn-xs !bg-[var(--surface)]"
               :disabled="loadingOlder"
@@ -1590,7 +1786,7 @@ onBeforeUnmount(() => {
                     class="mb-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-[5px] text-[10.5px] font-bold"
                     :class="
                       entry.msg.sender_id === 777000
-                        ? 'bg-[#0b0c0e] text-white'
+                        ? 'bg-[#0b0c0e] text-white dark:bg-[#2a3142]'
                         : avatarTone(entry.msg.sender_id || entry.msg.id)
                     "
                     :title="entry.msg.sender_name"
@@ -1608,14 +1804,14 @@ onBeforeUnmount(() => {
                   <button
                     v-if="entry.msg.text && translateEnabled"
                     type="button"
-                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--accent)]"
-                    :disabled="translatingMsgId === entry.msg.id"
+                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--accent)] disabled:opacity-45"
+                    :disabled="translatingMsgIds.has(entry.msg.id) || deletingMsgId === entry.msg.id"
                     title="翻译该条消息"
                     @click="translateMessage(entry.msg)"
                   >
                     <Languages
                       class="h-3 w-3"
-                      :class="translatingMsgId === entry.msg.id ? 'animate-pulse text-[var(--accent)]' : ''"
+                      :class="translatingMsgIds.has(entry.msg.id) ? 'animate-pulse text-[var(--accent)]' : ''"
                     />
                   </button>
                   <button
@@ -1630,7 +1826,8 @@ onBeforeUnmount(() => {
                   <button
                     v-if="entry.msg.text && activeDialog.can_send"
                     type="button"
-                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--accent)]"
+                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--accent)] disabled:opacity-45"
+                    :disabled="deletingMsgId === entry.msg.id"
                     title="编辑已发消息"
                     @click="openEditOwnMessage(entry.msg)"
                   >
@@ -1638,7 +1835,8 @@ onBeforeUnmount(() => {
                   </button>
                   <button
                     type="button"
-                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--accent)]"
+                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--accent)] disabled:opacity-45"
+                    :disabled="deletingMsgId === entry.msg.id"
                     title="发送 Emoji 表态"
                     @click="reactPickerMsgId = reactPickerMsgId === entry.msg.id ? null : entry.msg.id"
                   >
@@ -1646,8 +1844,8 @@ onBeforeUnmount(() => {
                   </button>
                   <button
                     type="button"
-                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--accent)]"
-                    :disabled="pinningMsgId === entry.msg.id"
+                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--accent)] disabled:opacity-45"
+                    :disabled="pinningMsgIds.has(entry.msg.id) || deletingMsgId === entry.msg.id"
                     :title="entry.msg.pinned ? '取消置顶消息' : '静默置顶消息'"
                     @click="togglePinMessage(entry.msg)"
                   >
@@ -1656,7 +1854,8 @@ onBeforeUnmount(() => {
                   </button>
                   <button
                     type="button"
-                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--accent)]"
+                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--accent)] disabled:opacity-45"
+                    :disabled="deletingMsgId === entry.msg.id"
                     title="转发至其他对话"
                     @click="forwardingMsg = entry.msg"
                   >
@@ -1665,7 +1864,8 @@ onBeforeUnmount(() => {
                   <button
                     v-if="activeDialog.can_send"
                     type="button"
-                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)]"
+                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)] disabled:opacity-45"
+                    :disabled="deletingMsgId === entry.msg.id"
                     title="引用回复"
                     @click="replyTarget = entry.msg"
                   >
@@ -1673,7 +1873,8 @@ onBeforeUnmount(() => {
                   </button>
                   <button
                     type="button"
-                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-rose-500 hover:bg-rose-50 hover:text-rose-700 dark:text-rose-400 dark:hover:bg-rose-500/15 dark:hover:text-rose-300"
+                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-rose-500 hover:bg-rose-50 hover:text-rose-700 disabled:opacity-45 dark:text-rose-400 dark:hover:bg-rose-500/15 dark:hover:text-rose-300"
+                    :disabled="deletingMsgId !== null"
                     title="撤回 / 删除此消息"
                     @click="deleteOwnMessage(entry.msg)"
                   >
@@ -1873,7 +2074,7 @@ onBeforeUnmount(() => {
                       </span>
                       <button
                         type="button"
-                        class="rounded-[4px] bg-white/15 px-2 py-0.5 text-[11px] font-medium hover:bg-white/25"
+                        class="rounded-[4px] bg-white/15 px-2 py-0.5 text-[11px] font-medium hover:bg-white/25 dark:bg-black/10 dark:hover:bg-black/20"
                         @click="copyText(extractOtpCode(entry.msg)!)"
                       >
                         一键复制
@@ -1940,11 +2141,16 @@ onBeforeUnmount(() => {
                         v-for="em in QUICK_REACTIONS"
                         :key="em"
                         type="button"
-                        class="rounded px-1.5 py-0.5 text-[13px] transition hover:scale-110"
+                        class="rounded px-1.5 py-0.5 text-[13px] transition hover:scale-110 disabled:opacity-45"
+                        :disabled="reactingMsgIds.has(entry.msg.id) || deletingMsgId === entry.msg.id"
                         :class="
                           entry.msg.reactions?.some((r) => r.emoji === em && r.chosen)
-                            ? 'bg-white/30 ring-1 ring-white/50'
-                            : 'hover:bg-black/10'
+                            ? entry.msg.outgoing
+                              ? 'bg-white/30 ring-1 ring-white/50'
+                              : 'bg-[var(--accent-soft)] ring-1 ring-[var(--accent)]/40'
+                            : entry.msg.outgoing
+                              ? 'hover:bg-white/20'
+                              : 'hover:bg-[var(--surface-hover)]'
                         "
                         @click="reactToMessage(entry.msg, em)"
                       >
@@ -1960,7 +2166,8 @@ onBeforeUnmount(() => {
                         v-for="r in entry.msg.reactions"
                         :key="r.emoji"
                         type="button"
-                        class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] tabular-nums transition"
+                        class="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] tabular-nums transition disabled:opacity-45"
+                        :disabled="reactingMsgIds.has(entry.msg.id) || deletingMsgId === entry.msg.id"
                         :class="
                           entry.msg.outgoing
                             ? r.chosen
@@ -2004,8 +2211,8 @@ onBeforeUnmount(() => {
                   </button>
                   <button
                     type="button"
-                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--accent)]"
-                    :disabled="pinningMsgId === entry.msg.id"
+                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--accent)] disabled:opacity-45"
+                    :disabled="pinningMsgIds.has(entry.msg.id)"
                     :title="entry.msg.pinned ? '取消置顶消息' : '静默置顶消息'"
                     @click="togglePinMessage(entry.msg)"
                   >
@@ -2015,14 +2222,14 @@ onBeforeUnmount(() => {
                   <button
                     v-if="entry.msg.text && translateEnabled"
                     type="button"
-                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--accent)]"
-                    :disabled="translatingMsgId === entry.msg.id"
+                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--accent)] disabled:opacity-45"
+                    :disabled="translatingMsgIds.has(entry.msg.id)"
                     title="翻译该条消息"
                     @click="translateMessage(entry.msg)"
                   >
                     <Languages
                       class="h-3 w-3"
-                      :class="translatingMsgId === entry.msg.id ? 'animate-pulse text-[var(--accent)]' : ''"
+                      :class="translatingMsgIds.has(entry.msg.id) ? 'animate-pulse text-[var(--accent)]' : ''"
                     />
                   </button>
                   <button
@@ -2091,8 +2298,8 @@ onBeforeUnmount(() => {
           rows="4"
           class="textarea text-xs"
           placeholder="输入修改后的消息文本…（Ctrl/⌘ + Enter 快速保存）"
-          @keydown.ctrl.enter.prevent="submitEditOwnMessage"
-          @keydown.meta.enter.prevent="submitEditOwnMessage"
+          @keydown.ctrl.enter.prevent="(e) => { if (!e.isComposing) submitEditOwnMessage() }"
+          @keydown.meta.enter.prevent="(e) => { if (!e.isComposing) submitEditOwnMessage() }"
         ></textarea>
         <div class="flex items-center justify-between text-[11px] tabular-nums">
           <span class="text-[var(--muted)]">Ctrl/⌘ + Enter 确认修改</span>

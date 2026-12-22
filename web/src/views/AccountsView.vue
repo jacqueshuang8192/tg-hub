@@ -78,7 +78,7 @@ useEscapeKey(
     else if (showCleanDialogs.value && !startingClean.value) showCleanDialogs.value = false
     else if (showSpamAppeal.value && !startingAppeal.value) showSpamAppeal.value = false
     else if (showBatchTest.value && !batchTesting.value) showBatchTest.value = false
-    else if (restrictionAccount.value) restrictionAccount.value = null
+    else if (restrictionAccount.value) restrictionAccountId.value = null
     else if (connAccount.value && !savingConn.value && !connTesting.value) connAccount.value = null
     else if (remarkAccount.value && !savingRemark.value) remarkAccount.value = null
     else if (showBatchRemark.value && !batchRemarkBusy.value) showBatchRemark.value = false
@@ -206,15 +206,23 @@ const cleanMaxPerAccount = ref(100)
 const startingClean = ref(false)
 
 async function submitSpamAppeal() {
-  if (startingAppeal.value) return
+  if (startingAppeal.value || deletingAccounts.value) return
   const ids = Array.from(selectedIds.value)
-  if (ids.length === 0) return toast('请先勾选需要申诉的账号', 'error')
+  if (ids.length === 0) {
+    showSpamAppeal.value = false
+    return toast('请先勾选需要申诉的账号', 'error')
+  }
+  const rawIv = appealInterval.value as number | string
+  const parsedIv = rawIv === '' || rawIv === null || rawIv === undefined ? NaN : Number(rawIv)
+  if (!Number.isFinite(parsedIv) || !Number.isInteger(parsedIv) || parsedIv < 1 || parsedIv > 300) {
+    return toast('账号间切换间隔需为 1–300 之间的整数（秒）', 'error')
+  }
   startingAppeal.value = true
   try {
     const task = await api.startSpamAppealTask({
       account_ids: ids,
       appeal_text: appealText.value.trim() || undefined,
-      interval: Math.max(1, Math.min(300, Math.floor(Number(appealInterval.value) || 5))),
+      interval: parsedIv,
     })
     showSpamAppeal.value = false
     toast(`已启动 @SpamBot 批量自动申诉任务（${ids.length} 个账号）`, 'success')
@@ -227,10 +235,19 @@ async function submitSpamAppeal() {
 }
 
 async function submitCleanDialogs() {
-  if (startingClean.value) return
+  if (startingClean.value || deletingAccounts.value) return
   const ids = Array.from(selectedIds.value)
-  if (ids.length === 0) return toast('请先勾选需要清理会话的账号', 'error')
-  const cleanLimit = Math.max(1, Math.min(500, Math.floor(Number(cleanMaxPerAccount.value) || 100)))
+  if (ids.length === 0) {
+    showCleanDialogs.value = false
+    return toast('请先勾选需要清理会话的账号', 'error')
+  }
+  const rawLimit = cleanMaxPerAccount.value as number | string
+  const parsedLimit =
+    rawLimit === '' || rawLimit === null || rawLimit === undefined ? NaN : Number(rawLimit)
+  if (!Number.isFinite(parsedLimit) || !Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 500) {
+    return toast('单账号最多清理会话数需为 1–500 之间的整数', 'error')
+  }
+  const cleanLimit = parsedLimit
   const scopeLabel =
     cleanScope.value === 'deleted_users'
       ? '已注销账号 (Deleted Account)'
@@ -245,7 +262,7 @@ async function submitCleanDialogs() {
       confirmText: '开始清理',
       danger: cleanScope.value === 'private_all',
     })
-    if (!ok) return
+    if (!ok || deletingAccounts.value) return
     const task = await api.startCleanDialogsTask({
       account_ids: ids,
       scope: cleanScope.value,
@@ -340,9 +357,23 @@ const connDraft = ref<AccountConnection>({
 })
 const connTesting = ref(false)
 const connTestResult = ref<ProxyTestResult | null>(null)
+let connTestSeq = 0
 
-// Restriction raw modal
-const restrictionAccount = ref<AccountRecord | null>(null)
+watch(
+  connDraft,
+  () => {
+    connTestSeq += 1
+    connTestResult.value = null
+  },
+  { deep: true },
+)
+
+// Restriction raw modal (按 ID 实时映射 store.accounts，SSE 更新自动同步且删除时自动关闭)
+const restrictionAccountId = ref<string | null>(null)
+const restrictionAccount = computed<AccountRecord | null>(() => {
+  if (!restrictionAccountId.value) return null
+  return store.accounts.find((a) => a.id === restrictionAccountId.value) || null
+})
 
 // Joined groups & Mute/Archive modal
 const joinedAccount = ref<AccountRecord | null>(null)
@@ -452,15 +483,61 @@ watch(totalPages, (tp) => {
 watch(
   () => store.accounts,
   (list) => {
-    if (selectedIds.value.size === 0) return
     const valid = new Set(list.map((a) => a.id))
-    let changed = false
-    const next = new Set<string>()
-    for (const id of selectedIds.value) {
-      if (valid.has(id)) next.add(id)
-      else changed = true
+    if (selectedIds.value.size > 0) {
+      let changed = false
+      const next = new Set<string>()
+      for (const id of selectedIds.value) {
+        if (valid.has(id)) next.add(id)
+        else changed = true
+      }
+      if (changed) selectedIds.value = next
     }
-    if (changed) selectedIds.value = next
+    if (remarkAccount.value && !valid.has(remarkAccount.value.id)) remarkAccount.value = null
+    if (connAccount.value && !valid.has(connAccount.value.id)) connAccount.value = null
+    if (restrictionAccountId.value && !valid.has(restrictionAccountId.value)) {
+      restrictionAccountId.value = null
+    }
+    if (joinedAccount.value && !valid.has(joinedAccount.value.id)) joinedAccount.value = null
+    if (securityAccount.value && !valid.has(securityAccount.value.id)) securityAccount.value = null
+    if (tagTargetAccount.value && !valid.has(tagTargetAccount.value.id)) {
+      tagTargetAccount.value = null
+      showTagModal.value = false
+    }
+    // 校验已激活的代理筛选是否仍然存在匹配账号
+    if (proxyHostFilter.value && list.length > 0) {
+      const stillMatches = proxyHostFilter.value.endsWith(' (全局)')
+        ? list.some((a) => a.connection.mode === 'global')
+        : proxyDensityMap.value.has(proxyHostFilter.value)
+      if (!stillMatches) {
+        proxyHostFilter.value = ''
+        page.value = 1
+      }
+    }
+  },
+)
+
+watch(allTagsWithCounts, (tags) => {
+  if (!tagFilter.value) return
+  if (tagFilter.value === '__untagged__') {
+    if (tags.length === 0) {
+      tagFilter.value = ''
+      page.value = 1
+    }
+    return
+  }
+  if (!tags.some((item) => item.tag === tagFilter.value)) {
+    tagFilter.value = ''
+    page.value = 1
+  }
+})
+
+watch(
+  () => filtered.value.length,
+  (len) => {
+    if (len === 0 && store.role !== 'admin') {
+      showExportMenu.value = false
+    }
   },
 )
 const pageAccounts = computed(() => {
@@ -528,7 +605,7 @@ async function copySelectedPhones() {
 }
 
 async function exportZip() {
-  if (exporting.value) return
+  if (exporting.value || exportingString.value || deletingAccounts.value) return
   exporting.value = true
   try {
     const ids = Array.from(selectedIds.value)
@@ -542,20 +619,28 @@ async function exportZip() {
 }
 
 function openBatchProxy() {
+  if (deletingAccounts.value) return
   if (selectedIds.value.size === 0) return toast('请先勾选需要配置代理的账号', 'error')
   showBatchProxy.value = true
 }
 
 function openBatchRemark() {
+  if (deletingAccounts.value) return
   if (selectedIds.value.size === 0) return toast('请先勾选需要修改备注的账号', 'error')
   batchRemarkDraft.value = ''
   showBatchRemark.value = true
 }
 
 async function submitBatchRemark() {
-  if (batchRemarkBusy.value) return
+  if (batchRemarkBusy.value || deletingAccounts.value) return
   const ids = Array.from(selectedIds.value)
-  if (ids.length === 0) return
+  if (ids.length === 0) {
+    showBatchRemark.value = false
+    return toast('当前已勾选账号已清空，请重新勾选', 'info')
+  }
+  if (Array.from(batchRemarkDraft.value.trim()).length > 100) {
+    return toast('账号备注不能超过 100 个字符', 'error')
+  }
   batchRemarkBusy.value = true
   try {
     const res = await api.batchUpdateRemark(ids, batchRemarkDraft.value)
@@ -569,7 +654,7 @@ async function submitBatchRemark() {
 }
 
 async function exportStringSessions() {
-  if (exportingString.value) return
+  if (exportingString.value || exporting.value || deletingAccounts.value) return
   exportingString.value = true
   try {
     const ids = Array.from(selectedIds.value)
@@ -610,7 +695,7 @@ function openImportModal() {
 }
 
 async function runBatchProxyTest() {
-  if (batchTesting.value) return
+  if (batchTesting.value || deletingAccounts.value || batchRefreshingGroups.value) return
   const ids = Array.from(selectedIds.value)
   showBatchTest.value = true
   batchTesting.value = true
@@ -618,6 +703,7 @@ async function runBatchProxyTest() {
   try {
     batchTestData.value = await api.batchTestProxy(ids)
   } catch (e: any) {
+    showBatchTest.value = false
     toast(e.message || '批量代理测速失败', 'error')
   } finally {
     batchTesting.value = false
@@ -625,7 +711,7 @@ async function runBatchProxyTest() {
 }
 
 async function runBatchRefreshGroups() {
-  if (batchRefreshingGroups.value) return
+  if (batchRefreshingGroups.value || deletingAccounts.value || batchTesting.value) return
   const ids = Array.from(selectedIds.value)
   const targetCount = ids.length > 0 ? ids.length : store.accounts.length
   if (targetCount === 0) return toast('当前没有可刷新群组的账号', 'info')
@@ -669,7 +755,7 @@ function openPhoneLogin() {
 }
 
 async function startLoginCheck() {
-  if (startingCheck.value) return
+  if (startingCheck.value || deletingAccounts.value || batchRefreshingGroups.value) return
   const ids = Array.from(selectedIds.value)
   if (ids.length === 0) return toast('请先勾选账号', 'error')
   startingCheck.value = true
@@ -685,7 +771,7 @@ async function startLoginCheck() {
 }
 
 async function startRestrictionCheck() {
-  if (startingCheck.value) return
+  if (startingCheck.value || deletingAccounts.value || batchRefreshingGroups.value) return
   const ids = Array.from(selectedIds.value)
   if (ids.length === 0) return toast('请先勾选账号', 'error')
   startingCheck.value = true
@@ -695,7 +781,7 @@ async function startRestrictionCheck() {
       message: `将使用已选的 ${ids.length} 个账号（并发 ${checkConcurrency.value} 号），分别向官方 @SpamBot 发送 /start 并解析回复原文。\n\n不会联系任何陌生人，也不会自动提交申诉。`,
       confirmText: '开始检测',
     })
-    if (!ok) return
+    if (!ok || deletingAccounts.value) return
     const task = await api.checkRestrictions(ids, undefined, checkConcurrency.value)
     toast(`已启动双向检测（${ids.length} 个账号 · 并发 ${checkConcurrency.value}）`, 'success')
     store.detailTaskId = task.id
@@ -711,9 +797,10 @@ const invalidZombieAccounts = computed(() =>
 )
 
 async function cleanupInvalidZombies() {
-  if (deletingAccounts.value) return
+  if (deletingAccounts.value || batchRefreshingGroups.value) return
   const zombies = invalidZombieAccounts.value
   if (zombies.length === 0) return toast('当前没有登录失效的僵尸号', 'info')
+  const snapshotIds = new Set(zombies.map((a) => a.id))
   deletingAccounts.value = true
   try {
     const ok = await askConfirm({
@@ -723,12 +810,18 @@ async function cleanupInvalidZombies() {
       danger: true,
     })
     if (!ok) return
-    const ids = zombies.map((a) => a.id)
-    await api.deleteAccounts(ids, true)
+    // 确认后仅删除仍处于「登录失效」且属于原确认快照的账号，避免误删确认期间已恢复的账号
+    const ids = invalidZombieAccounts.value
+      .filter((a) => snapshotIds.has(a.id))
+      .map((a) => a.id)
+    if (ids.length === 0) {
+      return toast('确认期间原失效账号已变更，本次未执行删除', 'info')
+    }
+    const res = await api.deleteAccounts(ids, true)
     const next = new Set(selectedIds.value)
     for (const id of ids) next.delete(id)
     selectedIds.value = next
-    toast(`已清理 ${ids.length} 个登录失效僵尸号`, 'success')
+    toast(`已清理 ${res.deleted} 个登录失效僵尸号`, 'success')
   } catch (e: any) {
     toast(e.message || '清理失效号失败', 'error')
   } finally {
@@ -737,7 +830,7 @@ async function cleanupInvalidZombies() {
 }
 
 async function removeSelected() {
-  if (deletingAccounts.value) return
+  if (deletingAccounts.value || batchRefreshingGroups.value) return
   const ids = Array.from(selectedIds.value)
   if (ids.length === 0) return toast('请先勾选账号', 'error')
   deletingAccounts.value = true
@@ -749,9 +842,11 @@ async function removeSelected() {
       danger: true,
     })
     if (!ok) return
-    await api.deleteAccounts(ids, true)
-    selectedIds.value = new Set()
-    toast(`已移除 ${ids.length} 个账号`, 'success')
+    const res = await api.deleteAccounts(ids, true)
+    const next = new Set(selectedIds.value)
+    for (const id of ids) next.delete(id)
+    selectedIds.value = next
+    toast(`已移除 ${res.deleted} 个账号`, 'success')
   } catch (e: any) {
     toast(e.message, 'error')
   } finally {
@@ -760,12 +855,16 @@ async function removeSelected() {
 }
 
 function openRemark(a: AccountRecord) {
+  if (deletingAccounts.value) return
   remarkAccount.value = a
   remarkDraft.value = a.remark || ''
 }
 
 async function saveRemark() {
   if (!remarkAccount.value || savingRemark.value) return
+  if (Array.from(remarkDraft.value.trim()).length > 100) {
+    return toast('账号备注不能超过 100 个字符', 'error')
+  }
   savingRemark.value = true
   try {
     await api.updateRemark(remarkAccount.value.id, remarkDraft.value)
@@ -779,6 +878,7 @@ async function saveRemark() {
 }
 
 function openConnection(a: AccountRecord) {
+  if (deletingAccounts.value) return
   connAccount.value = a
   connDraft.value = { ...a.connection }
   connTestResult.value = null
@@ -787,10 +887,17 @@ function openConnection(a: AccountRecord) {
 function sanitizeConnDraft(): { ok: true; payload: AccountConnection } | { ok: false; error: string } {
   const addr = String(connDraft.value.addr || '').trim()
   const rawPort = Number(connDraft.value.port)
+  const username = String(connDraft.value.username || '').trim()
+  const password = String(connDraft.value.password || '')
   if (connDraft.value.mode === 'proxy') {
     if (!addr) return { ok: false, error: '请填写代理服务器 IP 或域名' }
+    if (addr.length > 255) return { ok: false, error: '代理地址长度不能超过 255 字节' }
     if (!Number.isInteger(rawPort) || rawPort < 1 || rawPort > 65535) {
       return { ok: false, error: '代理端口需为 1–65535 之间的整数' }
+    }
+    const maxCred = connDraft.value.proxy_type === 'socks5' ? 255 : 512
+    if (username.length > maxCred || password.length > maxCred) {
+      return { ok: false, error: `代理认证用户名或密码长度不能超过 ${maxCred} 字节` }
     }
   }
   const safePort = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 1080
@@ -800,8 +907,8 @@ function sanitizeConnDraft(): { ok: true; payload: AccountConnection } | { ok: f
       ...connDraft.value,
       addr,
       port: safePort,
-      username: String(connDraft.value.username || '').trim(),
-      password: String(connDraft.value.password || ''),
+      username,
+      password,
     },
   }
 }
@@ -811,6 +918,7 @@ async function testAccountConn() {
   const checked = sanitizeConnDraft()
   if (!checked.ok) return toast(checked.error, 'error')
   const reqAccId = connAccount.value.id
+  const reqSeq = ++connTestSeq
   connTesting.value = true
   connTestResult.value = null
   try {
@@ -822,10 +930,10 @@ async function testAccountConn() {
       username: checked.payload.username,
       password: checked.payload.password,
     })
-    if (connAccount.value?.id !== reqAccId) return
+    if (reqSeq !== connTestSeq || connAccount.value?.id !== reqAccId) return
     connTestResult.value = res
   } catch (e: any) {
-    if (connAccount.value?.id !== reqAccId) return
+    if (reqSeq !== connTestSeq || connAccount.value?.id !== reqAccId) return
     connTestResult.value = {
       ok: false,
       latency_ms: 0,
@@ -833,7 +941,9 @@ async function testAccountConn() {
       message: e.message || '测速失败',
     }
   } finally {
-    connTesting.value = false
+    if (reqSeq === connTestSeq) {
+      connTesting.value = false
+    }
   }
 }
 
@@ -898,7 +1008,7 @@ function openJoinedGroups(a: AccountRecord) {
           <button
             v-if="store.accounts.length > 0"
             class="btn"
-            :disabled="batchTesting"
+            :disabled="batchTesting || deletingAccounts || batchRefreshingGroups"
             title="一键并发测试全部账号的代理延迟与连通性"
             @click="runBatchProxyTest"
           >
@@ -908,7 +1018,7 @@ function openJoinedGroups(a: AccountRecord) {
           <button
             v-if="store.accounts.length > 0"
             class="btn"
-            :disabled="batchRefreshingGroups"
+            :disabled="batchRefreshingGroups || deletingAccounts || batchTesting"
             title="并发拉取账号已加入群组列表并写入本地缓存，便于群发选群与死群治理"
             @click="runBatchRefreshGroups"
           >
@@ -917,11 +1027,11 @@ function openJoinedGroups(a: AccountRecord) {
           </button>
 
           <!-- 收纳导出菜单（ZIP / StringSession / 清单 CSV） -->
-          <div v-if="store.accounts.length > 0" class="relative">
+          <div v-if="store.accounts.length > 0 && (store.role === 'admin' || filtered.length > 0)" class="relative">
             <button
               type="button"
               class="btn"
-              :disabled="exporting || exportingString"
+              :disabled="exporting || exportingString || deletingAccounts"
               @click.stop="showExportMenu = !showExportMenu"
             >
               <Download class="h-3.5 w-3.5" />
@@ -940,8 +1050,8 @@ function openJoinedGroups(a: AccountRecord) {
               <button
                 v-if="store.role === 'admin'"
                 type="button"
-                class="flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2.5 py-2 text-left text-[var(--ink)] transition-colors hover:bg-[var(--surface-alt)]"
-                :disabled="exporting"
+                class="flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2.5 py-2 text-left text-[var(--ink)] transition-colors hover:bg-[var(--surface-alt)] disabled:opacity-45"
+                :disabled="exporting || exportingString || deletingAccounts"
                 @click="showExportMenu = false; exportZip()"
               >
                 <Download class="h-3.5 w-3.5 text-[var(--accent)]" />
@@ -950,8 +1060,8 @@ function openJoinedGroups(a: AccountRecord) {
               <button
                 v-if="store.role === 'admin'"
                 type="button"
-                class="flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2.5 py-2 text-left text-[var(--ink)] transition-colors hover:bg-[var(--surface-alt)]"
-                :disabled="exportingString"
+                class="flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2.5 py-2 text-left text-[var(--ink)] transition-colors hover:bg-[var(--surface-alt)] disabled:opacity-45"
+                :disabled="exporting || exportingString || deletingAccounts"
                 @click="showExportMenu = false; exportStringSessions()"
               >
                 <KeyRound class="h-3.5 w-3.5 text-[var(--muted)]" />
@@ -1006,16 +1116,17 @@ function openJoinedGroups(a: AccountRecord) {
             tabular
             title="登录检测与双向检测并发账号数"
           />
-          <button class="btn btn-xs !bg-[var(--surface)]" :disabled="startingCheck" @click="startLoginCheck">
+          <button class="btn btn-xs !bg-[var(--surface)]" :disabled="startingCheck || deletingAccounts || batchRefreshingGroups" @click="startLoginCheck">
             <RefreshCw class="h-3 w-3" />
             检测登录
           </button>
-          <button class="btn btn-xs !bg-[var(--surface)]" :disabled="startingCheck" @click="startRestrictionCheck">
+          <button class="btn btn-xs !bg-[var(--surface)]" :disabled="startingCheck || deletingAccounts || batchRefreshingGroups" @click="startRestrictionCheck">
             <ShieldCheck class="h-3 w-3" />
             检测双向
           </button>
           <button
             class="btn btn-xs !bg-[var(--surface)]"
+            :disabled="deletingAccounts"
             title="针对双向受限账号批量向 @SpamBot 提交多步自动申诉解封"
             @click="showSpamAppeal = true"
           >
@@ -1024,6 +1135,7 @@ function openJoinedGroups(a: AccountRecord) {
           </button>
           <button
             class="btn btn-xs !bg-[var(--surface)]"
+            :disabled="deletingAccounts"
             title="批量清理已注销死号、旧机器人或历史私聊会话"
             @click="showCleanDialogs = true"
           >
@@ -1031,28 +1143,29 @@ function openJoinedGroups(a: AccountRecord) {
             清理会话
           </button>
           <span class="mx-0.5 hidden h-4 w-px bg-[var(--line)] sm:inline-block"></span>
-          <button class="btn btn-xs !bg-[var(--surface)]" @click="openBatchProxy">
+          <button class="btn btn-xs !bg-[var(--surface)]" :disabled="deletingAccounts" @click="openBatchProxy">
             <Globe class="h-3 w-3" />
             批量代理
           </button>
-          <button class="btn btn-xs !bg-[var(--surface)]" @click="openBatchTags">
+          <button class="btn btn-xs !bg-[var(--surface)]" :disabled="deletingAccounts" @click="openBatchTags">
             <Tag class="h-3 w-3" />
             批量标签
           </button>
-          <button class="btn btn-xs !bg-[var(--surface)]" @click="openBatchRemark">
+          <button class="btn btn-xs !bg-[var(--surface)]" :disabled="deletingAccounts" @click="openBatchRemark">
             <Pencil class="h-3 w-3" />
             批量备注
           </button>
           <button
             v-if="store.role === 'admin'"
             class="btn btn-xs !bg-[var(--surface)]"
+            :disabled="deletingAccounts"
             title="批量应用隐私保护、踢出其他设备或统一设 2FA"
             @click="showBatchSecurity = true"
           >
             <ShieldCheck class="h-3 w-3 text-[var(--accent)]" />
             安全加固
           </button>
-          <button class="btn btn-danger btn-xs" :disabled="deletingAccounts" @click="removeSelected">
+          <button class="btn btn-danger btn-xs" :disabled="deletingAccounts || batchRefreshingGroups" @click="removeSelected">
             <Trash2 class="h-3 w-3" />
             移除勾选
           </button>
@@ -1120,7 +1233,7 @@ function openJoinedGroups(a: AccountRecord) {
           <button
             v-if="invalidZombieAccounts.length > 0"
             class="btn btn-danger btn-xs"
-            :disabled="deletingAccounts"
+            :disabled="deletingAccounts || batchRefreshingGroups"
             title="一键移除全部状态为「登录失效」的僵尸账号及 session 文件"
             @click="cleanupInvalidZombies"
           >
@@ -1142,7 +1255,9 @@ function openJoinedGroups(a: AccountRecord) {
         class="flex flex-wrap items-center gap-2 rounded-[6px] border border-amber-300/70 bg-amber-50/75 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200"
       >
         <ShieldAlert class="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
-        <span class="font-medium">同代理 IP 过密告警（≥5 号共用易连坐）：</span>
+        <span class="font-medium">
+          {{ crowdedProxies.length > 0 ? '同代理 IP 过密告警（≥5 号共用易连坐）：' : '当前代理出口筛选：' }}
+        </span>
         <button
           v-for="[ep, cnt] in crowdedProxies.slice(0, 5)"
           :key="ep"
@@ -1162,6 +1277,12 @@ function openJoinedGroups(a: AccountRecord) {
         >
           {{ ep }} (×{{ cnt }})
         </button>
+        <span
+          v-if="proxyHostFilter && !crowdedProxies.slice(0, 5).some(([ep]) => ep === proxyHostFilter)"
+          class="mono rounded bg-amber-600 px-1.5 py-0.5 text-[11px] text-white"
+        >
+          {{ proxyHostFilter }}
+        </span>
         <button
           v-if="proxyHostFilter"
           type="button"
@@ -1282,7 +1403,7 @@ function openJoinedGroups(a: AccountRecord) {
             <thead>
               <tr>
                 <th class="w-11">
-                  <input type="checkbox" :checked="allPageChecked" @change="togglePageAll" />
+                  <input type="checkbox" :checked="allPageChecked" :disabled="deletingAccounts" @change="togglePageAll" />
                 </th>
                 <th>手机号 / 备注</th>
                 <th>资料信息</th>
@@ -1310,7 +1431,7 @@ function openJoinedGroups(a: AccountRecord) {
               </tr>
               <tr v-for="a in pageAccounts" :key="a.id">
                 <td>
-                  <input type="checkbox" :checked="selectedIds.has(a.id)" @change="toggleSelect(a.id)" />
+                  <input type="checkbox" :checked="selectedIds.has(a.id)" :disabled="deletingAccounts" @change="toggleSelect(a.id)" />
                 </td>
                 <td>
                   <div class="flex items-center gap-1.5">
@@ -1397,7 +1518,7 @@ function openJoinedGroups(a: AccountRecord) {
                       class="badge cursor-pointer transition hover:opacity-80"
                       :class="statusBadgeClass(a.restriction_status)"
                       title="点击查看 @SpamBot 回复原文"
-                      @click="restrictionAccount = a"
+                      @click="restrictionAccountId = a.id"
                     >
                       {{ a.restriction_status }}
                     </button>
@@ -1432,25 +1553,26 @@ function openJoinedGroups(a: AccountRecord) {
                 </td>
                 <td class="whitespace-nowrap text-right">
                   <div class="inline-flex items-center gap-1">
-                    <button class="btn btn-xs" title="查看此账号的历史消息与回复" @click="emit('open-history', a.id)">
+                    <button class="btn btn-xs" :disabled="deletingAccounts" title="查看此账号的历史消息与回复" @click="emit('open-history', a.id)">
                       <MessageSquare class="h-3 w-3" />
                       消息
                     </button>
-                    <button class="btn btn-xs" @click="openJoinedGroups(a)">
+                    <button class="btn btn-xs" :disabled="deletingAccounts" @click="openJoinedGroups(a)">
                       <FolderOpen class="h-3 w-3" />
                       群组
                     </button>
                     <button
                       v-if="store.role === 'admin'"
                       class="btn btn-xs"
+                      :disabled="deletingAccounts"
                       title="查看活跃登录设备与 2FA 两步验证（仅超级管理员）"
                       @click="openSecurityModal(a)"
                     >
                       <KeyRound class="h-3 w-3" />
                       安全
                     </button>
-                    <button class="btn btn-xs" @click="openConnection(a)">代理</button>
-                    <button class="btn btn-xs" @click="openRemark(a)">备注</button>
+                    <button class="btn btn-xs" :disabled="deletingAccounts" @click="openConnection(a)">代理</button>
+                    <button class="btn btn-xs" :disabled="deletingAccounts" @click="openRemark(a)">备注</button>
                   </div>
                 </td>
               </tr>
@@ -1518,13 +1640,15 @@ function openJoinedGroups(a: AccountRecord) {
         <h3 class="text-[15px] font-semibold text-[var(--ink)]">批量修改备注（已选 {{ selectedIds.size }} 个账号）</h3>
         <input
           v-model="batchRemarkDraft"
+          maxlength="100"
+          :disabled="batchRemarkBusy"
           class="input mt-3.5"
           placeholder="留空可批量清空备注（最多 100 字）"
           @keyup.enter="(e) => { if (!e.isComposing) submitBatchRemark() }"
         />
         <div class="mt-5 flex justify-end gap-2">
           <button class="btn" :disabled="batchRemarkBusy" @click="showBatchRemark = false">取消</button>
-          <button class="btn btn-primary" :disabled="batchRemarkBusy" @click="submitBatchRemark">
+          <button class="btn btn-primary" :disabled="batchRemarkBusy || selectedIds.size === 0" @click="submitBatchRemark">
             {{ batchRemarkBusy ? '保存中…' : '保存备注' }}
           </button>
         </div>
@@ -1535,7 +1659,7 @@ function openJoinedGroups(a: AccountRecord) {
     <div v-if="remarkAccount" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="!savingRemark && (remarkAccount = null)">
       <div class="modal-panel w-full max-w-md p-6">
         <h3 class="text-[15px] font-semibold text-[var(--ink)]">修改备注 · <span class="mono">{{ remarkAccount.phone }}</span></h3>
-        <input v-model="remarkDraft" class="input mt-3.5" placeholder="留空可清除备注（最多 100 字）" @keyup.enter="(e) => { if (!e.isComposing) saveRemark() }" />
+        <input v-model="remarkDraft" maxlength="100" :disabled="savingRemark" class="input mt-3.5" placeholder="留空可清除备注（最多 100 字）" @keyup.enter="(e) => { if (!e.isComposing) saveRemark() }" />
         <div class="mt-5 flex justify-end gap-2">
           <button class="btn" :disabled="savingRemark" @click="remarkAccount = null">取消</button>
           <button class="btn btn-primary" :disabled="savingRemark" @click="saveRemark">
@@ -1559,7 +1683,8 @@ function openJoinedGroups(a: AccountRecord) {
               ]"
               :key="opt.k"
               type="button"
-              class="segmented-btn flex-1"
+              :disabled="connTesting || savingConn"
+              class="segmented-btn flex-1 disabled:opacity-50"
               :class="connDraft.mode === opt.k ? 'segmented-btn-active' : ''"
               @click="connDraft.mode = opt.k as any"
             >
@@ -1570,17 +1695,18 @@ function openJoinedGroups(a: AccountRecord) {
             <div class="grid grid-cols-2 gap-2.5">
               <AppSelect
                 v-model="connDraft.proxy_type"
+                :disabled="connTesting || savingConn"
                 :options="[
                   { value: 'socks5', label: 'SOCKS5' },
                   { value: 'http', label: 'HTTP CONNECT' },
                 ]"
               />
-              <input v-model.number="connDraft.port" type="number" class="input tabular-nums" placeholder="端口" />
+              <input v-model.number="connDraft.port" type="number" min="1" max="65535" :disabled="connTesting || savingConn" class="input tabular-nums" placeholder="端口" />
             </div>
-            <input v-model="connDraft.addr" class="input mono" placeholder="代理 IP 或域名，如 127.0.0.1" />
+            <input v-model="connDraft.addr" maxlength="255" :disabled="connTesting || savingConn" class="input mono" placeholder="代理 IP 或域名，如 127.0.0.1" />
             <div class="grid grid-cols-2 gap-2.5">
-              <input v-model="connDraft.username" class="input" placeholder="用户名（可选）" />
-              <input v-model="connDraft.password" type="password" class="input" placeholder="密码（可选）" />
+              <input v-model="connDraft.username" :maxlength="connDraft.proxy_type === 'socks5' ? 255 : 512" :disabled="connTesting || savingConn" class="input" placeholder="用户名（可选）" />
+              <input v-model="connDraft.password" type="password" :maxlength="connDraft.proxy_type === 'socks5' ? 255 : 512" :disabled="connTesting || savingConn" class="input" placeholder="密码（可选）" />
             </div>
           </template>
           <div
@@ -1618,7 +1744,7 @@ function openJoinedGroups(a: AccountRecord) {
     </div>
 
     <!-- SpamBot Reply Modal -->
-    <div v-if="restrictionAccount" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="restrictionAccount = null">
+    <div v-if="restrictionAccount" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="restrictionAccountId = null">
       <div class="modal-panel w-full max-w-lg p-6">
         <div class="flex items-center justify-between gap-2">
           <h3 class="text-[15px] font-semibold text-[var(--ink)]">双向检测详情 · <span class="mono">{{ restrictionAccount.phone }}</span></h3>
@@ -1639,7 +1765,7 @@ function openJoinedGroups(a: AccountRecord) {
           {{ restrictionAccount.restriction_raw || '（无回复原文）' }}
         </div>
         <div class="mt-5 flex justify-end">
-          <button class="btn" @click="restrictionAccount = null">关闭</button>
+          <button class="btn" @click="restrictionAccountId = null">关闭</button>
         </div>
       </div>
     </div>
@@ -1741,15 +1867,15 @@ function openJoinedGroups(a: AccountRecord) {
         </p>
         <div>
           <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">英文申诉理由正文</label>
-          <textarea v-model="appealText" rows="4" class="textarea text-xs"></textarea>
+          <textarea v-model="appealText" maxlength="600" :disabled="startingAppeal" rows="4" class="textarea text-xs"></textarea>
         </div>
         <div>
           <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">账号间切换间隔（秒）</label>
-          <input v-model.number="appealInterval" type="number" min="1" max="300" class="input !w-28 tabular-nums text-xs" />
+          <input v-model.number="appealInterval" :disabled="startingAppeal" type="number" min="1" max="300" class="input !w-28 tabular-nums text-xs" />
         </div>
         <div class="flex justify-end gap-2 pt-1">
           <button class="btn" :disabled="startingAppeal" @click="showSpamAppeal = false">取消</button>
-          <button class="btn btn-primary" :disabled="startingAppeal" @click="submitSpamAppeal">
+          <button class="btn btn-primary" :disabled="startingAppeal || selectedIds.size === 0" @click="submitSpamAppeal">
             <LifeBuoy class="h-3.5 w-3.5" />
             {{ startingAppeal ? '启动中…' : '立即发起批量申诉' }}
           </button>
@@ -1779,6 +1905,7 @@ function openJoinedGroups(a: AccountRecord) {
           <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">清理范围</label>
           <AppSelect
             v-model="cleanScope"
+            :disabled="startingClean"
             :options="[
               { value: 'deleted_users', label: '仅清理已注销账号（Deleted Account）' },
               { value: 'bots_only', label: '仅清理机器人会话（保留 @SpamBot）' },
@@ -1788,15 +1915,15 @@ function openJoinedGroups(a: AccountRecord) {
         </div>
         <div>
           <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">单账号最多清理会话数（1–500）</label>
-          <input v-model.number="cleanMaxPerAccount" type="number" min="1" max="500" class="input !w-32 tabular-nums text-xs" />
+          <input v-model.number="cleanMaxPerAccount" :disabled="startingClean" type="number" min="1" max="500" class="input !w-32 tabular-nums text-xs" />
         </div>
         <label class="flex cursor-pointer items-center gap-2 text-xs text-[var(--ink-secondary)]">
-          <input v-model="cleanRevoke" type="checkbox" />
+          <input v-model="cleanRevoke" :disabled="startingClean" type="checkbox" />
           <span>同时为对方删除聊天记录（Revoke，双边撤回）</span>
         </label>
         <div class="flex justify-end gap-2 pt-1">
           <button class="btn" :disabled="startingClean" @click="showCleanDialogs = false">取消</button>
-          <button class="btn btn-primary" :disabled="startingClean" @click="submitCleanDialogs">
+          <button class="btn btn-primary" :disabled="startingClean || selectedIds.size === 0" @click="submitCleanDialogs">
             <Eraser class="h-3.5 w-3.5" />
             {{ startingClean ? '启动中…' : '开始清理会话' }}
           </button>

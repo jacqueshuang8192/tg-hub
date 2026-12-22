@@ -65,6 +65,13 @@ watch(
   },
 )
 
+watch(activeTab, (tab) => {
+  if (tab !== 'rules') {
+    rulesMenuOpen.value = false
+    showGroupPicker.value = false
+  }
+})
+
 // 规则编辑器状态
 const editingId = ref<string | null>(null)
 const ruleName = ref('')
@@ -95,7 +102,7 @@ const savingRule = ref(false)
 /** 自动回复正文 UTF-16 实时计长：附带配图/文件时 Telegram 配文上限 1024，纯文本上限 4096。 */
 const ruleHasAttachment = computed(() => Boolean(ruleImagePath.value || ruleFilePath.value))
 const ruleReplyUtf16Limit = computed(() => (ruleHasAttachment.value ? 1024 : 4096))
-const ruleReplyUtf16Len = computed(() => ruleReplyText.value.length)
+const ruleReplyUtf16Len = computed(() => ruleReplyText.value.trim().length)
 const ruleReplyCounterClass = computed(() => {
   if (ruleReplyUtf16Len.value > ruleReplyUtf16Limit.value) {
     return 'font-semibold text-rose-600 dark:text-rose-400'
@@ -106,14 +113,21 @@ const ruleReplyCounterClass = computed(() => {
   return 'text-[var(--muted)]'
 })
 
-const agentAssignOptions = computed(() => [
-  { value: '', label: '不自动派单' },
-  { value: '__round_robin__', label: '均衡轮询派单 (Round-Robin)' },
-  ...inboxAgents.value.map((a) => ({
-    value: a.username,
-    label: `指定坐席 · @${a.username} (${a.role_label}${a.allowed_tags?.length ? ` · #${a.allowed_tags.join(' #')}` : ''})`,
-  })),
-])
+const agentAssignOptions = computed(() => {
+  const opts = [
+    { value: '', label: '不自动派单' },
+    { value: '__round_robin__', label: '均衡轮询派单 (Round-Robin)' },
+    ...inboxAgents.value.map((a) => ({
+      value: a.username,
+      label: `指定坐席 · @${a.username} (${a.role_label}${a.allowed_tags?.length ? ` · #${a.allowed_tags.join(' #')}` : ''})`,
+    })),
+  ]
+  const cur = ruleAutoAssignTo.value.trim()
+  if (cur && cur !== '__round_robin__' && !opts.some((o) => o.value === cur)) {
+    opts.push({ value: cur, label: `历史指定坐席 · @${cur}（已停用/未加载）` })
+  }
+  return opts
+})
 
 // AI 企业知识库页签徽标计数（主体 CRUD 与模拟器已拆分至 AutoReplyKbSection 组件）
 const enabledKbCount = ref(0)
@@ -141,7 +155,12 @@ function onDocumentPointerDown(ev: MouseEvent) {
   }
 }
 
+let isUnmounted = false
+let ruleFormGen = 0
+let ruleTestSeq = 0
+
 onBeforeUnmount(() => {
+  isUnmounted = true
   document.removeEventListener('mousedown', onDocumentPointerDown)
 })
 const filteredListenAccounts = computed(() =>
@@ -156,6 +175,16 @@ const togglingRuleId = ref('')
 const deletingRuleId = ref('')
 const taskActionBusyId = ref('')
 const rulesImportInput = ref<HTMLInputElement | null>(null)
+const isRuleMutationBusy = computed(
+  () =>
+    savingRule.value ||
+    Boolean(togglingRuleId.value) ||
+    Boolean(deletingRuleId.value) ||
+    batchTogglingRules.value ||
+    batchDeletingRules.value ||
+    importingRules.value ||
+    resettingRuleStats.value,
+)
 
 function consumeAutoReplyPresetSearch() {
   const q = store.autoReplyPresetSearch
@@ -231,7 +260,7 @@ function toggleAllVisibleCheckedRules() {
 }
 
 async function batchToggleCheckedRules(enable: boolean) {
-  if (batchTogglingRules.value) return
+  if (isRuleMutationBusy.value) return
   const ids = visibleCheckedRules.value
     .filter((r) => r.enabled !== enable)
     .map((r) => r.id)
@@ -254,7 +283,7 @@ async function batchToggleCheckedRules(enable: boolean) {
 }
 
 async function batchDeleteCheckedRules() {
-  if (batchDeletingRules.value) return
+  if (isRuleMutationBusy.value) return
   const targets = visibleCheckedRules.value
   if (targets.length === 0) return
   const ok = await askConfirm({
@@ -263,7 +292,7 @@ async function batchDeleteCheckedRules() {
     confirmText: `确认删除 (${targets.length})`,
     danger: true,
   })
-  if (!ok) return
+  if (!ok || isRuleMutationBusy.value) return
   batchDeletingRules.value = true
   try {
     const ids = targets.map((r) => r.id)
@@ -286,7 +315,7 @@ function resetRuleFilters() {
 }
 
 async function batchToggleVisibleRules(enable: boolean) {
-  if (batchTogglingRules.value) return
+  if (isRuleMutationBusy.value) return
   const targets = enable ? disabledVisibleRules.value : enabledVisibleRules.value
   if (targets.length === 0) return
   const ok = await askConfirm({
@@ -297,7 +326,7 @@ async function batchToggleVisibleRules(enable: boolean) {
     confirmText: enable ? '确认全部启用' : '确认全部停用',
     danger: !enable,
   })
-  if (!ok) return
+  if (!ok || isRuleMutationBusy.value) return
   batchTogglingRules.value = true
   try {
     const res = await api.batchToggleAutoReplyRules(
@@ -351,8 +380,11 @@ function exportRulesJson() {
 }
 
 async function onImportRulesJson(e: Event) {
-  if (importingRules.value) return
   const input = e.target as HTMLInputElement
+  if (isRuleMutationBusy.value) {
+    input.value = ''
+    return
+  }
   const file = input.files?.[0]
   if (!file) return
   if (file.size > 1024 * 1024) {
@@ -366,10 +398,22 @@ async function onImportRulesJson(e: Event) {
     if (!Array.isArray(parsed)) {
       throw new Error('JSON 根节点必须是规则数组 [{ name, match_mode, keywords, reply_text, ... }]')
     }
+    if (inboxAgents.value.length === 0) {
+      try {
+        const res = await api.listInboxAgents()
+        if (!isUnmounted && Array.isArray(res?.agents)) {
+          inboxAgents.value = res.agents
+        }
+      } catch {
+        // 若坐席接口暂时不可达，则跳过客户端剥离，交由后端校验
+      }
+    }
     const items = parsed.slice(0, 50)
+    const truncated = Math.max(0, parsed.length - 50)
     const validAgentLowers = new Set(
       inboxAgents.value.map((a) => a.username.trim().toLowerCase()).filter(Boolean),
     )
+    const canValidateAgents = validAgentLowers.size > 0
     let imported = 0
     let skipped = 0
     let failed = 0
@@ -379,9 +423,12 @@ async function onImportRulesJson(e: Event) {
       const name = String(row?.name ?? '').trim()
       const match_mode: 'contains' | 'regex' | 'any' =
         row?.match_mode === 'regex' || row?.match_mode === 'any' ? row.match_mode : 'contains'
-      const keywords = Array.isArray(row?.keywords)
-        ? row.keywords.map((s: unknown) => String(s ?? '').trim()).filter(Boolean)
-        : []
+      const keywords =
+        match_mode === 'any'
+          ? []
+          : Array.isArray(row?.keywords)
+            ? row.keywords.map((s: unknown) => String(s ?? '').trim()).filter(Boolean)
+            : []
       const exclude_keywords = Array.isArray(row?.exclude_keywords)
         ? row.exclude_keywords.map((s: unknown) => String(s ?? '').trim()).filter(Boolean)
         : []
@@ -395,6 +442,7 @@ async function onImportRulesJson(e: Event) {
         row?.parse_mode === 'markdown' || row?.parse_mode === 'html' ? row.parse_mode : 'plain'
       let autoAssign = String(row?.auto_assign_to ?? '').trim()
       if (
+        canValidateAgents &&
         autoAssign &&
         autoAssign !== '__round_robin__' &&
         !validAgentLowers.has(autoAssign.replace(/^@+/, '').toLowerCase())
@@ -403,9 +451,14 @@ async function onImportRulesJson(e: Event) {
         strippedForeignAssign++
       }
       try {
-        const rawPri = Number(row?.priority)
+        const hasPri = row?.priority !== undefined && row?.priority !== null && String(row.priority).trim() !== ''
+        const rawPri = hasPri ? Number(row.priority) : 10
         const clampedPri = Number.isFinite(rawPri) ? Math.min(999, Math.max(1, Math.floor(rawPri))) : 10
-        const rawCool = Number(row?.cooldown_minutes)
+        const hasCool =
+          row?.cooldown_minutes !== undefined &&
+          row?.cooldown_minutes !== null &&
+          String(row.cooldown_minutes).trim() !== ''
+        const rawCool = hasCool ? Number(row.cooldown_minutes) : 60
         const clampedCool = Number.isFinite(rawCool) ? Math.min(10080, Math.max(0, Math.floor(rawCool))) : 60
         await api.saveAutoReplyRule({
           name,
@@ -438,6 +491,7 @@ async function onImportRulesJson(e: Event) {
     if (skipped > 0) notes.push(`跳过无效 ${skipped} 条`)
     if (failed > 0) notes.push(`失败 ${failed} 条${firstErr ? `：${firstErr}` : ''}`)
     if (strippedForeignAssign > 0) notes.push(`已剥离 ${strippedForeignAssign} 条跨实例无效坐席指派`)
+    if (truncated > 0) notes.push(`超出单次 50 条上限已截断 ${truncated} 条`)
     const suffix = notes.length > 0 ? `（${notes.join('；')}）` : ''
     toast(
       `已导入 ${imported} 条自动回复规则${suffix}`,
@@ -452,7 +506,7 @@ async function onImportRulesJson(e: Event) {
 }
 
 async function resetRuleHitStats(rule?: AutoReplyRule) {
-  if (resettingRuleStats.value) return
+  if (isRuleMutationBusy.value) return
   const ok = await askConfirm({
     title: rule ? `清零规则「${rule.name}」命中统计` : '清零全部规则命中统计',
     message: rule
@@ -460,7 +514,7 @@ async function resetRuleHitStats(rule?: AutoReplyRule) {
       : '确定清零所有自动回复规则的累计命中统计，重新开始新周期效果对比？',
     confirmText: '确认清零',
   })
-  if (!ok) return
+  if (!ok || isRuleMutationBusy.value) return
   resettingRuleStats.value = true
   try {
     await api.resetAutoReplyRuleStats(rule?.id)
@@ -491,19 +545,32 @@ const ruleTestResult = ref<{
 
 async function runRuleTest() {
   if (!ruleTestText.value.trim() || ruleTesting.value) return
+  const reqSeq = ++ruleTestSeq
   ruleTesting.value = true
   try {
-    ruleTestResult.value = await api.testAutoReplyRules({
+    const res = await api.testAutoReplyRules({
       text: ruleTestText.value.trim(),
       scene: ruleTestScene.value,
       rule_ids: Array.from(selectedRuleIds.value),
     })
+    if (!isUnmounted && reqSeq === ruleTestSeq) {
+      ruleTestResult.value = res
+    }
   } catch (e: any) {
-    toast(e.message || '规则命中试测失败', 'error')
+    if (!isUnmounted && reqSeq === ruleTestSeq) {
+      toast(e.message || '规则命中试测失败', 'error')
+    }
   } finally {
-    ruleTesting.value = false
+    if (reqSeq === ruleTestSeq) {
+      ruleTesting.value = false
+    }
   }
 }
+
+watch([ruleTestScene, () => Array.from(selectedRuleIds.value).sort().join(',')], () => {
+  ruleTestSeq += 1
+  ruleTestResult.value = null
+})
 
 // 启动自动回复监听任务表单
 const taskName = ref('')
@@ -579,6 +646,8 @@ watch(
 watch(
   () => store.autoReplyRules,
   (list) => {
+    ruleTestSeq += 1
+    ruleTestResult.value = null
     const valid = new Set(list.map((r) => r.id))
     if (selectedRuleIds.value.size > 0) {
       const next = new Set(Array.from(selectedRuleIds.value).filter((id) => valid.has(id)))
@@ -587,6 +656,13 @@ watch(
     if (checkedRuleIds.value.length > 0) {
       const nextChecked = checkedRuleIds.value.filter((id) => valid.has(id))
       if (nextChecked.length !== checkedRuleIds.value.length) checkedRuleIds.value = nextChecked
+    }
+    // 列表启停变更后同步正在编辑规则的启用状态，避免保存表单时误覆盖刚切换的启停态
+    if (editingId.value) {
+      const latest = list.find((r) => r.id === editingId.value)
+      if (latest) {
+        ruleEnabled.value = latest.enabled
+      }
     }
   },
 )
@@ -598,18 +674,29 @@ onMounted(() => {
   api
     .listKb()
     .then((entries) => {
+      if (isUnmounted) return
       enabledKbCount.value = entries.filter((k) => k.enabled).length
     })
     .catch(() => {})
   api
     .listInboxAgents()
     .then((res) => {
+      if (isUnmounted) return
       inboxAgents.value = Array.isArray(res?.agents) ? res.agents : []
+      const rawAssign = ruleAutoAssignTo.value.trim()
+      if (rawAssign && rawAssign !== '__round_robin__') {
+        const matched = inboxAgents.value.find(
+          (a) => a.username.trim().toLowerCase() === rawAssign.toLowerCase(),
+        )
+        if (matched) ruleAutoAssignTo.value = matched.username
+      }
     })
     .catch(() => {})
 })
 
-function resetRuleForm() {
+function resetRuleForm(force = false) {
+  if (!force && (savingRule.value || uploadingImg.value || uploadingMedia.value)) return
+  ruleFormGen += 1
   editingId.value = null
   ruleName.value = ''
   rulePriority.value = 10
@@ -634,6 +721,8 @@ function resetRuleForm() {
 }
 
 function loadRuleForEdit(r: AutoReplyRule) {
+  if (isRuleMutationBusy.value || uploadingImg.value || uploadingMedia.value) return
+  ruleFormGen += 1
   editingId.value = r.id
   ruleName.value = r.name
   rulePriority.value = r.priority
@@ -674,9 +763,11 @@ function loadRuleForEdit(r: AutoReplyRule) {
 
 /** 一键复刻既有自动回复规则的全部配置到新建表单（方便多语种/多产品线快速复制微调）。 */
 function cloneRule(r: AutoReplyRule) {
+  if (isRuleMutationBusy.value || uploadingImg.value || uploadingMedia.value) return
   loadRuleForEdit(r)
   editingId.value = null
-  ruleName.value = `${r.name} (副本)`
+  ruleEnabled.value = true
+  ruleName.value = `${r.name} (副本)`.slice(0, 80)
   toast(`已载入规则「${r.name}」的完整副本，微调后点击保存即可新建`, 'info')
   window.scrollTo({ top: 0, behavior: 'smooth' })
 }
@@ -684,15 +775,22 @@ function cloneRule(r: AutoReplyRule) {
 async function onUploadRuleMedia(e: Event) {
   const input = e.target as HTMLInputElement
   const f = input.files?.[0]
-  if (!f || uploadingMedia.value || uploadingImg.value) {
+  if (!f || uploadingMedia.value || uploadingImg.value || savingRule.value) {
     input.value = ''
     return
   }
+  if (f.size > 25 * 1024 * 1024) {
+    toast('视频或文档附件大小不能超过 25MB', 'error')
+    input.value = ''
+    return
+  }
+  const gen = ruleFormGen
   uploadingMedia.value = true
   try {
     const fd = new FormData()
     fd.append('file', f, f.name)
     const res = await api.uploadBroadcastMedia(fd)
+    if (isUnmounted || gen !== ruleFormGen) return
     const replacedImg = Boolean(ruleImagePath.value)
     ruleImagePath.value = null
     ruleImagePreview.value = ''
@@ -705,25 +803,34 @@ async function onUploadRuleMedia(e: Event) {
       'success',
     )
   } catch (err: any) {
-    toast(err.message || '附件上传失败', 'error')
+    if (!isUnmounted && gen === ruleFormGen) {
+      toast(err.message || '附件上传失败', 'error')
+    }
   } finally {
     uploadingMedia.value = false
-    ;(e.target as HTMLInputElement).value = ''
+    input.value = ''
   }
 }
 
 async function onUploadRuleImage(e: Event) {
   const input = e.target as HTMLInputElement
   const f = input.files?.[0]
-  if (!f || uploadingImg.value || uploadingMedia.value) {
+  if (!f || uploadingImg.value || uploadingMedia.value || savingRule.value) {
     input.value = ''
     return
   }
+  if (f.size > 20 * 1024 * 1024) {
+    toast('配图大小不能超过 20MB', 'error')
+    input.value = ''
+    return
+  }
+  const gen = ruleFormGen
   uploadingImg.value = true
   try {
     const fd = new FormData()
     fd.append('file', f, f.name)
     const res = await api.uploadBroadcastImage(fd)
+    if (isUnmounted || gen !== ruleFormGen) return
     const replacedFile = Boolean(ruleFilePath.value)
     ruleFilePath.value = null
     ruleFileName.value = ''
@@ -736,20 +843,25 @@ async function onUploadRuleImage(e: Event) {
       'success',
     )
   } catch (err: any) {
-    toast(err.message || '图片上传失败', 'error')
+    if (!isUnmounted && gen === ruleFormGen) {
+      toast(err.message || '图片上传失败', 'error')
+    }
   } finally {
     uploadingImg.value = false
-    ;(e.target as HTMLInputElement).value = ''
+    input.value = ''
   }
 }
 
 async function submitRule() {
-  if (savingRule.value || uploadingImg.value || uploadingMedia.value) return
+  if (isRuleMutationBusy.value || uploadingImg.value || uploadingMedia.value) return
   if (!ruleName.value.trim()) return toast('请填写规则名称', 'error')
-  const keywords = ruleKeywordsText.value
-    .split('\n')
-    .map((s) => s.trim())
-    .filter(Boolean)
+  const keywords =
+    ruleMatchMode.value === 'any'
+      ? []
+      : ruleKeywordsText.value
+          .split('\n')
+          .map((s) => s.trim())
+          .filter(Boolean)
   const exclude_keywords = ruleExcludeText.value
     .split('\n')
     .map((s) => s.trim())
@@ -780,9 +892,16 @@ async function submitRule() {
     Number.isFinite(parsedPriority)
       ? Math.min(999, Math.max(1, Math.floor(parsedPriority)))
       : 10
-  const effectiveCooldown = Number.isFinite(Number(ruleCooldown.value))
-    ? Math.min(10080, Math.max(0, Math.floor(Number(ruleCooldown.value))))
-    : 60
+  const rawCooldown = ruleCooldown.value as number | string
+  const parsedCooldown =
+    rawCooldown === '' || rawCooldown === null || rawCooldown === undefined
+      ? 60
+      : Number(rawCooldown)
+  if (!Number.isFinite(parsedCooldown) || parsedCooldown < 0 || parsedCooldown > 10080) {
+    return toast('冷却时间需在 0–10080 分钟之间', 'error')
+  }
+  const effectiveCooldown = Math.floor(parsedCooldown)
+  const wasEditing = Boolean(editingId.value)
   savingRule.value = true
   try {
     await api.saveAutoReplyRule({
@@ -806,8 +925,8 @@ async function submitRule() {
       auto_lead_status: ruleAutoLeadStatus.value,
       auto_assign_to: ruleAutoAssignTo.value,
     })
-    toast(editingId.value ? '自动回复规则已更新（运行中任务自动热加载）' : '自动回复规则已创建', 'success')
-    resetRuleForm()
+    toast(wasEditing ? '自动回复规则已更新（运行中任务自动热加载）' : '自动回复规则已创建', 'success')
+    resetRuleForm(true)
     await refreshAutoReplyRules()
   } catch (e: any) {
     toast(e.message || '保存规则失败', 'error')
@@ -817,7 +936,7 @@ async function submitRule() {
 }
 
 async function toggleRule(r: AutoReplyRule) {
-  if (togglingRuleId.value) return
+  if (isRuleMutationBusy.value) return
   togglingRuleId.value = r.id
   try {
     await api.toggleAutoReplyRule(r.id, !r.enabled)
@@ -831,18 +950,18 @@ async function toggleRule(r: AutoReplyRule) {
 }
 
 async function removeRule(r: AutoReplyRule) {
-  if (deletingRuleId.value) return
+  if (isRuleMutationBusy.value) return
   const ok = await askConfirm({
     title: `删除规则「${r.name}」`,
     message: '删除后运行中的自动回复任务将不再匹配此规则。确认删除？',
     confirmText: '确认删除',
     danger: true,
   })
-  if (!ok) return
+  if (!ok || isRuleMutationBusy.value) return
   deletingRuleId.value = r.id
   try {
     await api.deleteAutoReplyRule(r.id)
-    if (editingId.value === r.id) resetRuleForm()
+    if (editingId.value === r.id) resetRuleForm(true)
     checkedRuleIds.value = checkedRuleIds.value.filter((id) => id !== r.id)
     if (selectedRuleIds.value.has(r.id)) {
       const next = new Set(selectedRuleIds.value)
@@ -888,10 +1007,27 @@ async function startWatcherTask() {
   if (!Number.isFinite(pollSecs) || pollSecs < 5 || pollSecs > 300) {
     return toast('轮询周期需在 5–300 秒之间', 'error')
   }
-  const minDelay = Math.max(0, Math.min(60, Math.floor(Number(replyDelayMin.value) || 0)))
-  const maxDelayRaw = replyDelayMax.value !== '' ? Number(replyDelayMax.value) : null
-  if (maxDelayRaw !== null && Number.isFinite(maxDelayRaw) && maxDelayRaw > 0 && maxDelayRaw < minDelay) {
-    return toast('回复延迟上限不能小于延迟下限', 'error')
+  const rawMinDelay = replyDelayMin.value as number | string
+  const parsedMinDelay =
+    rawMinDelay === '' || rawMinDelay === null || rawMinDelay === undefined
+      ? 0
+      : Number(rawMinDelay)
+  if (!Number.isFinite(parsedMinDelay) || parsedMinDelay < 0 || parsedMinDelay > 60) {
+    return toast('回复延迟下限需在 0–60 秒之间', 'error')
+  }
+  const minDelay = Math.floor(parsedMinDelay)
+  const rawMaxDelayStr = String(replyDelayMax.value ?? '').trim()
+  let maxDelay: number | null = null
+  if (rawMaxDelayStr !== '') {
+    const parsedMax = Number(rawMaxDelayStr)
+    if (!Number.isFinite(parsedMax) || parsedMax < 0 || parsedMax > 120) {
+      return toast('回复延迟上限需在 0–120 秒之间（或留空）', 'error')
+    }
+    const flooredMax = Math.floor(parsedMax)
+    if (flooredMax < minDelay) {
+      return toast('回复延迟上限不能小于延迟下限', 'error')
+    }
+    maxDelay = flooredMax > 0 ? flooredMax : null
   }
   const scopedRuleIds = Array.from(selectedRuleIds.value).filter((rid) =>
     store.autoReplyRules.some((r) => r.id === rid),
@@ -912,10 +1048,7 @@ async function startWatcherTask() {
       rule_ids: scopedRuleIds,
       poll_interval_secs: pollSecs,
       reply_delay_secs: minDelay,
-      reply_delay_max:
-        maxDelayRaw !== null && Number.isFinite(maxDelayRaw) && maxDelayRaw > 0
-          ? Math.min(120, Math.floor(maxDelayRaw))
-          : null,
+      reply_delay_max: maxDelay,
       skip_bots: skipBots.value,
       auto_save_lead: autoSaveLead.value,
       lead_tag: autoLeadTag.value.trim(),
@@ -974,7 +1107,7 @@ async function deleteAutoReplyTask(id: string) {
     confirmText: '确认删除',
     danger: true,
   })
-  if (!ok) return
+  if (!ok || taskActionBusyId.value) return
   taskActionBusyId.value = id
   try {
     await api.deleteTask(id)
@@ -1047,7 +1180,13 @@ function crmStatusLabel(st?: string): string {
                 {{ editingId ? '编辑自动回复规则' : '新建私聊自动回复规则' }}
               </h3>
             </div>
-            <button v-if="editingId" type="button" class="btn btn-xs" @click="resetRuleForm">
+            <button
+              v-if="editingId"
+              type="button"
+              class="btn btn-xs"
+              :disabled="savingRule || uploadingImg || uploadingMedia"
+              @click="resetRuleForm()"
+            >
               取消编辑
             </button>
           </div>
@@ -1055,7 +1194,7 @@ function crmStatusLabel(st?: string): string {
           <div class="grid grid-cols-1 gap-3 sm:grid-cols-12">
             <div class="sm:col-span-5">
               <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">规则名称</label>
-              <input v-model="ruleName" class="input" placeholder="例如：报价咨询自动回复" />
+              <input v-model="ruleName" maxlength="80" class="input" placeholder="例如：报价咨询自动回复" />
             </div>
             <div class="sm:col-span-4">
               <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">匹配方式</label>
@@ -1074,8 +1213,8 @@ function crmStatusLabel(st?: string): string {
             </div>
           </div>
 
-          <div v-if="ruleMatchMode !== 'any'" class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <div>
+          <div class="grid grid-cols-1 gap-3" :class="ruleMatchMode !== 'any' ? 'sm:grid-cols-2' : ''">
+            <div v-if="ruleMatchMode !== 'any'">
               <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
                 触发关键词（每行一个）
               </label>
@@ -1088,11 +1227,11 @@ function crmStatusLabel(st?: string): string {
             </div>
             <div>
               <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
-                排除词（可选，每行一个）
+                排除词（可选，每行一个{{ ruleMatchMode === 'any' ? '，命中时跳过兜底回复' : '' }}）
               </label>
               <textarea
                 v-model="ruleExcludeText"
-                rows="4"
+                :rows="ruleMatchMode === 'any' ? 2 : 4"
                 class="textarea text-xs"
                 placeholder="广告&#10;推广"
               ></textarea>
@@ -1117,6 +1256,7 @@ function crmStatusLabel(st?: string): string {
               <textarea
                 v-model="ruleAiPrompt"
                 rows="3"
+                maxlength="4000"
                 class="textarea text-xs"
                 placeholder="例如：你是 XX 品牌海外客服专员，语气友好简短（不超过 2 句话），使用客户相同的语言回复。套餐：基础版 29U/月，专业版 79U/月；如需人工开通请引导客户留下邮箱。"
               ></textarea>
@@ -1179,6 +1319,7 @@ function crmStatusLabel(st?: string): string {
                 </label>
                 <input
                   v-model="ruleAutoLeadTag"
+                  maxlength="40"
                   class="input text-xs"
                   placeholder="例如：高意向 / 待报价"
                 />
@@ -1292,7 +1433,7 @@ function crmStatusLabel(st?: string): string {
             <button
               type="button"
               class="btn btn-primary btn-sm ml-auto"
-              :disabled="savingRule || uploadingImg || uploadingMedia"
+              :disabled="isRuleMutationBusy || uploadingImg || uploadingMedia"
               @click="submitRule"
             >
               <Plus class="h-3.5 w-3.5" />
@@ -1356,7 +1497,7 @@ function crmStatusLabel(st?: string): string {
                   <button
                     type="button"
                     class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-[var(--ink)] transition hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
-                    :disabled="importingRules"
+                    :disabled="isRuleMutationBusy"
                     @click="rulesMenuOpen = false; rulesImportInput?.click()"
                   >
                     <Upload class="h-3.5 w-3.5 text-[var(--muted)]" />
@@ -1377,7 +1518,7 @@ function crmStatusLabel(st?: string): string {
                       v-if="disabledVisibleRules.length > 0"
                       type="button"
                       class="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-[var(--ink)] transition hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
-                      :disabled="batchTogglingRules"
+                      :disabled="isRuleMutationBusy"
                       @click="rulesMenuOpen = false; batchToggleVisibleRules(true)"
                     >
                       <span class="flex items-center gap-2">
@@ -1390,7 +1531,7 @@ function crmStatusLabel(st?: string): string {
                       v-if="enabledVisibleRules.length > 0"
                       type="button"
                       class="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-[var(--ink)] transition hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
-                      :disabled="batchTogglingRules"
+                      :disabled="isRuleMutationBusy"
                       @click="rulesMenuOpen = false; batchToggleVisibleRules(false)"
                     >
                       <span class="flex items-center gap-2">
@@ -1405,7 +1546,7 @@ function crmStatusLabel(st?: string): string {
                     <button
                       type="button"
                       class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-[var(--ink)] transition hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
-                      :disabled="resettingRuleStats"
+                      :disabled="isRuleMutationBusy"
                       @click="rulesMenuOpen = false; resetRuleHitStats()"
                     >
                       <RotateCcw class="h-3.5 w-3.5 text-[var(--muted)]" />
@@ -1486,6 +1627,7 @@ function crmStatusLabel(st?: string): string {
               </div>
               <input
                 v-model="ruleTestText"
+                maxlength="8192"
                 class="input flex-1 !bg-[var(--surface)] !py-1 !text-xs"
                 placeholder="输入模拟客户消息，即时验算哪条规则命中及 Spintax 渲染效果…"
                 @keyup.enter="(e) => { if (!e.isComposing) runRuleTest() }"
@@ -1561,7 +1703,7 @@ function crmStatusLabel(st?: string): string {
               <button
                 type="button"
                 class="btn btn-xs"
-                :disabled="batchTogglingRules || batchDeletingRules"
+                :disabled="isRuleMutationBusy"
                 @click="batchToggleCheckedRules(true)"
               >
                 <Power class="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
@@ -1570,7 +1712,7 @@ function crmStatusLabel(st?: string): string {
               <button
                 type="button"
                 class="btn btn-xs"
-                :disabled="batchTogglingRules || batchDeletingRules"
+                :disabled="isRuleMutationBusy"
                 @click="batchToggleCheckedRules(false)"
               >
                 <Power class="h-3 w-3 text-amber-600 dark:text-amber-400" />
@@ -1579,7 +1721,7 @@ function crmStatusLabel(st?: string): string {
               <button
                 type="button"
                 class="btn btn-danger btn-xs"
-                :disabled="batchTogglingRules || batchDeletingRules"
+                :disabled="isRuleMutationBusy"
                 @click="batchDeleteCheckedRules"
               >
                 <Trash2 class="h-3 w-3" />
@@ -1588,7 +1730,7 @@ function crmStatusLabel(st?: string): string {
               <button
                 type="button"
                 class="btn btn-ghost btn-xs"
-                :disabled="batchDeletingRules"
+                :disabled="isRuleMutationBusy"
                 @click="checkedRuleIds = []"
               >
                 取消勾选
@@ -1672,23 +1814,35 @@ function crmStatusLabel(st?: string): string {
                   <button
                     type="button"
                     class="btn btn-xs"
-                    :disabled="togglingRuleId === r.id || batchTogglingRules || batchDeletingRules"
+                    :disabled="isRuleMutationBusy"
                     :class="r.enabled ? '!bg-[#dcf2e7] !text-[#0a6b48] dark:!bg-emerald-500/20 dark:!text-emerald-200' : ''"
                     @click="toggleRule(r)"
                   >
                     <Power class="h-3 w-3" />
                     {{ r.enabled ? '已启用' : '已停用' }}
                   </button>
-                  <button type="button" class="btn btn-xs" :disabled="batchDeletingRules" title="编辑规则" @click="loadRuleForEdit(r)">
+                  <button
+                    type="button"
+                    class="btn btn-xs"
+                    :disabled="isRuleMutationBusy || uploadingImg || uploadingMedia"
+                    title="编辑规则"
+                    @click="loadRuleForEdit(r)"
+                  >
                     <Pencil class="h-3 w-3" />
                   </button>
-                  <button type="button" class="btn btn-xs" :disabled="batchDeletingRules" title="复制为新规则副本" @click="cloneRule(r)">
+                  <button
+                    type="button"
+                    class="btn btn-xs"
+                    :disabled="isRuleMutationBusy || uploadingImg || uploadingMedia"
+                    title="复制为新规则副本"
+                    @click="cloneRule(r)"
+                  >
                     <Copy class="h-3 w-3" />
                   </button>
                   <button
                     type="button"
                     class="btn btn-danger btn-xs"
-                    :disabled="deletingRuleId === r.id || batchTogglingRules || batchDeletingRules"
+                    :disabled="isRuleMutationBusy"
                     title="删除规则"
                     @click="removeRule(r)"
                   >
@@ -1731,7 +1885,7 @@ function crmStatusLabel(st?: string): string {
 
         <div>
           <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">任务名称（选填）</label>
-          <input v-model="taskName" class="input" placeholder="留空自动生成，如：白班客服自动回复" />
+          <input v-model="taskName" maxlength="80" class="input" placeholder="留空自动生成，如：白班客服自动回复" />
         </div>
 
         <div class="space-y-2">
@@ -1927,6 +2081,7 @@ function crmStatusLabel(st?: string): string {
             <input
               v-if="autoSaveLead"
               v-model="autoLeadTag"
+              maxlength="40"
               class="input !h-7 !w-28 !bg-[var(--surface)] !text-xs"
               placeholder="主动咨询"
             />
@@ -1999,7 +2154,7 @@ function crmStatusLabel(st?: string): string {
                   <button
                     v-if="isTaskRunning(t.status)"
                     class="btn btn-danger btn-xs"
-                    :disabled="taskActionBusyId === t.id"
+                    :disabled="Boolean(taskActionBusyId)"
                     @click="stopAutoReplyTask(t.id)"
                   >
                     <Square class="h-3 w-3" />
@@ -2008,7 +2163,7 @@ function crmStatusLabel(st?: string): string {
                   <button
                     v-else-if="canResumeTask(t)"
                     class="btn btn-primary btn-xs"
-                    :disabled="taskActionBusyId === t.id"
+                    :disabled="Boolean(taskActionBusyId)"
                     @click="resumeAutoReplyTask(t.id)"
                   >
                     <RotateCcw class="h-3 w-3" />
@@ -2017,7 +2172,7 @@ function crmStatusLabel(st?: string): string {
                   <button
                     v-if="!isTaskRunning(t.status)"
                     class="btn btn-ghost btn-xs"
-                    :disabled="taskActionBusyId === t.id"
+                    :disabled="Boolean(taskActionBusyId)"
                     @click="deleteAutoReplyTask(t.id)"
                   >
                     删除

@@ -2,7 +2,7 @@
 /**
  * 私信触达统一视图（批量单发 / 发言者检测私发 / 关键词触发私发）：支持多发送号轮询池、防重账本检索/黑名单与按模式独立草稿暂存。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   Clock,
   Copy,
@@ -81,7 +81,7 @@ const standbyTagOptions = computed(() =>
 watch(
   standbyTagOptions,
   (opts) => {
-    if (store.accounts.length === 0 && !store.authenticated) return
+    if (store.accounts.length === 0 && !store.dashboard) return
     if (standbyTag.value && !opts.some((o) => o.value === standbyTag.value)) {
       standbyTag.value = ''
     }
@@ -134,13 +134,23 @@ const excludeKeywordsText = ref<string>(
 const matchMode = ref<'contains' | 'regex'>(
   initDraft.matchMode === 'regex' ? 'regex' : 'contains',
 )
+function pickPreferredReaderAccount(accs: typeof store.accounts): string {
+  return (
+    accs.find((a) => a.status === '可用')?.id ||
+    accs.find((a) => !isAccountUnavailable(a.status))?.id ||
+    accs[0]?.id ||
+    ''
+  )
+}
+
 const listReaderAccountId = ref<string>(
   typeof initDraft.listReaderAccountId === 'string' && initDraft.listReaderAccountId
     ? initDraft.listReaderAccountId
-    : store.accounts.find((a) => a.status === '可用')?.id || store.accounts[0]?.id || '',
+    : pickPreferredReaderAccount(store.accounts),
 )
+const hasIncomingListTargets = props.mode === 'list' && Boolean(store.directListDraftTargets)
 const customTargetsText = ref<string>(
-  props.mode === 'list' && store.directListDraftTargets
+  hasIncomingListTargets
     ? store.directListDraftTargets
     : typeof initDraft.customTargetsText === 'string'
       ? initDraft.customTargetsText
@@ -148,13 +158,15 @@ const customTargetsText = ref<string>(
 )
 const followupMode = ref<boolean>(
   props.mode === 'list'
-    ? store.directListDraftFollowup || Boolean(initDraft.followupMode)
+    ? hasIncomingListTargets
+      ? Boolean(store.directListDraftFollowup)
+      : store.directListDraftFollowup || Boolean(initDraft.followupMode)
     : false,
 )
-if (props.mode === 'list' && store.directListDraftTargets) {
+if (hasIncomingListTargets) {
   store.directListDraftTargets = ''
-}
-if (props.mode === 'list' && store.directListDraftFollowup) {
+  store.directListDraftFollowup = false
+} else if (props.mode === 'list' && store.directListDraftFollowup) {
   store.directListDraftFollowup = false
 }
 const consent = ref(false)
@@ -179,6 +191,27 @@ const simulateTyping = ref<boolean>(
 // 防连点提交锁，避免连续点击创建重复私信/监听任务
 const submitting = ref(false)
 const aiGeneratingVariants = ref(false)
+const loadingTargetsFile = ref(false)
+let isUnmounted = false
+let composerGen = 0
+let kwTestSeq = 0
+let activeTargetsReader: FileReader | null = null
+
+const isComposerBusy = computed(
+  () => submitting.value || uploadingImg.value || uploadingMedia.value || aiGeneratingVariants.value,
+)
+
+onBeforeUnmount(() => {
+  isUnmounted = true
+  if (activeTargetsReader) {
+    try {
+      activeTargetsReader.abort()
+    } catch {
+      // ignore
+    }
+    activeTargetsReader = null
+  }
+})
 
 // 收藏夹试投预览弹窗状态
 const showTestSend = ref(false)
@@ -187,10 +220,16 @@ const testSending = ref(false)
 const healthyAccounts = computed(() => store.accounts.filter((a) => !isAccountUnavailable(a.status)))
 const canClearDedup = computed(() => store.role === 'admin' || store.allowedTags.length === 0)
 
+watch(healthyAccounts, (list) => {
+  if (testSendAccountId.value && !list.some((a) => a.id === testSendAccountId.value)) {
+    testSendAccountId.value = list[0]?.id || ''
+  }
+})
+
 useEscapeKey(
-  () => showTestSend.value && !testSending.value,
+  () => showTestSend.value,
   () => {
-    showTestSend.value = false
+    if (!testSending.value) showTestSend.value = false
   },
 )
 
@@ -224,14 +263,19 @@ function validateDirectContent(context: 'preview' | 'submit'): string | null {
 }
 
 function openTestSendModal() {
+  if (isComposerBusy.value) {
+    return toast('当前正在上传附件、扩写文案或提交任务，请稍候完成后再预览', 'info')
+  }
   const err = validateDirectContent('preview')
   if (err) return toast(err, 'error')
   if (!testSendAccountId.value || !healthyAccounts.value.some((a) => a.id === testSendAccountId.value)) {
+    const healthySet = new Set(healthyAccounts.value.map((a) => a.id))
+    const candidates = [
+      ...senderPoolIds.value,
+      props.mode === 'list' ? listReaderAccountId.value : pickedGroups.value[0]?.account_id || '',
+    ]
     testSendAccountId.value =
-      senderPoolIds.value[0] ||
-      (props.mode === 'list' ? listReaderAccountId.value : pickedGroups.value[0]?.account_id) ||
-      healthyAccounts.value[0]?.id ||
-      ''
+      candidates.find((id) => id && healthySet.has(id)) || healthyAccounts.value[0]?.id || ''
   }
   showTestSend.value = true
 }
@@ -272,17 +316,21 @@ async function submitTestSend() {
 }
 
 async function generateAiAltVariants() {
-  if (aiGeneratingVariants.value) return
+  if (isComposerBusy.value) return
   if (!text.value.trim()) return toast('请先填写私信主文案，再点击 AI 扩写变体', 'error')
+  const gen = composerGen
   aiGeneratingVariants.value = true
   try {
     const res = await api.generateAiVariants(text.value, 3, 'direct')
+    if (isUnmounted || gen !== composerGen) return
     const existing = altTextsRaw.value.trim()
     const appended = res.variants.join('\n---\n')
     altTextsRaw.value = existing ? `${existing}\n---\n${appended}` : appended
     toast(`AI 已生成 ${res.count} 套私信防重变体并填入轮播池`, 'success')
   } catch (e: any) {
-    toast(e.message || 'AI 扩写失败', 'error')
+    if (!isUnmounted && gen === composerGen) {
+      toast(e.message || 'AI 扩写失败', 'error')
+    }
   } finally {
     aiGeneratingVariants.value = false
   }
@@ -353,7 +401,7 @@ const directListEstimateLabel = computed(() => {
       : totalSecs < 3600
         ? `约 ${Math.ceil(totalSecs / 60)} 分钟`
         : `约 ${(totalSecs / 3600).toFixed(1)} 小时`
-  const dailyLim = Math.max(0, Number(dailyLimitPerAccount.value) || 0)
+  const dailyLim = Math.min(10000, Math.max(0, Math.floor(Number(dailyLimitPerAccount.value) || 0)))
   const dailyCap = dailyLim > 0 ? dailyLim * sendersCount : 0
   const capHint =
     dailyCap > 0 && targetCount > dailyCap
@@ -363,6 +411,17 @@ const directListEstimateLabel = computed(() => {
 })
 
 function hydrateDraftForMode(m: DirectMode) {
+  composerGen += 1
+  kwTestSeq += 1
+  if (activeTargetsReader) {
+    try {
+      activeTargetsReader.abort()
+    } catch {
+      // ignore
+    }
+    activeTargetsReader = null
+    loadingTargetsFile.value = false
+  }
   draftCtrl.runSilently(() => {
     const d = readSessionDraft(draftKey(m))
     const groups = Array.isArray(d.pickedGroups) ? (d.pickedGroups as BroadcastTarget[]) : []
@@ -394,22 +453,25 @@ function hydrateDraftForMode(m: DirectMode) {
     listReaderAccountId.value =
       typeof d.listReaderAccountId === 'string' && d.listReaderAccountId
         ? d.listReaderAccountId
-        : store.accounts.find((a) => a.status === '可用')?.id || store.accounts[0]?.id || ''
-    if (m === 'list' && store.directListDraftTargets) {
+        : pickPreferredReaderAccount(store.accounts)
+    const incomingTargets = m === 'list' && Boolean(store.directListDraftTargets)
+    if (incomingTargets) {
       customTargetsText.value = store.directListDraftTargets
+      followupMode.value = Boolean(store.directListDraftFollowup)
       store.directListDraftTargets = ''
+      store.directListDraftFollowup = false
     } else {
       customTargetsText.value = typeof d.customTargetsText === 'string' ? d.customTargetsText : ''
-    }
-    if (m === 'list') {
-      if (store.directListDraftFollowup) {
-        followupMode.value = true
-        store.directListDraftFollowup = false
+      if (m === 'list') {
+        if (store.directListDraftFollowup) {
+          followupMode.value = true
+          store.directListDraftFollowup = false
+        } else {
+          followupMode.value = Boolean(d.followupMode)
+        }
       } else {
-        followupMode.value = Boolean(d.followupMode)
+        followupMode.value = false
       }
-    } else {
-      followupMode.value = false
     }
     // 切换不同私信模式时同步重置已上传配图/附件、同意勾选与旧规则试测结果，防止跨模式串图或串状态
     uploadedImages.value = []
@@ -521,20 +583,33 @@ async function runKeywordTest() {
     .split('\n')
     .map((s) => s.trim())
     .filter(Boolean)
+  const reqSeq = ++kwTestSeq
   kwTesting.value = true
   try {
-    kwTestResult.value = await api.testDirectKeywords({
+    const res = await api.testDirectKeywords({
       sample_text: kwTestSample.value,
       keywords,
       exclude_keywords,
       match_mode: props.mode === 'keyword' ? matchMode.value : 'contains',
     })
+    if (!isUnmounted && reqSeq === kwTestSeq) {
+      kwTestResult.value = res
+    }
   } catch (e: any) {
-    toast(e.message || '规则试测失败', 'error')
+    if (!isUnmounted && reqSeq === kwTestSeq) {
+      toast(e.message || '规则试测失败', 'error')
+    }
   } finally {
-    kwTesting.value = false
+    if (reqSeq === kwTestSeq) {
+      kwTesting.value = false
+    }
   }
 }
+
+watch([keywordsText, excludeKeywordsText, matchMode, kwTestSample], () => {
+  kwTestSeq += 1
+  kwTestResult.value = null
+})
 
 watch(
   () => props.mode,
@@ -547,7 +622,7 @@ watch(
 watch(
   () => store.accounts,
   (accs) => {
-    if (accs.length === 0 && !store.authenticated) return
+    if (accs.length === 0 && !store.dashboard) return
     const valid = new Set(accs.map((a) => a.id))
     if (pickedGroups.value.length > 0) {
       const nextGroups = pickedGroups.value.filter((g) => valid.has(g.account_id))
@@ -557,9 +632,11 @@ watch(
       const nextPool = senderPoolIds.value.filter((id) => valid.has(id))
       if (nextPool.length !== senderPoolIds.value.length) senderPoolIds.value = nextPool
     }
-    if (listReaderAccountId.value && !valid.has(listReaderAccountId.value)) {
-      listReaderAccountId.value =
-        accs.find((a) => !isAccountUnavailable(a.status))?.id || accs[0]?.id || ''
+    if (
+      (!listReaderAccountId.value && accs.length > 0) ||
+      (listReaderAccountId.value && !valid.has(listReaderAccountId.value))
+    ) {
+      listReaderAccountId.value = pickPreferredReaderAccount(accs)
     }
   },
   { immediate: true },
@@ -622,61 +699,79 @@ function toggleSenderPool(aid: string) {
 async function onUploadPhotos(e: Event) {
   const input = e.target as HTMLInputElement
   const files = Array.from(input.files || [])
-  if (files.length === 0 || uploadingImg.value) {
+  if (files.length === 0 || uploadingImg.value || submitting.value) {
     input.value = ''
     return
   }
   const remaining = Math.max(0, 12 - uploadedImages.value.length)
   if (remaining === 0) {
-    ;(e.target as HTMLInputElement).value = ''
+    input.value = ''
     return toast('私信配图池最多支持 12 张图片，请先移除旧图再上传', 'info')
   }
+  const oversized = files.find((f) => f.size > 20 * 1024 * 1024)
+  if (oversized) {
+    input.value = ''
+    return toast(`图片「${oversized.name}」超过 20MB 限制`, 'error')
+  }
   const batch = files.slice(0, remaining)
+  const gen = composerGen
   uploadingImg.value = true
   try {
+    let added = 0
     for (const f of batch) {
       const fd = new FormData()
       fd.append('file', f, f.name)
       const res = await api.uploadBroadcastImage(fd)
+      if (isUnmounted || gen !== composerGen) return
       uploadedImages.value.push({ path: res.path, preview: res.preview_data_url })
+      added += 1
     }
     const clipped =
       files.length > batch.length
         ? `（已达 12 张上限，忽略其余 ${files.length - batch.length} 张）`
         : ''
-    toast(`已上传 ${batch.length} 张私信配图${clipped}`, 'success')
+    toast(`已上传 ${added} 张私信配图${clipped}`, 'success')
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted && gen === composerGen) toast(e.message, 'error')
   } finally {
     uploadingImg.value = false
-    ;(e.target as HTMLInputElement).value = ''
+    input.value = ''
   }
 }
 
 async function onUploadMedia(e: Event) {
   const input = e.target as HTMLInputElement
   const f = input.files?.[0]
-  if (!f || uploadingMedia.value) {
+  if (!f || uploadingMedia.value || submitting.value) {
     input.value = ''
     return
   }
+  if (f.size > 25 * 1024 * 1024) {
+    input.value = ''
+    return toast('视频或文档附件大小不能超过 25MB', 'error')
+  }
+  const gen = composerGen
   uploadingMedia.value = true
   try {
     const fd = new FormData()
     fd.append('file', f, f.name)
     const res = await api.uploadBroadcastMedia(fd)
+    if (isUnmounted || gen !== composerGen) return
     uploadedMedia.value = res
     toast(`已上传私信${res.is_video ? '视频' : '文档'}「${res.filename}」`, 'success')
   } catch (err: any) {
-    toast(err.message || '附件上传失败', 'error')
+    if (!isUnmounted && gen === composerGen) toast(err.message || '附件上传失败', 'error')
   } finally {
     uploadingMedia.value = false
-    ;(e.target as HTMLInputElement).value = ''
+    input.value = ''
   }
 }
 
 async function submit() {
   if (submitting.value) return
+  if (uploadingImg.value || uploadingMedia.value || aiGeneratingVariants.value) {
+    return toast('配图、附件上传或 AI 扩写尚未完成，请稍候再提交任务', 'info')
+  }
   if (!taskName.value.trim()) return toast('请填写任务名称', 'error')
   if (props.mode === 'list') {
     if (!listReaderAccountId.value && senderPoolIds.value.length === 0) {
@@ -685,9 +780,18 @@ async function submit() {
     if (parsedCustomTargets.value.length === 0) {
       return toast('请至少粘贴一个目标 @用户名 或数字用户 ID', 'error')
     }
+    if (parsedCustomTargets.value.length > 10000) {
+      return toast(`单次指定名单上限为 10000 人（当前 ${parsedCustomTargets.value.length} 人），请分批导入`, 'error')
+    }
   } else if (pickedGroups.value.length === 0) {
     return toast('请先选择读取账号与目标群组', 'error')
   }
+  const rawDaily = String(dailyLimitPerAccount.value ?? '').trim()
+  const parsedDaily = rawDaily === '' ? 0 : Number(rawDaily)
+  if (!Number.isFinite(parsedDaily) || parsedDaily < 0 || parsedDaily > 10000) {
+    return toast('单发送号每日私信上限需在 0–10000 之间（0 表示不限）', 'error')
+  }
+  const dailyLimitClean = Math.floor(parsedDaily)
   const isCaptureMode = (props.mode === 'watch' || props.mode === 'keyword') && captureOnly.value
   if (!isCaptureMode && !consent.value) {
     return toast('请勾选确认接收成员已同意接收此次私信', 'error')
@@ -696,23 +800,30 @@ async function submit() {
     const contentErr = validateDirectContent('submit')
     if (contentErr) return toast(contentErr, 'error')
   }
-  const winStart = activeStart.value.trim()
-  const winEnd = activeEnd.value.trim()
-  if ((winStart && !winEnd) || (!winStart && winEnd)) {
-    return toast('活跃发送时段需同时填写开始和结束时间，或全部留空表示全天运行', 'error')
-  }
-  const baseIv = Number(interval.value)
-  if (!Number.isFinite(baseIv) || baseIv < 1 || baseIv > 86400) {
-    return toast('基础发送间隔需在 1–86400 秒之间', 'error')
-  }
-  const ivMaxVal =
-    intervalMax.value === '' || intervalMax.value === null ? null : Number(intervalMax.value)
-  if (ivMaxVal !== null) {
-    if (!Number.isFinite(ivMaxVal) || ivMaxVal < 0 || ivMaxVal > 86400) {
-      return toast('私信间隔随机上限需在 0–86400 秒之间（留空表示固定间隔）', 'error')
+  let winStart = ''
+  let winEnd = ''
+  let baseIv = 15
+  let ivMaxVal: number | null = null
+  if (!isCaptureMode) {
+    winStart = activeStart.value.trim()
+    winEnd = activeEnd.value.trim()
+    if ((winStart && !winEnd) || (!winStart && winEnd)) {
+      return toast('活跃发送时段需同时填写开始和结束时间，或全部留空表示全天运行', 'error')
     }
-    if (ivMaxVal > 0 && Math.floor(ivMaxVal) < Math.floor(baseIv)) {
-      return toast('私信间隔随机上限不能小于基础发送间隔', 'error')
+    const baseIvRaw = String(interval.value ?? '').trim()
+    baseIv = baseIvRaw === '' ? NaN : Number(baseIvRaw)
+    if (!Number.isFinite(baseIv) || baseIv < 1 || baseIv > 86400) {
+      return toast('基础发送间隔需在 1–86400 秒之间', 'error')
+    }
+    ivMaxVal =
+      intervalMax.value === '' || intervalMax.value === null ? null : Number(intervalMax.value)
+    if (ivMaxVal !== null) {
+      if (!Number.isFinite(ivMaxVal) || ivMaxVal < 0 || ivMaxVal > 86400) {
+        return toast('私信间隔随机上限需在 0–86400 秒之间（留空表示固定间隔）', 'error')
+      }
+      if (ivMaxVal > 0 && Math.floor(ivMaxVal) < Math.floor(baseIv)) {
+        return toast('私信间隔随机上限不能小于基础发送间隔', 'error')
+      }
     }
   }
 
@@ -720,13 +831,17 @@ async function submit() {
     .split('\n')
     .map((s) => s.trim())
     .filter(Boolean)
-  if (props.mode === 'keyword' && keywords.length === 0) {
-    return toast('请至少填写一个触发关键词', 'error')
+  if (props.mode === 'keyword') {
+    if (keywords.length === 0) return toast('请至少填写一个触发关键词', 'error')
+    if (keywords.length > 200) return toast(`触发关键词最多支持 200 条（当前 ${keywords.length} 条）`, 'error')
   }
   const excludeKeywords = excludeKeywordsText.value
     .split('\n')
     .map((s) => s.trim())
     .filter(Boolean)
+  if (excludeKeywords.length > 200) {
+    return toast(`排除关键词最多支持 200 条（当前 ${excludeKeywords.length} 条）`, 'error')
+  }
 
   const readerAccountId =
     props.mode === 'list'
@@ -747,13 +862,27 @@ async function submit() {
         ? `${pickedGroups.value[0].group_title} 等 ${pickedGroups.value.length} 群`
         : pickedGroups.value[0].group_title
   const senders = senderPoolIds.value.length > 0 ? [...senderPoolIds.value] : [readerAccountId]
+  if (senders.length > 500) {
+    return toast(`发送账号轮询池最多支持 500 个账号（当前 ${senders.length} 个）`, 'error')
+  }
 
-  const isCaptureOnly = (props.mode === 'watch' || props.mode === 'keyword') && captureOnly.value
   const altTexts = altTextsRaw.value
     .split(/^\s*---\s*$/m)
     .map((s) => s.trim())
     .filter(Boolean)
+  if (!isCaptureMode && contentMode.value !== 'forward' && altTexts.length > 50) {
+    return toast(`多文案轮播候选池最多支持 50 条（当前 ${altTexts.length} 条）`, 'error')
+  }
 
+  if (activeTargetsReader) {
+    try {
+      activeTargetsReader.abort()
+    } catch {
+      // ignore
+    }
+    activeTargetsReader = null
+    loadingTargetsFile.value = false
+  }
   submitting.value = true
   try {
     const task = await api.createDirectTask({
@@ -762,7 +891,7 @@ async function submit() {
       reader_account_id: readerAccountId,
       sender_account_id: senders[0],
       sender_account_ids: senders,
-      daily_limit_per_account: Math.max(0, Math.min(10000, Math.floor(Number(dailyLimitPerAccount.value) || 0))),
+      daily_limit_per_account: dailyLimitClean,
       group_id: primaryGroupId,
       group_title: groupTitle,
       extra_groups: extraGroups,
@@ -780,25 +909,28 @@ async function submit() {
         no_webpage: noWebpage.value,
         silent: silent.value,
       },
-      interval: Math.max(1, Math.min(86400, Math.floor(baseIv))),
+      interval: isCaptureMode ? 15 : Math.max(1, Math.min(86400, Math.floor(baseIv))),
       interval_max:
-        ivMaxVal !== null && ivMaxVal > 0 ? Math.max(1, Math.min(86400, Math.floor(ivMaxVal))) : null,
+        !isCaptureMode && ivMaxVal !== null && ivMaxVal > 0
+          ? Math.max(1, Math.min(86400, Math.floor(ivMaxVal)))
+          : null,
       history_scope: props.mode === 'watch' ? historyScope.value : undefined,
       keywords: props.mode === 'keyword' ? keywords : undefined,
       exclude_keywords: excludeKeywords,
       match_mode: matchMode.value,
-      consent_confirmed: isCaptureOnly ? true : consent.value,
+      consent_confirmed: isCaptureMode ? true : consent.value,
       use_dedup_ledger: useDedupLedger.value,
-      active_start: activeStart.value.trim() || null,
-      active_end: activeEnd.value.trim() || null,
-      alt_texts: contentMode.value === 'forward' ? [] : altTexts,
-      save_to_lead_pool: saveToLeadPool.value || isCaptureOnly,
+      active_start: isCaptureMode ? null : winStart || null,
+      active_end: isCaptureMode ? null : winEnd || null,
+      alt_texts: isCaptureMode || contentMode.value === 'forward' ? [] : altTexts,
+      save_to_lead_pool: saveToLeadPool.value || isCaptureMode,
       lead_tag: leadTag.value.trim(),
-      capture_only: isCaptureOnly,
+      capture_only: isCaptureMode,
       simulate_typing: simulateTyping.value,
       followup_mode: props.mode === 'list' && followupMode.value,
       standby_tag: standbyTag.value,
     })
+    composerGen += 1
     draftCtrl.runSilently(() => {
       taskName.value = ''
       if (props.mode === 'list') {
@@ -817,14 +949,23 @@ async function submit() {
 }
 
 function onLoadCustomTargetsFile(e: Event) {
-  const f = (e.target as HTMLInputElement).files?.[0]
-  if (!f) return
+  const input = e.target as HTMLInputElement
+  const f = input.files?.[0]
+  input.value = ''
+  if (!f || loadingTargetsFile.value || submitting.value) return
   if (f.size > 2 * 1024 * 1024) {
-    ;(e.target as HTMLInputElement).value = ''
     return toast('名单文件不能超过 2 MB', 'error')
   }
+  const gen = composerGen
   const reader = new FileReader()
+  activeTargetsReader = reader
+  loadingTargetsFile.value = true
   reader.onload = () => {
+    if (activeTargetsReader === reader) {
+      activeTargetsReader = null
+      loadingTargetsFile.value = false
+    }
+    if (isUnmounted || gen !== composerGen || props.mode !== 'list') return
     const content = typeof reader.result === 'string' ? reader.result : ''
     customTargetsText.value = customTargetsText.value.trim()
       ? `${customTargetsText.value.trim()}\n${content}`
@@ -832,13 +973,25 @@ function onLoadCustomTargetsFile(e: Event) {
     toast(`已载入名单文件 ${f.name}（共识别 ${parsedCustomTargets.value.length} 人）`, 'info')
   }
   reader.onerror = () => {
-    toast(`读取名单文件「${f.name}」失败，请确认文件可读且为 UTF-8 文本`, 'error')
+    if (activeTargetsReader === reader) {
+      activeTargetsReader = null
+      loadingTargetsFile.value = false
+    }
+    if (!isUnmounted && gen === composerGen) {
+      toast(`读取名单文件「${f.name}」失败，请确认文件可读且为 UTF-8 文本`, 'error')
+    }
+  }
+  reader.onabort = () => {
+    if (activeTargetsReader === reader) {
+      activeTargetsReader = null
+      loadingTargetsFile.value = false
+    }
   }
   reader.readAsText(f)
-  ;(e.target as HTMLInputElement).value = ''
 }
 
 function openDedupLedger() {
+  if (clearingDedup.value) return
   showDedupModal.value = true
 }
 
@@ -947,7 +1100,7 @@ async function del(id: string) {
             <ShieldCheck class="h-3.5 w-3.5" />
             去重库 {{ store.dedup.total }} 条（已发 {{ store.dedup.sent }}）
           </span>
-          <button class="btn btn-xs" @click="openDedupLedger">
+          <button class="btn btn-xs" :disabled="clearingDedup" @click="openDedupLedger">
             <Database class="h-3 w-3" />
             检索 / 导出 / 黑名单
           </button>
@@ -961,7 +1114,7 @@ async function del(id: string) {
       <div class="grid grid-cols-1 gap-3 md:grid-cols-3">
         <div>
           <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">任务名称（必填）</label>
-          <input v-model="taskName" class="input" placeholder="例如：A群新成员通知" />
+          <input v-model="taskName" maxlength="80" class="input" placeholder="例如：A群新成员通知" />
         </div>
         <div v-if="mode === 'list'">
           <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">
@@ -1073,10 +1226,20 @@ async function del(id: string) {
             目标用户名 / ID 名单（每行一个，支持 @username、https://t.me/username 或数字用户 ID，自动去重）
           </label>
           <div class="flex items-center gap-1.5">
-            <label class="btn btn-xs cursor-pointer" title="从本地 TXT 或 CSV 文件载入目标用户名/ID 名单">
+            <label
+              class="btn btn-xs cursor-pointer"
+              :class="{ 'pointer-events-none opacity-50': loadingTargetsFile || submitting }"
+              title="从本地 TXT 或 CSV 文件载入目标用户名/ID 名单"
+            >
               <Upload class="h-3 w-3" />
-              载入 TXT/CSV
-              <input type="file" accept=".txt,.csv,text/plain,text/csv" class="hidden" @change="onLoadCustomTargetsFile" />
+              {{ loadingTargetsFile ? '读取中…' : '载入 TXT/CSV' }}
+              <input
+                type="file"
+                accept=".txt,.csv,text/plain,text/csv"
+                class="hidden"
+                :disabled="loadingTargetsFile || submitting"
+                @change="onLoadCustomTargetsFile"
+              />
             </label>
             <span class="badge badge-blue tabular-nums">已识别 {{ parsedCustomTargets.length }} 人</span>
           </div>
@@ -1194,6 +1357,7 @@ async function del(id: string) {
               <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
               <input
                 v-model="kwTestSample"
+                :disabled="kwTesting"
                 class="input !bg-[var(--surface)] !pl-8 !text-xs"
                 placeholder="输入一条模拟群消息（如：请问 USDT 怎么开户？），点击试测验证上方关键词/正则与排除词…"
                 @keyup.enter="(e) => { if (!e.isComposing) runKeywordTest() }"
@@ -1248,6 +1412,7 @@ async function del(id: string) {
             <span class="text-[var(--muted)]">入池标签：</span>
             <input
               v-model="leadTag"
+              maxlength="40"
               class="input !h-7 !w-36 !bg-[var(--surface)] !text-xs"
               placeholder="留空按命中词打标"
             />
@@ -1265,7 +1430,8 @@ async function del(id: string) {
           <div class="segmented">
             <button
               type="button"
-              class="segmented-btn"
+              :disabled="uploadingImg || uploadingMedia || submitting"
+              class="segmented-btn disabled:opacity-50"
               :class="{ 'segmented-btn-active': contentMode === 'text' }"
               @click="contentMode = 'text'"
             >
@@ -1273,7 +1439,8 @@ async function del(id: string) {
             </button>
             <button
               type="button"
-              class="segmented-btn"
+              :disabled="uploadingImg || uploadingMedia || submitting"
+              class="segmented-btn disabled:opacity-50"
               :class="{ 'segmented-btn-active': contentMode === 'photo' }"
               @click="contentMode = 'photo'"
             >
@@ -1281,7 +1448,8 @@ async function del(id: string) {
             </button>
             <button
               type="button"
-              class="segmented-btn"
+              :disabled="uploadingImg || uploadingMedia || submitting"
+              class="segmented-btn disabled:opacity-50"
               :class="{ 'segmented-btn-active': contentMode === 'document' }"
               @click="contentMode = 'document'"
             >
@@ -1289,7 +1457,8 @@ async function del(id: string) {
             </button>
             <button
               type="button"
-              class="segmented-btn"
+              :disabled="uploadingImg || uploadingMedia || submitting"
+              class="segmented-btn disabled:opacity-50"
               :class="{ 'segmented-btn-active': contentMode === 'forward' }"
               @click="contentMode = 'forward'"
             >
@@ -1368,7 +1537,8 @@ async function del(id: string) {
             <img :src="img.preview" alt="私信配图" class="h-full w-full object-cover" />
             <button
               type="button"
-              class="absolute right-1 top-1 inline-flex h-5 w-5 items-center justify-center rounded bg-black/65 text-white"
+              :disabled="uploadingImg || submitting"
+              class="absolute right-1 top-1 inline-flex h-5 w-5 items-center justify-center rounded bg-black/65 text-white hover:bg-black disabled:opacity-45"
               @click="uploadedImages.splice(idx, 1)"
             >
               <X class="h-3 w-3" />
@@ -1423,7 +1593,8 @@ async function del(id: string) {
             </div>
             <button
               type="button"
-              class="ml-1 inline-flex h-5 w-5 items-center justify-center rounded bg-black/10 text-[var(--ink)]"
+              :disabled="uploadingMedia || submitting"
+              class="ml-1 inline-flex h-5 w-5 items-center justify-center rounded bg-black/10 text-[var(--ink)] hover:bg-black/20 disabled:opacity-45 dark:bg-white/10 dark:hover:bg-white/20"
               @click="uploadedMedia = null"
             >
               <X class="h-3 w-3" />
@@ -1487,7 +1658,7 @@ async function del(id: string) {
           <button
             type="button"
             class="btn btn-xs text-[var(--accent)]"
-            :disabled="aiGeneratingVariants || !text.trim()"
+            :disabled="isComposerBusy || !text.trim()"
             title="根据主私信文案一键生成 3 套防重变体填入下方候选池"
             @click="generateAiAltVariants"
           >
@@ -1538,14 +1709,14 @@ async function del(id: string) {
             v-if="!captureOnly"
             type="button"
             class="btn"
-            :disabled="healthyAccounts.length === 0 || uploadingImg || uploadingMedia"
+            :disabled="healthyAccounts.length === 0 || isComposerBusy"
             title="发 1 条完整渲染效果到自己账号的「收藏夹」，先核对私信排版与附件再批量发送"
             @click="openTestSendModal"
           >
             <Eye class="h-3.5 w-3.5 text-[var(--accent)]" />
             收藏夹预览
           </button>
-          <button class="btn btn-primary" :disabled="submitting || uploadingImg || uploadingMedia" @click="submit">
+          <button class="btn btn-primary" :disabled="isComposerBusy" @click="submit">
             <Send class="h-3.5 w-3.5" />
             {{ submitting ? '创建中…' : captureOnly ? '创建仅采集监控任务' : modeMeta.button }}
           </button>
@@ -1640,6 +1811,7 @@ async function del(id: string) {
           <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">选择预览接收账号</label>
           <AppSelect
             v-model="testSendAccountId"
+            :disabled="testSending"
             :options="healthyAccounts.map((a) => ({ value: a.id, label: `${accountLabel(a)} (${a.status})` }))"
             placeholder="请选择健康账号…"
             empty-text="暂无可用账号"
