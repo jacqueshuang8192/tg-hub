@@ -90,8 +90,13 @@ const presetNameDraft = ref('')
 const savingPreset = ref(false)
 const importingPresets = ref(false)
 const presetImportInput = ref<HTMLInputElement | null>(null)
+const isAccountScoped = computed(() => store.role !== 'admin' && store.allowedTags.length > 0)
+const presetBusy = computed(
+  () => savingPreset.value || deletingPreset.value || importingPresets.value,
+)
 
 let relayPresetsSeq = 0
+let previewSeq = 0
 
 async function loadRelayPresets(silent = true) {
   const seq = ++relayPresetsSeq
@@ -99,6 +104,9 @@ async function loadRelayPresets(silent = true) {
     const list = await api.listRelayPresets()
     if (seq !== relayPresetsSeq) return
     presets.value = list
+    if (selectedPresetId.value && !list.some((p) => p.id === selectedPresetId.value)) {
+      selectedPresetId.value = ''
+    }
   } catch (e: any) {
     if (seq === relayPresetsSeq && !silent) toast(e.message || '加载搬运预设失败', 'error')
   }
@@ -144,6 +152,8 @@ function applyRelayConfigObject(cfg: Partial<RelayPreset>, nameHint?: string) {
   backfillCount.value = Math.max(0, Math.min(30, Math.floor(Number(cfg.backfill_count || 0))))
   skipForwarded.value = Boolean(cfg.skip_forwarded)
   skipMediaOnly.value = Boolean(cfg.skip_media_only)
+  ++previewSeq
+  previewBusy.value = false
   previewResult.value = null
 }
 
@@ -206,9 +216,20 @@ function resolveRelaySendInterval(): number {
 }
 
 async function saveCurrentAsPreset(asCopy = false) {
-  if (savingPreset.value) return
+  if (presetBusy.value) return
   const baseName = presetNameDraft.value.trim() || taskName.value.trim()
   if (!baseName) return toast('请先填写预设名称（或任务名称）', 'error')
+  if (
+    isAccountScoped.value &&
+    sources.value.length === 0 &&
+    targets.value.length === 0 &&
+    !standbyTag.value.trim()
+  ) {
+    return toast(
+      '当前角色受账号分组隔离约束，保存搬运预设至少需绑定 1 个源/目标频道或授权热备标签',
+      'error',
+    )
+  }
   if (selfRelayOverlaps.value.length > 0) {
     const names = selfRelayOverlaps.value.slice(0, 3).map((x) => `「${x.group_title}」`).join('、')
     return toast(`监听源与发布目标存在相同频道/群组（${names}），请先移除冲突目标再保存预设`, 'error')
@@ -257,7 +278,7 @@ async function saveCurrentAsPreset(asCopy = false) {
       skip_media_only: skipMediaOnly.value,
     })
     await loadRelayPresets(true)
-    selectedPresetId.value = saved.id
+    selectedPresetId.value = presets.value.some((p) => p.id === saved.id) ? saved.id : ''
     presetNameDraft.value = saved.name
     toast(wasOverwrite ? `搬运预设「${saved.name}」已更新` : `搬运预设「${saved.name}」已保存`, 'success')
   } catch (e: any) {
@@ -268,7 +289,7 @@ async function saveCurrentAsPreset(asCopy = false) {
 }
 
 async function removeSelectedPreset() {
-  if (deletingPreset.value || savingPreset.value || importingPresets.value) return
+  if (presetBusy.value) return
   const found = presets.value.find((p) => p.id === selectedPresetId.value)
   if (!found) return
   deletingPreset.value = true
@@ -335,7 +356,7 @@ function exportRelayPresetsJson() {
 async function onImportRelayPresetsJson(e: Event) {
   const input = e.target as HTMLInputElement
   const file = input.files?.[0]
-  if (!file || importingPresets.value) {
+  if (!file || presetBusy.value) {
     input.value = ''
     return
   }
@@ -353,10 +374,12 @@ async function onImportRelayPresetsJson(e: Event) {
       throw new Error('JSON 格式无效：应为搬运预设对象或数组')
     }
     const localAccIds = new Set(store.accounts.map((a) => a.id))
-    const isScoped = store.role !== 'admin' && store.allowedTags.length > 0
-    const allowedTagLowers = new Set(
-      store.allowedTags.map((t) => t.trim().replace(/^#+/, '').trim().toLowerCase()).filter(Boolean),
-    )
+    const isScoped = isAccountScoped.value
+    const allowedTagsClean = store.allowedTags
+      .map((t) => t.trim().replace(/^#+/, '').trim())
+      .filter(Boolean)
+    const allowedTagLowers = new Set(allowedTagsClean.map((t) => t.toLowerCase()))
+    const defaultScopedStandby = allowedTagsClean[0] || ''
     let imported = 0
     let skipped = 0
     let failed = 0
@@ -376,6 +399,14 @@ async function onImportRelayPresetsJson(e: Event) {
       let standby = typeof row?.standby_tag === 'string' ? row.standby_tag.trim().replace(/^#+/, '').trim() : ''
       if (isScoped && standby && !allowedTagLowers.has(standby.toLowerCase())) {
         standby = ''
+      }
+      if (isScoped && validSources.length === 0 && validTargets.length === 0 && !standby) {
+        if (defaultScopedStandby) {
+          standby = defaultScopedStandby
+        } else {
+          skipped++
+          continue
+        }
       }
       const replacements: TextReplacementRule[] = Array.isArray(row?.replacements)
         ? row.replacements
@@ -466,9 +497,10 @@ async function runRelayPreview() {
   if (!sampleText.value.trim() && !sampleHasMedia.value) {
     return toast('请先粘贴一条源频道示例消息（或勾选「含媒体附件」）', 'error')
   }
+  const seq = ++previewSeq
   previewBusy.value = true
   try {
-    previewResult.value = await api.previewRelayPipeline({
+    const res = await api.previewRelayPipeline({
       sample_text: sampleText.value,
       source_title: sources.value[0]?.group_title || '示例源频道',
       include_keywords: includeKeywordsText.value
@@ -489,10 +521,12 @@ async function runRelayPreview() {
       sample_is_forwarded: sampleIsForwarded.value,
       sample_has_media: sampleHasMedia.value,
     })
+    if (seq !== previewSeq) return
+    previewResult.value = res
   } catch (e: any) {
-    toast(e.message || '预览洗稿规则失败', 'error')
+    if (seq === previewSeq) toast(e.message || '预览洗稿规则失败', 'error')
   } finally {
-    previewBusy.value = false
+    if (seq === previewSeq) previewBusy.value = false
   }
 }
 
@@ -712,6 +746,7 @@ async function del(id: string) {
             size="xs"
             surface="card"
             fit
+            :disabled="presetBusy"
             :menu-min-width="200"
             @update:model-value="onSelectPreset($event)"
           />
@@ -719,7 +754,7 @@ async function del(id: string) {
             v-if="selectedPresetId"
             type="button"
             class="btn btn-ghost btn-xs text-rose-600 dark:text-rose-400"
-            :disabled="deletingPreset"
+            :disabled="presetBusy"
             title="删除当前选中的搬运预设"
             @click="removeSelectedPreset"
           >
@@ -730,14 +765,15 @@ async function del(id: string) {
         <div class="flex flex-wrap items-center gap-1.5">
           <input
             v-model="presetNameDraft"
+            :disabled="presetBusy"
             class="input !w-52 !bg-[var(--surface)] !py-1 !text-xs"
             placeholder="方案名称（如：币圈快讯洗稿）"
-            @keyup.enter="(e) => { if (!e.isComposing) saveCurrentAsPreset(false) }"
+            @keyup.enter="(e) => { if (!e.isComposing && !presetBusy) saveCurrentAsPreset(false) }"
           />
           <button
             type="button"
             class="btn btn-xs"
-            :disabled="savingPreset"
+            :disabled="presetBusy"
             @click="saveCurrentAsPreset(false)"
           >
             <Save class="h-3 w-3" />
@@ -747,7 +783,7 @@ async function del(id: string) {
             v-if="selectedPresetId"
             type="button"
             class="btn btn-xs"
-            :disabled="savingPreset"
+            :disabled="presetBusy"
             title="保留原预设，将当前配置另存为一份独立的新预设方案"
             @click="saveCurrentAsPreset(true)"
           >
@@ -764,7 +800,7 @@ async function del(id: string) {
           <button
             type="button"
             class="btn btn-xs"
-            :disabled="importingPresets"
+            :disabled="presetBusy"
             title="从团队共享或跨实例导出的 JSON 文件批量导入搬运过滤与洗稿预设"
             @click="presetImportInput?.click()"
           >

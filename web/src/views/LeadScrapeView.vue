@@ -48,7 +48,7 @@ import TargetPickerModal from '../components/TargetPickerModal.vue'
 import LeadFollowupScheduleModal from '../components/leads/LeadFollowupScheduleModal.vue'
 import LeadImportModal from '../components/leads/LeadImportModal.vue'
 import { useEscapeKey } from '../composables/useEscapeKey'
-import { askConfirm, store, toast } from '../stores/app'
+import { askConfirm, refreshAutoReplyRules, refreshSchedules, store, toast } from '../stores/app'
 
 const emit = defineEmits<{ (e: 'navigate', tab: string): void }>()
 
@@ -131,7 +131,12 @@ const manageLeadToTag = ref('')
 const manageLeadSyncRefs = ref(true)
 const manageLeadTagBusy = ref(false)
 let poolLoadSeq = 0
+let funnelSeq = 0
+const confirmedStatusByUid = new Map<number, LeadCrmStatus>()
 const canClearPool = computed(() => store.role === 'admin' || store.allowedTags.length === 0)
+const showMaxFollowups = computed(
+  () => poolSilentHours.value > 0 || poolStatusFilter.value === 'contacted',
+)
 
 useEscapeKey(
   () => Boolean(showLeadTagModal.value || editingNoteLead.value || poolActionsMenuOpen.value),
@@ -179,7 +184,10 @@ function openImportModal() {
 }
 
 function onLeadsImported(payload: { funnel?: LeadFunnelStats; total: number }) {
-  if (payload.funnel) funnel.value = payload.funnel
+  if (payload.funnel) {
+    ++funnelSeq
+    funnel.value = payload.funnel
+  }
   poolTotal.value = payload.total
   void loadLeadPool(true)
 }
@@ -265,7 +273,10 @@ async function submitRenameLeadTag() {
     )
     manageLeadFromTag.value = ''
     manageLeadToTag.value = ''
-    await loadLeadPool(true)
+    const postRefresh: Promise<unknown>[] = [loadLeadPool(true)]
+    if (res.updated_rules > 0) postRefresh.push(refreshAutoReplyRules().catch(() => {}))
+    if (res.updated_schedules > 0) postRefresh.push(refreshSchedules().catch(() => {}))
+    await Promise.all(postRefresh)
   } catch (e: any) {
     toast(e.message || '线索标签改名/合并失败', 'error')
   } finally {
@@ -311,7 +322,7 @@ async function submitDeleteLeadTag(tag: string, count: number) {
 }
 
 function activityRank(label?: string): number {
-  if (label === '在线') return 5
+  if (label === '在线' || label === '刚发言') return 5
   if (label === '近期活跃') return 4
   if (label === '一周内') return 3
   if (label === '一月内') return 2
@@ -365,7 +376,7 @@ const hasActivePoolFilters = computed(
         poolSearch.value.trim() ||
         poolStatusFilter.value !== 'all' ||
         poolSilentHours.value > 0 ||
-        poolMaxFollowups.value >= 0 ||
+        (showMaxFollowups.value && poolMaxFollowups.value >= 0) ||
         poolExcludeDedup.value ||
         poolPremiumOnly.value ||
         poolRequireUsername.value,
@@ -534,12 +545,14 @@ function selectFunnelStatus(status: 'all' | LeadCrmStatus) {
   poolStatusFilter.value = status
   if (status !== 'contacted') {
     poolSilentHours.value = 0
+    poolMaxFollowups.value = -1
   }
   loadLeadPool(false)
 }
 
 async function loadLeadPool(silent = false) {
   const reqSeq = ++poolLoadSeq
+  const fSeq = ++funnelSeq
   poolLoading.value = true
   try {
     const res = await api.listLeadPool({
@@ -548,16 +561,20 @@ async function loadLeadPool(silent = false) {
       q: poolSearch.value.trim() || undefined,
       exclude_dedup: poolExcludeDedup.value,
       silent_hours: poolSilentHours.value > 0 ? poolSilentHours.value : undefined,
-      max_followups: poolMaxFollowups.value >= 0 ? poolMaxFollowups.value : undefined,
+      max_followups:
+        showMaxFollowups.value && poolMaxFollowups.value >= 0 ? poolMaxFollowups.value : undefined,
       premium_only: poolPremiumOnly.value || undefined,
       require_username: poolRequireUsername.value || undefined,
       limit: 500,
     })
     if (reqSeq !== poolLoadSeq) return
     poolEntries.value = res.entries
+    for (const entry of res.entries) {
+      confirmedStatusByUid.set(entry.user_id, entry.status)
+    }
     poolPage.value = 1
     poolTotal.value = res.total
-    if (res.funnel) funnel.value = res.funnel
+    if (res.funnel && fSeq === funnelSeq) funnel.value = res.funnel
     // 优先使用服务端全库聚合的标签分布统计（不因分页 500 条或单标签筛选而失真）
     if (Array.isArray(res.tag_counts)) {
       knownPoolTags.value = res.tag_counts
@@ -629,16 +646,20 @@ function quickFilterPoolSearch(val: string) {
 const statusUpdateSeq = new Map<number, number>()
 
 async function updateLeadStatus(e: LeadPoolEntry, nextStatus: LeadCrmStatus) {
-  const prev = e.status
+  const confirmed = confirmedStatusByUid.get(e.user_id) ?? e.status
   const seq = (statusUpdateSeq.get(e.user_id) || 0) + 1
   statusUpdateSeq.set(e.user_id, seq)
+  const fSeq = ++funnelSeq
   e.status = nextStatus
   try {
     const res = await api.updateLeadPoolItem(e.user_id, { status: nextStatus })
-    if (statusUpdateSeq.get(e.user_id) === seq && res.funnel) funnel.value = res.funnel
+    if (statusUpdateSeq.get(e.user_id) === seq) {
+      confirmedStatusByUid.set(e.user_id, nextStatus)
+    }
+    if (fSeq === funnelSeq && res.funnel) funnel.value = res.funnel
   } catch (err: any) {
     if (statusUpdateSeq.get(e.user_id) === seq) {
-      e.status = prev
+      e.status = confirmed
       toast(err.message || '更新线索状态失败', 'error')
     }
   }
@@ -671,6 +692,7 @@ async function saveNoteEditor() {
   const cleanTag = editingTagDraft.value.trim().replace(/^#+/, '').trim()
   const cleanNote = editingNoteDraft.value.trim()
   const prevTag = (target.tag || '').trim()
+  const fSeq = ++funnelSeq
   try {
     const res = await api.updateLeadPoolItem(target.user_id, {
       tag: cleanTag,
@@ -678,7 +700,7 @@ async function saveNoteEditor() {
     })
     target.tag = cleanTag
     target.note = cleanNote
-    if (res.funnel) funnel.value = res.funnel
+    if (fSeq === funnelSeq && res.funnel) funnel.value = res.funnel
     if (editingNoteLead.value?.user_id === target.user_id) {
       editingNoteLead.value = null
     }
@@ -694,7 +716,7 @@ async function saveNoteEditor() {
 }
 
 async function applyBatchCrm() {
-  if (batchBusy.value || clearingPool.value) return
+  if (batchBusy.value || clearingPool.value || removingLeadId.value !== null) return
   const ids = Array.from(selectedPoolIds.value)
   if (ids.length === 0) return toast('请先勾选要批量处理的线索', 'error')
   const cleanBatchTag = batchTag.value.trim().replace(/^#+/, '').trim()
@@ -702,13 +724,14 @@ async function applyBatchCrm() {
     return toast('请选择批量修改的状态或输入新的分组标签', 'error')
   }
   batchBusy.value = true
+  const fSeq = ++funnelSeq
   try {
     const res = await api.batchUpdateLeadPool({
       user_ids: ids,
       status: batchStatus.value || undefined,
       tag: cleanBatchTag || undefined,
     })
-    if (res.funnel) funnel.value = res.funnel
+    if (fSeq === funnelSeq && res.funnel) funnel.value = res.funnel
     toast(`已批量更新 ${res.updated} 条线索`, 'success')
     batchStatus.value = ''
     batchTag.value = ''
@@ -721,7 +744,7 @@ async function applyBatchCrm() {
 }
 
 async function batchBlacklistSelected() {
-  if (batchBusy.value || clearingPool.value) return
+  if (batchBusy.value || clearingPool.value || removingLeadId.value !== null) return
   const ids = Array.from(selectedPoolIds.value)
   if (ids.length === 0) return toast('请先勾选需要拉黑的线索', 'error')
   batchBusy.value = true
@@ -733,9 +756,10 @@ async function batchBlacklistSelected() {
       danger: true,
     })
     if (!ok) return
+    const fSeq = ++funnelSeq
     const bl = await api.dedupAddBlacklist(ids.join('\n'))
     const upd = await api.batchUpdateLeadPool({ user_ids: ids, status: 'ignored' })
-    if (upd.funnel) funnel.value = upd.funnel
+    if (fSeq === funnelSeq && upd.funnel) funnel.value = upd.funnel
     selectedPoolIds.value = new Set()
     await loadLeadPool(true)
     toast(`已拉黑 ${bl.added} 位客户并更新 ${upd.updated} 条 CRM 状态为「无效/跳过」`, 'success')
@@ -747,7 +771,7 @@ async function batchBlacklistSelected() {
 }
 
 async function batchDeleteSelected() {
-  if (batchBusy.value || clearingPool.value) return
+  if (!canClearPool.value || batchBusy.value || clearingPool.value || removingLeadId.value !== null) return
   const ids = Array.from(selectedPoolIds.value)
   if (ids.length === 0) return toast('请先勾选需要移除的线索', 'error')
   batchBusy.value = true
@@ -777,11 +801,12 @@ function clickPoolTagChip(tag: string) {
 }
 
 async function removePoolLead(uid: number) {
-  if (removingLeadId.value === uid || batchBusy.value || clearingPool.value) return
+  if (!canClearPool.value || removingLeadId.value !== null || batchBusy.value || clearingPool.value) return
   removingLeadId.value = uid
   try {
     const res = await api.deleteLeadPool([uid])
     poolEntries.value = poolEntries.value.filter((x) => x.user_id !== uid)
+    confirmedStatusByUid.delete(uid)
     poolTotal.value = res.total
     const next = new Set(selectedPoolIds.value)
     next.delete(uid)
@@ -796,7 +821,7 @@ async function removePoolLead(uid: number) {
 }
 
 async function clearPool() {
-  if (clearingPool.value || batchBusy.value) return
+  if (!canClearPool.value || clearingPool.value || batchBusy.value || removingLeadId.value !== null) return
   clearingPool.value = true
   try {
     const ok = await askConfirm({
@@ -808,8 +833,10 @@ async function clearPool() {
     if (!ok) return
     const res = await api.clearLeadPool()
     ++poolLoadSeq
+    ++funnelSeq
     poolLoading.value = false
     poolEntries.value = []
+    confirmedStatusByUid.clear()
     selectedPoolIds.value = new Set()
     knownPoolTags.value = []
     poolTagFilter.value = ''
@@ -840,7 +867,8 @@ async function exportPoolCsv() {
     q: poolSearch.value.trim() || undefined,
     exclude_dedup: poolExcludeDedup.value || undefined,
     silent_hours: poolSilentHours.value > 0 ? poolSilentHours.value : undefined,
-    max_followups: poolMaxFollowups.value >= 0 ? poolMaxFollowups.value : undefined,
+    max_followups:
+      showMaxFollowups.value && poolMaxFollowups.value >= 0 ? poolMaxFollowups.value : undefined,
     premium_only: poolPremiumOnly.value || undefined,
     require_username: poolRequireUsername.value || undefined,
   })
@@ -966,7 +994,7 @@ function sendToDirectList() {
 }
 
 function activityBadgeClass(label?: string): string {
-  if (label === '在线' || label === '近期活跃') return 'badge-green'
+  if (label === '在线' || label === '刚发言' || label === '近期活跃') return 'badge-green'
   if (label === '一周内') return 'badge-blue'
   if (label === '一月内') return 'badge-amber'
   return 'badge-gray'
@@ -1582,7 +1610,7 @@ function activityBadgeClass(label?: string): string {
               class="cursor-pointer rounded-[4px] px-2 py-0.5 text-[11.5px] font-medium transition-colors"
               :class="
                 poolTagFilter.trim() === item.tag
-                  ? 'bg-[var(--accent)] text-white'
+                  ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
                   : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
               "
               @click="clickPoolTagChip(item.tag)"
@@ -1633,8 +1661,9 @@ function activityBadgeClass(label?: string): string {
               批量拉黑
             </button>
             <button
+              v-if="canClearPool"
               class="btn btn-danger btn-xs"
-              :disabled="batchBusy"
+              :disabled="batchBusy || clearingPool || removingLeadId !== null"
               title="从本地 CRM 线索池批量移除已勾选记录"
               @click="batchDeleteSelected"
             >
@@ -1776,8 +1805,9 @@ function activityBadgeClass(label?: string): string {
                       <Pencil class="h-3 w-3" />
                     </button>
                     <button
+                      v-if="canClearPool"
                       class="btn btn-ghost btn-xs"
-                      :disabled="removingLeadId === e.user_id || batchBusy || clearingPool"
+                      :disabled="removingLeadId !== null || batchBusy || clearingPool"
                       @click="removePoolLead(e.user_id)"
                     >
                       移除
@@ -1821,7 +1851,7 @@ function activityBadgeClass(label?: string): string {
       :open="showFollowupSched"
       :initial-tag="poolTagFilter"
       :initial-silent-hours="poolSilentHours"
-      :initial-max-followups="poolMaxFollowups"
+      :initial-max-followups="showMaxFollowups ? poolMaxFollowups : -1"
       @close="showFollowupSched = false"
     />
     <LeadImportModal

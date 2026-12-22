@@ -87,7 +87,18 @@ async function startEngageNow() {
     engageVoteOption.value !== '' && engageVoteOption.value !== null
       ? Number(engageVoteOption.value)
       : null
-  const reactionProb = Math.max(0, Math.min(100, Math.floor(Number(engageReactionProb.value) || 0)))
+  let reactionProb = 0
+  if (engageSendReaction.value) {
+    const rawProbVal = engageReactionProb.value as number | string
+    if (rawProbVal === '' || rawProbVal === null || rawProbVal === undefined) {
+      return toast('开启表情点赞时请填写点赞触发概率（0–100%）', 'error')
+    }
+    const parsedProb = Number(rawProbVal)
+    if (!Number.isFinite(parsedProb) || parsedProb < 0 || parsedProb > 100) {
+      return toast('表情点赞触发概率需在 0–100% 之间', 'error')
+    }
+    reactionProb = Math.floor(parsedProb)
+  }
   const effectiveReaction = engageSendReaction.value && reactionProb > 0
   if (
     !engageIncrementView.value &&
@@ -102,18 +113,26 @@ async function startEngageNow() {
       'error',
     )
   }
-  const comment_texts = engageCommentsText.value
-    .split('\n')
-    .map((s) => s.trim())
-    .filter(Boolean)
+  const comment_texts = engageEnableComment.value
+    ? engageCommentsText.value
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : []
   if (engageEnableComment.value && comment_texts.length === 0) {
     return toast('开启讨论区评论时请至少填写一条评论话术', 'error')
   }
-  const reaction_emojis = engageEmojisText.value
-    .split(/[\s,，]+/)
-    .map((s) => s.trim())
-    .filter(Boolean)
-  const rawIv = Number(engageInterval.value)
+  const reaction_emojis = engageSendReaction.value
+    ? engageEmojisText.value
+        .split(/[\s,，]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : []
+  const rawIvVal = engageInterval.value as number | string
+  if (rawIvVal === '' || rawIvVal === null || rawIvVal === undefined) {
+    return toast('请填写互动基础间隔（1–3600 秒）', 'error')
+  }
+  const rawIv = Number(rawIvVal)
   if (!Number.isFinite(rawIv) || rawIv < 1 || rawIv > 3600) {
     return toast('互动基础间隔需在 1–3600 秒之间', 'error')
   }
@@ -138,8 +157,12 @@ async function startEngageNow() {
       post_link: engagePostLink.value.trim(),
       increment_view: engageIncrementView.value,
       send_reaction: engageSendReaction.value,
-      reaction_emojis: reaction_emojis.length > 0 ? reaction_emojis : ['👍', '❤️', '🔥'],
-      reaction_probability: reactionProb,
+      reaction_emojis: engageSendReaction.value
+        ? reaction_emojis.length > 0
+          ? reaction_emojis
+          : ['👍', '❤️', '🔥']
+        : [],
+      reaction_probability: engageSendReaction.value ? reactionProb : 0,
       vote_option_index:
         voteIdx !== null && Number.isFinite(voteIdx) && voteIdx >= 0 ? Math.floor(voteIdx) : null,
       enable_comment: engageEnableComment.value,
@@ -245,9 +268,11 @@ function validateScopedGraduation(payload: {
   graduate_add_tag: string
 }): string | null {
   if (!isAccountScoped.value || payload.graduate_after_runs <= 0) return null
-  const addTag = payload.graduate_add_tag.trim()
-  const rmTag = payload.graduate_remove_tag.trim()
-  if (addTag && !store.allowedTags.some((t) => t.toLowerCase() === addTag.toLowerCase())) {
+  const norm = (s: string) => s.trim().replace(/^#+/, '').trim().toLowerCase()
+  const addTag = norm(payload.graduate_add_tag)
+  const rmTag = norm(payload.graduate_remove_tag)
+  const allowedLowers = store.allowedTags.map(norm).filter(Boolean)
+  if (addTag && !allowedLowers.includes(addTag)) {
     return `当前角色受账号分组隔离约束，晋升新标签仅限授权标签（${store.allowedTags.map((t) => `#${t}`).join(' / ')}）`
   }
   if (rmTag && !addTag) {
@@ -300,42 +325,56 @@ function formatScheduleWeekdays(wds: unknown): string {
 function loadWarmupFromSchedule(s: ScheduledJob) {
   const p = (s.payload || {}) as Record<string, any>
   const validIds = new Set(store.accounts.map((a) => a.id))
-  if (Array.isArray(p.account_ids) && p.account_ids.length > 0) {
-    selectedIds.value = new Set(p.account_ids.filter((id: string) => validIds.has(id)))
-  }
-  if (Array.isArray(p.account_tags)) {
-    scheduleTags.value = new Set(
-      p.account_tags.map((t: unknown) => String(t ?? '').trim().replace(/^#+/, '')).filter(Boolean),
-    )
+  const normTag = (t: string) => t.trim().replace(/^#+/, '').trim().toLowerCase()
+  const allowedClean = store.allowedTags.map((t) => t.trim().replace(/^#+/, '').trim()).filter(Boolean)
+  const allowedLowers = new Set(allowedClean.map((t) => t.toLowerCase()))
+
+  // 先重置为干净默认值，防止旧表单残留选中号/毕业规则/互聊配置串味
+  selectedIds.value =
+    Array.isArray(p.account_ids) && p.account_ids.length > 0
+      ? new Set(p.account_ids.filter((id: string) => validIds.has(id)))
+      : new Set()
+  const rawTags = Array.isArray(p.account_tags)
+    ? p.account_tags.map((t: unknown) => String(t ?? '').trim().replace(/^#+/, '').trim()).filter(Boolean)
+    : []
+  scheduleTags.value = new Set(
+    isAccountScoped.value ? rawTags.filter((t) => allowedLowers.has(t.toLowerCase())) : rawTags,
+  )
+  channelsText.value = Array.isArray(p.channel_links) ? p.channel_links.join('\n') : ''
+  channelsPerRun.value = typeof p.channels_per_run === 'number' ? p.channels_per_run : 0
+  readMessages.value = typeof p.read_messages === 'boolean' ? p.read_messages : false
+  sendReactions.value = typeof p.send_reactions === 'boolean' ? p.send_reactions : false
+  reactionProbability.value = typeof p.reaction_probability === 'number' ? p.reaction_probability : 65
+  emojisText.value =
+    Array.isArray(p.reaction_emojis) && p.reaction_emojis.length > 0
+      ? p.reaction_emojis.join(' ')
+      : '👍 ❤️ 🔥 👏 🎉'
+  browseJoinedGroups.value = typeof p.browse_joined_groups === 'boolean' ? p.browse_joined_groups : false
+  saveNoteToSelf.value = typeof p.save_note_to_self === 'boolean' ? p.save_note_to_self : false
+  selfNotesText.value =
+    Array.isArray(p.self_messages) && p.self_messages.length > 0
+      ? p.self_messages.join('\n')
+      : '{早安|今日记录|打卡}：整理待办清单\n{学习笔记|备忘}：保持节奏，稳步推进\n{日常记录|状态}：一切正常'
+  enableP2pChat.value = typeof p.enable_p2p_chat === 'boolean' ? p.enable_p2p_chat : false
+  p2pMessagesText.value =
+    Array.isArray(p.p2p_messages) && p.p2p_messages.length > 0
+      ? p.p2p_messages.join('\n')
+      : '{你好呀|哈喽|嗨}，{最近怎么样|今天忙不忙}？\n{挺好的|还可以|刚忙完}，{你那边呢|最近还好吗}？\n{一切顺利|都挺稳的}，{有空常联系|回聊}！'
+  concurrency.value = typeof p.concurrency === 'number' ? p.concurrency : 2
+  actionMin.value = typeof p.action_interval_min === 'number' ? p.action_interval_min : 4
+  actionMax.value = typeof p.action_interval_max === 'number' ? p.action_interval_max : 12
+  accountInterval.value = typeof p.account_interval === 'number' ? p.account_interval : 5
+  graduateAfterRuns.value = typeof p.graduate_after_runs === 'number' ? p.graduate_after_runs : 0
+  graduateRemoveTag.value = typeof p.graduate_remove_tag === 'string' ? p.graduate_remove_tag : ''
+  const nextAddTag = typeof p.graduate_add_tag === 'string' ? p.graduate_add_tag : ''
+  if (isAccountScoped.value && allowedClean.length > 0) {
+    graduateAddTag.value =
+      nextAddTag.trim() && allowedLowers.has(normTag(nextAddTag)) ? nextAddTag : allowedClean[0]
   } else {
-    scheduleTags.value = new Set()
+    graduateAddTag.value = nextAddTag
   }
-  if (Array.isArray(p.channel_links)) channelsText.value = p.channel_links.join('\n')
-  if (typeof p.channels_per_run === 'number') channelsPerRun.value = p.channels_per_run
-  if (typeof p.read_messages === 'boolean') readMessages.value = p.read_messages
-  if (typeof p.send_reactions === 'boolean') sendReactions.value = p.send_reactions
-  if (typeof p.reaction_probability === 'number') reactionProbability.value = p.reaction_probability
-  if (Array.isArray(p.reaction_emojis) && p.reaction_emojis.length > 0) {
-    emojisText.value = p.reaction_emojis.join(' ')
-  }
-  if (typeof p.browse_joined_groups === 'boolean') browseJoinedGroups.value = p.browse_joined_groups
-  if (typeof p.save_note_to_self === 'boolean') saveNoteToSelf.value = p.save_note_to_self
-  if (Array.isArray(p.self_messages) && p.self_messages.length > 0) {
-    selfNotesText.value = p.self_messages.join('\n')
-  }
-  if (typeof p.enable_p2p_chat === 'boolean') enableP2pChat.value = p.enable_p2p_chat
-  if (Array.isArray(p.p2p_messages) && p.p2p_messages.length > 0) {
-    p2pMessagesText.value = p.p2p_messages.join('\n')
-  }
-  if (typeof p.concurrency === 'number') concurrency.value = p.concurrency
-  if (typeof p.action_interval_min === 'number') actionMin.value = p.action_interval_min
-  if (typeof p.action_interval_max === 'number') actionMax.value = p.action_interval_max
-  if (typeof p.account_interval === 'number') accountInterval.value = p.account_interval
-  if (typeof p.graduate_after_runs === 'number') graduateAfterRuns.value = p.graduate_after_runs
-  if (typeof p.graduate_remove_tag === 'string') graduateRemoveTag.value = p.graduate_remove_tag
-  if (typeof p.graduate_add_tag === 'string') graduateAddTag.value = p.graduate_add_tag
-  if (s.daily_time) dailyTime.value = s.daily_time
-  if (typeof p.jitter_minutes === 'number') scheduleJitter.value = p.jitter_minutes
+  dailyTime.value = s.daily_time || '09:30'
+  scheduleJitter.value = typeof p.jitter_minutes === 'number' ? p.jitter_minutes : 0
   scheduleWeekdays.value = Array.isArray(p.weekdays) ? [...p.weekdays] : []
   scheduleName.value = s.name
   toast(`已将养号计划「${s.name}」的全部参数载入左侧表单`, 'info')
@@ -372,31 +411,44 @@ function buildPayload() {
     .split('\n')
     .map((s) => s.trim())
     .filter(Boolean)
-  const reaction_emojis = emojisText.value
-    .split(/[\s,，]+/)
-    .map((s) => s.trim())
-    .filter(Boolean)
-  const self_messages = selfNotesText.value
-    .split('\n')
-    .map((s) => s.trim())
-    .filter(Boolean)
-  const p2p_messages = p2pMessagesText.value
-    .split('\n')
-    .map((s) => s.trim())
-    .filter(Boolean)
+  const reaction_emojis = sendReactions.value
+    ? emojisText.value
+        .split(/[\s,，]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : []
+  const self_messages = saveNoteToSelf.value
+    ? selfNotesText.value
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : []
+  const p2p_messages = enableP2pChat.value
+    ? p2pMessagesText.value
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : []
   const minIv = Math.max(1, Math.min(300, Math.floor(Number(actionMin.value) || 4)))
   const maxIv = Math.max(minIv, Math.min(600, Math.floor(Number(actionMax.value) || 12)))
   const rawAccIv = Number(accountInterval.value)
   const safeAccIv = Number.isFinite(rawAccIv) ? Math.max(0, Math.min(600, Math.floor(rawAccIv))) : 5
   const safeGradRuns = Math.max(0, Math.min(365, Math.floor(Number(graduateAfterRuns.value) || 0)))
+  const safeProb = sendReactions.value
+    ? Math.max(0, Math.min(100, Math.floor(Number(reactionProbability.value) || 0)))
+    : 0
   return {
     account_ids,
     channel_links,
     channels_per_run: Math.max(0, Math.min(50, Math.floor(Number(channelsPerRun.value) || 0))),
     read_messages: readMessages.value,
     send_reactions: sendReactions.value,
-    reaction_probability: Math.max(0, Math.min(100, Math.floor(Number(reactionProbability.value) || 0))),
-    reaction_emojis: reaction_emojis.length > 0 ? reaction_emojis : ['👍', '❤️', '🔥'],
+    reaction_probability: safeProb,
+    reaction_emojis: sendReactions.value
+      ? reaction_emojis.length > 0
+        ? reaction_emojis
+        : ['👍', '❤️', '🔥']
+      : [],
     browse_joined_groups: browseJoinedGroups.value,
     save_note_to_self: saveNoteToSelf.value,
     self_messages,
@@ -435,20 +487,42 @@ function onLoadChannelsFile(e: Event) {
 }
 
 function validateWarmupIntervals(): string | null {
-  const rawMin = Number(actionMin.value)
+  const rawMinVal = actionMin.value as number | string
+  if (rawMinVal === '' || rawMinVal === null || rawMinVal === undefined) {
+    return '请填写单步动作最小间隔（1–300 秒）'
+  }
+  const rawMin = Number(rawMinVal)
   if (!Number.isFinite(rawMin) || rawMin < 1 || rawMin > 300) {
     return '单步动作最小间隔需在 1–300 秒之间'
   }
-  const rawMax = Number(actionMax.value)
+  const rawMaxVal = actionMax.value as number | string
+  if (rawMaxVal === '' || rawMaxVal === null || rawMaxVal === undefined) {
+    return '请填写单步动作最大间隔（1–600 秒）'
+  }
+  const rawMax = Number(rawMaxVal)
   if (!Number.isFinite(rawMax) || rawMax < 1 || rawMax > 600) {
     return '单步动作最大间隔需在 1–600 秒之间'
   }
   if (Math.floor(rawMax) < Math.floor(rawMin)) {
     return '单步动作最大间隔不能小于最小间隔'
   }
-  const rawAcc = Number(accountInterval.value)
+  const rawAccVal = accountInterval.value as number | string
+  if (rawAccVal === '' || rawAccVal === null || rawAccVal === undefined) {
+    return '请填写切换账号等待时间（0–600 秒）'
+  }
+  const rawAcc = Number(rawAccVal)
   if (!Number.isFinite(rawAcc) || rawAcc < 0 || rawAcc > 600) {
     return '切换账号等待时间需在 0–600 秒之间'
+  }
+  if (sendReactions.value) {
+    const rawProbVal = reactionProbability.value as number | string
+    if (rawProbVal === '' || rawProbVal === null || rawProbVal === undefined) {
+      return '开启表情点赞时请填写点赞概率（0–100%）'
+    }
+    const rawProb = Number(rawProbVal)
+    if (!Number.isFinite(rawProb) || rawProb < 0 || rawProb > 100) {
+      return '表情点赞概率需在 0–100% 之间'
+    }
   }
   return null
 }
@@ -950,8 +1024,8 @@ async function deleteWarmupTask(id: string) {
               type="button"
               class="btn btn-xs"
               :class="
-                graduateAddTag.trim().toLowerCase() === tg.toLowerCase()
-                  ? '!bg-[var(--accent)] !text-white'
+                graduateAddTag.trim().replace(/^#+/, '').trim().toLowerCase() === tg.toLowerCase()
+                  ? '!bg-[var(--accent)] !text-[var(--accent-ink)]'
                   : '!bg-[var(--surface)]'
               "
               @click="graduateAddTag = tg"
@@ -1056,7 +1130,7 @@ async function deleteWarmupTask(id: string) {
                 class="btn btn-xs"
                 :class="
                   scheduleTags.has(tg)
-                    ? '!bg-[var(--accent)] !text-white'
+                    ? '!bg-[var(--accent)] !text-[var(--accent-ink)]'
                     : '!bg-[var(--surface)]'
                 "
                 @click="toggleScheduleTag(tg)"
@@ -1366,7 +1440,7 @@ async function deleteWarmupTask(id: string) {
               </div>
               <div>
                 <label class="mb-1 block text-[11px] text-[var(--muted)]">随机间隔上限（秒）</label>
-                <input v-model="engageIntervalMax" type="number" min="1" max="3600" class="input !bg-[var(--surface)] tabular-nums text-xs" placeholder="15" />
+                <input v-model="engageIntervalMax" type="number" min="0" max="3600" class="input !bg-[var(--surface)] tabular-nums text-xs" placeholder="15" />
               </div>
             </div>
 

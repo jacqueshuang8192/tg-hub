@@ -68,10 +68,15 @@ function onDocumentPointerDown(ev: MouseEvent) {
 
 onBeforeUnmount(() => {
   document.removeEventListener('mousedown', onDocumentPointerDown)
+  if (accountsReloadTimer) {
+    clearTimeout(accountsReloadTimer)
+    accountsReloadTimer = null
+  }
 })
 
 const loading = ref(false)
 let loadDirSeq = 0
+let accountsReloadTimer: ReturnType<typeof setTimeout> | null = null
 const refreshingAll = ref(false)
 const entries = ref<GroupDirectoryEntry[]>([])
 const summary = ref({
@@ -80,6 +85,31 @@ const summary = ref({
   overlapping_groups: 0,
   low_health_groups: 0,
   tagged_groups: 0,
+})
+
+/** 将 SSE 实时推送的 store.accounts 存活与状态叠加到缓存条目上，避免已删/新冻结账号滞留。 */
+const liveEntries = computed<GroupDirectoryEntry[]>(() => {
+  const accList = store.accounts
+  if (accList.length === 0 && !store.authenticated) return entries.value
+  const accMap = new Map(accList.map((a) => [a.id, a]))
+  const out: GroupDirectoryEntry[] = []
+  for (const e of entries.value) {
+    const cov: GroupCoverageAccount[] = []
+    for (const c of e.covered_accounts) {
+      const live = accMap.get(c.account_id)
+      if (!live) continue
+      cov.push(live.status === c.status ? c : { ...c, status: live.status })
+    }
+    if (cov.length === 0) continue
+    const canPostAny = cov.some((c) => c.can_post && !isAccountUnavailable(c.status))
+    out.push({ ...e, covered_accounts: cov, can_post_any: canPostAny })
+  }
+  return out
+})
+
+const liveInspectEntry = computed<GroupDirectoryEntry | null>(() => {
+  if (!inspectEntry.value) return null
+  return liveEntries.value.find((e) => e.group_id === inspectEntry.value?.group_id) || null
 })
 
 const search = ref('')
@@ -121,6 +151,9 @@ const showTagManageModal = ref(false)
 const manageFromTag = ref('')
 const manageToTag = ref('')
 const manageTagBusy = ref(false)
+const tagMutationBusy = computed(
+  () => batchBusy.value || savingMeta.value || manageTagBusy.value || refreshingAll.value,
+)
 
 const otherMergeGroupTags = computed(() => {
   const fromLower = manageFromTag.value.trim().replace(/^#+/, '').trim().toLowerCase()
@@ -144,7 +177,7 @@ async function submitRenameGroupTag() {
   if (!from) return toast('请先选择需要改名或合并的原群组标签', 'error')
   if (!to) return toast('请输入改名或合并后的目标群组标签', 'error')
   if (from === to) return toast('目标标签与原标签相同，无需修改', 'error')
-  if (manageTagBusy.value) return
+  if (tagMutationBusy.value) return
   manageTagBusy.value = true
   try {
     const res = await api.manageGroupTag({ action: 'rename', from_tag: from, to_tag: to })
@@ -166,7 +199,7 @@ async function submitRenameGroupTag() {
 }
 
 async function submitDeleteGroupTag(tag: string, count: number) {
-  if (manageTagBusy.value) return
+  if (tagMutationBusy.value) return
   manageTagBusy.value = true
   try {
     const ok = await askConfirm({
@@ -234,6 +267,7 @@ function buildAntiCollisionTargets(): {
 }
 
 function openSavePresetModal() {
+  if (refreshingAll.value) return toast('正在同步账号群缓存，请稍候完成后再保存预设', 'info')
   const { targets, skippedNoPost, accountCount, maxPerAccount } = buildAntiCollisionTargets()
   if (targets.length === 0) {
     return toast('所选群组均无具备发言权限的健康账号，无法保存为群发预设', 'info')
@@ -251,7 +285,7 @@ function openSavePresetModal() {
 async function confirmSavePreset() {
   const name = presetNameDraft.value.trim()
   if (!name) return toast('请填写预设方案名称', 'error')
-  if (presetPreviewTargets.value.length === 0 || savingPreset.value) return
+  if (presetPreviewTargets.value.length === 0 || savingPreset.value || refreshingAll.value) return
   savingPreset.value = true
   try {
     await api.savePreset({ name, targets: presetPreviewTargets.value })
@@ -277,6 +311,13 @@ async function loadDirectory(silent = false) {
     selectedIds.value = new Set(Array.from(selectedIds.value).filter((id) => valid.has(id)))
     if (inspectEntry.value) {
       inspectEntry.value = res.entries.find((e) => e.group_id === inspectEntry.value?.group_id) || null
+    }
+    if (
+      res.entries.length > 0 &&
+      tagFilter.value &&
+      !res.entries.some((e) => (e.tags || []).includes(tagFilter.value))
+    ) {
+      tagFilter.value = ''
     }
   } catch (e: any) {
     if (seq === loadDirSeq && !silent) toast(e.message || '加载群组资产库失败', 'error')
@@ -323,8 +364,29 @@ watch(
   },
 )
 
+/** 监听账号集合变化（SSE 删除/新增账号），自动修剪预设弹窗目标并防抖静默刷新目录。 */
+watch(
+  () => store.accounts.map((a) => a.id).join(','),
+  (nextIds, prevIds) => {
+    if (prevIds === undefined || nextIds === prevIds) return
+    const validIds = new Set(store.accounts.map((a) => a.id))
+    if (presetPreviewTargets.value.length > 0) {
+      const nextTargets = presetPreviewTargets.value.filter((t) => validIds.has(t.account_id))
+      if (nextTargets.length !== presetPreviewTargets.value.length) {
+        presetPreviewTargets.value = nextTargets
+        if (nextTargets.length === 0) showSavePresetModal.value = false
+      }
+    }
+    if (accountsReloadTimer) clearTimeout(accountsReloadTimer)
+    accountsReloadTimer = setTimeout(() => {
+      accountsReloadTimer = null
+      void loadDirectory(true)
+    }, 350)
+  },
+)
+
 async function syncAllAccountCaches() {
-  if (refreshingAll.value) return
+  if (refreshingAll.value || tagMutationBusy.value || leavingBusy.value || savingPreset.value) return
   if (store.accounts.length === 0) return toast('请先导入 Telegram 账号', 'info')
   refreshingAll.value = true
   try {
@@ -345,7 +407,7 @@ async function syncAllAccountCaches() {
 
 const allTagsWithCounts = computed(() => {
   const m = new Map<string, number>()
-  for (const e of entries.value) {
+  for (const e of liveEntries.value) {
     for (const t of e.tags || []) {
       m.set(t, (m.get(t) || 0) + 1)
     }
@@ -357,7 +419,7 @@ const allTagsWithCounts = computed(() => {
 
 const filtered = computed(() => {
   const q = search.value.trim().toLowerCase()
-  const list = entries.value.filter((e) => {
+  const list = liveEntries.value.filter((e) => {
     if (scopeFilter.value === 'postable' && !e.can_post_any) return false
     if (scopeFilter.value === 'overlap' && e.covered_accounts.length < 2) return false
     if (scopeFilter.value === 'groups' && e.is_broadcast) return false
@@ -461,7 +523,7 @@ function openMetaEditor(e: GroupDirectoryEntry) {
 
 async function saveMetaEditor() {
   const target = editingEntry.value
-  if (!target || savingMeta.value) return
+  if (!target || tagMutationBusy.value) return
   savingMeta.value = true
   try {
     const ann = await api.saveGroupMeta(target.group_id, {
@@ -483,7 +545,7 @@ async function saveMetaEditor() {
 }
 
 async function applyBatchTags() {
-  if (batchBusy.value) return
+  if (tagMutationBusy.value) return
   const ids = selectedEntries.value.map((e) => e.group_id)
   if (ids.length === 0) return toast('请先勾选需要打标的群组', 'error')
   const tags = parseTags(batchTagsText.value)
@@ -492,6 +554,15 @@ async function applyBatchTags() {
   }
   batchBusy.value = true
   try {
+    if (batchTagMode.value === 'set' && tags.length === 0) {
+      const ok = await askConfirm({
+        title: '确认清空所选群组业务标签',
+        message: `当前标签输入为空，使用「覆盖标签」模式将清空已勾选的 ${ids.length} 个群组的全部业务标签（群备注保留）。确认执行？`,
+        confirmText: '确认清空标签',
+        danger: true,
+      })
+      if (!ok) return
+    }
     const res = await api.batchUpdateGroupTags({
       group_ids: ids,
       mode: batchTagMode.value,
@@ -692,12 +763,13 @@ function pickKeeperAccount(
   const list = entry.covered_accounts
   if (list.length === 0) return null
   const tier = (c: GroupCoverageAccount) => {
+    // 失效/冻结号（即便为群主）永远不能作为唯一保留号，否则会把唯一健康号退群导致永久失联
+    if (isAccountUnavailable(c.status)) return 5
     if (c.is_creator) return 0
     if (c.can_post && c.status === '可用') return 1
     if (c.status === '可用') return 2
-    if (c.can_post && !isAccountUnavailable(c.status)) return 3
-    if (!isAccountUnavailable(c.status)) return 4
-    return 5
+    if (c.can_post) return 3
+    return 4
   }
   let best = list[0]
   let bestTier = tier(best)
@@ -729,7 +801,7 @@ function toLeaveTarget(entry: GroupDirectoryEntry, cov: GroupCoverageAccount): B
 
 /** 一键批量退出当前勾选群组的全部非群主覆盖账号（保护群主与跳过失效号）。 */
 async function leaveSelectedGroups() {
-  if (leavingBusy.value || selectedEntries.value.length === 0) return
+  if (leavingBusy.value || refreshingAll.value || selectedEntries.value.length === 0) return
   const targets: BroadcastTarget[] = []
   let skippedCreators = 0
   let skippedInvalid = 0
@@ -784,7 +856,7 @@ async function leaveSelectedGroups() {
 
 /** 多号重合群一键精简：每个重合群仅保留 1 个最佳健康号，其余冗余非群主账号自动退群。 */
 async function dedupOverlappingGroups() {
-  if (leavingBusy.value) return
+  if (leavingBusy.value || refreshingAll.value) return
   const overlaps = overlapCandidates.value
   if (overlaps.length === 0) {
     toast('当前范围内没有 2 个及以上账号重合覆盖的群组', 'info')
@@ -980,7 +1052,7 @@ function exportDirectoryCsv() {
           <div class="flex flex-wrap items-center gap-2">
             <button
               class="btn btn-xs"
-              :disabled="refreshingAll || store.accounts.length === 0"
+              :disabled="refreshingAll || tagMutationBusy || leavingBusy || savingPreset || store.accounts.length === 0"
               title="并发刷新全部账号的已加群缓存并重新聚合群组资产库"
               @click="syncAllAccountCaches"
             >
@@ -1036,21 +1108,21 @@ function exportDirectoryCsv() {
                   <Crosshair class="h-3.5 w-3.5 text-[var(--muted)]" />
                   <span>{{ selectedEntries.length > 0 ? `带入线索采集 (${selectedEntries.length})` : '带入线索采集' }}</span>
                 </button>
-                <button
-                  type="button"
-                  class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-[var(--ink)] transition hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
-                  :disabled="filtered.length === 0"
-                  title="按「每群 1 健康可发号防撞车」保存为可复用群发目标预设，供批量群发或定时群发一键调用"
-                  @click="moreActionsOpen = false; openSavePresetModal()"
-                >
-                  <BookmarkPlus class="h-3.5 w-3.5 text-[var(--muted)]" />
-                  <span>存为群发目标预设</span>
-                </button>
-                <div class="my-1 border-t border-[var(--line-subtle)]" />
-                <button
-                  type="button"
-                  class="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-[var(--ink)] transition hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
-                  :disabled="leavingBusy || overlapCandidates.length === 0"
+                  <button
+                    type="button"
+                    class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-[var(--ink)] transition hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                    :disabled="filtered.length === 0 || refreshingAll"
+                    title="按「每群 1 健康可发号防撞车」保存为可复用群发目标预设，供批量群发或定时群发一键调用"
+                    @click="moreActionsOpen = false; openSavePresetModal()"
+                  >
+                    <BookmarkPlus class="h-3.5 w-3.5 text-[var(--muted)]" />
+                    <span>存为群发目标预设</span>
+                  </button>
+                  <div class="my-1 border-t border-[var(--line-subtle)]" />
+                  <button
+                    type="button"
+                    class="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-[var(--ink)] transition hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                    :disabled="leavingBusy || refreshingAll || overlapCandidates.length === 0"
                   title="对多号重合群仅保留 1 个最健康可发账号，其余冗余非群主账号自动退群防撞车"
                   @click="moreActionsOpen = false; dedupOverlappingGroups()"
                 >
@@ -1151,7 +1223,7 @@ function exportDirectoryCsv() {
               全选筛选结果 ({{ filtered.length }})
             </button>
             <span class="tabular-nums">
-              展示 {{ filtered.length }} / {{ entries.length }} 个群资产
+              展示 {{ filtered.length }} / {{ liveEntries.length }} 个群资产
             </span>
           </div>
         </div>
@@ -1181,7 +1253,7 @@ function exportDirectoryCsv() {
             class="cursor-pointer rounded-[4px] px-2 py-0.5 text-[11.5px] font-medium transition-colors"
             :class="
               tagFilter === t.tag
-                ? 'bg-[var(--accent)] text-white'
+                ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
                 : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
             "
             @click="tagFilter = tagFilter === t.tag ? '' : t.tag"
@@ -1224,13 +1296,13 @@ function exportDirectoryCsv() {
             placeholder="输入标签，逗号分隔（如：币圈高活）"
             @keyup.enter="(e) => { if (!e.isComposing) applyBatchTags() }"
           />
-          <button class="btn btn-primary btn-xs" :disabled="batchBusy" @click="applyBatchTags">
+          <button class="btn btn-primary btn-xs" :disabled="tagMutationBusy" @click="applyBatchTags">
             <Tag class="h-3 w-3" />
             {{ batchBusy ? '更新中…' : '应用群标签' }}
           </button>
           <button
             class="btn btn-danger btn-xs"
-            :disabled="leavingBusy"
+            :disabled="leavingBusy || refreshingAll"
             title="批量退出所选群组的全部非群主覆盖账号（群主身份自动跳过保护）"
             @click="leaveSelectedGroups"
           >
@@ -1270,13 +1342,13 @@ function exportDirectoryCsv() {
                 <div class="flex flex-col items-center justify-center gap-2">
                   <span>
                     {{
-                      entries.length === 0
+                      liveEntries.length === 0
                         ? '暂无已缓存的群组资产，请先在账号管理或点击右上角「全号同步群缓存」拉取各账号已加群列表。'
                         : '当前筛选条件下没有匹配的群组资产。'
                     }}
                   </span>
                   <button
-                    v-if="entries.length > 0 && hasActiveFilters"
+                    v-if="liveEntries.length > 0 && hasActiveFilters"
                     type="button"
                     class="btn btn-xs"
                     @click="resetFilters"
@@ -1450,7 +1522,7 @@ function exportDirectoryCsv() {
         </div>
         <div class="flex justify-end gap-2 pt-1">
           <button class="btn btn-sm" :disabled="savingMeta" @click="editingEntry = null">取消</button>
-          <button class="btn btn-primary btn-sm" :disabled="savingMeta" @click="saveMetaEditor">
+          <button class="btn btn-primary btn-sm" :disabled="tagMutationBusy" @click="saveMetaEditor">
             {{ savingMeta ? '保存中…' : '保存标注' }}
           </button>
         </div>
@@ -1459,7 +1531,7 @@ function exportDirectoryCsv() {
 
     <!-- 覆盖账号明细弹窗 -->
     <div
-      v-if="inspectEntry"
+      v-if="liveInspectEntry"
       class="modal-backdrop"
       role="dialog"
       aria-modal="true"
@@ -1469,7 +1541,7 @@ function exportDirectoryCsv() {
         <div class="flex items-start justify-between gap-2">
           <div>
             <h3 class="text-[15px] font-semibold text-[var(--ink)]">
-              覆盖「{{ inspectEntry.title }}」的账号列表 ({{ inspectEntry.covered_accounts.length }})
+              覆盖「{{ liveInspectEntry.title }}」的账号列表 ({{ liveInspectEntry.covered_accounts.length }})
             </h3>
             <p class="mt-0.5 text-xs text-[var(--muted)]">
               多号同群时建议在批量群发开启「跨号同群防撞车」，或在批量退群移除冗余覆盖号。
@@ -1481,7 +1553,7 @@ function exportDirectoryCsv() {
         </div>
         <div class="max-h-72 space-y-1.5 overflow-y-auto">
           <div
-            v-for="c in inspectEntry.covered_accounts"
+            v-for="c in liveInspectEntry.covered_accounts"
             :key="c.account_id"
             class="flex items-center justify-between rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2 text-xs"
           >
@@ -1601,7 +1673,7 @@ function exportDirectoryCsv() {
                 <button
                   type="button"
                   class="btn btn-xs"
-                  :disabled="manageTagBusy"
+                  :disabled="tagMutationBusy"
                   @click="selectGroupTagToRename(item.tag)"
                 >
                   <Pencil class="h-3 w-3" />
@@ -1610,7 +1682,7 @@ function exportDirectoryCsv() {
                 <button
                   type="button"
                   class="btn btn-ghost btn-xs text-rose-700 hover:bg-rose-500/10 dark:text-rose-300"
-                  :disabled="manageTagBusy"
+                  :disabled="tagMutationBusy"
                   title="从当前可见全部群组中移除此标签"
                   @click="submitDeleteGroupTag(item.tag, item.count)"
                 >
@@ -1677,7 +1749,7 @@ function exportDirectoryCsv() {
                 type="button"
                 class="btn btn-primary btn-sm"
                 :disabled="
-                  manageTagBusy ||
+                  tagMutationBusy ||
                   !manageToTag.trim().replace(/^#+/, '').trim() ||
                   manageToTag.trim().replace(/^#+/, '').trim() === manageFromTag
                 "

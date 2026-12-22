@@ -39148,6 +39148,37 @@ async fn test_round240_api_security_oom_overflow_and_storage_hardening() {
         &scoped_op,
         &HashSet::from(["a1".to_string()])
     ));
+    let scoped_empty_save = save_relay_preset(
+        State(state.clone()),
+        Extension(scoped_op.clone()),
+        Json(SaveRelayPresetReq {
+            id: None,
+            name: "空绑定预设".into(),
+            sources: vec![],
+            targets: vec![],
+            poll_interval_secs: 15,
+            send_interval: 3,
+            send_interval_max: None,
+            include_keywords: vec![],
+            exclude_keywords: vec![],
+            replacements: vec![],
+            strip_links: false,
+            append_footer: String::new(),
+            drop_author: true,
+            ai_rewrite: false,
+            ai_prompt: String::new(),
+            no_webpage: false,
+            silent: false,
+            active_start: None,
+            active_end: None,
+            standby_tag: String::new(),
+            backfill_count: 0,
+            skip_forwarded: false,
+            skip_media_only: false,
+        }),
+    )
+    .await;
+    assert!(scoped_empty_save.is_err());
 
     // 4. 多账号源频道混选拦截（save_relay_preset 与 create_relay_task 均不得静默丢弃次要源账号）
     let mk_target = |aid: &str, gid: i64| BroadcastTarget {

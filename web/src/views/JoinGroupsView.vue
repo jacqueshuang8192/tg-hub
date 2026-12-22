@@ -96,9 +96,52 @@ watch(
   },
 )
 
-const parsedInviteTargets = computed(() => {
+const RESERVED_TG_PATHS = new Set([
+  'addlist',
+  'joinchat',
+  'c',
+  's',
+  'proxy',
+  'socks',
+  'share',
+  'iv',
+  'addstickers',
+  'addemoji',
+  'addtheme',
+  'bg',
+  'setlanguage',
+  'boost',
+  'giftcode',
+  'contact',
+  'login',
+])
+
+function extractInviteUsername(token: string): string | null {
+  let s = token.trim().replace(/^["'`(（<\[【]+|["'`)）>\]】.!！?？]+$/g, '')
+  if (!s) return null
+  // 去掉可选 URL 协议与 Telegram 域名，并拒绝私有邀请码 (+)
+  s = s.replace(/^https?:\/\//i, '')
+  const domainMatch = s.match(/^(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)\/(.+)$/i)
+  if (domainMatch) {
+    s = domainMatch[1].split(/[?#]/)[0]
+    if (!s || s.startsWith('+')) return null
+    const segs = s.split('/').filter(Boolean)
+    if (segs.length !== 1) return null
+    s = segs[0]
+    if (RESERVED_TG_PATHS.has(s.toLowerCase())) return null
+  } else if (s.includes('/') || s.includes('://') || s.startsWith('+')) {
+    return null
+  }
+  s = s.replace(/^@+/, '')
+  // 对齐后端 extract_clean_username 规则：必须字母开头，4-32 位字母/数字/下划线（纯数字 ID 不可用于拉人）
+  if (!/^[A-Za-z][A-Za-z0-9_]{3,31}$/.test(s)) return null
+  return `@${s}`
+}
+
+const parsedInviteStats = computed(() => {
   const seen = new Set<string>()
   const out: string[] = []
+  let skipped = 0
   for (const segment of inviteTargetsText.value.split(/[\n,，;；]+/)) {
     const lineStripped = segment
       .trim()
@@ -108,15 +151,23 @@ const parsedInviteTargets = computed(() => {
         .replace(/^["'`(（<\[【]+|["'`)）>\]】.!！?？]+$/g, '')
         .trim()
       if (!cleaned) continue
-      const k = cleaned.toLowerCase()
+      const uname = extractInviteUsername(cleaned)
+      if (!uname) {
+        skipped++
+        continue
+      }
+      const k = uname.toLowerCase()
       if (!seen.has(k)) {
         seen.add(k)
-        out.push(cleaned)
+        out.push(uname)
       }
     }
   }
-  return out
+  return { targets: out, skipped }
 })
+
+const parsedInviteTargets = computed(() => parsedInviteStats.value.targets)
+const skippedInviteTokensCount = computed(() => parsedInviteStats.value.skipped)
 
 const inviteTasks = computed(() => store.tasks.filter((t) => t.kind === 'invite_group'))
 
@@ -133,11 +184,15 @@ async function createInviteTask() {
   if (ids.length === 0) return toast('请先选择至少一个执行拉人的账号（需已在目标群内）', 'error')
   if (!inviteGroupLink.value.trim()) return toast('请填写目标群组链接或 @群用户名', 'error')
   if (parsedInviteTargets.value.length === 0) {
-    return toast('请粘贴至少一个被邀请用户的 @username 或数字 ID', 'error')
+    return toast('请粘贴至少一个被邀请用户的 @username 或 t.me/username 链接（不支持纯数字 ID）', 'error')
   }
-  const rawIv = Number(inviteInterval.value)
-  if (!Number.isFinite(rawIv) || rawIv < 1 || rawIv > 3600) {
-    return toast('拉人基础间隔需在 1–3600 秒之间', 'error')
+  const rawIvVal = inviteInterval.value as number | string
+  if (rawIvVal === '' || rawIvVal === null || rawIvVal === undefined) {
+    return toast('请填写拉人基础间隔（2–3600 秒）', 'error')
+  }
+  const rawIv = Number(rawIvVal)
+  if (!Number.isFinite(rawIv) || rawIv < 2 || rawIv > 3600) {
+    return toast('拉人基础间隔需在 2–3600 秒之间', 'error')
   }
   const baseIv = Math.floor(rawIv)
   const maxVal =
@@ -258,6 +313,16 @@ const creating = ref(false)
 const precheckProbeAccountId = ref('')
 const prechecking = ref(false)
 const precheckResult = ref<LinkPrecheckResponse | null>(null)
+let linksVersion = 0
+let precheckSeq = 0
+
+function markLinksMutated() {
+  linksVersion++
+  precheckSeq++
+  prechecking.value = false
+  parseInfo.value = null
+  precheckResult.value = null
+}
 
 // 定时加群计划弹窗状态
 const showSchedModal = ref(false)
@@ -359,7 +424,7 @@ function onLoadLinksFile(e: Event) {
     linksText.value = linksText.value.trim()
       ? `${linksText.value.trim()}\n${content}`
       : content
-    parseInfo.value = null
+    markLinksMutated()
     toast(`已载入群链接文件 ${f.name}，可点击「整理去重」标准化`, 'info')
   }
   reader.onerror = () => {
@@ -398,6 +463,7 @@ async function organizeLinks() {
   try {
     const res = await api.parseLinks(linksText.value)
     linksText.value = res.formatted
+    markLinksMutated()
     parseInfo.value = { count: res.count, folder_count: res.folder_count }
     toast(`整理完成：共 ${res.count} 个去重目标（含 ${res.folder_count} 个共享文件夹）`, 'success')
   } catch (e: any) {
@@ -419,18 +485,22 @@ async function runPrecheckLinks() {
     precheckProbeAccountId.value = probeId
   }
   if (!probeId) return toast('当前没有可用的健康账号用于探测验活', 'error')
+  const reqVersion = linksVersion
+  const reqSeq = ++precheckSeq
+  const snapshot = linksText.value
   prechecking.value = true
   try {
-    const res = await api.precheckGroupLinks(probeId, linksText.value)
+    const res = await api.precheckGroupLinks(probeId, snapshot)
+    if (reqSeq !== precheckSeq || reqVersion !== linksVersion) return
     precheckResult.value = res
     toast(
       `验活完成：有效 ${res.valid_count} / 总 ${res.total}（失效 ${res.invalid_count}，频道 ${res.channel_count}，需审批 ${res.approval_count}）`,
       res.invalid_count > 0 ? 'info' : 'success',
     )
   } catch (e: any) {
-    toast(e.message || '批量验活失败', 'error')
+    if (reqSeq === precheckSeq) toast(e.message || '批量验活失败', 'error')
   } finally {
-    prechecking.value = false
+    if (reqSeq === precheckSeq) prechecking.value = false
   }
 }
 
@@ -446,6 +516,8 @@ function filterPrecheckedLinks(opts: { dropChannels?: boolean; dropApproval?: bo
   })
   const removed = precheckResult.value.items.length - kept.length
   linksText.value = kept.map((it) => it.link).join('\n')
+  linksVersion++
+  parseInfo.value = null
   precheckResult.value = {
     ...precheckResult.value,
     items: kept,
@@ -477,7 +549,11 @@ function precheckStatusText(status: string): string {
 function validateJoinIntervals():
   | { ok: true; groupIv: number; groupIvMax: number | null; accIv: number }
   | { ok: false; error: string } {
-  const rawG = Number(groupInterval.value)
+  const rawGVal = groupInterval.value as number | string
+  if (rawGVal === '' || rawGVal === null || rawGVal === undefined) {
+    return { ok: false, error: '请填写单群间隔（0–3600 秒）' }
+  }
+  const rawG = Number(rawGVal)
   if (!Number.isFinite(rawG) || rawG < 0 || rawG > 3600) {
     return { ok: false, error: '单群间隔需在 0–3600 秒之间' }
   }
@@ -494,7 +570,11 @@ function validateJoinIntervals():
       return { ok: false, error: '加群随机上限不能小于基础加群间隔' }
     }
   }
-  const rawAcc = Number(accountInterval.value)
+  const rawAccVal = accountInterval.value as number | string
+  if (rawAccVal === '' || rawAccVal === null || rawAccVal === undefined) {
+    return { ok: false, error: '请填写账号切换间隔（0–3600 秒）' }
+  }
+  const rawAcc = Number(rawAccVal)
   if (!Number.isFinite(rawAcc) || rawAcc < 0 || rawAcc > 3600) {
     return { ok: false, error: '账号切换间隔需在 0–3600 秒之间' }
   }
@@ -511,7 +591,8 @@ function openScheduleModal() {
   const checked = validateJoinIntervals()
   if (!checked.ok) return toast(checked.error, 'error')
   if (taskName.value.trim()) schedName.value = taskName.value.trim()
-  if (!schedRunAt.value) {
+  const existingRunTs = schedRunAt.value ? new Date(schedRunAt.value).getTime() : NaN
+  if (!schedRunAt.value || !Number.isFinite(existingRunTs) || existingRunTs <= Date.now()) {
     const next = new Date(Date.now() + 30 * 60000)
     const pad = (n: number) => String(n).padStart(2, '0')
     schedRunAt.value = `${next.getFullYear()}-${pad(next.getMonth() + 1)}-${pad(next.getDate())}T${pad(next.getHours())}:${pad(next.getMinutes())}`
@@ -550,8 +631,14 @@ async function saveJoinSchedule() {
   if (tags.length === 0 && ids.length === 0) {
     return toast('请勾选加群账号，或在下方填写动态分组标签', 'error')
   }
-  if (schedKind.value === 'once' && !schedRunAt.value.trim()) {
-    return toast('请选择单次定时执行的具体日期和时间', 'error')
+  if (schedKind.value === 'once') {
+    if (!schedRunAt.value.trim()) {
+      return toast('请选择单次定时执行的具体日期和时间', 'error')
+    }
+    const runTs = new Date(schedRunAt.value).getTime()
+    if (!Number.isFinite(runTs) || runTs <= Date.now()) {
+      return toast('单次定时执行时间必须晚于当前时间', 'error')
+    }
   }
   if (schedKind.value === 'daily' && !schedDailyTime.value.trim()) {
     return toast('请选择每日定时触发时间', 'error')
@@ -600,21 +687,24 @@ async function saveJoinSchedule() {
 
 async function refreshAndSyncMaster() {
   if (syncLoading.value) return
-  if (!syncMasterId.value) return toast('请先选择主号', 'error')
+  const masterId = syncMasterId.value
+  const includeChannels = syncIncludeChannels.value
+  if (!masterId) return toast('请先选择主号', 'error')
   syncLoading.value = true
   try {
-    await api.refreshJoinedGroups(syncMasterId.value)
-    const res = await api.syncFromMaster(syncMasterId.value, syncIncludeChannels.value)
+    await api.refreshJoinedGroups(masterId)
+    const res = await api.syncFromMaster(masterId, includeChannels)
     if (res.syncable_count === 0) {
       toast(`主号中未找到可同步的有效公开链接（缺少链接跳过 ${res.skipped_no_link} 个）`, 'info')
     } else {
       linksText.value = res.formatted
-      syncExcludeMasterId.value = syncMasterId.value
+      markLinksMutated()
+      syncExcludeMasterId.value = masterId
       const next = new Set(selectedIds.value)
-      next.delete(syncMasterId.value)
+      next.delete(masterId)
       selectedIds.value = next
       if (!taskName.value.trim()) {
-        const m = store.accounts.find((a) => a.id === syncMasterId.value)
+        const m = store.accounts.find((a) => a.id === masterId)
         taskName.value = `同步主号 ${m?.phone || ''}`
       }
       toast(
@@ -660,7 +750,7 @@ async function createJoinTask() {
     const task = await api.startJoinTask({
       name: taskName.value.trim() || undefined,
       account_ids: ids,
-      text: linksText.value,
+      text: parsed.formatted,
       group_interval: checked.groupIv,
       group_interval_max: checked.groupIvMax,
       account_interval: checked.accIv,
@@ -885,7 +975,7 @@ async function del(id: string) {
           rows="7"
           class="textarea mono text-xs leading-relaxed"
           placeholder="粘贴后可自动分行去重，支持空格、换行和逗号：&#10;@群组或频道用户名&#10;https://t.me/+邀请代码&#10;https://t.me/addlist/共享文件夹代码"
-          @input="parseInfo = null"
+          @input="markLinksMutated"
         ></textarea>
         <div class="space-y-3 pt-1">
           <div class="flex flex-wrap items-center gap-3 text-xs text-[var(--ink-secondary)]">
@@ -1218,7 +1308,14 @@ async function del(id: string) {
                   载入 TXT/CSV
                   <input type="file" accept=".txt,.csv,text/plain,text/csv" class="hidden" @change="onLoadInviteFile" />
                 </label>
-                <span class="badge badge-blue tabular-nums">已识别 {{ parsedInviteTargets.length }} 人</span>
+                <span class="badge badge-blue tabular-nums">已识别 {{ parsedInviteTargets.length }} 个 @用户名</span>
+                <span
+                  v-if="skippedInviteTokensCount > 0"
+                  class="badge badge-amber tabular-nums"
+                  title="批量拉人仅支持有效 @username 或 t.me/username（纯数字 ID / 表头 / 邀请链接会自动忽略）"
+                >
+                  已忽略 {{ skippedInviteTokensCount }} 项非用户名
+                </span>
               </div>
             </div>
             <textarea
@@ -1232,9 +1329,9 @@ async function del(id: string) {
             <div class="flex flex-wrap items-center gap-3 text-[var(--ink-secondary)]">
               <label class="flex items-center gap-1.5">
                 单人间隔
-                <input v-model.number="inviteInterval" type="number" min="1" max="3600" class="input tabular-nums !w-16" />
+                <input v-model.number="inviteInterval" type="number" min="2" max="3600" class="input tabular-nums !w-16" />
                 <span>~</span>
-                <input v-model="inviteIntervalMax" type="number" min="1" max="3600" class="input tabular-nums !w-16" placeholder="上限" />
+                <input v-model="inviteIntervalMax" type="number" min="0" max="3600" class="input tabular-nums !w-16" placeholder="上限" />
                 秒
               </label>
               <label class="flex items-center gap-1.5" title="与系统设置中的「全局单号日拉人上限」取较严值；0=仅遵循全局护栏">
@@ -1369,7 +1466,7 @@ async function del(id: string) {
                   class="rounded px-2 py-1 text-[11px] font-medium transition-colors"
                   :class="
                     schedWeekdays.includes(idx + 1)
-                      ? 'bg-[var(--accent)] text-white'
+                      ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
                       : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
                   "
                   @click="toggleSchedWeekday(idx + 1)"
@@ -1429,13 +1526,14 @@ async function del(id: string) {
             <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">选择主号</label>
             <AppSelect
               v-model="syncMasterId"
+              :disabled="syncLoading"
               :options="store.accounts.map((a) => ({ value: a.id, label: `${accountLabel(a)}${a.is_master ? ' (主号)' : ''}` }))"
               placeholder="请选择主号…"
               empty-text="暂无可用账号"
             />
           </div>
           <label class="flex cursor-pointer items-center gap-2 text-xs text-[var(--ink-secondary)]">
-            <input type="checkbox" v-model="syncIncludeChannels" />
+            <input type="checkbox" v-model="syncIncludeChannels" :disabled="syncLoading" />
             同时同步主号已加入的频道
           </label>
         </div>

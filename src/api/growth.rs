@@ -313,6 +313,15 @@ pub async fn save_relay_preset(
         })
         .take(50)
         .collect();
+    if principal.is_account_scoped()
+        && clean_sources.is_empty()
+        && clean_targets.is_empty()
+        && standby_tag.is_empty()
+    {
+        return Err(AppError::bad_request(
+            "当前角色受账号分组隔离约束，保存搬运预设至少需绑定 1 个源/目标频道或授权热备标签",
+        ));
+    }
     if !clean_sources.is_empty() && !clean_targets.is_empty() {
         let self_overlaps = find_self_relay_overlap(&clean_sources, &clean_targets);
         if !self_overlaps.is_empty() {
