@@ -28,6 +28,43 @@ fn lock_or_recover<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// 将 `@SpamBot` 双向检测结果安全写回账号实体：
+/// - 临时网络/检测故障（`"检测失败"` / `"连接失败"` / `"连接超时"`）严禁覆盖已有的 `restriction_status` 与 `restriction_until`，避免破坏到期自动复检调度；
+/// - 明确检测到 `"正常"` 或 `"双向受限"` 时自愈账号主状态为 `"可用"`，恢复此前因偶发掉线标记的异常号。
+pub(crate) fn apply_restriction_check_outcome(
+    acc: &mut crate::models::AccountRecord,
+    status: &str,
+    checked_at: String,
+    note: &str,
+    raw: String,
+    until: String,
+) {
+    let is_transient = matches!(status, "检测失败" | "连接失败" | "连接超时");
+    if is_transient {
+        // 若此前尚无确定性受限状态才写入临时故障提示；已有有效状态时仅刷新检查时间，绝不擦除 restriction_until
+        if acc.restriction_status.trim().is_empty() {
+            acc.restriction_status = status.to_string();
+            acc.restriction_note = note.to_string();
+        }
+        acc.restriction_checked_at = checked_at;
+        acc.updated_at = now_str();
+        return;
+    }
+    acc.restriction_status = status.to_string();
+    acc.restriction_checked_at = checked_at;
+    acc.restriction_note = note.to_string();
+    acc.restriction_raw = raw;
+    acc.restriction_until = until;
+    if status == "登录失效" {
+        acc.status = "登录失效".into();
+    } else if status == "疑似冻结" {
+        acc.status = "疑似冻结".into();
+    } else if matches!(status, "正常" | "双向受限") {
+        acc.status = "可用".into();
+    }
+    acc.updated_at = now_str();
+}
+
 /// 根据双向受限检测明细判断是否包含可重试的临时检测失败项（区分明确结论「正常/双向受限/永久受限/登录失效/疑似冻结」与「检测失败/连接超时」）。
 pub(crate) fn restriction_check_final_status(items: &[TaskItemRecord]) -> (&'static str, usize) {
     let retryable_failed = items
@@ -316,17 +353,14 @@ pub(super) async fn run_restriction_check(
 
             let log_phone = if res.status != "已停止" {
                 if let Ok(Some(mut fresh_acc)) = mgr.storage.get_account(&aid) {
-                    fresh_acc.restriction_status = res.status.clone();
-                    fresh_acc.restriction_checked_at = res.checked_at;
-                    fresh_acc.restriction_note = res.note.clone();
-                    fresh_acc.restriction_raw = res.raw;
-                    fresh_acc.restriction_until = res.until;
-                    if res.status == "登录失效" {
-                        fresh_acc.status = "登录失效".into();
-                    } else if res.status == "疑似冻结" {
-                        fresh_acc.status = "疑似冻结".into();
-                    }
-                    fresh_acc.updated_at = now_str();
+                    apply_restriction_check_outcome(
+                        &mut fresh_acc,
+                        &res.status,
+                        res.checked_at,
+                        &res.note,
+                        res.raw,
+                        res.until,
+                    );
                     let _ = mgr.storage.upsert_account(&fresh_acc);
                     mgr.emit_account(&fresh_acc);
                     fresh_acc.phone

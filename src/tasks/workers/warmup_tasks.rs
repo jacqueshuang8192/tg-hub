@@ -265,6 +265,25 @@ pub(crate) fn canonical_p2p_pair_key(aid_a: &str, aid_b: &str) -> String {
     }
 }
 
+/// 从 `skip_keys` 中提取已完成 P2P 互聊的账号 ID 集合与已完成对数（解析 `warmup_p2p:<aid_a>:<aid_b>`），
+/// 防止断点续跑随机重新洗牌时将已互聊过的账号再次拆分配对，导致重复互聊与 `processed > total`。
+pub(crate) fn extract_completed_p2p_state(skip_keys: &HashSet<String>) -> (HashSet<String>, usize) {
+    let mut done_accounts = HashSet::new();
+    let mut done_pairs = 0usize;
+    for k in skip_keys {
+        if let Some(rest) = k.strip_prefix("warmup_p2p:") {
+            if let Some((a, b)) = rest.split_once(':') {
+                if !a.is_empty() && !b.is_empty() {
+                    done_accounts.insert(a.to_string());
+                    done_accounts.insert(b.to_string());
+                    done_pairs += 1;
+                }
+            }
+        }
+    }
+    (done_accounts, done_pairs)
+}
+
 /// 纯函数：将具备公开 `@username` 的账号列表随机两两配对，用于 P2P 互聊养号。
 pub(crate) fn build_p2p_pairs(mut ids_with_username: Vec<(String, String)>) -> Vec<((String, String), (String, String))> {
     if ids_with_username.len() < 2 {
@@ -598,6 +617,10 @@ pub(crate) async fn run_warmup(
                         notes.push(format!("@{uname}: {msg}"));
                         None
                     }
+                    Err(_) => {
+                        notes.push(format!("@{uname}: 解析超时"));
+                        None
+                    }
                     _ => None,
                 };
 
@@ -728,7 +751,7 @@ pub(crate) async fn run_warmup(
                         group_refs.shuffle(&mut rand::rng());
                         let take_n = rand::rng().random_range(1..=3).min(group_refs.len());
                         for pref in group_refs.into_iter().take(take_n) {
-                            if cancel.is_cancelled() {
+                            if cancel.is_cancelled() || hit_flood_wait {
                                 break;
                             }
                             let mut iter = client.iter_messages(pref).limit(3);
@@ -766,7 +789,7 @@ pub(crate) async fn run_warmup(
                                     Err(_) => break,
                                 }
                             }
-                            if cancel.is_cancelled() {
+                            if cancel.is_cancelled() || hit_flood_wait {
                                 break;
                             }
                             if saw {
@@ -919,9 +942,12 @@ pub(crate) async fn run_warmup(
                 parts.push("收藏夹已保活".to_string());
             }
             let actions_done = read_ok + react_ok + group_read_ok + usize::from(note_ok);
+            // 仅当该账号具备公开 @username 能够真正进入池内 P2P 互聊阶段时，才允许 0 前置动作计为就绪成功，防止无用户名号白嫖毕业次数
+            let p2p_eligible =
+                cfg_arc.enable_p2p_chat && lock_or_recover(&discovered_usernames).contains_key(&acc.id);
             if should_count_warmup_account_success(
                 actions_done,
-                cfg_arc.enable_p2p_chat,
+                p2p_eligible,
                 hit_auth_invalid,
                 !notes.is_empty(),
             ) {
@@ -986,17 +1012,19 @@ pub(crate) async fn run_warmup(
         let _ = h.await;
     }
 
-    // 4. 账号池内互聊养号阶段（P2P Warmup）：随机两两配对，A 带打字态发问候 → B 读消息带打字态回复 → A 标已读
+    // 4. 账号池内互聊养号阶段（P2P Warmup）：剔除断点续跑中已完成互聊的账号后再两两配对，杜绝重新洗牌引发重复互聊
     if cfg.enable_p2p_chat && !cancel.is_cancelled() {
+        let (done_p2p_accounts, done_p2p_pairs) = extract_completed_p2p_state(skip_keys);
         let eligible: Vec<(String, String)> = lock_or_recover(&discovered_usernames)
             .iter()
+            .filter(|(k, _)| !done_p2p_accounts.contains(*k))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         let pairs = build_p2p_pairs(eligible);
-        // 校准任务总数为实际账号数 + 实际可配对互聊组数，防止部分账号无公开用户名时进度条卡在 < 100%
+        // 校准任务总数为实际账号数 + 已跳过互聊组数 + 本次待执行互聊组数，防止进度条溢出或卡在 < 100%
         {
             let mut t = lock_or_recover(&task_lock);
-            t.total = account_ids.len() + pairs.len();
+            t.total = account_ids.len() + done_p2p_pairs + pairs.len();
             mgr.save_task_snapshot(&mut t);
         }
         let p2p_pool = sanitize_non_empty_pool(&cfg.p2p_messages, default_p2p_messages());

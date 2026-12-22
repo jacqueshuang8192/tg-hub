@@ -256,7 +256,8 @@ pub(crate) async fn run_invite_group(
         account_id: String,
         phone: String,
         label: String,
-        lease: crate::telegram::history_ops::AccountSessionLease,
+        /// 用 `Option` 包裹租约，操作号退役时立即释放长连接避免多小时任务期间阻塞连接池驱逐或代理修改
+        lease: Option<crate::telegram::history_ops::AccountSessionLease>,
         target_peer: PeerRef,
         effective_limit: usize,
         retired: Option<String>,
@@ -373,7 +374,7 @@ pub(crate) async fn run_invite_group(
             account_id: acc.id.clone(),
             phone: acc.phone.clone(),
             label: acc.display_label(),
-            lease,
+            lease: Some(lease),
             target_peer: tp,
             effective_limit,
             retired: None,
@@ -528,7 +529,10 @@ pub(crate) async fn run_invite_group(
             };
 
             let slot = &mut pool[pidx];
-            let client = slot.lease.client();
+            let Some(client) = slot.lease.as_ref().map(|l| l.client().clone()) else {
+                slot.retired = Some("操作号连接已释放".into());
+                continue;
+            };
             let tkey = format!("inv:{}", group_raw);
             let resolve_res = request_with_wait(
                 &mgr.limiter,
@@ -542,8 +546,9 @@ pub(crate) async fn run_invite_group(
                     }
                 },
                 || {
+                    let c = client.clone();
                     let u_c = uname.clone();
-                    async move { client.resolve_username(&u_c).await }
+                    async move { c.resolve_username(&u_c).await }
                 },
             )
             .await;
@@ -568,10 +573,13 @@ pub(crate) async fn run_invite_group(
                     let note = safe_invocation_error(&e);
                     mgr.record_account_runtime_issue_from_note(&slot.account_id, &note);
                     if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
-                        slot.lease.invalidate().await;
+                        if let Some(l) = slot.lease.take() {
+                            l.invalidate().await;
+                        }
                     }
                     if is_invite_sender_retire_error(&e) {
                         slot.retired = Some(note.clone());
+                        slot.lease = None;
                         mgr.append_log(
                             &slot.phone,
                             "批量拉人进群",
@@ -618,6 +626,7 @@ pub(crate) async fn run_invite_group(
                     }
                 },
                 || {
+                    let c = client.clone();
                     let ip = input_peer.clone();
                     let iu = input_user.clone();
                     async move {
@@ -632,7 +641,7 @@ pub(crate) async fn run_invite_group(
                                     ),
                                     users: vec![iu],
                                 };
-                                client.invoke(&req).await.map(|_| ())
+                                c.invoke(&req).await.map(|_| ())
                             }
                             tl::enums::InputPeer::Chat(chat) => {
                                 let req = tl::functions::messages::AddChatUser {
@@ -640,7 +649,7 @@ pub(crate) async fn run_invite_group(
                                     user_id: iu,
                                     fwd_limit: 50,
                                 };
-                                client.invoke(&req).await.map(|_| ())
+                                c.invoke(&req).await.map(|_| ())
                             }
                             _ => Err(grammers_mtsender::InvocationError::Dropped(
                                 "目标不是有效的群组或频道",
@@ -655,6 +664,18 @@ pub(crate) async fn run_invite_group(
             match inv_res {
                 Ok(()) => {
                     seq += 1;
+                    // 若 request_with_wait 限流退避跨越了午夜，按实际发送成功日期记账避免计入昨日配额
+                    let actual_day = Local::now().format("%Y-%m-%d").to_string();
+                    if actual_day != today_str {
+                        today_str = actual_day;
+                        today_counts = mgr
+                            .storage
+                            .get_daily_quotas_for_day(&today_str)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|(k, v)| (k, v.group_invites))
+                            .collect();
+                    }
                     let cur = mgr
                         .storage
                         .increment_daily_quota(
@@ -725,10 +746,13 @@ pub(crate) async fn run_invite_group(
                     let note = safe_invocation_error(&e);
                     mgr.append_log(&slot.phone, "批量拉人进群", "失败", &note);
                     if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
-                        slot.lease.invalidate().await;
+                        if let Some(l) = slot.lease.take() {
+                            l.invalidate().await;
+                        }
                     }
                     if is_invite_sender_retire_error(&e) {
                         slot.retired = Some(note.clone());
+                        slot.lease = None;
                         if let Some(issue) = crate::tasks::classify_runtime_issue_from_note(&note) {
                             mgr.record_account_runtime_issue(&slot.account_id, issue, &note);
                         }
@@ -1645,7 +1669,11 @@ pub(crate) async fn run_spam_appeal(
             } {
                 Ok(Ok(m)) => m,
                 Ok(Err(e)) => return Err(e),
-                Err(_) => return Ok(None),
+                Err(_) => {
+                    return Err(grammers_mtsender::InvocationError::Dropped(
+                        "向 @SpamBot 发送申诉消息超时",
+                    ));
+                }
             };
             let sent_id = sent.id();
             tokio::select! {
@@ -1788,6 +1816,8 @@ pub(crate) async fn run_spam_appeal(
                 && !cancel.is_cancelled()
                 && !is_spam_appeal_terminal_reply(&latest_reply)
             {
+                // 清空前序引导步骤的回复文本，确保最终申诉正文必须收到 @SpamBot 新回执才能判定提交成功
+                latest_reply.clear();
                 let final_res = send_and_wait(appeal_body.clone()).await;
                 if let Err(ref e) = final_res {
                     if is_auth_invalid_error(e) || is_account_frozen_error(e) {
@@ -2069,6 +2099,10 @@ pub(crate) async fn run_clean_dialogs(
         } else if cancel.is_cancelled() {
             let note = format!("已手动停止（本次已清理 {cleaned} 个对话，可后续断点续跑）");
             mgr.record_item(&task.id, &item_key, seq, &label, &cfg.scope, "未完成", &note);
+        } else if cleaned == 0 && clean_errs > 0 {
+            let note = format!("清理失败：共 {clean_errs} 个目标对话均清理失败（已清理 0 个）");
+            mgr.record_item(&task.id, &item_key, seq, &label, &cfg.scope, "失败", &note);
+            mgr.append_log(&acc.phone, "回收号清理会话", "失败", &note);
         } else {
             let note = format!(
                 "已清理 {cleaned} 个对话{}",

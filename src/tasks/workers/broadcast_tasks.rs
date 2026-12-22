@@ -138,14 +138,15 @@ pub(crate) fn is_broadcast_round_fully_skipped(
         && (0..per_round).all(|t_idx| skip_keys.contains(&format!("r{round}:t{t_idx}")))
 }
 
-/// 跨号同群防撞车轮值决策：收集所有覆盖同一 `(group_id, topic_id)` 且未进入隔离黑名单/永久排除集合的账号（同账号去重），
-/// 按 `(round - 1) % candidates.len()` 确定本轮唯一负责发送的目标索引，其余覆盖账号本轮自动跳过；
-/// 多轮时自然轮换不同账号进同群，若某账号掉线隔离或在该群永久失败（如被禁言/被踢），余下健康账号无缝接管。
-pub(crate) fn is_target_assigned_in_round_with_exclusions(
+/// 跨号同群防撞车轮值决策（同时剔除已熔断隔离账号、当日配额已满账号及单群永久失败排除集合）：
+/// 收集所有覆盖同一 `(group_id, topic_id)` 且仍具备本轮发送资格的账号（同账号去重），
+/// 按 `(round - 1) % candidates.len()` 确定本轮唯一负责发送的目标索引，确保某号达日上限后其他覆盖账号立即顺位接管。
+pub(crate) fn is_target_assigned_in_round_with_capped(
     targets: &[BroadcastTarget],
     t_idx: usize,
     round: u32,
     dead_accounts: &HashMap<String, String>,
+    capped_accounts: &HashSet<String>,
     excluded_targets: &HashSet<(String, i64, Option<i32>)>,
 ) -> bool {
     let Some(cur) = targets.get(t_idx) else {
@@ -159,6 +160,7 @@ pub(crate) fn is_target_assigned_in_round_with_exclusions(
             t.group_id == cur.group_id
                 && t.topic_id == cur.topic_id
                 && !dead_accounts.contains_key(&t.account_id)
+                && !capped_accounts.contains(&t.account_id)
                 && !excluded_targets.contains(&(t.account_id.clone(), t.group_id, t.topic_id))
                 && seen_accounts.insert(t.account_id.as_str())
         })
@@ -169,6 +171,26 @@ pub(crate) fn is_target_assigned_in_round_with_exclusions(
     }
     let pick = ((round.saturating_sub(1)) as usize) % candidates.len();
     candidates[pick] == t_idx
+}
+
+/// 跨号同群防撞车轮值决策（无日上限剔除集合时的兼容入口）。
+#[cfg(test)]
+pub(crate) fn is_target_assigned_in_round_with_exclusions(
+    targets: &[BroadcastTarget],
+    t_idx: usize,
+    round: u32,
+    dead_accounts: &HashMap<String, String>,
+    excluded_targets: &HashSet<(String, i64, Option<i32>)>,
+) -> bool {
+    let empty_capped = HashSet::new();
+    is_target_assigned_in_round_with_capped(
+        targets,
+        t_idx,
+        round,
+        dead_accounts,
+        &empty_capped,
+        excluded_targets,
+    )
 }
 
 /// 兼容旧签名的防撞车轮值决策包装（无单群永久排除集合时直接委托）。
@@ -429,6 +451,33 @@ pub(crate) async fn run_broadcast(
         let mut handles = Vec::with_capacity(account_groups.len());
         let round_capped_accounts: Arc<StdMutex<HashSet<String>>> =
             Arc::new(StdMutex::new(HashSet::new()));
+        // 派发本轮并发账号任务前预扫描今日已达群发上限的账号，避免跨号同群防撞车并发竞态把群误派给已封顶账号导致漏发
+        {
+            let pre_now = Local::now().naive_local();
+            let pre_day = pre_now.format("%Y-%m-%d").to_string();
+            let day_quotas = mgr.storage.get_daily_quotas_for_day(&pre_day).unwrap_or_default();
+            let mut pre_capped = lock_or_recover(&round_capped_accounts);
+            for (aid, _) in &account_groups {
+                let eff_lim = acc_map
+                    .get(aid)
+                    .map(|a| {
+                        crate::models::effective_account_daily_limit(
+                            cfg.daily_limit_per_account,
+                            settings.global_daily_broadcast_limit,
+                            a,
+                            &settings,
+                            pre_now,
+                        )
+                    })
+                    .unwrap_or(cfg.daily_limit_per_account);
+                if eff_lim > 0 {
+                    let used = day_quotas.get(aid).map(|q| q.broadcast_sent).unwrap_or(0);
+                    if used >= eff_lim {
+                        pre_capped.insert(aid.clone());
+                    }
+                }
+            }
+        }
         let round_sent_groups: Arc<StdMutex<HashSet<(i64, Option<i32>)>>> =
             Arc::new(StdMutex::new(HashSet::new()));
 
@@ -895,12 +944,14 @@ pub(crate) async fn run_broadcast(
                             false
                         } else {
                             let dead_guard = lock_or_recover(&dead_accounts);
+                            let capped_guard = lock_or_recover(&round_capped_accounts);
                             let excl_guard = lock_or_recover(&excluded_targets);
-                            is_target_assigned_in_round_with_exclusions(
+                            is_target_assigned_in_round_with_capped(
                                 &cfg_arc.targets,
                                 *t_idx,
                                 round,
                                 &dead_guard,
+                                &capped_guard,
                                 &excl_guard,
                             )
                         };

@@ -19,8 +19,8 @@ mod warmup_tasks;
 
 #[cfg(test)]
 pub(crate) use account_tasks::{
-    proxy_check_final_status, restriction_check_final_status, run_security_harden,
-    security_harden_item_outcome, seed_username_check_state,
+    apply_restriction_check_outcome, proxy_check_final_status, restriction_check_final_status,
+    run_security_harden, security_harden_item_outcome, seed_username_check_state,
 };
 #[cfg(test)]
 pub(crate) use group_tasks::{
@@ -38,13 +38,14 @@ pub(crate) use auto_reply_tasks::{
     apply_rule_crm_and_assign_actions, compute_poll_flood_backoff_secs, is_fatal_auto_reply_error,
     is_permanent_group_loss_note, is_pre_startup_dm_message, prune_cooldown_cache,
     read_auto_reply_media_limited, record_auto_reply_rule_hit, run_auto_reply,
-    should_commit_group_auto_reply_poll, should_skip_auto_reply_user,
+    should_commit_group_auto_reply_poll, should_skip_auto_reply_user, should_stop_dm_backfill,
 };
 #[cfg(test)]
 pub(crate) use broadcast_tasks::{
     RoundGroupClaimGuard, are_all_live_targets_excluded, classify_broadcast_stop_status,
     is_broadcast_round_fully_skipped, is_target_assigned_in_round,
-    is_target_assigned_in_round_with_exclusions, quota_pause_item_state, run_broadcast,
+    is_target_assigned_in_round_with_capped, is_target_assigned_in_round_with_exclusions,
+    quota_pause_item_state, run_broadcast,
 };
 #[cfg(test)]
 pub(crate) use direct_tasks::{
@@ -78,9 +79,8 @@ pub(crate) use relay_tasks::{
 pub use warmup_tasks::{WarmupTaskConfig, prune_warmup_runs_for_accounts};
 #[cfg(test)]
 pub(crate) use warmup_tasks::{
-    canonical_p2p_pair_key, record_warmup_success_and_maybe_graduate,
-    run_warmup, sanitize_non_empty_pool,
-    should_count_warmup_account_success,
+    canonical_p2p_pair_key, extract_completed_p2p_state, record_warmup_success_and_maybe_graduate,
+    run_warmup, sanitize_non_empty_pool, should_count_warmup_account_success,
 };
 pub(crate) use warmup_tasks::{clean_channel_username, resolve_warmup_account_ids};
 

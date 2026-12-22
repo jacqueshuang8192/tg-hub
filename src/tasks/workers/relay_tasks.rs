@@ -1564,16 +1564,18 @@ pub(crate) async fn run_channel_relay(
                                 "失败",
                                 &format!("{tgt_label} · {err_note}"),
                             );
-                            // 发布账号触发掉线/封号/受限时立即驱逐失效租约；若配置了热备标签池则级联顺延挑选健康号接管该发布号名下全部目标
+                            // 发布账号触发掉线/封号/受限时按严重程度处置：
+                            // - AuthInvalid / Frozen：会话已死，立即驱逐并失效租约；
+                            // - PeerFlood：会话仍有效，保留原租约直到热备成功接管全部目标后再释放，避免空热备池场景误毁共享连接。
                             if let Some(issue) = crate::tasks::classify_runtime_issue_from_note(&err_note) {
                                 mgr.record_account_runtime_issue_from_note(&tgt_account_id, &err_note);
                                 if !same_account {
-                                    if matches!(
+                                    let is_session_dead = matches!(
                                         issue,
                                         crate::tasks::AccountRuntimeIssue::AuthInvalid
                                             | crate::tasks::AccountRuntimeIssue::Frozen
-                                    ) || !cfg.standby_tag.trim().is_empty()
-                                    {
+                                    );
+                                    if is_session_dead {
                                         if let Some(old_lease) = target_leases.remove(&tgt_account_id) {
                                             old_lease.invalidate().await;
                                         }
@@ -1657,6 +1659,14 @@ pub(crate) async fn run_channel_relay(
                                                     }
                                                 }
                                             }
+                                            // 仅当旧发布号已不再绑定任何目标时安全释放其租约（PeerFlood 会话未失效，无需 invalidate）
+                                            if !is_session_dead
+                                                && !resolved_targets
+                                                    .iter()
+                                                    .any(|(t, _)| t.account_id == tgt_account_id)
+                                            {
+                                                target_leases.remove(&tgt_account_id);
+                                            }
                                             target_leases.insert(standby_id.clone(), new_lease);
                                             accounts.insert(standby_id, standby_acc);
                                             let fo_note = format!(
@@ -1699,6 +1709,11 @@ pub(crate) async fn run_channel_relay(
                         .iter()
                         .any(|(t, _)| t.account_id == reader_id || target_leases.contains_key(&t.account_id));
                     if !any_deliverable_target {
+                        // 提前返回前先落盘本轮已成功搬运单元的水位，防止重启恢复后对已发帖重复搬运
+                        if new_max_id > prev_wm {
+                            watermarks.insert(src.group_id, new_max_id);
+                            save_watermarks(&mut task.stats, &watermarks);
+                        }
                         let stop_note = "所有目标发布账号均已异常失效且无可用热备接管，搬运任务已自动停止以防漏帖";
                         mgr.notify_alert(
                             "account_error",

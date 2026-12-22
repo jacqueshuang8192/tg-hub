@@ -41040,3 +41040,123 @@ async fn test_round246_core_runtime_deadlock_auth_notify_and_scheduler() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_round247_worker_logic_backfill_restriction_p2p_and_broadcast_capped_dedup() {
+    use crate::models::{AccountConnection, AccountRecord, BroadcastTarget, ConnectionMode, ProxyType};
+    use crate::tasks::workers::{
+        apply_restriction_check_outcome, extract_completed_p2p_state,
+        is_target_assigned_in_round_with_capped, should_stop_dm_backfill,
+    };
+    use std::collections::{HashMap, HashSet};
+
+    // 1. Auto-reply DM backfill MUST stop on ANY outgoing human-agent message regardless of prev > 0 or prev == 0
+    assert!(should_stop_dm_backfill(103, 100, true, 1000, 900));
+    assert!(should_stop_dm_backfill(103, 0, true, 1000, 900));
+    assert!(!should_stop_dm_backfill(102, 100, false, 1000, 900));
+    assert!(should_stop_dm_backfill(100, 100, false, 1000, 900));
+    assert!(should_stop_dm_backfill(102, 0, false, 800, 900));
+
+    // 2. apply_restriction_check_outcome preserves restriction_status/restriction_until on transient errors & self-heals recovered accounts
+    let mut acc = AccountRecord {
+        id: "acc-r247".into(),
+        phone: "+8613800002470".into(),
+        session_path: "/tmp/a.session".into(),
+        json_path: "/tmp/a.json".into(),
+        fingerprint: "fp247".into(),
+        name: "A".into(),
+        username: "u247".into(),
+        status: "登录失效".into(),
+        about: None,
+        restriction_status: "双向受限".into(),
+        restriction_checked_at: "2026-12-20 10:00:00".into(),
+        restriction_note: "临时受限".into(),
+        restriction_until: "2026-12-25 10:00:00".into(),
+        restriction_raw: "raw".into(),
+        connection: AccountConnection {
+            mode: ConnectionMode::Direct,
+            proxy_type: ProxyType::Socks5,
+            addr: String::new(),
+            port: 1080,
+            username: String::new(),
+            password: String::new(),
+            password_required: false,
+        },
+        remark: String::new(),
+        tags: vec![],
+        is_master: false,
+        created_at: "2026-12-01 00:00:00".into(),
+        updated_at: "2026-12-01 00:00:00".into(),
+    };
+    apply_restriction_check_outcome(
+        &mut acc,
+        "检测失败",
+        "2026-12-22 10:00:00".into(),
+        "代理超时",
+        String::new(),
+        String::new(),
+    );
+    assert_eq!(acc.restriction_status, "双向受限");
+    assert_eq!(acc.restriction_until, "2026-12-25 10:00:00");
+    assert_eq!(acc.status, "登录失效");
+
+    // Successful @SpamBot check self-heals main status back to 可用
+    apply_restriction_check_outcome(
+        &mut acc,
+        "正常",
+        "2026-12-22 11:00:00".into(),
+        "账号无任何限制",
+        "Good news".into(),
+        String::new(),
+    );
+    assert_eq!(acc.restriction_status, "正常");
+    assert_eq!(acc.restriction_until, "");
+    assert_eq!(acc.status, "可用");
+
+    // 3. Warmup P2P resume extracts already-completed P2P account IDs and pair counts
+    let skip_keys: HashSet<String> = [
+        "warmup:a1".into(),
+        "warmup:a2".into(),
+        "warmup_p2p:a1:a2".into(),
+    ]
+    .into_iter()
+    .collect();
+    let (done_accs, done_pairs) = extract_completed_p2p_state(&skip_keys);
+    assert_eq!(done_pairs, 1);
+    assert!(done_accs.contains("a1") && done_accs.contains("a2"));
+    assert!(!done_accs.contains("a3"));
+
+    // 4. Broadcast dedup_group_across_accounts hands off to Account B when Account A is quota-capped
+    let targets = vec![
+        BroadcastTarget {
+            account_id: "acc_a".into(),
+            account_label: "A".into(),
+            group_id: -100123,
+            group_title: "Shared Group".into(),
+            group_type: "supergroup".into(),
+            access_hash: Some(1),
+            peer_kind: "channel".into(),
+            topic_id: None,
+        },
+        BroadcastTarget {
+            account_id: "acc_b".into(),
+            account_label: "B".into(),
+            group_id: -100123,
+            group_title: "Shared Group".into(),
+            group_type: "supergroup".into(),
+            access_hash: Some(2),
+            peer_kind: "channel".into(),
+            topic_id: None,
+        },
+    ];
+    let dead: HashMap<String, String> = HashMap::new();
+    let excl: HashSet<(String, i64, Option<i32>)> = HashSet::new();
+    let capped: HashSet<String> = ["acc_a".into()].into_iter().collect();
+    // Without capped_accounts, round 1 would assign acc_a (idx 0); with acc_a capped, acc_b (idx 1) takes over!
+    assert!(!is_target_assigned_in_round_with_capped(
+        &targets, 0, 1, &dead, &capped, &excl
+    ));
+    assert!(is_target_assigned_in_round_with_capped(
+        &targets, 1, 1, &dead, &capped, &excl
+    ));
+}

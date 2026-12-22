@@ -52,6 +52,27 @@ pub(crate) fn is_pre_startup_dm_message(
     prev_seen_id == 0 && msg_ts < session_started_at.saturating_sub(60)
 }
 
+/// 判断私聊回溯扫描是否应当停止：
+/// - 只要遇到我方发出的消息（包括人工客服在手机/桌面端主动回复），立即截断，绝不跨过人工回复再去重复自动回复更早的客户消息；
+/// - 若存在已读水位 `prev > 0`，遇到 `msg_id <= prev` 立即停止；
+/// - 否则（首次会话 `prev == 0`），早于 `recent_cutoff` 的旧消息立即停止。
+pub(crate) fn should_stop_dm_backfill(
+    msg_id: i32,
+    prev: i32,
+    outgoing: bool,
+    msg_ts: i64,
+    recent_cutoff: i64,
+) -> bool {
+    if outgoing {
+        return true;
+    }
+    if prev > 0 {
+        msg_id <= prev
+    } else {
+        msg_ts < recent_cutoff
+    }
+}
+
 /// 判断是否应跳过该发送者的自动回复触发（始终保护 Telegram 官方通知 777000、官方支持 42777 与 @SpamBot，按配置跳过机器人）。
 pub(crate) fn should_skip_auto_reply_user(
     uid: i64,
@@ -922,6 +943,9 @@ pub(crate) async fn run_auto_reply(
                             continue;
                         }
                         sess.last_seen.insert(uid, msg_id);
+                        if msg.outgoing() {
+                            continue;
+                        }
                         if is_pre_startup_dm_message(prev, msg.date().as_second(), sess.started_at)
                         {
                             continue;
@@ -975,19 +999,18 @@ pub(crate) async fn run_auto_reply(
                                 let Ok(Ok(Some(m))) = m_next else {
                                     break;
                                 };
-                                if prev > 0 && m.id() <= prev {
+                                if should_stop_dm_backfill(
+                                    m.id(),
+                                    prev,
+                                    m.outgoing(),
+                                    m.date().as_second(),
+                                    recent_cutoff,
+                                ) {
                                     break;
                                 }
-                                if prev == 0 {
-                                    if m.outgoing() || m.date().as_second() < recent_cutoff {
-                                        break;
-                                    }
-                                }
-                                if !m.outgoing() {
-                                    let t = m.text().trim().to_string();
-                                    if !t.is_empty() {
-                                        parts.push((m.id(), t));
-                                    }
+                                let t = m.text().trim().to_string();
+                                if !t.is_empty() {
+                                    parts.push((m.id(), t));
                                 }
                             }
                             if cancel.is_cancelled() {
