@@ -82,7 +82,7 @@ pub fn assign_least_loaded_proxies_sync(
         let Some(chosen) = pick_least_loaded_proxy(&healthy, &bound_counts) else {
             break;
         };
-        acc.connection = AccountConnection {
+        let next_conn = AccountConnection {
             mode: ConnectionMode::Proxy,
             proxy_type: chosen.proxy_type,
             addr: chosen.addr.clone(),
@@ -91,8 +91,8 @@ pub fn assign_least_loaded_proxies_sync(
             password: chosen.password.clone(),
             password_required: false,
         };
-        acc.updated_at = now_str();
-        if storage.upsert_account(acc).is_ok() {
+        if let Ok(Some(fresh)) = storage.update_account_connection(&acc.id, &next_conn, &now_str()) {
+            *acc = fresh;
             tasks.emit_account(acc);
             *bound_counts.entry(chosen.endpoint_key()).or_insert(0) += 1;
             assigned += 1;
@@ -281,9 +281,13 @@ pub async fn import_proxies(
                             if acc.connection.password != *new_pwd {
                                 acc.connection.password = new_pwd.clone();
                                 acc.connection.password_required = false;
-                                acc.updated_at = now.clone();
-                                storage.upsert_account(&acc)?;
-                                synced_accounts.push(acc);
+                                if let Some(fresh) = storage.update_account_connection(
+                                    &acc.id,
+                                    &acc.connection,
+                                    &now,
+                                )? {
+                                    synced_accounts.push(fresh);
+                                }
                             }
                         }
                     }
@@ -832,7 +836,7 @@ pub async fn assign_proxies_from_pool(
             let mut updated_accounts = Vec::with_capacity(account_ids.len());
 
             for aid in &account_ids {
-                let Some(mut acc) = storage.get_account(aid)? else {
+                let Some(acc) = storage.get_account(aid)? else {
                     continue;
                 };
                 if let Some(old_ep) = account_proxy_endpoint_key(&acc.connection) {
@@ -843,7 +847,7 @@ pub async fn assign_proxies_from_pool(
                 let Some(chosen) = pick_least_loaded_proxy(&healthy, &bound_counts) else {
                     break;
                 };
-                acc.connection = AccountConnection {
+                let next_conn = AccountConnection {
                     mode: ConnectionMode::Proxy,
                     proxy_type: chosen.proxy_type,
                     addr: chosen.addr.clone(),
@@ -852,10 +856,10 @@ pub async fn assign_proxies_from_pool(
                     password: chosen.password.clone(),
                     password_required: false,
                 };
-                acc.updated_at = now.clone();
-                storage.upsert_account(&acc)?;
-                *bound_counts.entry(chosen.endpoint_key()).or_insert(0) += 1;
-                updated_accounts.push(acc);
+                if let Some(fresh) = storage.update_account_connection(&acc.id, &next_conn, &now)? {
+                    *bound_counts.entry(chosen.endpoint_key()).or_insert(0) += 1;
+                    updated_accounts.push(fresh);
+                }
             }
             Ok(updated_accounts)
         })
@@ -955,7 +959,7 @@ pub async fn replace_failed_proxies(
             let mut migrated_accounts = Vec::new();
             let mut details: Vec<serde_json::Value> = Vec::new();
 
-            for mut acc in accounts {
+            for acc in accounts {
                 if !principal_for_blocking.allows_account(&acc) {
                     continue;
                 }
@@ -972,7 +976,7 @@ pub async fn replace_failed_proxies(
                     break;
                 };
                 let new_ep = chosen.endpoint_key();
-                acc.connection = AccountConnection {
+                let next_conn = AccountConnection {
                     mode: ConnectionMode::Proxy,
                     proxy_type: chosen.proxy_type,
                     addr: chosen.addr.clone(),
@@ -981,16 +985,16 @@ pub async fn replace_failed_proxies(
                     password: chosen.password.clone(),
                     password_required: false,
                 };
-                acc.updated_at = now.clone();
-                storage.upsert_account(&acc)?;
-                *bound_counts.entry(new_ep.clone()).or_insert(0) += 1;
-                details.push(json!({
-                    "account_id": acc.id,
-                    "phone": acc.phone,
-                    "from": old_ep,
-                    "to": new_ep,
-                }));
-                migrated_accounts.push(acc);
+                if let Some(fresh) = storage.update_account_connection(&acc.id, &next_conn, &now)? {
+                    *bound_counts.entry(new_ep.clone()).or_insert(0) += 1;
+                    details.push(json!({
+                        "account_id": fresh.id,
+                        "phone": fresh.phone,
+                        "from": old_ep,
+                        "to": new_ep,
+                    }));
+                    migrated_accounts.push(fresh);
+                }
             }
             Ok((migrated_accounts, details))
         },
@@ -1221,14 +1225,17 @@ pub async fn rebalance_overloaded_proxies(
             let mut updated_accounts = Vec::with_capacity(planned.len());
             let mut details = Vec::with_capacity(planned.len());
             for (acc, from_ep, to_ep) in planned {
-                storage.upsert_account(&acc)?;
-                details.push(json!({
-                    "account_id": acc.id,
-                    "phone": acc.phone,
-                    "from": from_ep,
-                    "to": to_ep,
-                }));
-                updated_accounts.push(acc);
+                if let Some(fresh) =
+                    storage.update_account_connection(&acc.id, &acc.connection, &acc.updated_at)?
+                {
+                    details.push(json!({
+                        "account_id": fresh.id,
+                        "phone": fresh.phone,
+                        "from": from_ep,
+                        "to": to_ep,
+                    }));
+                    updated_accounts.push(fresh);
+                }
             }
             Ok((updated_accounts, details, remaining))
         },

@@ -920,8 +920,10 @@ impl MysqlStore {
         Ok(rows)
     }
 
-    pub fn get_account(&self, id: &str) -> AppResult<Option<AccountRecord>> {
-        let mut conn = self.conn()?;
+    fn get_account_on_conn(
+        conn: &mut mysql::PooledConn,
+        id: &str,
+    ) -> AppResult<Option<AccountRecord>> {
         let row: Option<Row> = conn.exec_first(
             "SELECT id, session_path, json_path, phone, fingerprint, name, username, status, about,
                     restriction_status, restriction_checked_at, restriction_note, restriction_raw,
@@ -931,6 +933,132 @@ impl MysqlStore {
             (id,),
         )?;
         Ok(row.map(map_account_row))
+    }
+
+    pub fn get_account(&self, id: &str) -> AppResult<Option<AccountRecord>> {
+        let mut conn = self.conn()?;
+        Self::get_account_on_conn(&mut conn, id)
+    }
+
+    /// 仅定向更新账号备注列，防止并发覆写后台任务写入的状态/风控/资料字段或复活已删除账号。
+    pub fn update_account_remark(
+        &self,
+        id: &str,
+        remark: &str,
+        updated_at: &str,
+    ) -> AppResult<Option<AccountRecord>> {
+        let safe_id = truncate_chars(id, 191);
+        let safe_remark = truncate_chars(remark, 255);
+        let safe_updated = truncate_chars(updated_at, 32);
+        let mut conn = self.conn()?;
+        conn.exec_drop(
+            "UPDATE accounts SET remark = ?, updated_at = ? WHERE id = ?",
+            (&safe_remark, &safe_updated, &safe_id),
+        )?;
+        Self::get_account_on_conn(&mut conn, &safe_id)
+    }
+
+    /// 仅定向更新账号标签列，防止并发覆写连接配置/状态/风控字段或复活已删除账号。
+    pub fn update_account_tags(
+        &self,
+        id: &str,
+        tags: &[String],
+        updated_at: &str,
+    ) -> AppResult<Option<AccountRecord>> {
+        let safe_id = truncate_chars(id, 191);
+        let tags_json = serde_json::to_string(tags).unwrap_or_else(|_| "[]".into());
+        let safe_updated = truncate_chars(updated_at, 32);
+        let mut conn = self.conn()?;
+        conn.exec_drop(
+            "UPDATE accounts SET tags_json = ?, updated_at = ? WHERE id = ?",
+            (&tags_json, &safe_updated, &safe_id),
+        )?;
+        Self::get_account_on_conn(&mut conn, &safe_id)
+    }
+
+    /// 仅定向更新账号代理连接列，防止并发覆写状态/备注/标签字段或复活已删除账号。
+    pub fn update_account_connection(
+        &self,
+        id: &str,
+        connection: &crate::models::AccountConnection,
+        updated_at: &str,
+    ) -> AppResult<Option<AccountRecord>> {
+        let safe_id = truncate_chars(id, 191);
+        let conn_json =
+            serde_json::to_string(connection).unwrap_or_else(|_| r#"{"mode":"global"}"#.into());
+        let safe_updated = truncate_chars(updated_at, 32);
+        let mut conn = self.conn()?;
+        conn.exec_drop(
+            "UPDATE accounts SET connection_json = ?, updated_at = ? WHERE id = ?",
+            (&conn_json, &safe_updated, &safe_id),
+        )?;
+        Self::get_account_on_conn(&mut conn, &safe_id)
+    }
+
+    /// 仅定向更新账号运行时状态与受限诊断列，防止后台异常熔断覆盖并发修改的备注/标签/代理配置或复活已删账号。
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_account_runtime_status(
+        &self,
+        id: &str,
+        status: &str,
+        restriction_status: &str,
+        restriction_checked_at: &str,
+        restriction_note: &str,
+        restriction_raw: Option<&str>,
+        restriction_until: &str,
+        updated_at: &str,
+    ) -> AppResult<Option<AccountRecord>> {
+        let safe_id = truncate_chars(id, 191);
+        let safe_status = truncate_chars(status, 64);
+        let safe_rstatus = truncate_chars(restriction_status, 64);
+        let safe_rchecked = truncate_chars(restriction_checked_at, 32);
+        let safe_runtil = truncate_chars(restriction_until, 32);
+        let safe_updated = truncate_chars(updated_at, 32);
+        let mut conn = self.conn()?;
+        if let Some(raw) = restriction_raw {
+            conn.exec_drop(
+                "UPDATE accounts SET
+                    status = ?,
+                    restriction_status = ?,
+                    restriction_checked_at = ?,
+                    restriction_note = ?,
+                    restriction_raw = ?,
+                    restriction_until = ?,
+                    updated_at = ?
+                 WHERE id = ?",
+                (
+                    &safe_status,
+                    &safe_rstatus,
+                    &safe_rchecked,
+                    restriction_note,
+                    raw,
+                    &safe_runtil,
+                    &safe_updated,
+                    &safe_id,
+                ),
+            )?;
+        } else {
+            conn.exec_drop(
+                "UPDATE accounts SET
+                    status = ?,
+                    restriction_status = ?,
+                    restriction_checked_at = ?,
+                    restriction_note = ?,
+                    restriction_until = ?,
+                    updated_at = ?
+                 WHERE id = ?",
+                (
+                    &safe_status,
+                    &safe_rstatus,
+                    &safe_rchecked,
+                    restriction_note,
+                    &safe_runtil,
+                    &safe_updated,
+                    &safe_id,
+                ),
+            )?;
+        }
+        Self::get_account_on_conn(&mut conn, &safe_id)
     }
 
     pub fn find_account_by_phone_or_path(
@@ -2831,6 +2959,89 @@ impl MysqlStore {
             ),
         )?;
         Ok(())
+    }
+
+    /// 事务内行锁原子认领未认领对话：仅当记录不存在或 `TRIM(assignee) == ''` 时写入认领坐席并推进状态至 `following`，
+    /// 若并发已被其他坐席抢先认领则返回 `Ok(None)` 绝不覆写。
+    pub fn claim_unclaimed_dialog_note(
+        &self,
+        account_id: &str,
+        dialog_id: i64,
+        assignee: &str,
+        updated_at: &str,
+    ) -> AppResult<Option<DialogNoteRecord>> {
+        let clean_assignee = assignee.trim();
+        if clean_assignee.is_empty() {
+            return Ok(None);
+        }
+        let safe_aid = truncate_chars(account_id, 191);
+        let safe_assignee = truncate_chars(clean_assignee, 64);
+        let safe_updated = truncate_chars(updated_at, 32);
+        let mut conn = self.conn()?;
+        let mut tx = conn.start_transaction(TxOpts::default())?;
+        let existing_row: Option<Row> = tx.exec_first(
+            "SELECT account_id, dialog_id, assignee, note, status, follow_up_at, updated_at
+             FROM dialog_notes WHERE account_id = ? AND dialog_id = ? FOR UPDATE",
+            (&safe_aid, dialog_id),
+        )?;
+        let result = match existing_row {
+            Some(mut r) => {
+                let dn = DialogNoteRecord {
+                    account_id: col_str(&mut r, 0),
+                    dialog_id: col_i64(&mut r, 1),
+                    assignee: col_str(&mut r, 2),
+                    note: col_str(&mut r, 3),
+                    status: col_str(&mut r, 4),
+                    follow_up_at: col_str(&mut r, 5),
+                    updated_at: col_str(&mut r, 6),
+                };
+                if !dn.assignee.trim().is_empty() {
+                    None
+                } else {
+                    let next_status = if dn.status.trim().is_empty()
+                        || dn.status == "open"
+                        || dn.status == "resolved"
+                    {
+                        "following".to_string()
+                    } else {
+                        dn.status
+                    };
+                    tx.exec_drop(
+                        "UPDATE dialog_notes
+                         SET assignee = ?, status = ?, updated_at = ?
+                         WHERE account_id = ? AND dialog_id = ? AND TRIM(assignee) = ''",
+                        (&safe_assignee, &next_status, &safe_updated, &safe_aid, dialog_id),
+                    )?;
+                    Some(DialogNoteRecord {
+                        account_id: safe_aid.clone(),
+                        dialog_id,
+                        assignee: safe_assignee.clone(),
+                        note: dn.note,
+                        status: next_status,
+                        follow_up_at: dn.follow_up_at,
+                        updated_at: safe_updated.clone(),
+                    })
+                }
+            }
+            None => {
+                tx.exec_drop(
+                    "INSERT INTO dialog_notes(account_id, dialog_id, assignee, note, status, follow_up_at, updated_at)
+                     VALUES(?, ?, ?, '', 'following', '', ?)",
+                    (&safe_aid, dialog_id, &safe_assignee, &safe_updated),
+                )?;
+                Some(DialogNoteRecord {
+                    account_id: safe_aid.clone(),
+                    dialog_id,
+                    assignee: safe_assignee.clone(),
+                    note: String::new(),
+                    status: "following".to_string(),
+                    follow_up_at: String::new(),
+                    updated_at: safe_updated.clone(),
+                })
+            }
+        };
+        tx.commit()?;
+        Ok(result)
     }
 
     pub fn delete_dialog_note(&self, account_id: &str, dialog_id: i64) -> AppResult<bool> {

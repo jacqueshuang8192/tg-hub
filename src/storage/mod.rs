@@ -962,6 +962,78 @@ impl Storage {
         }
     }
 
+    pub fn update_account_remark(
+        &self,
+        id: &str,
+        remark: &str,
+        updated_at: &str,
+    ) -> AppResult<Option<AccountRecord>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.update_account_remark(id, remark, updated_at),
+            DbBackend::Mysql(m) => m.update_account_remark(id, remark, updated_at),
+        }
+    }
+
+    pub fn update_account_tags(
+        &self,
+        id: &str,
+        tags: &[String],
+        updated_at: &str,
+    ) -> AppResult<Option<AccountRecord>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.update_account_tags(id, tags, updated_at),
+            DbBackend::Mysql(m) => m.update_account_tags(id, tags, updated_at),
+        }
+    }
+
+    pub fn update_account_connection(
+        &self,
+        id: &str,
+        connection: &crate::models::AccountConnection,
+        updated_at: &str,
+    ) -> AppResult<Option<AccountRecord>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.update_account_connection(id, connection, updated_at),
+            DbBackend::Mysql(m) => m.update_account_connection(id, connection, updated_at),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_account_runtime_status(
+        &self,
+        id: &str,
+        status: &str,
+        restriction_status: &str,
+        restriction_checked_at: &str,
+        restriction_note: &str,
+        restriction_raw: Option<&str>,
+        restriction_until: &str,
+        updated_at: &str,
+    ) -> AppResult<Option<AccountRecord>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.update_account_runtime_status(
+                id,
+                status,
+                restriction_status,
+                restriction_checked_at,
+                restriction_note,
+                restriction_raw,
+                restriction_until,
+                updated_at,
+            ),
+            DbBackend::Mysql(m) => m.update_account_runtime_status(
+                id,
+                status,
+                restriction_status,
+                restriction_checked_at,
+                restriction_note,
+                restriction_raw,
+                restriction_until,
+                updated_at,
+            ),
+        }
+    }
+
     pub fn delete_accounts(&self, ids: &[String]) -> AppResult<usize> {
         let count = match &self.backend {
             DbBackend::Sqlite(s) => s.delete_accounts(ids)?,
@@ -2978,6 +3050,23 @@ impl Storage {
         match &self.backend {
             DbBackend::Sqlite(s) => s.upsert_dialog_note(rec),
             DbBackend::Mysql(m) => m.upsert_dialog_note(rec),
+        }
+    }
+
+    pub fn claim_unclaimed_dialog_note(
+        &self,
+        account_id: &str,
+        dialog_id: i64,
+        assignee: &str,
+        updated_at: &str,
+    ) -> AppResult<Option<DialogNoteRecord>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => {
+                s.claim_unclaimed_dialog_note(account_id, dialog_id, assignee, updated_at)
+            }
+            DbBackend::Mysql(m) => {
+                m.claim_unclaimed_dialog_note(account_id, dialog_id, assignee, updated_at)
+            }
         }
     }
 

@@ -504,19 +504,27 @@ impl TaskManager {
             }
         }
         if changed {
-            acc.updated_at = now;
-            if self.storage.upsert_account(&acc).is_ok() {
-                self.emit_account(&acc);
+            if let Ok(Some(fresh)) = self.storage.update_account_runtime_status(
+                &acc.id,
+                &acc.status,
+                &acc.restriction_status,
+                &acc.restriction_checked_at,
+                &acc.restriction_note,
+                None,
+                &acc.restriction_until,
+                &now,
+            ) {
+                self.emit_account(&fresh);
                 crate::notify::emit_business_event_async(
                     Arc::clone(&self.storage),
                     "account_error",
                     serde_json::json!({
-                        "account_id": acc.id,
-                        "phone": acc.phone,
-                        "account_label": acc.display_label(),
+                        "account_id": fresh.id,
+                        "phone": fresh.phone,
+                        "account_label": fresh.display_label(),
                         "issue": format!("{issue:?}"),
-                        "status": acc.status,
-                        "restriction_status": acc.restriction_status,
+                        "status": fresh.status,
+                        "restriction_status": fresh.restriction_status,
                         "detail": brief,
                     }),
                 );

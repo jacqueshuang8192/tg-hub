@@ -41629,3 +41629,220 @@ async fn test_round251_rbac_proxy_redaction_tenant_tags_limiter_and_exports() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round253_atomic_account_columns_dialog_claim_and_batch_conn_redaction() {
+    use crate::api::accounts::{BatchConnectionReq, batch_update_connection};
+    use crate::auth::AuthPrincipal;
+    use crate::config::AppConfig;
+    use crate::models::{
+        AccountConnection, AccountRecord, ConnectionMode, DialogNoteRecord, ProxyType,
+    };
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+    use tokio_util::sync::CancellationToken;
+
+    let tmp = std::env::temp_dir().join(format!("tg_r253_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18253,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "admin".into(),
+        is_default_password: false,
+        jwt_secret: "r253-secret-key-at-least-32-bytes-long".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).expect("open storage"),
+    );
+    let (sse_tx, _) = tokio::sync::broadcast::channel(32);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = crate::AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(crate::telegram::account_ops::PhoneLoginManager::new()),
+        login_limiter: Arc::new(crate::auth::LoginRateLimiter::new()),
+        history_pool,
+        token_version: Arc::new(AtomicI64::new(1)),
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+
+    let now = now_str();
+    storage
+        .upsert_account(&AccountRecord {
+            id: "acc_r253".into(),
+            session_path: tmp.join("acc_r253.session").to_string_lossy().into(),
+            json_path: tmp.join("acc_r253.json").to_string_lossy().into(),
+            phone: "+8613800138253".into(),
+            fingerprint: "fp_r253".into(),
+            name: "InitName".into(),
+            username: "init_u".into(),
+            status: "可用".into(),
+            about: None,
+            restriction_status: "正常".into(),
+            restriction_checked_at: String::new(),
+            restriction_note: String::new(),
+            restriction_raw: "orig_raw".into(),
+            restriction_until: String::new(),
+            connection: AccountConnection::default(),
+            remark: "old_remark".into(),
+            is_master: false,
+            tags: vec!["EU".into()],
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .expect("insert account");
+
+    // 1. Column-specific account updates never clobber sibling columns
+    let r1 = storage
+        .update_account_runtime_status(
+            "acc_r253",
+            "疑似冻结",
+            "永久受限",
+            &now,
+            "frozen_note",
+            None,
+            "",
+            &now,
+        )
+        .expect("runtime status")
+        .expect("exists");
+    assert_eq!(r1.status, "疑似冻结");
+    assert_eq!(r1.restriction_raw, "orig_raw");
+    assert_eq!(r1.remark, "old_remark");
+    assert_eq!(r1.tags, vec!["EU".to_string()]);
+
+    let r2 = storage
+        .update_account_remark("acc_r253", "new_remark", &now)
+        .expect("remark")
+        .expect("exists");
+    assert_eq!(r2.remark, "new_remark");
+    assert_eq!(r2.status, "疑似冻结");
+    assert_eq!(r2.restriction_status, "永久受限");
+
+    let r3 = storage
+        .update_account_tags("acc_r253", &["EU".into(), "VIP".into()], &now)
+        .expect("tags")
+        .expect("exists");
+    assert_eq!(r3.tags, vec!["EU".to_string(), "VIP".to_string()]);
+    assert_eq!(r3.remark, "new_remark");
+    assert_eq!(r3.status, "疑似冻结");
+
+    // 2. batch_update_connection redacts proxy password for non-admin operator
+    let op = AuthPrincipal {
+        username: "op_eu".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["EU".into()],
+    };
+    let resp = batch_update_connection(
+        State(state.clone()),
+        Extension(op),
+        Json(BatchConnectionReq {
+            account_ids: vec!["acc_r253".into()],
+            mode: "single".into(),
+            connection: Some(AccountConnection {
+                mode: ConnectionMode::Proxy,
+                proxy_type: ProxyType::Socks5,
+                addr: "198.51.100.25".into(),
+                port: 1080,
+                username: "puser".into(),
+                password: "TopSecretPassword!".into(),
+                password_required: false,
+            }),
+            proxy_lines: None,
+            default_proxy_type: ProxyType::Socks5,
+            cycle: false,
+        }),
+    )
+    .await
+    .expect("batch conn")
+    .0;
+    assert_eq!(resp["updated"], 1);
+    assert_eq!(resp["accounts"][0]["connection"]["password"], "");
+    assert_eq!(resp["accounts"][0]["connection"]["password_required"], true);
+    // Stored password in DB remains intact & remark/status un-clobbered
+    let stored = storage.get_account("acc_r253").expect("get").expect("exists");
+    assert_eq!(stored.connection.password, "TopSecretPassword!");
+    assert_eq!(stored.remark, "new_remark");
+    assert_eq!(stored.status, "疑似冻结");
+
+    // 3. Column updates never resurrect a deleted account
+    storage.delete_accounts(&["acc_r253".into()]).expect("delete");
+    assert!(
+        storage
+            .update_account_remark("acc_r253", "ghost", &now)
+            .expect("update deleted")
+            .is_none()
+    );
+    assert!(
+        storage
+            .update_account_tags("acc_r253", &["ghost".into()], &now)
+            .expect("tags deleted")
+            .is_none()
+    );
+    assert!(storage.get_account("acc_r253").expect("get").is_none());
+
+    // 4. Atomic claim_unclaimed_dialog_note preserves note/follow_up_at & rejects second claimant
+    storage
+        .upsert_dialog_note(&DialogNoteRecord {
+            account_id: "acc_claim".into(),
+            dialog_id: 99001,
+            assignee: String::new(),
+            note: "高意向大客".into(),
+            status: "open".into(),
+            follow_up_at: "2026-12-25 10:00".into(),
+            updated_at: now.clone(),
+        })
+        .expect("seed unclaimed note");
+    let first = storage
+        .claim_unclaimed_dialog_note("acc_claim", 99001, "agent_a", &now)
+        .expect("claim 1")
+        .expect("first wins");
+    assert_eq!(first.assignee, "agent_a");
+    assert_eq!(first.status, "following");
+    assert_eq!(first.note, "高意向大客");
+    assert_eq!(first.follow_up_at, "2026-12-25 10:00");
+    // Second concurrent claimant must fail cleanly without overwriting agent_a
+    let second = storage
+        .claim_unclaimed_dialog_note("acc_claim", 99001, "agent_b", &now)
+        .expect("claim 2");
+    assert!(second.is_none());
+    let final_dn = storage
+        .get_dialog_note("acc_claim", 99001)
+        .expect("get dn")
+        .expect("exists");
+    assert_eq!(final_dn.assignee, "agent_a");
+
+    // Fresh dialog with no row yet can also be atomically claimed
+    let fresh = storage
+        .claim_unclaimed_dialog_note("acc_claim", 99002, "agent_b", &now)
+        .expect("claim fresh")
+        .expect("fresh wins");
+    assert_eq!(fresh.assignee, "agent_b");
+    assert_eq!(fresh.status, "following");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

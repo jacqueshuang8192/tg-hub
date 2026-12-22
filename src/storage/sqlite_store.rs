@@ -1547,6 +1547,129 @@ impl SqliteStore {
         Ok(())
     }
 
+    fn get_account_on(conn: &Connection, id: &str) -> AppResult<Option<AccountRecord>> {
+        let res = conn
+            .query_row(
+                "SELECT id, session_path, json_path, phone, fingerprint, name, username, status, about,
+                        restriction_status, restriction_checked_at, restriction_note, restriction_raw,
+                        connection_json, remark, is_master, created_at, updated_at, COALESCE(tags_json, '[]'),
+                        COALESCE(restriction_until, '')
+                 FROM accounts WHERE id = ?1",
+                params![id],
+                map_account_row,
+            )
+            .optional()?;
+        Ok(res)
+    }
+
+    /// 仅定向更新账号备注列，防止并发覆写后台任务写入的状态/风控/资料字段或复活已删除账号。
+    pub fn update_account_remark(
+        &self,
+        id: &str,
+        remark: &str,
+        updated_at: &str,
+    ) -> AppResult<Option<AccountRecord>> {
+        let conn = self.db_conn();
+        conn.execute(
+            "UPDATE accounts SET remark = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, remark, updated_at],
+        )?;
+        Self::get_account_on(&conn, id)
+    }
+
+    /// 仅定向更新账号标签列，防止并发覆写连接配置/状态/风控字段或复活已删除账号。
+    pub fn update_account_tags(
+        &self,
+        id: &str,
+        tags: &[String],
+        updated_at: &str,
+    ) -> AppResult<Option<AccountRecord>> {
+        let tags_json = serde_json::to_string(tags).unwrap_or_else(|_| "[]".into());
+        let conn = self.db_conn();
+        conn.execute(
+            "UPDATE accounts SET tags_json = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, tags_json, updated_at],
+        )?;
+        Self::get_account_on(&conn, id)
+    }
+
+    /// 仅定向更新账号代理连接列，防止并发覆写状态/备注/标签字段或复活已删除账号。
+    pub fn update_account_connection(
+        &self,
+        id: &str,
+        connection: &crate::models::AccountConnection,
+        updated_at: &str,
+    ) -> AppResult<Option<AccountRecord>> {
+        let conn_json =
+            serde_json::to_string(connection).unwrap_or_else(|_| r#"{"mode":"global"}"#.into());
+        let conn = self.db_conn();
+        conn.execute(
+            "UPDATE accounts SET connection_json = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, conn_json, updated_at],
+        )?;
+        Self::get_account_on(&conn, id)
+    }
+
+    /// 仅定向更新账号运行时状态与受限诊断列，防止后台异常熔断覆盖并发修改的备注/标签/代理配置或复活已删账号。
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_account_runtime_status(
+        &self,
+        id: &str,
+        status: &str,
+        restriction_status: &str,
+        restriction_checked_at: &str,
+        restriction_note: &str,
+        restriction_raw: Option<&str>,
+        restriction_until: &str,
+        updated_at: &str,
+    ) -> AppResult<Option<AccountRecord>> {
+        let conn = self.db_conn();
+        if let Some(raw) = restriction_raw {
+            conn.execute(
+                "UPDATE accounts SET
+                    status = ?2,
+                    restriction_status = ?3,
+                    restriction_checked_at = ?4,
+                    restriction_note = ?5,
+                    restriction_raw = ?6,
+                    restriction_until = ?7,
+                    updated_at = ?8
+                 WHERE id = ?1",
+                params![
+                    id,
+                    status,
+                    restriction_status,
+                    restriction_checked_at,
+                    restriction_note,
+                    raw,
+                    restriction_until,
+                    updated_at,
+                ],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE accounts SET
+                    status = ?2,
+                    restriction_status = ?3,
+                    restriction_checked_at = ?4,
+                    restriction_note = ?5,
+                    restriction_until = ?6,
+                    updated_at = ?7
+                 WHERE id = ?1",
+                params![
+                    id,
+                    status,
+                    restriction_status,
+                    restriction_checked_at,
+                    restriction_note,
+                    restriction_until,
+                    updated_at,
+                ],
+            )?;
+        }
+        Self::get_account_on(&conn, id)
+    }
+
     pub fn delete_accounts(&self, ids: &[String]) -> AppResult<usize> {
         if ids.is_empty() {
             return Ok(0);
@@ -3092,6 +3215,84 @@ impl SqliteStore {
             ],
         )?;
         Ok(())
+    }
+
+    /// 原子条件认领未认领对话：仅当记录不存在或 `TRIM(assignee) == ''` 时写入认领坐席并推进状态至 `following`
+    /// （保留原有备注与回访时间），若并发已被其他坐席抢先认领则返回 `Ok(None)` 绝不覆写。
+    pub fn claim_unclaimed_dialog_note(
+        &self,
+        account_id: &str,
+        dialog_id: i64,
+        assignee: &str,
+        updated_at: &str,
+    ) -> AppResult<Option<DialogNoteRecord>> {
+        let clean_assignee = assignee.trim();
+        if clean_assignee.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.db_conn();
+        let existing: Option<DialogNoteRecord> = conn
+            .query_row(
+                "SELECT account_id, dialog_id, assignee, note, status, follow_up_at, updated_at
+                 FROM dialog_notes WHERE account_id = ?1 AND dialog_id = ?2",
+                params![account_id, dialog_id],
+                |r| {
+                    Ok(DialogNoteRecord {
+                        account_id: r.get(0)?,
+                        dialog_id: r.get(1)?,
+                        assignee: r.get(2)?,
+                        note: r.get(3)?,
+                        status: r.get(4)?,
+                        follow_up_at: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                        updated_at: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?;
+        match existing {
+            Some(dn) if !dn.assignee.trim().is_empty() => Ok(None),
+            Some(dn) => {
+                let next_status = if dn.status.trim().is_empty()
+                    || dn.status == "open"
+                    || dn.status == "resolved"
+                {
+                    "following".to_string()
+                } else {
+                    dn.status
+                };
+                conn.execute(
+                    "UPDATE dialog_notes
+                     SET assignee = ?3, status = ?4, updated_at = ?5
+                     WHERE account_id = ?1 AND dialog_id = ?2 AND TRIM(assignee) = ''",
+                    params![account_id, dialog_id, clean_assignee, next_status, updated_at],
+                )?;
+                Ok(Some(DialogNoteRecord {
+                    account_id: account_id.to_string(),
+                    dialog_id,
+                    assignee: clean_assignee.to_string(),
+                    note: dn.note,
+                    status: next_status,
+                    follow_up_at: dn.follow_up_at,
+                    updated_at: updated_at.to_string(),
+                }))
+            }
+            None => {
+                conn.execute(
+                    "INSERT INTO dialog_notes(account_id, dialog_id, assignee, note, status, follow_up_at, updated_at)
+                     VALUES(?1, ?2, ?3, '', 'following', '', ?4)",
+                    params![account_id, dialog_id, clean_assignee, updated_at],
+                )?;
+                Ok(Some(DialogNoteRecord {
+                    account_id: account_id.to_string(),
+                    dialog_id,
+                    assignee: clean_assignee.to_string(),
+                    note: String::new(),
+                    status: "following".to_string(),
+                    follow_up_at: String::new(),
+                    updated_at: updated_at.to_string(),
+                }))
+            }
+        }
     }
 
     pub fn delete_dialog_note(&self, account_id: &str, dialog_id: i64) -> AppResult<bool> {

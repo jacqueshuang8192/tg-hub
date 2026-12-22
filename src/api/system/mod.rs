@@ -764,32 +764,40 @@ pub async fn purge_finished_tasks(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let deleted = if principal.role != "admin" {
-        let allowed_ids = if principal.is_account_scoped() {
-            templates_schedules::allowed_account_ids_for_principal(&state, &principal)?
+    let state_b = state.clone();
+    let principal_b = principal.clone();
+    let deleted = tokio::task::spawn_blocking(move || -> AppResult<usize> {
+        if principal_b.role != "admin" {
+            let allowed_ids = if principal_b.is_account_scoped() {
+                templates_schedules::allowed_account_ids_for_principal(&state_b, &principal_b)?
+            } else {
+                std::collections::HashSet::new()
+            };
+            let all_tasks = state_b.storage.list_tasks(None)?;
+            let mut count = 0usize;
+            for t in all_tasks {
+                if matches!(t.status.as_str(), "执行中" | "正在停止" | "已中断，待继续") {
+                    continue;
+                }
+                if state_b.tasks.is_running(&t.id) {
+                    continue;
+                }
+                if !task_allowed_for_principal(&t, &principal_b, &allowed_ids) {
+                    continue;
+                }
+                match state_b.tasks.delete_task(&t.id) {
+                    Ok(_) => count += 1,
+                    Err(AppError::BadRequest(_)) | Err(AppError::NotFound(_)) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(count)
         } else {
-            std::collections::HashSet::new()
-        };
-        let all_tasks = state.storage.list_tasks(None)?;
-        let mut count = 0usize;
-        for t in all_tasks {
-            if matches!(t.status.as_str(), "执行中" | "正在停止" | "已中断，待继续") {
-                continue;
-            }
-            if state.tasks.is_running(&t.id) {
-                continue;
-            }
-            if !task_allowed_for_principal(&t, &principal, &allowed_ids) {
-                continue;
-            }
-            if state.tasks.delete_task(&t.id).is_ok() {
-                count += 1;
-            }
+            state_b.tasks.purge_finished_tasks()
         }
-        count
-    } else {
-        state.tasks.purge_finished_tasks()?
-    };
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("清理已结束任务线程异常: {e}")))??;
     if deleted > 0 {
         let scope_prefix = if principal.is_account_scoped() {
             "本组 "
@@ -844,102 +852,111 @@ pub async fn batch_tasks(
         return Err(AppError::bad_request("请先勾选要操作的任务"));
     }
 
-    // 原子预校验：任一勾选任务超出当前主体角色或分组权限即整批拒绝，避免半执行状态
-    let allowed_ids = if principal.is_account_scoped() {
-        Some(allowed_account_id_set(&state, &principal)?)
-    } else {
-        None
-    };
-    let mut existing_tasks: Vec<TaskRecord> = Vec::with_capacity(task_ids.len());
-    let mut not_found = 0usize;
-    for tid in &task_ids {
-        match state.storage.get_task(tid)? {
-            Some(task) => {
-                ensure_task_mutation_allowed(&principal.role, task.kind)?;
-                if let Some(ref allow) = allowed_ids {
-                    if !task_allowed_for_principal(&task, &principal, allow) {
-                        return Err(AppError::forbidden(format!(
-                            "当前子账号仅授权访问标签 [{}] 下的任务，无权批量操作「{}」",
-                            principal.allowed_tags.join(" / "),
-                            task.name
-                        )));
+    // 原子预校验与批量执行卸载至阻塞线程池，避免多行查库/删库阻塞 Tokio 调度器，并透传真实底层数据库错误
+    let state_b = state.clone();
+    let principal_b = principal.clone();
+    let action_owned = action.to_string();
+    let (succeeded, skipped, not_found) =
+        tokio::task::spawn_blocking(move || -> AppResult<(usize, usize, usize)> {
+            let allowed_ids = if principal_b.is_account_scoped() {
+                Some(allowed_account_id_set(&state_b, &principal_b)?)
+            } else {
+                None
+            };
+            let mut existing_tasks: Vec<TaskRecord> = Vec::with_capacity(task_ids.len());
+            let mut not_found = 0usize;
+            for tid in &task_ids {
+                match state_b.storage.get_task(tid)? {
+                    Some(task) => {
+                        ensure_task_mutation_allowed(&principal_b.role, task.kind)?;
+                        if let Some(ref allow) = allowed_ids {
+                            if !task_allowed_for_principal(&task, &principal_b, allow) {
+                                return Err(AppError::forbidden(format!(
+                                    "当前子账号仅授权访问标签 [{}] 下的任务，无权批量操作「{}」",
+                                    principal_b.allowed_tags.join(" / "),
+                                    task.name
+                                )));
+                            }
+                        }
+                        existing_tasks.push(task);
+                    }
+                    None => {
+                        not_found += 1;
                     }
                 }
-                existing_tasks.push(task);
             }
-            None => {
-                not_found += 1;
-            }
-        }
-    }
 
-    let mut succeeded = 0usize;
-    let mut skipped = 0usize;
-    match action {
-        "stop" => {
-            for task in &existing_tasks {
-                if state.tasks.stop_task(&task.id).unwrap_or(false) {
-                    succeeded += 1;
-                } else {
-                    skipped += 1;
+            let mut succeeded = 0usize;
+            let mut skipped = 0usize;
+            match action_owned.as_str() {
+                "stop" => {
+                    for task in &existing_tasks {
+                        match state_b.tasks.stop_task(&task.id) {
+                            Ok(true) => succeeded += 1,
+                            Ok(false) => skipped += 1,
+                            Err(AppError::BadRequest(_)) | Err(AppError::NotFound(_)) => {
+                                skipped += 1
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+                "resume" => {
+                    for task in &existing_tasks {
+                        if state_b.tasks.is_running(&task.id)
+                            || !crate::tasks::can_resume_task_status(&task.status)
+                        {
+                            skipped += 1;
+                            continue;
+                        }
+                        match state_b.tasks.resume_task(&task.id) {
+                            Ok(_) => succeeded += 1,
+                            Err(AppError::BadRequest(_)) | Err(AppError::NotFound(_)) => {
+                                skipped += 1
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+                _ => {
+                    for task in &existing_tasks {
+                        if state_b.tasks.is_running(&task.id) {
+                            skipped += 1;
+                            continue;
+                        }
+                        match state_b.tasks.delete_task(&task.id) {
+                            Ok(_) => succeeded += 1,
+                            Err(AppError::BadRequest(_)) | Err(AppError::NotFound(_)) => {
+                                skipped += 1
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
                 }
             }
-            if succeeded > 0 {
-                state.tasks.append_audit_log(
-                    "-",
-                    "批量停止任务",
-                    "成功",
-                    &format!("已向 {succeeded} 个勾选的运行中任务发送停止指令（跳过非运行 {skipped} 项）"),
-                    &principal.username,
-                );
-            }
-        }
-        "resume" => {
-            for task in &existing_tasks {
-                if state.tasks.is_running(&task.id)
-                    || !crate::tasks::can_resume_task_status(&task.status)
-                {
-                    skipped += 1;
-                    continue;
-                }
-                if state.tasks.resume_task(&task.id).is_ok() {
-                    succeeded += 1;
-                } else {
-                    skipped += 1;
-                }
-            }
-            if succeeded > 0 {
-                state.tasks.append_audit_log(
-                    "-",
-                    "批量恢复任务",
-                    "成功",
-                    &format!("已恢复执行 {succeeded} 条勾选任务（跳过运行中/已完成或无法恢复 {skipped} 项）"),
-                    &principal.username,
-                );
-            }
-        }
-        _ => {
-            for task in &existing_tasks {
-                if state.tasks.is_running(&task.id) {
-                    skipped += 1;
-                    continue;
-                }
-                if state.tasks.delete_task(&task.id).is_ok() {
-                    succeeded += 1;
-                } else {
-                    skipped += 1;
-                }
-            }
-            if succeeded > 0 {
-                state.tasks.append_audit_log(
-                    "-",
-                    "批量删除任务",
-                    "成功",
-                    &format!("已删除 {succeeded} 条勾选任务记录及明细（跳过运行中 {skipped} 项）"),
-                    &principal.username,
-                );
-            }
-        }
+            Ok((succeeded, skipped, not_found))
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("批量任务操作线程异常: {e}")))??;
+
+    if succeeded > 0 {
+        let (op, detail) = match action {
+            "stop" => (
+                "批量停止任务",
+                format!("已向 {succeeded} 个勾选的运行中任务发送停止指令（跳过非运行 {skipped} 项）"),
+            ),
+            "resume" => (
+                "批量恢复任务",
+                format!("已恢复执行 {succeeded} 条勾选任务（跳过运行中/已完成或无法恢复 {skipped} 项）"),
+            ),
+            _ => (
+                "批量删除任务",
+                format!("已删除 {succeeded} 条勾选任务记录及明细（跳过运行中 {skipped} 项）"),
+            ),
+        };
+        state
+            .tasks
+            .append_audit_log("-", op, "成功", &detail, &principal.username);
     }
 
     Ok(Json(json!({

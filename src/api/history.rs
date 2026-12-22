@@ -153,40 +153,14 @@ pub(crate) fn auto_claim_and_advance_crm(
     let mut auto_claimed = None;
     let op = operator_username.trim();
     if allow_auto_claim && !op.is_empty() && dialog_id != 0 {
-        // 仅在数据库明确返回查询结果时才执行自动认领，避免 DB 瞬时异常误将同事已认领对话覆盖清空
-        if let Ok(existing) = state.storage.get_dialog_note(account_id, dialog_id) {
-            let need_claim = match existing.as_ref() {
-                None => true,
-                Some(dn) => dn.assignee.trim().is_empty(),
-            };
-            if need_claim {
-                let rec = crate::models::DialogNoteRecord {
-                    account_id: account_id.to_string(),
-                    dialog_id,
-                    assignee: op.to_string(),
-                    note: existing.as_ref().map(|d| d.note.clone()).unwrap_or_default(),
-                    status: existing
-                        .as_ref()
-                        .map(|d| {
-                            if d.status == "resolved" {
-                                "following".to_string()
-                            } else if d.status.trim().is_empty() || d.status == "open" {
-                                "following".to_string()
-                            } else {
-                                d.status.clone()
-                            }
-                        })
-                        .unwrap_or_else(|| "following".to_string()),
-                    follow_up_at: existing
-                        .as_ref()
-                        .map(|d| d.follow_up_at.clone())
-                        .unwrap_or_default(),
-                    updated_at: crate::storage::now_str(),
-                };
-                if state.storage.upsert_dialog_note(&rec).is_ok() {
-                    auto_claimed = Some(rec);
-                }
-            }
+        // 原子条件认领：仅当记录不存在或 assignee 为空时认领，防止多客服并发回复相互覆写归属
+        if let Ok(Some(rec)) = state.storage.claim_unclaimed_dialog_note(
+            account_id,
+            dialog_id,
+            op,
+            &crate::storage::now_str(),
+        ) {
+            auto_claimed = Some(rec);
         }
     }
     let crm_advanced = if dialog_id > 0 {
@@ -2027,22 +2001,16 @@ pub async fn auto_assign_inbox_dialogs(
         ) else {
             return Err(AppError::bad_request("未找到可参与均衡派单的活跃客服或管理员账号"));
         };
-        let rec = crate::models::DialogNoteRecord {
-            account_id: acc.id,
+        let Some(rec) = state.storage.claim_unclaimed_dialog_note(
+            &acc.id,
             dialog_id,
-            assignee: agent.clone(),
-            note: existing
-                .as_ref()
-                .map(|d| d.note.clone())
-                .unwrap_or_default(),
-            status: "following".to_string(),
-            follow_up_at: existing
-                .as_ref()
-                .map(|d| d.follow_up_at.clone())
-                .unwrap_or_default(),
-            updated_at: crate::storage::now_str(),
+            &agent,
+            &crate::storage::now_str(),
+        )?
+        else {
+            skipped += 1;
+            continue;
         };
-        state.storage.upsert_dialog_note(&rec)?;
         assigned += 1;
         *breakdown.entry(agent).or_insert(0) += 1;
         updated_notes.push(rec);

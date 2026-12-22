@@ -150,11 +150,10 @@ pub fn record_warmup_success_and_maybe_graduate(
     if acc.tags == orig_tags {
         return (next_count, None);
     }
-    acc.updated_at = crate::storage::now_str();
-    if storage.upsert_account(&acc).is_ok() {
-        (next_count, Some(acc))
-    } else {
-        (next_count, None)
+    let updated_at = crate::storage::now_str();
+    match storage.update_account_tags(&acc.id, &acc.tags, &updated_at) {
+        Ok(Some(fresh)) => (next_count, Some(fresh)),
+        _ => (next_count, None),
     }
 }
 

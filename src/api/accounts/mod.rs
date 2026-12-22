@@ -146,22 +146,35 @@ pub async fn delete_accounts(
     if ids.is_empty() {
         return Ok(Json(json!({ "deleted": 0 })));
     }
-    principal.ensure_account_ids_access(&state.storage, &ids)?;
-    // 先记录真实存在的账号 ID 与待删文件路径，待数据库事务提交成功并逐出连接池后再删盘，避免对不存在 ID 广播假删除事件
-    let mut existing_ids: Vec<String> = Vec::new();
-    let mut files_to_remove: Vec<(String, String)> = Vec::new();
-    for id in &ids {
-        if let Some(acc) = state.storage.get_account(id)? {
-            existing_ids.push(acc.id);
-            if req.remove_files {
-                files_to_remove.push((acc.session_path, acc.json_path));
+    let storage = state.storage.clone();
+    let principal_b = principal.clone();
+    let remove_files = req.remove_files;
+    let (existing_ids, files_to_remove, count) = tokio::task::spawn_blocking(
+        move || -> AppResult<(Vec<String>, Vec<(String, String)>, usize)> {
+            principal_b.ensure_account_ids_access(&storage, &ids)?;
+            // 先记录真实存在的账号 ID 与待删文件路径，待数据库事务提交成功并逐出连接池后再删盘，避免对不存在 ID 广播假删除事件
+            let mut existing_ids: Vec<String> = Vec::new();
+            let mut files_to_remove: Vec<(String, String)> = Vec::new();
+            for id in &ids {
+                if let Some(acc) = storage.get_account(id)? {
+                    existing_ids.push(acc.id);
+                    if remove_files {
+                        files_to_remove.push((acc.session_path, acc.json_path));
+                    }
+                }
             }
-        }
-    }
+            if existing_ids.is_empty() {
+                return Ok((existing_ids, files_to_remove, 0));
+            }
+            let count = storage.delete_accounts(&existing_ids)?;
+            Ok((existing_ids, files_to_remove, count))
+        },
+    )
+    .await
+    .map_err(|e| AppError::internal(format!("批量删除账号线程异常: {e}")))??;
     if existing_ids.is_empty() {
         return Ok(Json(json!({ "deleted": 0 })));
     }
-    let count = state.storage.delete_accounts(&existing_ids)?;
     for id in &existing_ids {
         state.history_pool.force_evict(id).await;
         state
@@ -210,14 +223,15 @@ pub async fn update_remark(
     if trimmed.chars().count() > 100 {
         return Err(AppError::bad_request("备注最多 100 字。"));
     }
-    let mut acc = state
+    let acc = state
         .storage
         .get_account(&id)?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     principal.ensure_account_access(&acc)?;
-    acc.remark = trimmed.to_string();
-    acc.updated_at = now_str();
-    state.storage.upsert_account(&acc)?;
+    let acc = state
+        .storage
+        .update_account_remark(&id, trimmed, &now_str())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
     state.tasks.emit_account(&acc);
     let preview: String = trimmed.chars().take(40).collect();
     state.tasks.append_audit_log(
@@ -240,7 +254,7 @@ pub async fn update_connection(
     Path(id): Path<String>,
     Json(mut conn): Json<AccountConnection>,
 ) -> AppResult<Json<AccountRecord>> {
-    let mut acc = state
+    let acc = state
         .storage
         .get_account(&id)?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
@@ -266,9 +280,10 @@ pub async fn update_connection(
             password: conn.password.clone(),
         })?;
     }
-    acc.connection = conn;
-    acc.updated_at = now_str();
-    state.storage.upsert_account(&acc)?;
+    let acc = state
+        .storage
+        .update_account_connection(&id, &conn, &now_str())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
     let _ = state.history_pool.evict(&acc.id).await;
     state.tasks.emit_account(&acc);
     state.tasks.append_audit_log(
@@ -314,8 +329,6 @@ pub async fn batch_update_connection(
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请先勾选需要修改连接的账号"));
     }
-    principal.ensure_account_ids_access(&state.storage, &account_ids)?;
-
     let mode = req.mode.trim().to_string();
     let updated_accounts: Vec<AccountRecord> = match mode.as_str() {
         "single" => {
@@ -335,14 +348,14 @@ pub async fn batch_update_connection(
                 })?;
             }
             let storage = state.storage.clone();
+            let principal_b = principal.clone();
             let ids_clone = account_ids.clone();
             tokio::task::spawn_blocking(move || -> AppResult<Vec<AccountRecord>> {
+                principal_b.ensure_account_ids_access(&storage, &ids_clone)?;
+                let now = now_str();
                 let mut updated = Vec::new();
                 for id in &ids_clone {
-                    if let Some(mut acc) = storage.get_account(id)? {
-                        acc.connection = conn.clone();
-                        acc.updated_at = now_str();
-                        storage.upsert_account(&acc)?;
+                    if let Some(acc) = storage.update_account_connection(id, &conn, &now)? {
                         updated.push(acc);
                     }
                 }
@@ -359,8 +372,10 @@ pub async fn batch_update_connection(
             let default_proxy_type = req.default_proxy_type;
             let cycle = req.cycle;
             let storage = state.storage.clone();
+            let principal_b = principal.clone();
             let ids_clone = account_ids.clone();
             tokio::task::spawn_blocking(move || -> AppResult<Vec<AccountRecord>> {
+                principal_b.ensure_account_ids_access(&storage, &ids_clone)?;
                 let proxies = parse_proxy_lines(&raw, default_proxy_type)?;
                 if !cycle && proxies.len() < ids_clone.len() {
                     return Err(AppError::bad_request(format!(
@@ -369,21 +384,20 @@ pub async fn batch_update_connection(
                         ids_clone.len()
                     )));
                 }
+                let now = now_str();
                 let mut updated = Vec::new();
                 for (idx, id) in ids_clone.iter().enumerate() {
-                    if let Some(mut acc) = storage.get_account(id)? {
-                        let p = &proxies[idx % proxies.len()];
-                        acc.connection = AccountConnection {
-                            mode: ConnectionMode::Proxy,
-                            proxy_type: p.proxy_type,
-                            addr: p.addr.clone(),
-                            port: p.port,
-                            username: p.username.clone(),
-                            password: p.password.clone(),
-                            password_required: false,
-                        };
-                        acc.updated_at = now_str();
-                        storage.upsert_account(&acc)?;
+                    let p = &proxies[idx % proxies.len()];
+                    let conn = AccountConnection {
+                        mode: ConnectionMode::Proxy,
+                        proxy_type: p.proxy_type,
+                        addr: p.addr.clone(),
+                        port: p.port,
+                        username: p.username.clone(),
+                        password: p.password.clone(),
+                        password_required: false,
+                    };
+                    if let Some(acc) = storage.update_account_connection(id, &conn, &now)? {
                         updated.push(acc);
                     }
                 }
@@ -415,9 +429,13 @@ pub async fn batch_update_connection(
         );
     }
 
+    let safe_accounts: Vec<AccountRecord> = updated_accounts
+        .into_iter()
+        .map(|a| redact_account_for_role(a, &principal.role))
+        .collect();
     Ok(Json(json!({
-        "updated": updated_accounts.len(),
-        "accounts": updated_accounts
+        "updated": safe_accounts.len(),
+        "accounts": safe_accounts
     })))
 }
 
@@ -457,10 +475,7 @@ pub async fn batch_update_remark(
         let now = now_str();
         let mut updated_accounts = Vec::with_capacity(account_ids.len());
         for id in &account_ids {
-            if let Some(mut acc) = storage.get_account(id)? {
-                acc.remark = remark_for_blocking.clone();
-                acc.updated_at = now.clone();
-                storage.upsert_account(&acc)?;
+            if let Some(acc) = storage.update_account_remark(id, &remark_for_blocking, &now)? {
                 updated_accounts.push(acc);
             }
         }
@@ -622,7 +637,7 @@ pub async fn update_tags(
     if req.tags.len() > 100 {
         return Err(AppError::bad_request("单次提交标签数量不能超过 100 个"));
     }
-    let mut acc = state
+    let acc = state
         .storage
         .get_account(&id)?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
@@ -630,9 +645,10 @@ pub async fn update_tags(
     let next_tags = normalize_tags(&req.tags);
     ensure_scoped_tags_retained(&principal, &next_tags)?;
     ensure_no_cross_tenant_tag_tampering(&state.storage, &principal, &acc.tags, &next_tags)?;
-    acc.tags = next_tags;
-    acc.updated_at = now_str();
-    state.storage.upsert_account(&acc)?;
+    let acc = state
+        .storage
+        .update_account_tags(&id, &next_tags, &now_str())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
     state.tasks.emit_account(&acc);
     state.tasks.append_audit_log(
         &acc.phone,
@@ -772,11 +788,10 @@ pub async fn batch_update_tags(
         }
         let now = now_str();
         let mut out = Vec::with_capacity(planned.len());
-        for (mut acc, next_tags) in planned {
-            acc.tags = next_tags;
-            acc.updated_at = now.clone();
-            storage.upsert_account(&acc)?;
-            out.push(acc);
+        for (acc, next_tags) in planned {
+            if let Some(fresh) = storage.update_account_tags(&acc.id, &next_tags, &now)? {
+                out.push(fresh);
+            }
         }
         Ok(out)
     })
@@ -1057,11 +1072,10 @@ pub async fn manage_account_tag(
 
             let now = now_str();
             let mut persisted_accounts = Vec::with_capacity(planned_accounts.len());
-            for (mut acc, next_tags) in planned_accounts {
-                acc.tags = next_tags;
-                acc.updated_at = now.clone();
-                storage.upsert_account(&acc)?;
-                persisted_accounts.push(acc);
+            for (acc, next_tags) in planned_accounts {
+                if let Some(fresh) = storage.update_account_tags(&acc.id, &next_tags, &now)? {
+                    persisted_accounts.push(fresh);
+                }
             }
 
             let mut updated_schedules = 0usize;
