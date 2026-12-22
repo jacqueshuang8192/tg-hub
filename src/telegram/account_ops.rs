@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Duration as ChronoDuration, Local, NaiveDate, NaiveDateTime, NaiveTime};
 use grammers_client::SignInError;
-use grammers_client::client::{LoginToken, PasswordToken};
+use grammers_client::client::LoginToken;
 use grammers_client::message::InputMessage;
-use grammers_client::peer::Peer;
+use grammers_client::peer::{Peer, User};
 use grammers_mtsender::InvocationError;
 use grammers_session::Session;
 use grammers_tl_types as tl;
@@ -1402,9 +1402,13 @@ where
             }
             Some(Ok(Err(e))) => {
                 any_failed = true;
-                let err_s = e.to_string();
+                let inv = crate::telegram::broadcast_ops::unwrap_upload_stream_error(e);
+                let err_s = safe_invocation_error(&inv);
                 emit("头像", "失败", &format!("头像上传失败: {err_s}"));
-                if matches!(classify_auth_check_error(&err_s), "登录失效" | "疑似冻结") {
+                if is_auth_invalid_error(&inv)
+                    || is_account_frozen_error(&inv)
+                    || matches!(classify_auth_check_error(&err_s), "登录失效" | "疑似冻结")
+                {
                     lease.invalidate().await;
                     return (None, true);
                 }
@@ -1522,8 +1526,9 @@ pub struct PendingLogin {
     pub device_profile: DeviceProfile,
     pub is_qr: bool,
     pub login_token: Option<LoginToken>,
-    pub password_token: Option<PasswordToken>,
-    /// 标记已进入 2FA 云密码阶段：若 `check_password` 因网络超时/限流失败消费了旧 `PasswordToken`，重试时可自动调用 `GetPassword` 刷新
+    /// 缓存已校验通过的 `account.Password` SRP 挑战参数（校验前先严格校验 `p`/`g`/`srp_b` 防 panic，并下放阻塞线程池算 PBKDF2）
+    pub pending_password: Option<tl::types::account::Password>,
+    /// 标记已进入 2FA 云密码阶段：若 `check_password` 因网络超时/限流失败消费了旧 SRP 参数，重试时自动调用 `GetPassword` 刷新
     pub awaiting_password: bool,
     /// 标记登录会话已终结（已完成、已取消或已失效），防止并发等待同一互斥锁的重复提交/轮询二次落盘
     pub completed: bool,
@@ -1572,6 +1577,81 @@ pub fn format_qr_login_url(token: &[u8]) -> String {
     use base64::Engine;
     let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token);
     format!("tg://login?token={encoded}")
+}
+
+/// 严格校验 Telegram 2FA SRP 模数与生成元参数，避免 `grammers-crypto` 内部 `pad_to_256` / `check_p_and_g` 发生 panic。
+pub(crate) fn validate_srp_algo_params(
+    p: &[u8],
+    g: i32,
+    srp_b: Option<&[u8]>,
+) -> AppResult<()> {
+    if p.len() != 256 || !(2..=7).contains(&g) {
+        return Err(AppError::bad_request(
+            "Telegram 返回了异常的 2FA SRP 模数或生成元参数",
+        ));
+    }
+    if let Some(b) = srp_b {
+        if b.is_empty() || b.len() > 256 {
+            return Err(AppError::bad_request(
+                "Telegram 返回了异常的 2FA SRP 挑战参数 B",
+            ));
+        }
+    }
+    if !grammers_crypto::two_factor_auth::check_p_and_g(p, &g) {
+        return Err(AppError::bad_request(
+            "Telegram 2FA SRP 素数模数校验未通过",
+        ));
+    }
+    Ok(())
+}
+
+/// 校验 `account.Password` 是否处于可用 2FA SRP 状态，并在阻塞线程池完成安全参数校验（防 `check_password` panic）。
+fn extract_validated_srp_challenge(
+    pw: tl::types::account::Password,
+) -> AppResult<(
+    tl::types::PasswordKdfAlgoSha256Sha256Pbkdf2Hmacsha512iter100000Sha256ModPow,
+    i64,
+    Vec<u8>,
+)> {
+    if !pw.has_password {
+        return Err(AppError::bad_request(
+            "该账号的两步验证已在其他设备关闭，请重新开始登录",
+        ));
+    }
+    let Some(tl::enums::PasswordKdfAlgo::Sha256Sha256Pbkdf2Hmacsha512iter100000Sha256ModPow(algo)) =
+        pw.current_algo
+    else {
+        return Err(AppError::bad_request("不支持当前账号的两步验证加密算法"));
+    };
+    let srp_id = pw
+        .srp_id
+        .ok_or_else(|| AppError::bad_request("缺少两步验证 SRP 会话标识，请重试"))?;
+    let srp_b = pw
+        .srp_b
+        .ok_or_else(|| AppError::bad_request("缺少两步验证 SRP 挑战参数，请重试"))?;
+    Ok((algo, srp_id, srp_b))
+}
+
+/// 从 `auth.Authorization` 直接提取已授权 `User`，避免额外 `get_me()` 超时导致已授权会话被卡死；仅 `User::Empty` 时回退 `get_me()`。
+async fn extract_authorized_user(
+    client: &grammers_client::Client,
+    auth: tl::enums::auth::Authorization,
+) -> AppResult<User> {
+    match auth {
+        tl::enums::auth::Authorization::SignUpRequired(_) => Err(AppError::bad_request(
+            "该账号尚未完成注册，无法导入。",
+        )),
+        tl::enums::auth::Authorization::Authorization(a) => match a.user {
+            tl::enums::User::Empty(_) => tokio::time::timeout(
+                Duration::from_secs(20),
+                client.get_me(),
+            )
+            .await
+            .map_err(|_| AppError::bad_request("登录已授权但读取账号资料超时"))?
+            .map_err(|e| AppError::bad_request(safe_invocation_error(&e))),
+            raw_user => Ok(User::from_raw(client, raw_user)),
+        },
+    }
 }
 
 /// 将已通过验证的交互式登录会话安全落盘为标准 Telethon `.session` + `.json` 主号文件。
@@ -1734,7 +1814,7 @@ impl PhoneLoginManager {
             device_profile,
             is_qr: false,
             login_token: Some(token),
-            password_token: None,
+            pending_password: None,
             awaiting_password: false,
             completed: false,
             connection,
@@ -1773,6 +1853,7 @@ impl PhoneLoginManager {
         })
     }
 
+    /// 提交手机号登录的验证码或 2FA 两步验证密码（严格校验会话类型为手机号登录）。
     pub async fn submit_secret(
         &self,
         login_id: &str,
@@ -1782,17 +1863,43 @@ impl PhoneLoginManager {
         actor: &str,
         is_admin: bool,
     ) -> AppResult<PhoneLoginStepResult> {
+        self.submit_secret_inner(login_id, secret, masters_dir, remark, actor, is_admin, false)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn submit_secret_inner(
+        &self,
+        login_id: &str,
+        secret: &str,
+        masters_dir: &Path,
+        remark: &str,
+        actor: &str,
+        is_admin: bool,
+        expect_qr: bool,
+    ) -> AppResult<PhoneLoginStepResult> {
         let entry = {
             let map = self.sessions.lock().await;
             map.get(login_id).cloned()
         }
-        .ok_or_else(|| AppError::bad_request("登录会话不存在或已过期，请重新请求验证码"))?;
+        .ok_or_else(|| {
+            AppError::bad_request(if expect_qr {
+                "扫码登录会话不存在或已过期，请重新生成二维码"
+            } else {
+                "登录会话不存在或已过期，请重新请求验证码"
+            })
+        })?;
 
         let mut guard = entry.lock().await;
         ensure_pending_login_owner(&guard.owner, actor, is_admin)?;
-        if !guard.is_qr {
+        if expect_qr && !guard.is_qr {
             return Err(AppError::bad_request(
-                "该会话属于手机号验证码登录流程，请勿调用二维码轮询接口",
+                "该会话属于手机号验证码登录流程，请勿调用二维码密码提交接口",
+            ));
+        }
+        if !expect_qr && guard.is_qr {
+            return Err(AppError::bad_request(
+                "该会话属于二维码扫码登录流程，请通过扫码登录界面提交两步验证密码",
             ));
         }
         if guard.completed {
@@ -1810,7 +1917,7 @@ impl PhoneLoginManager {
         if secret.len() > 256 {
             return Err(AppError::bad_request("输入的验证码或两步验证密码长度超出限制"));
         }
-        let in_password_stage = guard.password_token.is_some() || guard.awaiting_password;
+        let in_password_stage = guard.pending_password.is_some() || guard.awaiting_password;
         if guard.is_qr && !in_password_stage {
             return Err(AppError::bad_request(
                 "请先使用手机 Telegram 完成扫码确认，再输入两步验证密码",
@@ -1826,10 +1933,10 @@ impl PhoneLoginManager {
         }
 
         let user = if in_password_stage {
-            let pw_token = match guard.password_token.take() {
-                Some(tok) => tok,
+            let pw = match guard.pending_password.take() {
+                Some(cached) => cached,
                 None => {
-                    // 上一次 2FA 校验超时或遇到瞬时网络/限流错误后，重新拉取一次性 SRP PasswordToken 支持无痛重试
+                    // 拉取最新一次性 SRP 参数（校验参数合法性，避免 grammers-client check_password 内部 unwrap/panic）
                     let pw_res = match tokio::time::timeout(
                         Duration::from_secs(20),
                         guard
@@ -1853,21 +1960,47 @@ impl PhoneLoginManager {
                         }
                     };
                     let tl::enums::account::Password::Password(pw) = pw_res;
-                    PasswordToken::new(pw)
+                    pw
                 }
+            };
+            let (algo, srp_id, srp_b) = extract_validated_srp_challenge(pw)?;
+            let pw_bytes = ZeroizeBytes::new(secret.as_bytes().to_vec());
+            // 将 10 万次 PBKDF2 + 2048-bit 模幂 + 素数校验完整下放阻塞线程池，避免卡死 Tokio 工作线程及规避 panic
+            let (m1, g_a) = tokio::task::spawn_blocking(move || -> AppResult<_> {
+                validate_srp_algo_params(&algo.p, algo.g, Some(&srp_b))?;
+                let mut a_rand = vec![0u8; 256];
+                rand::rng().fill(&mut a_rand[..]);
+                Ok(grammers_crypto::two_factor_auth::calculate_2fa(
+                    &algo.salt1,
+                    &algo.salt2,
+                    &algo.p,
+                    &algo.g,
+                    srp_b,
+                    a_rand,
+                    pw_bytes.as_slice(),
+                ))
+            })
+            .await
+            .map_err(|e| AppError::internal(format!("2FA SRP 校验计算线程异常: {e}")))??;
+
+            let check_req = tl::functions::auth::CheckPassword {
+                password: tl::enums::InputCheckPasswordSrp::Srp(tl::types::InputCheckPasswordSrp {
+                    srp_id,
+                    a: g_a.to_vec(),
+                    m1: m1.to_vec(),
+                }),
             };
             match tokio::time::timeout(
                 Duration::from_secs(25),
-                guard.managed.client.check_password(pw_token, secret.as_bytes()),
+                guard.managed.client.invoke(&check_req),
             )
             .await
             {
-                Ok(Ok(u)) => u,
-                Ok(Err(SignInError::InvalidPassword(next_tok))) => {
-                    guard.password_token = Some(next_tok);
+                Ok(Ok(auth)) => extract_authorized_user(&guard.managed.client, auth).await?,
+                Ok(Err(InvocationError::Rpc(rpc))) if rpc.name == "PASSWORD_HASH_INVALID" => {
                     return Err(AppError::bad_request("两步验证密码不正确，请重新输入。"));
                 }
-                Ok(Err(SignInError::Other(e))) => {
+                Ok(Err(e)) => {
                     let should_evict = !guard.managed.is_alive()
                         || is_auth_invalid_error(&e)
                         || matches!(
@@ -1888,9 +2021,6 @@ impl PhoneLoginManager {
                     }
                     return Err(AppError::bad_request(safe_invocation_error(&e)));
                 }
-                Ok(Err(_)) => {
-                    return Err(AppError::bad_request("两步验证校验未通过，请确认密码后重试"));
-                }
                 Err(_) => return Err(AppError::bad_request("验证两步验证密码超时，可直接重试提交")),
             }
         } else if let Some(ref code_tok) = guard.login_token {
@@ -1904,9 +2034,9 @@ impl PhoneLoginManager {
                 Ok(Ok(u)) => u,
                 Ok(Err(SignInError::PasswordRequired(pw_tok))) => {
                     let hint = pw_tok.hint().map(|s| s.to_string());
-                    // 验证码阶段已完成，立即清空 login_token，防止后续 2FA 超时重试误把两步密码当验证码发出
+                    // 验证码阶段已完成，立即清空 login_token；提交密码时现拉并校验最新 SRP 参数，防止旧 token 过期或 panic
                     guard.login_token = None;
-                    guard.password_token = Some(pw_tok);
+                    guard.pending_password = None;
                     guard.awaiting_password = true;
                     return Ok(PhoneLoginStepResult {
                         login_id: login_id.to_string(),
@@ -2080,7 +2210,7 @@ impl PhoneLoginManager {
             device_profile,
             is_qr: true,
             login_token: None,
-            password_token: None,
+            pending_password: None,
             awaiting_password: false,
             completed: false,
             connection,
@@ -2154,7 +2284,7 @@ impl PhoneLoginManager {
                 "扫码登录会话已过期（超过 10 分钟），请重新生成二维码",
             ));
         }
-        if guard.password_token.is_some() || guard.awaiting_password {
+        if guard.pending_password.is_some() || guard.awaiting_password {
             return Ok(QrLoginStepResult {
                 login_id: login_id.to_string(),
                 stage: "password_required".into(),
@@ -2162,10 +2292,10 @@ impl PhoneLoginManager {
                 expires_at: None,
                 note: "扫码已确认，该账号开启了两步验证（2FA），请输入云密码完成登录。".into(),
                 hint: guard
-                    .password_token
+                    .pending_password
                     .as_ref()
-                    .and_then(|t| t.hint())
-                    .map(|s| s.to_string()),
+                    .and_then(|p| p.hint.clone())
+                    .filter(|s| !s.is_empty()),
                 account: None,
             });
         }
@@ -2223,25 +2353,14 @@ impl PhoneLoginManager {
                 account: None,
             }),
             Ok(tl::enums::auth::LoginToken::Success(succ)) => {
-                if matches!(
-                    succ.authorization,
-                    tl::enums::auth::Authorization::SignUpRequired(_)
-                ) {
-                    guard.completed = true;
-                    drop(guard);
-                    self.sessions.lock().await.remove(login_id);
-                    return Err(AppError::bad_request("该账号尚未完成注册，无法导入。"));
-                }
-                let user = tokio::time::timeout(
-                    Duration::from_secs(20),
-                    guard.managed.client.get_me(),
-                )
-                .await
-                .map_err(|_| AppError::bad_request("扫码成功但读取账号资料超时"))?
-                .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
-
-                let finalize_res = finalize_logged_in_user(&guard, &user, masters_dir, remark).await;
-                // 扫码已成功授权，无论本地落盘是否失败均立即释放登录槽位
+                // 直接从 succ.authorization 提取已授权 User（仅 User::Empty 时回退 get_me），防止多余 get_me 超时卡死已授权会话
+                let user_res =
+                    extract_authorized_user(&guard.managed.client, succ.authorization).await;
+                let finalize_res = match user_res {
+                    Ok(user) => finalize_logged_in_user(&guard, &user, masters_dir, remark).await,
+                    Err(e) => Err(e),
+                };
+                // 扫码已成功授权，无论资料读取或本地落盘是否失败均立即释放登录槽位
                 guard.completed = true;
                 drop(guard);
                 self.sessions.lock().await.remove(login_id);
@@ -2268,9 +2387,9 @@ impl PhoneLoginManager {
                 .map_err(|_| AppError::bad_request("读取两步验证参数超时"))?
                 .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
                 let tl::enums::account::Password::Password(pw) = pw_res;
-                let pw_tok = PasswordToken::new(pw);
-                let hint = pw_tok.hint().map(|s| s.to_string());
-                guard.password_token = Some(pw_tok);
+                let hint = pw.hint.clone().filter(|s| !s.is_empty());
+                let _ = extract_validated_srp_challenge(pw.clone())?;
+                guard.pending_password = Some(pw);
                 guard.awaiting_password = true;
                 Ok(QrLoginStepResult {
                     login_id: login_id.to_string(),
@@ -2317,7 +2436,7 @@ impl PhoneLoginManager {
         }
     }
 
-    /// 扫码确认后提交 2FA 两步验证云密码，复用到 `submit_secret` 的 SRP 校验与落盘链路。
+    /// 扫码确认后提交 2FA 两步验证云密码，复用 `submit_secret_inner` 的安全 SRP 校验与落盘链路。
     pub async fn submit_qr_password(
         &self,
         login_id: &str,
@@ -2327,23 +2446,8 @@ impl PhoneLoginManager {
         actor: &str,
         is_admin: bool,
     ) -> AppResult<QrLoginStepResult> {
-        {
-            let entry = {
-                let map = self.sessions.lock().await;
-                map.get(login_id).cloned()
-            }
-            .ok_or_else(|| AppError::bad_request("扫码登录会话不存在或已过期，请重新生成二维码"))?;
-            let guard = entry.lock().await;
-            ensure_pending_login_owner(&guard.owner, actor, is_admin)?;
-            let in_password_stage = guard.password_token.is_some() || guard.awaiting_password;
-            if !guard.is_qr || !in_password_stage {
-                return Err(AppError::bad_request(
-                    "当前会话并非等待 2FA 密码的扫码登录会话，请先使用手机扫码确认",
-                ));
-            }
-        }
         let step = self
-            .submit_secret(login_id, password, masters_dir, remark, actor, is_admin)
+            .submit_secret_inner(login_id, password, masters_dir, remark, actor, is_admin, true)
             .await?;
         Ok(QrLoginStepResult {
             login_id: step.login_id,
@@ -2691,13 +2795,7 @@ pub async fn update_twofa_password(
             .ok_or_else(|| AppError::bad_request("缺少 SRP 参数 B"))?;
         let cur_pw_bytes = ZeroizeBytes::new(current_password.as_bytes().to_vec());
         let (m1, g_a) = tokio::task::spawn_blocking(move || -> AppResult<_> {
-            if cur_algo.p.is_empty() || cur_algo.p.len() > 512 || cur_algo.g <= 0 {
-                return Err(AppError::bad_request("Telegram 返回了异常的当前 2FA SRP 模数参数"));
-            }
-            let big_p = BigUint::from_bytes_be(&cur_algo.p);
-            if big_p <= BigUint::from(1u32) {
-                return Err(AppError::bad_request("Telegram 返回了异常的当前 2FA SRP 模数参数"));
-            }
+            validate_srp_algo_params(&cur_algo.p, cur_algo.g, Some(&srp_b))?;
             let mut a_rand = vec![0u8; 256];
             rand::rng().fill(&mut a_rand[..]);
             Ok(grammers_crypto::two_factor_auth::calculate_2fa(
@@ -2741,13 +2839,8 @@ pub async fn update_twofa_password(
         };
         let new_pw_bytes = ZeroizeBytes::new(new_password.as_bytes().to_vec());
         let (updated_algo, new_hash) = tokio::task::spawn_blocking(move || -> AppResult<_> {
-            if new_algo.p.is_empty() || new_algo.p.len() > 512 || new_algo.g <= 0 {
-                return Err(AppError::bad_request("Telegram 返回了异常的 2FA SRP 模数参数"));
-            }
+            validate_srp_algo_params(&new_algo.p, new_algo.g, None)?;
             let big_p = BigUint::from_bytes_be(&new_algo.p);
-            if big_p <= BigUint::from(1u32) {
-                return Err(AppError::bad_request("Telegram 返回了异常的 2FA SRP 模数参数"));
-            }
             let mut extra_salt = [0u8; 32];
             rand::rng().fill(&mut extra_salt);
             new_algo.salt1.extend_from_slice(&extra_salt);

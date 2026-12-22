@@ -29,8 +29,22 @@ use crate::telegram::group_ops::leave_one_group;
 use crate::telegram::limiter::{BroadcastLimiter, PolicyWaitOutcome, request_with_wait_policy};
 use crate::telegram::parser::{
     MessageSource, TELEGRAM_MAX_CAPTION_UTF16, TELEGRAM_MAX_TEXT_UTF16, TemplateContext,
-    parse_message_link, render_message_template, truncate_telegram_text,
+    parse_message_link, render_message_template_for_mode, truncate_telegram_text,
 };
+
+/// 从 `grammers_client::Client::upload_stream` 返回的 `io::Error` 中解包还原底层 `InvocationError`
+/// （如 `FLOOD_WAIT`、`AUTH_KEY_UNREGISTERED`、`FROZEN_*`），避免被误判为普通网络 I/O 异常或 `UncertainStop`。
+pub fn unwrap_upload_stream_error(err: std::io::Error) -> InvocationError {
+    if err.get_ref().is_some_and(|e| e.is::<InvocationError>()) {
+        if let Some(inner) = err.into_inner() {
+            if let Ok(inv) = inner.downcast::<InvocationError>() {
+                return *inv;
+            }
+        }
+        return InvocationError::Dropped("上传媒体流底层协议异常");
+    }
+    InvocationError::Io(err)
+}
 
 #[derive(Debug, Clone)]
 pub struct ResolvedForward {
@@ -46,10 +60,20 @@ fn build_formatted_with_limit(text: &str, parse_mode: &str, max_utf16: usize) ->
     } else {
         parse_mode.trim().to_ascii_lowercase()
     };
+    let s = safe.as_ref();
     match effective_mode.as_str() {
-        "markdown" => InputMessage::new().markdown(safe.as_ref()),
-        "html" => InputMessage::new().html(safe.as_ref()),
-        _ => InputMessage::new().text(safe.as_ref()),
+        "markdown" => {
+            // 防止 grammers-client 0.12 在解析畸形 `tg://user?id=非数字` 链接时 panic 击穿后台任务
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                InputMessage::new().markdown(s)
+            }))
+            .unwrap_or_else(|_| InputMessage::new().text(s))
+        }
+        "html" => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            InputMessage::new().html(s)
+        }))
+        .unwrap_or_else(|_| InputMessage::new().text(s)),
+        _ => InputMessage::new().text(s),
     }
 }
 
@@ -319,7 +343,10 @@ pub async fn resolve_forward_source(
             bare_channel_id,
             msg_id,
         } => {
-            let bot_id = -(1_000_000_000_000i64 + bare_channel_id);
+            let bot_id = bare_channel_id
+                .checked_add(1_000_000_000_000i64)
+                .and_then(i64::checked_neg)
+                .ok_or_else(|| AppError::bad_request("私有来源频道编号超出合法范围"))?;
             let (_, pref) = dialogs.get(&bot_id).ok_or_else(|| {
                 AppError::bad_request("无法访问私有来源频道，请确认当前账号已加入该频道")
             })?;
@@ -416,7 +443,7 @@ pub async fn send_photo_with_cache(
     let uploaded = client
         .upload_stream(&mut cursor, bytes.len(), fname.to_string())
         .await
-        .map_err(InvocationError::Io)?;
+        .map_err(unwrap_upload_stream_error)?;
     let mut msg_req = apply_message_options(
         build_formatted_caption(rendered_text, parse_mode).photo(uploaded),
         no_webpage,
@@ -469,7 +496,7 @@ pub async fn send_document_with_cache(
     let uploaded = client
         .upload_stream(&mut cursor, bytes.len(), fname.to_string())
         .await
-        .map_err(InvocationError::Io)?;
+        .map_err(unwrap_upload_stream_error)?;
     let mut msg_req = apply_message_options(
         build_formatted_caption(rendered_text, parse_mode).document(uploaded),
         no_webpage,
@@ -569,7 +596,7 @@ where
     };
     let rendered_text =
         if content.kind == "text" || content.kind == "photo" || content.kind == "document" {
-            render_message_template(raw_text, &tpl_ctx)
+            render_message_template_for_mode(raw_text, &tpl_ctx, &content.parse_mode)
         } else {
             String::new()
         };

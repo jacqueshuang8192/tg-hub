@@ -653,6 +653,70 @@ pub fn render_message_template(input: &str, ctx: &TemplateContext<'_>) -> String
     out
 }
 
+/// 对来自 Telegram 对端的不可信动态变量按目标解析模式做安全转义，防止昵称/群名中包含
+/// 畸形 `tg://user?id=bad` 链接或未闭合标记导致 HTML/Markdown 解析器异常或排版破坏。
+pub fn escape_for_parse_mode<'a>(text: &'a str, parse_mode: &str) -> Cow<'a, str> {
+    match parse_mode.trim().to_ascii_lowercase().as_str() {
+        "html" => {
+            if !text.bytes().any(|b| matches!(b, b'&' | b'<' | b'>' | b'"')) {
+                return Cow::Borrowed(text);
+            }
+            let mut out = String::with_capacity(text.len() + 16);
+            for ch in text.chars() {
+                match ch {
+                    '&' => out.push_str("&amp;"),
+                    '<' => out.push_str("&lt;"),
+                    '>' => out.push_str("&gt;"),
+                    '"' => out.push_str("&quot;"),
+                    _ => out.push(ch),
+                }
+            }
+            Cow::Owned(out)
+        }
+        "markdown" => {
+            if !text
+                .bytes()
+                .any(|b| matches!(b, b'\\' | b'[' | b']' | b'(' | b')' | b'`' | b'*' | b'_' | b'~'))
+            {
+                return Cow::Borrowed(text);
+            }
+            let mut out = String::with_capacity(text.len() + 16);
+            for ch in text.chars() {
+                if matches!(ch, '\\' | '[' | ']' | '(' | ')' | '`' | '*' | '_' | '~') {
+                    out.push('\\');
+                }
+                out.push(ch);
+            }
+            Cow::Owned(out)
+        }
+        _ => Cow::Borrowed(text),
+    }
+}
+
+/// 按目标消息解析模式（`plain` / `html` / `markdown`）渲染 Spintax 与动态变量，
+/// 自动对来自外部的昵称、群名、命中关键词做对应格式转义。
+pub fn render_message_template_for_mode(
+    template: &str,
+    ctx: &TemplateContext<'_>,
+    parse_mode: &str,
+) -> String {
+    let mode = parse_mode.trim().to_ascii_lowercase();
+    if mode != "html" && mode != "markdown" {
+        return render_message_template(template, ctx);
+    }
+    let esc_name = escape_for_parse_mode(ctx.name, &mode);
+    let esc_user = escape_for_parse_mode(ctx.username, &mode);
+    let esc_group = escape_for_parse_mode(ctx.group_title, &mode);
+    let esc_kw = escape_for_parse_mode(ctx.keyword, &mode);
+    let safe_ctx = TemplateContext {
+        name: esc_name.as_ref(),
+        username: esc_user.as_ref(),
+        group_title: esc_group.as_ref(),
+        keyword: esc_kw.as_ref(),
+    };
+    render_message_template(template, &safe_ctx)
+}
+
 /// Telegram 普通文本消息最大长度（UTF-16 代码单元）。
 pub const TELEGRAM_MAX_TEXT_UTF16: usize = 4096;
 /// Telegram 图片/视频/文档配文最大长度（UTF-16 代码单元，普通账号硬上限）。

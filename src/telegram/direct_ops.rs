@@ -31,7 +31,7 @@ use crate::telegram::broadcast_ops::{
 };
 use crate::telegram::group_ops::load_dialog_map;
 use crate::telegram::limiter::{BroadcastLimiter, PolicyWaitOutcome, request_with_wait_policy};
-use crate::telegram::parser::{TemplateContext, render_message_template};
+use crate::telegram::parser::{TemplateContext, render_message_template_for_mode};
 
 /// 有界 FIFO 去重集合（供 7×24 发言监控/关键词私发及群监听任务去重，按最老顺序增量淘汰而不整表清空）。
 pub(crate) struct BoundedSeenSet {
@@ -661,9 +661,13 @@ where
             continue;
         }
 
-        // Drain all new messages with id > cursor_id in batches of up to 100
+        // 按单调升序拉取 id > cursor_id 的新消息，避免轮询间隙涌入 >100 条消息时跳过未读断层
         let mut batch = Vec::new();
-        let mut iter = client.iter_messages(peer_ref).limit(100);
+        let mut iter = client
+            .iter_messages(peer_ref)
+            .reverse(true)
+            .offset_id(cursor_id)
+            .limit(100);
         let mut fetch_err: Option<String> = None;
         let mut poll_failed = false;
         let mut batch_incomplete = false;
@@ -680,7 +684,7 @@ where
             match poll_res {
                 Ok(Ok(Some(msg))) => {
                     if msg.id() <= cursor_id {
-                        break;
+                        continue;
                     }
                     batch.push(msg);
                 }
@@ -742,8 +746,7 @@ where
         }
 
         if should_commit_watch_batch(batch.len(), batch_incomplete) {
-            // Process oldest-to-newest
-            batch.reverse();
+            // 已经由 reverse(true) 按旧→新顺序返回，确保单调推进 cursor_id 不漏消息
             let mut receiver_closed = false;
             for msg in &batch {
                 if msg.id() > cursor_id {
@@ -911,72 +914,98 @@ async fn process_message_author(
     }
 }
 
-/// Resolve a recipient's `PeerRef` on the sender client.
+/// 收件人 `PeerRef` 解析结果（显式区分限流冷却与取消，避免 `resolve_username` 撞上 FloodWait 后持续空打同账号）。
+pub enum ResolvePeerOutcome {
+    Resolved(PeerRef),
+    Stopped,
+    FloodCooldown { wait_secs: u64, note: String },
+    Failed(String),
+}
+
+/// Resolve a recipient's `PeerRef` on the sender client, coordinated through `BroadcastLimiter`
+/// so `contacts.resolveUsername` honors server `FloodWait` cooldowns and task cancellation.
 /// If `same_account` is false (read/send split), resolves strictly via sender's own `resolve_username`
 /// and verifies user_id match — never borrowing the reader account's `access_hash`.
 pub async fn resolve_recipient_peer(
     sender_client: &Client,
+    account_id: &str,
     recipient: &DirectRecipient,
     same_account: bool,
-) -> Result<PeerRef, String> {
+    limiter: &BroadcastLimiter,
+    cancel: &CancellationToken,
+) -> ResolvePeerOutcome {
     if same_account {
         if let (Some(pid), Some(ah)) = (PeerId::user(recipient.user_id), recipient.access_hash) {
             if !recipient.min {
-                return Ok(PeerRef {
+                return ResolvePeerOutcome::Resolved(PeerRef {
                     id: pid,
                     auth: PeerAuth::from_hash(ah),
                 });
             }
         }
-        if !recipient.username.is_empty() {
+        if recipient.username.is_empty() {
+            return ResolvePeerOutcome::Failed("发送账号无法识别该成员".into());
+        }
+    } else if recipient.username.is_empty() {
+        return ResolvePeerOutcome::Failed(
+            "发送账号无法独立识别该成员（无公开用户名，未使用读取账号的访问凭据）".into(),
+        );
+    }
+
+    let uname = recipient.username.as_str();
+    let res = request_with_wait_policy(
+        limiter,
+        account_id,
+        "resolve_username",
+        Some(DIRECT_MAX_INLINE_FLOOD_SECS),
+        Some(60),
+        cancel,
+        |_, _| {},
+        || async {
             match tokio::time::timeout(
                 Duration::from_secs(15),
-                sender_client.resolve_username(&recipient.username),
+                sender_client.resolve_username(uname),
             )
             .await
             {
-                Ok(Ok(Some(Peer::User(u)))) => {
-                    if u.id().bare_id() == Some(recipient.user_id) {
-                        if let Ok(Ok(Some(r))) =
-                            tokio::time::timeout(Duration::from_secs(10), u.to_ref()).await
-                        {
-                            return Ok(r);
-                        }
-                    }
-                    return Err("发送账号解析到的成员身份不匹配或不可用".into());
-                }
-                Ok(Ok(_)) => return Err("发送账号无法识别该成员".into()),
-                Ok(Err(e)) => return Err(safe_invocation_error(&e)),
-                Err(_) => return Err("解析目标成员超时".into()),
+                Ok(r) => r,
+                Err(_) => Err(grammers_mtsender::InvocationError::Dropped(
+                    "解析目标成员超时",
+                )),
             }
-        }
-        return Err("发送账号无法识别该成员".into());
-    }
-
-    // Separate sender account: must independently resolve username and verify user_id
-    if recipient.username.is_empty() {
-        return Err("发送账号无法独立识别该成员（无公开用户名，未使用读取账号的访问凭据）".into());
-    }
-    match tokio::time::timeout(
-        Duration::from_secs(15),
-        sender_client.resolve_username(&recipient.username),
+        },
     )
-    .await
-    {
-        Ok(Ok(Some(Peer::User(u)))) => {
+    .await;
+
+    match res {
+        Ok(Some(Peer::User(u))) => {
             if u.id().bare_id() != Some(recipient.user_id) {
-                return Err("发送账号解析到的成员身份不匹配或不可用".into());
+                return ResolvePeerOutcome::Failed("发送账号解析到的成员身份不匹配或不可用".into());
             }
-            tokio::time::timeout(Duration::from_secs(10), u.to_ref())
-                .await
-                .map_err(|_| "获取目标访问凭据超时".to_string())?
-                .ok()
-                .flatten()
-                .ok_or_else(|| "发送账号无法独立识别该成员".into())
+            match tokio::time::timeout(Duration::from_secs(10), u.to_ref()).await {
+                Ok(Ok(Some(r))) => ResolvePeerOutcome::Resolved(r),
+                Ok(_) => ResolvePeerOutcome::Failed(if same_account {
+                    "发送账号解析到的成员身份不匹配或不可用".into()
+                } else {
+                    "发送账号无法独立识别该成员".into()
+                }),
+                Err(_) => ResolvePeerOutcome::Failed("获取目标访问凭据超时".into()),
+            }
         }
-        Ok(Ok(_)) => Err("发送账号解析到的目标不是用户".into()),
-        Ok(Err(e)) => Err(safe_invocation_error(&e)),
-        Err(_) => Err("解析目标成员超时".into()),
+        Ok(_) => ResolvePeerOutcome::Failed(if same_account {
+            "发送账号无法识别该成员".into()
+        } else {
+            "发送账号解析到的目标不是用户".into()
+        }),
+        Err(PolicyWaitOutcome::Stopped) => ResolvePeerOutcome::Stopped,
+        Err(PolicyWaitOutcome::FloodDeferred(secs))
+        | Err(PolicyWaitOutcome::SlowModeDeferred(secs)) => ResolvePeerOutcome::FloodCooldown {
+            wait_secs: secs,
+            note: format!(
+                "用户名解析触发平台限流需等待 {secs} 秒，该号已进入定时冷却并自动切换其他健康号"
+            ),
+        },
+        Err(PolicyWaitOutcome::Error(e)) => ResolvePeerOutcome::Failed(safe_invocation_error(&e)),
     }
 }
 
@@ -1036,7 +1065,7 @@ where
     let raw_text = text_override.unwrap_or(&content.text);
     let rendered_text =
         if content.kind == "text" || content.kind == "photo" || content.kind == "document" {
-            render_message_template(raw_text, &tpl_ctx)
+            render_message_template_for_mode(raw_text, &tpl_ctx, parse_mode)
         } else {
             String::new()
         };
@@ -1568,9 +1597,14 @@ pub async fn scrape_group_leads(
                         stats.filtered_bot += 1;
                         continue;
                     }
-                    let is_admin = !matches!(
+                    // 跳过已退群成员，并仅将 Creator/Admin 计为管理员（避免误把被禁言/受限的普通成员 Role::Banned 标为管理员）
+                    if matches!(part.role, grammers_client::peer::Role::Left(_)) {
+                        continue;
+                    }
+                    let is_admin = matches!(
                         part.role,
-                        grammers_client::peer::Role::User(_)
+                        grammers_client::peer::Role::Creator(_)
+                            | grammers_client::peer::Role::Admin(_)
                     );
                     if opts.exclude_admins && is_admin {
                         stats.filtered_admin += 1;

@@ -18,10 +18,11 @@ use grammers_client::Client;
 use grammers_client::media::Media;
 use grammers_client::message::{InputMessage, Message};
 use grammers_client::peer::{Dialog, Peer};
-use grammers_session::types::{PeerAuth, PeerId, PeerRef};
+use grammers_session::types::{PeerAuth, PeerId, PeerKind, PeerRef};
 use grammers_tl_types as tl;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
 use crate::error::{
     AppError, AppResult, is_account_frozen_error, is_auth_invalid_error, safe_invocation_error,
@@ -130,9 +131,15 @@ impl Drop for AccountSessionLease {
 /// 1. 按 `account_id` 细粒度异步建连互斥锁（`connect_locks`），确保同一账号同一时刻仅建立一条 MTProto 连接；
 /// 2. 跨模块复用同一 `Arc<ManagedClient>`（`grammers::Client` 支持单连接多路复用 RPC），从根源消除 `AUTH_KEY_DUPLICATED`；
 /// 3. 活跃租约（`active_leases > 0`）受保护不被 LRU/空闲淘汰；无租约空闲超过 180s 后自动回收释放套接字与代理桥接。
+struct PoolState {
+    map: HashMap<String, CachedHistoryClient>,
+    clear_gen: u64,
+    evict_gen: HashMap<String, u64>,
+}
+
 pub struct HistoryClientPool {
     epoch: Instant,
-    inner: Mutex<HashMap<String, CachedHistoryClient>>,
+    inner: Mutex<PoolState>,
     connect_locks: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
@@ -179,7 +186,11 @@ impl HistoryClientPool {
     pub fn new() -> Self {
         Self {
             epoch: Instant::now(),
-            inner: Mutex::new(HashMap::new()),
+            inner: Mutex::new(PoolState {
+                map: HashMap::new(),
+                clear_gen: 0,
+                evict_gen: HashMap::new(),
+            }),
             connect_locks: std::sync::Mutex::new(HashMap::new()),
         }
     }
@@ -193,26 +204,36 @@ impl HistoryClientPool {
             .saturating_sub(entry.last_used_ms.load(Ordering::Acquire))
     }
 
+    /// 检查缓存连接是否仍在使用中：除后台任务 RAII 租约外，还检查 `Arc::strong_count > 1`，
+    /// 彻底杜绝 HTTP 接口（拉历史/下媒体/收件箱）通过 `get_or_connect` 持有活跃连接时被 LRU/超时/重连逐出引发 `AUTH_KEY_DUPLICATED`。
     fn is_entry_busy(entry: &CachedHistoryClient) -> bool {
-        entry.active_leases.load(Ordering::Acquire) > 0
+        entry.active_leases.load(Ordering::Acquire) > 0 || Arc::strong_count(&entry.managed) > 1
     }
 
-    /// 检查指定账号当前是否正被后台任务持有活跃连接。
+    /// 检查指定账号当前是否正被后台任务或活跃请求持有连接。
     #[allow(dead_code)]
     pub async fn is_account_active(&self, account_id: &str) -> bool {
-        let map = self.inner.lock().await;
-        map.get(account_id).map(Self::is_entry_busy).unwrap_or(false)
+        let st = self.inner.lock().await;
+        st.map.get(account_id).map(Self::is_entry_busy).unwrap_or(false)
     }
 
     /// 返回当前连接池实时水位：`(已缓存长连接数, 活跃任务租约总数)`，供监控指标接口采集。
     pub async fn pool_stats(&self) -> (usize, usize) {
-        let map = self.inner.lock().await;
-        let cached = map.len();
-        let leases: usize = map
+        let st = self.inner.lock().await;
+        let cached = st.map.len();
+        let leases: usize = st
+            .map
             .values()
             .map(|e| e.active_leases.load(Ordering::Acquire))
             .sum();
         (cached, leases)
+    }
+
+    /// 脱离互斥锁后立即主动断开被逐出的旧连接套接字，确保新连接拨号前旧会话已关闭，防止 `AUTH_KEY_DUPLICATED`。
+    fn disconnect_evicted(evicted: Vec<CachedHistoryClient>) {
+        for e in evicted {
+            e.managed.client.disconnect();
+        }
     }
 
     /// 获取或创建指定账号的建连互斥锁，确保同一账号同一时刻仅允许一次并发建连握手。
@@ -242,30 +263,51 @@ impl HistoryClientPool {
 
         // 快速路径：命中存活且未过期缓存直接复用同一条 MTProto 连接（若底层 runner 已退出则自动驱逐重连）
         {
-            let mut map = self.inner.lock().await;
-            let now_ms = self.now_ms();
-            map.retain(|_, v| {
-                v.managed.is_alive()
-                    && (Self::is_entry_busy(v)
-                        || now_ms.saturating_sub(v.last_used_ms.load(Ordering::Acquire))
-                            < IDLE_TTL_MS)
-            });
-            if let Some(entry) = map.get(&account.id) {
-                if entry.signature == sig {
-                    entry.last_used_ms.store(now_ms, Ordering::Release);
-                    if take_lease {
-                        entry.active_leases.fetch_add(1, Ordering::AcqRel);
+            let mut evicted = Vec::new();
+            let hit = {
+                let mut st = self.inner.lock().await;
+                let now_ms = self.now_ms();
+                let stale_keys: Vec<String> = st
+                    .map
+                    .iter()
+                    .filter(|(_, v)| {
+                        !(v.managed.is_alive()
+                            && (Self::is_entry_busy(v)
+                                || now_ms.saturating_sub(v.last_used_ms.load(Ordering::Acquire))
+                                    < IDLE_TTL_MS))
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in stale_keys {
+                    if let Some(old) = st.map.remove(&k) {
+                        evicted.push(old);
                     }
-                    return Ok((
-                        Arc::clone(&entry.managed),
-                        Arc::clone(&entry.active_leases),
-                        Arc::clone(&entry.last_used_ms),
-                    ));
-                } else if Self::is_entry_busy(entry) {
-                    return Err(AppError::bad_request(
-                        "该账号正由运行中的后台任务持有连接（代理/配置已变更），请先停止相关任务后再试",
-                    ));
                 }
+                if let Some(entry) = st.map.get(&account.id) {
+                    if entry.signature == sig {
+                        entry.last_used_ms.store(now_ms, Ordering::Release);
+                        if take_lease {
+                            entry.active_leases.fetch_add(1, Ordering::AcqRel);
+                        }
+                        Some(Ok((
+                            Arc::clone(&entry.managed),
+                            Arc::clone(&entry.active_leases),
+                            Arc::clone(&entry.last_used_ms),
+                        )))
+                    } else if Self::is_entry_busy(entry) {
+                        Some(Err(AppError::bad_request(
+                            "该账号正由运行中的任务或聊天请求持有连接（代理/配置已变更），请稍后再试",
+                        )))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            Self::disconnect_evicted(evicted);
+            if let Some(res) = hit {
+                return res;
             }
         }
 
@@ -273,39 +315,49 @@ impl HistoryClientPool {
         let acc_lock = self.account_connect_lock(&account.id);
         let _connect_guard = acc_lock.lock().await;
 
-        // 在同一次 inner 互斥锁内原子完成二次命中复检与旧连接摘除，
-        // 彻底杜绝慢速路径释放锁的间隙被旧签名并发请求借走租约进而触发双连接 AUTH_KEY_DUPLICATED。
-        {
-            let mut map = self.inner.lock().await;
-            let now_ms = self.now_ms();
-            let mut should_remove_old = false;
-            if let Some(entry) = map.get(&account.id) {
-                let fresh = entry.managed.is_alive()
-                    && (Self::is_entry_busy(entry)
-                        || now_ms.saturating_sub(entry.last_used_ms.load(Ordering::Acquire))
-                            < IDLE_TTL_MS);
-                if fresh && entry.signature == sig {
-                    entry.last_used_ms.store(now_ms, Ordering::Release);
-                    if take_lease {
-                        entry.active_leases.fetch_add(1, Ordering::AcqRel);
+        // 在同一次 inner 互斥锁内原子完成二次命中复检、旧连接摘除，并记录世代快照（防止握手期间 force_evict / clear_all 产生僵尸连接）
+        let (snap_clear_gen, snap_evict_gen) = {
+            let mut removed_old: Vec<CachedHistoryClient> = Vec::new();
+            let check_res = {
+                let mut st = self.inner.lock().await;
+                let now_ms = self.now_ms();
+                let mut should_remove_old = false;
+                if let Some(entry) = st.map.get(&account.id) {
+                    let fresh = entry.managed.is_alive()
+                        && (Self::is_entry_busy(entry)
+                            || now_ms.saturating_sub(entry.last_used_ms.load(Ordering::Acquire))
+                                < IDLE_TTL_MS);
+                    if fresh && entry.signature == sig {
+                        entry.last_used_ms.store(now_ms, Ordering::Release);
+                        if take_lease {
+                            entry.active_leases.fetch_add(1, Ordering::AcqRel);
+                        }
+                        return Ok((
+                            Arc::clone(&entry.managed),
+                            Arc::clone(&entry.active_leases),
+                            Arc::clone(&entry.last_used_ms),
+                        ));
+                    } else if entry.managed.is_alive() && Self::is_entry_busy(entry) {
+                        return Err(AppError::bad_request(
+                            "该账号正由运行中的任务或聊天请求持有连接（代理/配置已变更），请稍后再试",
+                        ));
+                    } else {
+                        should_remove_old = true;
                     }
-                    return Ok((
-                        Arc::clone(&entry.managed),
-                        Arc::clone(&entry.active_leases),
-                        Arc::clone(&entry.last_used_ms),
-                    ));
-                } else if entry.managed.is_alive() && Self::is_entry_busy(entry) {
-                    return Err(AppError::bad_request(
-                        "该账号正由运行中的后台任务持有连接（代理/配置已变更），请先停止相关任务后再试",
-                    ));
-                } else {
-                    should_remove_old = true;
                 }
-            }
-            if should_remove_old {
-                map.remove(&account.id);
-            }
-        }
+                if should_remove_old {
+                    if let Some(old) = st.map.remove(&account.id) {
+                        removed_old.push(old);
+                    }
+                }
+                (
+                    st.clear_gen,
+                    st.evict_gen.get(&account.id).copied().unwrap_or(0),
+                )
+            };
+            Self::disconnect_evicted(removed_old);
+            check_res
+        };
 
         let managed = ManagedClient::connect_account(account, settings).await?;
         managed.ensure_authorized().await?;
@@ -313,37 +365,71 @@ impl HistoryClientPool {
         let leases = Arc::new(AtomicUsize::new(if take_lease { 1 } else { 0 }));
         let last_used = Arc::new(AtomicU64::new(self.now_ms()));
 
-        let mut map = self.inner.lock().await;
-        let now_ms = self.now_ms();
-        map.retain(|_, v| {
-            v.managed.is_alive()
-                && (Self::is_entry_busy(v)
-                    || now_ms.saturating_sub(v.last_used_ms.load(Ordering::Acquire)) < IDLE_TTL_MS)
-        });
-        // 仅淘汰空闲（无活跃租约）的最久未使用连接，绝不驱逐正在运行后台任务的账号连接
-        if !map.contains_key(&account.id) {
-            let idle_count = map.values().filter(|v| !Self::is_entry_busy(v)).count();
-            if idle_count >= MAX_CACHED_HISTORY_CLIENTS {
-                if let Some(oldest_key) = map
+        let mut evicted = Vec::new();
+        let invalidated_during_handshake = {
+            let mut st = self.inner.lock().await;
+            let cur_evict_gen = st.evict_gen.get(&account.id).copied().unwrap_or(0);
+            if st.clear_gen != snap_clear_gen || cur_evict_gen != snap_evict_gen {
+                true
+            } else {
+                let now_ms = self.now_ms();
+                let stale_keys: Vec<String> = st
+                    .map
                     .iter()
-                    .filter(|(_, v)| !Self::is_entry_busy(v))
-                    .min_by_key(|(_, v)| v.last_used_ms.load(Ordering::Acquire))
+                    .filter(|(_, v)| {
+                        !(v.managed.is_alive()
+                            && (Self::is_entry_busy(v)
+                                || now_ms.saturating_sub(v.last_used_ms.load(Ordering::Acquire))
+                                    < IDLE_TTL_MS))
+                    })
                     .map(|(k, _)| k.clone())
-                {
-                    map.remove(&oldest_key);
+                    .collect();
+                for k in stale_keys {
+                    if let Some(old) = st.map.remove(&k) {
+                        evicted.push(old);
+                    }
                 }
+                // 仅淘汰空闲（无活跃租约且无外部 Arc 强引用）的最久未使用连接
+                if !st.map.contains_key(&account.id) {
+                    let idle_count = st.map.values().filter(|v| !Self::is_entry_busy(v)).count();
+                    if idle_count >= MAX_CACHED_HISTORY_CLIENTS {
+                        if let Some(oldest_key) = st
+                            .map
+                            .iter()
+                            .filter(|(_, v)| !Self::is_entry_busy(v))
+                            .min_by_key(|(_, v)| v.last_used_ms.load(Ordering::Acquire))
+                            .map(|(k, _)| k.clone())
+                        {
+                            if let Some(old) = st.map.remove(&oldest_key) {
+                                evicted.push(old);
+                            }
+                        }
+                    }
+                }
+                if let Some(old) = st.map.insert(
+                    account.id.clone(),
+                    CachedHistoryClient {
+                        managed: Arc::clone(&arc),
+                        signature: sig,
+                        peer_refs: HashMap::new(),
+                        active_leases: Arc::clone(&leases),
+                        last_used_ms: Arc::clone(&last_used),
+                    },
+                ) {
+                    evicted.push(old);
+                }
+                false
             }
+        };
+        Self::disconnect_evicted(evicted);
+
+        if invalidated_during_handshake {
+            arc.client.disconnect();
+            return Err(AppError::bad_request(
+                "账号连接在握手期间已被重置、删除或服务正在关闭，请重试",
+            ));
         }
-        map.insert(
-            account.id.clone(),
-            CachedHistoryClient {
-                managed: Arc::clone(&arc),
-                signature: sig,
-                peer_refs: HashMap::new(),
-                active_leases: Arc::clone(&leases),
-                last_used_ms: Arc::clone(&last_used),
-            },
-        );
+
         Ok((arc, leases, last_used))
     }
 
@@ -365,7 +451,7 @@ impl HistoryClientPool {
         })
     }
 
-    /// 获取可复用的账号长连接（供历史消息/聚合收件箱/在线回复调用；若后台任务正持有同号连接则直接复用）。
+    /// 获取可复用的账号长连接（供历史消息/聚合收件箱/在线回复调用；持有 `Arc` 期间同样受 `is_entry_busy` 保护免被逐出）。
     pub async fn get_or_connect(
         &self,
         account: &AccountRecord,
@@ -376,8 +462,8 @@ impl HistoryClientPool {
     }
 
     pub async fn save_peer_refs(&self, account_id: &str, refs: HashMap<i64, PeerRef>) {
-        let mut map = self.inner.lock().await;
-        if let Some(entry) = map.get_mut(account_id) {
+        let mut st = self.inner.lock().await;
+        if let Some(entry) = st.map.get_mut(account_id) {
             merge_bounded_peer_refs(&mut entry.peer_refs, refs, MAX_CACHED_PEER_REFS);
             entry.last_used_ms.store(self.now_ms(), Ordering::Release);
         }
@@ -392,8 +478,8 @@ impl HistoryClientPool {
         access_hash: Option<i64>,
     ) -> AppResult<PeerRef> {
         {
-            let map = self.inner.lock().await;
-            if let Some(entry) = map.get(account_id) {
+            let st = self.inner.lock().await;
+            if let Some(entry) = st.map.get(account_id) {
                 entry.last_used_ms.store(self.now_ms(), Ordering::Release);
                 if let Some(&pref) = entry.peer_refs.get(&dialog_id) {
                     return Ok(pref);
@@ -403,21 +489,25 @@ impl HistoryClientPool {
         build_peer_ref(dialog_id, access_hash)
     }
 
-    /// 安全逐出空闲或已断线的连接（若该账号当前有活跃且存活的后台任务租约则保留，防止误拆正在运行的共享连接并触发 `AUTH_KEY_DUPLICATED`）。
-    /// 返回 `true` 表示连接已逐出或本就不在池中；返回 `false` 表示该账号正由存活后台任务持有而被保护保留。
+    /// 安全逐出空闲或已断线的连接（若该账号当前有活跃且存活的后台任务租约或请求强引用则保留，防止误拆正在运行的共享连接并触发 `AUTH_KEY_DUPLICATED`）。
+    /// 返回 `true` 表示连接已逐出或本就不在池中；返回 `false` 表示该账号正由存活连接持有而被保护保留。
     pub async fn evict(&self, account_id: &str) -> bool {
-        let mut evicted = true;
+        let mut evicted_flag = true;
+        let mut removed = Vec::new();
         {
-            let mut map = self.inner.lock().await;
-            if let Some(entry) = map.get(account_id) {
+            let mut st = self.inner.lock().await;
+            if let Some(entry) = st.map.get(account_id) {
                 if !Self::is_entry_busy(entry) || !entry.managed.is_alive() {
-                    map.remove(account_id);
+                    if let Some(old) = st.map.remove(account_id) {
+                        removed.push(old);
+                    }
                 } else {
-                    evicted = false;
+                    evicted_flag = false;
                 }
             }
         }
-        if evicted {
+        Self::disconnect_evicted(removed);
+        if evicted_flag {
             let mut locks = self.connect_locks.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(l) = locks.get(account_id) {
                 if Arc::strong_count(l) == 1 {
@@ -425,12 +515,27 @@ impl HistoryClientPool {
                 }
             }
         }
-        evicted
+        evicted_flag
     }
 
-    /// 强制驱逐指定账号连接（用于手动重连、删除账号、代理变更或检测到登录失效/连接损坏）。
+    /// 强制驱逐指定账号连接并递增账号世代（用于手动重连、删除账号、代理变更或检测到登录失效/连接损坏），
+    /// 主动断开旧连接并阻止同期间进行中的握手把僵尸连接插回池中。
     pub async fn force_evict(&self, account_id: &str) {
-        self.inner.lock().await.remove(account_id);
+        let removed = {
+            let mut st = self.inner.lock().await;
+            let epoch_gen = st.evict_gen.entry(account_id.to_string()).or_insert(0);
+            *epoch_gen = epoch_gen.wrapping_add(1);
+            if st.evict_gen.len() > 2048 {
+                let live_keys: std::collections::HashSet<String> =
+                    st.map.keys().cloned().collect();
+                st.evict_gen
+                    .retain(|k, _| k == account_id || live_keys.contains(k));
+            }
+            st.map.remove(account_id)
+        };
+        if let Some(old) = removed {
+            old.managed.client.disconnect();
+        }
         let mut locks = self.connect_locks.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(l) = locks.get(account_id) {
             if Arc::strong_count(l) == 1 {
@@ -442,17 +547,19 @@ impl HistoryClientPool {
     /// 仅当连接池当前槽位仍指向 `managed` 同一连接实例时才执行驱逐，防止滞后旧租约误伤刚重建的健康连接。
     pub async fn force_evict_if_same(&self, account_id: &str, managed: &Arc<ManagedClient>) {
         let removed = {
-            let mut map = self.inner.lock().await;
-            if map
+            let mut st = self.inner.lock().await;
+            if st
+                .map
                 .get(account_id)
                 .is_some_and(|entry| Arc::ptr_eq(&entry.managed, managed))
             {
-                map.remove(account_id).is_some()
+                st.map.remove(account_id)
             } else {
-                false
+                None
             }
         };
-        if removed {
+        if let Some(old) = removed {
+            old.managed.client.disconnect();
             let mut locks = self.connect_locks.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(l) = locks.get(account_id) {
                 if Arc::strong_count(l) == 1 {
@@ -462,23 +569,40 @@ impl HistoryClientPool {
         }
     }
 
-    /// 主动回收超时未使用的空闲连接、底层已退出僵尸连接及无人持有的锁键，防止 MTProto 套接字与 HTTP 代理桥接滞留（存活且受租约保护的活跃连接不会被淘汰）。
+    /// 主动回收超时未使用的空闲连接、底层已退出僵尸连接及无人持有的锁键，防止 MTProto 套接字与 HTTP 代理桥接滞留（存活且受租约或活跃请求保护的连接不会被淘汰）。
     pub async fn evict_idle(&self, max_idle: Duration) -> usize {
         let max_ms = max_idle.as_millis() as u64;
-        let mut map = self.inner.lock().await;
-        let before = map.len();
-        map.retain(|_, v| {
-            v.managed.is_alive() && (Self::is_entry_busy(v) || self.entry_idle_ms(v) < max_ms)
-        });
-        let removed = before.saturating_sub(map.len());
-        drop(map);
+        let evicted: Vec<CachedHistoryClient> = {
+            let mut st = self.inner.lock().await;
+            let stale_keys: Vec<String> = st
+                .map
+                .iter()
+                .filter(|(_, v)| {
+                    !(v.managed.is_alive()
+                        && (Self::is_entry_busy(v) || self.entry_idle_ms(v) < max_ms))
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            stale_keys
+                .into_iter()
+                .filter_map(|k| st.map.remove(&k))
+                .collect()
+        };
+        let removed = evicted.len();
+        Self::disconnect_evicted(evicted);
         let mut locks = self.connect_locks.lock().unwrap_or_else(|e| e.into_inner());
         locks.retain(|_, v| Arc::strong_count(v) > 1);
         removed
     }
 
     pub async fn clear_all(&self) {
-        self.inner.lock().await.clear();
+        let drained: Vec<CachedHistoryClient> = {
+            let mut st = self.inner.lock().await;
+            st.clear_gen = st.clear_gen.wrapping_add(1);
+            st.evict_gen.clear();
+            st.map.drain().map(|(_, v)| v).collect()
+        };
+        Self::disconnect_evicted(drained);
         let mut locks = self.connect_locks.lock().unwrap_or_else(|e| e.into_inner());
         locks.retain(|_, v| Arc::strong_count(v) > 1);
     }
@@ -571,6 +695,11 @@ pub fn parse_access_hash_str(raw: &Option<String>) -> Option<i64> {
 pub fn build_peer_ref(dialog_id: i64, access_hash: Option<i64>) -> AppResult<PeerRef> {
     let id = PeerId::from_bot_api_dialog_id(dialog_id)
         .ok_or_else(|| AppError::bad_request("无效的对话 ID"))?;
+    if id.kind() == PeerKind::Channel && access_hash.is_none() {
+        return Err(AppError::bad_request(
+            "超级群/频道缺少访问凭据（access_hash），请先刷新对话列表后重试",
+        ));
+    }
     let auth = access_hash
         .map(PeerAuth::from_hash)
         .unwrap_or_else(PeerAuth::default);
@@ -1085,6 +1214,7 @@ fn dialog_to_summary(dialog: &Dialog) -> Option<DialogSummary> {
 pub async fn fetch_all_dialogs(
     client: &Client,
     limit: usize,
+    cancel: &CancellationToken,
 ) -> AppResult<(Vec<DialogSummary>, HashMap<i64, PeerRef>, bool)> {
     let mut dialogs = client.iter_dialogs();
     let cap = limit.clamp(1, 1000);
@@ -1094,7 +1224,17 @@ pub async fn fetch_all_dialogs(
     let mut complete = true;
 
     while out.len() < cap {
-        match tokio::time::timeout(Duration::from_secs(20), dialogs.next()).await {
+        if cancel.is_cancelled() {
+            return Err(AppError::bad_request("服务正在关闭，已中断读取对话列表"));
+        }
+        let step = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return Err(AppError::bad_request("服务正在关闭，已中断读取对话列表"));
+            }
+            res = tokio::time::timeout(Duration::from_secs(20), dialogs.next()) => res,
+        };
+        match step {
             Ok(Ok(Some(d))) => {
                 let pref = d.peer_ref();
                 if let Some(summary) = dialog_to_summary(&d) {
@@ -1136,6 +1276,7 @@ pub async fn fetch_dialog_messages(
     client: &Client,
     peer_ref: PeerRef,
     q: &HistoryQuery,
+    cancel: &CancellationToken,
 ) -> AppResult<MessagesPage> {
     if let (Some(from), Some(to)) = (q.date_from, q.date_to) {
         if from > to {
@@ -1166,7 +1307,14 @@ pub async fn fetch_dialog_messages(
         let max_scan = (limit * 4).clamp(200, 4000);
 
         while collected.len() < want_more_check && scanned < max_scan {
-            match tokio::time::timeout(Duration::from_secs(20), iter.next()).await {
+            let step = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    return Err(AppError::bad_request("服务正在关闭，已中断搜索聊天历史"));
+                }
+                res = tokio::time::timeout(Duration::from_secs(20), iter.next()) => res,
+            };
+            match step {
                 Ok(Ok(Some(msg))) => {
                     if q.min_id > 0 && msg.id() <= q.min_id {
                         exhausted = true;
@@ -1208,7 +1356,14 @@ pub async fn fetch_dialog_messages(
         let mut scanned = 0usize;
         let max_scan = (limit * 3).clamp(200, 4000);
         while collected.len() < want_more_check && scanned < max_scan {
-            match tokio::time::timeout(Duration::from_secs(20), iter.next()).await {
+            let step = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    return Err(AppError::bad_request("服务正在关闭，已中断读取历史消息"));
+                }
+                res = tokio::time::timeout(Duration::from_secs(20), iter.next()) => res,
+            };
+            match step {
                 Ok(Ok(Some(msg))) => {
                     if q.min_id > 0 && msg.id() <= q.min_id {
                         exhausted = true;
@@ -1376,7 +1531,10 @@ pub async fn send_dialog_media(
     )
     .await
     .map_err(|_| AppError::bad_request("上传附件超时，请稍后再试"))?
-    .map_err(|e| AppError::bad_request(format!("上传附件失败: {e}")))?;
+    .map_err(|e| {
+        let inv = crate::telegram::broadcast_ops::unwrap_upload_stream_error(e);
+        AppError::bad_request(format!("上传附件失败: {}", safe_invocation_error(&inv)))
+    })?;
 
     let base = InputMessage::new()
         .text(trimmed.to_string())
@@ -1873,6 +2031,7 @@ pub async fn fetch_message_media(
     peer_ref: PeerRef,
     msg_id: i32,
     cache_dir: &Path,
+    cancel: &CancellationToken,
 ) -> AppResult<DownloadedMedia> {
     let (cache_key, bin_path, meta_path) =
         media_cache_paths(cache_dir, account_id, dialog_id, msg_id);
@@ -1882,20 +2041,36 @@ pub async fn fetch_message_media(
         return Ok(hit);
     }
 
+    if cancel.is_cancelled() {
+        return Err(AppError::bad_request("服务正在关闭，已中断下载聊天媒体"));
+    }
+
     // Deduplicate concurrent Range/<img> fetches for the exact same media
     let key_lock = acquire_media_download_lock(&cache_key).await;
-    let _dl_guard = key_lock.lock().await;
+    let _dl_guard = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            return Err(AppError::bad_request("服务正在关闭，已中断下载聊天媒体"));
+        }
+        g = key_lock.lock() => g,
+    };
     if let Some(hit) = try_read_media_cache(&bin_path, &meta_path).await {
         return Ok(hit);
     }
 
-    let msgs = tokio::time::timeout(
-        Duration::from_secs(20),
-        client.get_messages_by_id(peer_ref, &[msg_id]),
-    )
-    .await
-    .map_err(|_| AppError::bad_request("拉取消息媒体信息超时"))?
-    .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
+    let msg_ids = [msg_id];
+    let msgs = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            return Err(AppError::bad_request("服务正在关闭，已中断下载聊天媒体"));
+        }
+        res = tokio::time::timeout(
+            Duration::from_secs(20),
+            client.get_messages_by_id(peer_ref, &msg_ids),
+        ) => res
+            .map_err(|_| AppError::bad_request("拉取消息媒体信息超时"))?
+            .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?,
+    };
 
     let msg = msgs
         .into_iter()
@@ -1946,20 +2121,25 @@ pub async fn fetch_message_media(
 
     let mut download = client.iter_download(&media);
     let mut bytes = Vec::new();
-    let download_res = tokio::time::timeout(Duration::from_secs(35), async {
-        while let Some(chunk) = download
-            .next()
-            .await
-            .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?
-        {
-            if bytes.len().saturating_add(chunk.len()) > MAX_MEDIA_DOWNLOAD_BYTES {
-                return Err(AppError::bad_request("附件超过 25 MB 限制"));
-            }
-            bytes.extend_from_slice(&chunk);
+    let download_res = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            return Err(AppError::bad_request("服务正在关闭，已中断下载聊天媒体"));
         }
-        Ok::<(), AppError>(())
-    })
-    .await;
+        res = tokio::time::timeout(Duration::from_secs(35), async {
+            while let Some(chunk) = download
+                .next()
+                .await
+                .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?
+            {
+                if bytes.len().saturating_add(chunk.len()) > MAX_MEDIA_DOWNLOAD_BYTES {
+                    return Err(AppError::bad_request("附件超过 25 MB 限制"));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok::<(), AppError>(())
+        }) => res,
+    };
 
     match download_res {
         Ok(Ok(())) => {}

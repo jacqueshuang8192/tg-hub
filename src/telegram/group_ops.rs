@@ -278,7 +278,14 @@ pub async fn fetch_joined_groups(
     history_pool: &std::sync::Arc<HistoryClientPool>,
     cancel: &CancellationToken,
 ) -> AppResult<(bool, String, Vec<JoinedGroupInfo>)> {
-    let lease = history_pool.acquire_task_session(account, settings).await?;
+    if cancel.is_cancelled() {
+        return Ok((false, "读取已停止".into(), Vec::new()));
+    }
+    let lease = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Ok((false, "读取已停止".into(), Vec::new())),
+        res = history_pool.acquire_task_session(account, settings) => res?,
+    };
     match fetch_joined_groups_with_client(lease.client(), cancel).await {
         Ok(v) => Ok(v),
         Err(e) => {

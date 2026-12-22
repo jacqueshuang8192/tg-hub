@@ -239,8 +239,8 @@ pub async fn list_dialogs(
     };
     // 限制单次拉取对话上限为 1000 条，防止恶意传参导致全量拉取触发 FloodWait 或 OOM
     let dialog_limit = q.limit.unwrap_or(300).clamp(1, 1000);
-    let (dialogs, peer_refs, complete) = match fetch_all_dialogs(&managed.client, dialog_limit).await
-    {
+    let (dialogs, peer_refs, complete) =
+        match fetch_all_dialogs(&managed.client, dialog_limit, &state.shutdown_cancel).await {
         Ok(v) => v,
         Err(e) => {
             handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
@@ -334,7 +334,8 @@ pub async fn list_messages(
         date_from: q.date_from,
         date_to: q.date_to,
     };
-    let page = match fetch_dialog_messages(&managed.client, peer_ref, &hq).await {
+    let page =
+        match fetch_dialog_messages(&managed.client, peer_ref, &hq, &state.shutdown_cancel).await {
         Ok(p) => p,
         Err(e) => {
             handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
@@ -862,6 +863,7 @@ pub async fn get_message_media(
         peer_ref,
         msg_id,
         &cache_dir,
+        &state.shutdown_cancel,
     )
     .await
     {
@@ -1382,7 +1384,8 @@ pub async fn export_messages(
         date_from: q.date_from,
         date_to: q.date_to,
     };
-    let page = match fetch_dialog_messages(&managed.client, peer_ref, &hq).await {
+    let page =
+        match fetch_dialog_messages(&managed.client, peer_ref, &hq, &state.shutdown_cancel).await {
         Ok(p) => p,
         Err(e) => {
             handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
@@ -1593,7 +1596,7 @@ pub async fn unified_inbox(
                 r = tokio::time::timeout(std::time::Duration::from_secs(18), async {
                     let managed = st.history_pool.get_or_connect(&acc, &sets).await?;
                     let (dialogs, peer_refs, _complete) =
-                        fetch_all_dialogs(&managed.client, per_limit).await?;
+                        fetch_all_dialogs(&managed.client, per_limit, &st.shutdown_cancel).await?;
                     st.history_pool.save_peer_refs(&acc.id, peer_refs).await;
                     Ok::<_, AppError>(dialogs)
                 }) => r,
@@ -2739,7 +2742,14 @@ pub async fn ai_draft_inbox_reply(
                             date_from: None,
                             date_to: None,
                         };
-                        match fetch_dialog_messages(&managed.client, pref, &hq).await {
+                        match fetch_dialog_messages(
+                            &managed.client,
+                            pref,
+                            &hq,
+                            &state.shutdown_cancel,
+                        )
+                        .await
+                        {
                             Ok(page) => {
                                 for m in page.messages {
                                     if !m.text.trim().is_empty() {
@@ -2862,7 +2872,14 @@ pub async fn summarize_inbox_dialog(
                             date_from: None,
                             date_to: None,
                         };
-                        match fetch_dialog_messages(&managed.client, pref, &hq).await {
+                        match fetch_dialog_messages(
+                            &managed.client,
+                            pref,
+                            &hq,
+                            &state.shutdown_cancel,
+                        )
+                        .await
+                        {
                             Ok(page) => {
                                 for m in page.messages {
                                     if !m.text.trim().is_empty() {

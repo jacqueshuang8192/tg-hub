@@ -33089,7 +33089,7 @@ user:p@ss#1@2.3.4.5:1081#remark
         .is_err()
     );
 
-    // 3. 本地 HTTP 代理桥接器遵循 RFC 1928：拒绝不支持的认证方式（回复 0x05 0xFF）及 target_port == 0
+    // 3. 本地 HTTP 代理桥接器强制单实例 RFC 1929 (0x02) 鉴权：拒绝免密连接（回复 0x05 0xFF），鉴权后仍拦截 target_port == 0
     let guard = prepare_proxy_url(&ProxyConfig {
         proxy_type: ProxyType::Http,
         addr: "127.0.0.1".into(),
@@ -33099,21 +33099,39 @@ user:p@ss#1@2.3.4.5:1081#remark
     })
     .await
     .unwrap();
-    let bridge_addr = guard.socks5_url.trim_start_matches("socks5://");
+    let parsed_bridge = url::Url::parse(&guard.socks5_url).unwrap();
+    let bridge_user = parsed_bridge.username();
+    let bridge_pass = parsed_bridge.password().unwrap();
+    assert!(!bridge_user.is_empty() && !bridge_pass.is_empty());
+    let bridge_addr = format!(
+        "{}:{}",
+        parsed_bridge.host_str().unwrap(),
+        parsed_bridge.port().unwrap()
+    );
     {
-        let mut s = TcpStream::connect(bridge_addr).await.unwrap();
-        // 客户端仅提供 0x02 (Username/Password)，不提供 0x00 (No Auth)
-        s.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
+        let mut s = TcpStream::connect(&bridge_addr).await.unwrap();
+        // 客户端仅提供 0x00 (No Auth)，桥接器必须拒绝 (0x05 0xFF)
+        s.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
         let mut resp = [0u8; 2];
         s.read_exact(&mut resp).await.unwrap();
         assert_eq!(resp, [0x05, 0xFF]);
     }
     {
-        let mut s = TcpStream::connect(bridge_addr).await.unwrap();
-        s.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut s = TcpStream::connect(&bridge_addr).await.unwrap();
+        s.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
         let mut greeting = [0u8; 2];
         s.read_exact(&mut greeting).await.unwrap();
-        assert_eq!(greeting, [0x05, 0x00]);
+        assert_eq!(greeting, [0x05, 0x02]);
+        let mut auth_pkt = Vec::new();
+        auth_pkt.push(0x01);
+        auth_pkt.push(bridge_user.len() as u8);
+        auth_pkt.extend_from_slice(bridge_user.as_bytes());
+        auth_pkt.push(bridge_pass.len() as u8);
+        auth_pkt.extend_from_slice(bridge_pass.as_bytes());
+        s.write_all(&auth_pkt).await.unwrap();
+        let mut aresp = [0u8; 2];
+        s.read_exact(&mut aresp).await.unwrap();
+        assert_eq!(aresp, [0x01, 0x00]);
         // CONNECT 127.0.0.1:0 -> 必须返回失败 (rep != 0x00)
         s.write_all(&[0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
             .await
@@ -40546,4 +40564,200 @@ async fn test_round244_system_part2_backups_proxies_settings_and_atomic_toggles(
     assert_eq!(clear_pending_auto_deletes(&storage).unwrap(), 0);
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round245_telegram_core_p0_p1_hardening() {
+    use crate::error::{
+        WaitKind, extract_wait_error, is_auth_invalid_error, is_uncertain_network_error,
+    };
+    use crate::models::{ProxyConfig, ProxyType};
+    use crate::telegram::account_ops::validate_srp_algo_params;
+    use crate::telegram::broadcast_ops::{build_formatted_message, unwrap_upload_stream_error};
+    use crate::telegram::history_ops::build_peer_ref;
+    use crate::telegram::parser::{
+        TemplateContext, escape_for_parse_mode, render_message_template_for_mode,
+    };
+    use crate::telegram::proxy::prepare_proxy_url;
+    use crate::telegram::session::{
+        TelethonSessionData, build_grammers_session, encode_telethon_string_session,
+        parse_telethon_string_session, validate_session_dc_endpoint,
+    };
+    use grammers_mtsender::{InvocationError, RpcError};
+    use grammers_session::Session;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    // 1. Escaping untrusted template variables & panic-proof Markdown/HTML parsing on malformed tg://user?id=bad
+    let ctx = TemplateContext {
+        name: "[evil](tg://user?id=bad) <a href=\"tg://user?id=bad\">x</a>",
+        username: "u_ok",
+        group_title: "<b>Group</b>",
+        keyword: "k*w",
+    };
+    let rendered_html =
+        render_message_template_for_mode("<b>Hi {{name}}</b> in {{group_title}}", &ctx, "html");
+    assert!(rendered_html.contains("&lt;a href=&quot;tg://user?id=bad&quot;&gt;"));
+    assert!(rendered_html.contains("&lt;b&gt;Group&lt;/b&gt;"));
+    let rendered_md =
+        render_message_template_for_mode("Hi {{name}} ({{keyword}})", &ctx, "markdown");
+    assert!(rendered_md.contains("\\[evil\\]\\(tg://user?id=bad\\)"));
+    assert!(rendered_md.contains("k\\*w"));
+    assert_eq!(escape_for_parse_mode("plain", "plain"), "plain");
+    // Direct operator-authored malformed tg:// link must fall back cleanly instead of panicking
+    let _ = build_formatted_message("[click](tg://user?id=notanumber)", "markdown");
+    let _ = build_formatted_message("<a href=\"tg://user?id=notanumber\">click</a>", "html");
+
+    // 2. upload_stream io::Error unwrapping recovers real RPC FloodWait / AuthInvalid instead of UncertainStop
+    let flood_rpc = InvocationError::Rpc(RpcError {
+        code: 420,
+        name: "FLOOD_WAIT".into(),
+        value: Some(45),
+        caused_by: None,
+    });
+    let wrapped_flood = std::io::Error::other(flood_rpc);
+    let unwrapped_flood = unwrap_upload_stream_error(wrapped_flood);
+    assert_eq!(
+        extract_wait_error(&unwrapped_flood),
+        Some(WaitKind::FloodWait(45))
+    );
+    assert!(!is_uncertain_network_error(&unwrapped_flood));
+
+    let auth_rpc = InvocationError::Rpc(RpcError {
+        code: 401,
+        name: "AUTH_KEY_UNREGISTERED".into(),
+        value: None,
+        caused_by: None,
+    });
+    let unwrapped_auth = unwrap_upload_stream_error(std::io::Error::other(auth_rpc));
+    assert!(is_auth_invalid_error(&unwrapped_auth));
+    assert!(!is_uncertain_network_error(&unwrapped_auth));
+
+    // 3. SRP 2FA parameter validation rejects oversized/undersized p, invalid g, and oversized srp_b before grammers-crypto
+    assert!(validate_srp_algo_params(&[0u8; 512], 3, Some(&[1u8; 256])).is_err());
+    assert!(validate_srp_algo_params(&[0u8; 256], 1, Some(&[1u8; 256])).is_err());
+    assert!(validate_srp_algo_params(&[0u8; 256], 8, Some(&[1u8; 256])).is_err());
+    assert!(validate_srp_algo_params(&[0u8; 256], 3, Some(&[1u8; 257])).is_err());
+    assert!(validate_srp_algo_params(&[0u8; 256], 3, Some(&[])).is_err());
+
+    // 4. build_peer_ref refuses fabricating access_hash=0 for Channels
+    assert!(build_peer_ref(-1001234567890, None).is_err());
+    assert!(build_peer_ref(-1001234567890, Some(12345)).is_ok());
+    assert!(build_peer_ref(-123456, None).is_ok());
+
+    // 5. SOCKS5 special-character credentials route through authenticated local bridge and forward raw bytes upstream
+    let plain_guard = prepare_proxy_url(&ProxyConfig {
+        proxy_type: ProxyType::Socks5,
+        addr: "198.51.100.10".into(),
+        port: 1080,
+        username: "user_1".into(),
+        password: "pass_1".into(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(plain_guard.socks5_url, "socks5://user_1:pass_1@198.51.100.10:1080");
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_port = upstream_listener.local_addr().unwrap().port();
+    let expected_up_user = "res@user:geo";
+    let expected_up_pass = "p@ss!#%+:99";
+    let up_task = tokio::spawn(async move {
+        let (mut s, _) = upstream_listener.accept().await.unwrap();
+        let mut greet = [0u8; 4];
+        s.read_exact(&mut greet).await.unwrap();
+        assert_eq!(greet[0], 0x05);
+        s.write_all(&[0x05, 0x02]).await.unwrap();
+        let mut vh = [0u8; 2];
+        s.read_exact(&mut vh).await.unwrap();
+        assert_eq!(vh[0], 0x01);
+        let mut ub = vec![0u8; vh[1] as usize];
+        s.read_exact(&mut ub).await.unwrap();
+        let mut pl = [0u8; 1];
+        s.read_exact(&mut pl).await.unwrap();
+        let mut pb = vec![0u8; pl[0] as usize];
+        s.read_exact(&mut pb).await.unwrap();
+        assert_eq!(String::from_utf8(ub).unwrap(), expected_up_user);
+        assert_eq!(String::from_utf8(pb).unwrap(), expected_up_pass);
+        s.write_all(&[0x01, 0x00]).await.unwrap();
+        let mut creq = [0u8; 10];
+        s.read_exact(&mut creq).await.unwrap();
+        assert_eq!(&creq[0..4], &[0x05, 0x01, 0x00, 0x01]);
+        s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x01, 0xBB])
+            .await
+            .unwrap();
+        let mut payload = [0u8; 4];
+        s.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"PING");
+        s.write_all(b"PONG").await.unwrap();
+    });
+
+    let special_guard = prepare_proxy_url(&ProxyConfig {
+        proxy_type: ProxyType::Socks5,
+        addr: "127.0.0.1".into(),
+        port: up_port,
+        username: expected_up_user.into(),
+        password: expected_up_pass.into(),
+    })
+    .await
+    .unwrap();
+    let parsed_special = url::Url::parse(&special_guard.socks5_url).unwrap();
+    assert_eq!(parsed_special.host_str(), Some("127.0.0.1"));
+    let lu = parsed_special.username();
+    let lp = parsed_special.password().unwrap();
+    let laddr = format!("127.0.0.1:{}", parsed_special.port().unwrap());
+    let mut c = TcpStream::connect(&laddr).await.unwrap();
+    c.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
+    let mut g = [0u8; 2];
+    c.read_exact(&mut g).await.unwrap();
+    assert_eq!(g, [0x05, 0x02]);
+    let mut ap = Vec::new();
+    ap.push(0x01);
+    ap.push(lu.len() as u8);
+    ap.extend_from_slice(lu.as_bytes());
+    ap.push(lp.len() as u8);
+    ap.extend_from_slice(lp.as_bytes());
+    c.write_all(&ap).await.unwrap();
+    let mut ar = [0u8; 2];
+    c.read_exact(&mut ar).await.unwrap();
+    assert_eq!(ar, [0x01, 0x00]);
+    c.write_all(&[0x05, 0x01, 0x00, 0x01, 149, 154, 167, 51, 0x01, 0xBB])
+        .await
+        .unwrap();
+    let mut cr = [0u8; 10];
+    c.read_exact(&mut cr).await.unwrap();
+    assert_eq!(cr[1], 0x00);
+    c.write_all(b"PING").await.unwrap();
+    let mut pong = [0u8; 4];
+    c.read_exact(&mut pong).await.unwrap();
+    assert_eq!(&pong, b"PONG");
+    up_task.await.unwrap();
+    drop(special_guard);
+
+    // 6. Session SSRF validation rejects internal IPs and non-MTProto ports; build_grammers_session falls back safely
+    for (bad_ip, bad_port) in [
+        ("127.0.0.1", 443),
+        ("169.254.169.254", 80),
+        ("10.0.0.1", 443),
+        ("::1", 443),
+        ("::ffff:127.0.0.1", 443),
+        ("149.154.167.51", 22),
+        ("149.154.167.51", 6379),
+    ] {
+        assert!(
+            validate_session_dc_endpoint(2, bad_ip, bad_port).is_err(),
+            "must reject {bad_ip}:{bad_port}"
+        );
+    }
+    let bad_tele = TelethonSessionData {
+        dc_id: 2,
+        server_address: "127.0.0.1".into(),
+        port: 22,
+        auth_key: [0x55u8; 256],
+    };
+    let encoded_bad = encode_telethon_string_session(&bad_tele).unwrap();
+    assert!(parse_telethon_string_session(&encoded_bad).is_err());
+    let safe_mem = build_grammers_session(&bad_tele);
+    let safe_opt = safe_mem.dc_option(2).unwrap().unwrap();
+    assert_eq!(safe_opt.ipv4.ip().to_string(), "149.154.167.51");
+    assert_eq!(safe_opt.ipv4.port(), 443);
 }

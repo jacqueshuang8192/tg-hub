@@ -143,17 +143,108 @@ impl Drop for ProxyGuard {
     }
 }
 
+#[derive(Clone)]
+enum LocalBridgeUpstream {
+    Http(ProxyConfig),
+    Socks5(ProxyConfig),
+}
+
+fn generate_local_bridge_token(len: usize) -> String {
+    use rand::Rng;
+    const CHARSET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let mut rng = rand::rng();
+    (0..len)
+        .map(|_| CHARSET[rng.random_range(0..CHARSET.len())] as char)
+        .collect()
+}
+
+fn socks5_creds_need_local_bridge(cfg: &ProxyConfig) -> bool {
+    if cfg.username.is_empty() && cfg.password.is_empty() {
+        return false;
+    }
+    // grammers-mtsender 0.12 不对 URL 中的 %XX 用户名/密码做解码，且对单边空账密不走 RFC 1929 鉴权
+    cfg.username.is_empty() != cfg.password.is_empty()
+        || urlencoding_component(&cfg.username) != cfg.username
+        || urlencoding_component(&cfg.password) != cfg.password
+}
+
+async fn spawn_local_socks5_bridge(upstream: LocalBridgeUpstream) -> AppResult<ProxyGuard> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| AppError::internal(format!("启动本地代理桥接失败: {e}")))?;
+    let local_addr = listener.local_addr()?;
+    let local_user = generate_local_bridge_token(16);
+    let local_pass = generate_local_bridge_token(24);
+    let auth_user = Arc::new(local_user.clone());
+    let auth_pass = Arc::new(local_pass.clone());
+    let cancel = CancellationToken::new();
+    let loop_cancel = cancel.clone();
+    // 限制单条代理桥接器的最大并发隧道数，避免异常重连风暴派生无限协程
+    let bridge_sem = Arc::new(Semaphore::new(64));
+
+    let task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = loop_cancel.cancelled() => break,
+                accepted = listener.accept() => {
+                    match accepted {
+                        Ok((stream, _)) => {
+                            let Ok(permit) = Arc::clone(&bridge_sem).try_acquire_owned() else {
+                                debug!("local proxy bridge reached concurrent tunnel limit (64), dropping connection");
+                                continue;
+                            };
+                            let up = upstream.clone();
+                            let u = Arc::clone(&auth_user);
+                            let p = Arc::clone(&auth_pass);
+                            let child_cancel = loop_cancel.child_token();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                tokio::select! {
+                                    biased;
+                                    _ = child_cancel.cancelled() => {},
+                                    res = handle_local_socks5_bridge(stream, up, &u, &p) => {
+                                        if let Err(e) = res {
+                                            debug!("local proxy bridge session ended: {e}");
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        Err(e) => {
+                            // 瞬态 accept 错误（如 ECONNABORTED / 临时 fd 紧张）不永久杀死本地代理桥接
+                            debug!("local proxy bridge accept transient error: {e}");
+                            tokio::select! {
+                                biased;
+                                _ = loop_cancel.cancelled() => break,
+                                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(ProxyGuard {
+        socks5_url: format!("socks5://{local_user}:{local_pass}@127.0.0.1:{}", local_addr.port()),
+        cancel: Some(cancel),
+        _bridge_task: Some(task),
+    })
+}
+
 pub async fn prepare_proxy_url(cfg: &ProxyConfig) -> AppResult<ProxyGuard> {
     validate_proxy(cfg)?;
     match cfg.proxy_type {
         ProxyType::Socks5 => {
+            if socks5_creds_need_local_bridge(cfg) {
+                return spawn_local_socks5_bridge(LocalBridgeUpstream::Socks5(cfg.clone())).await;
+            }
             let host = format_url_host(&cfg.addr);
             let url = if cfg.username.is_empty() && cfg.password.is_empty() {
                 format!("socks5://{host}:{}", cfg.port)
             } else {
-                let u = urlencoding_component(&cfg.username);
-                let p = urlencoding_component(&cfg.password);
-                format!("socks5://{u}:{p}@{host}:{}", cfg.port)
+                format!("socks5://{}:{}@{host}:{}", cfg.username, cfg.password, cfg.port)
             };
             Ok(ProxyGuard {
                 socks5_url: url,
@@ -162,63 +253,7 @@ pub async fn prepare_proxy_url(cfg: &ProxyConfig) -> AppResult<ProxyGuard> {
             })
         }
         ProxyType::Http => {
-            let listener = TcpListener::bind("127.0.0.1:0")
-                .await
-                .map_err(|e| AppError::internal(format!("启动本地 HTTP 代理桥接失败: {e}")))?;
-            let local_addr = listener.local_addr()?;
-            let upstream = cfg.clone();
-            let cancel = CancellationToken::new();
-            let loop_cancel = cancel.clone();
-            // 限制单条 HTTP 代理桥接器的最大并发隧道数，避免异常重连风暴派生无限协程
-            let bridge_sem = Arc::new(Semaphore::new(64));
-
-            let task = tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = loop_cancel.cancelled() => break,
-                        accepted = listener.accept() => {
-                            match accepted {
-                                Ok((stream, _)) => {
-                                    let Ok(permit) = Arc::clone(&bridge_sem).try_acquire_owned() else {
-                                        debug!("HTTP proxy bridge reached concurrent tunnel limit (64), dropping connection");
-                                        continue;
-                                    };
-                                    let up = upstream.clone();
-                                    let child_cancel = loop_cancel.child_token();
-                                    tokio::spawn(async move {
-                                        let _permit = permit;
-                                        tokio::select! {
-                                            biased;
-                                            _ = child_cancel.cancelled() => {},
-                                            res = handle_socks5_to_http(stream, up) => {
-                                                if let Err(e) = res {
-                                                    debug!("HTTP proxy bridge session ended: {e}");
-                                                }
-                                            }
-                                        }
-                                    });
-                                }
-                                Err(e) => {
-                                    // 瞬态 accept 错误（如 ECONNABORTED / 临时 fd 紧张）不永久杀死本地代理桥接
-                                    debug!("HTTP proxy bridge accept transient error: {e}");
-                                    tokio::select! {
-                                        biased;
-                                        _ = loop_cancel.cancelled() => break,
-                                        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            });
-
-            Ok(ProxyGuard {
-                socks5_url: format!("socks5://127.0.0.1:{}", local_addr.port()),
-                cancel: Some(cancel),
-                _bridge_task: Some(task),
-            })
+            spawn_local_socks5_bridge(LocalBridgeUpstream::Http(cfg.clone())).await
         }
     }
 }
@@ -244,15 +279,34 @@ fn urlencoding_component(s: &str) -> String {
     out
 }
 
-/// Minimal RFC 1928 SOCKS5 CONNECT server that tunnels traffic through an upstream HTTP CONNECT proxy.
-async fn handle_socks5_to_http(
+enum Socks5TargetAddr {
+    V4([u8; 4]),
+    Domain(String),
+    V6([u8; 16]),
+}
+
+impl Socks5TargetAddr {
+    fn as_authority_host(&self) -> String {
+        match self {
+            Self::V4(ip) => IpAddr::V4(Ipv4Addr::from(*ip)).to_string(),
+            Self::Domain(d) => d.clone(),
+            Self::V6(ip) => format!("[{}]", Ipv6Addr::from(*ip)),
+        }
+    }
+}
+
+/// Minimal authenticated RFC 1928/1929 SOCKS5 CONNECT server that tunnels traffic through an upstream
+/// HTTP CONNECT proxy OR upstream SOCKS5 proxy (preserving raw special-character credentials).
+async fn handle_local_socks5_bridge(
     mut client: TcpStream,
-    upstream: ProxyConfig,
+    upstream: LocalBridgeUpstream,
+    expected_user: &str,
+    expected_pass: &str,
 ) -> std::io::Result<()> {
     let hs_timeout = Duration::from_secs(15);
 
-    // 1. SOCKS5 greeting & request (bounded by 15s handshake timeout)
-    let (target_host, target_port) = tokio::time::timeout(hs_timeout, async {
+    // 1. Local SOCKS5 greeting + mandatory RFC 1929 per-instance auth + CONNECT request
+    let (target_addr, target_port) = tokio::time::timeout(hs_timeout, async {
         let mut hdr = [0u8; 2];
         client.read_exact(&mut hdr).await?;
         if hdr[0] != 0x05 {
@@ -270,14 +324,40 @@ async fn handle_socks5_to_http(
         }
         let mut methods = vec![0u8; hdr[1] as usize];
         client.read_exact(&mut methods).await?;
-        if !methods.contains(&0x00) {
+        if !methods.contains(&0x02) {
             let _ = client.write_all(&[0x05, 0xFF]).await;
             return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "socks5 no acceptable auth method",
+                std::io::ErrorKind::PermissionDenied,
+                "socks5 bridge requires RFC 1929 auth",
             ));
         }
-        client.write_all(&[0x05, 0x00]).await?;
+        client.write_all(&[0x05, 0x02]).await?;
+
+        let mut auth_ver_ulen = [0u8; 2];
+        client.read_exact(&mut auth_ver_ulen).await?;
+        if auth_ver_ulen[0] != 0x01 {
+            let _ = client.write_all(&[0x01, 0x01]).await;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid rfc1929 version",
+            ));
+        }
+        let mut ubuf = vec![0u8; auth_ver_ulen[1] as usize];
+        client.read_exact(&mut ubuf).await?;
+        let mut plen = [0u8; 1];
+        client.read_exact(&mut plen).await?;
+        let mut pbuf = vec![0u8; plen[0] as usize];
+        client.read_exact(&mut pbuf).await?;
+        let user_ok = ubuf.as_slice() == expected_user.as_bytes();
+        let pass_ok = pbuf.as_slice() == expected_pass.as_bytes();
+        if !(user_ok && pass_ok) {
+            let _ = client.write_all(&[0x01, 0x01]).await;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "invalid local bridge credentials",
+            ));
+        }
+        client.write_all(&[0x01, 0x00]).await?;
 
         let mut req = [0u8; 4];
         client.read_exact(&mut req).await?;
@@ -291,11 +371,11 @@ async fn handle_socks5_to_http(
             ));
         }
 
-        let target_host = match req[3] {
+        let target_addr = match req[3] {
             0x01 => {
                 let mut ip = [0u8; 4];
                 client.read_exact(&mut ip).await?;
-                IpAddr::V4(Ipv4Addr::from(ip)).to_string()
+                Socks5TargetAddr::V4(ip)
             }
             0x03 => {
                 let mut len = [0u8; 1];
@@ -314,12 +394,12 @@ async fn handle_socks5_to_http(
                         "invalid socks5 domain",
                     ));
                 }
-                domain
+                Socks5TargetAddr::Domain(domain)
             }
             0x04 => {
                 let mut ip = [0u8; 16];
                 client.read_exact(&mut ip).await?;
-                format!("[{}]", Ipv6Addr::from(ip))
+                Socks5TargetAddr::V6(ip)
             }
             _ => {
                 let _ = client
@@ -343,92 +423,244 @@ async fn handle_socks5_to_http(
                 "invalid socks5 target port 0",
             ));
         }
-        Ok((target_host, target_port))
+        Ok((target_addr, target_port))
     })
     .await
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "socks5 handshake timeout"))??;
 
-    // 3. Connect to upstream HTTP proxy and send HTTP CONNECT (bounded by 15s timeout)
-    let up_host = format_url_host(&upstream.addr);
-    let mut up_stream = match tokio::time::timeout(
-        hs_timeout,
-        TcpStream::connect(format!("{up_host}:{}", upstream.port)),
-    )
-    .await
-    {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            let _ = client
-                .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-                .await;
-            return Err(e);
+    // 2. Connect to upstream proxy and establish tunnel
+    let mut up_stream = match upstream {
+        LocalBridgeUpstream::Http(cfg) => {
+            let up_host = format_url_host(&cfg.addr);
+            let mut s = match tokio::time::timeout(
+                hs_timeout,
+                TcpStream::connect(format!("{up_host}:{}", cfg.port)),
+            )
+            .await
+            {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    let _ = client
+                        .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .await;
+                    return Err(e);
+                }
+                Err(_) => {
+                    let _ = client
+                        .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .await;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "upstream HTTP proxy connect timeout",
+                    ));
+                }
+            };
+            let target_authority = format!("{}:{target_port}", target_addr.as_authority_host());
+            let mut connect_req = format!(
+                "CONNECT {target_authority} HTTP/1.1\r\nHost: {target_authority}\r\nProxy-Connection: Keep-Alive\r\n"
+            );
+            if !cfg.username.is_empty() || !cfg.password.is_empty() {
+                let cred = format!("{}:{}", cfg.username, cfg.password);
+                let b64 = base64::engine::general_purpose::STANDARD.encode(cred.as_bytes());
+                connect_req.push_str(&format!("Proxy-Authorization: Basic {b64}\r\n"));
+            }
+            connect_req.push_str("\r\n");
+
+            let header_str = tokio::time::timeout(hs_timeout, async {
+                s.write_all(connect_req.as_bytes()).await?;
+                let mut resp_buf = Vec::with_capacity(512);
+                let mut byte = [0u8; 1];
+                let mut header_complete = false;
+                while resp_buf.len() < 8192 {
+                    let n = s.read(&mut byte).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    resp_buf.push(byte[0]);
+                    if resp_buf.ends_with(b"\r\n\r\n") || resp_buf.ends_with(b"\n\n") {
+                        header_complete = true;
+                        break;
+                    }
+                }
+                if !header_complete {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "HTTP proxy CONNECT response header truncated or exceeded 8 KiB",
+                    ));
+                }
+                Ok::<String, std::io::Error>(String::from_utf8_lossy(&resp_buf).into_owned())
+            })
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "HTTP proxy CONNECT handshake timeout",
+                )
+            })??;
+
+            let status_line = header_str.lines().next().unwrap_or("").trim();
+            if !is_http_connect_ok_status(status_line) {
+                let _ = client
+                    .write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .await;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    format!("HTTP proxy CONNECT failed: {status_line}"),
+                ));
+            }
+            s
         }
-        Err(_) => {
-            let _ = client
-                .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-                .await;
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "upstream HTTP proxy connect timeout",
-            ));
+        LocalBridgeUpstream::Socks5(cfg) => {
+            let up_host = format_url_host(&cfg.addr);
+            let mut s = match tokio::time::timeout(
+                hs_timeout,
+                TcpStream::connect(format!("{up_host}:{}", cfg.port)),
+            )
+            .await
+            {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    let _ = client
+                        .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .await;
+                    return Err(e);
+                }
+                Err(_) => {
+                    let _ = client
+                        .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .await;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "upstream SOCKS5 proxy connect timeout",
+                    ));
+                }
+            };
+            let up_res: std::io::Result<()> = tokio::time::timeout(hs_timeout, async {
+                let has_auth = !cfg.username.is_empty() || !cfg.password.is_empty();
+                if has_auth {
+                    s.write_all(&[0x05, 0x02, 0x00, 0x02]).await?;
+                } else {
+                    s.write_all(&[0x05, 0x01, 0x00]).await?;
+                }
+                let mut greet = [0u8; 2];
+                s.read_exact(&mut greet).await?;
+                if greet[0] != 0x05 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "upstream is not socks5",
+                    ));
+                }
+                match greet[1] {
+                    0x00 => {}
+                    0x02 => {
+                        let u = cfg.username.as_bytes();
+                        let p = cfg.password.as_bytes();
+                        if u.len() > 255 || p.len() > 255 {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "socks5 credentials too long",
+                            ));
+                        }
+                        let mut pkt = Vec::with_capacity(3 + u.len() + p.len());
+                        pkt.push(0x01);
+                        pkt.push(u.len() as u8);
+                        pkt.extend_from_slice(u);
+                        pkt.push(p.len() as u8);
+                        pkt.extend_from_slice(p);
+                        s.write_all(&pkt).await?;
+                        let mut aresp = [0u8; 2];
+                        s.read_exact(&mut aresp).await?;
+                        if aresp[1] != 0x00 {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                "upstream socks5 auth rejected",
+                            ));
+                        }
+                    }
+                    _ => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "upstream socks5 rejected auth methods",
+                        ));
+                    }
+                }
+                let mut creq = Vec::with_capacity(24);
+                creq.extend_from_slice(&[0x05, 0x01, 0x00]);
+                match &target_addr {
+                    Socks5TargetAddr::V4(ip) => {
+                        creq.push(0x01);
+                        creq.extend_from_slice(ip);
+                    }
+                    Socks5TargetAddr::Domain(d) => {
+                        let db = d.as_bytes();
+                        if db.len() > 255 {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "target domain too long",
+                            ));
+                        }
+                        creq.push(0x03);
+                        creq.push(db.len() as u8);
+                        creq.extend_from_slice(db);
+                    }
+                    Socks5TargetAddr::V6(ip) => {
+                        creq.push(0x04);
+                        creq.extend_from_slice(ip);
+                    }
+                }
+                creq.extend_from_slice(&target_port.to_be_bytes());
+                s.write_all(&creq).await?;
+
+                let mut rep_hdr = [0u8; 4];
+                s.read_exact(&mut rep_hdr).await?;
+                if rep_hdr[0] != 0x05 || rep_hdr[1] != 0x00 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionRefused,
+                        format!("upstream socks5 CONNECT failed: 0x{:02x}", rep_hdr[1]),
+                    ));
+                }
+                match rep_hdr[3] {
+                    0x01 => {
+                        let mut skip = [0u8; 6];
+                        s.read_exact(&mut skip).await?;
+                    }
+                    0x03 => {
+                        let mut dlen = [0u8; 1];
+                        s.read_exact(&mut dlen).await?;
+                        let mut skip = vec![0u8; dlen[0] as usize + 2];
+                        s.read_exact(&mut skip).await?;
+                    }
+                    0x04 => {
+                        let mut skip = [0u8; 18];
+                        s.read_exact(&mut skip).await?;
+                    }
+                    _ => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "upstream socks5 invalid bind atyp",
+                        ));
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "upstream SOCKS5 handshake timeout",
+                )
+            })?;
+            if let Err(e) = up_res {
+                let _ = client
+                    .write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .await;
+                return Err(e);
+            }
+            s
         }
     };
 
-    let target_authority = format!("{target_host}:{target_port}");
-    let mut connect_req = format!(
-        "CONNECT {target_authority} HTTP/1.1\r\nHost: {target_authority}\r\nProxy-Connection: Keep-Alive\r\n"
-    );
-    if !upstream.username.is_empty() || !upstream.password.is_empty() {
-        let cred = format!("{}:{}", upstream.username, upstream.password);
-        let b64 = base64::engine::general_purpose::STANDARD.encode(cred.as_bytes());
-        connect_req.push_str(&format!("Proxy-Authorization: Basic {b64}\r\n"));
-    }
-    connect_req.push_str("\r\n");
-
-    let header_str = tokio::time::timeout(hs_timeout, async {
-        up_stream.write_all(connect_req.as_bytes()).await?;
-        let mut resp_buf = Vec::with_capacity(512);
-        let mut byte = [0u8; 1];
-        let mut header_complete = false;
-        while resp_buf.len() < 8192 {
-            let n = up_stream.read(&mut byte).await?;
-            if n == 0 {
-                break;
-            }
-            resp_buf.push(byte[0]);
-            if resp_buf.ends_with(b"\r\n\r\n") || resp_buf.ends_with(b"\n\n") {
-                header_complete = true;
-                break;
-            }
-        }
-        if !header_complete {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "HTTP proxy CONNECT response header truncated or exceeded 8 KiB",
-            ));
-        }
-        Ok::<String, std::io::Error>(String::from_utf8_lossy(&resp_buf).into_owned())
-    })
-    .await
-    .map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "HTTP proxy CONNECT handshake timeout",
-        )
-    })??;
-
-    let status_line = header_str.lines().next().unwrap_or("").trim();
-    if !is_http_connect_ok_status(status_line) {
-        let _ = client
-            .write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-            .await;
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::ConnectionAborted,
-            format!("HTTP proxy CONNECT failed: {status_line}"),
-        ));
-    }
-
-    // 4. Reply SOCKS5 success
+    // 3. Reply SOCKS5 success
     let local: SocketAddr = up_stream
         .local_addr()
         .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
@@ -451,7 +683,7 @@ async fn handle_socks5_to_http(
         ])
         .await?;
 
-    // 5. 双向透传隧道并在结束后显式半关闭连接释放上游代理资源
+    // 4. 双向透传隧道并在结束后显式半关闭连接释放上游代理资源
     let _ = tokio::io::copy_bidirectional(&mut client, &mut up_stream).await;
     let _ = client.shutdown().await;
     let _ = up_stream.shutdown().await;

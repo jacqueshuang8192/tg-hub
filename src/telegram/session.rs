@@ -33,6 +33,71 @@ pub fn default_dc_ip(dc_id: i32) -> &'static str {
     }
 }
 
+/// 检查会话中声明的 DC IP 是否为禁止拨号的内网/回环/链路本地/保留地址（防导入恶意 `.session` 探测内网端口 SSRF）。
+pub fn is_disallowed_session_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || a == 0
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 198 && (b == 18 || b == 19))
+                || a >= 240
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_disallowed_session_ip(IpAddr::V4(mapped));
+            }
+            if let Some(compat) = v6.to_ipv4() {
+                if !v6.is_loopback() && !v6.is_unspecified() {
+                    return is_disallowed_session_ip(IpAddr::V4(compat));
+                }
+            }
+            let seg = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (seg[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+                || (seg[0] & 0xffc0) == 0xfec0 // deprecated site-local fec0::/10
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8) // documentation
+        }
+    }
+}
+
+/// 校验并规范化导入会话中的 DC 服务器地址与端口：仅允许公网 IP 与 Telegram MTProto 端口（80 / 443 / 5222）。
+pub fn validate_session_dc_endpoint(
+    dc_id: i32,
+    raw_addr: &str,
+    raw_port: u16,
+) -> AppResult<(String, u16)> {
+    let port = if raw_port == 0 { 443 } else { raw_port };
+    if !matches!(port, 80 | 443 | 5222) {
+        return Err(AppError::bad_request(format!(
+            "安全限制：session 包含非法的 Telegram 服务器端口（{port}，仅允许 80/443/5222）"
+        )));
+    }
+    let trimmed = raw_addr.trim();
+    if trimmed.is_empty() {
+        return Ok((default_dc_ip(dc_id).to_string(), port));
+    }
+    let ip: IpAddr = trimmed.parse().map_err(|_| {
+        AppError::bad_request("安全限制：session 服务器地址必须为合法公网 IP")
+    })?;
+    if is_disallowed_session_ip(ip) {
+        return Err(AppError::bad_request(
+            "安全限制：session 不允许指向内网、本机回环或链路本地地址",
+        ));
+    }
+    Ok((ip.to_string(), port))
+}
+
 #[derive(Debug, Clone)]
 pub struct TelethonSessionData {
     pub dc_id: i32,
@@ -99,15 +164,11 @@ pub fn read_telethon_session(session_path: &Path) -> AppResult<TelethonSessionDa
     let mut auth_key = [0u8; 256];
     auth_key.copy_from_slice(&key_bytes);
 
-    let port = u16::try_from(port_raw)
+    let raw_port = u16::try_from(port_raw)
         .ok()
         .filter(|p| *p > 0)
         .unwrap_or(443);
-    let server_address = if server_address.trim().is_empty() {
-        default_dc_ip(dc_id).to_string()
-    } else {
-        server_address
-    };
+    let (server_address, port) = validate_session_dc_endpoint(dc_id, &server_address, raw_port)?;
 
     Ok(TelethonSessionData {
         dc_id,
@@ -194,10 +255,13 @@ pub fn parse_telethon_string_session(raw: &str) -> AppResult<TelethonSessionData
                     return Err(AppError::bad_request("StringSession 登录密钥为空或未授权"));
                 }
 
+                let (server_address, port) =
+                    validate_session_dc_endpoint(dc_id, &server_address, port)?;
+
                 return Ok(TelethonSessionData {
                     dc_id,
                     server_address,
-                    port: if port == 0 { 443 } else { port },
+                    port,
                     auth_key,
                 });
             }
@@ -777,17 +841,28 @@ pub fn build_grammers_session(telethon: &TelethonSessionData) -> Arc<MemorySessi
     let default_v4: Ipv4Addr = default_dc_ip(telethon.dc_id)
         .parse()
         .unwrap_or(Ipv4Addr::new(149, 154, 167, 51));
-    let parsed_ip: Option<IpAddr> = telethon.server_address.trim().parse().ok();
+    // 纵深防御：即使旧库已持久化异常内网地址或非常规端口，建连时仍强制回退至官方 DC 端点
+    let safe_port = if matches!(telethon.port, 80 | 443 | 5222) {
+        telethon.port
+    } else {
+        443
+    };
+    let parsed_ip: Option<IpAddr> = telethon
+        .server_address
+        .trim()
+        .parse::<IpAddr>()
+        .ok()
+        .filter(|ip| !is_disallowed_session_ip(*ip));
     let entry = data
         .dc_options
         .entry(telethon.dc_id)
         .or_insert_with(|| {
             let v4 = match parsed_ip {
-                Some(IpAddr::V4(ip)) => SocketAddrV4::new(ip, telethon.port),
-                _ => SocketAddrV4::new(default_v4, telethon.port),
+                Some(IpAddr::V4(ip)) => SocketAddrV4::new(ip, safe_port),
+                _ => SocketAddrV4::new(default_v4, safe_port),
             };
             let v6 = match parsed_ip {
-                Some(IpAddr::V6(ip)) => SocketAddrV6::new(ip, telethon.port, 0, 0),
+                Some(IpAddr::V6(ip)) => SocketAddrV6::new(ip, safe_port, 0, 0),
                 _ => SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0),
             };
             DcOption {
@@ -801,12 +876,15 @@ pub fn build_grammers_session(telethon: &TelethonSessionData) -> Arc<MemorySessi
     if let Some(ip) = parsed_ip {
         match ip {
             IpAddr::V4(v4) => {
-                entry.ipv4 = SocketAddrV4::new(v4, telethon.port);
+                entry.ipv4 = SocketAddrV4::new(v4, safe_port);
             }
             IpAddr::V6(v6) => {
-                entry.ipv6 = SocketAddrV6::new(v6, telethon.port, 0, 0);
+                entry.ipv6 = SocketAddrV6::new(v6, safe_port, 0, 0);
             }
         }
+    } else {
+        entry.ipv4 = SocketAddrV4::new(default_v4, safe_port);
+        entry.ipv6 = SocketAddrV6::new(default_v4.to_ipv6_mapped(), safe_port, 0, 0);
     }
     entry.auth_key = Some(telethon.auth_key);
 
@@ -1001,7 +1079,8 @@ pub fn save_as_telethon_files_with_profile(
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&tmp_json, std::fs::Permissions::from_mode(0o600));
     }
-    // 两个临时文件均落盘成功后再顺序原子替换，避免写 JSON 失败时留下孤儿 .session
+    // 两个临时文件均落盘成功后再顺序原子替换；若第二步替换 .json 失败且 .session 为新建文件则回滚删除防孤儿密钥文件
+    let had_existing_session = session_path.exists();
     if let Err(e) = std::fs::rename(&tmp_session, &session_path) {
         let _ = std::fs::remove_file(&tmp_session);
         let _ = std::fs::remove_file(&tmp_json);
@@ -1009,6 +1088,9 @@ pub fn save_as_telethon_files_with_profile(
     }
     if let Err(e) = std::fs::rename(&tmp_json, &json_path) {
         let _ = std::fs::remove_file(&tmp_json);
+        if !had_existing_session {
+            let _ = std::fs::remove_file(&session_path);
+        }
         return Err(e.into());
     }
 

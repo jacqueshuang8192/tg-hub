@@ -1832,9 +1832,18 @@ pub(crate) async fn run_direct(
                 let Some(sc) = sender_pool[s_idx].client.as_ref() else {
                     continue;
                 };
-                let peer_res = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
+                let peer_res = resolve_recipient_peer(
+                    sc,
+                    &sender_account_id,
+                    &rec,
+                    same_account,
+                    &mgr.limiter,
+                    cancel,
+                )
+                .await;
+                match peer_res {
+                    crate::telegram::direct_ops::ResolvePeerOutcome::Resolved(p) => p,
+                    crate::telegram::direct_ops::ResolvePeerOutcome::Stopped => {
                         if item_marked_sending {
                             mgr.record_item(
                                 &task.id,
@@ -1848,11 +1857,37 @@ pub(crate) async fn run_direct(
                         }
                         break 'recv_loop;
                     }
-                    res = resolve_recipient_peer(sc, &rec, same_account) => res,
-                };
-                match peer_res {
-                    Ok(p) => p,
-                    Err(reason) => {
+                    crate::telegram::direct_ops::ResolvePeerOutcome::FloodCooldown {
+                        wait_secs,
+                        note,
+                    } => {
+                        let bounded_wait = wait_secs.min(7 * 86_400);
+                        let until = Instant::now()
+                            .checked_add(Duration::from_secs(bounded_wait))
+                            .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
+                        sender_pool[s_idx].retire_state = SenderRetireState::FloodCooldown {
+                            until,
+                            note: note.clone(),
+                        };
+                        mgr.record_item(
+                            &task.id,
+                            &key,
+                            seq,
+                            &sender_label,
+                            &rec_label,
+                            "限流等待",
+                            &note,
+                        );
+                        mgr.append_log(
+                            &sender_phone,
+                            &format!("单发解析冷却 · {rec_label}"),
+                            "限流等待",
+                            &note,
+                        );
+                        // 立刻尝试切换号池中其他健康号接力解析本条收件人
+                        continue;
+                    }
+                    crate::telegram::direct_ops::ResolvePeerOutcome::Failed(reason) => {
                         if cancel.is_cancelled() {
                             if item_marked_sending {
                                 mgr.record_item(
