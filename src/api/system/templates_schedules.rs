@@ -1541,15 +1541,14 @@ pub async fn batch_toggle_schedules(
             let now = now_str();
             let mut updated = 0usize;
             let mut skipped_unchanged = 0usize;
-            for mut job in targets {
+            for job in targets {
                 if job.enabled == enabled {
                     skipped_unchanged += 1;
                     continue;
                 }
-                job.enabled = enabled;
-                job.updated_at = now.clone();
-                storage.upsert_scheduled_job(&job)?;
-                updated += 1;
+                if storage.set_scheduled_job_enabled(&job.id, enabled, &now)? {
+                    updated += 1;
+                }
             }
             Ok((updated, skipped_unchanged))
         })
@@ -1588,19 +1587,39 @@ pub async fn toggle_schedule(
     Path(id): Path<String>,
     Json(req): Json<ToggleScheduleReq>,
 ) -> AppResult<Json<ScheduledJobView>> {
-    let mut job = state
-        .storage
-        .get_scheduled_job(&id)?
-        .ok_or_else(|| AppError::not_found("定时任务不存在"))?;
-    if principal.is_account_scoped() {
-        let allowed_ids = allowed_account_ids_for_principal(&state, &principal)?;
-        if !schedule_allowed_for_principal(&job.job_type, &job.payload, &principal, &allowed_ids) {
-            return Err(AppError::forbidden("无权启停其他分组的定时计划"));
+    let storage = state.storage.clone();
+    let principal_for_blocking = principal.clone();
+    let enabled = req.enabled;
+    let job = tokio::task::spawn_blocking(move || -> AppResult<ScheduledJob> {
+        let existing = storage
+            .get_scheduled_job(&id)?
+            .ok_or_else(|| AppError::not_found("定时任务不存在"))?;
+        if principal_for_blocking.is_account_scoped() {
+            let allowed_ids: std::collections::HashSet<String> = storage
+                .list_accounts()?
+                .into_iter()
+                .filter(|a| principal_for_blocking.allows_account(a))
+                .map(|a| a.id)
+                .collect();
+            if !schedule_allowed_for_principal(
+                &existing.job_type,
+                &existing.payload,
+                &principal_for_blocking,
+                &allowed_ids,
+            ) {
+                return Err(AppError::forbidden("无权启停其他分组的定时计划"));
+            }
         }
-    }
-    job.enabled = req.enabled;
-    job.updated_at = now_str();
-    state.storage.upsert_scheduled_job(&job)?;
+        let now = now_str();
+        if !storage.set_scheduled_job_enabled(&id, enabled, &now)? {
+            return Err(AppError::not_found("定时任务不存在"));
+        }
+        storage
+            .get_scheduled_job(&id)?
+            .ok_or_else(|| AppError::not_found("定时任务不存在"))
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("启停定时计划线程异常: {e}")))??;
     state.tasks.append_audit_log(
         "-",
         "启停定时计划",

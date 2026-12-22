@@ -1352,6 +1352,21 @@ impl SqliteStore {
         Ok(n > 0)
     }
 
+    /// 原子仅切换定时计划启停状态，避免全行覆盖回滚调度器并发写入的 `last_run_at`/`last_status` 或复活已删除计划。
+    pub fn set_scheduled_job_enabled(
+        &self,
+        id: &str,
+        enabled: bool,
+        updated_at: &str,
+    ) -> AppResult<bool> {
+        let conn = self.db_conn();
+        let n = conn.execute(
+            "UPDATE scheduled_jobs SET enabled = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, if enabled { 1 } else { 0 }, updated_at],
+        )?;
+        Ok(n > 0)
+    }
+
     pub fn mark_scheduled_job_ran(
         &self,
         id: &str,
@@ -3099,6 +3114,70 @@ impl SqliteStore {
             params![status, latency_ms as i64, now, last_error, id],
         )?;
         Ok(())
+    }
+
+    /// 原子定向更新代理节点名称/备注，绝不覆写并发测速写入的健康字段，也绝不复活已被删除的节点。
+    pub fn update_proxy_pool_meta(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        note: Option<&str>,
+        updated_at: &str,
+    ) -> AppResult<Option<ProxyPoolEntry>> {
+        let conn = self.db_conn();
+        let affected = match (name, note) {
+            (Some(n), Some(nt)) => conn.execute(
+                "UPDATE proxy_pool SET name = ?1, note = ?2, updated_at = ?3 WHERE id = ?4",
+                params![n, nt, updated_at, id],
+            )?,
+            (Some(n), None) => conn.execute(
+                "UPDATE proxy_pool SET name = ?1, updated_at = ?2 WHERE id = ?3",
+                params![n, updated_at, id],
+            )?,
+            (None, Some(nt)) => conn.execute(
+                "UPDATE proxy_pool SET note = ?1, updated_at = ?2 WHERE id = ?3",
+                params![nt, updated_at, id],
+            )?,
+            (None, None) => return Ok(None),
+        };
+        if affected == 0 {
+            return Ok(None);
+        }
+        let row = conn
+            .query_row(
+                "SELECT id, name, proxy_type, addr, port, username, password,
+                        status, latency_ms, last_checked_at, last_error, note, created_at, updated_at
+                 FROM proxy_pool WHERE id = ?1",
+                params![id],
+                map_proxy_pool_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// 事务化批量仅更新代理节点备注与 `updated_at`，不影响并发测速状态与延迟。
+    pub fn batch_update_proxy_pool_note(
+        &self,
+        ids: &[String],
+        note: &str,
+        updated_at: &str,
+    ) -> AppResult<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.db_conn();
+        let tx = conn.unchecked_transaction()?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE proxy_pool SET note = ?1, updated_at = ?2 WHERE id = ?3",
+            )?;
+            for id in ids {
+                updated += stmt.execute(params![note, updated_at, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
     }
 
     pub fn delete_proxy_pool_entry(&self, id: &str) -> AppResult<bool> {

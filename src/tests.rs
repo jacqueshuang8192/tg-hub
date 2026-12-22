@@ -26324,8 +26324,17 @@ async fn test_round155_phone_login_proxy_pool_tags_and_relay_backoff() {
     .unwrap_err();
     assert_eq!(missing_err.into_response().status(), StatusCode::NOT_FOUND);
 
+    let admin_principal = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
     let test_missing = test_proxy_handler(
         State(state.clone()),
+        axum::extract::Extension(admin_principal),
         Json(TestProxyReq {
             mode: "proxy".into(),
             proxy_type: ProxyType::Socks5,
@@ -27023,8 +27032,17 @@ async fn test_r159_test_proxy_handler_persists_pool_health_and_secret_override_c
     };
     storage.upsert_proxy_pool_entries(&[px]).unwrap();
 
+    let admin_principal = crate::auth::AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
     let Json(res) = test_proxy_handler(
         State(state),
+        axum::extract::Extension(admin_principal),
         Json(TestProxyReq {
             mode: "proxy".into(),
             proxy_type: ProxyType::Socks5,
@@ -40162,6 +40180,370 @@ async fn test_round242_system_rbac_schedules_users_kb_and_atomic_storage() {
             .unwrap()
             .is_none()
     );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round244_system_part2_backups_proxies_settings_and_atomic_toggles() {
+    use crate::api::AppState;
+    use crate::api::system::logs_backup::{
+        create_and_prune_local_backup, read_regular_backup_file_bounded,
+    };
+    use crate::api::system::proxies::{
+        BatchProxyNoteReq, TestProxiesReq, UpdateProxyReq, batch_update_proxy_note,
+        plan_proxy_rebalance, test_proxies, update_proxy,
+    };
+    use crate::api::system::settings_db::{
+        TestProxyReq, redact_settings_for_role, save_settings, test_proxy_handler,
+    };
+    use crate::api::system::templates_schedules::{ToggleScheduleReq, toggle_schedule};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{
+        AccountConnection, AccountRecord, AppSettings, ConnectionMode, ProxyPoolEntry, ProxyType,
+        ScheduledJob, format_proxy_endpoint_key,
+    };
+    use crate::scheduler::{
+        PendingAutoDelete, clear_pending_auto_deletes, enqueue_pending_auto_delete,
+        list_pending_auto_deletes_checked, remove_pending_auto_deletes,
+    };
+    use crate::storage::{Storage, build_backup_zip};
+    use crate::{HistoryClientPool, PhoneLoginManager, TaskManager};
+    use axum::Json;
+    use axum::extract::{Extension, Path, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use tokio_util::sync::CancellationToken;
+
+    let tmp = std::env::temp_dir().join(format!("tg_r244_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18244,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_r244".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg.clone(),
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let scoped = AuthPrincipal {
+        username: "op_vip".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["VIP".into()],
+    };
+
+    // 1. Canonical IPv6/IPv4 endpoint key normalization
+    let k1 = format_proxy_endpoint_key(ProxyType::Socks5, "[2001:0db8::1]", 1080, "u1");
+    let k2 = format_proxy_endpoint_key(ProxyType::Socks5, "2001:DB8:0:0::1", 1080, "u1");
+    assert_eq!(k1, "socks5://u1@[2001:db8::1]:1080");
+    assert_eq!(k1, k2);
+
+    // 2. redact_settings_for_role hides translate_api_url for non-admins and proxy_host/port for support
+    let mut s = AppSettings::default();
+    s.proxy_mode = "proxy".into();
+    s.proxy_host = "198.51.100.10".into();
+    s.proxy_port = 1080;
+    s.translate_api_url = "https://proxy.example.com/v1?api_key=leak".into();
+    let op_s = redact_settings_for_role(s.clone(), "operator");
+    assert!(op_s.translate_api_url.is_empty());
+    assert_eq!(op_s.proxy_host, "198.51.100.10");
+    let sup_s = redact_settings_for_role(s.clone(), "support");
+    assert!(sup_s.translate_api_url.is_empty());
+    assert!(sup_s.proxy_host.is_empty());
+    assert_eq!(sup_s.proxy_port, 0);
+
+    // 3. save_settings enforces strict provider, control-char, username, event-cap, HH:MM & exclusion bounds
+    let mut bad_provider = AppSettings::default();
+    bad_provider.translate_provider = "anthropic".into();
+    assert_eq!(
+        save_settings(State(state.clone()), Extension(admin.clone()), Json(bad_provider))
+            .await
+            .unwrap_err()
+            .into_response()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let mut bad_key = AppSettings::default();
+    bad_key.translate_api_key = "sk-abc\r\nX-Evil: 1".into();
+    assert_eq!(
+        save_settings(State(state.clone()), Extension(admin.clone()), Json(bad_key))
+            .await
+            .unwrap_err()
+            .into_response()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let mut bad_time = AppSettings::default();
+    bad_time.auto_backup_enabled = true;
+    bad_time.auto_backup_time = "3:5".into();
+    assert_eq!(
+        save_settings(State(state.clone()), Extension(admin.clone()), Json(bad_time))
+            .await
+            .unwrap_err()
+            .into_response()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let mut bad_events = AppSettings::default();
+    bad_events.notify_events = (0..51).map(|i| format!("ev_{i}")).collect();
+    assert_eq!(
+        save_settings(State(state.clone()), Extension(admin.clone()), Json(bad_events))
+            .await
+            .unwrap_err()
+            .into_response()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 4. Scoped operator cannot mutate global proxy_pool health via test_proxy_handler or test_proxies
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let now = now_str();
+    let px = ProxyPoolEntry {
+        id: "px-r244".into(),
+        name: "R244 Node".into(),
+        proxy_type: ProxyType::Socks5,
+        addr: "127.0.0.1".into(),
+        port: closed_port,
+        username: String::new(),
+        password: String::new(),
+        status: "untested".into(),
+        latency_ms: 0,
+        last_checked_at: String::new(),
+        last_error: String::new(),
+        note: String::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    storage.upsert_proxy_pool_entries(&[px]).unwrap();
+    let _ = test_proxy_handler(
+        State(state.clone()),
+        Extension(scoped.clone()),
+        Json(TestProxyReq {
+            mode: "proxy".into(),
+            proxy_type: ProxyType::Socks5,
+            addr: String::new(),
+            port: 0,
+            username: String::new(),
+            password: String::new(),
+            proxy_id: Some("px-r244".into()),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        storage.get_proxy_pool_entry("px-r244").unwrap().unwrap().status,
+        "untested",
+        "scoped operator must not overwrite global proxy_pool health"
+    );
+    assert_eq!(
+        test_proxies(
+            State(state.clone()),
+            Extension(scoped.clone()),
+            Json(TestProxiesReq {
+                ids: vec!["px-r244".into()],
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 5. Atomic proxy meta/note update preserves concurrent health updates and never resurrects deleted rows
+    storage
+        .update_proxy_pool_health("px-r244", "ok", 42, "")
+        .unwrap();
+    let Json(up_res) = update_proxy(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Path("px-r244".into()),
+        Json(UpdateProxyReq {
+            name: Some("R244 Renamed".into()),
+            note: Some("HK-Residential".into()),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(up_res["name"], "R244 Renamed");
+    let after_up = storage.get_proxy_pool_entry("px-r244").unwrap().unwrap();
+    assert_eq!(after_up.status, "ok");
+    assert_eq!(after_up.latency_ms, 42);
+    let Json(batch_note_res) = batch_update_proxy_note(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(BatchProxyNoteReq {
+            ids: vec!["px-r244".into(), "px-missing".into()],
+            note: "Batch-Note".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(batch_note_res["updated"], 1);
+    assert!(storage.delete_proxy_pool_entry("px-r244").unwrap());
+    assert!(
+        storage
+            .update_proxy_pool_meta("px-r244", Some("Ghost"), None, &now)
+            .unwrap()
+            .is_none()
+    );
+
+    // 6. Atomic schedule toggle preserves last_run_at/last_status and never resurrects deleted schedules
+    let job = ScheduledJob {
+        id: "sched-r244".into(),
+        name: "R244 Job".into(),
+        job_type: "login_check".into(),
+        schedule_kind: "daily".into(),
+        run_at: String::new(),
+        daily_time: "09:00".into(),
+        enabled: true,
+        payload: serde_json::json!({ "account_ids": [] }),
+        last_run_at: "2026-12-22 09:00:00".into(),
+        last_status: "已触发任务 #t1".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    storage.upsert_scheduled_job(&job).unwrap();
+    let Json(toggled) = toggle_schedule(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Path("sched-r244".into()),
+        Json(ToggleScheduleReq { enabled: false }),
+    )
+    .await
+    .unwrap();
+    assert!(!toggled.job.enabled);
+    assert_eq!(toggled.job.last_run_at, "2026-12-22 09:00:00");
+    assert_eq!(toggled.job.last_status, "已触发任务 #t1");
+    assert!(storage.delete_scheduled_job("sched-r244").unwrap());
+    assert!(
+        !storage
+            .set_scheduled_job_enabled("sched-r244", true, &now)
+            .unwrap()
+    );
+
+    // 7. Scoped plan_proxy_rebalance remaining_overloaded excludes other teams' exclusive overloaded endpoints
+    let mk_acc = |id: &str, addr: &str, tag: &str| AccountRecord {
+        id: id.into(),
+        phone: format!("+100000{id}"),
+        session_path: tmp.join(format!("{id}.session")).to_string_lossy().into(),
+        json_path: tmp.join(format!("{id}.json")).to_string_lossy().into(),
+        fingerprint: format!("fp_{id}"),
+        name: id.into(),
+        username: id.into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_checked_at: now.clone(),
+        restriction_note: String::new(),
+        restriction_until: String::new(),
+        restriction_raw: String::new(),
+        connection: AccountConnection {
+            mode: ConnectionMode::Proxy,
+            proxy_type: ProxyType::Socks5,
+            addr: addr.into(),
+            port: 1080,
+            username: String::new(),
+            password: String::new(),
+            password_required: false,
+        },
+        remark: String::new(),
+        tags: vec![tag.into()],
+        is_master: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    let other_team_overloaded: Vec<AccountRecord> = (1..=6)
+        .map(|i| mk_acc(&format!("other_{i}"), "198.51.100.20", "OTHER"))
+        .collect();
+    let empty_pool: Vec<ProxyPoolEntry> = Vec::new();
+    let (_, scoped_rem) = plan_proxy_rebalance(&other_team_overloaded, &empty_pool, 4, &scoped);
+    assert_eq!(scoped_rem, 0, "other team overloaded proxies must not leak to scoped operator");
+    let (_, admin_rem) = plan_proxy_rebalance(&other_team_overloaded, &empty_pool, 4, &admin);
+    assert_eq!(admin_rem, 1);
+
+    // 8. Backup bounded read, symlink rejection, and build_backup_zip fail-closed on missing primary DB
+    let created = create_and_prune_local_backup(&storage, &cfg, "r244-snap", 3).unwrap();
+    let bak_path = cfg.backups_dir().join(&created.filename);
+    let bak_bytes = read_regular_backup_file_bounded(&bak_path).unwrap();
+    assert!(!bak_bytes.is_empty());
+    #[cfg(unix)]
+    {
+        let sym = cfg.backups_dir().join("evil-link.zip");
+        std::os::unix::fs::symlink(&bak_path, &sym).unwrap();
+        assert!(read_regular_backup_file_bounded(&sym).is_err());
+    }
+    assert!(
+        build_backup_zip(
+            &tmp.join("missing_panel.sqlite3"),
+            &tmp.join("missing_dedup.sqlite3"),
+            &tmp.join("missing_logs.jsonl"),
+        )
+        .is_err()
+    );
+
+    // 9. Pending auto-delete error-propagating cancellation
+    enqueue_pending_auto_delete(
+        &storage,
+        PendingAutoDelete {
+            account_id: "acc-1".into(),
+            group_id: 100,
+            access_hash: Some(0),
+            group_title: "Grp".into(),
+            msg_id: 7,
+            delay_secs: 60,
+            delete_at_ts: chrono::Utc::now().timestamp() + 60,
+            retries: 0,
+        },
+    );
+    assert_eq!(list_pending_auto_deletes_checked(&storage).unwrap().len(), 1);
+    let (rm, rem) = remove_pending_auto_deletes(&storage, &[("acc-1".into(), 100, 7)]).unwrap();
+    assert_eq!((rm, rem), (1, 0));
+    assert_eq!(clear_pending_auto_deletes(&storage).unwrap(), 0);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

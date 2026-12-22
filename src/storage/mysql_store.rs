@@ -269,7 +269,7 @@ impl MysqlStore {
                 op VARCHAR(255) NOT NULL DEFAULT '',
                 state VARCHAR(64) NOT NULL DEFAULT '',
                 note LONGTEXT NOT NULL,
-                operator VARCHAR(64) NOT NULL DEFAULT '',
+                operator VARCHAR(128) NOT NULL DEFAULT '',
                 UNIQUE KEY uk_task_logs_id (id),
                 KEY idx_task_logs_time (time),
                 KEY idx_task_logs_operator_time (operator, time)
@@ -360,8 +360,8 @@ impl MysqlStore {
                 proxy_type VARCHAR(16) NOT NULL DEFAULT 'socks5',
                 addr VARCHAR(255) NOT NULL,
                 port INT NOT NULL,
-                username VARCHAR(191) NOT NULL DEFAULT '',
-                password VARCHAR(255) NOT NULL DEFAULT '',
+                username VARCHAR(512) NOT NULL DEFAULT '',
+                password VARCHAR(512) NOT NULL DEFAULT '',
                 status VARCHAR(32) NOT NULL DEFAULT 'untested',
                 latency_ms BIGINT NOT NULL DEFAULT 0,
                 last_checked_at VARCHAR(32) NOT NULL DEFAULT '',
@@ -485,6 +485,16 @@ impl MysqlStore {
         );
         let _ = conn.query_drop(
             "ALTER TABLE api_keys MODIFY COLUMN allowed_tags_json LONGTEXT NULL",
+        );
+        // 同步放宽旧库 proxy_pool 鉴权凭据至 VARCHAR(512)（对齐 validate_proxy 512 字节上限）及 task_logs.operator 至 VARCHAR(128)
+        let _ = conn.query_drop(
+            "ALTER TABLE proxy_pool MODIFY COLUMN username VARCHAR(512) NOT NULL DEFAULT ''",
+        );
+        let _ = conn.query_drop(
+            "ALTER TABLE proxy_pool MODIFY COLUMN password VARCHAR(512) NOT NULL DEFAULT ''",
+        );
+        let _ = conn.query_drop(
+            "ALTER TABLE task_logs MODIFY COLUMN operator VARCHAR(128) NOT NULL DEFAULT ''",
         );
         Ok(())
     }
@@ -824,6 +834,29 @@ impl MysqlStore {
         let mut conn = self.conn()?;
         conn.exec_drop("DELETE FROM scheduled_jobs WHERE id = ?", (id,))?;
         Ok(conn.affected_rows() > 0)
+    }
+
+    /// 原子仅切换定时计划启停状态，避免全行覆盖回滚调度器并发写入的 `last_run_at`/`last_status` 或复活已删除计划。
+    pub fn set_scheduled_job_enabled(
+        &self,
+        id: &str,
+        enabled: bool,
+        updated_at: &str,
+    ) -> AppResult<bool> {
+        let mut conn = self.conn()?;
+        let en = if enabled { 1i64 } else { 0i64 };
+        let safe_updated = truncate_chars(updated_at, 32);
+        conn.exec_drop(
+            "UPDATE scheduled_jobs SET enabled = ?, updated_at = ? WHERE id = ?",
+            (en, &safe_updated, id),
+        )?;
+        if conn.affected_rows() > 0 {
+            return Ok(true);
+        }
+        // MySQL 未启用 CLIENT_FOUND_ROWS 时同秒幂等切换返回 0，需再查行确认记录是否存在
+        let exists: Option<i64> =
+            conn.exec_first("SELECT 1 FROM scheduled_jobs WHERE id = ? LIMIT 1", (id,))?;
+        Ok(exists.is_some())
     }
 
     pub fn mark_scheduled_job_ran(
@@ -2764,8 +2797,8 @@ impl MysqlStore {
                 let safe_name = truncate_chars(&e.name, 128);
                 let safe_pt = e.proxy_type.as_str().to_string();
                 let safe_addr = truncate_chars(&e.addr, 255);
-                let safe_user = truncate_chars(&e.username, 191);
-                let safe_pass = truncate_chars(&e.password, 255);
+                let safe_user = truncate_chars(&e.username, 512);
+                let safe_pass = truncate_chars(&e.password, 512);
                 let safe_status = truncate_chars(&e.status, 32);
                 let safe_checked = truncate_chars(&e.last_checked_at, 32);
                 let safe_err = truncate_chars(&e.last_error, 255);
@@ -2829,6 +2862,80 @@ impl MysqlStore {
         Ok(())
     }
 
+    /// 原子定向更新代理节点名称/备注，绝不覆写并发测速写入的健康字段，也绝不复活已被删除的节点。
+    pub fn update_proxy_pool_meta(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        note: Option<&str>,
+        updated_at: &str,
+    ) -> AppResult<Option<ProxyPoolEntry>> {
+        let mut conn = self.conn()?;
+        let safe_updated = truncate_chars(updated_at, 32);
+        match (name, note) {
+            (Some(n), Some(nt)) => {
+                let safe_name = truncate_chars(n, 128);
+                let safe_note = truncate_chars(nt, 255);
+                conn.exec_drop(
+                    "UPDATE proxy_pool SET name = ?, note = ?, updated_at = ? WHERE id = ?",
+                    (&safe_name, &safe_note, &safe_updated, id),
+                )?;
+            }
+            (Some(n), None) => {
+                let safe_name = truncate_chars(n, 128);
+                conn.exec_drop(
+                    "UPDATE proxy_pool SET name = ?, updated_at = ? WHERE id = ?",
+                    (&safe_name, &safe_updated, id),
+                )?;
+            }
+            (None, Some(nt)) => {
+                let safe_note = truncate_chars(nt, 255);
+                conn.exec_drop(
+                    "UPDATE proxy_pool SET note = ?, updated_at = ? WHERE id = ?",
+                    (&safe_note, &safe_updated, id),
+                )?;
+            }
+            (None, None) => return Ok(None),
+        }
+        // MySQL 未启用 CLIENT_FOUND_ROWS 时同秒相同内容写回 affected_rows 为 0，直接查行返回真实存在性
+        drop(conn);
+        self.get_proxy_pool_entry(id)
+    }
+
+    /// 事务化批量仅更新代理节点备注与 `updated_at`，不影响并发测速状态与延迟。
+    pub fn batch_update_proxy_pool_note(
+        &self,
+        ids: &[String],
+        note: &str,
+        updated_at: &str,
+    ) -> AppResult<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn()?;
+        let safe_note = truncate_chars(note, 255);
+        let safe_updated = truncate_chars(updated_at, 32);
+        let mut updated = 0usize;
+        for chunk in ids.chunks(500) {
+            let mut tx = conn.start_transaction(TxOpts::default())?;
+            let stmt = tx.prep("UPDATE proxy_pool SET note = ?, updated_at = ? WHERE id = ?")?;
+            let exists_stmt = tx.prep("SELECT 1 FROM proxy_pool WHERE id = ? LIMIT 1")?;
+            for id in chunk {
+                tx.exec_drop(&stmt, (&safe_note, &safe_updated, id))?;
+                if tx.affected_rows() > 0 {
+                    updated += 1;
+                } else {
+                    let exists: Option<i64> = tx.exec_first(&exists_stmt, (id,))?;
+                    if exists.is_some() {
+                        updated += 1;
+                    }
+                }
+            }
+            tx.commit()?;
+        }
+        Ok(updated)
+    }
+
     pub fn delete_proxy_pool_entry(&self, id: &str) -> AppResult<bool> {
         let mut conn = self.conn()?;
         conn.exec_drop("DELETE FROM proxy_pool WHERE id = ?", (id,))?;
@@ -2856,7 +2963,7 @@ impl MysqlStore {
             op: truncate_chars(op, 255),
             state: truncate_chars(state, 64),
             note: note.to_string(),
-            operator: truncate_chars(operator, 64),
+            operator: truncate_chars(operator, 128),
         };
         let mut conn = self.conn()?;
         conn.exec_drop(

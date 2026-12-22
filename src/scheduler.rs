@@ -404,36 +404,39 @@ pub fn pending_auto_delete_count(storage: &Storage) -> usize {
         .unwrap_or(0)
 }
 
-/// 原子读取当前持久化待自毁队列全部条目（按计划撤回时间升序排列）。
-pub fn list_pending_auto_deletes(storage: &Storage) -> Vec<PendingAutoDelete> {
+/// 原子读取当前持久化待自毁队列全部条目（按计划撤回时间升序排列），透传底层存储读取错误。
+pub fn list_pending_auto_deletes_checked(storage: &Storage) -> crate::error::AppResult<Vec<PendingAutoDelete>> {
     let lock = pending_auto_delete_lock();
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let mut list: Vec<PendingAutoDelete> = storage
-        .get_meta_value(PENDING_AUTO_DELETES_META_KEY)
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
+    let mut list: Vec<PendingAutoDelete> = match storage.get_meta_value(PENDING_AUTO_DELETES_META_KEY)? {
+        Some(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw).unwrap_or_default(),
+        _ => Vec::new(),
+    };
     list.sort_by_key(|x| x.delete_at_ts);
-    list
+    Ok(list)
 }
 
-/// 原子取消指定 `(account_id, group_id, msg_id)` 条目的定时自毁计划，返回 `(移除条数, 剩余条数)`。
+/// 原子读取当前持久化待自毁队列全部条目（按计划撤回时间升序排列）。
+#[cfg(test)]
+pub fn list_pending_auto_deletes(storage: &Storage) -> Vec<PendingAutoDelete> {
+    list_pending_auto_deletes_checked(storage).unwrap_or_default()
+}
+
+/// 原子取消指定 `(account_id, group_id, msg_id)` 条目的定时自毁计划，返回 `(移除条数, 剩余条数)`；
+/// 透传数据库读写错误，避免写入失败时仍误报取消成功导致消息被意外撤回。
 /// 传入空切片时安全返回 `(0, 当前总数)`，绝不误清空队列。
 pub fn remove_pending_auto_deletes(
     storage: &Storage,
     keys: &[(String, i64, i32)],
-) -> (usize, usize) {
+) -> crate::error::AppResult<(usize, usize)> {
     let lock = pending_auto_delete_lock();
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let mut list: Vec<PendingAutoDelete> = storage
-        .get_meta_value(PENDING_AUTO_DELETES_META_KEY)
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
+    let mut list: Vec<PendingAutoDelete> = match storage.get_meta_value(PENDING_AUTO_DELETES_META_KEY)? {
+        Some(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw).unwrap_or_default(),
+        _ => Vec::new(),
+    };
     if keys.is_empty() || list.is_empty() {
-        return (0, list.len());
+        return Ok((0, list.len()));
     }
     let key_set: HashSet<(&str, i64, i32)> = keys
         .iter()
@@ -443,28 +446,26 @@ pub fn remove_pending_auto_deletes(
     list.retain(|x| !key_set.contains(&(x.account_id.as_str(), x.group_id, x.msg_id)));
     let removed = orig.saturating_sub(list.len());
     if removed > 0 {
-        if let Ok(raw) = serde_json::to_string(&list) {
-            let _ = storage.set_meta_value(PENDING_AUTO_DELETES_META_KEY, &raw);
-        }
+        let raw = serde_json::to_string(&list)
+            .map_err(|e| crate::error::AppError::internal(format!("序列化待自毁队列失败: {e}")))?;
+        storage.set_meta_value(PENDING_AUTO_DELETES_META_KEY, &raw)?;
     }
-    (removed, list.len())
+    Ok((removed, list.len()))
 }
 
-/// 原子清空全部持久化待自毁队列（已发出消息将保留在群内不再自动撤回），返回实际取消条数。
-pub fn clear_pending_auto_deletes(storage: &Storage) -> usize {
+/// 原子清空全部持久化待自毁队列（已发出消息将保留在群内不再自动撤回），返回实际取消条数并透传底层存储错误。
+pub fn clear_pending_auto_deletes(storage: &Storage) -> crate::error::AppResult<usize> {
     let lock = pending_auto_delete_lock();
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let list: Vec<PendingAutoDelete> = storage
-        .get_meta_value(PENDING_AUTO_DELETES_META_KEY)
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
+    let list: Vec<PendingAutoDelete> = match storage.get_meta_value(PENDING_AUTO_DELETES_META_KEY)? {
+        Some(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw).unwrap_or_default(),
+        _ => Vec::new(),
+    };
     let removed = list.len();
     if removed > 0 {
-        let _ = storage.set_meta_value(PENDING_AUTO_DELETES_META_KEY, "[]");
+        storage.set_meta_value(PENDING_AUTO_DELETES_META_KEY, "[]")?;
     }
-    removed
+    Ok(removed)
 }
 
 /// RAII 并发重入原子标志守卫：离开作用域（含取消或异常 panic）时自动复位为 `false`。

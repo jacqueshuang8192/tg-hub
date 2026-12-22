@@ -698,20 +698,27 @@ async fn probe_http_connect(cfg: &ProxyConfig) -> Result<(), String> {
         }
     }
     let header_str = String::from_utf8_lossy(&resp_buf);
-    let status_line = header_str.lines().next().unwrap_or("").trim();
-    if header_complete && is_http_connect_ok_status(status_line) {
+    let raw_status_line = header_str.lines().next().unwrap_or("").trim();
+    if header_complete && is_http_connect_ok_status(raw_status_line) {
         return Ok(());
     }
-    if status_line.split_whitespace().nth(1) == Some("407") {
+    if raw_status_line.split_whitespace().nth(1) == Some("407") {
         return Err("HTTP 代理需要鉴权或用户名/密码错误（407 Proxy Authentication Required）".into());
     }
-    if status_line.is_empty() {
+    let safe_status_line: String = raw_status_line
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(160)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if safe_status_line.is_empty() {
         return Err("HTTP 代理未返回有效状态行（请确认该端口是否为 SOCKS5 协议）".into());
     }
     if !header_complete {
-        return Err(format!("HTTP 代理响应头未完整结束或超过 4 KiB：{status_line}"));
+        return Err(format!("HTTP 代理响应头未完整结束或超过 4 KiB：{safe_status_line}"));
     }
-    Err(format!("HTTP 代理 CONNECT 被拒绝：{status_line}"))
+    Err(format!("HTTP 代理 CONNECT 被拒绝：{safe_status_line}"))
 }
 
 // ---------- Batch Proxy Pool Parser ----------

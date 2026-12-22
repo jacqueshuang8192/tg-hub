@@ -1266,7 +1266,18 @@ pub fn format_proxy_endpoint_key(
     port: u16,
     username: &str,
 ) -> String {
-    let host = addr.trim().to_ascii_lowercase();
+    let raw = addr.trim();
+    let unwrapped = raw
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw);
+    let host = if let Ok(v6) = unwrapped.parse::<std::net::Ipv6Addr>() {
+        format!("[{v6}]")
+    } else if let Ok(v4) = unwrapped.parse::<std::net::Ipv4Addr>() {
+        v4.to_string()
+    } else {
+        unwrapped.to_ascii_lowercase()
+    };
     let user = username.trim();
     if user.is_empty() {
         format!("{}://{}:{}", proxy_type.as_str(), host, port)

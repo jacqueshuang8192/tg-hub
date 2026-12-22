@@ -18,7 +18,9 @@ use crate::telegram::proxy::{
     ProxyTestResult, global_proxy_from_settings, test_direct_connectivity, test_proxy_connectivity,
 };
 
-/// 按角色对全局设置做脱敏：非 `admin` 角色仅读取业务默认参数，屏蔽全局代理密码、Webhook 地址与告警 Bot Token。
+/// 按角色对全局设置做脱敏：
+/// - 非 `admin` 角色屏蔽全局代理账密、Webhook/翻译上游地址、告警 Bot Token 与 API Key；
+/// - `support` 客服角色额外屏蔽全局代理主机与端口，与账号代理脱敏保持一致。
 pub fn redact_settings_for_role(mut settings: AppSettings, role: &str) -> AppSettings {
     if role != "admin" {
         settings.proxy_user.clear();
@@ -26,11 +28,38 @@ pub fn redact_settings_for_role(mut settings: AppSettings, role: &str) -> AppSet
         settings.notify_webhook_url.clear();
         settings.notify_tg_bot_token.clear();
         settings.notify_tg_chat_id.clear();
+        settings.translate_api_url.clear();
         settings.translate_api_key.clear();
         settings.event_webhook_url.clear();
         settings.event_webhook_secret.clear();
+        if role == "support" {
+            settings.proxy_host.clear();
+            settings.proxy_port = 0;
+        }
     }
     settings
+}
+
+fn parse_strict_hhmm(raw: &str, err_msg: &str) -> AppResult<String> {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    if bytes.len() != 5
+        || !bytes[0].is_ascii_digit()
+        || !bytes[1].is_ascii_digit()
+        || bytes[2] != b':'
+        || !bytes[3].is_ascii_digit()
+        || !bytes[4].is_ascii_digit()
+    {
+        return Err(AppError::bad_request(err_msg));
+    }
+    let t = chrono::NaiveTime::parse_from_str(s, "%H:%M")
+        .map_err(|_| AppError::bad_request(err_msg))?;
+    Ok(t.format("%H:%M").to_string())
+}
+
+fn webhook_replay_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 /// 读取全局设置（非超级管理员自动脱敏敏感代理账密与告警密钥）。
@@ -73,14 +102,85 @@ pub async fn save_settings(
     settings.notify_webhook_url = settings.notify_webhook_url.trim().to_string();
     settings.notify_tg_bot_token = settings.notify_tg_bot_token.trim().to_string();
     settings.notify_tg_chat_id = settings.notify_tg_chat_id.trim().to_string();
-    settings.translate_provider = settings.translate_provider.trim().to_string();
+    if settings.notify_tg_chat_id.chars().any(|c| c.is_control())
+        || settings.notify_tg_chat_id.chars().count() > 64
+    {
+        return Err(AppError::bad_request(
+            "Telegram 告警 Chat ID 不能包含控制字符且长度不超过 64 字符",
+        ));
+    }
+    settings.translate_provider = match settings.translate_provider.trim().to_ascii_lowercase().as_str() {
+        "" | "openai" => "openai".to_string(),
+        "deepl" => "deepl".to_string(),
+        _ => return Err(AppError::bad_request("AI / 翻译引擎类型仅支持 openai 或 deepl")),
+    };
     settings.translate_api_url = settings.translate_api_url.trim().to_string();
+    settings.translate_api_key = settings.translate_api_key.trim().to_string();
+    if settings.translate_api_key.chars().any(|c| c.is_control())
+        || settings.translate_api_key.len() > 512
+    {
+        return Err(AppError::bad_request(
+            "AI / 翻译 API Key 不能包含换行或控制字符，且长度不超过 512 字节",
+        ));
+    }
     settings.translate_model = settings.translate_model.trim().to_string();
+    if settings.translate_model.chars().any(|c| c.is_control())
+        || settings.translate_model.chars().count() > 128
+    {
+        return Err(AppError::bad_request(
+            "AI / 翻译模型名不能包含控制字符且长度不超过 128 字符",
+        ));
+    }
+    settings.translate_default_target = settings.translate_default_target.trim().to_string();
+    if settings.translate_default_target.chars().any(|c| c.is_control())
+        || settings.translate_default_target.chars().count() > 32
+    {
+        return Err(AppError::bad_request(
+            "默认翻译目标语种标识不能包含控制字符且长度不超过 32 字符",
+        ));
+    }
+    settings.username_suffix = match settings.username_suffix.trim().to_ascii_lowercase().as_str() {
+        "" | "digits" => "digits".to_string(),
+        "alnum" => "alnum".to_string(),
+        _ => return Err(AppError::bad_request("随机用户名后缀类型仅支持 digits 或 alnum")),
+    };
+    if !(4..=32).contains(&settings.username_length) {
+        return Err(AppError::bad_request("默认随机用户名长度需在 4–32 字符之间"));
+    }
     settings.event_webhook_url = settings.event_webhook_url.trim().to_string();
+    if settings.event_webhook_secret.chars().any(|c| c.is_control())
+        || settings.event_webhook_secret.len() > 512
+    {
+        return Err(AppError::bad_request(
+            "Webhook 签名密钥不能包含控制字符且长度不超过 512 字节",
+        ));
+    }
+    if settings.notify_events.len() > 50 || settings.event_webhook_events.len() > 50 {
+        return Err(AppError::bad_request("订阅事件类型数量不能超过 50 项"));
+    }
+    for ev in &mut settings.notify_events {
+        *ev = ev.trim().to_string();
+        if ev.chars().any(|c| c.is_control()) || ev.chars().count() > 64 {
+            return Err(AppError::bad_request("告警事件标识不能包含控制字符且长度不超过 64 字符"));
+        }
+    }
+    for ev in &mut settings.event_webhook_events {
+        *ev = ev.trim().to_string();
+        if ev.chars().any(|c| c.is_control()) || ev.chars().count() > 64 {
+            return Err(AppError::bad_request("Webhook 事件标识不能包含控制字符且长度不超过 64 字符"));
+        }
+    }
     settings.auto_backup_time = settings.auto_backup_time.trim().to_string();
     settings.daily_digest_time = settings.daily_digest_time.trim().to_string();
     if settings.archive_exclusions.len() > 2_000 {
         return Err(AppError::bad_request("静音归档白名单最多保留 2000 条记录"));
+    }
+    if settings
+        .archive_exclusions
+        .iter()
+        .any(|s| s.chars().count() > 128)
+    {
+        return Err(AppError::bad_request("静音归档白名单单条长度不能超过 128 字符"));
     }
 
     // 保存前统一校验全局代理、Webhook SSRF 安全、Telegram Bot Token 格式及各任务默认参数边界
@@ -93,18 +193,20 @@ pub async fn save_settings(
     if !settings.event_webhook_url.trim().is_empty() {
         validate_webhook_url(&settings.event_webhook_url)?;
     }
-    if settings.auto_backup_enabled
-        && chrono::NaiveTime::parse_from_str(settings.auto_backup_time.trim(), "%H:%M").is_err()
-    {
-        return Err(AppError::bad_request("每日自动备份时间格式无效，请使用 HH:MM"));
+    if settings.auto_backup_enabled {
+        settings.auto_backup_time = parse_strict_hhmm(
+            &settings.auto_backup_time,
+            "每日自动备份时间格式无效，请使用 HH:MM",
+        )?;
     }
     if settings.auto_backup_keep == 0 || settings.auto_backup_keep > 30 {
         return Err(AppError::bad_request("本地滚动备份保留份数需在 1–30 份之间"));
     }
-    if settings.daily_digest_enabled
-        && chrono::NaiveTime::parse_from_str(settings.daily_digest_time.trim(), "%H:%M").is_err()
-    {
-        return Err(AppError::bad_request("每日运营战报推送时间格式无效，请使用 HH:MM"));
+    if settings.daily_digest_enabled {
+        settings.daily_digest_time = parse_strict_hhmm(
+            &settings.daily_digest_time,
+            "每日运营战报推送时间格式无效，请使用 HH:MM",
+        )?;
     }
     if settings.global_daily_direct_limit > 100_000
         || settings.global_daily_broadcast_limit > 100_000
@@ -196,6 +298,7 @@ pub struct TestProxyReq {
 
 pub async fn test_proxy_handler(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<TestProxyReq>,
 ) -> AppResult<Json<ProxyTestResult>> {
     match req.mode.as_str() {
@@ -236,16 +339,19 @@ pub async fn test_proxy_handler(
                 }
             };
             let res = test_proxy_connectivity(&cfg).await;
-            if let Some(pid) = pool_id.as_deref() {
-                let status = if res.ok { "ok" } else { "failed" };
-                let err = if res.ok {
-                    String::new()
-                } else {
-                    res.message.clone()
-                };
-                let _ = state
-                    .storage
-                    .update_proxy_pool_health(pid, status, res.latency_ms, &err);
+            // 标签隔离主体仅执行只读连通性测速，禁止篡改全局共享代理池健康状态
+            if !principal.is_account_scoped() {
+                if let Some(pid) = pool_id.as_deref() {
+                    let status = if res.ok { "ok" } else { "failed" };
+                    let err = if res.ok {
+                        String::new()
+                    } else {
+                        res.message.clone()
+                    };
+                    let _ = state
+                        .storage
+                        .update_proxy_pool_health(pid, status, res.latency_ms, &err);
+                }
             }
             Ok(Json(res))
         }
@@ -417,6 +523,10 @@ pub async fn replay_failed_event_webhook_logs(
         ));
     }
     validate_webhook_url(url)?;
+
+    let _replay_guard = webhook_replay_lock().try_lock().map_err(|_| {
+        AppError::conflict("已有 Webhook 批量重放任务正在执行，请等待完成后再试")
+    })?;
 
     let snapshot = crate::notify::list_webhook_deliveries();
     let candidates =
@@ -691,6 +801,9 @@ pub async fn migrate_from_sqlite_handler(
     let admin_username = state.config.admin_username.clone();
 
     let report = tokio::task::spawn_blocking(move || {
+        let _guard = crate::api::system::logs_backup::backup_io_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         storage.migrate_from_sqlite_for_admin_with_uploads(
             &db_path,
             &dedup_path,
@@ -701,6 +814,13 @@ pub async fn migrate_from_sqlite_handler(
     })
     .await
     .map_err(|e| AppError::internal(format!("SQLite 迁移线程异常: {e}")))??;
+
+    // 迁移会批量覆盖账号连接与全局设置，安全逐出聊天连接池全部旧会话避免残留失效代理或旧凭据
+    if let Ok(accounts) = state.storage.list_accounts() {
+        for acc in accounts {
+            let _ = state.history_pool.evict(&acc.id).await;
+        }
+    }
 
     let msg = format!(
         "迁移完成：账号 {} 条、群缓存 {} 条、群资产标注 {} 条、模板 {} 条、目标组 {} 条、搬运预设 {} 条、定时任务 {} 条、自动回复规则 {} 条、知识库 {} 条、API Key {} 个、团队子账号 {} 个、任务 {} 条（明细 {} 条）、防重记录 {} 条、线索池 {} 条、会话备注 {} 条、代理池 {} 条、待自毁队列 {} 条、日志 {} 条",

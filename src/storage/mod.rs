@@ -897,6 +897,18 @@ impl Storage {
         }
     }
 
+    pub fn set_scheduled_job_enabled(
+        &self,
+        id: &str,
+        enabled: bool,
+        updated_at: &str,
+    ) -> AppResult<bool> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.set_scheduled_job_enabled(id, enabled, updated_at),
+            DbBackend::Mysql(m) => m.set_scheduled_job_enabled(id, enabled, updated_at),
+        }
+    }
+
     pub fn mark_scheduled_job_ran(
         &self,
         id: &str,
@@ -2979,6 +2991,31 @@ impl Storage {
         }
     }
 
+    pub fn update_proxy_pool_meta(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        note: Option<&str>,
+        updated_at: &str,
+    ) -> AppResult<Option<ProxyPoolEntry>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.update_proxy_pool_meta(id, name, note, updated_at),
+            DbBackend::Mysql(m) => m.update_proxy_pool_meta(id, name, note, updated_at),
+        }
+    }
+
+    pub fn batch_update_proxy_pool_note(
+        &self,
+        ids: &[String],
+        note: &str,
+        updated_at: &str,
+    ) -> AppResult<usize> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.batch_update_proxy_pool_note(ids, note, updated_at),
+            DbBackend::Mysql(m) => m.batch_update_proxy_pool_note(ids, note, updated_at),
+        }
+    }
+
     pub fn delete_proxy_pool_entry(&self, id: &str) -> AppResult<bool> {
         match &self.backend {
             DbBackend::Sqlite(s) => s.delete_proxy_pool_entry(id),
@@ -4382,18 +4419,31 @@ pub fn build_backup_zip(
         let mut zip_writer = zip::ZipWriter::new(&mut cursor);
         let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
-        let files: [(&str, &Path); 3] = [
-            ("panel.sqlite3", db_path),
-            ("detection_sent.sqlite3", dedup_db_path),
-            ("tasks.jsonl", logs_path),
+        let files: [(&str, &Path, bool); 3] = [
+            ("panel.sqlite3", db_path, true),
+            ("detection_sent.sqlite3", dedup_db_path, false),
+            ("tasks.jsonl", logs_path, false),
         ];
-        for (name, path) in files {
-            if let Ok(bytes) = std::fs::read(path) {
-                zip_writer
-                    .start_file(name, opts)
-                    .map_err(|e| AppError::internal(format!("打包备份失败: {e}")))?;
-                zip_writer.write_all(&bytes)?;
+        let mut archived = 0usize;
+        for (name, path, required) in files {
+            match std::fs::read(path) {
+                Ok(bytes) => {
+                    zip_writer
+                        .start_file(name, opts)
+                        .map_err(|e| AppError::internal(format!("打包备份失败: {e}")))?;
+                    zip_writer.write_all(&bytes)?;
+                    archived += 1;
+                }
+                Err(e) if !required && e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(AppError::internal(format!(
+                        "读取备份源文件 {name} 失败: {e}"
+                    )));
+                }
             }
+        }
+        if archived == 0 {
+            return Err(AppError::internal("未找到任何可打包的备份源数据库文件"));
         }
         zip_writer
             .finish()

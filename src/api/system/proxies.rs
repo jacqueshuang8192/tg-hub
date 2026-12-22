@@ -106,13 +106,18 @@ pub async fn list_proxies(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let proxies = state.storage.list_proxy_pool()?;
-    let accounts: Vec<crate::models::AccountRecord> = state
-        .storage
-        .list_accounts()?
-        .into_iter()
-        .filter(|a| principal.allows_account(a))
-        .collect();
+    let storage = state.storage.clone();
+    let (proxies, accounts) = tokio::task::spawn_blocking(move || -> AppResult<_> {
+        let proxies = storage.list_proxy_pool()?;
+        let accounts: Vec<crate::models::AccountRecord> = storage
+            .list_accounts()?
+            .into_iter()
+            .filter(|a| principal.allows_account(a))
+            .collect();
+        Ok((proxies, accounts))
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("读取代理资产池线程异常: {e}")))??;
     let bound_counts = compute_proxy_bound_counts(&accounts);
 
     let mut ok_count = 0usize;
@@ -341,24 +346,32 @@ pub async fn update_proxy(
     if req.name.is_none() && req.note.is_none() {
         return Err(AppError::bad_request("请提供要更新的名称或备注"));
     }
-    if let Some(ref raw_name) = req.name {
-        if raw_name.trim().is_empty() {
-            return Err(AppError::bad_request("代理节点名称不能为空"));
+    let clean_name: Option<String> = match req.name {
+        Some(raw_name) => {
+            let trimmed = raw_name.trim();
+            if trimmed.is_empty() {
+                return Err(AppError::bad_request("代理节点名称不能为空"));
+            }
+            Some(trimmed.chars().take(80).collect())
         }
-    }
-    let mut entry = state
-        .storage
-        .get_proxy_pool_entry(&id)?
-        .ok_or_else(|| AppError::not_found("代理节点不存在"))?;
-    if let Some(name) = req.name {
-        let clean: String = name.trim().chars().take(80).collect();
-        entry.name = clean;
-    }
-    if let Some(note) = req.note {
-        entry.note = note.trim().chars().take(160).collect();
-    }
-    entry.updated_at = now_str();
-    state.storage.upsert_proxy_pool_entries(std::slice::from_ref(&entry))?;
+        None => None,
+    };
+    let clean_note: Option<String> = req.note.map(|n| n.trim().chars().take(160).collect());
+    let storage = state.storage.clone();
+    let id_for_blocking = id.clone();
+    let entry = tokio::task::spawn_blocking(move || -> AppResult<ProxyPoolEntry> {
+        let now = now_str();
+        storage
+            .update_proxy_pool_meta(
+                &id_for_blocking,
+                clean_name.as_deref(),
+                clean_note.as_deref(),
+                &now,
+            )?
+            .ok_or_else(|| AppError::not_found("代理节点不存在"))
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("更新代理节点备注线程异常: {e}")))??;
     state.tasks.append_audit_log(
         "-",
         "更新代理节点备注",
@@ -385,14 +398,20 @@ pub async fn delete_proxy(
             "账号标签隔离模式下无权删除全局共享代理池节点",
         ));
     }
-    let existing = state.storage.get_proxy_pool_entry(&id)?;
-    let removed = state.storage.delete_proxy_pool_entry(&id)?;
-    if !removed {
-        return Err(AppError::not_found("代理节点不存在"));
-    }
-    let label = existing
-        .map(|p| p.endpoint_key())
-        .unwrap_or_else(|| id.clone());
+    let storage = state.storage.clone();
+    let id_for_blocking = id.clone();
+    let label = tokio::task::spawn_blocking(move || -> AppResult<String> {
+        let existing = storage.get_proxy_pool_entry(&id_for_blocking)?;
+        let removed = storage.delete_proxy_pool_entry(&id_for_blocking)?;
+        if !removed {
+            return Err(AppError::not_found("代理节点不存在"));
+        }
+        Ok(existing
+            .map(|p| p.endpoint_key())
+            .unwrap_or(id_for_blocking))
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("删除代理节点线程异常: {e}")))??;
     state.tasks.append_audit_log(
         "-",
         "删除代理节点",
@@ -436,23 +455,10 @@ pub async fn batch_update_proxy_note(
     let note_clean: String = req.note.trim().chars().take(160).collect();
     let storage = state.storage.clone();
     let note_for_blocking = note_clean.clone();
+    let ids_vec: Vec<String> = id_set.into_iter().collect();
     let updated = tokio::task::spawn_blocking(move || -> AppResult<usize> {
-        let pool = storage.list_proxy_pool()?;
         let now = now_str();
-        let mut to_upsert = Vec::new();
-        for mut p in pool {
-            if !id_set.contains(&p.id) {
-                continue;
-            }
-            p.note = note_for_blocking.clone();
-            p.updated_at = now.clone();
-            to_upsert.push(p);
-        }
-        let cnt = to_upsert.len();
-        if !to_upsert.is_empty() {
-            storage.upsert_proxy_pool_entries(&to_upsert)?;
-        }
-        Ok(cnt)
+        storage.batch_update_proxy_pool_note(&ids_vec, &note_for_blocking, &now)
     })
     .await
     .map_err(|e| AppError::internal(format!("批量更新代理备注线程异常: {e}")))??;
@@ -566,12 +572,17 @@ pub struct TestProxiesReq {
     pub ids: Vec<String>,
 }
 
-/// 并发测试代理资产库连通性与延迟，并将结果持久化写回 `proxy_pool` 且记录操作人审计日志。
+/// 并发测试代理资产库连通性与延迟，并将结果持久化写回 `proxy_pool` 且记录操作人审计日志（标签隔离主体禁止改写全局代理池状态）。
 pub async fn test_proxies(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<TestProxiesReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if principal.is_account_scoped() {
+        return Err(AppError::forbidden(
+            "账号标签隔离模式下无权批量测速并改写全局共享代理池健康状态",
+        ));
+    }
     if req.ids.len() > 2_000 {
         return Err(AppError::bad_request("单次最多批量测速 2000 条代理节点"));
     }
@@ -584,18 +595,29 @@ pub async fn test_proxies(
     if !req.ids.is_empty() && id_filter.is_empty() {
         return Err(AppError::bad_request("请提供有效的代理节点 ID"));
     }
-    let all = state.storage.list_proxy_pool()?;
-    let targets: Vec<ProxyPoolEntry> = if id_filter.is_empty() {
-        all
-    } else {
-        all.into_iter().filter(|p| id_filter.contains(&p.id)).collect()
-    };
+    let storage = state.storage.clone();
+    let filter_empty = id_filter.is_empty();
+    let targets = tokio::task::spawn_blocking(move || -> AppResult<Vec<ProxyPoolEntry>> {
+        let all = storage.list_proxy_pool()?;
+        Ok(if id_filter.is_empty() {
+            all
+        } else {
+            all.into_iter().filter(|p| id_filter.contains(&p.id)).collect()
+        })
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("读取待测速代理池线程异常: {e}")))??;
     if targets.is_empty() {
-        return Err(AppError::bad_request(if id_filter.is_empty() {
+        return Err(AppError::bad_request(if filter_empty {
             "代理池为空，请先导入代理节点"
         } else {
             "未找到匹配的代理节点，请刷新后重试"
         }));
+    }
+    if targets.len() > 2_000 {
+        return Err(AppError::bad_request(
+            "代理池节点超过 2000 条上限，请分批勾选执行批量测速",
+        ));
     }
 
     struct AbortHandlesOnDrop(Vec<tokio::task::JoinHandle<Option<serde_json::Value>>>);
@@ -1072,8 +1094,36 @@ pub(crate) fn plan_proxy_rebalance(
     } else {
         ok_only
     };
+    let count_remaining = |counts: &HashMap<String, usize>,
+                           planned: &[(crate::models::AccountRecord, String, String)]|
+     -> usize {
+        if !principal.is_account_scoped() {
+            return counts.values().filter(|&&c| c > cap).count();
+        }
+        // 标签隔离模式下仅统计仍包含受权账号的过载节点，避免泄露其他团队专属节点的负载元数据
+        let moved_ep_by_id: HashMap<&str, &str> = planned
+            .iter()
+            .map(|(a, _, to_ep)| (a.id.as_str(), to_ep.as_str()))
+            .collect();
+        let mut scoped_eps: HashSet<String> = HashSet::new();
+        for acc in accounts {
+            if !principal.allows_account(acc) {
+                continue;
+            }
+            if let Some(&to_ep) = moved_ep_by_id.get(acc.id.as_str()) {
+                scoped_eps.insert(to_ep.to_string());
+            } else if let Some(ep) = account_proxy_endpoint_key(&acc.connection) {
+                scoped_eps.insert(ep);
+            }
+        }
+        scoped_eps
+            .into_iter()
+            .filter(|ep| counts.get(ep).copied().unwrap_or(0) > cap)
+            .count()
+    };
+
     if healthy.is_empty() {
-        let remaining = bound_counts.values().filter(|&&c| c > cap).count();
+        let remaining = count_remaining(&bound_counts, &[]);
         return (Vec::new(), remaining);
     }
 
@@ -1116,7 +1166,7 @@ pub(crate) fn plan_proxy_rebalance(
                 .collect();
             let Some(chosen) = pick_least_loaded_proxy(&eligible_targets, &bound_counts) else {
                 // 池内所有健康节点均已达到 cap 上限，立即停止防止制造新过载
-                let remaining = bound_counts.values().filter(|&&c| c > cap).count();
+                let remaining = count_remaining(&bound_counts, &moves);
                 return (moves, remaining);
             };
             let new_ep = chosen.endpoint_key();
@@ -1140,7 +1190,7 @@ pub(crate) fn plan_proxy_rebalance(
         }
     }
 
-    let remaining = bound_counts.values().filter(|&&c| c > cap).count();
+    let remaining = count_remaining(&bound_counts, &moves);
     (moves, remaining)
 }
 

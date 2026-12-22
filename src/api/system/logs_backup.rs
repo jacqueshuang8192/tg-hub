@@ -83,25 +83,25 @@ pub(crate) fn validate_log_filter(q: &LogsQuery) -> AppResult<LogFilter> {
     })
 }
 
-/// 按账号标签隔离策略过滤操作日志：仅保留属于受权账号手机号或当前操作人自身产生的日志条目。
+/// 按账号标签隔离策略过滤操作日志：仅保留属于受权账号手机号或当前操作人自身产生的日志条目，透传底层存储异常。
 fn filter_logs_for_principal(
     storage: &Storage,
     principal: &AuthPrincipal,
     logs: Vec<LogEntry>,
-) -> Vec<LogEntry> {
+) -> AppResult<Vec<LogEntry>> {
     if !principal.is_account_scoped() {
-        return logs;
+        return Ok(logs);
     }
     let allowed_phones: std::collections::HashSet<String> = storage
-        .list_accounts()
-        .unwrap_or_default()
+        .list_accounts()?
         .into_iter()
         .filter(|a| principal.allows_account(a))
         .map(|a| a.phone.trim().to_ascii_lowercase())
         .filter(|p| !p.is_empty())
         .collect();
     let me = principal.username.trim().to_ascii_lowercase();
-    logs.into_iter()
+    Ok(logs
+        .into_iter()
         .filter(|entry| {
             let p = entry.phone.trim().to_ascii_lowercase();
             let op_match = !me.is_empty() && entry.operator.trim().to_ascii_lowercase() == me;
@@ -111,7 +111,7 @@ fn filter_logs_for_principal(
                 allowed_phones.contains(&p)
             }
         })
-        .collect()
+        .collect())
 }
 
 pub async fn list_logs(
@@ -130,7 +130,7 @@ pub async fn list_logs(
     };
     let rows = tokio::task::spawn_blocking(move || -> AppResult<Vec<LogEntry>> {
         let raw = storage.query_logs(&filter, fetch_limit)?;
-        let mut filtered = filter_logs_for_principal(&storage, &principal, raw);
+        let mut filtered = filter_logs_for_principal(&storage, &principal, raw)?;
         filtered.truncate(limit);
         Ok(filtered)
     })
@@ -167,9 +167,11 @@ pub async fn export_logs(
     let (body, exported_count, truncated) =
         tokio::task::spawn_blocking(move || -> AppResult<(String, usize, bool)> {
             let raw = storage.query_logs(&filter, 50_001)?;
-            let mut logs = filter_logs_for_principal(&storage, &principal_for_query, raw);
-            let truncated = logs.len() > 50_000;
-            if truncated {
+            let raw_hit_cap = raw.len() > 50_000;
+            let mut logs = filter_logs_for_principal(&storage, &principal_for_query, raw)?;
+            let truncated =
+                logs.len() > 50_000 || (principal_for_query.is_account_scoped() && raw_hit_cap);
+            if logs.len() > 50_000 {
                 logs.truncate(50_000);
             }
             let count = logs.len();
@@ -234,9 +236,11 @@ pub async fn export_logs_csv(
     let (csv, exported_count, truncated) =
         tokio::task::spawn_blocking(move || -> AppResult<(String, usize, bool)> {
             let raw = storage.query_logs(&filter, 50_001)?;
-            let mut logs = filter_logs_for_principal(&storage, &principal_for_query, raw);
-            let truncated = logs.len() > 50_000;
-            if truncated {
+            let raw_hit_cap = raw.len() > 50_000;
+            let mut logs = filter_logs_for_principal(&storage, &principal_for_query, raw)?;
+            let truncated =
+                logs.len() > 50_000 || (principal_for_query.is_account_scoped() && raw_hit_cap);
+            if logs.len() > 50_000 {
                 logs.truncate(50_000);
             }
             let count = logs.len();
@@ -437,6 +441,59 @@ pub async fn compact_storage_db(
     })))
 }
 
+/// 单份备份 ZIP 读写上限（128 MiB），防止超大本地文件或异常上传耗尽进程内存。
+pub(crate) const MAX_BACKUP_ZIP_BYTES: u64 = 128 * 1024 * 1024;
+
+/// 进程级备份/恢复/跨库迁移串行互斥锁（仅在同步阻塞线程内持有，绝不跨 `.await`）：
+/// 防止并发打包、同秒滚动落盘重名覆盖、或恢复/迁移交错写入导致数据不一致。
+pub(crate) fn backup_io_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+/// 同步防软链 TOCTOU 且带体积上限读取本地常规备份文件：
+/// 校验 `symlink_metadata` 为常规文件 -> 打开句柄 -> 核验句柄 `metadata` 与 Unix `(dev, ino)` 一致 -> `take(MAX + 1)` 限长读入。
+pub(crate) fn read_regular_backup_file_bounded(path: &std::path::Path) -> AppResult<Vec<u8>> {
+    use std::io::Read;
+
+    let sym_meta = std::fs::symlink_metadata(path)
+        .map_err(|_| AppError::not_found("指定的本地备份快照不存在"))?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
+        return Err(AppError::not_found("指定的本地备份快照不存在"));
+    }
+    if sym_meta.len() > MAX_BACKUP_ZIP_BYTES {
+        return Err(AppError::bad_request(
+            "本地备份快照体积超过 128 MB 安全上限，拒绝读入内存",
+        ));
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|_| AppError::not_found("指定的本地备份快照不存在"))?;
+    let opened_meta = file.metadata()?;
+    if !opened_meta.file_type().is_file() {
+        return Err(AppError::not_found("指定的本地备份快照不存在"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if sym_meta.dev() != opened_meta.dev() || sym_meta.ino() != opened_meta.ino() {
+            return Err(AppError::bad_request("本地备份文件在读取期间发生变更，已中止"));
+        }
+    }
+    if opened_meta.len() > MAX_BACKUP_ZIP_BYTES {
+        return Err(AppError::bad_request(
+            "本地备份快照体积超过 128 MB 安全上限，拒绝读入内存",
+        ));
+    }
+    let mut buf = Vec::with_capacity((opened_meta.len() as usize).min(16 * 1024 * 1024));
+    file.take(MAX_BACKUP_ZIP_BYTES + 1).read_to_end(&mut buf)?;
+    if (buf.len() as u64) > MAX_BACKUP_ZIP_BYTES {
+        return Err(AppError::bad_request(
+            "本地备份快照体积超过 128 MB 安全上限，拒绝读入内存",
+        ));
+    }
+    Ok(buf)
+}
+
 /// 下载整库备份 ZIP（SQLite 原子热备 / MySQL 全量 JSON 快照）并记录操作人审计日志。
 pub async fn download_backup_zip(
     State(state): State<AppState>,
@@ -445,9 +502,12 @@ pub async fn download_backup_zip(
     let storage = state.storage.clone();
     let cfg = state.config.clone();
     let is_mysql = storage.is_mysql();
-    let bytes = tokio::task::spawn_blocking(move || storage.build_backup_zip_for_config(&cfg))
-        .await
-        .map_err(|e| AppError::internal(format!("后台打包备份任务异常: {e}")))??;
+    let bytes = tokio::task::spawn_blocking(move || {
+        let _guard = backup_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+        storage.build_backup_zip_for_config(&cfg)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("后台打包备份任务异常: {e}")))??;
     let prefix = if is_mysql {
         "tg-panel-mysql-backup"
     } else {
@@ -501,6 +561,9 @@ pub async fn inspect_uploaded_backup_zip(
     let Some(bytes) = zip_bytes else {
         return Err(AppError::bad_request("请选择要预检的备份 ZIP 文件"));
     };
+    if (bytes.len() as u64) > MAX_BACKUP_ZIP_BYTES {
+        return Err(AppError::bad_request("上传的备份 ZIP 体积不能超过 128 MB"));
+    }
     let report = tokio::task::spawn_blocking(move || Storage::inspect_backup_zip(&bytes))
         .await
         .map_err(|e| AppError::internal(format!("备份预检线程异常: {e}")))??;
@@ -531,11 +594,15 @@ pub async fn restore_backup_zip(
     let Some(bytes) = zip_bytes else {
         return Err(AppError::bad_request("请选择要恢复的备份 ZIP 文件"));
     };
+    if (bytes.len() as u64) > MAX_BACKUP_ZIP_BYTES {
+        return Err(AppError::bad_request("上传的备份 ZIP 体积不能超过 128 MB"));
+    }
 
     let storage = state.storage.clone();
     let uploads_dir = state.config.uploads_dir();
     let admin_username = state.config.admin_username.clone();
     let report = tokio::task::spawn_blocking(move || {
+        let _guard = backup_io_lock().lock().unwrap_or_else(|e| e.into_inner());
         storage.restore_from_backup_zip_safe(&bytes, Some(&uploads_dir), &admin_username)
     })
     .await
@@ -635,6 +702,7 @@ pub fn create_and_prune_local_backup(
     prefix: &str,
     keep_latest: usize,
 ) -> AppResult<LocalBackupCreated> {
+    let _guard = backup_io_lock().lock().unwrap_or_else(|e| e.into_inner());
     let dir = cfg.backups_dir();
     std::fs::create_dir_all(&dir)?;
     let bytes = storage.build_backup_zip_for_config(cfg)?;
@@ -721,6 +789,7 @@ pub fn create_and_prune_local_backup(
 }
 
 /// 异步校验本地备份目标路径为常规文件（使用 `symlink_metadata` 拒绝符号链接，防止目录内恶意软链越界读取或删除）。
+#[cfg(test)]
 pub(crate) async fn ensure_regular_backup_file(path: &std::path::Path) -> AppResult<()> {
     let meta = tokio::fs::symlink_metadata(path)
         .await
@@ -819,8 +888,9 @@ pub async fn download_local_backup(
 ) -> AppResult<impl IntoResponse> {
     let safe_name = validate_backup_filename(&name)?;
     let full = state.config.backups_dir().join(&safe_name);
-    ensure_regular_backup_file(&full).await?;
-    let bytes = tokio::fs::read(&full).await?;
+    let bytes = tokio::task::spawn_blocking(move || read_regular_backup_file_bounded(&full))
+        .await
+        .map_err(|e| AppError::internal(format!("读取本地快照线程异常: {e}")))??;
     state.tasks.append_audit_log(
         "-",
         "下载本地快照备份",
@@ -848,8 +918,18 @@ pub async fn delete_local_backup(
 ) -> AppResult<Json<serde_json::Value>> {
     let safe_name = validate_backup_filename(&name)?;
     let full = state.config.backups_dir().join(&safe_name);
-    ensure_regular_backup_file(&full).await?;
-    tokio::fs::remove_file(&full).await?;
+    tokio::task::spawn_blocking(move || -> AppResult<()> {
+        let _guard = backup_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let meta = std::fs::symlink_metadata(&full)
+            .map_err(|_| AppError::not_found("指定的本地备份快照不存在"))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(AppError::not_found("指定的本地备份快照不存在"));
+        }
+        std::fs::remove_file(&full)?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("删除本地快照线程异常: {e}")))??;
     state.tasks.append_audit_log(
         "-",
         "删除本地快照备份",
@@ -891,22 +971,32 @@ pub async fn batch_delete_local_backups(
         return Err(AppError::bad_request("请先勾选要删除的本地备份快照"));
     }
     let dir = state.config.backups_dir();
-    let mut deleted = 0usize;
-    let mut skipped = 0usize;
-    let mut removed_names = Vec::new();
-    for fname in safe_names {
-        let full = dir.join(&fname);
-        if ensure_regular_backup_file(&full).await.is_err() {
-            skipped += 1;
-            continue;
-        }
-        if tokio::fs::remove_file(&full).await.is_ok() {
-            deleted += 1;
-            removed_names.push(fname);
-        } else {
-            skipped += 1;
-        }
-    }
+    let (deleted, skipped, removed_names) =
+        tokio::task::spawn_blocking(move || -> (usize, usize, Vec<String>) {
+            let _guard = backup_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+            let mut deleted = 0usize;
+            let mut skipped = 0usize;
+            let mut removed_names = Vec::new();
+            for fname in safe_names {
+                let full = dir.join(&fname);
+                let is_reg = std::fs::symlink_metadata(&full)
+                    .map(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+                    .unwrap_or(false);
+                if !is_reg {
+                    skipped += 1;
+                    continue;
+                }
+                if std::fs::remove_file(&full).is_ok() {
+                    deleted += 1;
+                    removed_names.push(fname);
+                } else {
+                    skipped += 1;
+                }
+            }
+            (deleted, skipped, removed_names)
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("批量删除本地快照线程异常: {e}")))?;
     if deleted > 0 {
         state.tasks.append_audit_log(
             "-",
@@ -939,11 +1029,12 @@ pub async fn inspect_local_backup(
 ) -> AppResult<Json<crate::storage::BackupInspectReport>> {
     let safe_name = validate_backup_filename(&name)?;
     let full = state.config.backups_dir().join(&safe_name);
-    ensure_regular_backup_file(&full).await?;
-    let bytes = tokio::fs::read(&full).await?;
-    let report = tokio::task::spawn_blocking(move || Storage::inspect_backup_zip(&bytes))
-        .await
-        .map_err(|e| AppError::internal(format!("本地快照预检线程异常: {e}")))??;
+    let report = tokio::task::spawn_blocking(move || -> AppResult<crate::storage::BackupInspectReport> {
+        let bytes = read_regular_backup_file_bounded(&full)?;
+        Storage::inspect_backup_zip(&bytes)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("本地快照预检线程异常: {e}")))??;
     Ok(Json(report))
 }
 
@@ -955,12 +1046,12 @@ pub async fn restore_local_backup(
 ) -> AppResult<Json<serde_json::Value>> {
     let safe_name = validate_backup_filename(&name)?;
     let full = state.config.backups_dir().join(&safe_name);
-    ensure_regular_backup_file(&full).await?;
-    let bytes = tokio::fs::read(&full).await?;
     let storage = state.storage.clone();
     let uploads_dir = state.config.uploads_dir();
     let admin_username = state.config.admin_username.clone();
-    let report = tokio::task::spawn_blocking(move || {
+    let report = tokio::task::spawn_blocking(move || -> AppResult<crate::storage::BackupRestoreReport> {
+        let _guard = backup_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let bytes = read_regular_backup_file_bounded(&full)?;
         storage.restore_from_backup_zip_safe(&bytes, Some(&uploads_dir), &admin_username)
     })
     .await
@@ -1332,18 +1423,18 @@ pub async fn list_pending_auto_deletes_handler(
     State(state): State<AppState>,
 ) -> AppResult<Json<Vec<PendingAutoDeleteView>>> {
     let storage = state.storage.clone();
-    let rows = tokio::task::spawn_blocking(move || -> Vec<PendingAutoDeleteView> {
+    let rows = tokio::task::spawn_blocking(move || -> AppResult<Vec<PendingAutoDeleteView>> {
         let now_ts = chrono::Utc::now().timestamp();
         let acc_labels: std::collections::HashMap<String, String> = storage
-            .list_accounts()
-            .unwrap_or_default()
+            .list_accounts()?
             .into_iter()
             .map(|a| {
                 let lbl = a.display_label();
                 (a.id, lbl)
             })
             .collect();
-        crate::scheduler::list_pending_auto_deletes(&storage)
+        let items = crate::scheduler::list_pending_auto_deletes_checked(&storage)?;
+        Ok(items
             .into_iter()
             .map(|item| {
                 let delete_at = chrono::DateTime::from_timestamp(item.delete_at_ts, 0)
@@ -1370,10 +1461,10 @@ pub async fn list_pending_auto_deletes_handler(
                     retries: item.retries,
                 }
             })
-            .collect()
+            .collect())
     })
     .await
-    .map_err(|e| AppError::internal(format!("读取待自毁队列线程异常: {e}")))?;
+    .map_err(|e| AppError::internal(format!("读取待自毁队列线程异常: {e}")))??;
     Ok(Json(rows))
 }
 
@@ -1404,7 +1495,7 @@ pub async fn cancel_pending_auto_deletes_handler(
             crate::scheduler::clear_pending_auto_deletes(&storage)
         })
         .await
-        .map_err(|e| AppError::internal(format!("清空待自毁队列线程异常: {e}")))?;
+        .map_err(|e| AppError::internal(format!("清空待自毁队列线程异常: {e}")))??;
         if removed > 0 {
             state.tasks.append_audit_log(
                 "-",
@@ -1438,7 +1529,7 @@ pub async fn cancel_pending_auto_deletes_handler(
         crate::scheduler::remove_pending_auto_deletes(&storage, &keys)
     })
     .await
-    .map_err(|e| AppError::internal(format!("取消待自毁记录线程异常: {e}")))?;
+    .map_err(|e| AppError::internal(format!("取消待自毁记录线程异常: {e}")))??;
 
     if removed > 0 {
         state.tasks.append_audit_log(
