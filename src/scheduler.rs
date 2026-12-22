@@ -279,16 +279,21 @@ pub fn merge_pending_auto_deletes(storage: &Storage, incoming: &[PendingAutoDele
     let _guard = pending_auto_delete_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let cur: Vec<PendingAutoDelete> = storage
-        .get_meta_value(PENDING_AUTO_DELETES_META_KEY)
-        .ok()
-        .flatten()
+    let Ok(raw_opt) = storage.get_meta_value(PENDING_AUTO_DELETES_META_KEY) else {
+        return 0;
+    };
+    let cur: Vec<PendingAutoDelete> = raw_opt
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default();
     let (merged, valid_count) = merge_pending_auto_deletes_list(cur, incoming);
     if valid_count > 0 {
         if let Ok(raw) = serde_json::to_string(&merged) {
-            let _ = storage.set_meta_value(PENDING_AUTO_DELETES_META_KEY, &raw);
+            if storage
+                .set_meta_value(PENDING_AUTO_DELETES_META_KEY, &raw)
+                .is_err()
+            {
+                return 0;
+            }
         }
     }
     valid_count
@@ -312,10 +317,10 @@ pub fn enqueue_pending_auto_delete(storage: &Storage, entry: PendingAutoDelete) 
     }
     let lock = PENDING_AUTO_DELETE_LOCK.get_or_init(|| Mutex::new(()));
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let mut list: Vec<PendingAutoDelete> = storage
-        .get_meta_value(PENDING_AUTO_DELETES_META_KEY)
-        .ok()
-        .flatten()
+    let Ok(raw_opt) = storage.get_meta_value(PENDING_AUTO_DELETES_META_KEY) else {
+        return;
+    };
+    let mut list: Vec<PendingAutoDelete> = raw_opt
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default();
     list.retain(|x| {
@@ -343,10 +348,10 @@ pub fn pop_due_auto_deletes(
 ) -> Vec<PendingAutoDelete> {
     let lock = PENDING_AUTO_DELETE_LOCK.get_or_init(|| Mutex::new(()));
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let list: Vec<PendingAutoDelete> = storage
-        .get_meta_value(PENDING_AUTO_DELETES_META_KEY)
-        .ok()
-        .flatten()
+    let Ok(raw_opt) = storage.get_meta_value(PENDING_AUTO_DELETES_META_KEY) else {
+        return Vec::new();
+    };
+    let list: Vec<PendingAutoDelete> = raw_opt
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default();
     if list.is_empty() {
@@ -383,10 +388,10 @@ pub fn prune_pending_auto_deletes_for_accounts(storage: &Storage, account_ids: &
     let id_set: HashSet<&str> = account_ids.iter().map(String::as_str).collect();
     let lock = PENDING_AUTO_DELETE_LOCK.get_or_init(|| Mutex::new(()));
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let mut list: Vec<PendingAutoDelete> = storage
-        .get_meta_value(PENDING_AUTO_DELETES_META_KEY)
-        .ok()
-        .flatten()
+    let Ok(raw_opt) = storage.get_meta_value(PENDING_AUTO_DELETES_META_KEY) else {
+        return 0;
+    };
+    let mut list: Vec<PendingAutoDelete> = raw_opt
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default();
     let orig = list.len();
@@ -941,23 +946,46 @@ pub fn spawn_scheduler(
                     let _flag_guard = AtomicFlagGuard(running_flag);
                     let _ = tokio::task::spawn_blocking(move || {
                         if let Ok(settings) = st_bg.get_settings() {
-                            let protected = st_bg.collect_referenced_upload_paths();
-                            let (removed, freed) = clean_cache_dirs_with_protected(
-                                &media_dir,
-                                &uploads_dir,
-                                settings.media_cache_max_mb,
-                                settings.media_cache_max_days,
-                                false,
-                                Some(30),
-                                Some(&protected),
-                            );
-                            if removed > 0 {
-                                info!(
-                                    "定时缓存维护清理了 {} 个过期文件（释放 {} 字节，已保护 {} 个在用素材）",
-                                    removed,
-                                    freed,
-                                    protected.len()
-                                );
+                            match st_bg.collect_referenced_upload_paths() {
+                                Ok(protected) => {
+                                    let (removed, freed) = clean_cache_dirs_with_protected(
+                                        &media_dir,
+                                        &uploads_dir,
+                                        settings.media_cache_max_mb,
+                                        settings.media_cache_max_days,
+                                        false,
+                                        Some(30),
+                                        Some(&protected),
+                                    );
+                                    if removed > 0 {
+                                        info!(
+                                            "定时缓存维护清理了 {} 个过期文件（释放 {} 字节，已保护 {} 个在用素材）",
+                                            removed,
+                                            freed,
+                                            protected.len()
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "定时缓存维护跳过 uploads 清理：无法完整加载在用素材白名单 ({e})"
+                                    );
+                                    let (removed, freed) = clean_cache_dirs_with_protected(
+                                        &media_dir,
+                                        &uploads_dir,
+                                        settings.media_cache_max_mb,
+                                        settings.media_cache_max_days,
+                                        false,
+                                        None,
+                                        None,
+                                    );
+                                    if removed > 0 {
+                                        info!(
+                                            "定时缓存维护仅清理了 {} 个媒体缓存文件（释放 {} 字节）",
+                                            removed, freed
+                                        );
+                                    }
+                                }
                             }
                         }
                         if let Ok(pruned) = st_bg.prune_old_logs(50_000) {

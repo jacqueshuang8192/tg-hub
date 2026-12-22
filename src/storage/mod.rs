@@ -629,13 +629,13 @@ impl Storage {
                 let _tmp_guard = TempDirGuard(tmp.clone());
                 let snap_panel = tmp.join("panel.sqlite3");
                 let snap_dedup = tmp.join("detection_sent.sqlite3");
-                if s.snapshot_databases_to(&snap_panel, &snap_dedup).is_ok() {
-                    build_backup_zip(&snap_panel, &snap_dedup, &cfg.logs_path())
-                } else {
-                    // 回退：刷新 WAL 后直接读取主数据库文件
-                    let _ = s.checkpoint_wal();
-                    build_backup_zip(&cfg.db_path(), &cfg.dedup_db_path(), &cfg.logs_path())
+                let snap_logs = tmp.join("tasks.jsonl");
+                s.copy_logs_snapshot_to(&snap_logs)?;
+                if s.snapshot_databases_to(&snap_panel, &snap_dedup).is_err() {
+                    // 回退：在持锁状态下执行 WAL checkpoint 并复制完整快照文件，避免无锁读取产生半页损坏
+                    s.fallback_snapshot_databases_to(&snap_panel, &snap_dedup)?;
                 }
+                build_backup_zip(&snap_panel, &snap_dedup, &snap_logs)
             }
             DbBackend::Mysql(mysql) => {
                 let settings = mysql.get_settings()?;
@@ -656,34 +656,24 @@ impl Storage {
                 let knowledge_base = mysql.list_kb_entries()?;
                 let api_keys = mysql.list_api_keys()?;
                 let relay_presets: Vec<crate::models::RelayPreset> = mysql
-                    .get_meta_value("relay_presets_json")
-                    .ok()
-                    .flatten()
+                    .get_meta_value("relay_presets_json")?
                     .and_then(|s| serde_json::from_str(&s).ok())
                     .unwrap_or_default();
                 let group_annotations: Vec<crate::models::GroupAnnotation> = mysql
-                    .get_meta_value("group_annotations_json")
-                    .ok()
-                    .flatten()
+                    .get_meta_value("group_annotations_json")?
                     .and_then(|s| serde_json::from_str(&s).ok())
                     .unwrap_or_default();
                 let warmup_runs: HashMap<String, u32> = mysql
-                    .get_meta_value("account_warmup_runs_json")
-                    .ok()
-                    .flatten()
+                    .get_meta_value("account_warmup_runs_json")?
                     .and_then(|s| serde_json::from_str(&s).ok())
                     .unwrap_or_default();
                 let auto_reply_rule_stats: HashMap<String, crate::models::AutoReplyRuleHitStats> =
                     mysql
-                        .get_meta_value("auto_reply_rule_stats_json")
-                        .ok()
-                        .flatten()
+                        .get_meta_value("auto_reply_rule_stats_json")?
                         .and_then(|s| serde_json::from_str(&s).ok())
                         .unwrap_or_default();
                 let pending_auto_deletes: Vec<crate::scheduler::PendingAutoDelete> = mysql
-                    .get_meta_value(crate::scheduler::PENDING_AUTO_DELETES_META_KEY)
-                    .ok()
-                    .flatten()
+                    .get_meta_value(crate::scheduler::PENDING_AUTO_DELETES_META_KEY)?
                     .and_then(|s| serde_json::from_str(&s).ok())
                     .unwrap_or_default();
 
@@ -1532,11 +1522,17 @@ impl Storage {
             .collect()
     }
 
-    /// 校验待恢复子账号合法性（禁止非法角色、伪造哈希或与主管理员重名）。
+    /// 校验待恢复子账号合法性（禁止空 ID、超长用户名截断碰撞、非法角色、伪造哈希或与主管理员重名）。
     pub(crate) fn is_restored_panel_user_valid(user: &PanelUser, admin_username: &str) -> bool {
+        let uid = user.id.trim();
         let uname = user.username.trim();
         let hash = user.password_hash.trim();
-        if uname.is_empty() || hash.is_empty() {
+        if uid.is_empty()
+            || uid.chars().count() > 191
+            || uname.is_empty()
+            || uname.chars().count() > 191
+            || hash.is_empty()
+        {
             return false;
         }
         if !admin_username.is_empty() && uname.eq_ignore_ascii_case(admin_username.trim()) {
@@ -1576,6 +1572,7 @@ impl Storage {
                     .collect();
                 e.note = e.note.trim().chars().take(400).collect();
                 e.status = normalize_lead_status(&e.status).to_string();
+                e.follow_up_count = e.follow_up_count.min(i32::MAX as u32);
                 e
             })
             .collect()
@@ -1608,7 +1605,7 @@ impl Storage {
         tpl.id = tpl.id.trim().chars().take(128).collect();
         tpl.name = tpl.name.trim().chars().take(120).collect();
         tpl.category = tpl.category.trim().chars().take(64).collect();
-        tpl.content = tpl.content.trim().chars().take(8192).collect();
+        tpl.content = tpl.content.trim().chars().take(16_384).collect();
         if tpl.id.is_empty() || tpl.name.is_empty() || tpl.content.is_empty() {
             return None;
         }
@@ -2022,7 +2019,7 @@ impl Storage {
                         } else {
                             Self::normalize_restored_tags(user.allowed_tags)
                         };
-                        if let Ok(Some(existing)) = self.get_panel_user_by_username(&user.username) {
+                        if let Some(existing) = self.get_panel_user_by_username(&user.username)? {
                             if existing.id != user.id {
                                 continue;
                             }
@@ -2090,7 +2087,7 @@ impl Storage {
                             continue;
                         }
                         // 防 key_hash 唯一键碰撞：与子账号同名校验一致，禁止异 ID 覆盖既有密钥权限
-                        if let Ok(Some(existing)) = self.get_api_key_by_hash(&key.key_hash) {
+                        if let Some(existing) = self.get_api_key_by_hash(&key.key_hash)? {
                             if existing.id != key.id {
                                 continue;
                             }
@@ -2229,7 +2226,7 @@ impl Storage {
             } else {
                 Self::normalize_restored_tags(user.allowed_tags)
             };
-            if let Ok(Some(existing)) = self.get_panel_user_by_username(&user.username) {
+            if let Some(existing) = self.get_panel_user_by_username(&user.username)? {
                 if existing.id != user.id {
                     continue;
                 }
@@ -2279,7 +2276,7 @@ impl Storage {
             if key.id.trim().is_empty() || !Self::is_restored_api_key_valid(&key) {
                 continue;
             }
-            if let Ok(Some(existing)) = self.get_api_key_by_hash(&key.key_hash) {
+            if let Some(existing) = self.get_api_key_by_hash(&key.key_hash)? {
                 if existing.id != key.id {
                     continue;
                 }
@@ -2348,7 +2345,7 @@ impl Storage {
             .unwrap_or_default()
     }
 
-    /// 幂等合并养号累计次数台账（取更大值，确保恢复/迁移绝不倒退新号毕业进度）。
+    /// 幂等合并养号累计次数台账（取更大值，确保恢复/迁移绝不倒退新号毕业进度；读取异常时 fail-closed 绝不覆盖清空既有记录）。
     pub fn merge_warmup_runs(&self, incoming: &HashMap<String, u32>) -> AppResult<()> {
         if incoming.is_empty() {
             return Ok(());
@@ -2356,7 +2353,10 @@ impl Storage {
         let _guard = Self::warmup_runs_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut cur = self.list_warmup_runs();
+        let mut cur: HashMap<String, u32> = self
+            .get_meta_value("account_warmup_runs_json")?
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
         for (k, &v) in incoming {
             let clean_k = k.trim();
             if clean_k.is_empty() || v == 0 {
@@ -2373,7 +2373,7 @@ impl Storage {
         Ok(())
     }
 
-    /// 幂等合并自动回复规则命中统计台账（取更大计数值与更新触发时间）。
+    /// 幂等合并自动回复规则命中统计台账（取更大计数值与更新触发时间；读取异常时 fail-closed 绝不覆盖清空既有记录）。
     pub fn merge_auto_reply_rule_stats(
         &self,
         incoming: &HashMap<String, crate::models::AutoReplyRuleHitStats>,
@@ -2385,9 +2385,7 @@ impl Storage {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut cur: HashMap<String, crate::models::AutoReplyRuleHitStats> = self
-            .get_meta_value("auto_reply_rule_stats_json")
-            .ok()
-            .flatten()
+            .get_meta_value("auto_reply_rule_stats_json")?
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
         for (k, v) in incoming {
@@ -3160,8 +3158,9 @@ impl Storage {
 
     /// 扫描全部自动回复规则、定时任务计划及活跃/待恢复任务中仍在引用的 `uploads/` 素材路径集合。
     ///
-    /// 用于在自动/手动清理过期上传文件时形成保护白名单，避免挂机超过 30 天后误删长期在用配图或头像。
-    pub fn collect_referenced_upload_paths(&self) -> HashSet<PathBuf> {
+    /// 用于在自动/手动清理过期上传文件时形成保护白名单，避免挂机超过 30 天后误删长期在用配图或头像；
+    /// 任一数据库查询失败时 fail-closed 返回错误，严禁在白名单残缺时误删活跃素材。
+    pub fn collect_referenced_upload_paths(&self) -> AppResult<HashSet<PathBuf>> {
         let mut refs = HashSet::new();
 
         let mut push_path = |raw: &str| {
@@ -3211,32 +3210,26 @@ impl Storage {
         }
 
         // 1. 保护所有私聊自动回复规则配图与附件
-        if let Ok(rules) = self.list_auto_reply_rules() {
-            for r in rules {
-                if let Some(ref p) = r.image_path {
-                    push_path(p);
-                }
-                if let Some(ref p) = r.file_path {
-                    push_path(p);
-                }
+        for r in self.list_auto_reply_rules()? {
+            if let Some(ref p) = r.image_path {
+                push_path(p);
+            }
+            if let Some(ref p) = r.file_path {
+                push_path(p);
             }
         }
         // 2. 保护所有定时任务计划载荷中的配图
-        if let Ok(jobs) = self.list_scheduled_jobs() {
-            for job in jobs {
-                visit_json_paths(&job.payload, &mut push_path);
-            }
+        for job in self.list_scheduled_jobs()? {
+            visit_json_paths(&job.payload, &mut push_path);
         }
         // 3. 保护所有尚未完全「已完成」的运行中、已停止、因限流/异常中断或可重跑失败项任务的配图/附件/头像
-        if let Ok(tasks) = self.list_tasks(None) {
-            for t in tasks {
-                if t.status != "已完成" {
-                    visit_json_paths(&t.config, &mut push_path);
-                }
+        for t in self.list_tasks(None)? {
+            if t.status != "已完成" {
+                visit_json_paths(&t.config, &mut push_path);
             }
         }
 
-        refs
+        Ok(refs)
     }
 
     // ---------- Task Logs ----------

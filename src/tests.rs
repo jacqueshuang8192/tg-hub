@@ -2033,7 +2033,7 @@ fn test_upload_protection_webhook_ssrf_proxy_status_and_scheduler_guard() {
     })
     .unwrap();
 
-    let protected = st.collect_referenced_upload_paths();
+    let protected = st.collect_referenced_upload_paths().unwrap();
     let (removed, _freed) = clean_cache_dirs_with_protected(
         &media_cache,
         &uploads,
@@ -13225,7 +13225,7 @@ fn test_round69_backup_restore_validation_wal_accounting_and_retryable_asset_gua
     storage
         .create_task(&mk_task("t_ok", "已完成", &done_img))
         .unwrap();
-    let protected = storage.collect_referenced_upload_paths();
+    let protected = storage.collect_referenced_upload_paths().unwrap();
     assert!(protected.contains(&rate_img));
     assert!(!protected.contains(&done_img));
 
@@ -38367,14 +38367,14 @@ fn test_round231_storage_restore_sanitization_and_worker_hardening() {
         id: "t1".into(),
         name: "T".repeat(200),
         category: "C".repeat(100),
-        content: "B".repeat(9000),
+        content: "B".repeat(20_000),
         created_at: String::new(),
         updated_at: String::new(),
     })
     .unwrap();
     assert_eq!(clean_tpl.name.chars().count(), 120);
     assert_eq!(clean_tpl.category.chars().count(), 64);
-    assert_eq!(clean_tpl.content.chars().count(), 8192);
+    assert_eq!(clean_tpl.content.chars().count(), 16_384);
 
     let clean_kb = Storage::sanitize_restored_kb_entry(KnowledgeBaseEntry {
         id: "kb1".into(),
@@ -41159,4 +41159,190 @@ fn test_round247_worker_logic_backfill_restriction_p2p_and_broadcast_capped_dedu
     assert!(is_target_assigned_in_round_with_capped(
         &targets, 1, 1, &dead, &capped, &excl
     ));
+}
+
+#[test]
+fn test_round250_access_hash_json_storage_parity_and_lossy_jsonl() {
+    use crate::models::{
+        BroadcastTarget, DailyQuotaRow, JoinedGroupInfo, LeadPoolEntry, MessageTemplate, PanelUser,
+        ScrapedLead,
+    };
+    use crate::storage::{LogFilter, Storage};
+    use std::io::Write;
+
+    // 1. 64-bit access_hash serializes as JSON string (lossless across JS Number.MAX_SAFE_INTEGER)
+    //    and deserializes both string, legacy integer, empty string, and null cleanly.
+    let bt = BroadcastTarget {
+        account_id: "a1".into(),
+        account_label: "A1".into(),
+        group_id: -1001234567890,
+        group_title: "G".into(),
+        group_type: "supergroup".into(),
+        access_hash: Some(i64::MAX),
+        peer_kind: "channel".into(),
+        topic_id: None,
+    };
+    let serialized = serde_json::to_string(&bt).expect("serialize BroadcastTarget");
+    assert!(
+        serialized.contains(&format!("\"access_hash\":\"{}\"", i64::MAX)),
+        "expected stringified i64::MAX access_hash, got: {serialized}"
+    );
+    let roundtrip: BroadcastTarget = serde_json::from_str(&serialized).expect("deserialize string");
+    assert_eq!(roundtrip.access_hash, Some(i64::MAX));
+
+    // Legacy integer JSON compatibility (existing DB rows / backups / external API callers)
+    let legacy_json = format!(
+        r#"{{"account_id":"a1","account_label":"A1","group_id":-1001,"group_title":"G","group_type":"supergroup","access_hash":{},"peer_kind":"channel"}}"#,
+        i64::MIN
+    );
+    let from_legacy: BroadcastTarget = serde_json::from_str(&legacy_json).expect("deserialize i64");
+    assert_eq!(from_legacy.access_hash, Some(i64::MIN));
+
+    // JoinedGroupInfo & ScrapedLead string roundtrip + null/empty string handling
+    let lead = ScrapedLead {
+        user_id: 42,
+        access_hash: Some(6123456789012345678),
+        username: "alice".into(),
+        name: "Alice".into(),
+        phone: String::new(),
+        is_admin: false,
+        source: "member".into(),
+        last_seen_label: String::new(),
+        is_premium: false,
+        source_group: String::new(),
+    };
+    let lead_json = serde_json::to_string(&lead).expect("serialize ScrapedLead");
+    assert!(lead_json.contains("\"access_hash\":\"6123456789012345678\""));
+    let lead_rt: ScrapedLead = serde_json::from_str(&lead_json).expect("deserialize ScrapedLead");
+    assert_eq!(lead_rt.access_hash, Some(6123456789012345678));
+
+    let empty_str_group: JoinedGroupInfo = serde_json::from_str(
+        r#"{"id":1,"access_hash":"","peer_kind":"chat","title":"T","username":"","link":"","group_type":"群组","participants_count":null,"role":"成员","archived":false,"is_creator":false,"is_broadcast":false,"can_post":true}"#,
+    )
+    .expect("deserialize empty access_hash");
+    assert_eq!(empty_str_group.access_hash, None);
+
+    // 2. Panel user restore validation rejects empty ID & >191-char username
+    let mut pu = PanelUser {
+        id: "".into(),
+        username: "op1".into(),
+        password_hash: "v3:salt:hash".into(),
+        role: "operator".into(),
+        enabled: true,
+        remark: String::new(),
+        token_version: 1,
+        allowed_tags: vec![],
+        created_at: "2026-12-22 10:00:00".into(),
+        updated_at: "2026-12-22 10:00:00".into(),
+    };
+    assert!(!Storage::is_restored_panel_user_valid(&pu, "admin"));
+    pu.id = "u-1".into();
+    pu.username = "a".repeat(192);
+    assert!(!Storage::is_restored_panel_user_valid(&pu, "admin"));
+    pu.username = "a".repeat(191);
+    assert!(Storage::is_restored_panel_user_valid(&pu, "admin"));
+
+    // 3. Template restore preserves full 16,384 chars & lead restore clamps follow_up_count to i32::MAX
+    let long_tpl = MessageTemplate {
+        id: "tpl-1".into(),
+        name: "Long".into(),
+        category: "all".into(),
+        content: "x".repeat(12_000),
+        created_at: "2026-12-22 10:00:00".into(),
+        updated_at: "2026-12-22 10:00:00".into(),
+    };
+    let safe_tpl = Storage::sanitize_restored_template(long_tpl).expect("valid template");
+    assert_eq!(safe_tpl.content.chars().count(), 12_000);
+
+    let leads = Storage::sanitize_restored_leads(vec![LeadPoolEntry {
+        user_id: 99,
+        username: "bob".into(),
+        name: "Bob".into(),
+        phone: String::new(),
+        source_group: String::new(),
+        source: "member".into(),
+        last_seen_label: String::new(),
+        is_premium: false,
+        tag: String::new(),
+        status: "new".into(),
+        note: String::new(),
+        created_at: "2026-12-22 10:00:00".into(),
+        updated_at: "2026-12-22 10:00:00".into(),
+        follow_up_count: u32::MAX,
+        last_contacted_at: String::new(),
+        last_variant: String::new(),
+    }]);
+    assert_eq!(leads[0].follow_up_count, i32::MAX as u32);
+
+    // 4. SQLite JSONL corrupt UTF-8 byte tolerance, snapshot admin_token_version, trimmed daily quota & collect_referenced_upload_paths
+    let tmp = std::env::temp_dir().join(format!("tg_r250_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+    let db_path = tmp.join("panel.sqlite3");
+    let dedup_path = tmp.join("dedup.sqlite3");
+    let logs_path = tmp.join("tasks.jsonl");
+    let storage = Storage::open(db_path.clone(), dedup_path.clone(), logs_path.clone())
+        .expect("open sqlite");
+
+    // Bump token version to 3 and confirm read_snapshot captures it
+    assert_eq!(storage.bump_token_version().expect("bump 2"), 2);
+    assert_eq!(storage.bump_token_version().expect("bump 3"), 3);
+
+    // Write valid old log, a corrupt non-UTF-8 line, and valid newer logs
+    storage.append_log("p1", "op1", "成功", "old-1").expect("log 1");
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&logs_path)
+            .expect("open logs append");
+        f.write_all(b"{\"corrupt\": \xff\xfe}\n").expect("write bad utf8");
+    }
+    storage.append_log("p2", "op2", "成功", "new-2").expect("log 2");
+    storage.append_log("p3", "op3", "成功", "new-3").expect("log 3");
+
+    let all_logs = storage.read_logs(10).expect("read_logs");
+    assert_eq!(all_logs.len(), 3, "newer logs after bad UTF-8 must remain readable");
+    assert_eq!(all_logs[0].note, "new-3");
+    assert_eq!(all_logs[1].note, "new-2");
+    assert_eq!(all_logs[2].note, "old-1");
+
+    let filtered = storage
+        .query_logs(&LogFilter {
+            q: Some("new-".into()),
+            ..Default::default()
+        }, 10)
+        .expect("query_logs");
+    assert_eq!(filtered.len(), 2);
+
+    // Prune keeping 2 latest lines MUST keep new-2 & new-3 (NOT wipe them due to corrupt line before them!)
+    let dropped = storage.prune_old_logs(2).expect("prune_old_logs");
+    assert!(dropped >= 2);
+    let after_prune = storage.read_logs(10).expect("read_logs after prune");
+    assert_eq!(after_prune.len(), 2);
+    assert_eq!(after_prune[0].note, "new-3");
+    assert_eq!(after_prune[1].note, "new-2");
+
+    // Trimmed daily quota upsert does not create padded duplicates
+    storage
+        .upsert_daily_quota_row(&DailyQuotaRow {
+            account_id: " acc1 ".into(),
+            day: " 2026-12-22 ".into(),
+            direct_sent: 5,
+            broadcast_sent: 0,
+            group_joins: 0,
+            group_invites: 0,
+            updated_at: "2026-12-22 10:00:00".into(),
+        })
+        .expect("upsert padded quota");
+    let quotas = storage.get_daily_quotas_for_day("2026-12-22").expect("list quotas");
+    assert_eq!(quotas.len(), 1);
+    assert_eq!(quotas.get("acc1").map(|r| r.direct_sent), Some(5));
+
+    let snap = crate::storage::SqliteStore::read_snapshot(&db_path, &dedup_path, &logs_path)
+        .expect("read_snapshot");
+    assert_eq!(snap.admin_token_version, Some(3));
+    assert_eq!(snap.logs.len(), 2);
+
+    assert!(storage.collect_referenced_upload_paths().is_ok());
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

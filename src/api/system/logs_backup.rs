@@ -347,8 +347,8 @@ pub async fn clean_storage(
     let stale_days = if req.clear_uploads { Some(0) } else { Some(30) };
 
     // 在阻塞线程池中收集在用素材白名单、执行磁盘清理并重算占用统计，避免阻塞 Tokio 异步工作线程
-    let (removed, freed, stats) = tokio::task::spawn_blocking(move || {
-        let protected = storage_for_clean.collect_referenced_upload_paths();
+    let (removed, freed, stats) = tokio::task::spawn_blocking(move || -> AppResult<_> {
+        let protected = storage_for_clean.collect_referenced_upload_paths()?;
         let (removed, freed) = clean_cache_dirs_with_protected(
             &media_dir,
             &uploads_dir,
@@ -371,10 +371,10 @@ pub async fn clean_storage(
             &logs_path,
             override_db,
         );
-        (removed, freed, stats)
+        Ok((removed, freed, stats))
     })
     .await
-    .map_err(|e| AppError::internal(format!("磁盘缓存清理线程异常: {e}")))?;
+    .map_err(|e| AppError::internal(format!("磁盘缓存清理线程异常: {e}")))??;
 
     state.tasks.append_audit_log(
         "-",

@@ -141,9 +141,96 @@ impl AccountRecord {
     }
 }
 
+/// 将 64 位 Telegram `access_hash`（`Option<i64>`）在 JSON 边界统一序列化为十进制字符串，
+/// 彻底规避 JavaScript IEEE-754 超过 `Number.MAX_SAFE_INTEGER`（2^53-1）时的低位精度丢失与 422 溢出；
+/// 反序列化同时兼容字符串、整数与 `null`，无缝兼容历史数据库快照、旧备份及外部 API 调用方。
+pub(crate) mod opt_i64_as_string {
+    use serde::{Deserializer, Serializer, de};
+    use std::fmt;
+
+    pub fn serialize<S>(val: &Option<i64>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match val {
+            Some(v) => serializer.serialize_some(&v.to_string()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    struct OptI64Visitor;
+
+    impl<'de> de::Visitor<'de> for OptI64Visitor {
+        type Value = Option<i64>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a 64-bit signed integer, decimal string, or null")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(None)
+        }
+
+        fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            deserializer.deserialize_any(OptI64Visitor)
+        }
+
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(Some(v))
+        }
+
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            i64::try_from(v)
+                .map(Some)
+                .map_err(|_| E::custom(format!("i64 out of range: {v}")))
+        }
+
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            trimmed
+                .parse::<i64>()
+                .map(Some)
+                .map_err(|_| E::custom(format!("invalid i64 string: {trimmed}")))
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_option(OptI64Visitor)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JoinedGroupInfo {
     pub id: i64,
+    #[serde(default, with = "opt_i64_as_string")]
     pub access_hash: Option<i64>,
     /// "channel" | "chat"
     pub peer_kind: String,
@@ -181,6 +268,7 @@ pub struct GroupCoverageAccount {
     pub status: String,
     pub can_post: bool,
     pub is_creator: bool,
+    #[serde(default, with = "opt_i64_as_string")]
     pub access_hash: Option<i64>,
 }
 
@@ -265,6 +353,7 @@ pub struct BroadcastTarget {
     pub group_id: i64,
     pub group_title: String,
     pub group_type: String,
+    #[serde(default, with = "opt_i64_as_string")]
     pub access_hash: Option<i64>,
     pub peer_kind: String,
     /// 可选论坛超级群子话题 ID（`top_msg_id` / `reply_to`）
@@ -312,6 +401,7 @@ fn default_parse_mode() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DirectRecipient {
     pub user_id: i64,
+    #[serde(default, with = "opt_i64_as_string")]
     pub access_hash: Option<i64>,
     pub name: String,
     pub username: String,
@@ -1133,6 +1223,7 @@ fn default_cooldown_minutes() -> u64 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScrapedLead {
     pub user_id: i64,
+    #[serde(default, with = "opt_i64_as_string")]
     pub access_hash: Option<i64>,
     pub username: String,
     pub name: String,

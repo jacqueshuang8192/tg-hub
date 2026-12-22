@@ -457,7 +457,12 @@ pub fn record_auto_reply_rule_hit(
     let _guard = crate::storage::Storage::auto_reply_rule_stats_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let mut map = load_auto_reply_rule_stats(storage);
+    let Ok(raw_opt) = storage.get_meta_value("auto_reply_rule_stats_json") else {
+        return;
+    };
+    let mut map: HashMap<String, AutoReplyRuleHitStats> = raw_opt
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
     let entry = map.entry(rid.to_string()).or_default();
     entry.hit_count = entry.hit_count.saturating_add(1);
     if used_ai {
@@ -480,7 +485,12 @@ pub fn reset_auto_reply_rule_stats(
     let _guard = crate::storage::Storage::auto_reply_rule_stats_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let mut map = load_auto_reply_rule_stats(storage);
+    let Ok(raw_opt) = storage.get_meta_value("auto_reply_rule_stats_json") else {
+        return 0;
+    };
+    let mut map: HashMap<String, AutoReplyRuleHitStats> = raw_opt
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
     let cleared = match rule_id.map(str::trim).filter(|s| !s.is_empty()) {
         Some(rid) => usize::from(map.remove(rid).is_some()),
         None => {

@@ -315,7 +315,7 @@ pub async fn create_task(
     let custom_targets: Vec<String> = req
         .custom_targets
         .into_iter()
-        .map(|s| s.trim().to_string())
+        .map(|s| s.trim().chars().take(128).collect::<String>())
         .filter(|s| {
             if s.is_empty() {
                 return false;

@@ -130,7 +130,7 @@ impl MysqlStore {
     pub fn open(dsn: &str) -> AppResult<Self> {
         let builder = build_opts(dsn, 10, 30, true)?;
         let pool = Pool::new(builder)?;
-        let mut conn = pool.get_conn()?;
+        let mut conn = pool.try_get_conn(Duration::from_secs(15))?;
 
         let db_name: Option<String> = conn
             .query_first::<String, _>("SELECT COALESCE(DATABASE(), '')")?
@@ -148,7 +148,7 @@ impl MysqlStore {
     }
 
     fn conn(&self) -> AppResult<PooledConn> {
-        Ok(self.pool.get_conn()?)
+        Ok(self.pool.try_get_conn(Duration::from_secs(15))?)
     }
 
     fn init_schema(conn: &mut PooledConn) -> AppResult<()> {
@@ -171,6 +171,7 @@ impl MysqlStore {
                 connection_json LONGTEXT NOT NULL,
                 remark VARCHAR(255) NOT NULL DEFAULT '',
                 is_master TINYINT(1) NOT NULL DEFAULT 0,
+                tags_json LONGTEXT NULL,
                 created_at VARCHAR(32) NOT NULL,
                 updated_at VARCHAR(32) NOT NULL,
                 UNIQUE KEY uk_accounts_session_path (session_path),
@@ -535,10 +536,7 @@ impl MysqlStore {
         Ok(())
     }
 
-    pub fn db_size_bytes(&self) -> u64 {
-        let Ok(mut conn) = self.pool.get_conn() else {
-            return 0;
-        };
+    fn db_size_bytes_on(conn: &mut PooledConn) -> u64 {
         let row: Result<Option<Row>, _> = conn.query_first(
             "SELECT CAST(COALESCE(SUM(data_length + index_length), 0) AS UNSIGNED)
              FROM information_schema.tables
@@ -550,10 +548,17 @@ impl MysqlStore {
         }
     }
 
-    /// 刷新核心业务表的 InnoDB 索引统计信息（`ANALYZE TABLE`），提升慢查询计划准确度（非阻塞锁表）。
+    pub fn db_size_bytes(&self) -> u64 {
+        let Ok(mut conn) = self.pool.try_get_conn(Duration::from_secs(15)) else {
+            return 0;
+        };
+        Self::db_size_bytes_on(&mut conn)
+    }
+
+    /// 刷新核心业务表的 InnoDB 索引统计信息（`ANALYZE TABLE`），提升慢查询计划准确度（非阻塞锁表，复用同一连接杜绝连接池自死锁）。
     pub fn optimize_tables(&self) -> AppResult<super::DbCompactReport> {
-        let before_bytes = self.db_size_bytes();
         let mut conn = self.conn()?;
+        let before_bytes = Self::db_size_bytes_on(&mut conn);
         let core_tables = [
             "accounts",
             "tasks",
@@ -576,7 +581,7 @@ impl MysqlStore {
                 optimized += 1;
             }
         }
-        let after_bytes = self.db_size_bytes();
+        let after_bytes = Self::db_size_bytes_on(&mut conn);
         let reclaimed_bytes = before_bytes.saturating_sub(after_bytes);
         Ok(super::DbCompactReport {
             backend: "mysql".to_string(),
@@ -968,75 +973,91 @@ impl MysqlStore {
         let safe_remark = truncate_chars(&acc.remark, 255);
         let safe_created = truncate_chars(&acc.created_at, 32);
         let safe_updated = truncate_chars(&acc.updated_at, 32);
-        let params: Vec<Value> = vec![
-            safe_id.into(),
-            safe_session.clone().into(),
-            safe_json.clone().into(),
-            safe_phone.clone().into(),
-            safe_fp.clone().into(),
-            safe_name.clone().into(),
-            safe_username.clone().into(),
-            safe_status.clone().into(),
-            about_val.clone(),
-            safe_rstatus.clone().into(),
-            safe_rchecked.clone().into(),
-            acc.restriction_note.clone().into(),
-            acc.restriction_raw.clone().into(),
-            safe_runtil.clone().into(),
-            conn_json.clone().into(),
-            safe_remark.clone().into(),
-            is_master.into(),
-            safe_created.into(),
-            safe_updated.clone().into(),
-            tags_json.clone().into(),
-            // ON DUPLICATE KEY UPDATE params:
-            safe_session.into(),
-            safe_json.into(),
-            safe_phone.into(),
-            safe_fp.into(),
-            safe_name.into(),
-            safe_username.into(),
-            safe_status.into(),
-            about_val,
-            safe_rstatus.into(),
-            safe_rchecked.into(),
-            acc.restriction_note.clone().into(),
-            acc.restriction_raw.clone().into(),
-            safe_runtil.into(),
-            conn_json.into(),
-            safe_remark.into(),
-            is_master.into(),
-            safe_updated.into(),
-            tags_json.into(),
-        ];
+        // 事务内按主键 id 判重执行 UPDATE 或 INSERT，杜绝 ON DUPLICATE KEY UPDATE 命中次级唯一键 uk_accounts_session_path 时静默覆写异 ID 账号（对齐 SQLite ON CONFLICT(id)）
         let mut conn = self.conn()?;
-        conn.exec_drop(
-            "INSERT INTO accounts (
-                id, session_path, json_path, phone, fingerprint, name, username, status, about,
-                restriction_status, restriction_checked_at, restriction_note, restriction_raw,
-                restriction_until, connection_json, remark, is_master, created_at, updated_at, tags_json
-             ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-             ON DUPLICATE KEY UPDATE
-                session_path=?,
-                json_path=?,
-                phone=?,
-                fingerprint=?,
-                name=?,
-                username=?,
-                status=?,
-                about=?,
-                restriction_status=?,
-                restriction_checked_at=?,
-                restriction_note=?,
-                restriction_raw=?,
-                restriction_until=?,
-                connection_json=?,
-                remark=?,
-                is_master=?,
-                updated_at=?,
-                tags_json=?",
-            params,
+        let mut tx = conn.start_transaction(TxOpts::default())?;
+        let exists: Option<i64> = tx.exec_first(
+            "SELECT 1 FROM accounts WHERE id = ? FOR UPDATE",
+            (&safe_id,),
         )?;
+        if exists.is_some() {
+            let params: Vec<Value> = vec![
+                safe_session.into(),
+                safe_json.into(),
+                safe_phone.into(),
+                safe_fp.into(),
+                safe_name.into(),
+                safe_username.into(),
+                safe_status.into(),
+                about_val,
+                safe_rstatus.into(),
+                safe_rchecked.into(),
+                acc.restriction_note.clone().into(),
+                acc.restriction_raw.clone().into(),
+                safe_runtil.into(),
+                conn_json.into(),
+                safe_remark.into(),
+                is_master.into(),
+                safe_updated.into(),
+                tags_json.into(),
+                safe_id.into(),
+            ];
+            tx.exec_drop(
+                "UPDATE accounts SET
+                    session_path=?,
+                    json_path=?,
+                    phone=?,
+                    fingerprint=?,
+                    name=?,
+                    username=?,
+                    status=?,
+                    about=?,
+                    restriction_status=?,
+                    restriction_checked_at=?,
+                    restriction_note=?,
+                    restriction_raw=?,
+                    restriction_until=?,
+                    connection_json=?,
+                    remark=?,
+                    is_master=?,
+                    updated_at=?,
+                    tags_json=?
+                 WHERE id=?",
+                params,
+            )?;
+        } else {
+            let params: Vec<Value> = vec![
+                safe_id.into(),
+                safe_session.into(),
+                safe_json.into(),
+                safe_phone.into(),
+                safe_fp.into(),
+                safe_name.into(),
+                safe_username.into(),
+                safe_status.into(),
+                about_val,
+                safe_rstatus.into(),
+                safe_rchecked.into(),
+                acc.restriction_note.clone().into(),
+                acc.restriction_raw.clone().into(),
+                safe_runtil.into(),
+                conn_json.into(),
+                safe_remark.into(),
+                is_master.into(),
+                safe_created.into(),
+                safe_updated.into(),
+                tags_json.into(),
+            ];
+            tx.exec_drop(
+                "INSERT INTO accounts (
+                    id, session_path, json_path, phone, fingerprint, name, username, status, about,
+                    restriction_status, restriction_checked_at, restriction_note, restriction_raw,
+                    restriction_until, connection_json, remark, is_master, created_at, updated_at, tags_json
+                 ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                params,
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1908,35 +1929,51 @@ impl MysqlStore {
         let safe_remark = truncate_chars(&user.remark, 255);
         let safe_created = truncate_chars(&user.created_at, 32);
         let safe_updated = truncate_chars(&user.updated_at, 32);
-        let params: Vec<Value> = vec![
-            safe_id.into(),
-            safe_username.clone().into(),
-            safe_pw_hash.clone().into(),
-            safe_role.clone().into(),
-            enabled.into(),
-            safe_remark.clone().into(),
-            ver.into(),
-            tags_json.clone().into(),
-            safe_created.into(),
-            safe_updated.clone().into(),
-            // ON DUPLICATE KEY UPDATE:
-            safe_username.into(),
-            safe_pw_hash.into(),
-            safe_role.into(),
-            enabled.into(),
-            safe_remark.into(),
-            ver.into(),
-            tags_json.into(),
-            safe_updated.into(),
-        ];
+        // 事务内按主键 id 判重执行 UPDATE 或 INSERT，防止命中 uk_panel_users_username 时静默覆写异 ID 用户密码与权限
         let mut conn = self.conn()?;
-        conn.exec_drop(
-            "INSERT INTO panel_users(id, username, password_hash, role, enabled, remark, token_version, allowed_tags_json, created_at, updated_at)
-             VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             ON DUPLICATE KEY UPDATE
-                username=?, password_hash=?, role=?, enabled=?, remark=?, token_version=?, allowed_tags_json=?, updated_at=?",
-            params,
+        let mut tx = conn.start_transaction(TxOpts::default())?;
+        let exists: Option<i64> = tx.exec_first(
+            "SELECT 1 FROM panel_users WHERE id = ? FOR UPDATE",
+            (&safe_id,),
         )?;
+        if exists.is_some() {
+            let params: Vec<Value> = vec![
+                safe_username.into(),
+                safe_pw_hash.into(),
+                safe_role.into(),
+                enabled.into(),
+                safe_remark.into(),
+                ver.into(),
+                tags_json.into(),
+                safe_updated.into(),
+                safe_id.into(),
+            ];
+            tx.exec_drop(
+                "UPDATE panel_users
+                 SET username=?, password_hash=?, role=?, enabled=?, remark=?, token_version=?, allowed_tags_json=?, updated_at=?
+                 WHERE id=?",
+                params,
+            )?;
+        } else {
+            let params: Vec<Value> = vec![
+                safe_id.into(),
+                safe_username.into(),
+                safe_pw_hash.into(),
+                safe_role.into(),
+                enabled.into(),
+                safe_remark.into(),
+                ver.into(),
+                tags_json.into(),
+                safe_created.into(),
+                safe_updated.into(),
+            ];
+            tx.exec_drop(
+                "INSERT INTO panel_users(id, username, password_hash, role, enabled, remark, token_version, allowed_tags_json, created_at, updated_at)
+                 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params,
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -2005,7 +2042,8 @@ impl MysqlStore {
         }
         sets.push("updated_at=?");
         params.push(truncate_chars(&patch.updated_at, 32).into());
-        params.push(truncate_chars(id, 191).into());
+        let safe_id = truncate_chars(id, 191);
+        params.push(safe_id.clone().into());
         let sql = format!("UPDATE panel_users SET {} WHERE id = ?", sets.join(", "));
         let mut conn = self.conn()?;
         conn.exec_drop(sql, params)?;
@@ -2015,7 +2053,7 @@ impl MysqlStore {
                 "SELECT id, username, password_hash, role, enabled, remark, created_at, updated_at,
                         COALESCE(token_version, 1), COALESCE(allowed_tags_json, '[]')
                  FROM panel_users WHERE id = ?",
-                (id,),
+                (&safe_id,),
             )?;
             return Ok(existing.map(map_panel_user_row));
         }
@@ -2023,7 +2061,7 @@ impl MysqlStore {
             "SELECT id, username, password_hash, role, enabled, remark, created_at, updated_at,
                     COALESCE(token_version, 1), COALESCE(allowed_tags_json, '[]')
              FROM panel_users WHERE id = ?",
-            (id,),
+            (&safe_id,),
         )?;
         Ok(row.map(map_panel_user_row))
     }
@@ -2040,8 +2078,9 @@ impl MysqlStore {
         let safe_hash = truncate_chars(new_password_hash, 255);
         let safe_updated = truncate_chars(updated_at, 32);
         let safe_id = truncate_chars(id, 191);
+        let mut tx = conn.start_transaction(TxOpts::default())?;
         if bump_token_version {
-            conn.exec_drop(
+            tx.exec_drop(
                 "UPDATE panel_users
                  SET password_hash = ?,
                      token_version = CASE WHEN COALESCE(token_version, 1) < 1 THEN 2 ELSE token_version + 1 END,
@@ -2050,19 +2089,25 @@ impl MysqlStore {
                 (&safe_hash, &safe_updated, &safe_id),
             )?;
         } else {
-            conn.exec_drop(
+            tx.exec_drop(
                 "UPDATE panel_users
                  SET password_hash = ?, updated_at = ?
                  WHERE id = ? AND enabled = 1",
                 (&safe_hash, &safe_updated, &safe_id),
             )?;
         }
-        let row: Option<Row> = conn.exec_first(
+        // 新密码每次均带独立随机盐，若 affected_rows() == 0 说明目标账号不存在或已禁用，严禁继续 SELECT 误报成功
+        if tx.affected_rows() == 0 {
+            tx.commit()?;
+            return Ok(None);
+        }
+        let row: Option<Row> = tx.exec_first(
             "SELECT id, username, password_hash, role, enabled, remark, created_at, updated_at,
                     COALESCE(token_version, 1), COALESCE(allowed_tags_json, '[]')
              FROM panel_users WHERE id = ? AND enabled = 1",
             (&safe_id,),
         )?;
+        tx.commit()?;
         Ok(row.map(map_panel_user_row))
     }
 
@@ -2668,7 +2713,7 @@ impl MysqlStore {
             "UPDATE lead_pool
              SET tag = ?, updated_at = ?
              WHERE LOWER(TRIM(TRIM(LEADING '#' FROM TRIM(tag)))) = LOWER(?)
-               AND BINARY tag != ?",
+               AND CAST(tag AS BINARY) != CAST(? AS BINARY)",
             (&safe_to, now_str(), from_tag, &safe_to),
         )?;
         Ok(conn.affected_rows() as usize)
@@ -3284,13 +3329,34 @@ impl MysqlStore {
                 report.settings += 1;
             }
         }
-
-        for acc in &snap.accounts {
-            if acc.id.trim().is_empty() || acc.session_path.trim().is_empty() {
-                continue;
+        if let Some(migrated_ver) = snap.admin_token_version.filter(|&v| v > 1) {
+            let cur_ver = self.get_token_version()?;
+            if migrated_ver > cur_ver {
+                self.set_meta_value("auth_token_version", &migrated_ver.to_string())?;
             }
-            self.upsert_account(acc)?;
-            report.accounts += 1;
+        }
+
+        {
+            let mut conn = self.conn()?;
+            for acc in &snap.accounts {
+                let safe_id = truncate_chars(&acc.id, 191);
+                let safe_session = truncate_chars(&acc.session_path, 512);
+                if safe_id.trim().is_empty() || safe_session.trim().is_empty() {
+                    continue;
+                }
+                // 防 uk_accounts_session_path 次级唯一键碰撞：若目标 MySQL 已有异 ID 同 session_path 账号则跳过，避免错位覆写产生孤儿子记录
+                let existing_id: Option<String> = conn.exec_first(
+                    "SELECT id FROM accounts WHERE session_path = ?",
+                    (&safe_session,),
+                )?;
+                if let Some(eid) = existing_id {
+                    if eid != safe_id {
+                        continue;
+                    }
+                }
+                self.upsert_account(acc)?;
+                report.accounts += 1;
+            }
         }
 
         for (account_id, fetched_at, complete, note, groups) in &snap.joined_groups_caches {
@@ -3339,7 +3405,7 @@ impl MysqlStore {
             if !Storage::is_restored_panel_user_valid(&clean_user, admin_username) {
                 continue;
             }
-            if let Ok(Some(existing)) = self.get_panel_user_by_username(&clean_user.username) {
+            if let Some(existing) = self.get_panel_user_by_username(&clean_user.username)? {
                 if existing.id != clean_user.id {
                     continue;
                 }
@@ -3433,7 +3499,7 @@ impl MysqlStore {
                     let safe_phone = truncate_chars(&entry.phone, 64);
                     let safe_op = truncate_chars(&entry.op, 255);
                     let safe_state = truncate_chars(&entry.state, 64);
-                    let safe_operator = truncate_chars(&entry.operator, 64);
+                    let safe_operator = truncate_chars(&entry.operator, 128);
                     tx.exec_drop(
                         &stmt,
                         (
@@ -3485,8 +3551,8 @@ impl MysqlStore {
             if clean_key.id.trim().is_empty() || !Storage::is_restored_api_key_valid(&clean_key) {
                 continue;
             }
-            // 防 key_hash 唯一键冲突：MySQL ON DUPLICATE KEY UPDATE 命中 uk_api_keys_hash 时避免覆写异 ID 既有密钥角色
-            if let Ok(Some(existing)) = self.get_api_key_by_hash(&clean_key.key_hash) {
+            // 防 key_hash 唯一键冲突：显式传播数据库错误，禁止 fail-open 覆写异 ID 既有密钥角色
+            if let Some(existing) = self.get_api_key_by_hash(&clean_key.key_hash)? {
                 if existing.id != clean_key.id {
                     continue;
                 }
@@ -3505,11 +3571,10 @@ impl MysqlStore {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let mut merged: Vec<crate::models::RelayPreset> = self
-                .get_meta_value("relay_presets_json")
-                .ok()
-                .flatten()
+                .get_meta_value("relay_presets_json")?
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default();
+            let mut added_presets = 0usize;
             for p in snap
                 .relay_presets
                 .into_iter()
@@ -3520,14 +3585,17 @@ impl MysqlStore {
                 } else {
                     merged.push(p);
                 }
-                report.relay_presets += 1;
+                added_presets += 1;
             }
             if merged.len() > 100 {
                 merged.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
                 merged.truncate(100);
             }
-            if let Ok(raw) = serde_json::to_string(&merged) {
-                let _ = self.set_meta_value("relay_presets_json", &raw);
+            if added_presets > 0 {
+                let raw = serde_json::to_string(&merged)
+                    .map_err(|e| AppError::internal(format!("序列化搬运预设失败: {e}")))?;
+                self.set_meta_value("relay_presets_json", &raw)?;
+                report.relay_presets += added_presets;
             }
         }
         if !snap.group_annotations.is_empty() {
@@ -3535,11 +3603,10 @@ impl MysqlStore {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let mut merged: Vec<crate::models::GroupAnnotation> = self
-                .get_meta_value("group_annotations_json")
-                .ok()
-                .flatten()
+                .get_meta_value("group_annotations_json")?
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default();
+            let mut added_anns = 0usize;
             for ann in snap
                 .group_annotations
                 .into_iter()
@@ -3550,14 +3617,17 @@ impl MysqlStore {
                 } else {
                     merged.push(ann);
                 }
-                report.group_annotations += 1;
+                added_anns += 1;
             }
             if merged.len() > 5000 {
                 merged.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
                 merged.truncate(5000);
             }
-            if let Ok(raw) = serde_json::to_string(&merged) {
-                let _ = self.set_meta_value("group_annotations_json", &raw);
+            if added_anns > 0 {
+                let raw = serde_json::to_string(&merged)
+                    .map_err(|e| AppError::internal(format!("序列化群组标注失败: {e}")))?;
+                self.set_meta_value("group_annotations_json", &raw)?;
+                report.group_annotations += added_anns;
             }
         }
         if !snap.warmup_runs.is_empty() {
@@ -3565,9 +3635,7 @@ impl MysqlStore {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let mut merged: HashMap<String, u32> = self
-                .get_meta_value("account_warmup_runs_json")
-                .ok()
-                .flatten()
+                .get_meta_value("account_warmup_runs_json")?
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default();
             for (k, &v) in &snap.warmup_runs {
@@ -3580,18 +3648,16 @@ impl MysqlStore {
                     *e = v;
                 }
             }
-            if let Ok(raw) = serde_json::to_string(&merged) {
-                let _ = self.set_meta_value("account_warmup_runs_json", &raw);
-            }
+            let raw = serde_json::to_string(&merged)
+                .map_err(|e| AppError::internal(format!("序列化养号次数台账失败: {e}")))?;
+            self.set_meta_value("account_warmup_runs_json", &raw)?;
         }
         if !snap.auto_reply_rule_stats.is_empty() {
             let _guard = Storage::auto_reply_rule_stats_lock()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let mut merged: HashMap<String, crate::models::AutoReplyRuleHitStats> = self
-                .get_meta_value("auto_reply_rule_stats_json")
-                .ok()
-                .flatten()
+                .get_meta_value("auto_reply_rule_stats_json")?
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default();
             for (k, v) in &snap.auto_reply_rule_stats {
@@ -3607,31 +3673,25 @@ impl MysqlStore {
                     e.last_hit_at = v.last_hit_at.clone();
                 }
             }
-            if let Ok(raw) = serde_json::to_string(&merged) {
-                let _ = self.set_meta_value("auto_reply_rule_stats_json", &raw);
-            }
+            let raw = serde_json::to_string(&merged)
+                .map_err(|e| AppError::internal(format!("序列化自动回复统计失败: {e}")))?;
+            self.set_meta_value("auto_reply_rule_stats_json", &raw)?;
         }
         if !snap.pending_auto_deletes.is_empty() {
             let _guard = crate::scheduler::pending_auto_delete_lock()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let cur: Vec<crate::scheduler::PendingAutoDelete> = self
-                .get_meta_value(crate::scheduler::PENDING_AUTO_DELETES_META_KEY)
-                .ok()
-                .flatten()
+                .get_meta_value(crate::scheduler::PENDING_AUTO_DELETES_META_KEY)?
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default();
             let (merged, valid_count) =
                 crate::scheduler::merge_pending_auto_deletes_list(cur, &snap.pending_auto_deletes);
             if valid_count > 0 {
-                if let Ok(raw) = serde_json::to_string(&merged) {
-                    if self
-                        .set_meta_value(crate::scheduler::PENDING_AUTO_DELETES_META_KEY, &raw)
-                        .is_ok()
-                    {
-                        report.pending_auto_deletes += valid_count;
-                    }
-                }
+                let raw = serde_json::to_string(&merged)
+                    .map_err(|e| AppError::internal(format!("序列化待撤回队列失败: {e}")))?;
+                self.set_meta_value(crate::scheduler::PENDING_AUTO_DELETES_META_KEY, &raw)?;
+                report.pending_auto_deletes += valid_count;
             }
         }
 
@@ -3792,28 +3852,44 @@ impl MysqlStore {
         let safe_role = truncate_chars(&rec.role, 32);
         let safe_last_used = truncate_chars(&rec.last_used_at, 32);
         let safe_created = truncate_chars(&rec.created_at, 32);
-        let params: Vec<Value> = vec![
-            safe_id.into(),
-            safe_name.clone().into(),
-            safe_prefix.into(),
-            safe_hash.into(),
-            safe_role.clone().into(),
-            tags_json.clone().into(),
-            enabled.into(),
-            safe_last_used.into(),
-            safe_created.into(),
-            safe_name.into(),
-            safe_role.into(),
-            tags_json.into(),
-            enabled.into(),
-        ];
+        // 事务内按主键 id 判重执行 UPDATE 或 INSERT，防止命中 uk_api_keys_hash 时静默覆写异 ID 密钥权限
         let mut conn = self.conn()?;
-        conn.exec_drop(
-            "INSERT INTO api_keys(id, name, key_prefix, key_hash, role, allowed_tags_json, enabled, last_used_at, created_at)
-             VALUES(?,?,?,?,?,?,?,?,?)
-             ON DUPLICATE KEY UPDATE name=?, role=?, allowed_tags_json=?, enabled=?",
-            params,
+        let mut tx = conn.start_transaction(TxOpts::default())?;
+        let exists: Option<i64> = tx.exec_first(
+            "SELECT 1 FROM api_keys WHERE id = ? FOR UPDATE",
+            (&safe_id,),
         )?;
+        if exists.is_some() {
+            let params: Vec<Value> = vec![
+                safe_name.into(),
+                safe_role.into(),
+                tags_json.into(),
+                enabled.into(),
+                safe_id.into(),
+            ];
+            tx.exec_drop(
+                "UPDATE api_keys SET name=?, role=?, allowed_tags_json=?, enabled=? WHERE id=?",
+                params,
+            )?;
+        } else {
+            let params: Vec<Value> = vec![
+                safe_id.into(),
+                safe_name.into(),
+                safe_prefix.into(),
+                safe_hash.into(),
+                safe_role.into(),
+                tags_json.into(),
+                enabled.into(),
+                safe_last_used.into(),
+                safe_created.into(),
+            ];
+            tx.exec_drop(
+                "INSERT INTO api_keys(id, name, key_prefix, key_hash, role, allowed_tags_json, enabled, last_used_at, created_at)
+                 VALUES(?,?,?,?,?,?,?,?,?)",
+                params,
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -3844,16 +3920,17 @@ impl MysqlStore {
             sets.push("enabled=?");
             params.push((if en { 1i64 } else { 0i64 }).into());
         }
+        let safe_id = truncate_chars(id, 191);
         let mut conn = self.conn()?;
         if !sets.is_empty() {
-            params.push(truncate_chars(id, 191).into());
+            params.push(safe_id.clone().into());
             let sql = format!("UPDATE api_keys SET {} WHERE id = ?", sets.join(", "));
             conn.exec_drop(sql, params)?;
         }
         let row: Option<Row> = conn.exec_first(
             "SELECT id, name, key_prefix, key_hash, role, allowed_tags_json, enabled, last_used_at, created_at
              FROM api_keys WHERE id = ?",
-            (id,),
+            (&safe_id,),
         )?;
         Ok(row.map(map_api_key_row))
     }

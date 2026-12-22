@@ -48,7 +48,7 @@ export interface AccountRecord {
 
 export interface JoinedGroupInfo {
   id: number
-  access_hash: number | null
+  access_hash: string | null
   peer_kind: string
   title: string
   username: string
@@ -69,7 +69,7 @@ export interface GroupCoverageAccount {
   status: string
   can_post: boolean
   is_creator: boolean
-  access_hash: number | null
+  access_hash: string | null
 }
 
 export interface GroupDirectoryEntry {
@@ -96,7 +96,7 @@ export interface BroadcastTarget {
   group_id: number
   group_title: string
   group_type: string
-  access_hash: number | null
+  access_hash: string | null
   peer_kind: string
   topic_id?: number | null
 }
@@ -611,7 +611,7 @@ export interface LinkPrecheckResponse {
 
 export interface ScrapedLead {
   user_id: number
-  access_hash: number | null
+  access_hash: string | null
   username: string
   name: string
   phone: string

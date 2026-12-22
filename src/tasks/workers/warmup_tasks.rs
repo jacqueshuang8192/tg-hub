@@ -113,10 +113,10 @@ pub fn record_warmup_success_and_maybe_graduate(
     let _guard = crate::storage::Storage::warmup_runs_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let mut counts: HashMap<String, u32> = storage
-        .get_meta_value("account_warmup_runs_json")
-        .ok()
-        .flatten()
+    let Ok(raw_opt) = storage.get_meta_value("account_warmup_runs_json") else {
+        return (0, None);
+    };
+    let mut counts: HashMap<String, u32> = raw_opt
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
     let next_count = counts.get(account_id).copied().unwrap_or(0).saturating_add(1);
@@ -169,10 +169,10 @@ pub fn prune_warmup_runs_for_accounts(
     let _guard = crate::storage::Storage::warmup_runs_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let mut counts: HashMap<String, u32> = storage
-        .get_meta_value("account_warmup_runs_json")
-        .ok()
-        .flatten()
+    let Ok(raw_opt) = storage.get_meta_value("account_warmup_runs_json") else {
+        return 0;
+    };
+    let mut counts: HashMap<String, u32> = raw_opt
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
     let mut removed = 0usize;

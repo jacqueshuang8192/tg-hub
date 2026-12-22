@@ -35,6 +35,7 @@ pub struct SqliteStore {
 pub struct SqliteSnapshot {
     pub app_settings: Option<AppSettings>,
     pub admin_password_hash: Option<String>,
+    pub admin_token_version: Option<i64>,
     pub accounts: Vec<AccountRecord>,
     pub joined_groups_caches: Vec<(String, String, bool, String, Vec<JoinedGroupInfo>)>,
     pub templates: Vec<MessageTemplate>,
@@ -58,6 +59,26 @@ pub struct SqliteSnapshot {
     pub auto_reply_rule_stats: HashMap<String, crate::models::AutoReplyRuleHitStats>,
     pub auto_reply_cooldowns: Vec<(String, i64, String, i64)>,
     pub pending_auto_deletes: Vec<crate::scheduler::PendingAutoDelete>,
+}
+
+/// 逐行宽容读取 JSONL 日志（使用字节级 `read_until(b'\n')` + `from_utf8_lossy`）：
+/// 单行存在损坏 UTF-8 字节时仅替换该行非法字符而不中断整个文件读取，防止后续所有新日志丢失或在裁剪时被误删。
+fn read_jsonl_lines_lossy(file: File, mut on_line: impl FnMut(&str)) -> std::io::Result<()> {
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&buf);
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            on_line(trimmed);
+        }
+    }
+    Ok(())
 }
 
 /// 将已存在的敏感本地数据文件权限收紧至 `0600`（Unix 仅属主可读写）。
@@ -131,6 +152,7 @@ impl SqliteStore {
                  connection_json TEXT NOT NULL,
                  remark TEXT NOT NULL DEFAULT '',
                  is_master INTEGER NOT NULL DEFAULT 0,
+                 tags_json TEXT NOT NULL DEFAULT '[]',
                  created_at TEXT NOT NULL,
                  updated_at TEXT NOT NULL
              );
@@ -535,6 +557,7 @@ impl SqliteStore {
         let mut snap = SqliteSnapshot {
             app_settings: None,
             admin_password_hash: None,
+            admin_token_version: None,
             accounts: Vec::new(),
             joined_groups_caches: Vec::new(),
             templates: Vec::new(),
@@ -601,6 +624,20 @@ impl SqliteStore {
                 {
                     if !val.trim().is_empty() {
                         snap.admin_password_hash = Some(val);
+                    }
+                }
+                if let Ok(Some(val)) = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'auth_token_version'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                {
+                    if let Ok(ver) = val.trim().parse::<i64>() {
+                        if ver >= 1 {
+                            snap.admin_token_version = Some(ver);
+                        }
                     }
                 }
             }
@@ -1102,17 +1139,11 @@ impl SqliteStore {
 
         if logs_path.is_file() {
             if let Ok(file) = File::open(logs_path) {
-                let reader = BufReader::new(file);
-                // 使用 map_while(Result::ok) 替代 flatten()，防止底层文件持续 IO 报错时陷入死循环
-                for line in reader.lines().map_while(Result::ok) {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
+                let _ = read_jsonl_lines_lossy(file, |trimmed| {
                     if let Ok(entry) = serde_json::from_str::<LogEntry>(trimmed) {
                         snap.logs.push(entry);
                     }
-                }
+                });
             }
         }
 
@@ -1671,8 +1702,8 @@ impl SqliteStore {
                 group_invites = MAX(group_invites, excluded.group_invites),
                 updated_at = excluded.updated_at",
             params![
-                row.account_id,
-                row.day,
+                row.account_id.trim(),
+                row.day.trim(),
                 row.direct_sent as i64,
                 row.broadcast_sent as i64,
                 row.group_joins as i64,
@@ -3528,37 +3559,27 @@ impl SqliteStore {
             return Ok(Vec::new());
         }
         let file = File::open(&self.logs_path)?;
-        let reader = BufReader::new(file);
-        // 使用 map_while(Result::ok) 遇到持续 IO 故障立即中止读取，避免无限循环；
-        // 指定 limit 时用定长环形队列仅保留最新 N 条，避免大日志文件全量常驻内存。
+        // 字节级宽容读取，防止单行非法 UTF-8 截断后续新日志；指定 limit 时用定长环形队列仅保留最新 N 条。
         if limit > 0 {
             let mut ring: VecDeque<LogEntry> = VecDeque::with_capacity(limit.min(4096));
-            for l in reader.lines().map_while(Result::ok) {
-                let trimmed = l.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
+            let _ = read_jsonl_lines_lossy(file, |trimmed| {
                 if let Ok(entry) = serde_json::from_str::<LogEntry>(trimmed) {
                     if ring.len() == limit {
                         ring.pop_front();
                     }
                     ring.push_back(entry);
                 }
-            }
+            });
             let mut out: Vec<LogEntry> = ring.into_iter().collect();
             out.reverse();
             return Ok(out);
         }
         let mut all = Vec::new();
-        for l in reader.lines().map_while(Result::ok) {
-            let trimmed = l.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
+        let _ = read_jsonl_lines_lossy(file, |trimmed| {
             if let Ok(entry) = serde_json::from_str::<LogEntry>(trimmed) {
                 all.push(entry);
             }
-        }
+        });
         all.reverse();
         Ok(all)
     }
@@ -3702,6 +3723,40 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// 回退备份方案：全程持有 SQLite 连接锁执行 `wal_checkpoint(TRUNCATE)` 并复制主库与去重库文件，防止无锁复制产生半页损坏。
+    pub fn fallback_snapshot_databases_to(&self, panel_dest: &Path, dedup_dest: &Path) -> AppResult<()> {
+        let _ = std::fs::remove_file(panel_dest);
+        let _ = std::fs::remove_file(dedup_dest);
+        {
+            let conn = self.db_conn();
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            if self.db_path.is_file() {
+                std::fs::copy(&self.db_path, panel_dest)?;
+                tighten_private_file_permissions(panel_dest);
+            }
+        }
+        {
+            let dedup = self.dedup_conn();
+            let _ = dedup.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            if self.dedup_db_path.is_file() {
+                std::fs::copy(&self.dedup_db_path, dedup_dest)?;
+                tighten_private_file_permissions(dedup_dest);
+            }
+        }
+        Ok(())
+    }
+
+    /// 在 `logs_lock` 保护下复制 `tasks.jsonl` 快照，避免备份读取与并发追加或日志裁剪原子重命名产生竞态。
+    pub fn copy_logs_snapshot_to(&self, dest: &Path) -> AppResult<()> {
+        let _guard = self.logs_guard();
+        let _ = std::fs::remove_file(dest);
+        if self.logs_path.is_file() {
+            std::fs::copy(&self.logs_path, dest)?;
+            tighten_private_file_permissions(dest);
+        }
+        Ok(())
+    }
+
     pub fn get_meta_value(&self, key: &str) -> AppResult<Option<String>> {
         let conn = self.db_conn();
         let val: Option<String> = conn
@@ -3808,15 +3863,10 @@ impl SqliteStore {
             return Ok(Vec::new());
         }
         let file = File::open(&self.logs_path)?;
-        let reader = BufReader::new(file);
-        // 边流式解析边过滤；指定 limit 时仅维护最新 N 条命中记录的环形队列，避免全文件未命中日志常驻内存
+        // 边流式宽容解析边过滤；指定 limit 时仅维护最新 N 条命中记录的环形队列，避免全文件未命中日志常驻内存
         if limit > 0 {
             let mut ring: VecDeque<LogEntry> = VecDeque::with_capacity(limit.min(4096));
-            for l in reader.lines().map_while(Result::ok) {
-                let trimmed = l.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
+            let _ = read_jsonl_lines_lossy(file, |trimmed| {
                 if let Ok(entry) = serde_json::from_str::<LogEntry>(trimmed) {
                     if filter.matches(&entry) {
                         if ring.len() == limit {
@@ -3825,23 +3875,19 @@ impl SqliteStore {
                         ring.push_back(entry);
                     }
                 }
-            }
+            });
             let mut out: Vec<LogEntry> = ring.into_iter().collect();
             out.reverse();
             return Ok(out);
         }
         let mut out = Vec::new();
-        for l in reader.lines().map_while(Result::ok) {
-            let trimmed = l.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
+        let _ = read_jsonl_lines_lossy(file, |trimmed| {
             if let Ok(entry) = serde_json::from_str::<LogEntry>(trimmed) {
                 if filter.matches(&entry) {
                     out.push(entry);
                 }
             }
-        }
+        });
         out.reverse();
         Ok(out)
     }
@@ -3855,19 +3901,16 @@ impl SqliteStore {
             return Ok(0);
         }
         let file = File::open(&self.logs_path)?;
-        // 使用定长环形队列仅保留最新 max_keep 条非空日志，将裁剪内存开销由 O(文件总行数) 降至 O(max_keep)
+        // 使用定长环形队列 + 字节级宽容读取仅保留最新 max_keep 条非空日志，防止单行损坏 UTF-8 导致所有后续新日志被裁剪销毁
         let mut ring: VecDeque<String> = VecDeque::with_capacity(max_keep.min(16_384));
         let mut total_lines = 0usize;
-        for line in BufReader::new(file).lines().map_while(Result::ok) {
-            if line.trim().is_empty() {
-                continue;
-            }
+        read_jsonl_lines_lossy(file, |trimmed| {
             total_lines += 1;
             if ring.len() == max_keep {
                 ring.pop_front();
             }
-            ring.push_back(line);
-        }
+            ring.push_back(trimmed.to_string());
+        })?;
         if total_lines <= max_keep {
             return Ok(0);
         }
