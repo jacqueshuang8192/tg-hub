@@ -90,7 +90,7 @@ pub async fn dashboard_handler(
         .into_iter()
         .filter(|t| task_allowed_for_principal(t, &principal_for_dash, &allowed_account_ids))
         .collect();
-        let scoped_running_count = if is_support || principal_for_dash.is_account_scoped() {
+        let scoped_running_count = if principal_for_dash.role != "admin" {
             tasks
                 .iter()
                 .filter(|t| t.status == "执行中" || t.status == "正在停止")
@@ -102,8 +102,7 @@ pub async fn dashboard_handler(
             Vec::new()
         } else {
             storage
-                .list_target_presets()
-                .unwrap_or_default()
+                .list_target_presets()?
                 .into_iter()
                 .filter(|p| {
                     templates_schedules::preset_allowed_for_principal(
@@ -114,10 +113,15 @@ pub async fn dashboard_handler(
                 })
                 .collect()
         };
-        let (dedup_sent, dedup_pending) = storage.dedup_stats()?;
+        let is_scoped_non_admin = principal_for_dash.is_account_scoped();
+        let (dedup_sent, dedup_pending) = if is_scoped_non_admin {
+            (0usize, 0usize)
+        } else {
+            storage.dedup_stats()?
+        };
         let allowed_task_ids: std::collections::HashSet<String> =
             tasks.iter().map(|t| t.id.clone()).collect();
-        let analytics_scope = if principal_for_dash.is_account_scoped() {
+        let analytics_scope = if is_scoped_non_admin {
             Some(crate::storage::DashboardAnalyticsScope {
                 principal_username: &principal_for_dash.username,
                 allowed_task_ids: &allowed_task_ids,
@@ -134,12 +138,15 @@ pub async fn dashboard_handler(
         if is_support {
             analytics.dead_groups.clear();
         }
+        if is_support || is_scoped_non_admin {
+            analytics.source_roi.clear();
+            analytics.variant_roi.clear();
+        }
         let active_schedules = if is_support {
             0
         } else {
             storage
-                .list_scheduled_jobs()
-                .unwrap_or_default()
+                .list_scheduled_jobs()?
                 .into_iter()
                 .filter(|j| {
                     j.enabled
@@ -152,7 +159,7 @@ pub async fn dashboard_handler(
                 })
                 .count()
         };
-        let auto_reply_rules = storage.list_auto_reply_rules().unwrap_or_default();
+        let auto_reply_rules = storage.list_auto_reply_rules()?;
         let active_auto_reply_rules = auto_reply_rules.iter().filter(|r| r.enabled).count();
 
         let valid_accounts = accounts.iter().filter(|a| a.status == "可用").count();
@@ -179,15 +186,14 @@ pub async fn dashboard_handler(
                 || cfg.dedup_db_path().is_file()
                 || cfg.logs_path().is_file());
 
-        let lead_funnel = if is_support {
+        let lead_funnel = if is_support || is_scoped_non_admin {
             None
         } else {
-            storage.lead_funnel_stats().ok()
+            Some(storage.lead_funnel_stats()?)
         };
         let due_follow_ups = {
             let scoped_notes: Vec<crate::models::DialogNoteRecord> = storage
-                .list_dialog_notes(None)
-                .unwrap_or_default()
+                .list_dialog_notes(None)?
                 .into_iter()
                 .filter(|n| allowed_account_ids.contains(&n.account_id))
                 .collect();
@@ -201,7 +207,7 @@ pub async fn dashboard_handler(
         let proxy_pool_summary = if is_support {
             None
         } else {
-            let list = storage.list_proxy_pool().unwrap_or_default();
+            let list = storage.list_proxy_pool()?;
             let ok = list.iter().filter(|p| p.status == "ok").count();
             let failed = list.iter().filter(|p| p.status == "failed").count();
             let untested = list.len().saturating_sub(ok + failed);
@@ -363,10 +369,14 @@ pub async fn list_tasks(
         None
     };
     let tasks = state.storage.list_tasks(filter.as_deref())?;
-    if !principal.is_account_scoped() {
+    if principal.role == "admin" {
         return Ok(Json(tasks));
     }
-    let allowed_ids = allowed_account_id_set(&state, &principal)?;
+    let allowed_ids = if principal.is_account_scoped() {
+        allowed_account_id_set(&state, &principal)?
+    } else {
+        std::collections::HashSet::new()
+    };
     let filtered = tasks
         .into_iter()
         .filter(|t| task_allowed_for_principal(t, &principal, &allowed_ids))
@@ -457,6 +467,9 @@ pub(crate) fn task_allowed_for_principal(
     principal: &AuthPrincipal,
     allowed_account_ids: &std::collections::HashSet<String>,
 ) -> bool {
+    if task.kind == TaskKind::SecurityHarden && principal.role != "admin" {
+        return false;
+    }
     if principal.role == "support" && task.kind != TaskKind::AutoReply {
         return false;
     }
@@ -539,11 +552,18 @@ fn allowed_account_id_set(
         .collect())
 }
 
-/// 资源级 RBAC 校验：`support`（仅客服）角色仅允许启停/改名/删除「私聊自动回复」任务，禁止改动群发/单发/养号等任务。
+/// 资源级 RBAC 校验：
+/// - `SecurityHarden`（批量安全加固/踢设备/2FA）仅超级管理员可查看或操作；
+/// - `support`（仅客服）仅允许管理「私聊自动回复」任务。
 pub(crate) fn ensure_task_mutation_allowed(
     role: &str,
     kind: TaskKind,
 ) -> AppResult<()> {
+    if kind == TaskKind::SecurityHarden && role != "admin" {
+        return Err(AppError::forbidden(
+            "「批量安全加固」任务仅超级管理员可查看或操作",
+        ));
+    }
     if role == "support" && kind != TaskKind::AutoReply {
         return Err(AppError::forbidden(
             "仅客服角色只能管理「私聊自动回复」任务，无权操作此类型任务",
@@ -571,7 +591,7 @@ fn ensure_task_record_allowed(
 }
 
 fn ensure_task_id_allowed(state: &AppState, principal: &AuthPrincipal, id: &str) -> AppResult<()> {
-    if principal.role != "support" && !principal.is_account_scoped() {
+    if principal.role == "admin" {
         return Ok(());
     }
     let task = state
@@ -704,8 +724,12 @@ pub async fn stop_all_tasks(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let count = if principal.is_account_scoped() {
-        let allowed_ids = templates_schedules::allowed_account_ids_for_principal(&state, &principal)?;
+    let count = if principal.role != "admin" {
+        let allowed_ids = if principal.is_account_scoped() {
+            templates_schedules::allowed_account_ids_for_principal(&state, &principal)?
+        } else {
+            std::collections::HashSet::new()
+        };
         let running = state.tasks.running_ids();
         let mut stopped = 0usize;
         for tid in running {
@@ -740,8 +764,12 @@ pub async fn purge_finished_tasks(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let deleted = if principal.is_account_scoped() {
-        let allowed_ids = templates_schedules::allowed_account_ids_for_principal(&state, &principal)?;
+    let deleted = if principal.role != "admin" {
+        let allowed_ids = if principal.is_account_scoped() {
+            templates_schedules::allowed_account_ids_for_principal(&state, &principal)?
+        } else {
+            std::collections::HashSet::new()
+        };
         let all_tasks = state.storage.list_tasks(None)?;
         let mut count = 0usize;
         for t in all_tasks {

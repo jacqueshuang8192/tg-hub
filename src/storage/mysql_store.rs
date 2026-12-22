@@ -1890,6 +1890,94 @@ impl MysqlStore {
         Ok(())
     }
 
+    pub fn insert_panel_user(&self, user: &PanelUser) -> AppResult<()> {
+        let enabled = if user.enabled { 1i64 } else { 0i64 };
+        let ver = user.token_version.max(1);
+        let tags_json = serde_json::to_string(&user.allowed_tags).unwrap_or_else(|_| "[]".into());
+        let params: Vec<Value> = vec![
+            truncate_chars(&user.id, 191).into(),
+            truncate_chars(&user.username, 191).into(),
+            truncate_chars(&user.password_hash, 255).into(),
+            truncate_chars(&user.role, 32).into(),
+            enabled.into(),
+            truncate_chars(&user.remark, 255).into(),
+            ver.into(),
+            tags_json.into(),
+            truncate_chars(&user.created_at, 32).into(),
+            truncate_chars(&user.updated_at, 32).into(),
+        ];
+        let mut conn = self.conn()?;
+        match conn.exec_drop(
+            "INSERT INTO panel_users(id, username, password_hash, role, enabled, remark, token_version, allowed_tags_json, created_at, updated_at)
+             VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params,
+        ) {
+            Ok(()) => Ok(()),
+            Err(mysql::Error::MySqlError(e)) if e.code == 1062 => {
+                Err(AppError::bad_request("该用户名已存在"))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn update_panel_user_atomic(
+        &self,
+        id: &str,
+        patch: &super::PanelUserPatch,
+    ) -> AppResult<Option<PanelUser>> {
+        let mut sets: Vec<&str> = Vec::new();
+        let mut params: Vec<Value> = Vec::new();
+        if let Some(ref role) = patch.role {
+            sets.push("role=?");
+            params.push(truncate_chars(role, 32).into());
+        }
+        if let Some(enabled) = patch.enabled {
+            sets.push("enabled=?");
+            params.push((if enabled { 1i64 } else { 0i64 }).into());
+        }
+        if let Some(ref remark) = patch.remark {
+            sets.push("remark=?");
+            params.push(truncate_chars(remark, 255).into());
+        }
+        if let Some(ref pw_hash) = patch.password_hash {
+            sets.push("password_hash=?");
+            params.push(truncate_chars(pw_hash, 255).into());
+        }
+        if let Some(ref tags) = patch.allowed_tags {
+            let tags_json = serde_json::to_string(tags).unwrap_or_else(|_| "[]".into());
+            sets.push("allowed_tags_json=?");
+            params.push(tags_json.into());
+        }
+        if patch.bump_token_version {
+            sets.push(
+                "token_version = CASE WHEN COALESCE(token_version, 1) < 1 THEN 2 ELSE token_version + 1 END",
+            );
+        }
+        sets.push("updated_at=?");
+        params.push(truncate_chars(&patch.updated_at, 32).into());
+        params.push(truncate_chars(id, 191).into());
+        let sql = format!("UPDATE panel_users SET {} WHERE id = ?", sets.join(", "));
+        let mut conn = self.conn()?;
+        conn.exec_drop(sql, params)?;
+        if conn.affected_rows() == 0 {
+            // MySQL CLIENT_FOUND_ROWS 未开启时值未变更也返回 0，需再查行确认是否存在
+            let existing: Option<Row> = conn.exec_first(
+                "SELECT id, username, password_hash, role, enabled, remark, created_at, updated_at,
+                        COALESCE(token_version, 1), COALESCE(allowed_tags_json, '[]')
+                 FROM panel_users WHERE id = ?",
+                (id,),
+            )?;
+            return Ok(existing.map(map_panel_user_row));
+        }
+        let row: Option<Row> = conn.exec_first(
+            "SELECT id, username, password_hash, role, enabled, remark, created_at, updated_at,
+                    COALESCE(token_version, 1), COALESCE(allowed_tags_json, '[]')
+             FROM panel_users WHERE id = ?",
+            (id,),
+        )?;
+        Ok(row.map(map_panel_user_row))
+    }
+
     pub fn delete_panel_user(&self, id: &str) -> AppResult<bool> {
         let mut conn = self.conn()?;
         conn.exec_drop("DELETE FROM panel_users WHERE id = ?", (id,))?;
@@ -3565,6 +3653,47 @@ impl MysqlStore {
             params,
         )?;
         Ok(())
+    }
+
+    pub fn update_api_key_atomic(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        role: Option<&str>,
+        allowed_tags: Option<&[String]>,
+        enabled: Option<bool>,
+    ) -> AppResult<Option<ApiKeyRecord>> {
+        let mut sets: Vec<&str> = Vec::new();
+        let mut params: Vec<Value> = Vec::new();
+        if let Some(n) = name {
+            sets.push("name=?");
+            params.push(truncate_chars(n, 255).into());
+        }
+        if let Some(r) = role {
+            sets.push("role=?");
+            params.push(truncate_chars(r, 32).into());
+        }
+        if let Some(tags) = allowed_tags {
+            let tags_json = serde_json::to_string(tags).unwrap_or_else(|_| "[]".into());
+            sets.push("allowed_tags_json=?");
+            params.push(tags_json.into());
+        }
+        if let Some(en) = enabled {
+            sets.push("enabled=?");
+            params.push((if en { 1i64 } else { 0i64 }).into());
+        }
+        let mut conn = self.conn()?;
+        if !sets.is_empty() {
+            params.push(truncate_chars(id, 191).into());
+            let sql = format!("UPDATE api_keys SET {} WHERE id = ?", sets.join(", "));
+            conn.exec_drop(sql, params)?;
+        }
+        let row: Option<Row> = conn.exec_first(
+            "SELECT id, name, key_prefix, key_hash, role, allowed_tags_json, enabled, last_used_at, created_at
+             FROM api_keys WHERE id = ?",
+            (id,),
+        )?;
+        Ok(row.map(map_api_key_row))
     }
 
     pub fn get_api_key(&self, id: &str) -> AppResult<Option<ApiKeyRecord>> {

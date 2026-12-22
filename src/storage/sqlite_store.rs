@@ -12,7 +12,7 @@ use std::sync::Mutex;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::models::{
     AccountConnection, AccountRecord, ApiKeyRecord, AppSettings, AutoReplyRule, BroadcastTarget,
     DailyQuotaKind, DailyQuotaRow, DedupEntry, DialogNoteRecord, JoinedGroupInfo,
@@ -358,7 +358,8 @@ impl SqliteStore {
              CREATE INDEX IF NOT EXISTS idx_accounts_created ON accounts(created_at);
              CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at);
              CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
-             CREATE INDEX IF NOT EXISTS idx_auto_reply_priority ON auto_reply_rules(priority);",
+             CREATE INDEX IF NOT EXISTS idx_auto_reply_priority ON auto_reply_rules(priority);
+             CREATE UNIQUE INDEX IF NOT EXISTS uk_panel_users_username_lower ON panel_users(lower(username));",
         );
 
         // 幂等列迁移：为已有 accounts / panel_users / auto_reply_rules 表补齐新增字段（旧库平滑升级）
@@ -2279,6 +2280,95 @@ impl SqliteStore {
         Ok(())
     }
 
+    pub fn insert_panel_user(&self, user: &PanelUser) -> AppResult<()> {
+        let conn = self.db_conn();
+        let ver = user.token_version.max(1);
+        let tags_json = serde_json::to_string(&user.allowed_tags).unwrap_or_else(|_| "[]".into());
+        match conn.execute(
+            "INSERT INTO panel_users(id, username, password_hash, role, enabled, remark, token_version, allowed_tags_json, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                user.id,
+                user.username,
+                user.password_hash,
+                user.role,
+                if user.enabled { 1 } else { 0 },
+                user.remark,
+                ver,
+                tags_json,
+                user.created_at,
+                user.updated_at,
+            ],
+        ) {
+            Ok(_) => Ok(()),
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if err.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                Err(AppError::bad_request("该用户名已存在"))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn update_panel_user_atomic(
+        &self,
+        id: &str,
+        patch: &super::PanelUserPatch,
+    ) -> AppResult<Option<PanelUser>> {
+        let conn = self.db_conn();
+        let mut sets: Vec<String> = Vec::new();
+        let mut vals: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(ref role) = patch.role {
+            vals.push(rusqlite::types::Value::Text(role.clone()));
+            sets.push(format!("role = ?{}", vals.len()));
+        }
+        if let Some(enabled) = patch.enabled {
+            vals.push(rusqlite::types::Value::Integer(if enabled { 1 } else { 0 }));
+            sets.push(format!("enabled = ?{}", vals.len()));
+        }
+        if let Some(ref remark) = patch.remark {
+            vals.push(rusqlite::types::Value::Text(remark.clone()));
+            sets.push(format!("remark = ?{}", vals.len()));
+        }
+        if let Some(ref pw_hash) = patch.password_hash {
+            vals.push(rusqlite::types::Value::Text(pw_hash.clone()));
+            sets.push(format!("password_hash = ?{}", vals.len()));
+        }
+        if let Some(ref tags) = patch.allowed_tags {
+            let tags_json = serde_json::to_string(tags).unwrap_or_else(|_| "[]".into());
+            vals.push(rusqlite::types::Value::Text(tags_json));
+            sets.push(format!("allowed_tags_json = ?{}", vals.len()));
+        }
+        if patch.bump_token_version {
+            sets.push(
+                "token_version = CASE WHEN COALESCE(token_version, 1) < 1 THEN 2 ELSE token_version + 1 END"
+                    .to_string(),
+            );
+        }
+        vals.push(rusqlite::types::Value::Text(patch.updated_at.clone()));
+        sets.push(format!("updated_at = ?{}", vals.len()));
+        vals.push(rusqlite::types::Value::Text(id.to_string()));
+        let sql = format!(
+            "UPDATE panel_users SET {} WHERE id = ?{}",
+            sets.join(", "),
+            vals.len()
+        );
+        let n = conn.execute(&sql, rusqlite::params_from_iter(vals.iter()))?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let res = conn
+            .query_row(
+                "SELECT id, username, password_hash, role, enabled, remark, created_at, updated_at,
+                        COALESCE(token_version, 1), COALESCE(allowed_tags_json, '[]')
+                 FROM panel_users WHERE id = ?1",
+                params![id],
+                map_panel_user_row,
+            )
+            .optional()?;
+        Ok(res)
+    }
+
     pub fn delete_panel_user(&self, id: &str) -> AppResult<bool> {
         let conn = self.db_conn();
         let n = conn.execute("DELETE FROM panel_users WHERE id = ?1", params![id])?;
@@ -3111,6 +3201,66 @@ impl SqliteStore {
             ],
         )?;
         Ok(())
+    }
+
+    pub fn update_api_key_atomic(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        role: Option<&str>,
+        allowed_tags: Option<&[String]>,
+        enabled: Option<bool>,
+    ) -> AppResult<Option<ApiKeyRecord>> {
+        let conn = self.db_conn();
+        let mut sets: Vec<String> = Vec::new();
+        let mut vals: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(n) = name {
+            vals.push(rusqlite::types::Value::Text(n.to_string()));
+            sets.push(format!("name = ?{}", vals.len()));
+        }
+        if let Some(r) = role {
+            vals.push(rusqlite::types::Value::Text(r.to_string()));
+            sets.push(format!("role = ?{}", vals.len()));
+        }
+        if let Some(tags) = allowed_tags {
+            let tags_json = serde_json::to_string(tags).unwrap_or_else(|_| "[]".into());
+            vals.push(rusqlite::types::Value::Text(tags_json));
+            sets.push(format!("allowed_tags_json = ?{}", vals.len()));
+        }
+        if let Some(en) = enabled {
+            vals.push(rusqlite::types::Value::Integer(if en { 1 } else { 0 }));
+            sets.push(format!("enabled = ?{}", vals.len()));
+        }
+        if sets.is_empty() {
+            return conn
+                .query_row(
+                    "SELECT id, name, key_prefix, key_hash, role, allowed_tags_json, enabled, last_used_at, created_at
+                     FROM api_keys WHERE id = ?1",
+                    params![id],
+                    map_api_key_row,
+                )
+                .optional()
+                .map_err(Into::into);
+        }
+        vals.push(rusqlite::types::Value::Text(id.to_string()));
+        let sql = format!(
+            "UPDATE api_keys SET {} WHERE id = ?{}",
+            sets.join(", "),
+            vals.len()
+        );
+        let n = conn.execute(&sql, rusqlite::params_from_iter(vals.iter()))?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let row = conn
+            .query_row(
+                "SELECT id, name, key_prefix, key_hash, role, allowed_tags_json, enabled, last_used_at, created_at
+                 FROM api_keys WHERE id = ?1",
+                params![id],
+                map_api_key_row,
+            )
+            .optional()?;
+        Ok(row)
     }
 
     pub fn get_api_key(&self, id: &str) -> AppResult<Option<ApiKeyRecord>> {

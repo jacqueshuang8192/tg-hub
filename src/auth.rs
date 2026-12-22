@@ -892,7 +892,10 @@ pub async fn login_handler(
         )));
     }
 
-    if payload.username.len() > 128 || payload.password.len() > 256 {
+    if payload.username.len() > 128
+        || payload.password.len() > 512
+        || payload.password.chars().count() > 128
+    {
         return Err(AppError::bad_request("用户名或密码长度超出限制"));
     }
     let input_user = payload.username.trim().to_string();
@@ -1155,7 +1158,10 @@ pub async fn change_password_handler(
     if principal.api_key_id.is_some() {
         return Err(AppError::forbidden("开放 API Key 不支持调用改密接口"));
     }
-    if payload.current_password.len() > 256 || payload.new_password.len() > 512 {
+    if payload.current_password.len() > 512
+        || payload.current_password.chars().count() > 128
+        || payload.new_password.len() > 512
+    {
         return Err(AppError::bad_request("密码长度超出限制"));
     }
     let new_pw = payload.new_password.trim().to_string();

@@ -17,28 +17,26 @@ use crate::api::history::panel_user_can_access_account;
 use crate::auth::{AuthPrincipal, hash_password, role_label};
 use crate::error::{AppError, AppResult};
 use crate::models::{AccountRecord, PanelUser};
-use crate::storage::{Storage, now_str};
+use crate::storage::{PanelUserPatch, Storage, now_str};
 
 /// 回收指定子账号名下已失联或越权的进行中收件箱会话（`status != "resolved"`），避免客户对话滞留在已删除或无权查看该分组的坐席名下。
 ///
 /// - `release_all_active == true`：用于子账号被永久删除时，释放其名下全部未结单会话回未认领池；
 /// - `release_all_active == false`：用于收窄 `allowed_tags` 时，仅释放其新权限范围已无权访问的账号下的未结单会话。
+/// 严格透传数据库读取错误，严禁在 `list_accounts()` 瞬时失败时将账号表退化为空集而误释放全部合法会话。
 pub(crate) fn release_orphan_dialogs_for_user(
     storage: &Storage,
     user: &PanelUser,
     release_all_active: bool,
-) -> usize {
-    let Ok(notes) = storage.list_dialog_notes(None) else {
-        return 0;
-    };
+) -> AppResult<usize> {
+    let notes = storage.list_dialog_notes(None)?;
     let mut scope_probe = user.clone();
     scope_probe.enabled = true;
     let accounts_by_id: HashMap<String, AccountRecord> = if release_all_active {
         HashMap::new()
     } else {
         storage
-            .list_accounts()
-            .unwrap_or_default()
+            .list_accounts()?
             .into_iter()
             .map(|a| (a.id.clone(), a))
             .collect()
@@ -66,11 +64,10 @@ pub(crate) fn release_orphan_dialogs_for_user(
         }
         dn.assignee.clear();
         dn.updated_at = now.clone();
-        if storage.upsert_dialog_note(&dn).is_ok() {
-            released += 1;
-        }
+        storage.upsert_dialog_note(&dn)?;
+        released += 1;
     }
-    released
+    Ok(released)
 }
 
 fn validate_role(role: &str) -> AppResult<&'static str> {
@@ -86,10 +83,21 @@ fn validate_role(role: &str) -> AppResult<&'static str> {
 
 /// 列出全部团队子账号（响应自动省略密码哈希）。
 pub async fn list_users(State(state): State<AppState>) -> AppResult<Json<Vec<PanelUser>>> {
-    Ok(Json(state.storage.list_panel_users()?))
+    let st = state.storage.clone();
+    let list = tokio::task::spawn_blocking(move || st.list_panel_users())
+        .await
+        .map_err(|e| AppError::internal(format!("读取子账号列表线程异常: {e}")))??;
+    Ok(Json(list))
 }
 
-fn normalize_allowed_tags(raw: &[String]) -> Vec<String> {
+/// 严格清洗子账号授权标签白名单：
+/// - 传空数组 `[]` 表示显式授权全部分组；
+/// - 若传入非空数组但全为空白/分隔符/`#`，拒绝静默降级为全局访问（防 fail-open 越权）；
+/// - 超过 20 个唯一标签时显式报错，避免静默截断。
+fn normalize_allowed_tags(raw: &[String]) -> AppResult<Vec<String>> {
+    if raw.len() > 200 {
+        return Err(AppError::bad_request("授权账号标签输入项过多（上限 200 项）"));
+    }
     let mut out = Vec::new();
     for item in raw {
         for part in item.split([',', '，', ';', '；']) {
@@ -104,14 +112,19 @@ fn normalize_allowed_tags(raw: &[String]) -> Vec<String> {
                 continue;
             }
             if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&t)) {
+                if out.len() >= 20 {
+                    return Err(AppError::bad_request("子账号授权标签最多配置 20 个"));
+                }
                 out.push(t);
-            }
-            if out.len() >= 20 {
-                return out;
             }
         }
     }
-    out
+    if !raw.is_empty() && out.is_empty() {
+        return Err(AppError::bad_request(
+            "授权账号标签无效（请勿仅包含空白、分隔符或 # 符号；如需开放全部分组请传空数组 []）",
+        ));
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Deserialize)]
@@ -144,7 +157,13 @@ pub async fn create_user(
     if uname.eq_ignore_ascii_case(&state.config.admin_username) {
         return Err(AppError::bad_request("不能与主管理员用户名重名"));
     }
-    if state.storage.get_panel_user_by_username(uname)?.is_some() {
+    let st_check = state.storage.clone();
+    let uname_check = uname.to_string();
+    let exists = tokio::task::spawn_blocking(move || st_check.get_panel_user_by_username(&uname_check))
+        .await
+        .map_err(|e| AppError::internal(format!("查重子账号用户名线程异常: {e}")))??
+        .is_some();
+    if exists {
         return Err(AppError::bad_request("该用户名已存在"));
     }
 
@@ -156,17 +175,17 @@ pub async fn create_user(
         return Err(AppError::bad_request("子账号密码长度需在 6–128 位之间"));
     }
     let role = validate_role(&req.role)?;
+    let allowed_tags = if role == "admin" {
+        Vec::new()
+    } else {
+        normalize_allowed_tags(&req.allowed_tags)?
+    };
 
     // 将 100,000 轮 PBKDF2 密码哈希放入阻塞线程池，避免卡顿异步工作线程
     let password_hash = tokio::task::spawn_blocking(move || hash_password(&pw))
         .await
         .map_err(|e| AppError::internal(format!("子账号密码哈希线程异常: {e}")))?;
 
-    let allowed_tags = if role == "admin" {
-        Vec::new()
-    } else {
-        normalize_allowed_tags(&req.allowed_tags)
-    };
     let now = now_str();
     let user = PanelUser {
         id: uuid::Uuid::new_v4().to_string(),
@@ -180,7 +199,11 @@ pub async fn create_user(
         created_at: now.clone(),
         updated_at: now,
     };
-    state.storage.upsert_panel_user(&user)?;
+    let st_ins = state.storage.clone();
+    let user_ins = user.clone();
+    tokio::task::spawn_blocking(move || st_ins.insert_panel_user(&user_ins))
+        .await
+        .map_err(|e| AppError::internal(format!("写入子账号线程异常: {e}")))??;
     let scope_desc = if user.allowed_tags.is_empty() {
         "全部分组".to_string()
     } else {
@@ -223,13 +246,15 @@ pub async fn update_user(
     {
         return Err(AppError::bad_request("请至少指定一项要更新的子账号属性"));
     }
-    let mut user = state
-        .storage
-        .get_panel_user(&id)?
+    let st_get = state.storage.clone();
+    let id_get = id.clone();
+    let prev = tokio::task::spawn_blocking(move || st_get.get_panel_user(&id_get))
+        .await
+        .map_err(|e| AppError::internal(format!("读取子账号线程异常: {e}")))??
         .ok_or_else(|| AppError::not_found("子账号不存在"))?;
 
     let is_self_sub_admin =
-        !principal.is_primary_admin && user.username.eq_ignore_ascii_case(&principal.username);
+        !principal.is_primary_admin && prev.username.eq_ignore_ascii_case(&principal.username);
     if is_self_sub_admin {
         if req.enabled == Some(false) {
             return Err(AppError::bad_request("不能禁用当前正在登录的管理员账号"));
@@ -241,40 +266,45 @@ pub async fn update_user(
         }
     }
 
-    let was_scoped = user.role != "admin" && !user.allowed_tags.is_empty();
-    let mut need_revoke = false;
+    let was_scoped = prev.role != "admin" && !prev.allowed_tags.is_empty();
+    let mut patch = PanelUserPatch {
+        updated_at: now_str(),
+        ..Default::default()
+    };
+    let mut next_role = prev.role.clone();
     let mut tags_changed = false;
     let mut disabled_now = false;
     if let Some(ref role_raw) = req.role {
         let r = validate_role(role_raw)?;
-        if user.role != r {
-            user.role = r.to_string();
-            need_revoke = true;
+        if prev.role != r {
+            patch.role = Some(r.to_string());
+            patch.bump_token_version = true;
+            next_role = r.to_string();
         }
     }
     if let Some(en) = req.enabled {
-        if user.enabled && !en {
-            need_revoke = true;
+        if prev.enabled && !en {
+            patch.bump_token_version = true;
             disabled_now = true;
         }
-        user.enabled = en;
+        patch.enabled = Some(en);
     }
     if let Some(ref remark) = req.remark {
-        user.remark = remark.trim().chars().take(100).collect();
+        patch.remark = Some(remark.trim().chars().take(100).collect());
     }
     if let Some(ref tags_raw) = req.allowed_tags {
-        let next_tags = if user.role == "admin" {
+        let next_tags = if next_role == "admin" {
             Vec::new()
         } else {
-            normalize_allowed_tags(tags_raw)
+            normalize_allowed_tags(tags_raw)?
         };
-        if user.allowed_tags != next_tags {
-            user.allowed_tags = next_tags;
-            need_revoke = true;
+        if prev.allowed_tags != next_tags {
+            patch.bump_token_version = true;
             tags_changed = true;
         }
-    } else if user.role == "admin" && !user.allowed_tags.is_empty() {
-        user.allowed_tags.clear();
+        patch.allowed_tags = Some(next_tags);
+    } else if next_role == "admin" && !prev.allowed_tags.is_empty() {
+        patch.allowed_tags = Some(Vec::new());
         tags_changed = true;
     }
     if let Some(ref pw_raw) = req.password {
@@ -283,29 +313,53 @@ pub async fn update_user(
             if pw.chars().count() < 6 || pw.chars().count() > 128 {
                 return Err(AppError::bad_request("重置密码长度需在 6–128 位之间"));
             }
-            user.password_hash = tokio::task::spawn_blocking(move || hash_password(&pw))
+            let pw_hash = tokio::task::spawn_blocking(move || hash_password(&pw))
                 .await
                 .map_err(|e| AppError::internal(format!("重置密码哈希线程异常: {e}")))?;
-            need_revoke = true;
+            patch.password_hash = Some(pw_hash);
+            patch.bump_token_version = true;
         }
     }
-    if need_revoke {
-        user.token_version = user.token_version.max(1).saturating_add(1);
-    }
-    user.updated_at = now_str();
-    state.storage.upsert_panel_user(&user)?;
+    patch.updated_at = now_str();
+    let st_upd = state.storage.clone();
+    let id_upd = id.clone();
+    let user = tokio::task::spawn_blocking(move || st_upd.update_panel_user_atomic(&id_upd, &patch))
+        .await
+        .map_err(|e| AppError::internal(format!("更新子账号线程异常: {e}")))??
+        .ok_or_else(|| AppError::not_found("子账号不存在或已被删除"))?;
+
     let released_dialogs = if disabled_now {
         let st = state.storage.clone();
         let u_clone = user.clone();
-        tokio::task::spawn_blocking(move || release_orphan_dialogs_for_user(&st, &u_clone, true))
+        match tokio::task::spawn_blocking(move || release_orphan_dialogs_for_user(&st, &u_clone, true))
             .await
-            .unwrap_or(0)
+        {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => {
+                tracing::warn!(user = %user.username, error = %e, "禁用子账号后回收进行中会话失败");
+                0
+            }
+            Err(e) => {
+                tracing::warn!(user = %user.username, error = %e, "禁用子账号后回收会话线程异常");
+                0
+            }
+        }
     } else if (tags_changed || !was_scoped) && user.role != "admin" && !user.allowed_tags.is_empty() {
         let st = state.storage.clone();
         let u_clone = user.clone();
-        tokio::task::spawn_blocking(move || release_orphan_dialogs_for_user(&st, &u_clone, false))
+        match tokio::task::spawn_blocking(move || release_orphan_dialogs_for_user(&st, &u_clone, false))
             .await
-            .unwrap_or(0)
+        {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => {
+                tracing::warn!(user = %user.username, error = %e, "收窄子账号标签后回收跨组会话失败");
+                0
+            }
+            Err(e) => {
+                tracing::warn!(user = %user.username, error = %e, "收窄子账号标签后回收会话线程异常");
+                0
+            }
+        }
     } else {
         0
     };
@@ -339,23 +393,42 @@ pub async fn delete_user(
     Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let existing = state.storage.get_panel_user(&id)?;
-    if let Some(ref u) = existing {
-        if !principal.is_primary_admin && u.username.eq_ignore_ascii_case(&principal.username) {
-            return Err(AppError::bad_request("不能删除当前正在登录的管理员账号"));
+    let st_del = state.storage.clone();
+    let id_del = id.clone();
+    let principal_uname = principal.username.clone();
+    let is_primary = principal.is_primary_admin;
+    let (ok, existing) = tokio::task::spawn_blocking(move || -> AppResult<(bool, Option<PanelUser>)> {
+        let existing = st_del.get_panel_user(&id_del)?;
+        if let Some(ref u) = existing {
+            if !is_primary && u.username.eq_ignore_ascii_case(&principal_uname) {
+                return Err(AppError::bad_request("不能删除当前正在登录的管理员账号"));
+            }
         }
-    }
-    let ok = state.storage.delete_panel_user(&id)?;
+        let ok = st_del.delete_panel_user(&id_del)?;
+        Ok((ok, existing))
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("删除子账号线程异常: {e}")))??;
     let mut released_dialogs = 0usize;
     if ok {
         if let Some(u) = existing {
             let st = state.storage.clone();
             let u_clone = u.clone();
-            released_dialogs = tokio::task::spawn_blocking(move || {
+            released_dialogs = match tokio::task::spawn_blocking(move || {
                 release_orphan_dialogs_for_user(&st, &u_clone, true)
             })
             .await
-            .unwrap_or(0);
+            {
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) => {
+                    tracing::warn!(user = %u.username, error = %e, "删除子账号后回收进行中会话失败");
+                    0
+                }
+                Err(e) => {
+                    tracing::warn!(user = %u.username, error = %e, "删除子账号后回收会话线程异常");
+                    0
+                }
+            };
             let detail = if released_dialogs > 0 {
                 format!("{}（自动释放 {released_dialogs} 条进行中会话回未认领池）", u.username)
             } else {

@@ -23086,7 +23086,7 @@ fn test_round135_schedule_rbac_account_merge_disable_release_and_relay_preview()
         })
         .unwrap();
 
-    let released = release_orphan_dialogs_for_user(&storage, &user, true);
+    let released = release_orphan_dialogs_for_user(&storage, &user, true).unwrap();
     assert_eq!(released, 1);
     assert_eq!(
         storage.get_dialog_note("a1", 1001).unwrap().unwrap().assignee,
@@ -39583,6 +39583,585 @@ async fn test_round240_api_security_oom_overflow_and_storage_hardening() {
     let anns = storage.list_group_annotations().unwrap();
     assert_eq!(anns.len(), 1);
     assert_eq!(anns[0].note, "重要备注");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round242_system_rbac_schedules_users_kb_and_atomic_storage() {
+    use crate::api::{AppState, filter_sse_event_for_role};
+    use crate::api::system::kb_apikeys::{
+        BatchDeleteKbReq, BatchToggleKbReq, CreateApiKeyReq, ImportKbReq, ManageKbCategoryReq,
+        SaveKbReq, UpdateApiKeyReq, batch_delete_kb, batch_toggle_kb, create_api_key, delete_kb,
+        import_kb, manage_kb_category, parse_kb_bulk_import, save_kb, update_api_key,
+    };
+    use crate::api::system::templates_schedules::{
+        SavePresetReq, save_preset, save_schedule, schedule_allowed_for_principal,
+        validate_schedule_payload,
+    };
+    use crate::api::system::users::{
+        CreateUserReq, UpdateUserReq, create_user, update_user,
+    };
+    use crate::api::system::{
+        BatchTasksReq, DashboardQuery, ListTasksQuery, batch_tasks, dashboard_handler, get_task,
+        list_tasks, purge_finished_tasks, stop_all_tasks,
+    };
+    use crate::auth::{AuthPrincipal, LoginPayload, LoginRateLimiter, login_handler};
+    use crate::config::AppConfig;
+    use crate::models::{
+        AccountConnection, AccountRecord, BroadcastTarget, LeadPoolEntry, PanelUser, SseEvent,
+        TaskKind, TaskRecord,
+    };
+    use crate::storage::{PanelUserPatch, Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+    use axum::Json;
+    use axum::extract::{ConnectInfo, Extension, Path, Query, State};
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    use axum_extra::extract::CookieJar;
+    use std::collections::HashSet;
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use tokio_util::sync::CancellationToken;
+
+    let tmp = std::env::temp_dir().join(format!("tg_r242_{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_key_r242".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _) = tokio::sync::broadcast::channel(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg.clone(),
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let unscoped_op = AuthPrincipal {
+        username: "op_all".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let scoped_op = AuthPrincipal {
+        username: "op_vip".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["VIP".into()],
+    };
+
+    let mk_acc = |id: &str, phone: &str, tag: &str| AccountRecord {
+        id: id.into(),
+        session_path: tmp.join(format!("{id}.session")).to_string_lossy().to_string(),
+        json_path: tmp.join(format!("{id}.json")).to_string_lossy().to_string(),
+        phone: phone.into(),
+        fingerprint: format!("fp_{id}"),
+        name: id.into(),
+        username: id.into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec![tag.into()],
+        is_master: false,
+        created_at: now_str(),
+        updated_at: now_str(),
+    };
+    storage.upsert_account(&mk_acc("a_vip", "+10002421", "VIP")).unwrap();
+    storage.upsert_account(&mk_acc("a_other", "+10002422", "OTHER")).unwrap();
+    let vip_ids = HashSet::from(["a_vip".to_string()]);
+
+    // 1. CRITICAL #1: 定时计划跨租户旁路越权阻断（无关 account_id 字段与非字符串数组元素必须 fail-closed）
+    let spoof_warmup = serde_json::json!({
+        "account_ids": [],
+        "account_tags": [],
+        "account_id": "a_vip",
+        "browse_joined_groups": true,
+        "graduate_after_runs": 1,
+        "graduate_add_tag": "VIP"
+    });
+    assert!(!schedule_allowed_for_principal("warmup", &spoof_warmup, &scoped_op, &vip_ids));
+    let spoof_followup = serde_json::json!({
+        "sender_account_ids": [],
+        "account_tags": [],
+        "account_id": "a_vip"
+    });
+    assert!(!schedule_allowed_for_principal("lead_followup", &spoof_followup, &scoped_op, &vip_ids));
+    let non_str_arr = serde_json::json!({
+        "account_ids": ["a_vip", 123]
+    });
+    assert!(!schedule_allowed_for_principal("login_check", &non_str_arr, &scoped_op, &vip_ids));
+    assert!(validate_schedule_payload(&cfg.uploads_dir(), "login_check", &non_str_arr).is_err());
+
+    // 定时计划校验：严格 HH:MM、warmup P2P 去重/无效频道、daily_time 归一化、save_preset 陈旧账号阻断
+    let bad_hhmm_sched = serde_json::json!({
+        "targets": [{
+            "account_id": "a_vip", "account_label": "a", "group_id": -1001, "group_title": "G",
+            "group_type": "supergroup", "access_hash": null, "peer_kind": "channel"
+        }],
+        "content": { "kind": "text", "text": "hi" },
+        "interval": 10,
+        "rounds": 1,
+        "round_interval": 60,
+        "concurrency": 1,
+        "active_start": "+09:00",
+        "active_end": "18:00"
+    });
+    assert!(validate_schedule_payload(&cfg.uploads_dir(), "broadcast", &bad_hhmm_sched).is_err());
+
+    let bad_p2p_dup = serde_json::json!({
+        "account_ids": ["a_vip", "a_vip"],
+        "account_tags": ["#"],
+        "channel_links": ["https://t.me/+InviteHashOnly"],
+        "read_messages": true,
+        "enable_p2p_chat": true
+    });
+    assert!(validate_schedule_payload(&cfg.uploads_dir(), "warmup", &bad_p2p_dup).is_err());
+
+    let Json(saved_sched) = save_schedule(
+        State(state.clone()),
+        Extension(scoped_op.clone()),
+        Json(crate::api::system::templates_schedules::SaveScheduleReq {
+            id: None,
+            name: "单数字时刻测试".into(),
+            job_type: "login_check".into(),
+            schedule_kind: "daily".into(),
+            run_at: String::new(),
+            daily_time: "9:5".into(),
+            enabled: true,
+            payload: serde_json::json!({ "account_ids": ["a_vip"], "concurrency": 1 }),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved_sched.job.daily_time, "09:05");
+
+    let stale_preset = save_preset(
+        State(state.clone()),
+        Extension(scoped_op.clone()),
+        Json(SavePresetReq {
+            id: None,
+            name: "陈旧号预设".into(),
+            targets: vec![BroadcastTarget {
+                account_id: "ghost_deleted".into(),
+                account_label: "ghost".into(),
+                group_id: -1001,
+                group_title: "G".into(),
+                group_type: "supergroup".into(),
+                access_hash: None,
+                peer_kind: "channel".into(),
+                topic_id: None,
+            }],
+        }),
+    )
+    .await;
+    assert!(stale_preset.is_err());
+
+    // 2. CRITICAL #2: SecurityHarden 任务对非 admin（含 unscoped operator）全面隔离（REST/批量/停止/清理/SSE）
+    let sec_task = TaskRecord {
+        id: "task_sec_r242".into(),
+        name: "全号踢设备安全加固".into(),
+        kind: TaskKind::SecurityHarden,
+        status: "已完成".into(),
+        created_at: now_str(),
+        updated_at: now_str(),
+        hold_until: 0.0,
+        summary: "ok".into(),
+        countdown: String::new(),
+        total: 1,
+        processed: 1,
+        succeeded: 1,
+        failed: 0,
+        skipped: 0,
+        config: serde_json::json!({ "account_ids": ["a_vip"] }),
+        stats: serde_json::json!({}),
+    };
+    storage.create_task(&sec_task).unwrap();
+    let Json(op_tasks) = list_tasks(
+        State(state.clone()),
+        Extension(unscoped_op.clone()),
+        Query(ListTasksQuery { kind: None }),
+    )
+    .await
+    .unwrap();
+    assert!(op_tasks.iter().all(|t| t.id != sec_task.id));
+    assert_eq!(
+        get_task(
+            State(state.clone()),
+            Extension(unscoped_op.clone()),
+            Path(sec_task.id.clone()),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        batch_tasks(
+            State(state.clone()),
+            Extension(unscoped_op.clone()),
+            Json(BatchTasksReq {
+                action: "delete".into(),
+                task_ids: vec![sec_task.id.clone()],
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    let Json(purged) = purge_finished_tasks(State(state.clone()), Extension(unscoped_op.clone()))
+        .await
+        .unwrap();
+    assert_eq!(purged["deleted"], 0);
+    assert!(storage.get_task(&sec_task.id).unwrap().is_some());
+    let _ = stop_all_tasks(State(state.clone()), Extension(unscoped_op.clone()))
+        .await
+        .unwrap();
+    let mut sse_ids = HashSet::new();
+    assert!(
+        filter_sse_event_for_role(
+            SseEvent::TaskUpdated(Box::new(sec_task.clone())),
+            "operator",
+            &mut sse_ids,
+        )
+        .is_none()
+    );
+    assert!(
+        filter_sse_event_for_role(
+            SseEvent::TaskUpdated(Box::new(sec_task.clone())),
+            "admin",
+            &mut sse_ids,
+        )
+        .is_some()
+    );
+
+    // 3. 标签隔离看板不泄露全局 lead_funnel / dedup_sent / source_roi / variant_roi
+    storage.dedup_add_blacklist(&[777001]).unwrap();
+    storage
+        .upsert_leads(&[LeadPoolEntry {
+            user_id: 777002,
+            username: "secret_lead".into(),
+            name: "Secret".into(),
+            phone: String::new(),
+            source_group: "其他租户私密群".into(),
+            source: "scrape".into(),
+            last_seen_label: "在线".into(),
+            is_premium: false,
+            tag: "OTHER".into(),
+            status: "converted".into(),
+            note: String::new(),
+            follow_up_count: 1,
+            last_contacted_at: now_str(),
+            last_variant: "机密话术A".into(),
+            created_at: now_str(),
+            updated_at: now_str(),
+        }])
+        .unwrap();
+    let Json(scoped_dash) = dashboard_handler(
+        State(state.clone()),
+        Extension(scoped_op.clone()),
+        Query(DashboardQuery { days: Some(7) }),
+    )
+    .await
+    .unwrap();
+    assert!(scoped_dash["lead_funnel"].is_null());
+    assert_eq!(scoped_dash["dedup_sent"], 0);
+    assert_eq!(scoped_dash["source_roi"].as_array().unwrap().len(), 0);
+    assert_eq!(scoped_dash["variant_roi"].as_array().unwrap().len(), 0);
+
+    // 4. Users & Auth：防 fail-open allowed_tags、大小写不敏感唯一索引、原子更新不复活不回滚 token_version、CJK 长密码登录对齐
+    assert!(
+        create_user(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(CreateUserReq {
+                username: "bad_tag_u".into(),
+                password: "Password123".into(),
+                role: "operator".into(),
+                remark: String::new(),
+                allowed_tags: vec!["#".into(), " , ".into()],
+            }),
+        )
+        .await
+        .is_err()
+    );
+    let cjk_pw = "密".repeat(100); // 100 chars = 300 UTF-8 bytes (>256, <=512)
+    let Json(u_created) = create_user(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(CreateUserReq {
+            username: "Alice_R242".into(),
+            password: cjk_pw.clone(),
+            role: "operator".into(),
+            remark: "r1".into(),
+            allowed_tags: vec!["VIP".into()],
+        }),
+    )
+    .await
+    .unwrap();
+    // 直接测存储层大小写冲突拦截（防止并发竞态插入 Alice + alice）
+    let mut dup_case = PanelUser {
+        id: "dup-id".into(),
+        username: "alice_r242".into(),
+        ..u_created.clone()
+    };
+    assert!(storage.insert_panel_user(&dup_case).is_err());
+    dup_case.username = "other_r242".into();
+    // 100 字 CJK 密码（300 字节）必须能成功登录
+    let login_res = login_handler(
+        State(state.clone()),
+        ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 12345))),
+        HeaderMap::new(),
+        CookieJar::new(),
+        Json(LoginPayload {
+            username: "Alice_R242".into(),
+            password: cjk_pw,
+        }),
+    )
+    .await;
+    assert!(login_res.is_ok());
+
+    // 原子更新保留并发的 enabled=false 与递增的 token_version，且绝不复活已删除用户
+    let Json(disabled_u) = update_user(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Path(u_created.id.clone()),
+        Json(UpdateUserReq {
+            role: None,
+            enabled: Some(false),
+            remark: None,
+            password: None,
+            allowed_tags: None,
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!disabled_u.enabled);
+    assert_eq!(disabled_u.token_version, 2);
+    let remark_only = storage
+        .update_panel_user_atomic(
+            &u_created.id,
+            &PanelUserPatch {
+                remark: Some("new_note".into()),
+                updated_at: now_str(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert!(!remark_only.enabled);
+    assert_eq!(remark_only.token_version, 2);
+    assert_eq!(remark_only.remark, "new_note");
+    assert!(storage.delete_panel_user(&u_created.id).unwrap());
+    assert!(
+        storage
+            .update_panel_user_atomic(
+                &u_created.id,
+                &PanelUserPatch {
+                    remark: Some("zombie".into()),
+                    updated_at: now_str(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .is_none()
+    );
+
+    // 5. KB & API Keys：标签隔离禁止篡改全局 KB、Markdown 20k 关键词线性解析、API Key 防 fail-open 与原子更新不复活
+    assert_eq!(
+        save_kb(
+            State(state.clone()),
+            Extension(scoped_op.clone()),
+            Json(SaveKbReq {
+                id: None,
+                title: "越权注入".into(),
+                category: String::new(),
+                keywords: vec![],
+                content: "hack".into(),
+                always_include: true,
+                enabled: true,
+                priority: 1,
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        delete_kb(State(state.clone()), Extension(scoped_op.clone()), Path("x".into()))
+            .await
+            .unwrap_err()
+            .into_response()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        batch_toggle_kb(
+            State(state.clone()),
+            Extension(scoped_op.clone()),
+            Json(BatchToggleKbReq {
+                enabled: false,
+                ids: vec![],
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        batch_delete_kb(
+            State(state.clone()),
+            Extension(scoped_op.clone()),
+            Json(BatchDeleteKbReq {
+                ids: vec!["x".into()],
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        manage_kb_category(
+            State(state.clone()),
+            Extension(scoped_op.clone()),
+            Json(ManageKbCategoryReq {
+                action: "delete".into(),
+                from_category: "VIP".into(),
+                to_category: String::new(),
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        import_kb(
+            State(state.clone()),
+            Extension(scoped_op.clone()),
+            Json(ImportKbReq {
+                raw_text: "## T\nbody".into(),
+                default_category: String::new(),
+            }),
+        )
+        .await
+        .unwrap_err()
+        .into_response()
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let big_kws = (0..20_000).map(|i| format!("kw{i}")).collect::<Vec<_>>().join(",");
+    let md_bomb = format!("## 性能测试\n关键词：{big_kws}\n正文内容");
+    let parsed_md = parse_kb_bulk_import(&md_bomb, "默认").unwrap();
+    assert_eq!(parsed_md.len(), 1);
+    assert_eq!(parsed_md[0].keywords.len(), 30);
+
+    assert!(
+        create_api_key(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Json(CreateApiKeyReq {
+                name: "bad_tags_key".into(),
+                role: "operator".into(),
+                allowed_tags: vec!["###".into()],
+            }),
+        )
+        .await
+        .is_err()
+    );
+    let Json(k_created) = create_api_key(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(CreateApiKeyReq {
+            name: "ok_key".into(),
+            role: "operator".into(),
+            allowed_tags: vec!["VIP".into()],
+        }),
+    )
+    .await
+    .unwrap();
+    let kid = k_created["record"]["id"].as_str().unwrap().to_string();
+    storage.toggle_api_key(&kid, false).unwrap();
+    let Json(k_renamed) = update_api_key(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Path(kid.clone()),
+        Json(UpdateApiKeyReq {
+            name: Some("ok_key_2".into()),
+            role: None,
+            allowed_tags: None,
+            enabled: None,
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!k_renamed.enabled);
+    assert_eq!(k_renamed.name, "ok_key_2");
+    assert!(storage.delete_api_key(&kid).unwrap());
+    assert!(
+        storage
+            .update_api_key_atomic(&kid, Some("resurrected"), None, None, None)
+            .unwrap()
+            .is_none()
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -46,11 +46,23 @@ fn default_kb_priority() -> i32 {
     10
 }
 
+const MAX_KB_TOTAL_ENTRIES: usize = 2_000;
+
+fn ensure_unscoped_kb_mutation(principal: &AuthPrincipal) -> AppResult<()> {
+    if principal.is_account_scoped() {
+        return Err(AppError::forbidden(
+            "企业 AI 知识库为全局共享资产，账号标签隔离角色无权新增、修改、导入或删除知识库条目",
+        ));
+    }
+    Ok(())
+}
+
 pub async fn save_kb(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<SaveKbReq>,
 ) -> AppResult<Json<KnowledgeBaseEntry>> {
+    ensure_unscoped_kb_mutation(&principal)?;
     let title: String = req.title.trim().chars().take(120).collect();
     if title.is_empty() {
         return Err(AppError::bad_request("请填写知识库条目标题"));
@@ -77,31 +89,43 @@ pub async fn save_kb(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(128).collect());
-    let created_at = if let Some(ref eid) = explicit_id {
-        state
-            .storage
-            .list_kb_entries()?
-            .into_iter()
-            .find(|x| x.id == *eid)
-            .map(|x| x.created_at)
-            .unwrap_or_else(|| now.clone())
-    } else {
-        now.clone()
-    };
-    let id = explicit_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let entry = KnowledgeBaseEntry {
-        id,
-        title: title.clone(),
-        category: req.category.trim().chars().take(40).collect(),
-        keywords,
-        content,
-        always_include: req.always_include,
-        enabled: req.enabled,
-        priority: req.priority.clamp(1, 999),
-        created_at,
-        updated_at: now,
-    };
-    state.storage.upsert_kb_entry(&entry)?;
+    let category: String = req.category.trim().chars().take(40).collect();
+    let always_include = req.always_include;
+    let enabled = req.enabled;
+    let priority = req.priority.clamp(1, 999);
+    let storage = state.storage.clone();
+    let title_for_blocking = title.clone();
+    let entry = tokio::task::spawn_blocking(move || -> AppResult<KnowledgeBaseEntry> {
+        let all = storage.list_kb_entries()?;
+        let existing = explicit_id
+            .as_ref()
+            .and_then(|eid| all.iter().find(|x| x.id == *eid));
+        if existing.is_none() && all.len() >= MAX_KB_TOTAL_ENTRIES {
+            return Err(AppError::bad_request(format!(
+                "企业知识库条目总数已达上限（{MAX_KB_TOTAL_ENTRIES} 条），请先清理过期条目"
+            )));
+        }
+        let created_at = existing
+            .map(|x| x.created_at.clone())
+            .unwrap_or_else(|| now.clone());
+        let id = explicit_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let entry = KnowledgeBaseEntry {
+            id,
+            title: title_for_blocking,
+            category,
+            keywords,
+            content,
+            always_include,
+            enabled,
+            priority,
+            created_at,
+            updated_at: now,
+        };
+        storage.upsert_kb_entry(&entry)?;
+        Ok(entry)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("保存知识库线程异常: {e}")))??;
     state.tasks.append_audit_log(
         "-",
         "维护 AI 知识库",
@@ -117,13 +141,21 @@ pub async fn delete_kb(
     Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let existing_title = state
-        .storage
-        .list_kb_entries()
-        .ok()
-        .and_then(|list| list.into_iter().find(|x| x.id == id))
-        .map(|x| x.title);
-    let removed = state.storage.delete_kb_entry(&id)?;
+    ensure_unscoped_kb_mutation(&principal)?;
+    let storage = state.storage.clone();
+    let id_for_blocking = id.clone();
+    let (existing_title, removed) =
+        tokio::task::spawn_blocking(move || -> AppResult<(Option<String>, bool)> {
+            let existing_title = storage
+                .list_kb_entries()?
+                .into_iter()
+                .find(|x| x.id == id_for_blocking)
+                .map(|x| x.title);
+            let removed = storage.delete_kb_entry(&id_for_blocking)?;
+            Ok((existing_title, removed))
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("删除知识库线程异常: {e}")))??;
     if !removed {
         return Err(AppError::not_found("知识库条目不存在"));
     }
@@ -153,6 +185,7 @@ pub async fn batch_toggle_kb(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<BatchToggleKbReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    ensure_unscoped_kb_mutation(&principal)?;
     let raw_non_empty = !req.ids.is_empty();
     if req.ids.len() > 500 {
         return Err(AppError::bad_request(
@@ -227,6 +260,7 @@ pub async fn batch_delete_kb(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<BatchDeleteKbReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    ensure_unscoped_kb_mutation(&principal)?;
     if req.ids.len() > 500 {
         return Err(AppError::bad_request("单次批量删除最多支持 500 条知识库条目"));
     }
@@ -280,6 +314,7 @@ pub async fn manage_kb_category(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<ManageKbCategoryReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    ensure_unscoped_kb_mutation(&principal)?;
     let action = match req.action.trim().to_ascii_lowercase().as_str() {
         "rename" | "merge" => "rename".to_string(),
         "delete" | "remove" => "delete".to_string(),
@@ -428,11 +463,13 @@ pub fn parse_kb_bulk_import(
         let mut cur_title = String::new();
         let mut cur_category = String::new();
         let mut cur_keywords: Vec<String> = Vec::new();
+        let mut cur_kw_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut cur_lines: Vec<String> = Vec::new();
         let flush = |entries: &mut Vec<KnowledgeBaseEntry>,
                      title: &mut String,
                      cat: &mut String,
                      kws: &mut Vec<String>,
+                     kw_seen: &mut std::collections::HashSet<String>,
                      lines: &mut Vec<String>| {
             let t: String = title.trim().chars().take(120).collect();
             let body: String = lines.join("\n").trim().chars().take(4000).collect();
@@ -458,6 +495,7 @@ pub fn parse_kb_bulk_import(
             title.clear();
             cat.clear();
             kws.clear();
+            kw_seen.clear();
             lines.clear();
         };
 
@@ -473,6 +511,7 @@ pub fn parse_kb_bulk_import(
                     &mut cur_title,
                     &mut cur_category,
                     &mut cur_keywords,
+                    &mut cur_kw_seen,
                     &mut cur_lines,
                 );
                 cur_title = rest.trim().to_string();
@@ -515,12 +554,11 @@ pub fn parse_kb_bulk_import(
                 });
             if let Some(rest) = kw_rest {
                 for part in rest.split([',', '，', ';', '；', '、']) {
+                    if cur_keywords.len() >= 30 {
+                        break;
+                    }
                     let clean: String = part.trim().chars().take(60).collect();
-                    if !clean.is_empty()
-                        && !cur_keywords
-                            .iter()
-                            .any(|existing| existing.to_lowercase() == clean.to_lowercase())
-                    {
+                    if !clean.is_empty() && cur_kw_seen.insert(clean.to_lowercase()) {
                         cur_keywords.push(clean);
                     }
                 }
@@ -533,6 +571,7 @@ pub fn parse_kb_bulk_import(
             &mut cur_title,
             &mut cur_category,
             &mut cur_keywords,
+            &mut cur_kw_seen,
             &mut cur_lines,
         );
     }
@@ -558,6 +597,7 @@ pub async fn import_kb(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<ImportKbReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    ensure_unscoped_kb_mutation(&principal)?;
     if req.raw_text.len() > 2 * 1024 * 1024 {
         return Err(AppError::bad_request(
             "单次导入知识库文本不能超过 2 MB，请拆分后导入",
@@ -568,6 +608,12 @@ pub async fn import_kb(
     let default_category = req.default_category;
     let entries = tokio::task::spawn_blocking(move || -> AppResult<Vec<KnowledgeBaseEntry>> {
         let entries = parse_kb_bulk_import(&raw_text, &default_category)?;
+        let existing_count = storage.list_kb_entries()?.len();
+        if existing_count.saturating_add(entries.len()) > MAX_KB_TOTAL_ENTRIES {
+            return Err(AppError::bad_request(format!(
+                "导入后知识库条目总数将超过上限（{MAX_KB_TOTAL_ENTRIES} 条，当前已有 {existing_count} 条），请先清理过期条目"
+            )));
+        }
         for entry in &entries {
             storage.upsert_kb_entry(entry)?;
         }
@@ -611,14 +657,25 @@ pub async fn test_kb(
         return Err(AppError::bad_request("规则提示词长度不能超过 8000 字符"));
     }
     let storage = state.storage.clone();
-    let all = tokio::task::spawn_blocking(move || storage.list_kb_entries())
-        .await
-        .map_err(|e| AppError::internal(format!("读取知识库线程异常: {e}")))??;
-    let matched = select_relevant_kb_entries(&all, q, 6);
-    let context = format_kb_context(&matched);
+    let q_owned = q.to_string();
+    let with_ai = req.with_ai;
+    let (matched, context, settings_opt) = tokio::task::spawn_blocking(
+        move || -> AppResult<(Vec<KnowledgeBaseEntry>, String, Option<crate::models::AppSettings>)> {
+            let all = storage.list_kb_entries()?;
+            let matched = select_relevant_kb_entries(&all, &q_owned, 6);
+            let context = format_kb_context(&matched);
+            let settings = if with_ai {
+                Some(storage.get_settings()?)
+            } else {
+                None
+            };
+            Ok((matched, context, settings))
+        },
+    )
+    .await
+    .map_err(|e| AppError::internal(format!("匹配知识库线程异常: {e}")))??;
 
-    let ai_reply = if req.with_ai {
-        let settings = state.storage.get_settings()?;
+    let ai_reply = if let Some(settings) = settings_opt {
         Some(
             generate_ai_auto_reply(
                 &settings,
@@ -676,7 +733,11 @@ fn normalize_api_key_role(raw: &str, allow_empty_default: bool) -> AppResult<&'s
     }
 }
 
-fn normalize_api_key_tags(raw: &[String]) -> Vec<String> {
+/// 严格清洗 API Key 授权标签：传入非空数组但全为空白/`#` 时拒绝静默扩大为全部分组权限，超 20 个时显式报错。
+fn normalize_api_key_tags(raw: &[String]) -> AppResult<Vec<String>> {
+    if raw.len() > 200 {
+        return Err(AppError::bad_request("API Key 授权标签输入项过多（上限 200 项）"));
+    }
     let mut out = Vec::new();
     for item in raw {
         for part in item.split([',', '，', ';', '；']) {
@@ -688,17 +749,19 @@ fn normalize_api_key_tags(raw: &[String]) -> Vec<String> {
                 .take(32)
                 .collect();
             if !clean.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&clean)) {
+                if out.len() >= 20 {
+                    return Err(AppError::bad_request("API Key 授权标签最多配置 20 个"));
+                }
                 out.push(clean);
             }
-            if out.len() >= 20 {
-                break;
-            }
-        }
-        if out.len() >= 20 {
-            break;
         }
     }
-    out
+    if !raw.is_empty() && out.is_empty() {
+        return Err(AppError::bad_request(
+            "API Key 授权标签无效（请勿仅包含空白、分隔符或 # 符号；如需开放全部分组请传空数组 []）",
+        ));
+    }
+    Ok(out)
 }
 
 pub async fn create_api_key(
@@ -714,7 +777,7 @@ pub async fn create_api_key(
     let allowed_tags = if role == "admin" {
         Vec::new()
     } else {
-        normalize_api_key_tags(&req.allowed_tags)
+        normalize_api_key_tags(&req.allowed_tags)?
     };
     let (raw_key, key_prefix, key_hash) = generate_api_key();
     let rec = ApiKeyRecord {
@@ -728,7 +791,11 @@ pub async fn create_api_key(
         last_used_at: String::new(),
         created_at: now_str(),
     };
-    state.storage.upsert_api_key(&rec)?;
+    let st = state.storage.clone();
+    let rec_save = rec.clone();
+    tokio::task::spawn_blocking(move || st.upsert_api_key(&rec_save))
+        .await
+        .map_err(|e| AppError::internal(format!("创建 API Key 线程异常: {e}")))??;
     state.tasks.append_audit_log(
         "-",
         "签发开放 API Key",
@@ -764,47 +831,59 @@ pub async fn update_api_key(
     {
         return Err(AppError::bad_request("请至少指定一项要修改的 API Key 属性"));
     }
-    let mut rec = state
-        .storage
-        .get_api_key(&id)?
-        .ok_or_else(|| AppError::not_found("API Key 不存在"))?;
-
     let is_self_key = principal.api_key_id.as_deref() == Some(id.as_str());
-    if is_self_key {
-        if req.enabled == Some(false) {
-            return Err(AppError::bad_request("不能停用当前正在鉴权的 API Key"));
-        }
-        if let Some(ref r) = req.role {
-            if normalize_api_key_role(r, false)? != "admin" {
-                return Err(AppError::bad_request("不能降级当前正在鉴权的管理员 API Key 角色"));
-            }
-        }
-    }
-
-    if let Some(ref raw_name) = req.name {
+    let next_name: Option<String> = if let Some(ref raw_name) = req.name {
         let cleaned: String = raw_name.trim().chars().take(80).collect();
         if cleaned.is_empty() {
             return Err(AppError::bad_request("API Key 名称不能为空"));
         }
-        rec.name = cleaned;
+        Some(cleaned)
+    } else {
+        None
+    };
+    let next_role: Option<String> = if let Some(ref raw_role) = req.role {
+        let r = normalize_api_key_role(raw_role, false)?;
+        if is_self_key && r != "admin" {
+            return Err(AppError::bad_request("不能降级当前正在鉴权的管理员 API Key 角色"));
+        }
+        Some(r.to_string())
+    } else {
+        None
+    };
+    if is_self_key && req.enabled == Some(false) {
+        return Err(AppError::bad_request("不能停用当前正在鉴权的 API Key"));
     }
-    if let Some(ref raw_role) = req.role {
-        rec.role = normalize_api_key_role(raw_role, false)?.to_string();
-    }
-    if let Some(ref raw_tags) = req.allowed_tags {
-        rec.allowed_tags = if rec.role == "admin" {
-            Vec::new()
+    let st = state.storage.clone();
+    let id_b = id.clone();
+    let req_tags = req.allowed_tags;
+    let req_enabled = req.enabled;
+    let rec = tokio::task::spawn_blocking(move || -> AppResult<ApiKeyRecord> {
+        let prev = st
+            .get_api_key(&id_b)?
+            .ok_or_else(|| AppError::not_found("API Key 不存在"))?;
+        let eff_role = next_role.as_deref().unwrap_or(&prev.role);
+        let next_tags: Option<Vec<String>> = if let Some(ref raw_tags) = req_tags {
+            if eff_role == "admin" {
+                Some(Vec::new())
+            } else {
+                Some(normalize_api_key_tags(raw_tags)?)
+            }
+        } else if eff_role == "admin" && !prev.allowed_tags.is_empty() {
+            Some(Vec::new())
         } else {
-            normalize_api_key_tags(raw_tags)
+            None
         };
-    } else if rec.role == "admin" && !rec.allowed_tags.is_empty() {
-        rec.allowed_tags.clear();
-    }
-    if let Some(en) = req.enabled {
-        rec.enabled = en;
-    }
-
-    state.storage.upsert_api_key(&rec)?;
+        st.update_api_key_atomic(
+            &id_b,
+            next_name.as_deref(),
+            next_role.as_deref(),
+            next_tags.as_deref(),
+            req_enabled,
+        )?
+        .ok_or_else(|| AppError::not_found("API Key 不存在或已被吊销"))
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("更新 API Key 线程异常: {e}")))??;
     let scope_desc = if rec.role == "admin" || rec.allowed_tags.is_empty() {
         "全部分组".to_string()
     } else {
@@ -833,16 +912,22 @@ pub async fn rotate_api_key(
     Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let existing = state
-        .storage
-        .get_api_key(&id)?
-        .ok_or_else(|| AppError::not_found("API Key 不存在"))?;
-    let old_prefix = existing.key_prefix.clone();
     let (raw_key, new_prefix, new_hash) = generate_api_key();
-    let updated = state
-        .storage
-        .rotate_api_key(&id, &new_prefix, &new_hash)?
-        .ok_or_else(|| AppError::not_found("API Key 不存在"))?;
+    let st = state.storage.clone();
+    let id_b = id.clone();
+    let (old_prefix, updated) =
+        tokio::task::spawn_blocking(move || -> AppResult<(String, ApiKeyRecord)> {
+            let existing = st
+                .get_api_key(&id_b)?
+                .ok_or_else(|| AppError::not_found("API Key 不存在"))?;
+            let old_prefix = existing.key_prefix.clone();
+            let updated = st
+                .rotate_api_key(&id_b, &new_prefix, &new_hash)?
+                .ok_or_else(|| AppError::not_found("API Key 不存在"))?;
+            Ok((old_prefix, updated))
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("轮换 API Key 线程异常: {e}")))??;
     state.tasks.append_audit_log(
         "-",
         "轮换开放 API Key",
@@ -870,9 +955,12 @@ pub async fn toggle_api_key(
     if !req.enabled && principal.api_key_id.as_deref() == Some(id.as_str()) {
         return Err(AppError::bad_request("不能停用当前正在鉴权的 API Key"));
     }
-    let updated = state
-        .storage
-        .toggle_api_key(&id, req.enabled)?
+    let st = state.storage.clone();
+    let id_b = id.clone();
+    let enabled = req.enabled;
+    let updated = tokio::task::spawn_blocking(move || st.toggle_api_key(&id_b, enabled))
+        .await
+        .map_err(|e| AppError::internal(format!("更新 API Key 状态线程异常: {e}")))??
         .ok_or_else(|| AppError::not_found("API Key 不存在"))?;
     state.tasks.append_audit_log(
         "-",
@@ -897,8 +985,16 @@ pub async fn delete_api_key(
     if principal.api_key_id.as_deref() == Some(id.as_str()) {
         return Err(AppError::bad_request("不能吊销当前正在鉴权的 API Key"));
     }
-    let existing = state.storage.get_api_key(&id).ok().flatten();
-    let deleted = state.storage.delete_api_key(&id)?;
+    let st = state.storage.clone();
+    let id_b = id.clone();
+    let (existing, deleted) =
+        tokio::task::spawn_blocking(move || -> AppResult<(Option<ApiKeyRecord>, bool)> {
+            let existing = st.get_api_key(&id_b)?;
+            let deleted = st.delete_api_key(&id_b)?;
+            Ok((existing, deleted))
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("吊销 API Key 线程异常: {e}")))??;
     if !deleted {
         return Err(AppError::not_found("API Key 不存在"));
     }

@@ -557,13 +557,22 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 /// 按 RBAC 角色过滤并脱敏 SSE 实时事件：
-/// - `support`（仅客服）屏蔽系统审计/任务日志流、非自动回复任务及其明细，并脱敏账号代理账密，与 REST 接口权限保持严格一致。
+/// - `support`（仅客服）屏蔽系统审计/任务日志流、非自动回复任务及其明细，并脱敏账号代理账密；
+/// - 非 `admin` 角色（含 `operator`）屏蔽管理员专属「批量安全加固」任务事件，与 REST 权限严格一致。
 pub(crate) fn filter_sse_event_for_role(
     ev: SseEvent,
     role: &str,
     allowed_task_ids: &mut HashSet<String>,
 ) -> Option<SseEvent> {
+    if role == "admin" {
+        return Some(ev);
+    }
     if role != "support" {
+        if let SseEvent::TaskUpdated(ref task) = ev {
+            if task.kind == TaskKind::SecurityHarden {
+                return None;
+            }
+        }
         return Some(ev);
     }
     match ev {
@@ -758,6 +767,21 @@ async fn sse_handler(
     } else {
         (HashMap::new(), HashSet::new())
     };
+    let mut blocked_admin_task_ids: HashSet<String> = if principal.role != "admin" {
+        let storage = state.storage.clone();
+        tokio::task::spawn_blocking(move || {
+            storage
+                .list_tasks(Some(&[TaskKind::SecurityHarden]))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|t| t.id)
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    } else {
+        HashSet::new()
+    };
     let principal_user_lower = principal.username.trim().to_ascii_lowercase();
     let s = stream! {
         let init = SseEvent::Heartbeat { ts: Utc::now().timestamp() };
@@ -795,6 +819,31 @@ async fn sse_handler(
                 msg = rx.recv() => {
                     match msg {
                         Ok(ev) => {
+                            // 管理员专属「批量安全加固」任务及其明细/倒计时/删除事件一律不对非 admin 推送
+                            if principal.role != "admin" {
+                                match &ev {
+                                    SseEvent::TaskUpdated(t) if t.kind == TaskKind::SecurityHarden => {
+                                        blocked_admin_task_ids.insert(t.id.clone());
+                                        continue;
+                                    }
+                                    SseEvent::TaskCountdown { id, .. }
+                                        if blocked_admin_task_ids.contains(id) =>
+                                    {
+                                        continue;
+                                    }
+                                    SseEvent::TaskItemUpdated(item)
+                                        if blocked_admin_task_ids.contains(&item.task_id) =>
+                                    {
+                                        continue;
+                                    }
+                                    SseEvent::TaskDeleted { id }
+                                        if blocked_admin_task_ids.remove(id) =>
+                                    {
+                                        continue;
+                                    }
+                                    _ => {}
+                                }
+                            }
                             // 账号标签分组隔离：过滤不属于当前子账号授权标签范围的事件并实时回收改标账号权限
                             let ev = if is_scoped {
                                 match apply_scoped_sse_filter(

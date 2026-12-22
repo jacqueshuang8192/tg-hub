@@ -409,6 +409,17 @@ pub(crate) fn normalize_lead_status(raw: &str) -> &'static str {
     }
 }
 
+#[derive(Debug, Default, Clone)]
+pub struct PanelUserPatch {
+    pub role: Option<String>,
+    pub enabled: Option<bool>,
+    pub remark: Option<String>,
+    pub password_hash: Option<String>,
+    pub allowed_tags: Option<Vec<String>>,
+    pub bump_token_version: bool,
+    pub updated_at: String,
+}
+
 impl Storage {
     /// Open embedded SQLite backend (default mode, also used by unit tests).
     pub fn open(db_path: PathBuf, dedup_db_path: PathBuf, logs_path: PathBuf) -> AppResult<Self> {
@@ -2643,6 +2654,24 @@ impl Storage {
         }
     }
 
+    pub fn insert_panel_user(&self, user: &PanelUser) -> AppResult<()> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.insert_panel_user(user),
+            DbBackend::Mysql(m) => m.insert_panel_user(user),
+        }
+    }
+
+    pub fn update_panel_user_atomic(
+        &self,
+        id: &str,
+        patch: &PanelUserPatch,
+    ) -> AppResult<Option<PanelUser>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.update_panel_user_atomic(id, patch),
+            DbBackend::Mysql(m) => m.update_panel_user_atomic(id, patch),
+        }
+    }
+
     pub fn delete_panel_user(&self, id: &str) -> AppResult<bool> {
         match &self.backend {
             DbBackend::Sqlite(s) => s.delete_panel_user(id),
@@ -2993,6 +3022,20 @@ impl Storage {
         match &self.backend {
             DbBackend::Sqlite(s) => s.upsert_api_key(rec),
             DbBackend::Mysql(m) => m.upsert_api_key(rec),
+        }
+    }
+
+    pub fn update_api_key_atomic(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        role: Option<&str>,
+        allowed_tags: Option<&[String]>,
+        enabled: Option<bool>,
+    ) -> AppResult<Option<ApiKeyRecord>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.update_api_key_atomic(id, name, role, allowed_tags, enabled),
+            DbBackend::Mysql(m) => m.update_api_key_atomic(id, name, role, allowed_tags, enabled),
         }
     }
 
