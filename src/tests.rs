@@ -38777,3 +38777,153 @@ async fn test_round236_workers_and_scheduler_hardening() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round238_auth_ssrf_webhook_vendor_and_parser_hardening() {
+    use crate::auth::{api_key_hash_version, generate_api_key, role_allows_route};
+    use crate::models::AppSettings;
+    use crate::notify::{
+        classify_webhook_vendor, generate_ai_auto_reply, generate_copy_variants,
+        is_forbidden_webhook_ip, rewrite_relay_text_with_ai, summarize_inbox_conversation,
+        translate_text_with_settings,
+    };
+    use std::net::IpAddr;
+
+    // 1. role_allows_route 严格 fail-closed：未知/空/畸形角色不得落入 support 白名单
+    for bogus_role in ["", "viewer", "guest", "superadmin", "SUPPORT", "operator "] {
+        for (method, path) in [
+            ("GET", "/events"),
+            ("GET", "/dashboard"),
+            ("GET", "/inbox"),
+            ("POST", "/inbox/send"),
+            ("GET", "/auto-reply/rules"),
+            ("GET", "/accounts"),
+            ("GET", "/auth/me"),
+        ] {
+            assert!(
+                !role_allows_route(bogus_role, method, path),
+                "bogus role {bogus_role:?} must be denied on {method} {path}"
+            );
+        }
+    }
+    // 合法角色仍保持预期权限
+    assert!(role_allows_route("admin", "DELETE", "/accounts/acc1"));
+    assert!(role_allows_route("operator", "GET", "/accounts"));
+    assert!(!role_allows_route("operator", "PUT", "/settings"));
+    assert!(role_allows_route("support", "GET", "/inbox"));
+    assert!(!role_allows_route("support", "POST", "/broadcast/start"));
+
+    // 2. api_key_hash_version 与 generate_api_key 多字节 UTF-8 安全（不触发 char-boundary panic）
+    assert_eq!(api_key_hash_version("中文密钥哈希测试字符串超过十五字节"), 1);
+    assert_eq!(api_key_hash_version(""), 1);
+    assert_eq!(api_key_hash_version("000000000000000"), 1);
+    assert!(api_key_hash_version("abcdef1234567890abcd") > 1);
+    let (raw_key, prefix, hash) = generate_api_key();
+    assert!(raw_key.starts_with("tghub_"));
+    assert_eq!(prefix.len(), "tghub_".len() + 8);
+    assert!(api_key_hash_version(&hash) > 0);
+
+    // 3. SSRF 防护扩展：Teredo (2001:0000::/32) 按位取反 IPv4 与 IPv4-translated (::ffff:0:a.b.c.d)
+    for forbidden in [
+        "2001:0:4136:e378:8000:63bf:80ff:fffe", // Teredo -> 127.0.0.1
+        "2001:0:4136:e378:8000:63bf:5601:5601", // Teredo -> 169.254.169.254
+        "2001:0:4136:e378:8000:63bf:9b9b:9b37", // Teredo -> 100.100.100.200 (Aliyun IMDS)
+        "::ffff:0:127.0.0.1",                   // IPv4-translated loopback
+        "::ffff:0:169.254.169.254",             // IPv4-translated cloud IMDS
+        "::ffff:0:100.100.100.200",             // IPv4-translated Aliyun IMDS
+    ] {
+        let ip: IpAddr = forbidden.parse().unwrap();
+        assert!(
+            is_forbidden_webhook_ip(ip),
+            "expected SSRF IP {forbidden} to be blocked"
+        );
+    }
+    for allowed in [
+        "2001:0:4136:e378:8000:63bf:f7f7:f7f7", // Teredo -> 8.8.8.8
+        "::ffff:0:8.8.8.8",                     // IPv4-translated public IP
+    ] {
+        let ip: IpAddr = allowed.parse().unwrap();
+        assert!(
+            !is_forbidden_webhook_ip(ip),
+            "expected public embedded IP {allowed} to be allowed"
+        );
+    }
+
+    // 4. classify_webhook_vendor 精确基于解析 host 与路径前缀分类，杜绝查询参数/路径误判
+    assert_eq!(
+        classify_webhook_vendor("https://open.feishu.cn/open-apis/bot/v2/hook/abc"),
+        "feishu"
+    );
+    assert_eq!(
+        classify_webhook_vendor("https://open.larksuite.com./open-apis/bot/v2/hook/abc"),
+        "feishu"
+    );
+    assert_eq!(
+        classify_webhook_vendor("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=1"),
+        "wecom"
+    );
+    assert_eq!(
+        classify_webhook_vendor("https://oapi.dingtalk.com/robot/send?access_token=1"),
+        "dingtalk"
+    );
+    assert_eq!(
+        classify_webhook_vendor("https://discord.com/api/webhooks/123456/secret"),
+        "discord"
+    );
+    assert_eq!(
+        classify_webhook_vendor("https://discordapp.com/api/webhooks/123456/secret"),
+        "discord"
+    );
+    assert_eq!(
+        classify_webhook_vendor("https://hooks.mycorp.com/ingest?from=open.feishu.cn"),
+        "generic"
+    );
+    assert_eq!(
+        classify_webhook_vendor("https://evil.example/discord.com/api/webhooks/123"),
+        "generic"
+    );
+    assert_eq!(
+        classify_webhook_vendor("https://discord.com/channels/123/456"),
+        "generic"
+    );
+    assert_eq!(classify_webhook_vendor("not-a-url"), "generic");
+
+    // 5. AI / 翻译 API Key 拒绝换行/控制字符（所有 5 条调用链路均在联网前立即拦截）
+    let mut bad_ai_settings = AppSettings::default();
+    bad_ai_settings.translate_enabled = true;
+    bad_ai_settings.translate_provider = "openai".into();
+    bad_ai_settings.translate_api_url = "https://1.1.1.1/v1/chat/completions".into();
+    bad_ai_settings.translate_api_key = "sk-valid\r\nX-Injected: bad".into();
+
+    let err1 = translate_text_with_settings(&bad_ai_settings, "hello", "zh-CN")
+        .await
+        .unwrap_err();
+    assert!(err1.to_string().contains("换行或控制字符"));
+
+    let err2 = generate_ai_auto_reply(
+        &bad_ai_settings,
+        "friendly",
+        "",
+        &[(false, "hi".into())],
+        "Alice",
+        "hi",
+    )
+    .await
+    .unwrap_err();
+    assert!(err2.to_string().contains("换行或控制字符"));
+
+    let err3 = generate_copy_variants(&bad_ai_settings, "promo text", 2, "broadcast")
+        .await
+        .unwrap_err();
+    assert!(err3.to_string().contains("换行或控制字符"));
+
+    let err4 = rewrite_relay_text_with_ai(&bad_ai_settings, "raw post", "rewrite")
+        .await
+        .unwrap_err();
+    assert!(err4.to_string().contains("换行或控制字符"));
+
+    let err5 = summarize_inbox_conversation(&bad_ai_settings, "Bob", &[(false, "price?".into())])
+        .await
+        .unwrap_err();
+    assert!(err5.to_string().contains("换行或控制字符"));
+}

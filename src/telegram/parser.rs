@@ -244,8 +244,9 @@ fn make_target(kind: GroupTargetKind, value: &str) -> GroupTarget {
     let (link, label) = match kind {
         GroupTargetKind::Public => (format!("https://t.me/{value}"), format!("@{value}")),
         GroupTargetKind::Invite => {
-            let short = if value.len() > 10 {
-                format!("{}…", &value[..10])
+            let short = if value.chars().count() > 10 {
+                let head: String = value.chars().take(10).collect();
+                format!("{head}…")
             } else {
                 value.to_string()
             };

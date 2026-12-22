@@ -67,6 +67,38 @@ pub fn is_forbidden_webhook_ip(ip: IpAddr) -> bool {
                     return true;
                 }
             }
+            // 拦截 Teredo (2001:0000::/32) 中按位取反嵌入的高危 IPv4 地址（如回环/元数据隧道绕过）
+            if segs[0] == 0x2001 && segs[1] == 0x0000 {
+                let s6 = !segs[6];
+                let s7 = !segs[7];
+                let embedded = std::net::Ipv4Addr::new(
+                    (s6 >> 8) as u8,
+                    (s6 & 0xff) as u8,
+                    (s7 >> 8) as u8,
+                    (s7 & 0xff) as u8,
+                );
+                if is_forbidden_v4(embedded) {
+                    return true;
+                }
+            }
+            // 拦截 IPv4-translated (::ffff:0:a.b.c.d, RFC 2765) 中嵌入的高危 IPv4 地址
+            if segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0xffff
+                && segs[5] == 0
+            {
+                let embedded = std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                if is_forbidden_v4(embedded) {
+                    return true;
+                }
+            }
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 is_forbidden_v4(mapped)
             } else if let Some(compat) = v6.to_ipv4() {
@@ -652,6 +684,31 @@ pub fn emit_alert_async(
     });
 }
 
+/// 根据解析后的精确 URL 主机名（及 Discord 路径前缀）识别 Webhook 厂商协议格式，
+/// 避免通用 Webhook 查询参数中偶含厂商域名时被误判为飞书/企微/钉钉/Discord 载荷结构。
+pub(crate) fn classify_webhook_vendor(webhook_url: &str) -> &'static str {
+    let Ok(parsed) = Url::parse(webhook_url.trim()) else {
+        return "generic";
+    };
+    let host = parsed
+        .host_str()
+        .map(|h| {
+            h.trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim_end_matches('.')
+                .to_ascii_lowercase()
+        })
+        .unwrap_or_default();
+    let path_lower = parsed.path().to_ascii_lowercase();
+    match host.as_str() {
+        "open.feishu.cn" | "open.larksuite.com" => "feishu",
+        "qyapi.weixin.qq.com" => "wecom",
+        "oapi.dingtalk.com" => "dingtalk",
+        "discord.com" | "discordapp.com" if path_lower.starts_with("/api/webhooks") => "discord",
+        _ => "generic",
+    }
+}
+
 /// Synchronously deliver a notification using configured Webhook and/or Telegram Bot.
 /// Telegram Bot requests automatically honor the configured global SOCKS5/HTTP proxy.
 pub async fn send_notification(
@@ -683,34 +740,27 @@ pub async fn send_notification(
         match wh_valid {
             Err(e) => errors.push(e.to_string()),
             Ok(()) => {
-                let lower = webhook.to_ascii_lowercase();
-                let payload = if lower.contains("open.feishu.cn") || lower.contains("open.larksuite.com") {
-                    json!({
+                let payload = match classify_webhook_vendor(webhook) {
+                    "feishu" => json!({
                         "msg_type": "text",
                         "content": { "text": truncate_notification_utf8_bytes(&full_text, 8000) }
-                    })
-                } else if lower.contains("qyapi.weixin.qq.com") {
-                    json!({
+                    }),
+                    "wecom" => json!({
                         "msgtype": "text",
                         "text": { "content": truncate_notification_utf8_bytes(&full_text, 2000) }
-                    })
-                } else if lower.contains("oapi.dingtalk.com") {
-                    json!({
+                    }),
+                    "dingtalk" => json!({
                         "msgtype": "text",
                         "text": { "content": truncate_notification_utf8_bytes(&full_text, 8000) }
-                    })
-                } else if lower.contains("discord.com/api/webhooks")
-                    || lower.contains("discordapp.com/api/webhooks")
-                {
-                    json!({ "content": truncate_notification_text(&full_text, 1980) })
-                } else {
-                    json!({
+                    }),
+                    "discord" => json!({ "content": truncate_notification_text(&full_text, 1980) }),
+                    _ => json!({
                         "event": event,
                         "title": title,
                         "message": body,
                         "text": full_text,
                         "time": now
-                    })
+                    }),
                 };
 
                 // 按目标域名智能路由：内网与国内钉钉/企微/飞书直连，海外 Discord/Slack/Lark 自动遵循全局代理
@@ -845,9 +895,11 @@ pub async fn translate_text_with_settings(
         return Err(AppError::bad_request("请先在系统设置中配置翻译 API 地址"));
     }
     validate_webhook_url(api_url)?;
-    validate_webhook_resolved_ips(api_url).await?;
-
     let api_key = settings.translate_api_key.trim();
+    if api_key.chars().any(|c| c.is_control()) {
+        return Err(AppError::bad_request("翻译 / AI API Key 不能包含换行或控制字符"));
+    }
+    validate_webhook_resolved_ips(api_url).await?;
     let provider = settings.translate_provider.trim().to_ascii_lowercase();
     let lang = if target_lang.trim().is_empty() {
         settings.translate_default_target.trim()
@@ -1190,6 +1242,10 @@ pub async fn generate_ai_auto_reply(
         return Err(AppError::bad_request("未配置 OpenAI 兼容 API 地址"));
     }
     validate_webhook_url(api_url)?;
+    let api_key = settings.translate_api_key.trim();
+    if api_key.chars().any(|c| c.is_control()) {
+        return Err(AppError::bad_request("翻译 / AI API Key 不能包含换行或控制字符"));
+    }
     validate_webhook_resolved_ips(api_url).await?;
 
     let model = if settings.translate_model.trim().is_empty() {
@@ -1221,7 +1277,6 @@ pub async fn generate_ai_auto_reply(
 
     let client = build_http_client_for_url(settings, api_url)?;
     let mut req = client.post(api_url).json(&payload);
-    let api_key = settings.translate_api_key.trim();
     if !api_key.is_empty() {
         req = req.bearer_auth(api_key);
     }
@@ -1432,6 +1487,10 @@ pub async fn generate_copy_variants(
         return Err(AppError::bad_request("未配置 OpenAI 兼容 API 地址"));
     }
     validate_webhook_url(api_url)?;
+    let api_key = settings.translate_api_key.trim();
+    if api_key.chars().any(|c| c.is_control()) {
+        return Err(AppError::bad_request("翻译 / AI API Key 不能包含换行或控制字符"));
+    }
     validate_webhook_resolved_ips(api_url).await?;
 
     let n = count.clamp(2, 5);
@@ -1465,7 +1524,6 @@ pub async fn generate_copy_variants(
 
     let client = build_http_client_for_url(settings, api_url)?;
     let mut req = client.post(api_url).json(&payload);
-    let api_key = settings.translate_api_key.trim();
     if !api_key.is_empty() {
         req = req.bearer_auth(api_key);
     }
@@ -1708,6 +1766,10 @@ pub async fn rewrite_relay_text_with_ai(
         return Err(AppError::bad_request("未配置 OpenAI 兼容 API 地址"));
     }
     validate_webhook_url(api_url)?;
+    let api_key = settings.translate_api_key.trim();
+    if api_key.chars().any(|c| c.is_control()) {
+        return Err(AppError::bad_request("翻译 / AI API Key 不能包含换行或控制字符"));
+    }
     validate_webhook_resolved_ips(api_url).await?;
 
     let src: String = raw_text.trim().chars().take(3200).collect();
@@ -1738,7 +1800,6 @@ pub async fn rewrite_relay_text_with_ai(
     });
     let client = build_http_client_for_url(settings, api_url)?;
     let mut req = client.post(api_url).json(&payload);
-    let api_key = settings.translate_api_key.trim();
     if !api_key.is_empty() {
         req = req.bearer_auth(api_key);
     }
@@ -1923,10 +1984,15 @@ async fn send_business_event_webhook_once(
     })?;
 
     let client = build_http_client_for_url(settings, url).map_err(|e| (e, Some(400), None))?;
+    let safe_event_hdr: String = event
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
     let mut req = client
         .post(url)
         .header("Content-Type", "application/json")
-        .header("X-TGHub-Event", event);
+        .header("X-TGHub-Event", safe_event_hdr);
     let secret = settings.event_webhook_secret.trim();
     if !secret.is_empty() {
         let sig = sign_webhook_payload(secret, &body_bytes);
@@ -2265,6 +2331,10 @@ pub async fn summarize_inbox_conversation(
         return Err(AppError::bad_request("未配置 OpenAI 兼容 API 地址"));
     }
     validate_webhook_url(api_url)?;
+    let api_key = settings.translate_api_key.trim();
+    if api_key.chars().any(|c| c.is_control()) {
+        return Err(AppError::bad_request("翻译 / AI API Key 不能包含换行或控制字符"));
+    }
     validate_webhook_resolved_ips(api_url).await?;
 
     let model = if settings.translate_model.trim().is_empty() {
@@ -2309,7 +2379,6 @@ pub async fn summarize_inbox_conversation(
 
     let client = build_http_client_for_url(settings, api_url)?;
     let mut req = client.post(api_url).json(&payload);
-    let api_key = settings.translate_api_key.trim();
     if !api_key.is_empty() {
         req = req.bearer_auth(api_key);
     }

@@ -456,6 +456,7 @@ pub async fn check_account_restriction(
             };
         }
         tokio::select! {
+            biased;
             _ = cancel.cancelled() => {
                 return RestrictionCheckResult {
                     status: "已停止".into(),
@@ -1017,6 +1018,7 @@ pub async fn check_username_for_account(
                     && attempt + 1 < max_attempts
                 {
                     tokio::select! {
+                        biased;
                         _ = cancel.cancelled() => return (false, candidate, "已停止".into()),
                         _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
                     }
@@ -1025,6 +1027,7 @@ pub async fn check_username_for_account(
             }
         }
         tokio::select! {
+            biased;
             _ = cancel.cancelled() => return (false, candidate, "已停止".into()),
             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
         }
@@ -1344,6 +1347,7 @@ where
         emit("头像", "执行中", "正在上传头像");
         let mut cursor = Cursor::new(jpeg);
         let upload_outcome = tokio::select! {
+            biased;
             _ = cancel.cancelled() => None,
             res = tokio::time::timeout(
                 Duration::from_secs(30),

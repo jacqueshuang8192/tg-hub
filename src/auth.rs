@@ -477,7 +477,8 @@ pub fn generate_api_key() -> (String, String, String) {
     rand::rng().fill(&mut raw_bytes);
     let body = hex::encode(raw_bytes);
     let raw = format!("tghub_{body}");
-    let prefix = format!("tghub_{}", &body[..8]);
+    let short_body: String = body.chars().take(8).collect();
+    let prefix = format!("tghub_{short_body}");
     let hash = hash_api_key(&raw);
     (raw, prefix, hash)
 }
@@ -491,9 +492,8 @@ pub fn hash_api_key(raw: &str) -> String {
 
 /// 从 API Key 的 SHA-256 哈希派生稳定的 60-bit 正整数版本指纹，供长连接 SSE 心跳核验密钥是否已被轮换。
 pub(crate) fn api_key_hash_version(key_hash: &str) -> i64 {
-    let trimmed = key_hash.trim();
-    let take = trimmed.len().min(15);
-    i64::from_str_radix(&trimmed[..take], 16)
+    let prefix: String = key_hash.trim().chars().take(15).collect();
+    i64::from_str_radix(&prefix, 16)
         .ok()
         .filter(|v| *v > 0)
         .unwrap_or(1)
@@ -797,6 +797,10 @@ pub fn role_allows_route(role: &str, method: &str, raw_path: &str) -> bool {
             return false;
         }
         return true;
+    }
+    // 严格 fail-closed：未知或异常角色一律拒绝访问，防止越权落入 support 白名单
+    if role != "support" {
+        return false;
     }
 
     // support（仅客服回复）：白名单放行（聚合收件箱、聊天历史回复、私聊自动回复规则、只读知识库与个人改密）

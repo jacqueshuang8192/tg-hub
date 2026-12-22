@@ -768,6 +768,7 @@ async fn sse_handler(
         interval.tick().await;
         loop {
             tokio::select! {
+                biased;
                 _ = shutdown_cancel.cancelled() => {
                     break;
                 }

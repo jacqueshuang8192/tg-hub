@@ -175,6 +175,7 @@ pub async fn prepare_proxy_url(cfg: &ProxyConfig) -> AppResult<ProxyGuard> {
             let task = tokio::spawn(async move {
                 loop {
                     tokio::select! {
+                        biased;
                         _ = loop_cancel.cancelled() => break,
                         accepted = listener.accept() => {
                             match accepted {
@@ -188,6 +189,7 @@ pub async fn prepare_proxy_url(cfg: &ProxyConfig) -> AppResult<ProxyGuard> {
                                     tokio::spawn(async move {
                                         let _permit = permit;
                                         tokio::select! {
+                                            biased;
                                             _ = child_cancel.cancelled() => {},
                                             res = handle_socks5_to_http(stream, up) => {
                                                 if let Err(e) = res {
@@ -201,6 +203,7 @@ pub async fn prepare_proxy_url(cfg: &ProxyConfig) -> AppResult<ProxyGuard> {
                                     // 瞬态 accept 错误（如 ECONNABORTED / 临时 fd 紧张）不永久杀死本地代理桥接
                                     debug!("HTTP proxy bridge accept transient error: {e}");
                                     tokio::select! {
+                                        biased;
                                         _ = loop_cancel.cancelled() => break,
                                         _ = tokio::time::sleep(Duration::from_millis(50)) => {}
                                     }

@@ -179,6 +179,7 @@ where
         on_tick(rem);
         let step = (deadline - now).min(Duration::from_secs(1));
         tokio::select! {
+            biased;
             _ = cancel.cancelled() => return false,
             _ = tokio::time::sleep(step) => {}
         }
@@ -274,6 +275,7 @@ where
                 }
                 report_wait(reason, secs);
                 tokio::select! {
+                    biased;
                     _ = cancel.cancelled() => return Err(PolicyWaitOutcome::Stopped),
                     _ = tokio::time::sleep(Duration::from_secs(1)) => {}
                 }
