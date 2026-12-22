@@ -157,7 +157,9 @@ pub(crate) fn parse_invite_group_id(raw: &str) -> Option<i64> {
             let id_part = after.split(['/', '?', '#']).next().unwrap_or("").trim();
             if let Ok(bare) = id_part.parse::<i64>() {
                 if bare > 0 {
-                    return Some(-1_000_000_000_000i64 - bare);
+                    return bare
+                        .checked_add(1_000_000_000_000i64)
+                        .and_then(|v| v.checked_neg());
                 }
             }
         }
@@ -174,16 +176,27 @@ pub(crate) fn lookup_dialog_peer_by_id<T: Copy>(
         return Some(*v);
     }
     if raw_id > 0 {
-        if let Some(v) = map.get(&(-1_000_000_000_000i64 - raw_id)) {
-            return Some(*v);
+        if let Some(bot_id) = raw_id
+            .checked_add(1_000_000_000_000i64)
+            .and_then(|v| v.checked_neg())
+        {
+            if let Some(v) = map.get(&bot_id) {
+                return Some(*v);
+            }
         }
-        if let Some(v) = map.get(&(-raw_id)) {
-            return Some(*v);
+        if let Some(neg_id) = raw_id.checked_neg() {
+            if let Some(v) = map.get(&neg_id) {
+                return Some(*v);
+            }
         }
     } else if raw_id < -1_000_000_000_000i64 {
-        let bare = -(raw_id + 1_000_000_000_000i64);
-        if let Some(v) = map.get(&bare) {
-            return Some(*v);
+        if let Some(bare) = raw_id
+            .checked_add(1_000_000_000_000i64)
+            .and_then(|v| v.checked_neg())
+        {
+            if let Some(v) = map.get(&bare) {
+                return Some(*v);
+            }
         }
     }
     None
@@ -1130,29 +1143,36 @@ pub(crate) async fn run_post_engage(
                 bare_channel_id,
                 msg_id,
             } => {
-                let bot_id = -(1_000_000_000_000i64 + bare_channel_id);
-                let pr = match load_dialog_map(client, cancel).await {
-                    Ok(m) => m.get(&bot_id).map(|(_, p)| *p),
-                    Err(e) => {
-                        if cancel.is_cancelled() {
-                            break;
+                if let Some(bot_id) = bare_channel_id
+                    .checked_add(1_000_000_000_000i64)
+                    .and_then(|v| v.checked_neg())
+                {
+                    let pr = match load_dialog_map(client, cancel).await {
+                        Ok(m) => m.get(&bot_id).map(|(_, p)| *p),
+                        Err(e) => {
+                            if cancel.is_cancelled() {
+                                break;
+                            }
+                            let err_str = e.to_string();
+                            mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
+                            if matches!(
+                                crate::tasks::classify_runtime_issue_from_note(&err_str),
+                                Some(
+                                    crate::tasks::AccountRuntimeIssue::AuthInvalid
+                                        | crate::tasks::AccountRuntimeIssue::Frozen
+                                )
+                            ) {
+                                lease.invalidate().await;
+                            }
+                            resolve_err_note = Some(err_str);
+                            None
                         }
-                        let err_str = e.to_string();
-                        mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
-                        if matches!(
-                            crate::tasks::classify_runtime_issue_from_note(&err_str),
-                            Some(
-                                crate::tasks::AccountRuntimeIssue::AuthInvalid
-                                    | crate::tasks::AccountRuntimeIssue::Frozen
-                            )
-                        ) {
-                            lease.invalidate().await;
-                        }
-                        resolve_err_note = Some(err_str);
-                        None
-                    }
-                };
-                (pr, *msg_id)
+                    };
+                    (pr, *msg_id)
+                } else {
+                    resolve_err_note = Some("私有频道 ID 超出有效范围".into());
+                    (None, *msg_id)
+                }
             }
         };
 

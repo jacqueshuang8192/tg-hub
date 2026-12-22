@@ -38927,3 +38927,631 @@ async fn test_round238_auth_ssrf_webhook_vendor_and_parser_hardening() {
         .unwrap_err();
     assert!(err5.to_string().contains("换行或控制字符"));
 }
+
+#[tokio::test]
+async fn test_round240_api_security_oom_overflow_and_storage_hardening() {
+    use crate::api::AppState;
+    use crate::api::accounts::security_groups::{
+        BatchSecurityHardenReq, start_batch_security_harden, start_warmup_task,
+    };
+    use crate::api::broadcast::{CreateBroadcastReq, create_task as create_broadcast_task};
+    use crate::api::direct::{
+        BatchToggleAutoReplyRulesReq, DedupListQuery, DeleteLeadPoolReq, LeadPoolQuery,
+        ResetRuleStatsReq, batch_toggle_auto_reply_rules, dedup_list, delete_lead_pool,
+        filter_lead_pool_entries, reset_auto_reply_rule_stats_handler,
+    };
+    use crate::api::groups::{BatchGroupTagsReq, batch_update_group_tags};
+    use crate::api::growth::{
+        CreateRelayReq, SaveRelayPresetReq, StartEngageReq, StartInviteReq, create_relay_task,
+        relay_preset_allowed_for_principal, save_relay_preset, start_engage_task,
+        start_invite_task,
+    };
+    use crate::api::history::{
+        QuickInboxLeadReq, SaveInboxNoteReq, quick_save_inbox_lead, quick_unblacklist_inbox_user,
+        save_inbox_note,
+    };
+    use crate::api::profile::{CheckUsernamesReq, check_usernames};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{
+        AccountConnection, AccountRecord, BroadcastContent, BroadcastTarget, GroupAnnotation,
+        LeadPoolEntry, RelayPreset, TextReplacementRule,
+    };
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::{
+        WarmupTaskConfig, apply_relay_body_pipeline, lookup_dialog_peer_by_id,
+        parse_invite_group_id,
+    };
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+    use axum::Json;
+    use axum::extract::{Extension, Path, Query, State};
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use tokio_util::sync::CancellationToken;
+
+    let tmp = std::env::temp_dir().join(format!("tg_r240_{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_key_r240".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _) = tokio::sync::broadcast::channel(32);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg.clone(),
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let scoped_op = AuthPrincipal {
+        username: "op_vip".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["VIP".into()],
+    };
+    let api_key_admin = AuthPrincipal {
+        username: "apikey:bot".into(),
+        role: "admin".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: Some("k1".into()),
+        allowed_tags: vec![],
+    };
+
+    let mk_acc = |id: &str, phone: &str, tag: &str| AccountRecord {
+        id: id.into(),
+        session_path: format!("/tmp/r240_{id}.session"),
+        json_path: format!("/tmp/r240_{id}.json"),
+        phone: phone.into(),
+        fingerprint: format!("fp_{id}"),
+        name: id.into(),
+        username: id.into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec![tag.into()],
+        is_master: false,
+        created_at: crate::storage::now_str(),
+        updated_at: crate::storage::now_str(),
+    };
+    storage.upsert_account(&mk_acc("a1", "+1000001", "VIP")).unwrap();
+    storage.upsert_account(&mk_acc("a2", "+1000002", "VIP")).unwrap();
+
+    // 1. 频道搬运替换管道防指数级 OOM 炸弹（10 层 200 倍膨胀必须有界 <= 64 KiB）
+    let bomb_rules: Vec<TextReplacementRule> = (0..10)
+        .map(|_| TextReplacementRule {
+            find: "a".into(),
+            replace: "a".repeat(200),
+        })
+        .collect();
+    let (out_text, modified) =
+        apply_relay_body_pipeline("a", &[], &[], &bomb_rules, false).unwrap();
+    assert!(modified);
+    assert!(out_text.len() <= 64 * 1024);
+
+    // 2. 频道 ID 有符号溢出防护（parse_invite_group_id / lookup_dialog_peer_by_id / start_invite / start_engage）
+    assert_eq!(parse_invite_group_id("https://t.me/c/9223372036854775807/1"), None);
+    let peer_map: HashMap<i64, u8> = HashMap::from([(-1001234567890, 1u8)]);
+    assert_eq!(lookup_dialog_peer_by_id(&peer_map, i64::MAX), None);
+    assert_eq!(lookup_dialog_peer_by_id(&peer_map, i64::MIN), None);
+    let invite_overflow = start_invite_task(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(StartInviteReq {
+            name: None,
+            account_ids: vec!["a1".into()],
+            group_link: "https://t.me/c/9223372036854775807/1".into(),
+            targets: vec!["@alice_user".into()],
+            interval: 5,
+            interval_max: None,
+            daily_limit_per_account: 20,
+        }),
+    )
+    .await;
+    assert!(invite_overflow.is_err());
+    let engage_overflow = start_engage_task(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(StartEngageReq {
+            name: None,
+            account_ids: vec!["a1".into()],
+            post_link: "https://t.me/c/9223372036854775807/12".into(),
+            increment_view: true,
+            send_reaction: false,
+            reaction_emojis: vec![],
+            reaction_probability: 0,
+            vote_option_index: None,
+            enable_comment: false,
+            comment_texts: vec![],
+            interval: 5,
+            interval_max: None,
+        }),
+    )
+    .await;
+    assert!(engage_overflow.is_err());
+
+    // 3. relay_preset_allowed_for_principal 严格 fail-closed：空 sources/targets/standby 不得暴露给标签隔离角色
+    let global_empty_preset = RelayPreset {
+        id: "rp_global".into(),
+        name: "全局模板".into(),
+        sources: vec![],
+        targets: vec![],
+        poll_interval_secs: 15,
+        send_interval: 3,
+        send_interval_max: None,
+        include_keywords: vec![],
+        exclude_keywords: vec![],
+        replacements: vec![],
+        strip_links: false,
+        append_footer: String::new(),
+        drop_author: true,
+        ai_rewrite: false,
+        ai_prompt: String::new(),
+        no_webpage: false,
+        silent: false,
+        active_start: None,
+        active_end: None,
+        standby_tag: String::new(),
+        backfill_count: 0,
+        skip_forwarded: false,
+        skip_media_only: false,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+    assert!(!relay_preset_allowed_for_principal(
+        &global_empty_preset,
+        &scoped_op,
+        &HashSet::from(["a1".to_string()])
+    ));
+
+    // 4. 多账号源频道混选拦截（save_relay_preset 与 create_relay_task 均不得静默丢弃次要源账号）
+    let mk_target = |aid: &str, gid: i64| BroadcastTarget {
+        account_id: aid.into(),
+        account_label: aid.into(),
+        group_id: gid,
+        group_title: format!("G{gid}"),
+        access_hash: Some(0),
+        group_type: "supergroup".into(),
+        peer_kind: "channel".into(),
+        topic_id: None,
+    };
+    let multi_src_preset = save_relay_preset(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(SaveRelayPresetReq {
+            id: None,
+            name: "多号源测试".into(),
+            sources: vec![mk_target("a1", -1001), mk_target("a2", -1002)],
+            targets: vec![mk_target("a1", -1003)],
+            poll_interval_secs: 15,
+            send_interval: 3,
+            send_interval_max: None,
+            include_keywords: vec![],
+            exclude_keywords: vec![],
+            replacements: vec![],
+            strip_links: false,
+            append_footer: String::new(),
+            drop_author: true,
+            ai_rewrite: false,
+            ai_prompt: String::new(),
+            no_webpage: false,
+            silent: false,
+            active_start: None,
+            active_end: None,
+            standby_tag: String::new(),
+            backfill_count: 0,
+            skip_forwarded: false,
+            skip_media_only: false,
+        }),
+    )
+    .await;
+    assert!(multi_src_preset.is_err());
+    let multi_src_task = create_relay_task(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(CreateRelayReq {
+            name: Some("多号源任务".into()),
+            sources: vec![mk_target("a1", -1001), mk_target("a2", -1002)],
+            targets: vec![mk_target("a1", -1003)],
+            poll_interval_secs: 15,
+            send_interval: 3,
+            send_interval_max: None,
+            include_keywords: vec![],
+            exclude_keywords: vec![],
+            replacements: vec![],
+            strip_links: false,
+            append_footer: String::new(),
+            drop_author: true,
+            ai_rewrite: false,
+            ai_prompt: String::new(),
+            no_webpage: false,
+            silent: false,
+            active_start: None,
+            active_end: None,
+            standby_tag: String::new(),
+            backfill_count: 0,
+            skip_forwarded: false,
+            skip_media_only: false,
+        }),
+    )
+    .await;
+    assert!(multi_src_task.is_err());
+
+    // 5. 标签隔离角色提交陈旧/不存在账号 ID 时直接拒绝，防止创建后反被 403 锁死
+    let scoped_missing = start_invite_task(
+        State(state.clone()),
+        Extension(scoped_op.clone()),
+        Json(StartInviteReq {
+            name: None,
+            account_ids: vec!["a1".into(), "deleted_acc".into()],
+            group_link: "@public_group".into(),
+            targets: vec!["@alice_user".into()],
+            interval: 5,
+            interval_max: None,
+            daily_limit_per_account: 20,
+        }),
+    )
+    .await;
+    assert!(scoped_missing.is_err());
+
+    // 6. 原子 dedup_remove_blacklisted 不误删已发/发送中防重账本 + 标签隔离角色禁止移除全局黑名单/删全局线索/全库启停与清零
+    assert!(storage.dedup_reserve(80001, 1).unwrap());
+    storage.dedup_mark_sent(80001).unwrap();
+    assert!(storage.dedup_reserve(80002, 1).unwrap()); // status='sending'
+    storage.dedup_add_blacklist(&[80003]).unwrap();
+    assert!(!storage.dedup_remove_blacklisted(80001).unwrap());
+    assert!(!storage.dedup_remove_blacklisted(80002).unwrap());
+    assert!(storage.dedup_remove_blacklisted(80003).unwrap());
+    assert!(!storage.dedup_reserve(80001, 1).unwrap()); // sent intact
+
+    assert!(
+        quick_unblacklist_inbox_user(
+            State(state.clone()),
+            Extension(scoped_op.clone()),
+            Path(80003),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        delete_lead_pool(
+            State(state.clone()),
+            Extension(scoped_op.clone()),
+            Json(DeleteLeadPoolReq { user_ids: vec![1] }),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        batch_toggle_auto_reply_rules(
+            State(state.clone()),
+            Extension(scoped_op.clone()),
+            Json(BatchToggleAutoReplyRulesReq {
+                enabled: false,
+                ids: vec![],
+            }),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        reset_auto_reply_rule_stats_handler(
+            State(state.clone()),
+            Extension(scoped_op.clone()),
+            Json(ResetRuleStatsReq { rule_id: None }),
+        )
+        .await
+        .is_err()
+    );
+
+    // 7. dedup_list 兼容 status=pending 别名映射到 sending
+    let Json(pending_res) = dedup_list(
+        State(state.clone()),
+        Query(DedupListQuery {
+            q: None,
+            status: Some("pending".into()),
+            limit: Some(50),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pending_res["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(pending_res["entries"][0]["user_id"], 80002);
+
+    // 8. quick_save_inbox_lead 更新已有线索时保留原始 source_group / source 归因 + API Key 禁止 __self__ 认领会话
+    storage
+        .upsert_leads(&[LeadPoolEntry {
+            user_id: 91001,
+            username: "orig_user".into(),
+            name: "Orig".into(),
+            phone: String::new(),
+            source_group: "原始大客户群".into(),
+            source: "scrape".into(),
+            last_seen_label: "最近上线".into(),
+            is_premium: true,
+            tag: "大客户".into(),
+            status: "contacted".into(),
+            note: String::new(),
+            follow_up_count: 1,
+            last_contacted_at: "2024-01-01 00:00:00".into(),
+            last_variant: String::new(),
+            created_at: "2024-01-01 00:00:00".into(),
+            updated_at: "2024-01-01 00:00:00".into(),
+        }])
+        .unwrap();
+    let Json(saved_q) = quick_save_inbox_lead(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(QuickInboxLeadReq {
+            user_id: 91001,
+            username: "orig_user".into(),
+            name: "Orig".into(),
+            phone: String::new(),
+            tag: "已成交VIP".into(),
+            status: "converted".into(),
+            note: "确认付款".into(),
+            clear_tag: false,
+            clear_note: false,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved_q["lead"]["source_group"], "原始大客户群");
+    assert_eq!(saved_q["lead"]["source"], "scrape");
+
+    let api_self_claim = save_inbox_note(
+        State(state.clone()),
+        Extension(api_key_admin),
+        Json(SaveInboxNoteReq {
+            account_id: "a1".into(),
+            dialog_id: 91001,
+            assignee: "__self__".into(),
+            note: "test".into(),
+            status: "following".into(),
+            follow_up_at: None,
+        }),
+    )
+    .await;
+    assert!(api_self_claim.is_err());
+
+    // 9. filter_lead_pool_entries 先拉宽窗口再做 silent_hours 过滤：即使存在更多新触达线索也不会漏掉较早沉默线索
+    let mut bulk_leads = Vec::new();
+    bulk_leads.push(LeadPoolEntry {
+        user_id: 92000,
+        username: "old_silent".into(),
+        name: "OldSilent".into(),
+        phone: String::new(),
+        source_group: "G".into(),
+        source: "scrape".into(),
+        last_seen_label: String::new(),
+        is_premium: false,
+        tag: String::new(),
+        status: "contacted".into(),
+        note: String::new(),
+        follow_up_count: 0,
+        last_contacted_at: "2024-01-01 00:00:00".into(),
+        last_variant: String::new(),
+        created_at: "2024-01-01 00:00:00".into(),
+        updated_at: "2024-01-01 00:00:00".into(),
+    });
+    let fresh_ts = crate::storage::now_str();
+    for i in 1..=5 {
+        bulk_leads.push(LeadPoolEntry {
+            user_id: 92000 + i,
+            username: format!("fresh_{i}"),
+            name: format!("Fresh{i}"),
+            phone: String::new(),
+            source_group: "G".into(),
+            source: "scrape".into(),
+            last_seen_label: String::new(),
+            is_premium: false,
+            tag: String::new(),
+            status: "contacted".into(),
+            note: String::new(),
+            follow_up_count: 0,
+            last_contacted_at: fresh_ts.clone(),
+            last_variant: String::new(),
+            created_at: fresh_ts.clone(),
+            updated_at: fresh_ts.clone(),
+        });
+    }
+    storage.upsert_leads(&bulk_leads).unwrap();
+    let silent_found = filter_lead_pool_entries(
+        &storage,
+        &LeadPoolQuery {
+            tag: None,
+            status: None,
+            q: None,
+            limit: Some(2),
+            silent_hours: Some(24),
+            max_followups: None,
+            exclude_dedup: false,
+            premium_only: false,
+            require_username: false,
+        },
+        2,
+    )
+    .unwrap();
+    assert_eq!(silent_found.len(), 1);
+    assert_eq!(silent_found[0].user_id, 92000);
+
+    // 10. 严格校验 +09:+00 静默时段、跨号重名候选用户名、超 256 字节 CJK 2FA 密码、无效邀请链接养号、原子批量群组标签跳过 no-op
+    let bad_hhmm_bc = create_broadcast_task(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(CreateBroadcastReq {
+            name: None,
+            targets: vec![mk_target("a1", -1001)],
+            content: BroadcastContent {
+                kind: "text".into(),
+                text: "hello".into(),
+                image_path: None,
+                image_paths: vec![],
+                file_path: None,
+                file_name: String::new(),
+                link: String::new(),
+                parse_mode: "plain".into(),
+                drop_author: false,
+                no_webpage: false,
+                silent: false,
+            },
+            interval: Some(10),
+            interval_max: None,
+            rounds: Some(1),
+            round_interval: Some(60),
+            auto_leave: false,
+            concurrency: Some(1),
+            active_start: Some("+09:+00".into()),
+            active_end: Some("18:00".into()),
+            slowmode_skip_secs: None,
+            shuffle_targets: false,
+            alt_texts: vec![],
+            delete_previous: false,
+            dedup_group_across_accounts: false,
+            auto_delete_after_secs: 0,
+            daily_limit_per_account: 0,
+            standby_tag: String::new(),
+            pin_after_send: false,
+            pin_silent: true,
+        }),
+    )
+    .await;
+    assert!(bad_hhmm_bc.is_err());
+
+    let dup_uname = check_usernames(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(CheckUsernamesReq {
+            account_ids: vec!["a1".into(), "a2".into()],
+            candidates: HashMap::from([
+                ("a1".into(), "same_name99".into()),
+                ("a2".into(), "SAME_NAME99".into()),
+            ]),
+            rule: None,
+            interval: Some(2),
+        }),
+    )
+    .await;
+    assert!(dup_uname.is_err());
+
+    let cjk_twofa = start_batch_security_harden(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(BatchSecurityHardenReq {
+            account_ids: vec!["a1".into()],
+            hide_phone: false,
+            restrict_group_invite: false,
+            hide_last_seen: false,
+            hide_forwards: false,
+            kick_other_devices: false,
+            set_twofa: true,
+            current_twofa_password: String::new(),
+            new_twofa_password: "密".repeat(100), // 100 chars = 300 UTF-8 bytes > 256
+            twofa_hint: String::new(),
+            interval: Some(2),
+            concurrency: Some(1),
+        }),
+    )
+    .await;
+    assert!(cjk_twofa.is_err());
+
+    let bad_warmup_ch = start_warmup_task(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(WarmupTaskConfig {
+            account_ids: vec!["a1".into()],
+            account_tags: vec![],
+            channel_links: vec!["https://t.me/+InviteOnlyHash".into()],
+            channels_per_run: 1,
+            read_messages: true,
+            send_reactions: false,
+            reaction_emojis: vec![],
+            reaction_probability: 0,
+            save_note_to_self: false,
+            self_messages: vec![],
+            browse_joined_groups: false,
+            enable_p2p_chat: false,
+            p2p_messages: vec![],
+            action_interval_min: 3,
+            action_interval_max: 6,
+            account_interval: 5,
+            concurrency: 1,
+            graduate_after_runs: 0,
+            graduate_remove_tag: String::new(),
+            graduate_add_tag: String::new(),
+        }),
+    )
+    .await;
+    assert!(bad_warmup_ch.is_err());
+
+    storage
+        .upsert_group_annotation(&GroupAnnotation {
+            group_id: -100555,
+            tags: vec!["核心群".into()],
+            note: "重要备注".into(),
+            updated_at: crate::storage::now_str(),
+        })
+        .unwrap();
+    let Json(noop_grp) = batch_update_group_tags(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(BatchGroupTagsReq {
+            group_ids: vec![-100555, -100666],
+            mode: "remove".into(),
+            tags: vec!["不存在的标签".into()],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(noop_grp["updated"], 0);
+    let anns = storage.list_group_annotations().unwrap();
+    assert_eq!(anns.len(), 1);
+    assert_eq!(anns[0].note, "重要备注");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

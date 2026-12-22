@@ -361,6 +361,7 @@ pub fn build_router(state: AppState) -> Router {
         .fallback(serve_frontend)
         .layer(compression)
         .layer(middleware::from_fn(security_headers_middleware))
+        .layer(axum::extract::DefaultBodyLimit::disable())
         .layer(RequestBodyLimitLayer::new(body_limit))
         .layer(TraceLayer::new_for_http())
 }

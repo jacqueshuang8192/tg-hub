@@ -972,7 +972,7 @@ pub async fn check_username_for_account(
         if cancel.is_cancelled() {
             return (false, candidate, "已停止".into());
         }
-        if attempt > 0 {
+        if attempt > 0 || candidate.is_empty() {
             if let Some(r) = rule {
                 match generate_unique_username(r, reserved) {
                     Ok(c) => candidate = c,
@@ -1790,6 +1790,11 @@ impl PhoneLoginManager {
 
         let mut guard = entry.lock().await;
         ensure_pending_login_owner(&guard.owner, actor, is_admin)?;
+        if !guard.is_qr {
+            return Err(AppError::bad_request(
+                "该会话属于手机号验证码登录流程，请勿调用二维码轮询接口",
+            ));
+        }
         if guard.completed {
             return Err(AppError::bad_request("该登录会话已完成或已取消，请勿重复提交"));
         }
@@ -1952,11 +1957,14 @@ impl PhoneLoginManager {
             return Err(AppError::bad_request("登录状态已失效，请重新开始"));
         };
 
-        let acc = finalize_logged_in_user(&guard, &user, masters_dir, remark).await?;
+        let finalize_res = finalize_logged_in_user(&guard, &user, masters_dir, remark).await;
 
+        // 远端授权已经完成，无论本地会话落盘是否发生 I/O 异常都必须回收登录槽位并标记完成，防止泄漏活跃会话
         guard.completed = true;
         drop(guard);
         self.sessions.lock().await.remove(login_id);
+
+        let acc = finalize_res?;
 
         Ok(PhoneLoginStepResult {
             login_id: login_id.to_string(),
@@ -2130,6 +2138,11 @@ impl PhoneLoginManager {
 
         let mut guard = entry.lock().await;
         ensure_pending_login_owner(&guard.owner, actor, is_admin)?;
+        if !guard.is_qr {
+            return Err(AppError::bad_request(
+                "该会话属于手机号验证码登录流程，请勿调用二维码轮询接口",
+            ));
+        }
         if guard.completed {
             return Err(AppError::bad_request("该登录会话已完成或已取消，请勿重复提交"));
         }
@@ -2227,10 +2240,12 @@ impl PhoneLoginManager {
                 .map_err(|_| AppError::bad_request("扫码成功但读取账号资料超时"))?
                 .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
 
-                let acc = finalize_logged_in_user(&guard, &user, masters_dir, remark).await?;
+                let finalize_res = finalize_logged_in_user(&guard, &user, masters_dir, remark).await;
+                // 扫码已成功授权，无论本地落盘是否失败均立即释放登录槽位
                 guard.completed = true;
                 drop(guard);
                 self.sessions.lock().await.remove(login_id);
+                let acc = finalize_res?;
                 Ok(QrLoginStepResult {
                     login_id: login_id.to_string(),
                     stage: "completed".into(),
@@ -2312,6 +2327,21 @@ impl PhoneLoginManager {
         actor: &str,
         is_admin: bool,
     ) -> AppResult<QrLoginStepResult> {
+        {
+            let entry = {
+                let map = self.sessions.lock().await;
+                map.get(login_id).cloned()
+            }
+            .ok_or_else(|| AppError::bad_request("扫码登录会话不存在或已过期，请重新生成二维码"))?;
+            let guard = entry.lock().await;
+            ensure_pending_login_owner(&guard.owner, actor, is_admin)?;
+            let in_password_stage = guard.password_token.is_some() || guard.awaiting_password;
+            if !guard.is_qr || !in_password_stage {
+                return Err(AppError::bad_request(
+                    "当前会话并非等待 2FA 密码的扫码登录会话，请先使用手机扫码确认",
+                ));
+            }
+        }
         let step = self
             .submit_secret(login_id, password, masters_dir, remark, actor, is_admin)
             .await?;

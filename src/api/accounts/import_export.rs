@@ -156,6 +156,9 @@ pub async fn import_accounts(
         }
         if name == "passcode" {
             if let Ok(txt) = field.text().await {
+                if txt.len() > 256 {
+                    return Err(AppError::bad_request("tdata 解密密码长度不能超过 256 字节"));
+                }
                 tdata_passcode = txt;
             }
             continue;
@@ -203,6 +206,9 @@ pub async fn import_accounts(
     }
 
     if connection.mode == ConnectionMode::Proxy {
+        connection.addr = connection.addr.trim().to_string();
+        connection.username = connection.username.trim().to_string();
+        connection.password_required = false;
         validate_proxy(&crate::models::ProxyConfig {
             proxy_type: connection.proxy_type,
             addr: connection.addr.clone(),
@@ -225,6 +231,12 @@ pub async fn import_accounts(
             (Option<(String, Vec<u8>)>, Option<(String, Vec<u8>)>),
         > = HashMap::new();
         let mut tdata_zips: Vec<(String, Vec<u8>)> = Vec::new();
+        // 请求级全局配额（跨多 ZIP 累加），防止多小包组合触发 RAM 解压炸弹或 PBKDF2-SHA512 CPU 耗尽
+        const MAX_ENTRY_BYTES: u64 = 20 * 1024 * 1024;
+        const MAX_TOTAL_UNPACKED_BYTES: u64 = 100 * 1024 * 1024;
+        const MAX_TOTAL_IMPORT_STEMS: usize = 2_000;
+        let max_tdata_zips: usize = if tdata_passcode.is_empty() { 16 } else { 4 };
+        let mut total_unpacked: u64 = 0;
 
         for (upload_idx, (base_name, data)) in raw_uploads.into_iter().enumerate() {
             if base_name.to_lowercase().ends_with(".zip") {
@@ -234,9 +246,6 @@ pub async fn import_accounts(
                 // 扫描目录头上限提升至 20,000 项（仅校验文件名，不解压无关缓存），确保大体积真实 tdata 包能正确识别 key_datas
                 let max_entries = archive.len().min(20_000);
                 let mut looks_like_tdata = false;
-                const MAX_ENTRY_BYTES: u64 = 20 * 1024 * 1024;
-                const MAX_ARCHIVE_BYTES: u64 = 100 * 1024 * 1024;
-                let mut total_unpacked: u64 = 0;
                 for i in 0..max_entries {
                     let entry = match archive.by_index(i) {
                         Ok(e) => e,
@@ -263,40 +272,73 @@ pub async fn import_accounts(
                     if !lower.ends_with(".session") && !lower.ends_with(".json") {
                         continue;
                     }
-                    let remaining = MAX_ARCHIVE_BYTES.saturating_sub(total_unpacked);
+                    let remaining = MAX_TOTAL_UNPACKED_BYTES.saturating_sub(total_unpacked);
                     let limit = MAX_ENTRY_BYTES.min(remaining);
                     if limit == 0 {
                         return Err(AppError::bad_request(format!(
-                            "压缩包 {base_name} 累计解压体积超过 100 MB 安全上限，已中止导入"
+                            "本次导入累计解压体积超过 100 MB 安全上限（处理至 {base_name}），请分批导入"
                         )));
                     }
                     let buf = read_zip_entry_limited(entry, limit, &entry_base)?;
                     total_unpacked = total_unpacked.saturating_add(buf.len() as u64);
                     let scope = format!("zip:{upload_idx}:{dir_part}");
                     if let Some(stem) = lower.strip_suffix(".session") {
-                        stems.entry((scope, stem.to_string())).or_default().0 =
-                            Some((entry_base, buf));
+                        let key = (scope, stem.to_string());
+                        if !stems.contains_key(&key) && stems.len() >= MAX_TOTAL_IMPORT_STEMS {
+                            return Err(AppError::bad_request(
+                                "单次导入最多提取 2000 组协议号文件，请分批导入",
+                            ));
+                        }
+                        stems.entry(key).or_default().0 = Some((entry_base, buf));
                     } else if let Some(stem) = lower.strip_suffix(".json") {
-                        stems.entry((scope, stem.to_string())).or_default().1 =
-                            Some((entry_base, buf));
+                        let key = (scope, stem.to_string());
+                        if !stems.contains_key(&key) && stems.len() >= MAX_TOTAL_IMPORT_STEMS {
+                            return Err(AppError::bad_request(
+                                "单次导入最多提取 2000 组协议号文件，请分批导入",
+                            ));
+                        }
+                        stems.entry(key).or_default().1 = Some((entry_base, buf));
                     }
                 }
                 // 支持混合 ZIP（同时含 .session/.json 与多个 tdata 目录）：只要检测到 key_datas 即交给多目录 tdata 解析器处理
                 if looks_like_tdata {
+                    if tdata_zips.len() >= max_tdata_zips {
+                        return Err(AppError::bad_request(format!(
+                            "单次最多同时导入 {max_tdata_zips} 个 tdata 压缩包，请分批上传"
+                        )));
+                    }
                     tdata_zips.push((base_name, data));
                 }
             } else {
                 let lower = base_name.to_lowercase();
                 if let Some(stem) = lower.strip_suffix(".session") {
-                    stems
-                        .entry(("direct".to_string(), stem.to_string()))
-                        .or_default()
-                        .0 = Some((base_name, data));
+                    let key = ("direct".to_string(), stem.to_string());
+                    if !stems.contains_key(&key) && stems.len() >= MAX_TOTAL_IMPORT_STEMS {
+                        return Err(AppError::bad_request(
+                            "单次导入最多提取 2000 组协议号文件，请分批导入",
+                        ));
+                    }
+                    total_unpacked = total_unpacked.saturating_add(data.len() as u64);
+                    if total_unpacked > MAX_TOTAL_UNPACKED_BYTES {
+                        return Err(AppError::bad_request(
+                            "本次导入累计文件体积超过 100 MB 安全上限，请分批导入",
+                        ));
+                    }
+                    stems.entry(key).or_default().0 = Some((base_name, data));
                 } else if let Some(stem) = lower.strip_suffix(".json") {
-                    stems
-                        .entry(("direct".to_string(), stem.to_string()))
-                        .or_default()
-                        .1 = Some((base_name, data));
+                    let key = ("direct".to_string(), stem.to_string());
+                    if !stems.contains_key(&key) && stems.len() >= MAX_TOTAL_IMPORT_STEMS {
+                        return Err(AppError::bad_request(
+                            "单次导入最多提取 2000 组协议号文件，请分批导入",
+                        ));
+                    }
+                    total_unpacked = total_unpacked.saturating_add(data.len() as u64);
+                    if total_unpacked > MAX_TOTAL_UNPACKED_BYTES {
+                        return Err(AppError::bad_request(
+                            "本次导入累计文件体积超过 100 MB 安全上限，请分批导入",
+                        ));
+                    }
+                    stems.entry(key).or_default().1 = Some((base_name, data));
                 }
             }
         }
@@ -656,8 +698,11 @@ pub async fn import_string_sessions(
         return Err(AppError::bad_request("单次最多批量导入 2000 条 StringSession"));
     }
 
-    let conn = req.connection.unwrap_or_default();
+    let mut conn = req.connection.unwrap_or_default();
     if conn.mode == ConnectionMode::Proxy {
+        conn.addr = conn.addr.trim().to_string();
+        conn.username = conn.username.trim().to_string();
+        conn.password_required = false;
         validate_proxy(&crate::models::ProxyConfig {
             proxy_type: conn.proxy_type,
             addr: conn.addr.clone(),

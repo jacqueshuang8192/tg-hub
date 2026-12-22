@@ -32,6 +32,9 @@ pub async fn upload_image(
         .await
         .map_err(|e| AppError::bad_request(format!("上传解析失败: {e}")))?
     {
+        if field.file_name().is_none() {
+            continue;
+        }
         let bytes = field
             .bytes()
             .await
@@ -88,7 +91,10 @@ pub async fn upload_media(
         .await
         .map_err(|e| AppError::bad_request(format!("上传解析失败: {e}")))?
     {
-        let raw_name = field.file_name().unwrap_or("attachment.bin").to_string();
+        let Some(raw_name_ref) = field.file_name() else {
+            continue;
+        };
+        let raw_name = raw_name_ref.to_string();
         let bytes = field
             .bytes()
             .await
@@ -247,7 +253,7 @@ pub async fn create_task(
         .filter(|t| seen_acc.insert(t.account_id.as_str()))
         .map(|t| t.account_id.clone())
         .collect();
-    principal.ensure_account_ids_access(&state.storage, &target_acc_ids)?;
+    principal.ensure_scoped_existing_account_ids_access(&state.storage, &target_acc_ids)?;
     validate_broadcast_content(&req.content, true)?;
     crate::config::validate_content_upload_paths(&state.config.uploads_dir(), &req.content)?;
     let settings = state.storage.get_settings()?;
@@ -273,16 +279,24 @@ pub async fn create_task(
     let concurrency = req.concurrency.unwrap_or(1).clamp(1, 5);
     let active_start = req.active_start.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let active_end = req.active_end.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    // 校验活跃时段格式（必须成对配置或同时留空，且为有效 HH:MM）
+    // 校验活跃时段格式（必须成对配置或同时留空，且严格匹配 HH:MM ASCII 数字以对齐 scheduler::NaiveTime 解析）
     let parse_hhmm = |raw: &str| -> bool {
         let mut parts = raw.split(':');
-        let Some(h) = parts.next().and_then(|v| v.parse::<u32>().ok()) else {
+        let Some(hs) = parts.next() else {
             return false;
         };
-        let Some(m) = parts.next().and_then(|v| v.parse::<u32>().ok()) else {
+        let Some(ms) = parts.next() else {
             return false;
         };
-        parts.next().is_none() && h <= 23 && m <= 59
+        if parts.next().is_some()
+            || hs.is_empty()
+            || ms.is_empty()
+            || !hs.bytes().all(|b| b.is_ascii_digit())
+            || !ms.bytes().all(|b| b.is_ascii_digit())
+        {
+            return false;
+        }
+        chrono::NaiveTime::parse_from_str(raw, "%H:%M").is_ok()
     };
     if active_start.is_some() != active_end.is_some() {
         return Err(AppError::bad_request("活跃时段需同时填写开始和结束时间（或同时留空表示全天）。"));

@@ -55,12 +55,12 @@ pub(crate) use direct_tasks::{
 pub use growth_ops_tasks::{
     CleanDialogsTaskConfig, InviteGroupTaskConfig, PostEngageTaskConfig, SpamAppealTaskConfig,
 };
-pub(crate) use growth_ops_tasks::extract_clean_username;
+pub(crate) use growth_ops_tasks::{extract_clean_username, parse_invite_group_id};
 #[cfg(test)]
 pub(crate) use growth_ops_tasks::{
     classify_post_engage_result, classify_post_engage_result_with_cancel,
     classify_spam_appeal_outcome, is_invite_sender_retire_error, is_protected_clean_dialog_user,
-    is_spam_appeal_terminal_reply, lookup_dialog_peer_by_id, parse_invite_group_id,
+    is_spam_appeal_terminal_reply, lookup_dialog_peer_by_id,
     resolve_discussion_target, run_clean_dialogs, run_invite_group, run_post_engage,
     run_spam_appeal,
 };
@@ -78,11 +78,11 @@ pub(crate) use relay_tasks::{
 pub use warmup_tasks::{WarmupTaskConfig, prune_warmup_runs_for_accounts};
 #[cfg(test)]
 pub(crate) use warmup_tasks::{
-    canonical_p2p_pair_key, clean_channel_username, record_warmup_success_and_maybe_graduate,
+    canonical_p2p_pair_key, record_warmup_success_and_maybe_graduate,
     run_warmup, sanitize_non_empty_pool,
     should_count_warmup_account_success,
 };
-pub(crate) use warmup_tasks::resolve_warmup_account_ids;
+pub(crate) use warmup_tasks::{clean_channel_username, resolve_warmup_account_ids};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

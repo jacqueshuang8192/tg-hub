@@ -1135,6 +1135,14 @@ impl Storage {
         }
     }
 
+    /// 原子仅移除 `status='blacklist'` 的防重账本记录（消除检查-再删除之间的 TOCTOU 竞态）。
+    pub fn dedup_remove_blacklisted(&self, user_id: i64) -> AppResult<bool> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.dedup_remove_blacklisted(user_id),
+            DbBackend::Mysql(m) => m.dedup_remove_blacklisted(user_id),
+        }
+    }
+
     pub fn dedup_remove_batch(&self, user_ids: &[i64]) -> AppResult<usize> {
         match &self.backend {
             DbBackend::Sqlite(s) => s.dedup_remove_batch(user_ids),
@@ -2517,6 +2525,32 @@ impl Storage {
             .map_err(|e| AppError::internal(format!("序列化群组标注失败: {e}")))?;
         self.set_meta_value("group_annotations_json", &raw)?;
         Ok(applied)
+    }
+
+    /// 在单一 `group_annotations_lock()` 互斥锁下执行原子读-改-写批量更新：
+    /// 回调接收当前全量标注可变切片并可就地修改/追加，返回实际发生变更的群组数；仅当返回值 > 0 时回写数据库，
+    /// 消除 `batch_update_group_tags` / `manage_group_tag` 中的 O(N²) 写放大与并发丢更新竞态。
+    pub fn update_group_annotations_batch<F>(&self, mutator: F) -> AppResult<usize>
+    where
+        F: FnOnce(&mut Vec<crate::models::GroupAnnotation>) -> usize,
+    {
+        let _guard = Self::group_annotations_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut list = self.list_group_annotations()?;
+        let changed = mutator(&mut list);
+        if changed == 0 {
+            return Ok(0);
+        }
+        list.retain(|x| !(x.tags.is_empty() && x.note.trim().is_empty()));
+        if list.len() > 5000 {
+            list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            list.truncate(5000);
+        }
+        let raw = serde_json::to_string(&list)
+            .map_err(|e| AppError::internal(format!("序列化群组标注失败: {e}")))?;
+        self.set_meta_value("group_annotations_json", &raw)?;
+        Ok(changed)
     }
 
     /// 轮询负载均衡选人（Round-Robin / Least-Loaded）：从已启用的团队客服/运营成员中挑出当前在手活跃会话最少的坐席用户名。

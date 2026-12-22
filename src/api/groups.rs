@@ -241,7 +241,7 @@ pub async fn start_join_task(
     if req.text.len() > 2 * 1024 * 1024 {
         return Err(AppError::bad_request("单次加群链接文本不能超过 2 MB，请分批提交。"));
     }
-    principal.ensure_account_ids_access(&state.storage, &account_ids)?;
+    principal.ensure_scoped_existing_account_ids_access(&state.storage, &account_ids)?;
     let targets = parse_group_targets(&req.text)?;
     if targets.len() > 5_000 {
         return Err(AppError::bad_request("单次加群任务最多支持 5000 条目标链接。"));
@@ -346,7 +346,7 @@ pub async fn start_leave_task(
         .filter(|t| seen_acc.insert(t.account_id.as_str()))
         .map(|t| t.account_id.clone())
         .collect();
-    principal.ensure_account_ids_access(&state.storage, &target_acc_ids)?;
+    principal.ensure_scoped_existing_account_ids_access(&state.storage, &target_acc_ids)?;
     let interval = req.interval.unwrap_or(5);
     if !(1..=86400).contains(&interval) {
         return Err(AppError::bad_request("退群间隔必须为 1–86400 秒。"));
@@ -734,31 +734,47 @@ pub async fn batch_update_group_tags(
 
     let updated = tokio::task::spawn_blocking(move || -> AppResult<usize> {
         ensure_scoped_group_ids_access(&storage, &principal_for_blocking, &group_ids)?;
-        let existing_map: std::collections::HashMap<i64, crate::models::GroupAnnotation> = storage
-            .list_group_annotations()?
-            .into_iter()
-            .map(|a| (a.group_id, a))
-            .collect();
         let now = crate::storage::now_str();
-        let mut updated = 0usize;
-        for gid in group_ids {
-            let prev = existing_map.get(&gid);
-            let existing_tags = prev.map(|a| a.tags.clone()).unwrap_or_default();
-            let next_tags = apply_group_tag_mutation(
-                existing_tags,
-                &mode_for_blocking,
-                &clean_tags_for_blocking,
-            );
-            let ann = crate::models::GroupAnnotation {
-                group_id: gid,
-                tags: next_tags,
-                note: prev.map(|a| a.note.clone()).unwrap_or_default(),
-                updated_at: now.clone(),
-            };
-            storage.upsert_group_annotation(&ann)?;
-            updated += 1;
-        }
-        Ok(updated)
+        storage.update_group_annotations_batch(|list| {
+            let mut idx_by_gid: std::collections::HashMap<i64, usize> = list
+                .iter()
+                .enumerate()
+                .map(|(i, a)| (a.group_id, i))
+                .collect();
+            let mut updated = 0usize;
+            for gid in group_ids {
+                if let Some(&pos) = idx_by_gid.get(&gid) {
+                    let prev_tags = list[pos].tags.clone();
+                    let next_tags = apply_group_tag_mutation(
+                        prev_tags.clone(),
+                        &mode_for_blocking,
+                        &clean_tags_for_blocking,
+                    );
+                    if next_tags != prev_tags {
+                        list[pos].tags = next_tags;
+                        list[pos].updated_at = now.clone();
+                        updated += 1;
+                    }
+                } else {
+                    let next_tags = apply_group_tag_mutation(
+                        Vec::new(),
+                        &mode_for_blocking,
+                        &clean_tags_for_blocking,
+                    );
+                    if !next_tags.is_empty() {
+                        idx_by_gid.insert(gid, list.len());
+                        list.push(crate::models::GroupAnnotation {
+                            group_id: gid,
+                            tags: next_tags,
+                            note: String::new(),
+                            updated_at: now.clone(),
+                        });
+                        updated += 1;
+                    }
+                }
+            }
+            updated
+        })
     })
     .await
     .map_err(|e| AppError::internal(format!("批量更新群组标签线程异常: {e}")))??;
@@ -901,21 +917,22 @@ pub async fn manage_group_tag(
             None
         };
         let now = crate::storage::now_str();
-        let mut updated = 0usize;
-        for mut ann in storage.list_group_annotations()? {
-            if let Some(ref allow) = allowed_gids {
-                if !allow.contains(&ann.group_id) {
-                    continue;
+        storage.update_group_annotations_batch(|list| {
+            let mut updated = 0usize;
+            for ann in list.iter_mut() {
+                if let Some(ref allow) = allowed_gids {
+                    if !allow.contains(&ann.group_id) {
+                        continue;
+                    }
+                }
+                if let Some(next_tags) = rewrite_group_tag_list(&ann.tags, &from_b, to_opt) {
+                    ann.tags = next_tags;
+                    ann.updated_at = now.clone();
+                    updated += 1;
                 }
             }
-            if let Some(next_tags) = rewrite_group_tag_list(&ann.tags, &from_b, to_opt) {
-                ann.tags = next_tags;
-                ann.updated_at = now.clone();
-                storage.upsert_group_annotation(&ann)?;
-                updated += 1;
-            }
-        }
-        Ok(updated)
+            updated
+        })
     })
     .await
     .map_err(|e| AppError::internal(format!("群组标签治理线程异常: {e}")))??;

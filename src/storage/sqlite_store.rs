@@ -2108,6 +2108,16 @@ impl SqliteStore {
         Ok(n > 0)
     }
 
+    /// 原子移除单条黑名单记录（仅当 `status='blacklist'` 时删除，彻底避免并发窗口误删正常已发防重账本）。
+    pub fn dedup_remove_blacklisted(&self, user_id: i64) -> AppResult<bool> {
+        let conn = self.dedup_conn();
+        let n = conn.execute(
+            "DELETE FROM recipients WHERE user_id=?1 AND status='blacklist'",
+            params![user_id],
+        )?;
+        Ok(n > 0)
+    }
+
     pub fn dedup_remove_batch(&self, user_ids: &[i64]) -> AppResult<usize> {
         if user_ids.is_empty() {
             return Ok(0);

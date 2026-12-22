@@ -242,13 +242,64 @@ pub fn apply_relay_body_pipeline(
         return None;
     }
 
-    let mut text = raw_text.to_string();
+    const MAX_RELAY_BODY_BYTES: usize = 64 * 1024;
+    let mut text = if raw_text.len() > MAX_RELAY_BODY_BYTES {
+        let mut cut = MAX_RELAY_BODY_BYTES;
+        while cut > 0 && !raw_text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        raw_text[..cut].to_string()
+    } else {
+        raw_text.to_string()
+    };
     let mut modified = false;
 
     for r in replacements {
         let find = r.find.trim();
         if !find.is_empty() && text.contains(find) {
-            text = text.replace(find, &r.replace);
+            // 有界替换，杜绝多条链式替换触发指数级字符串膨胀导致 OOM 进程崩溃
+            let mut out = String::with_capacity(text.len().min(MAX_RELAY_BODY_BYTES));
+            let mut last = 0usize;
+            for (idx, _) in text.match_indices(find) {
+                let seg = &text[last..idx];
+                if out.len().saturating_add(seg.len()) > MAX_RELAY_BODY_BYTES {
+                    let rem = MAX_RELAY_BODY_BYTES.saturating_sub(out.len());
+                    let mut c = rem.min(seg.len());
+                    while c > 0 && !seg.is_char_boundary(c) {
+                        c -= 1;
+                    }
+                    out.push_str(&seg[..c]);
+                    last = text.len();
+                    break;
+                }
+                out.push_str(seg);
+                if out.len().saturating_add(r.replace.len()) > MAX_RELAY_BODY_BYTES {
+                    let rem = MAX_RELAY_BODY_BYTES.saturating_sub(out.len());
+                    let mut c = rem.min(r.replace.len());
+                    while c > 0 && !r.replace.is_char_boundary(c) {
+                        c -= 1;
+                    }
+                    out.push_str(&r.replace[..c]);
+                    last = text.len();
+                    break;
+                }
+                out.push_str(&r.replace);
+                last = idx + find.len();
+            }
+            if last < text.len() {
+                let tail = &text[last..];
+                if out.len().saturating_add(tail.len()) > MAX_RELAY_BODY_BYTES {
+                    let rem = MAX_RELAY_BODY_BYTES.saturating_sub(out.len());
+                    let mut c = rem.min(tail.len());
+                    while c > 0 && !tail.is_char_boundary(c) {
+                        c -= 1;
+                    }
+                    out.push_str(&tail[..c]);
+                } else {
+                    out.push_str(tail);
+                }
+            }
+            text = out;
             modified = true;
         }
     }

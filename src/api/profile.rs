@@ -27,6 +27,9 @@ pub async fn upload_avatar(
         .await
         .map_err(|e| AppError::bad_request(format!("上传解析失败: {e}")))?
     {
+        if field.file_name().is_none() {
+            continue;
+        }
         let bytes = field
             .bytes()
             .await
@@ -136,11 +139,14 @@ pub async fn check_usernames(
     if req.account_ids.len() > 2_000 {
         return Err(AppError::bad_request("单次最多检测 2000 个账号的用户名。"));
     }
+    if req.candidates.len() > 2_000 {
+        return Err(AppError::bad_request("候选用户名映射单次最多提交 2000 项。"));
+    }
     let account_ids = dedup_account_ids(&req.account_ids);
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请先勾选账号。"));
     }
-    principal.ensure_account_ids_access(&state.storage, &account_ids)?;
+    principal.ensure_scoped_existing_account_ids_access(&state.storage, &account_ids)?;
     let interval = req.interval.unwrap_or(2);
     if interval > 86_400 {
         return Err(AppError::bad_request("用户名检测间隔不能超过 86400 秒。"));
@@ -150,26 +156,10 @@ pub async fn check_usernames(
     }
     let count = account_ids.len();
     let allowed_set: HashSet<&str> = account_ids.iter().map(String::as_str).collect();
-    let mut candidates: HashMap<String, String> = HashMap::new();
-    for (k, v) in req.candidates {
-        let clean_k = k.trim().to_string();
-        if !allowed_set.contains(clean_k.as_str()) {
-            continue;
-        }
-        let clean_v = v.trim().trim_start_matches('@').trim().to_string();
-        if clean_v.is_empty() {
-            continue;
-        }
-        if !is_valid_telegram_username(&clean_v) {
-            return Err(AppError::bad_request(format!(
-                "候选用户名 @{clean_v} 格式无效（需 5–32 位字母/数字/下划线，字母开头且不能以下划线结尾或含连续下划线）。"
-            )));
-        }
-        candidates.insert(clean_k, clean_v);
-    }
-    if req.rule.is_none() && candidates.is_empty() {
+    let candidates = sanitize_and_validate_profile_usernames(&allowed_set, req.candidates)?;
+    if req.rule.is_none() && candidates.len() < account_ids.len() {
         return Err(AppError::bad_request(
-            "请提供随机用户名生成规则或为所选账号填写有效的候选用户名。",
+            "未提供随机用户名生成规则时，请为所有勾选账号填写有效的候选用户名。",
         ));
     }
     let cfg = UsernameCheckTaskConfig {
@@ -269,7 +259,7 @@ pub async fn apply_profile(
     if req.plan.avatar_paths.len() > 500 {
         return Err(AppError::bad_request("批量轮换头像库单次最多包含 500 张图片。"));
     }
-    principal.ensure_account_ids_access(&state.storage, &account_ids)?;
+    principal.ensure_scoped_existing_account_ids_access(&state.storage, &account_ids)?;
     // 先按已勾选账号集合裁剪并规范化候选用户名（去除前导 @ 与空白），再校验跨号重名及是否至少存在一项有效修改，
     // 防止因前端遗留其他账号的候选用户名而误创建空跑或注定冲突的任务。
     let allowed_set: HashSet<&str> = account_ids.iter().map(String::as_str).collect();

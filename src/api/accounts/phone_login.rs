@@ -91,6 +91,14 @@ pub async fn phone_login_start(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<PhoneLoginStartReq>,
 ) -> AppResult<Json<crate::telegram::account_ops::PhoneLoginStepResult>> {
+    // 发起短信/App 验证码请求前即校验账号分组权限，防止标签隔离主体骚扰其他分组账号或留下悬空远端会话
+    let normalized_phone = crate::telegram::account_ops::normalize_phone(&req.phone)?;
+    if let Some(existing) = state
+        .storage
+        .find_account_by_phone_or_path(&normalized_phone, "")?
+    {
+        principal.ensure_account_access(&existing)?;
+    }
     let settings = state.storage.get_settings()?;
     let (conn, proxy) = resolve_login_connection_and_proxy(
         &state.storage,
@@ -101,7 +109,7 @@ pub async fn phone_login_start(
     let res = state
         .phone_logins
         .start_login(
-            &req.phone,
+            &normalized_phone,
             req.api_id,
             &req.api_hash,
             proxy,
@@ -207,11 +215,21 @@ pub(crate) async fn persist_logged_in_account(
             return Err(err);
         }
         state.history_pool.force_evict(&existing.id).await;
-        if old_sess != existing.session_path {
-            let _ = tokio::fs::remove_file(PathBuf::from(old_sess)).await;
-        }
-        if old_json != existing.json_path {
-            let _ = tokio::fs::remove_file(PathBuf::from(old_json)).await;
+        let remove_old_sess = old_sess != existing.session_path;
+        let remove_old_json = old_json != existing.json_path;
+        if remove_old_sess || remove_old_json {
+            let sessions_dir = state.config.sessions_dir();
+            let masters_dir = state.config.manual_masters_dir();
+            let _ = tokio::task::spawn_blocking(move || {
+                let roots = [sessions_dir.as_path(), masters_dir.as_path()];
+                if remove_old_sess {
+                    let _ = super::remove_session_file_safely(&roots, &old_sess);
+                }
+                if remove_old_json {
+                    let _ = super::remove_session_file_safely(&roots, &old_json);
+                }
+            })
+            .await;
         }
         state.tasks.emit_account(&existing);
         state.tasks.append_audit_log(

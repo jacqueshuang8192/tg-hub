@@ -972,141 +972,119 @@ pub async fn manage_account_tag(
             let mut remaining_user_refs = 0usize;
             let mut remaining_api_key_refs = 0usize;
 
-            if sync_refs {
-                // 同步更新当前主体权限范围内的定时计划与频道搬运热备预设引用（仅允许目标标签合法时同步）
-                let can_sync_schedule_target = principal_for_blocking.allows_tag(&to_b);
-                if can_sync_schedule_target {
-                    if let Ok(jobs) = storage.list_scheduled_jobs() {
-                        for mut job in jobs {
-                            if principal_for_blocking.is_account_scoped()
-                                && !crate::api::system::templates_schedules::schedule_allowed_for_principal(
-                                    &job.job_type,
-                                    &job.payload,
-                                    &principal_for_blocking,
-                                    &allowed_ids,
-                                )
-                            {
-                                continue;
-                            }
-                            if let Some(next_payload) =
-                                rewrite_schedule_payload_tag(&job.payload, &from_b, &to_b)
-                            {
-                                job.payload = next_payload;
-                                job.updated_at = now.clone();
-                                if storage.upsert_scheduled_job(&job).is_ok() {
-                                    updated_schedules += 1;
-                                }
-                            }
-                        }
+            let can_sync_schedule_target = sync_refs && principal_for_blocking.allows_tag(&to_b);
+            if can_sync_schedule_target {
+                for mut job in storage.list_scheduled_jobs()? {
+                    if principal_for_blocking.is_account_scoped()
+                        && !crate::api::system::templates_schedules::schedule_allowed_for_principal(
+                            &job.job_type,
+                            &job.payload,
+                            &principal_for_blocking,
+                            &allowed_ids,
+                        )
+                    {
+                        continue;
                     }
-                    if let Ok(presets) = storage.list_relay_presets() {
-                        for mut preset in presets {
-                            if principal_for_blocking.is_account_scoped()
-                                && !crate::api::growth::relay_preset_allowed_for_principal(
-                                    &preset,
-                                    &principal_for_blocking,
-                                    &allowed_ids,
-                                )
-                            {
-                                continue;
-                            }
-                            let cur_standby = normalize_single_tag(&preset.standby_tag);
-                            if !cur_standby.is_empty()
-                                && cur_standby.eq_ignore_ascii_case(&from_b)
-                                && preset.standby_tag.trim() != to_b
-                            {
-                                preset.standby_tag = to_b.clone();
-                                preset.updated_at = now.clone();
-                                if storage.upsert_relay_preset(&preset).is_ok() {
-                                    updated_relay_presets += 1;
-                                }
-                            }
-                        }
+                    if let Some(next_payload) =
+                        rewrite_schedule_payload_tag(&job.payload, &from_b, &to_b)
+                    {
+                        job.payload = next_payload;
+                        job.updated_at = now.clone();
+                        storage.upsert_scheduled_job(&job)?;
+                        updated_schedules += 1;
                     }
                 }
-                // 仅超级管理员可同步改写子账号与 API Key 的标签白名单
-                if principal_for_blocking.role == "admin" {
-                    if let Ok(users) = storage.list_panel_users() {
-                        for mut u in users {
-                            if let Some(next_allowed) =
-                                rewrite_tag_list(&u.allowed_tags, &from_b, Some(&to_b), 32)
-                            {
-                                u.allowed_tags = next_allowed;
-                                u.updated_at = now.clone();
-                                if storage.upsert_panel_user(&u).is_ok() {
-                                    updated_users += 1;
-                                }
-                            }
-                        }
+                for mut preset in storage.list_relay_presets()? {
+                    if principal_for_blocking.is_account_scoped()
+                        && !crate::api::growth::relay_preset_allowed_for_principal(
+                            &preset,
+                            &principal_for_blocking,
+                            &allowed_ids,
+                        )
+                    {
+                        continue;
                     }
-                    if let Ok(keys) = storage.list_api_keys() {
-                        for mut k in keys {
-                            if let Some(next_allowed) =
-                                rewrite_tag_list(&k.allowed_tags, &from_b, Some(&to_b), 32)
-                            {
-                                k.allowed_tags = next_allowed;
-                                if storage.upsert_api_key(&k).is_ok() {
-                                    updated_api_keys += 1;
-                                }
-                            }
-                        }
+                    let cur_standby = normalize_single_tag(&preset.standby_tag);
+                    if !cur_standby.is_empty()
+                        && cur_standby.eq_ignore_ascii_case(&from_b)
+                        && preset.standby_tag.trim() != to_b
+                    {
+                        preset.standby_tag = to_b.clone();
+                        preset.updated_at = now.clone();
+                        storage.upsert_relay_preset(&preset)?;
+                        updated_relay_presets += 1;
                     }
                 }
             } else {
-                // 未同步改写（或执行移除）时统计仍在引用旧标签的定时计划、频道搬运预设、子账号与 API Key 数，提示管理员核查
-                if let Ok(jobs) = storage.list_scheduled_jobs() {
-                    for job in jobs {
-                        if principal_for_blocking.is_account_scoped()
-                            && !crate::api::system::templates_schedules::schedule_allowed_for_principal(
-                                &job.job_type,
-                                &job.payload,
-                                &principal_for_blocking,
-                                &allowed_ids,
-                            )
-                        {
-                            continue;
-                        }
-                        if schedule_payload_references_tag(&job.payload, &from_b) {
-                            remaining_schedule_refs += 1;
-                        }
+                // 未同步改写（或受限标签不允许同步至目标标签）时精确统计仍在引用旧标签的定时计划与搬运预设
+                for job in storage.list_scheduled_jobs()? {
+                    if principal_for_blocking.is_account_scoped()
+                        && !crate::api::system::templates_schedules::schedule_allowed_for_principal(
+                            &job.job_type,
+                            &job.payload,
+                            &principal_for_blocking,
+                            &allowed_ids,
+                        )
+                    {
+                        continue;
+                    }
+                    if schedule_payload_references_tag(&job.payload, &from_b) {
+                        remaining_schedule_refs += 1;
                     }
                 }
-                if let Ok(presets) = storage.list_relay_presets() {
-                    for preset in presets {
-                        if principal_for_blocking.is_account_scoped()
-                            && !crate::api::growth::relay_preset_allowed_for_principal(
-                                &preset,
-                                &principal_for_blocking,
-                                &allowed_ids,
-                            )
-                        {
-                            continue;
-                        }
-                        let cur_standby = normalize_single_tag(&preset.standby_tag);
-                        if !cur_standby.is_empty() && cur_standby.eq_ignore_ascii_case(&from_b) {
-                            remaining_relay_preset_refs += 1;
-                        }
+                for preset in storage.list_relay_presets()? {
+                    if principal_for_blocking.is_account_scoped()
+                        && !crate::api::growth::relay_preset_allowed_for_principal(
+                            &preset,
+                            &principal_for_blocking,
+                            &allowed_ids,
+                        )
+                    {
+                        continue;
+                    }
+                    let cur_standby = normalize_single_tag(&preset.standby_tag);
+                    if !cur_standby.is_empty() && cur_standby.eq_ignore_ascii_case(&from_b) {
+                        remaining_relay_preset_refs += 1;
                     }
                 }
-                if principal_for_blocking.role == "admin" {
-                    if let Ok(users) = storage.list_panel_users() {
-                        for u in users {
-                            if u.allowed_tags
-                                .iter()
-                                .any(|t| normalize_single_tag(t).eq_ignore_ascii_case(&from_b))
-                            {
-                                remaining_user_refs += 1;
-                            }
+            }
+
+            if principal_for_blocking.role == "admin" {
+                if sync_refs {
+                    for mut u in storage.list_panel_users()? {
+                        if let Some(next_allowed) =
+                            rewrite_tag_list(&u.allowed_tags, &from_b, Some(&to_b), 32)
+                        {
+                            u.allowed_tags = next_allowed;
+                            u.updated_at = now.clone();
+                            storage.upsert_panel_user(&u)?;
+                            updated_users += 1;
                         }
                     }
-                    if let Ok(keys) = storage.list_api_keys() {
-                        for k in keys {
-                            if k.allowed_tags
-                                .iter()
-                                .any(|t| normalize_single_tag(t).eq_ignore_ascii_case(&from_b))
-                            {
-                                remaining_api_key_refs += 1;
-                            }
+                    for mut k in storage.list_api_keys()? {
+                        if let Some(next_allowed) =
+                            rewrite_tag_list(&k.allowed_tags, &from_b, Some(&to_b), 32)
+                        {
+                            k.allowed_tags = next_allowed;
+                            storage.upsert_api_key(&k)?;
+                            updated_api_keys += 1;
+                        }
+                    }
+                } else {
+                    for u in storage.list_panel_users()? {
+                        if u.allowed_tags
+                            .iter()
+                            .any(|t| normalize_single_tag(t).eq_ignore_ascii_case(&from_b))
+                        {
+                            remaining_user_refs += 1;
+                        }
+                    }
+                    for k in storage.list_api_keys()? {
+                        if k.allowed_tags
+                            .iter()
+                            .any(|t| normalize_single_tag(t).eq_ignore_ascii_case(&from_b))
+                        {
+                            remaining_api_key_refs += 1;
                         }
                     }
                 }

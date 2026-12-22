@@ -58,7 +58,7 @@ pub async fn start_login_check(
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请先勾选账号。"));
     }
-    principal.ensure_account_ids_access(&state.storage, &account_ids)?;
+    principal.ensure_scoped_existing_account_ids_access(&state.storage, &account_ids)?;
     let settings = state.storage.get_settings()?;
     let interval = req.interval.unwrap_or(settings.account_interval);
     if interval > 86_400 {
@@ -103,7 +103,7 @@ pub async fn start_restriction_check(
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请先勾选账号。"));
     }
-    principal.ensure_account_ids_access(&state.storage, &account_ids)?;
+    principal.ensure_scoped_existing_account_ids_access(&state.storage, &account_ids)?;
     let settings = state.storage.get_settings()?;
     let interval = req.interval.unwrap_or(settings.account_interval);
     if interval > 86_400 {
@@ -466,16 +466,39 @@ pub async fn batch_refresh_groups(
             match fetch_joined_groups(&acc, &settings_clone, &history_pool, &cancel).await {
                 Ok((complete, note, groups)) => {
                     let count = groups.len();
-                    let _ = storage.save_joined_groups(&acc.id, complete, &note, &groups);
-                    Some(json!({
-                        "account_id": acc.id,
-                        "ok": true,
-                        "count": count,
-                        "fetched_at": now_str(),
-                        "complete": complete,
-                        "note": note,
-                        "groups": groups,
-                    }))
+                    let acc_id_save = acc.id.clone();
+                    let note_save = note.clone();
+                    let groups_save = groups.clone();
+                    let storage_save = Arc::clone(&storage);
+                    let save_res = tokio::task::spawn_blocking(move || {
+                        storage_save.save_joined_groups(&acc_id_save, complete, &note_save, &groups_save)
+                    })
+                    .await;
+                    match save_res {
+                        Ok(Ok(())) => Some(json!({
+                            "account_id": acc.id,
+                            "ok": true,
+                            "count": count,
+                            "fetched_at": now_str(),
+                            "complete": complete,
+                            "note": note,
+                            "groups": groups,
+                        })),
+                        Ok(Err(e)) => Some(json!({
+                            "account_id": acc.id,
+                            "ok": false,
+                            "count": 0,
+                            "note": format!("写入已加群缓存失败: {e}"),
+                            "groups": [],
+                        })),
+                        Err(e) => Some(json!({
+                            "account_id": acc.id,
+                            "ok": false,
+                            "count": 0,
+                            "note": format!("保存已加群缓存线程异常: {e}"),
+                            "groups": [],
+                        })),
+                    }
                 }
                 Err(e) => {
                     let msg = e.to_string();
@@ -763,12 +786,14 @@ pub async fn start_warmup_task(
     if cfg.account_ids.len() > 5_000 {
         return Err(AppError::bad_request("单次养号任务最多支持 5000 个账号"));
     }
-    principal.ensure_account_ids_access(&state.storage, &cfg.account_ids)?;
+    principal.ensure_scoped_existing_account_ids_access(&state.storage, &cfg.account_ids)?;
     cfg.channel_links = cfg
         .channel_links
         .into_iter()
-        .map(|s| s.trim().chars().take(200).collect::<String>())
-        .filter(|s| !s.is_empty())
+        .filter_map(|s| {
+            let trimmed: String = s.trim().chars().take(200).collect();
+            crate::tasks::workers::clean_channel_username(&trimmed).map(|_| trimmed)
+        })
         .take(50)
         .collect();
     let effective_reaction = cfg.send_reactions && cfg.reaction_probability > 0;
@@ -949,9 +974,17 @@ pub async fn start_batch_security_harden(
     }
     let twofa_secret_id = if req.set_twofa {
         let pw_chars = req.new_twofa_password.chars().count();
-        if req.new_twofa_password.trim().is_empty() || !(4..=256).contains(&pw_chars) {
+        if req.new_twofa_password.trim().is_empty()
+            || !(4..=256).contains(&pw_chars)
+            || req.new_twofa_password.len() > 256
+        {
             return Err(AppError::bad_request(
-                "批量设置的新 2FA 云密码需为 4–256 位有效字符",
+                "批量设置的新 2FA 云密码需为 4–256 位有效字符（且 UTF-8 字节长度不超过 256 字节）",
+            ));
+        }
+        if req.current_twofa_password.len() > 256 {
+            return Err(AppError::bad_request(
+                "原 2FA 云密码字节长度不能超过 256 字节",
             ));
         }
         Some(

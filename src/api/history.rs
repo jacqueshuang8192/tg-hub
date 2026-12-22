@@ -153,41 +153,39 @@ pub(crate) fn auto_claim_and_advance_crm(
     let mut auto_claimed = None;
     let op = operator_username.trim();
     if allow_auto_claim && !op.is_empty() && dialog_id != 0 {
-        let existing = state
-            .storage
-            .get_dialog_note(account_id, dialog_id)
-            .ok()
-            .flatten();
-        let need_claim = match existing.as_ref() {
-            None => true,
-            Some(dn) => dn.assignee.trim().is_empty(),
-        };
-        if need_claim {
-            let rec = crate::models::DialogNoteRecord {
-                account_id: account_id.to_string(),
-                dialog_id,
-                assignee: op.to_string(),
-                note: existing.as_ref().map(|d| d.note.clone()).unwrap_or_default(),
-                status: existing
-                    .as_ref()
-                    .map(|d| {
-                        if d.status == "resolved" {
-                            "following".to_string()
-                        } else if d.status.trim().is_empty() || d.status == "open" {
-                            "following".to_string()
-                        } else {
-                            d.status.clone()
-                        }
-                    })
-                    .unwrap_or_else(|| "following".to_string()),
-                follow_up_at: existing
-                    .as_ref()
-                    .map(|d| d.follow_up_at.clone())
-                    .unwrap_or_default(),
-                updated_at: crate::storage::now_str(),
+        // 仅在数据库明确返回查询结果时才执行自动认领，避免 DB 瞬时异常误将同事已认领对话覆盖清空
+        if let Ok(existing) = state.storage.get_dialog_note(account_id, dialog_id) {
+            let need_claim = match existing.as_ref() {
+                None => true,
+                Some(dn) => dn.assignee.trim().is_empty(),
             };
-            if state.storage.upsert_dialog_note(&rec).is_ok() {
-                auto_claimed = Some(rec);
+            if need_claim {
+                let rec = crate::models::DialogNoteRecord {
+                    account_id: account_id.to_string(),
+                    dialog_id,
+                    assignee: op.to_string(),
+                    note: existing.as_ref().map(|d| d.note.clone()).unwrap_or_default(),
+                    status: existing
+                        .as_ref()
+                        .map(|d| {
+                            if d.status == "resolved" {
+                                "following".to_string()
+                            } else if d.status.trim().is_empty() || d.status == "open" {
+                                "following".to_string()
+                            } else {
+                                d.status.clone()
+                            }
+                        })
+                        .unwrap_or_else(|| "following".to_string()),
+                    follow_up_at: existing
+                        .as_ref()
+                        .map(|d| d.follow_up_at.clone())
+                        .unwrap_or_default(),
+                    updated_at: crate::storage::now_str(),
+                };
+                if state.storage.upsert_dialog_note(&rec).is_ok() {
+                    auto_claimed = Some(rec);
+                }
             }
         }
     }
@@ -1751,12 +1749,17 @@ pub async fn save_inbox_note(
         .get_account(aid)?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     principal.ensure_account_access(&acc)?;
-    let existing = state.storage.get_dialog_note(aid, req.dialog_id).ok().flatten();
+    let existing = state.storage.get_dialog_note(aid, req.dialog_id)?;
     let prev_assignee = existing
         .as_ref()
         .map(|d| d.assignee.clone())
         .unwrap_or_default();
     let assignee: String = if req.assignee.trim() == "__self__" {
+        if principal.api_key_id.is_some() {
+            return Err(AppError::bad_request(
+                "Open API Key 凭据不能使用 __self__ 认领会话，请显式指定有效客服用户名",
+            ));
+        }
         principal.username.clone()
     } else {
         let raw_target: String = req
@@ -1767,17 +1770,14 @@ pub async fn save_inbox_note(
             .chars()
             .take(60)
             .collect();
-        if raw_target.is_empty()
-            || raw_target.eq_ignore_ascii_case(&principal.username)
-            || raw_target.eq_ignore_ascii_case(&prev_assignee)
+        if raw_target.is_empty() {
+            String::new()
+        } else if principal.api_key_id.is_none()
+            && raw_target.eq_ignore_ascii_case(&principal.username)
         {
-            if raw_target.is_empty() {
-                String::new()
-            } else if raw_target.eq_ignore_ascii_case(&principal.username) {
-                principal.username.clone()
-            } else {
-                prev_assignee.clone()
-            }
+            principal.username.clone()
+        } else if !prev_assignee.is_empty() && raw_target.eq_ignore_ascii_case(&prev_assignee) {
+            prev_assignee.clone()
         } else if raw_target.eq_ignore_ascii_case(&state.config.admin_username) {
             state.config.admin_username.clone()
         } else {
@@ -1999,7 +1999,7 @@ pub async fn auto_assign_inbox_dialogs(
     let mut breakdown: HashMap<String, usize> = HashMap::new();
 
     for (acc, dialog_id) in deduped_items {
-        let existing = state.storage.get_dialog_note(&acc.id, dialog_id).ok().flatten();
+        let existing = state.storage.get_dialog_note(&acc.id, dialog_id)?;
         if existing
             .as_ref()
             .is_some_and(|dn| !dn.assignee.trim().is_empty())
@@ -2295,7 +2295,7 @@ pub async fn get_inbox_lead(
 ) -> AppResult<Json<serde_json::Value>> {
     let lead = state.storage.get_lead_by_user_id(user_id)?;
     let blacklisted = if user_id > 0 {
-        state.storage.dedup_is_blacklisted(user_id).unwrap_or(false)
+        state.storage.dedup_is_blacklisted(user_id)?
     } else {
         false
     };
@@ -2372,7 +2372,7 @@ pub async fn quick_save_inbox_lead(
         return Err(AppError::bad_request("仅支持对有效的私聊用户（正整数用户 ID）执行入池建档"));
     }
     let status = crate::api::direct::normalize_lead_status(&req.status)?;
-    let prev_lead = state.storage.get_lead_by_user_id(req.user_id).ok().flatten();
+    let prev_lead = state.storage.get_lead_by_user_id(req.user_id)?;
     let now = crate::storage::now_str();
     let clean_tag: String = req
         .tag
@@ -2391,14 +2391,28 @@ pub async fn quick_save_inbox_lead(
         .take(64)
         .collect();
     let clean_name: String = req.name.trim().chars().take(120).collect();
+    // 仅在首次建档时填充「收件箱建档」来源，更新已有采集/导入线索时留空以保留其原始来源群组与活跃度归因
+    let is_new_lead = prev_lead.is_none();
     let entry = crate::models::LeadPoolEntry {
         user_id: req.user_id,
         username: clean_username.clone(),
         name: clean_name.clone(),
         phone: req.phone.trim().chars().take(40).collect(),
-        source_group: "收件箱建档".to_string(),
-        source: "inbox".to_string(),
-        last_seen_label: "在线".to_string(),
+        source_group: if is_new_lead {
+            "收件箱建档".to_string()
+        } else {
+            String::new()
+        },
+        source: if is_new_lead {
+            "inbox".to_string()
+        } else {
+            String::new()
+        },
+        last_seen_label: if is_new_lead {
+            "在线".to_string()
+        } else {
+            String::new()
+        },
         is_premium: false,
         tag: clean_tag.clone(),
         status: status.to_string(),
@@ -2425,10 +2439,10 @@ pub async fn quick_save_inbox_lead(
     } else {
         None
     };
-    let _ = state
+    state
         .storage
-        .update_lead_crm(req.user_id, Some(status), tag_update, note_update);
-    let saved_lead = state.storage.get_lead_by_user_id(req.user_id).ok().flatten();
+        .update_lead_crm(req.user_id, Some(status), tag_update, note_update)?;
+    let saved_lead = state.storage.get_lead_by_user_id(req.user_id)?;
     if prev_lead.is_none() {
         crate::notify::emit_business_event_async(
             state.storage.clone(),
@@ -2483,26 +2497,28 @@ pub async fn quick_blacklist_inbox_user(
     if req.user_id <= 0 {
         return Err(AppError::bad_request("无效的用户 ID"));
     }
-    let prev_lead = state.storage.get_lead_by_user_id(req.user_id).ok().flatten();
+    let prev_lead = state.storage.get_lead_by_user_id(req.user_id)?;
     state.storage.dedup_add_blacklist(&[req.user_id])?;
-    let _ = state
+    let crm_updated = state
         .storage
-        .update_lead_crm(req.user_id, Some("ignored"), None, None);
-    let updated_lead = state.storage.get_lead_by_user_id(req.user_id).ok().flatten();
-    if let Some(prev) = prev_lead.as_ref() {
-        if prev.status != "ignored" {
-            crate::notify::emit_business_event_async(
-                state.storage.clone(),
-                "lead_status_changed",
-                json!({
-                    "source": "inbox_blacklist",
-                    "user_id": req.user_id,
-                    "previous_status": prev.status,
-                    "status": "ignored",
-                    "tag": prev.tag,
-                    "operator": principal.username,
-                }),
-            );
+        .update_lead_crm(req.user_id, Some("ignored"), None, None)?;
+    let updated_lead = state.storage.get_lead_by_user_id(req.user_id)?;
+    if crm_updated {
+        if let Some(prev) = prev_lead.as_ref() {
+            if prev.status != "ignored" {
+                crate::notify::emit_business_event_async(
+                    state.storage.clone(),
+                    "lead_status_changed",
+                    json!({
+                        "source": "inbox_blacklist",
+                        "user_id": req.user_id,
+                        "previous_status": prev.status,
+                        "status": "ignored",
+                        "tag": prev.tag,
+                        "operator": principal.username,
+                    }),
+                );
+            }
         }
     }
     let clean_title: String = req.title.trim().chars().take(120).collect();
@@ -2529,17 +2545,22 @@ pub async fn quick_unblacklist_inbox_user(
     if user_id <= 0 {
         return Err(AppError::bad_request("无效的用户 ID"));
     }
-    let was_blacklisted = state.storage.dedup_is_blacklisted(user_id)?;
-    let prev_lead = state.storage.get_lead_by_user_id(user_id).ok().flatten();
-    let removed = if was_blacklisted {
-        let ok = state.storage.dedup_remove(user_id)?;
-        if ok {
-            // 对称恢复：若该客户因快捷拉黑被标为 ignored，解除黑名单时自动恢复为 replied 避免后续漏跟进
-            if let Some(ref prev) = prev_lead {
-                if prev.status == "ignored" {
-                    let _ = state
-                        .storage
-                        .update_lead_crm(user_id, Some("replied"), None, None);
+    if principal.is_account_scoped() {
+        return Err(AppError::forbidden(
+            "标签隔离账号无权移除全局私信黑名单记录，请联系超级管理员或全局客服操作",
+        ));
+    }
+    let prev_lead = state.storage.get_lead_by_user_id(user_id)?;
+    // 原子按 status='blacklist' 条件删除，彻底杜绝并发窗口误删正常已发/发送中防重账本
+    let removed = state.storage.dedup_remove_blacklisted(user_id)?;
+    if removed {
+        // 对称恢复：若该客户因快捷拉黑被标为 ignored，解除黑名单时自动恢复为 replied 避免后续漏跟进
+        if let Some(ref prev) = prev_lead {
+            if prev.status == "ignored" {
+                if state
+                    .storage
+                    .update_lead_crm(user_id, Some("replied"), None, None)?
+                {
                     crate::notify::emit_business_event_async(
                         state.storage.clone(),
                         "lead_status_changed",
@@ -2554,19 +2575,16 @@ pub async fn quick_unblacklist_inbox_user(
                     );
                 }
             }
-            state.tasks.append_audit_log(
-                "-",
-                "收件箱移除黑名单",
-                "成功",
-                &format!("已将用户 {user_id} 移出全局私信黑名单"),
-                &principal.username,
-            );
         }
-        ok
-    } else {
-        false
-    };
-    let lead = state.storage.get_lead_by_user_id(user_id).ok().flatten();
+        state.tasks.append_audit_log(
+            "-",
+            "收件箱移除黑名单",
+            "成功",
+            &format!("已将用户 {user_id} 移出全局私信黑名单"),
+            &principal.username,
+        );
+    }
+    let lead = state.storage.get_lead_by_user_id(user_id)?;
     Ok(Json(json!({
         "ok": true,
         "removed": removed,

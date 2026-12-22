@@ -243,6 +243,28 @@ impl AuthPrincipal {
         }
         Ok(())
     }
+
+    /// 面向任务/预设创建接口的严格批量账号授权校验：
+    /// 当主体启用标签隔离时，若提交的账号 ID 中包含不存在或已删除的陈旧记录则直接拒绝，
+    /// 避免任务启动后因 `task_allowed_for_principal` 要求全部引用账号均属于当前可见集而导致创建者反被 403 锁死。
+    pub fn ensure_scoped_existing_account_ids_access(
+        &self,
+        storage: &Storage,
+        ids: &[String],
+    ) -> AppResult<()> {
+        if !self.is_account_scoped() || ids.is_empty() {
+            return Ok(());
+        }
+        for id in ids {
+            let Some(acc) = storage.get_account(id)? else {
+                return Err(AppError::bad_request(
+                    "所选账号中包含不存在或已被删除的账号，请刷新账号列表后重试",
+                ));
+            };
+            self.ensure_account_access(&acc)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

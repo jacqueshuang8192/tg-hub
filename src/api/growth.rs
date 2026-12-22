@@ -157,11 +157,12 @@ pub(crate) fn relay_preset_allowed_for_principal(
         .sources
         .iter()
         .chain(preset.targets.iter())
-        .map(|x| x.account_id.as_str())
+        .map(|x| x.account_id.trim())
         .filter(|s| !s.is_empty())
         .collect();
     if refs.is_empty() {
-        return true;
+        // 严格 fail-closed：未绑定任何账号且未绑定合法授权热备标签的全局模板不对标签隔离角色开放
+        return !standby.is_empty();
     }
     refs.into_iter().all(|id| allowed_ids.contains(id))
 }
@@ -202,6 +203,12 @@ pub async fn save_relay_preset(
     if req.sources.len() > 500 || req.targets.len() > 500 {
         return Err(AppError::bad_request("搬运预设的源或目标列表单次最多提交 500 项"));
     }
+    if req.include_keywords.len() > 500 || req.exclude_keywords.len() > 500 {
+        return Err(AppError::bad_request("关键词白名单或排除词单次最多提交 500 条"));
+    }
+    if req.replacements.len() > 200 {
+        return Err(AppError::bad_request("文本替换规则单次最多提交 200 条"));
+    }
     let mut seen_acc = HashSet::new();
     let all_acc_ids: Vec<String> = req
         .sources
@@ -210,7 +217,7 @@ pub async fn save_relay_preset(
         .map(|x| x.account_id.trim().to_string())
         .filter(|s| !s.is_empty() && seen_acc.insert(s.clone()))
         .collect();
-    principal.ensure_account_ids_access(&state.storage, &all_acc_ids)?;
+    principal.ensure_scoped_existing_account_ids_access(&state.storage, &all_acc_ids)?;
 
     let now = crate::storage::now_str();
     let explicit_id: Option<String> = req
@@ -279,6 +286,15 @@ pub async fn save_relay_preset(
         })
         .take(20)
         .collect();
+    let distinct_src_accs: HashSet<&str> = clean_sources
+        .iter()
+        .map(|s| s.account_id.as_str())
+        .collect();
+    if distinct_src_accs.len() > 1 {
+        return Err(AppError::bad_request(
+            "单条频道搬运预设的监听源频道需归属同一读取账号（请勿混选多个读取账号的源频道）",
+        ));
+    }
     let mut seen_tgt = HashSet::new();
     let clean_targets: Vec<BroadcastTarget> = req
         .targets
@@ -497,6 +513,20 @@ pub async fn create_relay_task(
     if req.sources.len() > 500 || req.targets.len() > 500 {
         return Err(AppError::bad_request("频道搬运的源或目标列表单次最多提交 500 项"));
     }
+    if req.include_keywords.len() > 500 || req.exclude_keywords.len() > 500 {
+        return Err(AppError::bad_request("关键词白名单或排除词单次最多提交 500 条"));
+    }
+    if req.replacements.len() > 200 {
+        return Err(AppError::bad_request("文本替换规则单次最多提交 200 条"));
+    }
+    let submitted_acc_ids: Vec<String> = dedup_growth_account_ids(
+        &req.sources
+            .iter()
+            .chain(req.targets.iter())
+            .map(|x| x.account_id.clone())
+            .collect::<Vec<_>>(),
+    );
+    principal.ensure_scoped_existing_account_ids_access(&state.storage, &submitted_acc_ids)?;
     let normalized_sources: Vec<BroadcastTarget> = req
         .sources
         .into_iter()
@@ -512,12 +542,18 @@ pub async fn create_relay_task(
     let Some(primary_reader) = normalized_sources.first().map(|s| s.account_id.clone()) else {
         return Err(AppError::bad_request("请至少选择一个监听源频道 / 群组"));
     };
+    if normalized_sources
+        .iter()
+        .any(|s| s.account_id != primary_reader)
+    {
+        return Err(AppError::bad_request(
+            "单条频道搬运任务的监听源频道需归属同一读取账号，请勿混选多个读取账号的源频道",
+        ));
+    }
     let mut seen_src = HashSet::new();
     let sources: Vec<BroadcastTarget> = normalized_sources
         .into_iter()
-        .filter(|s| {
-            s.account_id == primary_reader && seen_src.insert((s.account_id.clone(), s.group_id))
-        })
+        .filter(|s| seen_src.insert((s.account_id.clone(), s.group_id)))
         .take(20)
         .collect();
     let mut seen_tgt = HashSet::new();
@@ -569,7 +605,7 @@ pub async fn create_relay_task(
         .map(|x| x.account_id.clone())
         .collect();
     let all_acc_ids = dedup_growth_account_ids(&raw_acc_ids);
-    principal.ensure_account_ids_access(&state.storage, &all_acc_ids)?;
+    principal.ensure_scoped_existing_account_ids_access(&state.storage, &all_acc_ids)?;
 
     let poll_interval_secs = req.poll_interval_secs.clamp(5, 3600);
     let send_interval = req.send_interval.min(3600);
@@ -682,6 +718,12 @@ pub async fn preview_relay_pipeline(
     }
     if sample.chars().count() > 32_768 {
         return Err(AppError::bad_request("测试示例文案不能超过 32768 字符"));
+    }
+    if req.include_keywords.len() > 500 || req.exclude_keywords.len() > 500 {
+        return Err(AppError::bad_request("关键词白名单或排除词单次最多提交 500 条"));
+    }
+    if req.replacements.len() > 200 {
+        return Err(AppError::bad_request("文本替换规则单次最多提交 200 条"));
     }
     let clean_include = clean_bounded_keywords(req.include_keywords, 50, 120);
     let clean_exclude = clean_bounded_keywords(req.exclude_keywords, 50, 120);
@@ -834,7 +876,14 @@ pub async fn start_invite_task(
     if group_link.chars().count() > 256 {
         return Err(AppError::bad_request("目标群组链接或标识长度不能超过 256 字符"));
     }
-    principal.ensure_account_ids_access(&state.storage, &account_ids)?;
+    if crate::tasks::workers::parse_invite_group_id(&group_link).is_none()
+        && extract_clean_username(&group_link).is_none()
+    {
+        return Err(AppError::bad_request(
+            "目标群组标识无效：请填写有效的公开群 @用户名、t.me/username、t.me/c/<数字ID> 或数字群 ID",
+        ));
+    }
+    principal.ensure_scoped_existing_account_ids_access(&state.storage, &account_ids)?;
 
     let mut seen = HashSet::new();
     let targets: Vec<String> = req
@@ -936,8 +985,23 @@ pub async fn start_engage_task(
         return Err(AppError::bad_request("请至少选择一个参与互动的账号"));
     }
     let post_link = req.post_link.trim().to_string();
-    parse_message_link(&post_link)?;
-    principal.ensure_account_ids_access(&state.storage, &account_ids)?;
+    let parsed_post = parse_message_link(&post_link)?;
+    if let crate::telegram::parser::MessageSource::ChannelId { bare_channel_id, .. } = parsed_post {
+        if bare_channel_id
+            .checked_add(1_000_000_000_000i64)
+            .and_then(|v| v.checked_neg())
+            .is_none()
+        {
+            return Err(AppError::bad_request("帖子链接中的私有频道 ID 超出有效范围"));
+        }
+    }
+    if req.reaction_emojis.len() > 200 {
+        return Err(AppError::bad_request("表情反应列表单次最多提交 200 项"));
+    }
+    if req.comment_texts.len() > 500 {
+        return Err(AppError::bad_request("讨论区评论话术池单次最多提交 500 条"));
+    }
+    principal.ensure_scoped_existing_account_ids_access(&state.storage, &account_ids)?;
 
     if let Some(opt_idx) = req.vote_option_index {
         if opt_idx >= 10 {
@@ -1049,7 +1113,7 @@ pub async fn start_spam_appeal_task(
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请至少选择一个受限账号执行 @SpamBot 自动申诉"));
     }
-    principal.ensure_account_ids_access(&state.storage, &account_ids)?;
+    principal.ensure_scoped_existing_account_ids_access(&state.storage, &account_ids)?;
     let total = account_ids.len();
     let cfg = SpamAppealTaskConfig {
         account_ids,
@@ -1106,7 +1170,7 @@ pub async fn start_clean_dialogs_task(
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请至少选择一个要清理历史会话的账号"));
     }
-    principal.ensure_account_ids_access(&state.storage, &account_ids)?;
+    principal.ensure_scoped_existing_account_ids_access(&state.storage, &account_ids)?;
     let scope = match req.scope.trim() {
         "" | "deleted_users" => "deleted_users",
         "bots_only" => "bots_only",

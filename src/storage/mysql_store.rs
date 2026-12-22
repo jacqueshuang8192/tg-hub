@@ -1711,6 +1711,16 @@ impl MysqlStore {
         Ok(conn.affected_rows() > 0)
     }
 
+    /// 原子移除单条黑名单记录（仅当 `status='blacklist'` 时删除，避免并发窗口误删已发防重账本）。
+    pub fn dedup_remove_blacklisted(&self, user_id: i64) -> AppResult<bool> {
+        let mut conn = self.conn()?;
+        conn.exec_drop(
+            "DELETE FROM dedup_recipients WHERE user_id=? AND status='blacklist'",
+            (user_id,),
+        )?;
+        Ok(conn.affected_rows() > 0)
+    }
+
     pub fn dedup_remove_batch(&self, user_ids: &[i64]) -> AppResult<usize> {
         if user_ids.is_empty() {
             return Ok(0);

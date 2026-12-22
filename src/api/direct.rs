@@ -350,13 +350,21 @@ pub async fn create_task(
         .filter(|s| !s.is_empty());
     let parse_hhmm = |raw: &str| -> bool {
         let mut parts = raw.split(':');
-        let Some(h) = parts.next().and_then(|v| v.parse::<u32>().ok()) else {
+        let Some(hs) = parts.next() else {
             return false;
         };
-        let Some(m) = parts.next().and_then(|v| v.parse::<u32>().ok()) else {
+        let Some(ms) = parts.next() else {
             return false;
         };
-        parts.next().is_none() && h <= 23 && m <= 59
+        if parts.next().is_some()
+            || hs.is_empty()
+            || ms.is_empty()
+            || !hs.bytes().all(|b| b.is_ascii_digit())
+            || !ms.bytes().all(|b| b.is_ascii_digit())
+        {
+            return false;
+        }
+        chrono::NaiveTime::parse_from_str(raw, "%H:%M").is_ok()
     };
     if active_start.is_some() != active_end.is_some() {
         return Err(AppError::bad_request(
@@ -827,16 +835,28 @@ pub(crate) fn filter_lead_pool_entries(
     };
     let max_cap = default_limit.max(50_000).min(50_001);
     let effective_limit = q.limit.unwrap_or(default_limit).clamp(1, max_cap);
+    let has_post_filter = q.silent_hours.unwrap_or(0) > 0
+        || q.max_followups.is_some()
+        || q.premium_only
+        || q.require_username
+        || q.exclude_dedup;
+    // 存在 Rust 侧二次筛选（特别是 silent_hours 筛选最久未回复线索）时，先按上限窗口读取再过滤截断，
+    // 防止 SQL ORDER BY updated_at DESC LIMIT 提前截断较早触达的沉默线索导致误返回空数组。
+    let fetch_limit = if has_post_filter {
+        max_cap
+    } else {
+        effective_limit
+    };
     let mut entries = storage.list_leads(
         q.tag.as_deref(),
         effective_status,
         q.q.as_deref(),
-        effective_limit,
+        fetch_limit,
     )?;
     let need_dedup_lookup = q.silent_hours.unwrap_or(0) > 0 || q.exclude_dedup;
     let dedup_map = if need_dedup_lookup && !entries.is_empty() {
         let ids: Vec<i64> = entries.iter().map(|e| e.user_id).collect();
-        storage.dedup_lookup_statuses(&ids).unwrap_or_default()
+        storage.dedup_lookup_statuses(&ids)?
     } else {
         std::collections::HashMap::new()
     };
@@ -876,6 +896,7 @@ pub(crate) fn filter_lead_pool_entries(
     if q.exclude_dedup {
         entries.retain(|e| !dedup_map.contains_key(&e.user_id));
     }
+    entries.truncate(effective_limit);
     Ok(entries)
 }
 
@@ -1739,6 +1760,11 @@ pub async fn delete_lead_pool(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<DeleteLeadPoolReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if principal.is_account_scoped() {
+        return Err(AppError::forbidden(
+            "标签隔离账号无权删除全局 CRM 线索池记录，请联系超级管理员或全局运营操作",
+        ));
+    }
     if req.user_ids.len() > 20_000 {
         return Err(AppError::bad_request("单次批量删除最多支持 20000 条线索"));
     }
@@ -2522,6 +2548,11 @@ pub async fn batch_toggle_auto_reply_rules(
     if raw_non_empty && filter_ids.is_empty() {
         return Err(AppError::bad_request("请提供有效的自动回复规则 ID"));
     }
+    if filter_ids.is_empty() && principal.is_account_scoped() {
+        return Err(AppError::forbidden(
+            "标签隔离账号无权对全系统所有自动回复规则执行无范围批量启停",
+        ));
+    }
     let storage = state.storage.clone();
     let enabled = req.enabled;
     let (updated, skipped) = tokio::task::spawn_blocking(move || -> AppResult<(usize, usize)> {
@@ -2667,6 +2698,11 @@ pub async fn reset_auto_reply_rule_stats_handler(
             Some(trimmed)
         }
     };
+    if rid.is_none() && principal.is_account_scoped() {
+        return Err(AppError::forbidden(
+            "标签隔离账号无权清零全系统所有自动回复规则的累计命中统计",
+        ));
+    }
     let rule_name = rid.and_then(|id| {
         state
             .storage
@@ -2934,7 +2970,7 @@ pub async fn start_auto_reply_task(
     if account_ids.len() > 500 {
         return Err(AppError::bad_request("单次自动回复监听任务最多支持 500 个账号"));
     }
-    principal.ensure_account_ids_access(&state.storage, &account_ids)?;
+    principal.ensure_scoped_existing_account_ids_access(&state.storage, &account_ids)?;
     let raw_rule_ids_non_empty = !req.rule_ids.is_empty();
     let mut seen_rids = HashSet::new();
     let rule_ids: Vec<String> = req
@@ -3106,7 +3142,15 @@ pub async fn dedup_list(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
-        .map(|s| s.to_ascii_lowercase());
+        .map(|s| {
+            let low = s.to_ascii_lowercase();
+            // 存储层状态值为 "sending" / "sent" / "blacklist"，对外兼容 "pending" 别名
+            if low == "pending" {
+                "sending".to_string()
+            } else {
+                low
+            }
+        });
     let limit = q.limit.unwrap_or(200).clamp(1, 2000);
     let (entries, sent, pending) = tokio::task::spawn_blocking(move || -> AppResult<_> {
         let entries =
@@ -3142,12 +3186,19 @@ pub async fn dedup_export_csv(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
-        .map(|s| s.to_ascii_lowercase());
+        .map(|s| {
+            let low = s.to_ascii_lowercase();
+            if low == "pending" {
+                "sending".to_string()
+            } else {
+                low
+            }
+        });
     let is_filtered = query_text.is_some() || status_filter.is_some();
     let filename = match status_filter.as_deref() {
         Some("blacklist") => "dedup-blacklist.csv",
         Some("sent") => "dedup-sent.csv",
-        Some("pending") => "dedup-pending.csv",
+        Some("sending") => "dedup-pending.csv",
         _ if query_text.is_some() => "dedup-filtered.csv",
         _ => "dedup-recipients.csv",
     };
