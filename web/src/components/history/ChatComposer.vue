@@ -7,10 +7,14 @@
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
+  BellOff,
   BookText,
+  Clock,
+  EyeOff,
   FileText,
   ImagePlus,
   Languages,
+  Link2Off,
   Paperclip,
   Plus,
   Search,
@@ -44,6 +48,7 @@ const emit = defineEmits<{
     payload: {
       message: ChatMessageItem
       previewText: string
+      scheduled?: boolean
       autoClaimed?: DialogNoteRecord | null
       crmAdvanced?: boolean
     },
@@ -54,6 +59,9 @@ const replyText = ref(getChatDraft(props.accountId, props.dialog.dialog_id))
 const pendingImage = ref<File | null>(null)
 const pendingImagePreview = ref('')
 const pendingAsFile = ref(false)
+const pendingSpoiler = ref(false)
+const sendSilent = ref(false)
+const sendNoWebpage = ref(false)
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const docInputRef = ref<HTMLInputElement | null>(null)
 const showQuickTemplates = ref(false)
@@ -118,6 +126,48 @@ async function removeQuickTemplate(tpl: MessageTemplate) {
 }
 const sending = ref(false)
 const dragOver = ref(false)
+const showScheduleBar = ref(false)
+const scheduleLocal = ref('')
+
+function formatLocalDatetime(dt: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}T${pad(dt.getHours())}:${pad(dt.getMinutes())}`
+}
+
+function applySchedulePreset(kind: '30m' | '2h' | 'tomorrow9') {
+  const now = new Date()
+  if (kind === '30m') {
+    scheduleLocal.value = formatLocalDatetime(new Date(now.getTime() + 30 * 60000))
+  } else if (kind === '2h') {
+    scheduleLocal.value = formatLocalDatetime(new Date(now.getTime() + 120 * 60000))
+  } else {
+    const tmr = new Date(now)
+    tmr.setDate(tmr.getDate() + 1)
+    tmr.setHours(9, 0, 0, 0)
+    scheduleLocal.value = formatLocalDatetime(tmr)
+  }
+  showScheduleBar.value = true
+}
+
+function toggleScheduleBar() {
+  showScheduleBar.value = !showScheduleBar.value
+  if (showScheduleBar.value && !scheduleLocal.value) {
+    applySchedulePreset('30m')
+  }
+}
+
+function clearSchedule() {
+  scheduleLocal.value = ''
+  showScheduleBar.value = false
+}
+
+const scheduledEpochSec = computed<number | null>(() => {
+  const raw = scheduleLocal.value.trim()
+  if (!raw) return null
+  const ms = new Date(raw).getTime()
+  if (!Number.isFinite(ms)) return null
+  return Math.floor(ms / 1000)
+})
 /** Telegram UTF-16 计长限制：带图片/文件附件时配文限 1024，纯文本限 4096。 */
 const replyUtf16Limit = computed(() => (pendingImage.value ? 1024 : 4096))
 const replyUtf16Len = computed(() => replyText.value.trim().length)
@@ -207,6 +257,10 @@ watch(
     try {
       replyText.value = getChatDraft(props.accountId, props.dialog.dialog_id)
       showQuickTemplates.value = false
+      showScheduleBar.value = false
+      scheduleLocal.value = ''
+      sendSilent.value = false
+      sendNoWebpage.value = false
       clearPendingAttachment()
     } finally {
       syncingDraft = false
@@ -249,6 +303,7 @@ function clearPendingAttachment() {
   pendingImage.value = null
   pendingImagePreview.value = ''
   pendingAsFile.value = false
+  pendingSpoiler.value = false
   if (fileInputRef.value) fileInputRef.value.value = ''
   if (docInputRef.value) docInputRef.value.value = ''
 }
@@ -312,12 +367,25 @@ async function sendReply() {
     )
   }
 
+  const schedSec = scheduledEpochSec.value
+  if (schedSec !== null) {
+    const nowSec = Math.floor(Date.now() / 1000)
+    if (schedSec < nowSec + 60) {
+      return toast('定时发送时间需至少晚于当前时刻 1 分钟', 'error')
+    }
+    if (schedSec > nowSec + 365 * 86400) {
+      return toast('Telegram 原生定时发送最远支持未来 365 天之内', 'error')
+    }
+  }
+
   const reqAccountId = props.accountId
   const reqDialogId = props.dialog.dialog_id
   const reqKey = `${reqAccountId}:${reqDialogId}`
+  const schedLabel = scheduleLocal.value.replace('T', ' ')
   sending.value = true
   try {
     let sentMsg: ChatMessageItem
+    let isScheduled = false
     let autoClaimed: DialogNoteRecord | null = null
     let crmAdvanced = false
     const wasAsFile = pendingAsFile.value
@@ -330,14 +398,24 @@ async function sendReply() {
       if (props.replyTarget) {
         fd.append('reply_to_id', String(props.replyTarget.id))
       }
+      if (schedSec !== null) {
+        fd.append('schedule_date', String(schedSec))
+      }
       if (wasAsFile) {
         fd.append('as_file', '1')
+      }
+      if (sendSilent.value) {
+        fd.append('silent', '1')
+      }
+      if (!wasAsFile && pendingSpoiler.value) {
+        fd.append('spoiler', '1')
       }
       fd.append('text', body)
       fd.append('dialog_title', props.dialog.title)
       fd.append('file', pendingImage.value, pendingImage.value.name || 'attachment.bin')
       const res = await api.sendAccountMedia(reqAccountId, fd)
       sentMsg = res.message
+      isScheduled = Boolean(res.scheduled)
       autoClaimed = res.auto_claimed ?? null
       crmAdvanced = Boolean(res.crm_advanced)
     } else {
@@ -347,8 +425,12 @@ async function sendReply() {
         text: body,
         reply_to_id: props.replyTarget?.id ?? null,
         dialog_title: props.dialog.title,
+        schedule_date: schedSec,
+        silent: sendSilent.value,
+        no_webpage: sendNoWebpage.value,
       })
       sentMsg = res.message
+      isScheduled = Boolean(res.scheduled)
       autoClaimed = res.auto_claimed ?? null
       crmAdvanced = Boolean(res.crm_advanced)
     }
@@ -357,9 +439,14 @@ async function sendReply() {
     clearChatDraft(reqAccountId, reqDialogId)
     if (`${props.accountId}:${props.dialog.dialog_id}` === reqKey) {
       replyText.value = ''
+      scheduleLocal.value = ''
+      showScheduleBar.value = false
       clearPendingAttachment()
       emit('clear-reply')
-      emit('sent', { message: sentMsg, previewText, autoClaimed, crmAdvanced })
+      emit('sent', { message: sentMsg, previewText, scheduled: isScheduled, autoClaimed, crmAdvanced })
+      if (isScheduled) {
+        toast(`已加入 Telegram 原生定时发送队列（预计 ${schedLabel} 自动发出）`, 'success')
+      }
     }
   } catch (e: any) {
     toast(e.message || '发送失败', 'error')
@@ -442,6 +529,29 @@ onBeforeUnmount(() => {
     @dragleave.self="dragOver = false"
     @drop.prevent="onComposerDrop"
   >
+    <!-- Telegram 原生定时发送选择栏 -->
+    <div
+      v-if="showScheduleBar && dialog.can_send"
+      class="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-[6px] border border-amber-300/70 bg-amber-50/75 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/35 dark:bg-amber-500/10 dark:text-amber-100"
+    >
+      <div class="flex flex-wrap items-center gap-1.5">
+        <Clock class="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-300" />
+        <span class="font-semibold">Telegram 原生定时发送：</span>
+        <input
+          v-model="scheduleLocal"
+          type="datetime-local"
+          class="input !h-7 !w-auto !bg-[var(--surface)] !px-2 !py-0.5 !text-xs tabular-nums"
+        />
+        <button type="button" class="btn btn-xs" @click="applySchedulePreset('30m')">+30分钟</button>
+        <button type="button" class="btn btn-xs" @click="applySchedulePreset('2h')">+2小时</button>
+        <button type="button" class="btn btn-xs" @click="applySchedulePreset('tomorrow9')">明早 09:00</button>
+      </div>
+      <button type="button" class="btn btn-ghost btn-xs" @click="clearSchedule">
+        <X class="h-3 w-3" />
+        取消定时
+      </button>
+    </div>
+
     <!-- 引用回复条 -->
     <div
       v-if="replyTarget"
@@ -476,9 +586,20 @@ onBeforeUnmount(() => {
         </div>
         <div class="min-w-0">
           <div class="truncate font-medium text-[var(--ink)]">{{ pendingImage.name || '剪贴板图片.png' }}</div>
-          <div class="tabular-nums text-[11px] text-[var(--muted)]">
-            {{ Math.max(1, Math.round(pendingImage.size / 1024)) }} KB ·
-            {{ pendingAsFile ? '作为文件附件发送' : '作为图片发送' }}（可附加文字配文）
+          <div class="flex flex-wrap items-center gap-2 tabular-nums text-[11px] text-[var(--muted)]">
+            <span>
+              {{ Math.max(1, Math.round(pendingImage.size / 1024)) }} KB ·
+              {{ pendingAsFile ? '作为文件附件发送' : '作为图片发送' }}（可附加文字配文）
+            </span>
+            <label
+              v-if="!pendingAsFile && pendingImagePreview"
+              class="inline-flex cursor-pointer items-center gap-1 rounded bg-[var(--surface)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--ink-secondary)]"
+              title="开启后图片将以 Telegram 原生模糊剧透遮罩发送，接收方点击后才清晰显示"
+            >
+              <input v-model="pendingSpoiler" type="checkbox" class="rounded" />
+              <EyeOff class="h-3 w-3 text-indigo-500" />
+              <span>剧透遮罩</span>
+            </label>
           </div>
         </div>
       </div>
@@ -670,6 +791,37 @@ onBeforeUnmount(() => {
       >
         <BookText class="h-4 w-4" />
       </button>
+      <button
+        type="button"
+        class="btn h-10 w-10 shrink-0 !p-0"
+        :class="scheduledEpochSec !== null || showScheduleBar ? '!bg-amber-500 !text-white' : ''"
+        :disabled="sending"
+        title="Telegram 原生定时发送（文字与附件均支持服务端到点自动投递）"
+        @click="toggleScheduleBar"
+      >
+        <Clock class="h-4 w-4" />
+      </button>
+      <button
+        type="button"
+        class="btn h-10 w-10 shrink-0 !p-0"
+        :class="sendSilent ? '!bg-indigo-600 !text-white' : ''"
+        :disabled="sending"
+        :title="sendSilent ? '已开启静默无声发送（对方不响提示音）' : '开启静默无声发送（深夜通知/频道静默推送不打扰对方）'"
+        @click="sendSilent = !sendSilent"
+      >
+        <BellOff class="h-4 w-4" />
+      </button>
+      <button
+        v-if="!pendingImage"
+        type="button"
+        class="btn h-10 w-10 shrink-0 !p-0"
+        :class="sendNoWebpage ? '!bg-slate-700 !text-white dark:!bg-slate-600' : ''"
+        :disabled="sending"
+        :title="sendNoWebpage ? '已关闭消息内网址的网页预览卡片' : '发送链接时关闭 Telegram 网页预览卡片（no_webpage）'"
+        @click="sendNoWebpage = !sendNoWebpage"
+      >
+        <Link2Off class="h-4 w-4" />
+      </button>
       <div
         v-if="aiDraftEnabled"
         class="flex h-10 shrink-0 items-center overflow-hidden rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]"
@@ -748,12 +900,14 @@ onBeforeUnmount(() => {
         @paste="onComposerPaste"
       ></textarea>
       <button
-        class="btn btn-accent h-10 shrink-0 px-4"
+        class="btn h-10 shrink-0 px-4"
+        :class="scheduledEpochSec !== null ? '!bg-amber-600 !text-white hover:!bg-amber-700' : 'btn-accent'"
         :disabled="sending || replyOverLimit || (!replyText.trim() && !pendingImage)"
         @click="sendReply"
       >
-        <Send class="h-3.5 w-3.5" />
-        <span>{{ sending ? '发送中…' : '发送' }}</span>
+        <Clock v-if="scheduledEpochSec !== null" class="h-3.5 w-3.5" />
+        <Send v-else class="h-3.5 w-3.5" />
+        <span>{{ sending ? '发送中…' : scheduledEpochSec !== null ? '定时发送' : '发送' }}</span>
       </button>
     </div>
     <div

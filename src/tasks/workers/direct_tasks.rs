@@ -161,6 +161,26 @@ pub(crate) fn evaluate_direct_send_gate(
     Ok(DirectSendGate::Allow)
 }
 
+/// 根据线索当前 `follow_up_count`（本次发送前已追次数：0 表示第 1 次追单，1 表示第 2 次追单……）
+/// 从多步递进追单话术列表 `step_texts` 中选择对应阶段文案。
+/// 若当前阶段留空，依次向下回退至最近一个非空阶段；若全部为空则返回 `None` 交由主文案/轮播池兜底。
+pub(crate) fn select_followup_step_text<'a>(
+    step_texts: &'a [String],
+    follow_up_count: u32,
+) -> Option<(usize, &'a str)> {
+    if step_texts.is_empty() {
+        return None;
+    }
+    let target_idx = (follow_up_count as usize).min(step_texts.len() - 1);
+    for idx in (0..=target_idx).rev() {
+        let trimmed = step_texts[idx].trim();
+        if !trimmed.is_empty() {
+            return Some((idx + 1, trimmed));
+        }
+    }
+    None
+}
+
 fn lock_or_recover<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -2029,27 +2049,51 @@ pub(crate) async fn run_direct(
 
             let target_key = format!("dm:{}", rec.user_id);
             let campaign_prefix: String = task.name.trim().chars().take(24).collect();
-            let (text_override, variant_label): (Option<&str>, String) = if text_pool.len() > 1 {
-                let v_idx = (seq as usize).saturating_sub(1) % text_pool.len();
-                let v_tag = if v_idx == 0 {
-                    "主文案".to_string()
-                } else {
-                    format!("变体 #{}", v_idx + 1)
-                };
-                let lbl = if campaign_prefix.is_empty() {
-                    v_tag
-                } else {
-                    format!("{campaign_prefix} · {v_tag}")
-                };
-                (text_pool.get(v_idx).map(String::as_str), lbl)
+            let drip_selection = if cfg.followup_mode
+                && !cfg.followup_step_texts.is_empty()
+                && cfg.content.kind != "forward"
+            {
+                let cur_fu = mgr
+                    .storage
+                    .get_lead_by_user_id(rec.user_id)
+                    .ok()
+                    .flatten()
+                    .map(|l| l.follow_up_count)
+                    .unwrap_or(0);
+                select_followup_step_text(&cfg.followup_step_texts, cur_fu)
             } else {
-                let lbl = if campaign_prefix.is_empty() {
-                    "主文案".to_string()
-                } else {
-                    format!("{campaign_prefix} · 主文案")
-                };
-                (None, lbl)
+                None
             };
+            let (text_override, variant_label): (Option<&str>, String) =
+                if let Some((step_no, step_txt)) = drip_selection {
+                    let v_tag = format!("第{step_no}次追单");
+                    let lbl = if campaign_prefix.is_empty() {
+                        v_tag
+                    } else {
+                        format!("{campaign_prefix} · {v_tag}")
+                    };
+                    (Some(step_txt), lbl)
+                } else if text_pool.len() > 1 {
+                    let v_idx = (seq as usize).saturating_sub(1) % text_pool.len();
+                    let v_tag = if v_idx == 0 {
+                        "主文案".to_string()
+                    } else {
+                        format!("变体 #{}", v_idx + 1)
+                    };
+                    let lbl = if campaign_prefix.is_empty() {
+                        v_tag
+                    } else {
+                        format!("{campaign_prefix} · {v_tag}")
+                    };
+                    (text_pool.get(v_idx).map(String::as_str), lbl)
+                } else {
+                    let lbl = if campaign_prefix.is_empty() {
+                        "主文案".to_string()
+                    } else {
+                        format!("{campaign_prefix} · 主文案")
+                    };
+                    (None, lbl)
+                };
             let outcome = {
                 let entry = &mut sender_pool[s_idx];
                 if let Some(sc) = entry.client.as_ref().cloned() {

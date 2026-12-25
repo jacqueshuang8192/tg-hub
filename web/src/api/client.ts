@@ -7,31 +7,68 @@
 import { ApiError, notifyUnauthorized, parseContentDispositionFilename, request } from './http'
 import type {
   AccountConnection,
+  AccountContactItem,
+  AccountLiveProfile,
+  AccountPrivacySnapshot,
   AccountRecord,
   ActiveDeviceInfo,
+  WebAuthorizationInfo,
+  AdminLogEventItem,
   ApiKeyRecord,
   AppSettings,
   AutoReplyRule,
   BackupInspectReport,
   BackupRestoreReport,
   BatchProxyResultRow,
+  BlockedPeerItem,
+  BotActivityEvent,
+  BotAntispamEvalOutcome,
+  BotAutoReplyRule,
+  BotCampaignStat,
+  BotChatActionOutcome,
+  BotCommandItem,
+  BotCommandScope,
+  BotInlineArticle,
+  BotInlineButton,
+  BotInlineQueryPreviewItem,
+  BotDefaultAdminRights,
+  BotMenuButtonConfig,
+  BotRuleTestOutcome,
+  BotAnalyticsSummary,
+  BotChatRightsSnapshot,
+  BotMatrixAnalyticsReport,
+  BotStarsLedgerSummary,
+  BotSubscriberRecord,
+  BotWebhookProbeResult,
+  MatrixBotSubscriberSearchResponse,
   BroadcastContent,
+  BroadcastPollConfig,
   BroadcastTarget,
   ChatMessageItem,
   DashboardData,
   DbCompactReport,
   DedupEntry,
+  DialogFolderInfo,
+  DialogMediaCounts,
   DialogNoteRecord,
   DialogSummary,
+  ForumTopicInfo,
+  GlobalBotActivityEvent,
+  GlobalSearchHit,
   GroupDirectoryEntry,
+  GroupFullTelemetry,
+  GroupNativeStats,
   InboxAgentInfo,
   InboxSummaryResult,
+  JoinRequestItem,
   JoinedGroupInfo,
   KnowledgeBaseEntry,
   LeadCrmStatus,
   LeadFunnelStats,
   LeadPoolEntry,
   LinkPrecheckResponse,
+  ManagedBotView,
+  MatrixBroadcastBotReport,
   LocalBackupInfo,
   LogEntry,
   MessageTemplate,
@@ -39,15 +76,19 @@ import type {
   MysqlTestResult,
   PanelUser,
   PendingAutoDeleteItem,
+  PendingBotAutoDeleteItem,
   ProxyPoolItem,
   ProxyTestResult,
   ProxyType,
   RelayPreset,
   ScheduledJob,
+  ScheduledMessageItem,
   ScrapedLead,
+  SupergroupMemberRow,
   ScrapeStats,
   SqliteMigrationReport,
   StorageUsageStats,
+  SystemDiagnosticsReport,
   SystemMetricsSnapshot,
   TargetPreset,
   TaskItemRecord,
@@ -185,6 +226,30 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ ids }),
     }),
+  probeProxyExitIps: (ids: string[] = []) =>
+    request<{
+      probed: number
+      succeeded: number
+      failed: number
+      results: {
+        id: string
+        endpoint: string
+        ok: boolean
+        exit_ip: string | null
+        latency_ms: number
+        error: string
+      }[]
+      duplicate_groups: {
+        exit_ip: string
+        count: number
+        proxy_ids: string[]
+        endpoints: string[]
+      }[]
+      duplicate_ip_count: number
+    }>('/api/proxies/probe-exit-ips', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
   assignProxiesFromPool: (
     account_ids: string[],
     prefer_healthy = true,
@@ -298,6 +363,14 @@ export const api = {
   listKb: () => request<KnowledgeBaseEntry[]>('/api/kb'),
   importKb: (payload: { raw_text: string; default_category?: string }) =>
     request<{ imported: number; entries: KnowledgeBaseEntry[] }>('/api/kb/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  aiExtractKb: (payload: { raw_text: string; default_category?: string; max_count?: number }) =>
+    request<{
+      count: number
+      items: { title: string; category: string; keywords: string[]; content: string }[]
+    }>('/api/kb/ai-extract', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -419,6 +492,7 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   getSystemMetrics: () => request<SystemMetricsSnapshot>('/api/system/metrics'),
+  getSystemDiagnostics: () => request<SystemDiagnosticsReport>('/api/system/diagnostics'),
   listPendingAutoDeletes: () => request<PendingAutoDeleteItem[]>('/api/system/auto-deletes'),
   cancelPendingAutoDeletes: (payload: {
     items?: { account_id: string; group_id: number; msg_id: number }[]
@@ -565,7 +639,7 @@ export const api = {
       phone?: string
       state?: string
       operator?: string
-      preset?: 'errors' | 'audit'
+      preset?: 'errors' | 'audit' | 'bot'
       date_from?: string
       date_to?: string
       q?: string
@@ -647,6 +721,12 @@ export const api = {
     restrict_group_invite: boolean
     hide_last_seen: boolean
     hide_forwards?: boolean
+    archive_stranger_dms?: boolean
+    hide_read_marks?: boolean
+    default_ttl_days?: number | null
+    account_ttl_days?: number | null
+    enable_sensitive_content?: boolean
+    disable_contact_signup_notify?: boolean
     kick_other_devices: boolean
     set_twofa: boolean
     current_twofa_password?: string
@@ -681,12 +761,34 @@ export const api = {
       body: JSON.stringify({ account_ids }),
     }),
   listAccountDevices: (id: string) =>
-    request<{ devices: ActiveDeviceInfo[] }>(`/api/accounts/${encodeURIComponent(id)}/devices`),
+    request<{ devices: ActiveDeviceInfo[]; authorization_ttl_days?: number }>(
+      `/api/accounts/${encodeURIComponent(id)}/devices`,
+    ),
   kickAccountDevices: (id: string, hash?: string | null) =>
     request<{ ok: boolean; message: string }>(`/api/accounts/${encodeURIComponent(id)}/devices/kick`, {
       method: 'POST',
       body: JSON.stringify({ hash: hash || null }),
     }),
+  setAccountDeviceTtl: (id: string, ttl_days: number) =>
+    request<{ ok: boolean; authorization_ttl_days: number; message: string }>(
+      `/api/accounts/${encodeURIComponent(id)}/devices/ttl`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ ttl_days }),
+      },
+    ),
+  listAccountWebSessions: (id: string) =>
+    request<{ web_sessions: WebAuthorizationInfo[] }>(
+      `/api/accounts/${encodeURIComponent(id)}/web-sessions`,
+    ),
+  kickAccountWebSessions: (id: string, hash?: string | null) =>
+    request<{ ok: boolean; message: string }>(
+      `/api/accounts/${encodeURIComponent(id)}/web-sessions/kick`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ hash: hash || null }),
+      },
+    ),
   getAccountTwoFa: (id: string) => request<TwoFaStatus>(`/api/accounts/${encodeURIComponent(id)}/2fa`),
   updateAccountTwoFa: (
     id: string,
@@ -696,6 +798,132 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  declineAccountTwoFaReset: (id: string) =>
+    request<{ ok: boolean; message: string }>(
+      `/api/accounts/${encodeURIComponent(id)}/2fa/decline-reset`,
+      { method: 'POST' },
+    ),
+  clearAccountDrafts: (id: string) =>
+    request<{ ok: boolean; message: string }>(
+      `/api/accounts/${encodeURIComponent(id)}/drafts/clear`,
+      { method: 'POST' },
+    ),
+  listAccountBlocked: (id: string, limit = 50) =>
+    request<{ account_id: string; total: number; items: BlockedPeerItem[] }>(
+      `/api/accounts/${encodeURIComponent(id)}/blocked?limit=${encodeURIComponent(String(limit))}`,
+    ),
+  unblockAccountPeer: (
+    id: string,
+    payload: { peer_id: number; peer_kind?: string; access_hash?: string | null },
+  ) =>
+    request<{ ok: boolean; peer_id: number; message: string }>(
+      `/api/accounts/${encodeURIComponent(id)}/blocked/unblock`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  getAccountPrivacy: (id: string) =>
+    request<AccountPrivacySnapshot>(`/api/accounts/${encodeURIComponent(id)}/privacy`),
+  getAccountLiveProfile: (id: string) =>
+    request<AccountLiveProfile>(`/api/accounts/${encodeURIComponent(id)}/profile/live`),
+  updateAccountLiveProfile: (
+    id: string,
+    payload: {
+      first_name?: string
+      last_name?: string
+      about?: string
+      username?: string
+      birthday?: { clear?: boolean; day?: number; month?: number; year?: number | null }
+    },
+  ) =>
+    request<{ ok: boolean; updated: string[]; message: string }>(
+      `/api/accounts/${encodeURIComponent(id)}/profile/live`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    ),
+  updateAccountAvatar: (
+    id: string,
+    file: File | null,
+    opts?: { remove?: boolean; clear_old?: boolean },
+  ) => {
+    const q = new URLSearchParams()
+    if (opts?.remove) q.set('remove', 'true')
+    if (opts?.clear_old) q.set('clear_old', 'true')
+    const qs = q.toString() ? `?${q.toString()}` : ''
+    if (opts?.remove || !file) {
+      return request<{ ok: boolean; deleted_count: number; uploaded: boolean; message: string }>(
+        `/api/accounts/${encodeURIComponent(id)}/profile/avatar${qs}`,
+        { method: 'POST' },
+      )
+    }
+    const fd = new FormData()
+    if (opts?.clear_old) fd.append('clear_old', 'true')
+    fd.append('file', file)
+    return request<{ ok: boolean; deleted_count: number; uploaded: boolean; message: string }>(
+      `/api/accounts/${encodeURIComponent(id)}/profile/avatar${qs}`,
+      { method: 'POST', body: fd },
+    )
+  },
+  setAccountPersonalChannel: (
+    id: string,
+    payload: { channel_id?: number | null; access_hash?: string | null },
+  ) =>
+    request<{ ok: boolean; bound: boolean; message: string }>(
+      `/api/accounts/${encodeURIComponent(id)}/profile/personal-channel`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  updateAccountPrivacy: (id: string, payload: Partial<AccountPrivacySnapshot>) =>
+    request<{ ok: boolean; updated: string[]; message: string }>(
+      `/api/accounts/${encodeURIComponent(id)}/privacy`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    ),
+  listAccountContacts: (id: string) =>
+    request<{
+      account_id: string
+      account_label: string
+      count: number
+      contacts: AccountContactItem[]
+    }>(`/api/accounts/${encodeURIComponent(id)}/contacts`),
+  addAccountContact: (
+    id: string,
+    payload: { phone: string; first_name: string; last_name?: string },
+  ) =>
+    request<{ ok: boolean; matched: boolean; contact: AccountContactItem | null }>(
+      `/api/accounts/${encodeURIComponent(id)}/contacts/add`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  deleteAccountContact: (
+    id: string,
+    payload: { user_id: number; access_hash?: string | null },
+  ) =>
+    request<{ ok: boolean; user_id: number; message: string }>(
+      `/api/accounts/${encodeURIComponent(id)}/contacts/delete`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  getAccountOtp: (id: string, limit = 5) =>
+    request<{
+      account_id: string
+      account_label: string
+      phone: string
+      latest_code: string | null
+      latest_date: string | null
+      messages: { id: number; date: string; date_ts: number; code: string | null; text: string }[]
+    }>(`/api/accounts/${encodeURIComponent(id)}/otp?limit=${limit}`),
   exportAccounts: async (ids: string[]) => {
     const resp = await fetch('/api/accounts/export', {
       method: 'POST',
@@ -906,6 +1134,452 @@ export const api = {
     request<{ cached: boolean; fetched_at: string; complete: boolean; note: string; groups: JoinedGroupInfo[] }>(
       `/api/accounts/${encodeURIComponent(id)}/joined-groups`,
     ),
+  listForumTopics: (
+    accountId: string,
+    groupId: number,
+    opts?: { access_hash?: string | number | null; q?: string; limit?: number },
+  ) => {
+    const qs = new URLSearchParams()
+    if (opts?.access_hash != null && String(opts.access_hash).trim() !== '') {
+      qs.set('access_hash', String(opts.access_hash))
+    }
+    if (opts?.q?.trim()) qs.set('q', opts.q.trim())
+    if (opts?.limit) qs.set('limit', String(opts.limit))
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<{
+      account_id: string
+      group_id: number
+      is_forum: boolean
+      topics: ForumTopicInfo[]
+    }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/groups/${encodeURIComponent(String(groupId))}/topics${suffix}`,
+    )
+  },
+  createForumTopic: (
+    accountId: string,
+    groupId: number,
+    payload: { access_hash?: string | null; title: string; icon_color?: number },
+  ) =>
+    request<{ account_id: string; group_id: number; topic: ForumTopicInfo }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/groups/${encodeURIComponent(String(groupId))}/topics`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  editForumTopic: (
+    accountId: string,
+    groupId: number,
+    topicId: number,
+    payload: { access_hash?: string | null; title?: string; closed?: boolean },
+  ) =>
+    request<{ ok: boolean; topic_id: number; title?: string; closed?: boolean }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/groups/${encodeURIComponent(String(groupId))}/topics/${topicId}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    ),
+  editTelegramGroupInfo: (
+    accountId: string,
+    groupId: number,
+    payload: {
+      access_hash?: string | null
+      title?: string
+      about?: string
+      slowmode_seconds?: number
+      username?: string
+    },
+  ) =>
+    request<{ ok: boolean; group_id: number; updated: string[] }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/groups/${encodeURIComponent(String(groupId))}/info`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    ),
+  updateGroupPhoto: (
+    accountId: string,
+    groupId: number,
+    file: File | null,
+    opts?: { access_hash?: string | null; remove?: boolean },
+  ) => {
+    const qs = new URLSearchParams()
+    if (opts?.access_hash) qs.set('access_hash', opts.access_hash)
+    if (opts?.remove) qs.set('remove', 'true')
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    const url = `/api/accounts/${encodeURIComponent(accountId)}/groups/${encodeURIComponent(String(groupId))}/photo${suffix}`
+    if (opts?.remove || !file) {
+      return request<{ ok: boolean; label: string }>(url, { method: 'POST' })
+    }
+    const fd = new FormData()
+    fd.append('file', file)
+    if (opts?.access_hash) fd.append('access_hash', opts.access_hash)
+    return request<{ ok: boolean; label: string }>(url, {
+      method: 'POST',
+      body: fd,
+    })
+  },
+  setChannelDiscussionGroup: (
+    accountId: string,
+    groupId: number,
+    payload: {
+      access_hash?: string | null
+      discussion_group_id?: number | null
+      discussion_access_hash?: string | null
+    },
+  ) =>
+    request<{ ok: boolean; linked: boolean; discussion_group_id: number | null; message: string }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/groups/${encodeURIComponent(String(groupId))}/discussion`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  createTelegramGroup: (
+    accountId: string,
+    payload: { kind: 'supergroup' | 'forum' | 'channel'; title: string; about?: string; username?: string },
+  ) =>
+    request<{
+      account_id: string
+      group: JoinedGroupInfo
+      username_warning?: string | null
+    }>(`/api/accounts/${encodeURIComponent(accountId)}/groups/create`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  exportShareFolder: (
+    accountId: string,
+    payload: {
+      title: string
+      groups: { group_id: number; access_hash?: string | null }[]
+    },
+  ) =>
+    request<{
+      ok: boolean
+      account_id: string
+      folder: { filter_id: number; title: string; url: string; peer_count: number }
+    }>(`/api/accounts/${encodeURIComponent(accountId)}/groups/share-folder`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  searchPublicGroups: (accountId: string, q: string, limit = 30) => {
+    const qs = new URLSearchParams({ q: q.trim(), limit: String(limit) })
+    return request<{
+      account_id: string
+      account_label: string
+      query: string
+      count: number
+      items: {
+        id: number
+        title: string
+        username: string
+        link: string
+        entity_type: string
+        participants_count: number | null
+        is_broadcast: boolean
+        is_forum: boolean
+        already_joined: boolean
+        verified: boolean
+      }[]
+    }>(`/api/accounts/${encodeURIComponent(accountId)}/groups/search?${qs.toString()}`)
+  },
+  getChannelRecommendations: (
+    accountId: string,
+    params?: { group_id?: number; access_hash?: string | null; username?: string },
+  ) => {
+    const qs = new URLSearchParams()
+    if (params?.group_id) qs.set('group_id', String(params.group_id))
+    if (params?.access_hash) qs.set('access_hash', params.access_hash)
+    if (params?.username?.trim()) qs.set('username', params.username.trim())
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<{
+      account_id: string
+      account_label: string
+      count: number
+      items: {
+        id: number
+        title: string
+        username: string
+        link: string
+        entity_type: string
+        participants_count: number | null
+        is_broadcast: boolean
+        is_forum: boolean
+        already_joined: boolean
+        verified: boolean
+      }[]
+    }>(`/api/accounts/${encodeURIComponent(accountId)}/groups/recommendations${suffix}`)
+  },
+  moderateGroupMember: (
+    accountId: string,
+    groupId: number,
+    payload: {
+      access_hash?: string | null
+      user_id: number
+      user_access_hash?: string | null
+      username?: string
+      msg_id?: number
+      action: 'ban' | 'mute_24h' | 'mute_forever' | 'unban'
+    },
+  ) =>
+    request<{ ok: boolean; action: string; label: string }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/groups/${encodeURIComponent(String(groupId))}/moderate`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  listGroupMembers: (
+    accountId: string,
+    groupId: number,
+    params?: { access_hash?: string | null; kind?: 'admins' | 'kicked' | 'banned'; limit?: number },
+  ) => {
+    const qs = new URLSearchParams()
+    if (params?.access_hash) qs.set('access_hash', params.access_hash)
+    if (params?.kind) qs.set('kind', params.kind)
+    if (params?.limit) qs.set('limit', String(params.limit))
+    return request<{
+      account_id: string
+      group_id: number
+      kind: 'admins' | 'kicked' | 'banned'
+      total: number
+      members: SupergroupMemberRow[]
+    }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/groups/${encodeURIComponent(String(groupId))}/members?${qs.toString()}`,
+    )
+  },
+  listGroupAdminLog: (
+    accountId: string,
+    groupId: number,
+    params?: { access_hash?: string | null; q?: string; limit?: number },
+  ) => {
+    const qs = new URLSearchParams()
+    if (params?.access_hash) qs.set('access_hash', params.access_hash)
+    if (params?.q) qs.set('q', params.q)
+    if (params?.limit) qs.set('limit', String(params.limit))
+    return request<{
+      account_id: string
+      group_id: number
+      count: number
+      events: AdminLogEventItem[]
+    }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/groups/${encodeURIComponent(String(groupId))}/admin-log?${qs.toString()}`,
+    )
+  },
+  setGroupPermissions: (
+    accountId: string,
+    groupId: number,
+    payload: { access_hash?: string | null; preset: 'lockdown' | 'text_only' | 'open' },
+  ) =>
+    request<{ ok: boolean; preset: string; label: string }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/groups/${encodeURIComponent(String(groupId))}/permissions`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  toggleGroupSecurity: (
+    accountId: string,
+    groupId: number,
+    payload: {
+      access_hash?: string | null
+      setting:
+        | 'noforwards'
+        | 'participants_hidden'
+        | 'antispam'
+        | 'hidden_prehistory'
+        | 'forum'
+        | 'signatures'
+        | 'signature_profiles'
+        | 'join_to_send'
+        | 'join_request'
+      enabled: boolean
+    },
+  ) =>
+    request<{ ok: boolean; setting: string; enabled: boolean; label: string }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/groups/${encodeURIComponent(String(groupId))}/toggles`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  editGroupAdmin: (
+    accountId: string,
+    groupId: number,
+    payload: {
+      access_hash?: string | null
+      user_id?: number
+      user_access_hash?: string | null
+      username?: string
+      role: 'poster' | 'moderator' | 'full' | 'demote'
+      rank?: string
+    },
+  ) =>
+    request<{ ok: boolean; role: string; label: string }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/groups/${encodeURIComponent(String(groupId))}/admins`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  getGroupFullInfo: (accountId: string, groupId: number, params?: { access_hash?: string | null }) => {
+    const qs = new URLSearchParams()
+    if (params?.access_hash) qs.set('access_hash', params.access_hash)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<{
+      account_id: string
+      account_label: string
+      group_id: number
+      telemetry: GroupFullTelemetry
+    }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/groups/${encodeURIComponent(String(groupId))}/full-info${suffix}`,
+    )
+  },
+  getGroupStats: (
+    accountId: string,
+    groupId: number,
+    params?: { access_hash?: string | null; is_broadcast?: boolean },
+  ) => {
+    const qs = new URLSearchParams()
+    if (params?.access_hash) qs.set('access_hash', params.access_hash)
+    if (typeof params?.is_broadcast === 'boolean') {
+      qs.set('is_broadcast', params.is_broadcast ? 'true' : 'false')
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<{
+      account_id: string
+      account_label: string
+      group_id: number
+      stats: GroupNativeStats
+    }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/groups/${encodeURIComponent(String(groupId))}/stats${suffix}`,
+    )
+  },
+  exportGroupInviteLink: (
+    accountId: string,
+    groupId: number,
+    payload: {
+      access_hash?: string | null
+      title?: string
+      expire_hours?: number
+      usage_limit?: number
+      request_needed?: boolean
+      subscription_stars?: number
+    },
+  ) =>
+    request<{
+      account_id: string
+      group_id: number
+      invite: {
+        link: string
+        title: string
+        expire_date: number | null
+        usage_limit: number | null
+        usage: number
+        requested: number
+        request_needed: boolean
+        permanent: boolean
+        revoked: boolean
+        subscription_stars?: number | null
+        subscription_period?: number | null
+      }
+    }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/groups/${encodeURIComponent(String(groupId))}/invite-link`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  listGroupInviteLinks: (
+    accountId: string,
+    groupId: number,
+    opts?: { access_hash?: string | null; revoked?: boolean; limit?: number },
+  ) => {
+    const qs = new URLSearchParams()
+    if (opts?.access_hash) qs.set('access_hash', opts.access_hash)
+    if (opts?.revoked) qs.set('revoked', 'true')
+    if (opts?.limit) qs.set('limit', String(opts.limit))
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<{
+      account_id: string
+      group_id: number
+      invites: {
+        link: string
+        title: string
+        expire_date: number | null
+        usage_limit: number | null
+        usage: number
+        requested: number
+        request_needed: boolean
+        permanent: boolean
+        revoked: boolean
+        subscription_stars?: number | null
+        subscription_period?: number | null
+      }[]
+    }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/groups/${encodeURIComponent(String(groupId))}/invite-links${suffix}`,
+    )
+  },
+  revokeGroupInviteLink: (
+    accountId: string,
+    groupId: number,
+    payload: { access_hash?: string | null; link: string },
+  ) =>
+    request<{ ok: boolean; revoked_link: string }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/groups/${encodeURIComponent(String(groupId))}/invite-link/revoke`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  resolveGroupJoinRequests: (
+    accountId: string,
+    groupId: number,
+    payload: { access_hash?: string | null; approved: boolean; link?: string },
+  ) =>
+    request<{ ok: boolean; approved: boolean; group_id: number }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/groups/${encodeURIComponent(String(groupId))}/join-requests/resolve`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  listGroupJoinRequests: (
+    accountId: string,
+    groupId: number,
+    params?: { access_hash?: string | null; link?: string; limit?: number },
+  ) => {
+    const qs = new URLSearchParams()
+    if (params?.access_hash) qs.set('access_hash', params.access_hash)
+    if (params?.link) qs.set('link', params.link)
+    if (params?.limit) qs.set('limit', String(params.limit))
+    return request<{
+      account_id: string
+      group_id: number
+      total: number
+      requests: JoinRequestItem[]
+    }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/groups/${encodeURIComponent(String(groupId))}/join-requests?${qs.toString()}`,
+    )
+  },
+  resolveOneGroupJoinRequest: (
+    accountId: string,
+    groupId: number,
+    payload: {
+      access_hash?: string | null
+      user_id: number
+      user_access_hash?: string | null
+      approved: boolean
+    },
+  ) =>
+    request<{ ok: boolean; approved: boolean; user_id: number }>(
+      `/api/accounts/${encodeURIComponent(accountId)}/groups/${encodeURIComponent(String(groupId))}/join-requests/one`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
   refreshJoinedGroups: (id: string) =>
     request<{ cached: boolean; fetched_at: string; complete: boolean; note: string; groups: JoinedGroupInfo[] }>(
       `/api/accounts/${encodeURIComponent(id)}/joined-groups`,
@@ -915,6 +1589,16 @@ export const api = {
     request<TaskRecord>(`/api/accounts/${encodeURIComponent(id)}/mute-archive`, {
       method: 'POST',
       body: JSON.stringify({ exclusions, save_exclusions }),
+    }),
+  startBatchMuteArchive: (payload: {
+    account_ids: string[]
+    exclusions?: string[]
+    save_exclusions?: boolean
+    concurrency?: number
+  }) =>
+    request<TaskRecord>('/api/accounts/batch-mute-archive', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 
   // Account Dialogs & Message History + Live Reply + Export + Unified Inbox
@@ -987,6 +1671,21 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  batchInboxAction: (payload: {
+    action: 'mark_read' | 'claim' | 'resolve'
+    items: { account_id: string; dialog_id: number; access_hash?: string | null }[]
+  }) =>
+    request<{
+      action: 'mark_read' | 'claim' | 'resolve'
+      succeeded: number
+      failed: number
+      succeeded_items?: { account_id: string; dialog_id: number }[]
+      errors?: { account_id: string; dialog_id: number; error: string }[]
+      updated_notes: DialogNoteRecord[]
+    }>('/api/inbox/batch-action', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   deleteInboxNote: (account_id: string, dialog_id: number) =>
     request<{ removed: boolean }>(
       `/api/inbox/notes?account_id=${encodeURIComponent(account_id)}&dialog_id=${dialog_id}`,
@@ -1042,7 +1741,8 @@ export const api = {
     payload: {
       from_dialog_id: number
       from_access_hash?: string | null
-      msg_id: number
+      msg_id?: number
+      msg_ids?: number[]
       to_dialog_id: number
       to_access_hash?: string | null
       drop_author?: boolean
@@ -1084,6 +1784,28 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  unpinAllAccountMessages: (
+    id: string,
+    payload: { dialog_id: number; access_hash?: string | null },
+  ) =>
+    request<{ ok: boolean }>(
+      `/api/accounts/${encodeURIComponent(id)}/messages/unpin-all`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  batchDeleteAccountMessages: (
+    id: string,
+    payload: { dialog_id: number; access_hash?: string | null; msg_ids: number[] },
+  ) =>
+    request<{ ok: boolean; deleted: number; msg_ids: number[] }>(
+      `/api/accounts/${encodeURIComponent(id)}/messages/batch-delete`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
   listAccountDialogs: (id: string, opts?: { limit?: number; reconnect?: boolean }) => {
     const qs = new URLSearchParams()
     if (opts?.limit) qs.set('limit', String(opts.limit))
@@ -1096,6 +1818,49 @@ export const api = {
       counts: { all: number; private: number; group: number; channel: number; bot: number }
     }>(`/api/accounts/${encodeURIComponent(id)}/dialogs${suffix}`)
   },
+  listAccountDialogFolders: (id: string) =>
+    request<{ account_id: string; folders: DialogFolderInfo[] }>(
+      `/api/accounts/${encodeURIComponent(id)}/dialogs/folders`,
+    ),
+  saveAccountDialogFolder: (
+    id: string,
+    payload: {
+      id?: number
+      title: string
+      emoticon?: string
+      contacts?: boolean
+      non_contacts?: boolean
+      groups?: boolean
+      broadcasts?: boolean
+      bots?: boolean
+      exclude_muted?: boolean
+      exclude_read?: boolean
+      exclude_archived?: boolean
+    },
+  ) =>
+    request<{ ok: boolean; filter_id: number; folders: DialogFolderInfo[]; message: string }>(
+      `/api/accounts/${encodeURIComponent(id)}/dialogs/folders`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  deleteAccountDialogFolder: (id: string, filterId: number) =>
+    request<{ ok: boolean; filter_id: number; folders: DialogFolderInfo[]; message: string }>(
+      `/api/accounts/${encodeURIComponent(id)}/dialogs/folders/${encodeURIComponent(String(filterId))}`,
+      { method: 'DELETE' },
+    ),
+  searchAccountMessagesGlobal: (
+    id: string,
+    params: { q: string; scope?: 'all' | 'private' | 'group' | 'channel'; limit?: number },
+  ) => {
+    const qs = new URLSearchParams({ q: params.q })
+    if (params.scope && params.scope !== 'all') qs.set('scope', params.scope)
+    if (params.limit) qs.set('limit', String(params.limit))
+    return request<{ account_id: string; query: string; count: number; hits: GlobalSearchHit[] }>(
+      `/api/accounts/${encodeURIComponent(id)}/messages/search-global?${qs.toString()}`,
+    )
+  },
   listAccountMessages: (
     id: string,
     params: {
@@ -1105,6 +1870,7 @@ export const api = {
       offset_id?: number
       min_id?: number
       q?: string
+      media_filter?: string
       date_from?: number | null
       date_to?: number | null
     },
@@ -1118,6 +1884,9 @@ export const api = {
     if (params.offset_id) qs.set('offset_id', String(params.offset_id))
     if (params.min_id) qs.set('min_id', String(params.min_id))
     if (params.q?.trim()) qs.set('q', params.q.trim())
+    if (params.media_filter && params.media_filter !== 'all') {
+      qs.set('media_filter', params.media_filter)
+    }
     if (params.date_from) qs.set('date_from', String(params.date_from))
     if (params.date_to) qs.set('date_to', String(params.date_to))
     return request<MessagesPage>(`/api/accounts/${encodeURIComponent(id)}/messages?${qs.toString()}`)
@@ -1127,6 +1896,53 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ dialog_id, access_hash: access_hash || null }),
     }),
+  markAllDialogsRead: (
+    id: string,
+    payload: { scope?: 'all' | 'private' | 'group' | 'channel' | 'bot'; limit?: number } = {},
+  ) =>
+    request<{
+      ok: boolean
+      scope: string
+      total_unread_found: number
+      marked_count: number
+      failed_count: number
+      marked_dialog_ids: number[]
+      message: string
+    }>(`/api/accounts/${encodeURIComponent(id)}/dialogs/read-all`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  performDialogAction: (
+    id: string,
+    payload: {
+      dialog_id: number
+      access_hash?: string | null
+      action:
+        | 'archive'
+        | 'unarchive'
+        | 'mute'
+        | 'unmute'
+        | 'pin'
+        | 'unpin'
+        | 'mark_unread'
+        | 'mark_read'
+        | 'clear_mentions_reactions'
+        | 'block'
+        | 'unblock'
+        | 'ttl_off'
+        | 'ttl_1d'
+        | 'ttl_7d'
+        | 'ttl_30d'
+      dialog_title?: string
+    },
+  ) =>
+    request<{ ok: boolean; action: string; label: string }>(
+      `/api/accounts/${encodeURIComponent(id)}/dialogs/action`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
   resolveAccountDialog: (id: string, username: string) =>
     request<{ dialog: DialogSummary }>(`/api/accounts/${encodeURIComponent(id)}/dialogs/resolve`, {
       method: 'POST',
@@ -1153,10 +1969,15 @@ export const api = {
       text: string
       reply_to_id?: number | null
       dialog_title?: string
+      schedule_date?: number | null
+      silent?: boolean
+      no_webpage?: boolean
     },
   ) =>
     request<{
       message: ChatMessageItem
+      scheduled?: boolean
+      schedule_date?: number | null
       auto_claimed?: DialogNoteRecord | null
       crm_advanced?: boolean
     }>(`/api/accounts/${encodeURIComponent(id)}/messages/send`, {
@@ -1166,12 +1987,112 @@ export const api = {
   sendAccountMedia: (id: string, form: FormData) =>
     request<{
       message: ChatMessageItem
+      scheduled?: boolean
+      schedule_date?: number | null
       auto_claimed?: DialogNoteRecord | null
       crm_advanced?: boolean
     }>(`/api/accounts/${encodeURIComponent(id)}/messages/send-media`, {
       method: 'POST',
       body: form,
     }),
+  listScheduledMessages: (id: string, dialogId: number, accessHash?: string | null) => {
+    const qs = new URLSearchParams({ dialog_id: String(dialogId) })
+    if (accessHash) qs.set('access_hash', accessHash)
+    return request<{ messages: ScheduledMessageItem[] }>(
+      `/api/accounts/${encodeURIComponent(id)}/messages/scheduled?${qs.toString()}`,
+    )
+  },
+  deleteScheduledMessage: (
+    id: string,
+    msgId: number,
+    dialogId: number,
+    accessHash?: string | null,
+  ) => {
+    const qs = new URLSearchParams({ dialog_id: String(dialogId) })
+    if (accessHash) qs.set('access_hash', accessHash)
+    return request<{ deleted: number }>(
+      `/api/accounts/${encodeURIComponent(id)}/messages/scheduled/${msgId}?${qs.toString()}`,
+      { method: 'DELETE' },
+    )
+  },
+  sendScheduledMessageNow: (
+    id: string,
+    msgId: number,
+    dialogId: number,
+    accessHash?: string | null,
+  ) => {
+    const qs = new URLSearchParams({ dialog_id: String(dialogId) })
+    if (accessHash) qs.set('access_hash', accessHash)
+    return request<{ sent: number }>(
+      `/api/accounts/${encodeURIComponent(id)}/messages/scheduled/${msgId}/send?${qs.toString()}`,
+      { method: 'POST' },
+    )
+  },
+  sendChatPoll: (
+    id: string,
+    payload: {
+      dialog_id: number
+      access_hash?: string | null
+      poll: BroadcastPollConfig
+      is_broadcast?: boolean
+      silent?: boolean
+      schedule_date?: number | null
+      dialog_title?: string
+    },
+  ) =>
+    request<{ ok: boolean; msg_id: number; scheduled: boolean }>(
+      `/api/accounts/${encodeURIComponent(id)}/messages/send-poll`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  votePollMessage: (
+    id: string,
+    payload: {
+      dialog_id: number
+      access_hash?: string | null
+      msg_id: number
+      options: string[]
+    },
+  ) =>
+    request<{ ok: boolean; poll?: import('./types').MessagePollInfo | null }>(
+      `/api/accounts/${encodeURIComponent(id)}/messages/vote`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  getPostComments: (
+    id: string,
+    params: { dialog_id: number; msg_id: number; access_hash?: string | null; limit?: number },
+  ) => {
+    const qs = new URLSearchParams()
+    qs.set('dialog_id', String(params.dialog_id))
+    qs.set('msg_id', String(params.msg_id))
+    if (params.access_hash) qs.set('access_hash', params.access_hash)
+    if (params.limit) qs.set('limit', String(params.limit))
+    return request<{ ok: boolean; thread: import('./types').PostCommentsThread }>(
+      `/api/accounts/${encodeURIComponent(id)}/messages/comments?${qs.toString()}`,
+    )
+  },
+  sendPostComment: (
+    id: string,
+    payload: {
+      dialog_id: number
+      access_hash?: string | null
+      msg_id: number
+      text: string
+      reply_to_comment_id?: number | null
+    },
+  ) =>
+    request<{ ok: boolean; comment: import('./types').PostCommentItem }>(
+      `/api/accounts/${encodeURIComponent(id)}/messages/comments`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
   buildMessageMediaUrl: (
     id: string,
     msgId: number,
@@ -1195,6 +2116,7 @@ export const api = {
       format: 'txt' | 'json'
       limit?: number
       q?: string
+      media_filter?: string
       date_from?: number | null
       date_to?: number | null
       title?: string
@@ -1208,10 +2130,21 @@ export const api = {
     }
     if (params.limit) qs.set('limit', String(params.limit))
     if (params.q?.trim()) qs.set('q', params.q.trim())
+    if (params.media_filter && params.media_filter !== 'all') {
+      qs.set('media_filter', params.media_filter)
+    }
     if (params.date_from) qs.set('date_from', String(params.date_from))
     if (params.date_to) qs.set('date_to', String(params.date_to))
     if (params.title) qs.set('title', params.title)
     return `/api/accounts/${encodeURIComponent(id)}/messages/export?${qs.toString()}`
+  },
+  getAccountDialogMediaCounts: (id: string, dialogId: number, accessHash?: string | null) => {
+    const qs = new URLSearchParams()
+    qs.set('dialog_id', String(dialogId))
+    if (accessHash) qs.set('access_hash', accessHash)
+    return request<{ ok: boolean; counts: DialogMediaCounts }>(
+      `/api/accounts/${encodeURIComponent(id)}/messages/media-counts?${qs.toString()}`,
+    )
   },
 
   // Profile
@@ -1233,6 +2166,21 @@ export const api = {
     request<TaskRecord>('/api/profile/usernames/check', {
       method: 'POST',
       body: JSON.stringify({ account_ids, candidates, rule }),
+    }),
+  generateAiPersonas: (payload: {
+    style?: string
+    language?: string
+    count?: number
+    instruction?: string
+  }) =>
+    request<{
+      count: number
+      personas: { first_name: string; last_name: string; about: string }[]
+      name_lines: string[]
+      about_lines: string[]
+    }>('/api/profile/ai-personas', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
   applyProfile: (account_ids: string[], plan: Record<string, any>, interval?: number, name?: string) =>
     request<TaskRecord>('/api/profile/apply', {
@@ -1263,6 +2211,38 @@ export const api = {
     tags: string[]
   }) =>
     request<{ updated: number }>('/api/groups/directory/batch-tags', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  batchGroupSecurity: (payload: {
+    targets: {
+      account_id: string
+      group_id: number
+      access_hash?: string | null
+      title?: string
+    }[]
+    setting:
+      | 'noforwards'
+      | 'participants_hidden'
+      | 'antispam'
+      | 'hidden_prehistory'
+      | 'forum'
+      | 'signatures'
+      | 'join_to_send'
+      | 'join_request'
+      | 'slowmode'
+    enabled?: boolean
+    slowmode_seconds?: number
+  }) =>
+    request<{
+      ok: boolean
+      setting: string
+      label: string
+      total: number
+      succeeded: number
+      failed: number
+      results: { group_id: number; title: string; ok: boolean; message: string }[]
+    }>('/api/groups/directory/batch-security', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -1311,6 +2291,7 @@ export const api = {
     interval?: number
     interval_max?: number | null
     daily_limit_per_account?: number
+    standby_tag?: string
   }) =>
     request<TaskRecord>('/api/groups/invite', { method: 'POST', body: JSON.stringify(payload) }),
   startLeaveTask: (payload: {
@@ -1324,6 +2305,7 @@ export const api = {
     name?: string
     account_ids: string[]
     post_link: string
+    post_links?: string[]
     increment_view?: boolean
     send_reaction?: boolean
     reaction_emojis?: string[]
@@ -1382,6 +2364,7 @@ export const api = {
     exclude_keywords?: string[]
     replacements?: TextReplacementRule[]
     strip_links?: boolean
+    prepend_header?: string
     append_footer?: string
     drop_author?: boolean
     ai_rewrite?: boolean
@@ -1394,6 +2377,15 @@ export const api = {
     backfill_count?: number
     skip_forwarded?: boolean
     skip_media_only?: boolean
+    require_media?: boolean
+    dedup_window_mins?: number
+    min_text_len?: number
+    publish_bot_id?: string
+    publish_bot_targets?: string[]
+    publish_bot_buttons?: BotInlineButton[][]
+    publish_bot_protect_content?: boolean
+    publish_bot_pin_after_send?: boolean
+    publish_bot_auto_delete_after_mins?: number
   }) => request<RelayPreset>('/api/relay/presets', { method: 'POST', body: JSON.stringify(payload) }),
   deleteRelayPreset: (id: string) =>
     request<{ ok: boolean }>(`/api/relay/presets/${encodeURIComponent(id)}`, { method: 'DELETE' }),
@@ -1408,6 +2400,7 @@ export const api = {
     exclude_keywords?: string[]
     replacements?: TextReplacementRule[]
     strip_links?: boolean
+    prepend_header?: string
     append_footer?: string
     drop_author?: boolean
     ai_rewrite?: boolean
@@ -1420,6 +2413,15 @@ export const api = {
     backfill_count?: number
     skip_forwarded?: boolean
     skip_media_only?: boolean
+    require_media?: boolean
+    dedup_window_mins?: number
+    min_text_len?: number
+    publish_bot_id?: string
+    publish_bot_targets?: string[]
+    publish_bot_buttons?: BotInlineButton[][]
+    publish_bot_protect_content?: boolean
+    publish_bot_pin_after_send?: boolean
+    publish_bot_auto_delete_after_mins?: number
   }) =>
     request<TaskRecord>('/api/relay/tasks', { method: 'POST', body: JSON.stringify(payload) }),
   previewRelayPipeline: (payload: {
@@ -1429,11 +2431,14 @@ export const api = {
     exclude_keywords?: string[]
     replacements?: TextReplacementRule[]
     strip_links?: boolean
+    prepend_header?: string
     append_footer?: string
     ai_rewrite?: boolean
     ai_prompt?: string
     skip_forwarded?: boolean
     skip_media_only?: boolean
+    require_media?: boolean
+    min_text_len?: number
     sample_is_forwarded?: boolean
     sample_has_media?: boolean
   }) =>
@@ -1646,6 +2651,8 @@ export const api = {
     user_ids: number[]
     status?: LeadCrmStatus | ''
     tag?: string
+    note?: string
+    note_mode?: 'append' | 'replace'
   }) =>
     request<{ updated: number; funnel: LeadFunnelStats }>('/api/direct/leads/batch', {
       method: 'POST',
@@ -1702,6 +2709,9 @@ export const api = {
     auto_lead_tag?: string
     auto_lead_status?: string
     auto_assign_to?: string
+    scene?: 'all' | 'dm' | 'group'
+    account_tags?: string[]
+    kb_categories?: string[]
   }) =>
     request<AutoReplyRule>('/api/auto-reply/rules', {
       method: 'POST',
@@ -1738,12 +2748,14 @@ export const api = {
     sender_name?: string
     group_title?: string
     rule_ids?: string[]
+    account_tags?: string[]
   }) =>
     request<{
       matched: boolean
       scene: 'dm' | 'group'
       checked_rules: number
       skipped_any_in_group: boolean
+      skipped_by_scope?: number
       rule: AutoReplyRule | null
       matched_keyword: string
       rendered_preview: string
@@ -1799,5 +2811,1008 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ user_ids }),
     }),
+  // Multi-Bot Management Matrix
+  listBots: () =>
+    request<{
+      bots: ManagedBotView[]
+      summary: { total: number; online: number; polling: number; total_subscribers: number }
+    }>('/api/bots'),
+  createBot: (payload: {
+    token: string
+    remark?: string
+    tags?: string[]
+    polling_enabled?: boolean
+  }) =>
+    request<{ ok: boolean; bot: ManagedBotView }>('/api/bots', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  batchImportBots: (payload: {
+    raw_text: string
+    default_tags?: string[]
+    polling_enabled?: boolean
+  }) =>
+    request<{
+      ok: boolean
+      added_count: number
+      skipped_count: number
+      failed_count: number
+      added: ManagedBotView[]
+      errors: { token_masked: string; error: string }[]
+    }>('/api/bots/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  syncAllBots: () =>
+    request<{ ok: boolean; ok_count: number; fail_count: number }>('/api/bots/sync-all', {
+      method: 'POST',
+    }),
+  updateBot: (
+    id: string,
+    payload: {
+      token?: string
+      remark?: string
+      tags?: string[]
+      auto_replies?: BotAutoReplyRule[]
+      ai_fallback_enabled?: boolean
+      ai_prompt?: string
+      kb_categories?: string[]
+      auto_approve_join_requests?: boolean
+      join_request_welcome_text?: string
+      join_request_welcome_photo_url?: string
+      join_request_welcome_buttons?: BotInlineButton[][]
+      join_request_auto_crm?: boolean
+      group_welcome_enabled?: boolean
+      group_welcome_text?: string
+      group_welcome_photo_url?: string
+      group_welcome_buttons?: BotInlineButton[][]
+      group_welcome_auto_delete_mins?: number
+      group_delete_service_messages?: boolean
+      inline_articles?: BotInlineArticle[]
+      group_antispam_enabled?: boolean
+      group_antispam_block_links?: boolean
+      group_antispam_whitelist_domains?: string[]
+      group_antispam_block_forwards?: boolean
+      group_antispam_keywords?: string[]
+      group_antispam_action?: string
+      group_antispam_warn_text?: string
+      group_antispam_warn_auto_delete_mins?: number
+      group_antiflood_max_msgs?: number
+      group_captcha_enabled?: boolean
+      group_captcha_timeout_mins?: number
+      group_captcha_prompt?: string
+      force_sub_enabled?: boolean
+      force_sub_chat_id?: string
+      force_sub_invite_url?: string
+      force_sub_prompt?: string
+      stars_fulfillment_text?: string
+      stars_fulfillment_buttons?: BotInlineButton[][]
+      stars_auto_crm?: boolean
+      admin_forward_chat_id?: string
+      admin_forward_mode?: 'off' | 'unmatched' | 'all'
+      persistent_keyboard?: string[][]
+      persistent_keyboard_placeholder?: string
+    },
+  ) =>
+    request<{ ok: boolean; bot: ManagedBotView }>(`/api/bots/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteBot: (id: string) =>
+    request<{ ok: boolean; id: string }>(`/api/bots/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  syncBot: (id: string) =>
+    request<{ ok: boolean; bot: ManagedBotView }>(`/api/bots/${encodeURIComponent(id)}/sync`, {
+      method: 'POST',
+    }),
+  getBotProfile: (id: string, language_code = '') => {
+    const qs = language_code ? `?language_code=${encodeURIComponent(language_code)}` : ''
+    return request<{
+      ok: boolean
+      language_code: string
+      name: string
+      short_description: string
+      description: string
+    }>(`/api/bots/${encodeURIComponent(id)}/profile${qs}`)
+  },
+  updateBotProfile: (
+    id: string,
+    payload: {
+      name?: string
+      short_description?: string
+      description?: string
+      language_code?: string
+    },
+  ) =>
+    request<{ ok: boolean; language_code?: string; updated: string[]; bot: ManagedBotView; message: string }>(
+      `/api/bots/${encodeURIComponent(id)}/profile`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    ),
+  getBotCommands: (id: string, scope: BotCommandScope = 'default', language_code = '') => {
+    const qs = new URLSearchParams({ scope })
+    if (language_code) qs.set('language_code', language_code)
+    return request<{ ok: boolean; scope: BotCommandScope; language_code?: string; commands: BotCommandItem[] }>(
+      `/api/bots/${encodeURIComponent(id)}/commands?${qs.toString()}`,
+    )
+  },
+  setBotCommands: (
+    id: string,
+    commands: BotCommandItem[],
+    scope: BotCommandScope = 'default',
+    language_code = '',
+  ) =>
+    request<{
+      ok: boolean
+      scope?: BotCommandScope
+      language_code?: string
+      count: number
+      commands?: BotCommandItem[]
+      bot: ManagedBotView
+      message: string
+    }>(
+      `/api/bots/${encodeURIComponent(id)}/commands`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          commands,
+          scope,
+          language_code: language_code || undefined,
+        }),
+      },
+    ),
+  setBotWebhook: (
+    id: string,
+    payload: {
+      url: string
+      secret_token?: string
+      max_connections?: number
+      drop_pending_updates?: boolean
+    },
+  ) =>
+    request<{ ok: boolean; bot: ManagedBotView; message: string }>(
+      `/api/bots/${encodeURIComponent(id)}/webhook`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  deleteBotWebhook: (id: string, dropPending = false) =>
+    request<{ ok: boolean; bot: ManagedBotView; message: string }>(
+      `/api/bots/${encodeURIComponent(id)}/webhook?drop_pending_updates=${dropPending ? 'true' : 'false'}`,
+      { method: 'DELETE' },
+    ),
+  testBotWebhook: (
+    id: string,
+    payload: { url?: string; secret_token?: string } = {},
+  ) =>
+    request<{ ok: boolean; probe: BotWebhookProbeResult }>(
+      `/api/bots/${encodeURIComponent(id)}/webhook/test`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  toggleBotPolling: (id: string, enabled: boolean, dropWebhook = false) =>
+    request<{ ok: boolean; bot: ManagedBotView; message: string }>(
+      `/api/bots/${encodeURIComponent(id)}/polling`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ enabled, drop_webhook: dropWebhook }),
+      },
+    ),
+  sendBotMessage: (
+    id: string,
+    payload: {
+      chat_id: string
+      text: string
+      parse_mode?: string
+      photo_url?: string
+      inline_buttons?: BotInlineButton[][]
+      keyboard_mode?: 'none' | 'persistent' | 'remove'
+      disable_web_page_preview?: boolean
+      disable_notification?: boolean
+      protect_content?: boolean
+      pin_after_send?: boolean
+      auto_delete_after_mins?: number
+      reply_to_message_id?: number
+      has_spoiler?: boolean
+    },
+  ) =>
+    request<{ ok: boolean; message_id: number; pinned?: boolean; auto_delete_after_mins?: number }>(
+      `/api/bots/${encodeURIComponent(id)}/send`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  broadcastBot: (
+    id: string,
+    payload: {
+      scope?: 'all' | 'private' | 'groups'
+      campaign_filter?: string
+      tag_filter?: string
+      chat_ids?: number[]
+      text: string
+      parse_mode?: string
+      photo_url?: string
+      inline_buttons?: BotInlineButton[][]
+      keyboard_mode?: 'none' | 'persistent' | 'remove'
+      disable_web_page_preview?: boolean
+      disable_notification?: boolean
+      protect_content?: boolean
+      pin_after_send?: boolean
+      auto_delete_after_mins?: number
+      delay_ms?: number
+      has_spoiler?: boolean
+    },
+  ) =>
+    request<{
+      ok: boolean
+      total: number
+      sent: number
+      failed: number
+      blocked_newly: number
+      errors: string[]
+    }>(`/api/bots/${encodeURIComponent(id)}/broadcast`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  listBotSubscribers: (id: string) =>
+    request<{
+      total: number
+      active: number
+      subscribers: BotSubscriberRecord[]
+      campaigns?: BotCampaignStat[]
+    }>(`/api/bots/${encodeURIComponent(id)}/subscribers`),
+  batchUpdateBotTags: (payload: {
+    bot_ids: string[]
+    mode: 'add' | 'remove' | 'set'
+    tags: string[]
+  }) =>
+    request<{ ok: boolean; updated: number; skipped: number }>('/api/bots/batch-tags', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  batchDeleteBots: (bot_ids: string[]) =>
+    request<{ ok: boolean; deleted: number; skipped: number }>('/api/bots/batch-delete', {
+      method: 'POST',
+      body: JSON.stringify({ bot_ids }),
+    }),
+  batchConfigureBotWebhook: (payload: {
+    bot_ids: string[]
+    mode: 'self_hosted' | 'delete'
+    base_url?: string
+    max_connections?: number
+    drop_pending_updates?: boolean
+  }) =>
+    request<{
+      ok: boolean
+      mode: string
+      total: number
+      succeeded: number
+      failed: number
+      results: { bot_id: string; bot_label: string; ok: boolean; webhook_url: string; message: string }[]
+    }>('/api/bots/batch-webhook', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  addBotSubscriber: (id: string, chat_id: string) =>
+    request<{ ok: boolean; subscriber: BotSubscriberRecord }>(
+      `/api/bots/${encodeURIComponent(id)}/subscribers`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ chat_id }),
+      },
+    ),
+  deleteBotSubscriber: (id: string, chatId: number) =>
+    request<{ ok: boolean; removed: boolean; chat_id: number }>(
+      `/api/bots/${encodeURIComponent(id)}/subscribers/${encodeURIComponent(String(chatId))}`,
+      { method: 'DELETE' },
+    ),
+  updateBotSubscriberMeta: (
+    id: string,
+    chatId: number,
+    payload: { tags?: string[]; note?: string },
+  ) =>
+    request<{ ok: boolean; subscriber: BotSubscriberRecord }>(
+      `/api/bots/${encodeURIComponent(id)}/subscribers/${encodeURIComponent(String(chatId))}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    ),
+  batchUpdateBotSubscriberTags: (
+    id: string,
+    payload: { chat_ids: number[]; mode: 'add' | 'remove' | 'set'; tags: string[] },
+  ) =>
+    request<{ ok: boolean; updated: number }>(
+      `/api/bots/${encodeURIComponent(id)}/subscribers/batch-tags`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  importBotSubscribers: (
+    id: string,
+    payload: { lines: string; default_tags?: string[]; default_campaign?: string },
+  ) =>
+    request<{
+      ok: boolean
+      imported: number
+      added: number
+      updated: number
+      skipped: number
+      total_subscribers: number
+      errors: string[]
+      message: string
+    }>(`/api/bots/${encodeURIComponent(id)}/subscribers/import`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  auditBotGroups: (id: string) =>
+    request<{
+      ok: boolean
+      total: number
+      admin_ok: number
+      non_admin: number
+      removed_newly: number
+      failed: number
+      total_members: number
+      items: {
+        chat_id: number
+        title: string
+        username: string
+        chat_type: string
+        ok: boolean
+        removed: boolean
+        status_label: string
+        member_count: number | null
+        rights: BotChatRightsSnapshot | null
+        error: string
+      }[]
+    }>(`/api/bots/${encodeURIComponent(id)}/groups/audit`, { method: 'POST' }),
+  pruneBlockedBotSubscribers: (
+    id: string,
+    scope: 'all' | 'private' | 'groups' = 'all',
+  ) =>
+    request<{
+      ok: boolean
+      scope: string
+      pruned_count: number
+      remaining_count: number
+      message: string
+    }>(`/api/bots/${encodeURIComponent(id)}/subscribers/prune-blocked`, {
+      method: 'POST',
+      body: JSON.stringify({ scope }),
+    }),
+  sendBotMediaGroup: (
+    id: string,
+    payload: {
+      mode: 'single' | 'broadcast'
+      chat_id?: string
+      scope?: 'all' | 'private' | 'groups'
+      campaign_filter?: string
+      tag_filter?: string
+      chat_ids?: number[]
+      photo_urls: string[]
+      caption?: string
+      parse_mode?: 'html' | 'markdown' | 'plain'
+      disable_notification?: boolean
+      protect_content?: boolean
+      has_spoiler?: boolean
+      auto_delete_after_mins?: number
+      delay_ms?: number
+    },
+  ) =>
+    request<{
+      ok: boolean
+      mode: 'single' | 'broadcast'
+      photo_count: number
+      message_id?: number
+      message_ids?: number[]
+      reused_file_ids?: boolean
+      total?: number
+      sent?: number
+      failed?: number
+      blocked_newly?: number
+      errors?: string[]
+    }>(`/api/bots/${encodeURIComponent(id)}/send-media-group`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  relayBotMessage: (
+    id: string,
+    payload: {
+      mode: 'single' | 'broadcast'
+      chat_id?: string
+      post_link?: string
+      from_chat_id?: string
+      message_id?: number
+      drop_author: boolean
+      inline_buttons?: BotInlineButton[][]
+      scope?: 'all' | 'private' | 'groups'
+      campaign_filter?: string
+      tag_filter?: string
+      chat_ids?: number[]
+      disable_notification?: boolean
+      protect_content?: boolean
+      pin_after_send?: boolean
+      auto_delete_after_mins?: number
+      delay_ms?: number
+      has_spoiler?: boolean
+    },
+  ) =>
+    request<{
+      ok: boolean
+      mode: 'single' | 'broadcast'
+      from_chat_id: string
+      source_message_id: number
+      message_id?: number
+      pinned?: boolean
+      total?: number
+      sent?: number
+      failed?: number
+      blocked_newly?: number
+      errors?: string[]
+    }>(`/api/bots/${encodeURIComponent(id)}/relay-message`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getBotAnalytics: (id: string) =>
+    request<{ ok: boolean; analytics: BotAnalyticsSummary }>(
+      `/api/bots/${encodeURIComponent(id)}/analytics`,
+    ),
+  getBotMatrixAnalytics: () =>
+    request<{ ok: boolean; matrix: BotMatrixAnalyticsReport }>('/api/bots/analytics/matrix'),
+  setAlertBot: (id: string, chat_id?: string) =>
+    request<{ ok: boolean; message: string }>(
+      `/api/bots/${encodeURIComponent(id)}/set-alert-bot`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ chat_id: chat_id || undefined }),
+      },
+    ),
+  batchToggleBotPolling: (payload: {
+    enabled: boolean
+    bot_ids?: string[]
+    drop_webhook?: boolean
+  }) =>
+    request<{
+      ok: boolean
+      updated_count: number
+      skipped_webhook: number
+      errors: string[]
+    }>('/api/bots/batch-polling', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  cloneBotConfig: (
+    sourceId: string,
+    payload: {
+      target_bot_ids: string[]
+      copy_auto_replies?: boolean
+      copy_ai_config?: boolean
+      copy_commands?: boolean
+    },
+  ) =>
+    request<{ ok: boolean; cloned_count: number; warnings: string[]; message: string }>(
+      `/api/bots/${encodeURIComponent(sourceId)}/clone-config`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  getBotMenuButton: (id: string) =>
+    request<{ ok: boolean; menu_button: BotMenuButtonConfig }>(
+      `/api/bots/${encodeURIComponent(id)}/menu-button`,
+    ),
+  setBotMenuButton: (id: string, payload: BotMenuButtonConfig) =>
+    request<{ ok: boolean; menu_button: BotMenuButtonConfig; message: string }>(
+      `/api/bots/${encodeURIComponent(id)}/menu-button`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  getBotDefaultAdminRights: (id: string, forChannels = false) =>
+    request<{ ok: boolean; rights: BotDefaultAdminRights }>(
+      `/api/bots/${encodeURIComponent(id)}/default-admin-rights?for_channels=${forChannels ? 'true' : 'false'}`,
+    ),
+  setBotDefaultAdminRights: (id: string, payload: BotDefaultAdminRights) =>
+    request<{ ok: boolean; rights: BotDefaultAdminRights; message: string }>(
+      `/api/bots/${encodeURIComponent(id)}/default-admin-rights`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  listBotEvents: (id: string) =>
+    request<{ total: number; events: BotActivityEvent[] }>(
+      `/api/bots/${encodeURIComponent(id)}/events`,
+    ),
+  clearBotEvents: (id: string) =>
+    request<{ ok: boolean }>(`/api/bots/${encodeURIComponent(id)}/events`, {
+      method: 'DELETE',
+    }),
+  listAllBotEvents: (params?: {
+    kind?: string
+    direction?: string
+    q?: string
+    limit?: number
+  }) => {
+    const sp = new URLSearchParams()
+    if (params?.kind && params.kind !== 'all') sp.set('kind', params.kind)
+    if (params?.direction && params.direction !== 'all') sp.set('direction', params.direction)
+    if (params?.q?.trim()) sp.set('q', params.q.trim())
+    if (params?.limit) sp.set('limit', String(params.limit))
+    const qs = sp.toString() ? `?${sp.toString()}` : ''
+    return request<{
+      total: number
+      bots_covered: number
+      counts: {
+        inbound: number
+        antispam: number
+        join_request: number
+        force_sub: number
+      }
+      events: GlobalBotActivityEvent[]
+    }>(`/api/bots/events/all${qs}`)
+  },
+  listBotAutoDeletes: (id: string) =>
+    request<{ total: number; items: PendingBotAutoDeleteItem[] }>(
+      `/api/bots/${encodeURIComponent(id)}/auto-deletes`,
+    ),
+  cancelBotAutoDeletes: (
+    id: string,
+    opts?: { chat_target?: string; message_id?: number },
+  ) => {
+    const sp = new URLSearchParams()
+    if (opts?.chat_target) sp.set('chat_target', opts.chat_target)
+    if (opts?.message_id) sp.set('message_id', String(opts.message_id))
+    const qs = sp.toString() ? `?${sp.toString()}` : ''
+    return request<{ ok: boolean; removed: number }>(
+      `/api/bots/${encodeURIComponent(id)}/auto-deletes${qs}`,
+      { method: 'DELETE' },
+    )
+  },
+  sendBotLocalPhoto: (
+    id: string,
+    file: File,
+    opts: {
+      mode: 'single' | 'broadcast'
+      chat_id?: string
+      scope?: 'all' | 'private' | 'groups'
+      campaign_filter?: string
+      tag_filter?: string
+      chat_ids?: number[]
+      text?: string
+      parse_mode?: string
+      inline_buttons?: BotInlineButton[][]
+      disable_notification?: boolean
+      protect_content?: boolean
+      pin_after_send?: boolean
+      has_spoiler?: boolean
+      auto_delete_after_mins?: number
+      delay_ms?: number
+    },
+  ) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    fd.append('mode', opts.mode)
+    if (opts.chat_id) fd.append('chat_id', opts.chat_id)
+    if (opts.scope) fd.append('scope', opts.scope)
+    if (opts.campaign_filter) fd.append('campaign_filter', opts.campaign_filter)
+    if (opts.tag_filter) fd.append('tag_filter', opts.tag_filter)
+    if (opts.chat_ids?.length) fd.append('chat_ids', JSON.stringify(opts.chat_ids))
+    if (opts.text) fd.append('text', opts.text)
+    if (opts.parse_mode) fd.append('parse_mode', opts.parse_mode)
+    if (opts.inline_buttons?.length) {
+      fd.append('inline_buttons', JSON.stringify(opts.inline_buttons))
+    }
+    if (opts.disable_notification) fd.append('disable_notification', 'true')
+    if (opts.protect_content) fd.append('protect_content', 'true')
+    if (opts.pin_after_send) fd.append('pin_after_send', 'true')
+    if (opts.has_spoiler) fd.append('has_spoiler', 'true')
+    if (opts.auto_delete_after_mins) fd.append('auto_delete_after_mins', String(opts.auto_delete_after_mins))
+    if (opts.delay_ms) fd.append('delay_ms', String(opts.delay_ms))
+    return request<{
+      ok: boolean
+      mode: string
+      message_id?: number
+      pinned?: boolean
+      auto_delete_after_mins?: number
+      total?: number
+      sent?: number
+      failed?: number
+      blocked_newly?: number
+      reused_file_id?: boolean
+      errors?: string[]
+    }>(`/api/bots/${encodeURIComponent(id)}/send-photo`, {
+      method: 'POST',
+      body: fd,
+    })
+  },
+  searchMatrixBotSubscribers: (params: {
+    q?: string
+    chat_type?: 'all' | 'private' | 'group' | 'channel'
+    tag?: string
+    campaign?: string
+    status?: 'all' | 'active' | 'blocked'
+    limit?: number
+  } = {}) => {
+    const qs = new URLSearchParams()
+    if (params.q?.trim()) qs.set('q', params.q.trim())
+    if (params.chat_type && params.chat_type !== 'all') qs.set('chat_type', params.chat_type)
+    if (params.tag?.trim()) qs.set('tag', params.tag.trim())
+    if (params.campaign?.trim()) qs.set('campaign', params.campaign.trim())
+    if (params.status && params.status !== 'all') qs.set('status', params.status)
+    if (params.limit) qs.set('limit', String(params.limit))
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<MatrixBotSubscriberSearchResponse>(`/api/bots/subscribers/search${suffix}`)
+  },
+  matrixBroadcastBots: (payload: {
+    bot_ids: string[]
+    bot_tags?: string[]
+    scope?: 'all' | 'private' | 'groups'
+    campaign_filter?: string
+    tag_filter?: string
+    text: string
+    parse_mode?: string
+    photo_url?: string
+    inline_buttons?: BotInlineButton[][]
+    keyboard_mode?: 'none' | 'persistent' | 'remove'
+    disable_web_page_preview?: boolean
+    disable_notification?: boolean
+    protect_content?: boolean
+    pin_after_send?: boolean
+    auto_delete_after_mins?: number
+    delay_ms?: number
+    max_targets_per_bot?: number
+    dedup_across_bots?: boolean
+  }) =>
+    request<{
+      ok: boolean
+      bots_targeted: number
+      bots_with_targets: number
+      total_targets: number
+      sent: number
+      failed: number
+      blocked_newly: number
+      dedup_skipped?: number
+      per_bot: MatrixBroadcastBotReport[]
+    }>('/api/bots/matrix-broadcast', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  sendBotPoll: (
+    id: string,
+    payload: {
+      mode: 'single' | 'broadcast'
+      chat_id?: string
+      scope?: 'all' | 'private' | 'groups'
+      campaign_filter?: string
+      tag_filter?: string
+      chat_ids?: number[]
+      delay_ms?: number
+      question: string
+      options: string[]
+      is_anonymous?: boolean
+      poll_type?: 'regular' | 'quiz'
+      allows_multiple_answers?: boolean
+      correct_option_id?: number
+      explanation?: string
+      disable_notification?: boolean
+      protect_content?: boolean
+    },
+  ) =>
+    request<{
+      ok: boolean
+      mode: string
+      message_id?: number
+      total?: number
+      sent?: number
+      failed?: number
+      blocked_newly?: number
+      errors?: string[]
+    }>(`/api/bots/${encodeURIComponent(id)}/send-poll`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  createOrSendBotStarsInvoice: (
+    id: string,
+    payload: {
+      mode: 'link' | 'send'
+      chat_id?: string
+      title: string
+      description: string
+      payload?: string
+      price_label?: string
+      amount: number
+      photo_url?: string
+      protect_content?: boolean
+      disable_notification?: boolean
+    },
+  ) =>
+    request<{
+      ok: boolean
+      mode: 'link' | 'send'
+      invoice_link?: string
+      message_id?: number
+      message: string
+    }>(`/api/bots/${encodeURIComponent(id)}/stars/invoice`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  listBotStarTransactions: (id: string, offset = 0, limit = 50) =>
+    request<{ ok: boolean; ledger: BotStarsLedgerSummary }>(
+      `/api/bots/${encodeURIComponent(id)}/stars/transactions?offset=${encodeURIComponent(String(offset))}&limit=${encodeURIComponent(String(limit))}`,
+    ),
+  refundBotStarPayment: (
+    id: string,
+    payload: { user_id: number; telegram_payment_charge_id: string },
+  ) =>
+    request<{ ok: boolean; user_id: number; telegram_payment_charge_id: string; message: string }>(
+      `/api/bots/${encodeURIComponent(id)}/stars/refund`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  performBotChatAction: (
+    id: string,
+    payload: {
+      chat_id: number
+      action:
+        | 'member_count'
+        | 'create_invite'
+        | 'create_subscription_invite'
+        | 'revoke_invite'
+        | 'leave'
+        | 'refresh'
+        | 'check_rights'
+        | 'list_admins'
+        | 'unpin_all'
+        | 'delete_photo'
+        | 'create_forum_topic'
+        | 'close_forum_topic'
+        | 'reopen_forum_topic'
+        | 'delete_forum_topic'
+        | 'set_title'
+        | 'set_description'
+        | 'set_permissions'
+        | 'mute_1h'
+        | 'mute_24h'
+        | 'unmute_member'
+        | 'ban_member'
+        | 'unban_member'
+        | 'approve_join_request'
+        | 'decline_join_request'
+      invite_name?: string
+      member_limit?: number
+      creates_join_request?: boolean
+      expire_seconds?: number
+      remove_record?: boolean
+      user_id?: number
+      title?: string
+      description?: string
+      subscription_price?: number
+      subscription_period?: number
+      invite_link?: string
+      topic_name?: string
+      icon_color?: number
+      message_thread_id?: number
+      permissions_preset?: 'mute_all' | 'text_only' | 'allow_all'
+    },
+  ) =>
+    request<{ ok: boolean; result: BotChatActionOutcome }>(
+      `/api/bots/${encodeURIComponent(id)}/chat-action`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  setBotChatPhoto: (id: string, chatId: number, file: File) => {
+    const fd = new FormData()
+    fd.append('chat_id', String(chatId))
+    fd.append('file', file)
+    return request<{ ok: boolean; chat_id: number; message: string }>(
+      `/api/bots/${encodeURIComponent(id)}/chat-photo`,
+      {
+        method: 'POST',
+        body: fd,
+      },
+    )
+  },
+  performBotMessageAction: (
+    id: string,
+    payload: {
+      chat_id: string
+      message_id: number
+      action: 'edit' | 'delete' | 'pin' | 'unpin'
+      text?: string
+      parse_mode?: string
+      inline_buttons?: BotInlineButton[][]
+      disable_web_page_preview?: boolean
+    },
+  ) =>
+    request<{ ok: boolean; action: string; message_id: number; message: string }>(
+      `/api/bots/${encodeURIComponent(id)}/message-action`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  syncBotSubscribersToCrm: (
+    id: string,
+    payload: {
+      tag?: string
+      initial_status?: 'new' | 'contacted' | 'replied'
+      only_with_username?: boolean
+      chat_ids?: number[]
+      campaign_filter?: string
+      tag_filter?: string
+    } = {},
+  ) =>
+    request<{
+      ok: boolean
+      synced: number
+      total_candidates: number
+      skipped_non_private: number
+      skipped_blocked: number
+      tag: string
+      status: string
+    }>(`/api/bots/${encodeURIComponent(id)}/subscribers/sync-crm`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  testBotRule: (
+    id: string,
+    payload: {
+      text: string
+      is_callback?: boolean
+      is_inline_query?: boolean
+      is_antispam?: boolean
+      is_forwarded?: boolean
+      rules_override?: BotAutoReplyRule[]
+      inline_articles_override?: BotInlineArticle[]
+      antispam_enabled_override?: boolean
+      antispam_block_links_override?: boolean
+      antispam_whitelist_domains_override?: string[]
+      antispam_block_forwards_override?: boolean
+      antispam_keywords_override?: string[]
+      antispam_action_override?: string
+      antispam_warn_text_override?: string
+      ai_fallback_override?: boolean
+      chat_type?: 'private' | 'group'
+      first_name?: string
+      username?: string
+    },
+  ) =>
+    request<{
+      ok: boolean
+      mode?: string
+      supports_inline_queries?: boolean
+      count?: number
+      inline_results?: BotInlineQueryPreviewItem[]
+      antispam_result?: BotAntispamEvalOutcome
+      result?: BotRuleTestOutcome
+    }>(
+      `/api/bots/${encodeURIComponent(id)}/test-rule`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  sendBotDocument: (
+    id: string,
+    file: File,
+    opts: {
+      mode: 'single' | 'broadcast'
+      chat_id?: string
+      scope?: 'all' | 'private' | 'groups'
+      campaign_filter?: string
+      tag_filter?: string
+      chat_ids?: number[]
+      text?: string
+      parse_mode?: string
+      inline_buttons?: BotInlineButton[][]
+      disable_notification?: boolean
+      protect_content?: boolean
+      pin_after_send?: boolean
+      auto_delete_after_mins?: number
+      delay_ms?: number
+    },
+  ) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    fd.append('mode', opts.mode)
+    if (opts.chat_id) fd.append('chat_id', opts.chat_id)
+    if (opts.scope) fd.append('scope', opts.scope)
+    if (opts.campaign_filter) fd.append('campaign_filter', opts.campaign_filter)
+    if (opts.tag_filter) fd.append('tag_filter', opts.tag_filter)
+    if (opts.chat_ids?.length) fd.append('chat_ids', JSON.stringify(opts.chat_ids))
+    if (opts.text) fd.append('text', opts.text)
+    if (opts.parse_mode) fd.append('parse_mode', opts.parse_mode)
+    if (opts.inline_buttons?.length) {
+      fd.append('inline_buttons', JSON.stringify(opts.inline_buttons))
+    }
+    if (opts.disable_notification) fd.append('disable_notification', 'true')
+    if (opts.protect_content) fd.append('protect_content', 'true')
+    if (opts.pin_after_send) fd.append('pin_after_send', 'true')
+    if (opts.auto_delete_after_mins) fd.append('auto_delete_after_mins', String(opts.auto_delete_after_mins))
+    if (opts.delay_ms) fd.append('delay_ms', String(opts.delay_ms))
+    return request<{
+      ok: boolean
+      mode: string
+      message_id?: number
+      pinned?: boolean
+      total?: number
+      sent?: number
+      failed?: number
+      blocked_newly?: number
+      reused_file_id?: boolean
+      errors?: string[]
+    }>(`/api/bots/${encodeURIComponent(id)}/send-document`, {
+      method: 'POST',
+      body: fd,
+    })
+  },
+  sendBotMediaGroupUpload: (
+    id: string,
+    files: File[],
+    opts: {
+      mode: 'single' | 'broadcast'
+      chat_id?: string
+      scope?: 'all' | 'private' | 'groups'
+      campaign_filter?: string
+      tag_filter?: string
+      chat_ids?: number[]
+      caption?: string
+      parse_mode?: string
+      disable_notification?: boolean
+      protect_content?: boolean
+      has_spoiler?: boolean
+      auto_delete_after_mins?: number
+      delay_ms?: number
+    },
+  ) => {
+    const fd = new FormData()
+    for (const f of files) fd.append('files', f)
+    fd.append('mode', opts.mode)
+    if (opts.chat_id) fd.append('chat_id', opts.chat_id)
+    if (opts.scope) fd.append('scope', opts.scope)
+    if (opts.campaign_filter) fd.append('campaign_filter', opts.campaign_filter)
+    if (opts.tag_filter) fd.append('tag_filter', opts.tag_filter)
+    if (opts.chat_ids?.length) fd.append('chat_ids', JSON.stringify(opts.chat_ids))
+    if (opts.caption) fd.append('caption', opts.caption)
+    if (opts.parse_mode) fd.append('parse_mode', opts.parse_mode)
+    if (opts.disable_notification) fd.append('disable_notification', 'true')
+    if (opts.protect_content) fd.append('protect_content', 'true')
+    if (opts.has_spoiler) fd.append('has_spoiler', 'true')
+    if (opts.auto_delete_after_mins) {
+      fd.append('auto_delete_after_mins', String(opts.auto_delete_after_mins))
+    }
+    if (opts.delay_ms) fd.append('delay_ms', String(opts.delay_ms))
+    return request<{
+      ok: boolean
+      mode: string
+      photo_count: number
+      message_ids?: number[]
+      message_id?: number
+      total?: number
+      sent?: number
+      failed?: number
+      blocked_newly?: number
+      reused_file_ids?: boolean
+      errors?: string[]
+    }>(`/api/bots/${encodeURIComponent(id)}/send-media-group-upload`, {
+      method: 'POST',
+      body: fd,
+    })
+  },
 }
 

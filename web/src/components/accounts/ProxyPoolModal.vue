@@ -6,7 +6,7 @@
  * 按「最少绑号 + 最低延迟」均衡分配给已勾选账号，以及坏代理一键平滑故障迁移。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { Activity, ArrowRightLeft, Check, ChevronDown, Copy, Download, FileSpreadsheet, Globe, MoreHorizontal, Pencil, Plus, RefreshCw, Search, Trash2, Upload, X } from 'lucide-vue-next'
+import { Activity, ArrowRightLeft, Check, ChevronDown, Copy, Download, FileSpreadsheet, Globe, MoreHorizontal, Pencil, Plus, Radar, RefreshCw, Search, ShieldAlert, Trash2, Upload, X } from 'lucide-vue-next'
 import { api, type ProxyPoolItem, type ProxyType } from '../../api/client'
 import { askConfirm, store, toast } from '../../stores/app'
 import { useEscapeKey } from '../../composables/useEscapeKey'
@@ -42,6 +42,10 @@ useEscapeKey(
 
 const loading = ref(false)
 const testing = ref(false)
+const probingExitIps = ref(false)
+const exitIpMap = ref<Record<string, { ok: boolean; exit_ip: string | null; latency_ms: number; error: string }>>({})
+const duplicateExitIpGroups = ref<{ exit_ip: string; count: number; proxy_ids: string[]; endpoints: string[] }[]>([])
+const duplicateExitIpSet = computed(() => new Set(duplicateExitIpGroups.value.map((g) => g.exit_ip)))
 const importing = ref(false)
 const syncingFromAccounts = ref(false)
 const replacing = ref(false)
@@ -89,6 +93,7 @@ const proxyFileInput = ref<HTMLInputElement | null>(null)
 const isProxyModalBusy = computed(
   () =>
     testing.value ||
+    probingExitIps.value ||
     importing.value ||
     syncingFromAccounts.value ||
     replacing.value ||
@@ -429,6 +434,43 @@ async function testAll(ids: string[] = []) {
   }
 }
 
+async function probeExitIps(ids: string[] = []) {
+  if (probingExitIps.value || isAccountScoped.value) return
+  if (ids.length > 50) {
+    return toast('单次出口 IP 探测最多支持 50 条代理节点，请分批勾选排查', 'error')
+  }
+  probingExitIps.value = true
+  try {
+    const res = await api.probeProxyExitIps(ids)
+    const nextMap = { ...exitIpMap.value }
+    for (const row of res.results || []) {
+      nextMap[row.id] = {
+        ok: row.ok,
+        exit_ip: row.exit_ip,
+        latency_ms: row.latency_ms,
+        error: row.error,
+      }
+    }
+    exitIpMap.value = nextMap
+    duplicateExitIpGroups.value = res.duplicate_groups || []
+    if (res.duplicate_ip_count > 0) {
+      toast(
+        `探测完成（成功 ${res.succeeded}/${res.probed}）：发现 ${res.duplicate_ip_count} 组不同代理共用相同出口 IP，请尽快隔离排查！`,
+        'error',
+      )
+    } else {
+      toast(
+        `探测完成：成功识别 ${res.succeeded}/${res.probed} 条代理真实出口 IP，未发现撞 IP 碰撞`,
+        res.failed > 0 ? 'info' : 'success',
+      )
+    }
+  } catch (e: any) {
+    toast(e.message || '探测代理出口 IP 失败', 'error')
+  } finally {
+    probingExitIps.value = false
+  }
+}
+
 async function copyProxyEndpoint(endpoint: string) {
   try {
     await navigator.clipboard.writeText(endpoint)
@@ -646,6 +688,16 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
           <button v-if="!isAccountScoped" class="btn btn-xs" :disabled="testing || summary.total === 0" @click="testAll()">
             <Activity class="h-3.5 w-3.5" :class="{ 'animate-pulse': testing }" />
             {{ testing ? '全池测速中…' : '全池并发测速' }}
+          </button>
+          <button
+            v-if="!isAccountScoped"
+            class="btn btn-xs"
+            :disabled="probingExitIps || summary.total === 0"
+            title="经各代理请求公网出口 IP，自动排查不同代理端口实际共用同一出口 IP 的连坐风险（默认探测前 50 条非失效节点，或先勾选指定节点）"
+            @click="probeExitIps()"
+          >
+            <Radar class="h-3.5 w-3.5" :class="{ 'animate-spin': probingExitIps }" />
+            {{ probingExitIps ? '探测出口 IP 中…' : '探测出口 IP / 查撞 IP' }}
           </button>
           <button
             v-if="summary.failed > 0"
@@ -944,6 +996,17 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
             批量测速 ({{ visibleSelectedProxies.length }})
           </button>
           <button
+            v-if="!isAccountScoped"
+            type="button"
+            class="btn btn-xs"
+            :disabled="probingExitIps || visibleSelectedProxies.length > 50"
+            title="探测勾选代理的真实公网出口 IP 并检测撞 IP（单次最多 50 条）"
+            @click="probeExitIps(visibleSelectedProxies.map((p) => p.id))"
+          >
+            <Radar class="h-3 w-3" :class="{ 'animate-spin': probingExitIps }" />
+            查出口 IP ({{ visibleSelectedProxies.length }})
+          </button>
+          <button
             type="button"
             class="btn btn-xs"
             title="仅导出当前勾选的代理节点 CSV 台账"
@@ -989,6 +1052,32 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
         >
           取消勾选
         </button>
+      </div>
+
+      <!-- 撞 IP 风险告警横幅 -->
+      <div
+        v-if="duplicateExitIpGroups.length > 0"
+        class="space-y-1 border-b border-amber-300/70 bg-amber-50/85 px-6 py-2.5 text-xs text-amber-950 dark:border-amber-500/35 dark:bg-amber-500/12 dark:text-amber-100"
+      >
+        <div class="flex items-center justify-between gap-2 font-semibold">
+          <span class="flex items-center gap-1.5">
+            <ShieldAlert class="h-4 w-4 text-amber-600 dark:text-amber-400" />
+            检测到 {{ duplicateExitIpGroups.length }} 组不同代理端口共用相同真实公网出口 IP（建议拆分供应商避免连坐封号）
+          </span>
+          <button type="button" class="text-[11px] underline opacity-80" @click="duplicateExitIpGroups = []">
+            收起提示
+          </button>
+        </div>
+        <div class="flex flex-wrap gap-1.5 pt-0.5">
+          <span
+            v-for="g in duplicateExitIpGroups"
+            :key="g.exit_ip"
+            class="mono inline-flex items-center gap-1 rounded bg-amber-200/80 px-2 py-0.5 text-[11px] text-amber-950 dark:bg-amber-500/25 dark:text-amber-100"
+            :title="g.endpoints.join('\n')"
+          >
+            出口 {{ g.exit_ip }} ×{{ g.count }} 节点
+          </span>
+        </div>
       </div>
 
       <!-- 代理列表表格 -->
@@ -1041,8 +1130,31 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
                     <Copy class="h-3 w-3" />
                   </button>
                 </div>
-                <div class="mt-0.5 text-[11px] text-[var(--muted)]">
-                  {{ p.has_auth ? `认证用户: ${p.username || '已设账密'}` : '无账密认证' }}
+                <div class="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--muted)]">
+                  <span>{{ p.has_auth ? `认证用户: ${p.username || '已设账密'}` : '无账密认证' }}</span>
+                  <span
+                    v-if="exitIpMap[p.id]?.ok && exitIpMap[p.id]?.exit_ip"
+                    class="mono rounded px-1.5 py-0 text-[10.5px] font-medium"
+                    :class="
+                      duplicateExitIpSet.has(exitIpMap[p.id].exit_ip || '')
+                        ? 'bg-amber-500/20 text-amber-800 dark:text-amber-200'
+                        : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                    "
+                    :title="
+                      duplicateExitIpSet.has(exitIpMap[p.id].exit_ip || '')
+                        ? '警告：此真实公网出口 IP 与其他代理节点重合'
+                        : `经代理实测真实公网出口 IP（${exitIpMap[p.id].latency_ms}ms）`
+                    "
+                  >
+                    {{ duplicateExitIpSet.has(exitIpMap[p.id].exit_ip || '') ? '⚠ 撞IP ' : '出口 ' }}{{ exitIpMap[p.id].exit_ip }}
+                  </span>
+                  <span
+                    v-else-if="exitIpMap[p.id] && !exitIpMap[p.id].ok"
+                    class="text-[10.5px] text-rose-600 dark:text-rose-400"
+                    :title="exitIpMap[p.id].error"
+                  >
+                    出口探测失败
+                  </span>
                 </div>
               </td>
               <td>

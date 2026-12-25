@@ -6,14 +6,18 @@
  * 顺序文本替换（如替换 @handle）、自动剥离外链水印、无痕复制转发、追加自有尾部文案以及 AI 自动洗稿。
  */
 import { computed, onMounted, ref, watch } from 'vue'
-import { AlertTriangle, Bookmark, CopyPlus, Download, FlaskConical, FolderOpen, Pencil, Play, Repeat, Save, Sparkles, Square, Trash2, Upload, X } from 'lucide-vue-next'
+import { AlertTriangle, Bookmark, Bot, CopyPlus, Download, FlaskConical, FolderOpen, Pencil, Play, Plus, Repeat, Save, Sparkles, Square, Trash2, Upload, X } from 'lucide-vue-next'
 import {
   api,
   buildStandbyTagOptions,
   canResumeTask,
   isTaskRunning,
   statusBadgeClass,
+  type BotInlineButton,
+  type BotSubscriberRecord,
   type BroadcastTarget,
+  type ForumTopicInfo,
+  type ManagedBotView,
   type RelayPreset,
   type TaskRecord,
   type TextReplacementRule,
@@ -41,16 +45,100 @@ const replacementsText = ref('')
 const stripLinks = ref(false)
 const skipForwarded = ref(false)
 const skipMediaOnly = ref(false)
+const requireMedia = ref(false)
 const dropAuthor = ref(true)
 const noWebpage = ref(false)
 const silent = ref(false)
+const prependHeader = ref('')
 const appendFooter = ref('')
+const dedupWindowMins = ref(0)
+const minTextLen = ref(0)
+
+const DEDUP_WINDOW_OPTIONS = [
+  { value: 0, label: '关闭跨源去重' },
+  { value: 30, label: '30 分钟内防重' },
+  { value: 120, label: '2 小时内防重' },
+  { value: 360, label: '6 小时内防重' },
+  { value: 1440, label: '24 小时内防重' },
+  { value: 4320, label: '3 天内防重' },
+]
 
 const aiRewrite = ref(false)
 const aiPrompt = ref('')
 const standbyTag = ref('')
 const launching = ref(false)
 const deletingPreset = ref(false)
+
+// 托管 Bot 官方通道协同发布（MTProto 抓取洗稿 + Managed Bot 带 CTA 按钮与防转发保护发帖）
+const availableBots = ref<ManagedBotView[]>([])
+const publishBotId = ref('')
+const publishBotTargetsText = ref('')
+const publishBotButtons = ref<BotInlineButton[][]>([])
+const publishBotProtectContent = ref(false)
+const publishBotPinAfterSend = ref(false)
+const publishBotAutoDeleteMins = ref(0)
+const selectedBotGroups = ref<BotSubscriberRecord[]>([])
+const loadingBotGroups = ref(false)
+
+const publishBotOptions = computed(() => [
+  { value: '', label: '不启用（仅个人号发布）' },
+  ...availableBots.value.map((b) => ({
+    value: b.id,
+    label: `${b.username ? '@' + b.username : b.name} · ${b.status}${b.remark ? ' · ' + b.remark : ''}`,
+  })),
+])
+
+function parsePublishBotTargets(): string[] {
+  return publishBotTargetsText.value
+    .split(/[\n,，;；]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
+async function loadAvailableBots() {
+  try {
+    const res = await api.listBots()
+    availableBots.value = res.bots || []
+  } catch {
+    availableBots.value = []
+  }
+}
+
+watch(publishBotId, async (id) => {
+  selectedBotGroups.value = []
+  if (!id) return
+  loadingBotGroups.value = true
+  try {
+    const res = await api.listBotSubscribers(id)
+    selectedBotGroups.value = (res.subscribers || []).filter(
+      (s) => !s.blocked && s.chat_type !== 'private',
+    )
+  } catch {
+    selectedBotGroups.value = []
+  } finally {
+    loadingBotGroups.value = false
+  }
+})
+
+function appendBotTargetLine(target: string) {
+  const existing = parsePublishBotTargets()
+  if (existing.some((x) => x.toLowerCase() === target.toLowerCase())) return
+  publishBotTargetsText.value = [...existing, target].join('\n')
+}
+
+function addRelayBotButtonRow() {
+  if (publishBotButtons.value.length >= 8) return
+  publishBotButtons.value.push([{ text: '', url: '', callback_data: '' }])
+}
+
+function fillSampleRelayBotButtons() {
+  publishBotButtons.value = [
+    [
+      { text: '🚀 访问官方平台', url: 'https://t.me/', callback_data: '' },
+      { text: '💬 加入交流社区', url: 'https://t.me/', callback_data: '' },
+    ],
+  ]
+}
 
 /** 若某账号被删除，自动从监听源与目标发布列表中清理对应条目，避免提交失效账号。 */
 watch(
@@ -112,9 +200,70 @@ async function loadRelayPresets(silent = true) {
   }
 }
 
+function consumeRelayTaskEditLoad() {
+  const loaded = store.taskEditLoad
+  if (!loaded || loaded.kind !== 'channel_relay') return
+  store.taskEditLoad = null
+  selectedPresetId.value = ''
+  presetNameDraft.value = loaded.name
+  applyRelayConfigObject(loaded.config || {}, loaded.name ? `${loaded.name} (修订)` : '')
+  toast(`已将搬运任务「${loaded.name}」的参数载入编辑器，可微调后启动`, 'info')
+  window.scrollTo({ top: 0, behavior: 'smooth' })
+}
+
+function consumeRelayDraftHandoffs() {
+  if (store.relayDraftSources.length > 0) {
+    const incoming = [...store.relayDraftSources]
+    store.relayDraftSources = []
+    const seen = new Set(sources.value.map((s) => `${s.account_id}:${s.group_id}`))
+    let added = 0
+    for (const item of incoming) {
+      const k = `${item.account_id}:${item.group_id}`
+      if (!seen.has(k)) {
+        seen.add(k)
+        sources.value.push(item)
+        added += 1
+      }
+    }
+    if (added > 0) toast(`已从群组资产库带入 ${added} 个搬运监听源`, 'success')
+  }
+  if (store.relayDraftTargets.length > 0) {
+    const incoming = [...store.relayDraftTargets]
+    store.relayDraftTargets = []
+    const seen = new Set(targets.value.map((t) => `${t.account_id}:${t.group_id}`))
+    let added = 0
+    for (const item of incoming) {
+      const k = `${item.account_id}:${item.group_id}`
+      if (!seen.has(k)) {
+        seen.add(k)
+        targets.value.push(item)
+        added += 1
+      }
+    }
+    if (added > 0) toast(`已从群组资产库带入 ${added} 个搬运发布目标`, 'success')
+  }
+}
+
 onMounted(() => {
   loadRelayPresets(true)
+  loadAvailableBots()
+  consumeRelayTaskEditLoad()
+  consumeRelayDraftHandoffs()
 })
+
+watch(
+  () => [store.relayDraftSources.length, store.relayDraftTargets.length],
+  ([sLen, tLen]) => {
+    if (sLen > 0 || tLen > 0) consumeRelayDraftHandoffs()
+  },
+)
+
+watch(
+  () => store.taskEditLoad,
+  (val) => {
+    if (val?.kind === 'channel_relay') consumeRelayTaskEditLoad()
+  },
+)
 
 function applyRelayConfigObject(cfg: Partial<RelayPreset>, nameHint?: string) {
   if (nameHint) taskName.value = nameHint
@@ -136,9 +285,12 @@ function applyRelayConfigObject(cfg: Partial<RelayPreset>, nameHint?: string) {
   includeKeywordsText.value = Array.isArray(cfg.include_keywords) ? cfg.include_keywords.join('\n') : ''
   excludeKeywordsText.value = Array.isArray(cfg.exclude_keywords) ? cfg.exclude_keywords.join('\n') : ''
   replacementsText.value = Array.isArray(cfg.replacements)
-    ? cfg.replacements.map((r) => `${r.find} => ${r.replace}`).join('\n')
+    ? cfg.replacements
+        .map((r) => `${r.is_regex ? 'regex:' : ''}${r.find} => ${r.replace}`)
+        .join('\n')
     : ''
   stripLinks.value = Boolean(cfg.strip_links)
+  prependHeader.value = cfg.prepend_header || ''
   appendFooter.value = cfg.append_footer || ''
   dropAuthor.value = cfg.drop_author !== false
   aiRewrite.value = Boolean(cfg.ai_rewrite)
@@ -152,6 +304,22 @@ function applyRelayConfigObject(cfg: Partial<RelayPreset>, nameHint?: string) {
   backfillCount.value = Math.max(0, Math.min(30, Math.floor(Number(cfg.backfill_count || 0))))
   skipForwarded.value = Boolean(cfg.skip_forwarded)
   skipMediaOnly.value = Boolean(cfg.skip_media_only)
+  requireMedia.value = Boolean(cfg.require_media)
+  dedupWindowMins.value = Math.max(0, Math.min(10080, Math.floor(Number(cfg.dedup_window_mins || 0))))
+  minTextLen.value = Math.max(0, Math.min(2000, Math.floor(Number(cfg.min_text_len || 0))))
+  publishBotId.value = cfg.publish_bot_id || ''
+  publishBotTargetsText.value = Array.isArray(cfg.publish_bot_targets)
+    ? cfg.publish_bot_targets.join('\n')
+    : ''
+  publishBotButtons.value = Array.isArray(cfg.publish_bot_buttons)
+    ? cfg.publish_bot_buttons.map((row) => row.map((b) => ({ ...b })))
+    : []
+  publishBotProtectContent.value = Boolean(cfg.publish_bot_protect_content)
+  publishBotPinAfterSend.value = Boolean(cfg.publish_bot_pin_after_send)
+  publishBotAutoDeleteMins.value = Math.max(
+    0,
+    Math.min(1440, Math.floor(Number(cfg.publish_bot_auto_delete_after_mins || 0))),
+  )
   ++previewSeq
   previewBusy.value = false
   previewResult.value = null
@@ -223,10 +391,11 @@ async function saveCurrentAsPreset(asCopy = false) {
     isAccountScoped.value &&
     sources.value.length === 0 &&
     targets.value.length === 0 &&
-    !standbyTag.value.trim()
+    !standbyTag.value.trim() &&
+    !publishBotId.value.trim()
   ) {
     return toast(
-      '当前角色受账号分组隔离约束，保存搬运预设至少需绑定 1 个源/目标频道或授权热备标签',
+      '当前角色受账号分组隔离约束，保存搬运预设至少需绑定 1 个源/目标频道、授权 Bot 或授权热备标签',
       'error',
     )
   }
@@ -264,6 +433,7 @@ async function saveCurrentAsPreset(asCopy = false) {
         .filter(Boolean),
       replacements: parseReplacements(),
       strip_links: stripLinks.value,
+      prepend_header: prependHeader.value.trim(),
       append_footer: appendFooter.value.trim(),
       drop_author: dropAuthor.value,
       ai_rewrite: aiRewrite.value,
@@ -276,6 +446,18 @@ async function saveCurrentAsPreset(asCopy = false) {
       backfill_count: Math.max(0, Math.min(30, Math.floor(Number(backfillCount.value) || 0))),
       skip_forwarded: skipForwarded.value,
       skip_media_only: skipMediaOnly.value,
+      require_media: requireMedia.value,
+      dedup_window_mins: Math.max(0, Math.min(10080, Math.floor(Number(dedupWindowMins.value) || 0))),
+      min_text_len: Math.max(0, Math.min(2000, Math.floor(Number(minTextLen.value) || 0))),
+      publish_bot_id: publishBotId.value.trim(),
+      publish_bot_targets: parsePublishBotTargets(),
+      publish_bot_buttons: publishBotButtons.value,
+      publish_bot_protect_content: publishBotProtectContent.value,
+      publish_bot_pin_after_send: publishBotPinAfterSend.value,
+      publish_bot_auto_delete_after_mins: Math.max(
+        0,
+        Math.min(1440, Math.floor(Number(publishBotAutoDeleteMins.value) || 0)),
+      ),
     })
     await loadRelayPresets(true)
     selectedPresetId.value = presets.value.some((p) => p.id === saved.id) ? saved.id : ''
@@ -326,6 +508,7 @@ function exportRelayPresetsJson() {
     exclude_keywords: p.exclude_keywords,
     replacements: p.replacements,
     strip_links: p.strip_links,
+    prepend_header: p.prepend_header || '',
     append_footer: p.append_footer,
     drop_author: p.drop_author,
     ai_rewrite: p.ai_rewrite,
@@ -338,6 +521,15 @@ function exportRelayPresetsJson() {
     backfill_count: p.backfill_count || 0,
     skip_forwarded: Boolean(p.skip_forwarded),
     skip_media_only: Boolean(p.skip_media_only),
+    require_media: Boolean(p.require_media),
+    dedup_window_mins: p.dedup_window_mins || 0,
+    min_text_len: p.min_text_len || 0,
+    publish_bot_id: p.publish_bot_id || '',
+    publish_bot_targets: p.publish_bot_targets || [],
+    publish_bot_buttons: p.publish_bot_buttons || [],
+    publish_bot_protect_content: Boolean(p.publish_bot_protect_content),
+    publish_bot_pin_after_send: Boolean(p.publish_bot_pin_after_send),
+    publish_bot_auto_delete_after_mins: p.publish_bot_auto_delete_after_mins || 0,
   }))
   const blob = new Blob([JSON.stringify(payload, null, 2) + '\n'], {
     type: 'application/json;charset=utf-8',
@@ -411,7 +603,11 @@ async function onImportRelayPresetsJson(e: Event) {
       const replacements: TextReplacementRule[] = Array.isArray(row?.replacements)
         ? row.replacements
             .filter((r: any) => r && typeof r.find === 'string' && r.find.trim())
-            .map((r: any) => ({ find: String(r.find), replace: String(r.replace ?? '') }))
+            .map((r: any) => ({
+              find: String(r.find),
+              replace: String(r.replace ?? ''),
+              is_regex: Boolean(r.is_regex),
+            }))
         : []
       const safePoll = Math.max(5, Math.min(3600, Math.floor(Number(row?.poll_interval_secs) || 15)))
       const rawIv = Number(row?.send_interval ?? 3)
@@ -433,6 +629,7 @@ async function onImportRelayPresetsJson(e: Event) {
           exclude_keywords: Array.isArray(row?.exclude_keywords) ? row.exclude_keywords.map(String) : [],
           replacements,
           strip_links: Boolean(row?.strip_links),
+          prepend_header: typeof row?.prepend_header === 'string' ? row.prepend_header : '',
           append_footer: typeof row?.append_footer === 'string' ? row.append_footer : '',
           drop_author: row?.drop_author !== false,
           ai_rewrite: Boolean(row?.ai_rewrite),
@@ -445,6 +642,18 @@ async function onImportRelayPresetsJson(e: Event) {
           backfill_count: Math.max(0, Math.min(30, Math.floor(Number(row?.backfill_count || 0)))),
           skip_forwarded: Boolean(row?.skip_forwarded),
           skip_media_only: Boolean(row?.skip_media_only),
+          require_media: Boolean(row?.require_media),
+          dedup_window_mins: Math.max(0, Math.min(10080, Math.floor(Number(row?.dedup_window_mins || 0)))),
+          min_text_len: Math.max(0, Math.min(2000, Math.floor(Number(row?.min_text_len || 0)))),
+          publish_bot_id: typeof row?.publish_bot_id === 'string' ? row.publish_bot_id.trim() : '',
+          publish_bot_targets: Array.isArray(row?.publish_bot_targets) ? row.publish_bot_targets.map(String) : [],
+          publish_bot_buttons: Array.isArray(row?.publish_bot_buttons) ? row.publish_bot_buttons : [],
+          publish_bot_protect_content: Boolean(row?.publish_bot_protect_content),
+          publish_bot_pin_after_send: Boolean(row?.publish_bot_pin_after_send),
+          publish_bot_auto_delete_after_mins: Math.max(
+            0,
+            Math.min(1440, Math.floor(Number(row?.publish_bot_auto_delete_after_mins || 0))),
+          ),
         })
         imported++
       } catch (rowErr: any) {
@@ -513,11 +722,14 @@ async function runRelayPreview() {
         .filter(Boolean),
       replacements: parseReplacements(),
       strip_links: stripLinks.value,
+      prepend_header: prependHeader.value.trim(),
       append_footer: appendFooter.value.trim(),
       ai_rewrite: aiRewrite.value,
       ai_prompt: aiPrompt.value.trim(),
       skip_forwarded: skipForwarded.value,
       skip_media_only: skipMediaOnly.value,
+      require_media: requireMedia.value,
+      min_text_len: Math.max(0, Math.min(2000, Math.floor(Number(minTextLen.value) || 0))),
       sample_is_forwarded: sampleIsForwarded.value,
       sample_has_media: sampleHasMedia.value,
     })
@@ -560,6 +772,53 @@ function removeSourceAt(idx: number) {
   sources.value.splice(idx, 1)
 }
 
+const showRelayTopicEditor = ref(false)
+const relayTopicsCache = ref<Record<string, { is_forum: boolean; topics: ForumTopicInfo[] }>>({})
+const loadingRelayTopicKey = ref('')
+
+function relayTopicKey(t: BroadcastTarget): string {
+  return `${t.account_id}:${t.group_id}`
+}
+
+async function fetchRelayTopicsForTarget(t: BroadcastTarget) {
+  const key = relayTopicKey(t)
+  if (loadingRelayTopicKey.value === key) return
+  loadingRelayTopicKey.value = key
+  try {
+    const res = await api.listForumTopics(t.account_id, t.group_id, {
+      access_hash: t.access_hash,
+      limit: 100,
+    })
+    relayTopicsCache.value = {
+      ...relayTopicsCache.value,
+      [key]: { is_forum: res.is_forum, topics: res.topics || [] },
+    }
+    if (!res.is_forum) {
+      toast(`「${t.group_title}」不是话题超级群（无需指定子话题）`, 'info')
+    } else if (res.topics.length === 0) {
+      toast(`「${t.group_title}」未读取到可用子话题`, 'info')
+    } else {
+      toast(`已读取「${t.group_title}」${res.topics.length} 个子话题`, 'success')
+    }
+  } catch (e: any) {
+    toast(e.message || '读取群子话题失败', 'error')
+  } finally {
+    if (loadingRelayTopicKey.value === key) loadingRelayTopicKey.value = ''
+  }
+}
+
+function relayTopicOptionsFor(t: BroadcastTarget) {
+  const entry = relayTopicsCache.value[relayTopicKey(t)]
+  if (!entry || !entry.is_forum) return []
+  return [
+    { value: '', label: '默认通用区' },
+    ...entry.topics.map((tp) => ({
+      value: String(tp.id),
+      label: `${tp.pinned ? '📌 ' : ''}${tp.closed ? '🔒 ' : ''}#${tp.id} ${tp.title}`,
+    })),
+  ]
+}
+
 function removeTargetAt(idx: number) {
   targets.value.splice(idx, 1)
 }
@@ -586,16 +845,23 @@ function parseReplacements(): TextReplacementRule[] {
   for (const line of replacementsText.value.split('\n')) {
     const t = line.trim()
     if (!t) continue
+    let rawFind = ''
+    let replace = ''
     const idx = t.indexOf('=>')
     if (idx > 0) {
-      const find = t.slice(0, idx).trim()
-      const replace = t.slice(idx + 2).trim()
-      if (find) rules.push({ find, replace })
+      rawFind = t.slice(0, idx).trim()
+      replace = t.slice(idx + 2).trim()
     } else if (t.includes('->')) {
       const j = t.indexOf('->')
-      const find = t.slice(0, j).trim()
-      const replace = t.slice(j + 2).trim()
-      if (find) rules.push({ find, replace })
+      rawFind = t.slice(0, j).trim()
+      replace = t.slice(j + 2).trim()
+    }
+    if (!rawFind) continue
+    if (/^regex:/i.test(rawFind)) {
+      const pattern = rawFind.slice(6).trim()
+      if (pattern) rules.push({ find: pattern, replace, is_regex: true })
+    } else {
+      rules.push({ find: rawFind, replace, is_regex: false })
     }
   }
   return rules
@@ -604,7 +870,14 @@ function parseReplacements(): TextReplacementRule[] {
 async function startRelay() {
   if (launching.value) return
   if (sources.value.length === 0) return toast('请先选择至少一个监听源频道或群组', 'error')
-  if (targets.value.length === 0) return toast('请先选择至少一个搬运目标频道或群组', 'error')
+  const botTargets = parsePublishBotTargets()
+  const hasBotPublish = Boolean(publishBotId.value.trim()) && botTargets.length > 0
+  if (publishBotId.value.trim() && botTargets.length === 0) {
+    return toast('已选择协同发布 Bot，请至少填写 1 个 Bot 发布目标（@频道名 或 -100...）', 'error')
+  }
+  if (targets.value.length === 0 && !hasBotPublish) {
+    return toast('请先选择个人号发布目标，或启用下方「托管 Bot 官方通道发布」并填写目标频道', 'error')
+  }
   if (selfRelayOverlaps.value.length > 0) {
     const names = selfRelayOverlaps.value.slice(0, 3).map((x) => `「${x.group_title}」`).join('、')
     return toast(`监听源与发布目标存在相同频道/群组（${names}），请先移除冲突目标以防死循环自转发`, 'error')
@@ -633,6 +906,7 @@ async function startRelay() {
         .filter(Boolean),
       replacements: parseReplacements(),
       strip_links: stripLinks.value,
+      prepend_header: prependHeader.value.trim(),
       append_footer: appendFooter.value.trim(),
       drop_author: dropAuthor.value,
       ai_rewrite: aiRewrite.value,
@@ -645,6 +919,18 @@ async function startRelay() {
       backfill_count: Math.max(0, Math.min(30, Math.floor(Number(backfillCount.value) || 0))),
       skip_forwarded: skipForwarded.value,
       skip_media_only: skipMediaOnly.value,
+      require_media: requireMedia.value,
+      dedup_window_mins: Math.max(0, Math.min(10080, Math.floor(Number(dedupWindowMins.value) || 0))),
+      min_text_len: Math.max(0, Math.min(2000, Math.floor(Number(minTextLen.value) || 0))),
+      publish_bot_id: publishBotId.value.trim(),
+      publish_bot_targets: botTargets,
+      publish_bot_buttons: publishBotButtons.value,
+      publish_bot_protect_content: publishBotProtectContent.value,
+      publish_bot_pin_after_send: publishBotPinAfterSend.value,
+      publish_bot_auto_delete_after_mins: Math.max(
+        0,
+        Math.min(1440, Math.floor(Number(publishBotAutoDeleteMins.value) || 0)),
+      ),
     })
     const bf = Math.max(0, Math.min(30, Math.floor(Number(backfillCount.value) || 0)))
     toast(
@@ -868,6 +1154,122 @@ async function del(id: string) {
         </div>
       </div>
 
+      <!-- 托管 Bot 官方通道协同发布（MTProto 无痕读源 + Managed Bot 官方频道发帖带 CTA 按钮） -->
+      <div class="space-y-3 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/60 p-3.5 text-xs">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2 font-semibold text-[var(--ink)]">
+            <Bot class="h-4 w-4 text-[var(--accent)]" />
+            <span>托管 Bot 官方通道协同发布（可选 · 支持贴底 CTA 内联按钮与防转发保护）</span>
+          </div>
+          <span v-if="publishBotId" class="badge badge-blue !py-0 !text-[10.5px]">
+            已启用双引擎搬运（可留空个人号目标）
+          </span>
+        </div>
+        <div class="grid gap-3 md:grid-cols-12">
+          <div class="md:col-span-5">
+            <label class="mb-1 block text-[11.5px] font-medium text-[var(--ink-secondary)]">
+              选择用于发帖的托管 Bot（需先设为目标频道管理员）
+            </label>
+            <AppSelect v-model="publishBotId" :options="publishBotOptions" size="sm" />
+          </div>
+          <div v-if="publishBotId" class="md:col-span-7">
+            <label class="mb-1 block text-[11.5px] font-medium text-[var(--ink-secondary)]">
+              Bot 发布目标频道 / 群组（每行一个 <code class="mono">@channel</code>、<code class="mono">-100...</code> 或话题群 <code class="mono">-100...#话题ID</code>）
+            </label>
+            <textarea
+              v-model="publishBotTargetsText"
+              rows="2"
+              class="textarea mono !bg-[var(--surface)] text-xs"
+              placeholder="@my_official_channel&#10;-1001987654321&#10;-1001987654321#42"
+            ></textarea>
+            <div v-if="loadingBotGroups" class="mt-1 text-[11px] text-[var(--muted)]">
+              正在读取该 Bot 已收录的群组/频道…
+            </div>
+            <div v-else-if="selectedBotGroups.length > 0" class="mt-1.5 flex flex-wrap items-center gap-1">
+              <span class="text-[11px] text-[var(--muted)]">快速点选已收录目标：</span>
+              <button
+                v-for="g in selectedBotGroups.slice(0, 10)"
+                :key="g.chat_id"
+                type="button"
+                class="badge badge-gray cursor-pointer hover:border-[var(--accent)] !py-0.5 !text-[10.5px]"
+                @click="appendBotTargetLine(g.username ? `@${g.username}` : String(g.chat_id))"
+              >
+                + {{ g.title || g.chat_id }}
+              </button>
+            </div>
+          </div>
+        </div>
+        <div v-if="publishBotId" class="space-y-2 border-t border-[var(--line-subtle)] pt-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-3 text-[11.5px] text-[var(--ink-secondary)]">
+              <label class="inline-flex cursor-pointer items-center gap-1.5">
+                <input v-model="publishBotProtectContent" type="checkbox" class="rounded" />
+                <span>防转发/保存（<code class="mono">protect_content</code>）</span>
+              </label>
+              <label class="inline-flex cursor-pointer items-center gap-1.5">
+                <input v-model="publishBotPinAfterSend" type="checkbox" class="rounded" />
+                <span>发后静默置顶（<code class="mono">pinChatMessage</code>）</span>
+              </label>
+              <label class="inline-flex items-center gap-1.5" title="搬运帖发出后持久化定时自动撤回（0 = 不删，1–1440 分钟，相册整组清理）">
+                <span class="text-[var(--muted)]">发后自毁(分):</span>
+                <input
+                  v-model.number="publishBotAutoDeleteMins"
+                  type="number"
+                  min="0"
+                  max="1440"
+                  class="input !w-20 !py-0.5 text-center tabular-nums text-xs"
+                  placeholder="0"
+                />
+              </label>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <button type="button" class="btn btn-xs" @click="fillSampleRelayBotButtons">
+                填入双按钮模板
+              </button>
+              <button type="button" class="btn btn-xs" @click="addRelayBotButtonRow">
+                <Plus class="h-3 w-3" />
+                添加 CTA 按钮行
+              </button>
+            </div>
+          </div>
+          <div v-if="publishBotButtons.length > 0" class="space-y-1.5">
+            <div
+              v-for="(row, rIdx) in publishBotButtons"
+              :key="rIdx"
+              class="space-y-1 rounded border border-[var(--line-subtle)] bg-[var(--surface)] p-2"
+            >
+              <div class="flex items-center justify-between text-[10.5px] text-[var(--muted)]">
+                <span>第 {{ rIdx + 1 }} 行贴底按钮</span>
+                <div class="flex items-center gap-2">
+                  <button
+                    type="button"
+                    class="text-[var(--accent)] hover:underline"
+                    @click="row.length < 4 && row.push({ text: '', url: '', callback_data: '' })"
+                  >
+                    + 同行加按钮
+                  </button>
+                  <button
+                    type="button"
+                    class="text-rose-500 hover:underline"
+                    @click="publishBotButtons.splice(rIdx, 1)"
+                  >
+                    删整行
+                  </button>
+                </div>
+              </div>
+              <div v-for="(btn, bIdx) in row" :key="bIdx" class="grid grid-cols-12 gap-1.5">
+                <input v-model="btn.text" class="input col-span-4 !py-0.5 text-[11.5px]" placeholder="按钮文字（如：🚀 立即体验）" />
+                <input v-model="btn.url" class="input mono col-span-5 !py-0.5 text-[11.5px]" placeholder="https:// 跳转链接（推荐）" />
+                <input v-model="btn.callback_data" class="input mono col-span-2 !py-0.5 text-[11.5px]" placeholder="回调ID" />
+                <button type="button" class="btn btn-ghost btn-xs col-span-1 text-rose-500" @click="row.splice(bIdx, 1)">
+                  <X class="h-3 w-3" />
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <!-- 自转发死循环冲突告警 -->
       <div
         v-if="selfRelayOverlaps.length > 0"
@@ -952,6 +1354,60 @@ async function del(id: string) {
           <span v-if="targets.length > 12" class="text-[11px] text-[var(--muted)]">
             …共 {{ targets.length }} 个
           </span>
+          <button
+            type="button"
+            class="ml-auto text-[11.5px] font-medium text-[var(--accent)] hover:underline"
+            @click="showRelayTopicEditor = !showRelayTopicEditor"
+          >
+            {{ showRelayTopicEditor ? '收起子话题配置' : 'Forum 子话题配置' }}
+          </button>
+        </div>
+        <div
+          v-if="showRelayTopicEditor && targets.length > 0"
+          class="grid max-h-48 grid-cols-1 gap-1.5 overflow-y-auto border-t border-[var(--line-subtle)] pt-2 sm:grid-cols-2"
+        >
+          <div
+            v-for="(t, idx) in targets"
+            :key="`rt-${t.account_id}-${t.group_id}-${idx}`"
+            class="flex flex-wrap items-center justify-between gap-1.5 rounded bg-[var(--surface)] px-2.5 py-1.5"
+          >
+            <span class="min-w-0 flex-1 truncate text-[var(--ink)]">
+              {{ t.account_label }} → {{ t.group_title || t.group_id }}
+            </span>
+            <div class="flex shrink-0 items-center gap-1.5">
+              <AppSelect
+                v-if="relayTopicsCache[relayTopicKey(t)]?.is_forum && relayTopicsCache[relayTopicKey(t)].topics.length > 0"
+                :model-value="t.topic_id && Number(t.topic_id) > 0 ? String(Math.floor(Number(t.topic_id))) : ''"
+                :options="relayTopicOptionsFor(t)"
+                size="xs"
+                fit
+                :menu-min-width="180"
+                @update:model-value="(val) => { t.topic_id = val ? Number(val) : null }"
+              />
+              <span
+                v-else-if="relayTopicsCache[relayTopicKey(t)] && !relayTopicsCache[relayTopicKey(t)].is_forum"
+                class="text-[10.5px] text-[var(--muted)]"
+              >
+                普通群
+              </span>
+              <input
+                v-else
+                v-model.number="t.topic_id"
+                type="number"
+                min="1"
+                class="input tabular-nums !w-20 !py-0.5 !text-xs"
+                placeholder="话题ID"
+              />
+              <button
+                type="button"
+                class="btn btn-xs !px-2 !py-0.5 !text-[10.5px]"
+                :disabled="loadingRelayTopicKey === relayTopicKey(t)"
+                @click="fetchRelayTopicsForTarget(t)"
+              >
+                {{ loadingRelayTopicKey === relayTopicKey(t) ? '读取中…' : '读取话题' }}
+              </button>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -1004,13 +1460,13 @@ async function del(id: string) {
         </div>
         <div class="flex flex-col">
           <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
-            顺序文本替换（旧词 => 新词，每行一条）
+            顺序文本替换（<code>旧词 => 新词</code>，正则请加 <code>regex:</code> 前缀）
           </label>
           <textarea
             v-model="replacementsText"
             rows="3"
             class="textarea mono mt-auto text-xs"
-            placeholder="@old_channel => @my_brand&#10;旧水印 => 自有品牌"
+            placeholder="@old_channel => @my_brand&#10;regex:来源[:：]\s*\S+ => "
           ></textarea>
         </div>
       </div>
@@ -1034,6 +1490,13 @@ async function del(id: string) {
             <input v-model="skipMediaOnly" type="checkbox" />
             <span>跳过纯媒体无文案帖</span>
           </label>
+          <label
+            class="flex cursor-pointer items-center gap-1.5 text-[var(--ink-secondary)]"
+            title="仅搬运包含图片、视频或文档附件的帖子，跳过纯文字水贴"
+          >
+            <input v-model="requireMedia" type="checkbox" />
+            <span>仅搬运含媒体帖</span>
+          </label>
           <label class="flex cursor-pointer items-center gap-1.5 text-[var(--ink-secondary)]">
             <input v-model="noWebpage" type="checkbox" />
             <span>关闭网页卡片预览</span>
@@ -1049,41 +1512,81 @@ async function del(id: string) {
           </label>
         </div>
 
-        <div :class="aiRewrite ? 'grid grid-cols-1 gap-3 md:grid-cols-2' : ''">
+        <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
+          <div>
+            <label class="mb-1 block text-[11.5px] font-medium text-[var(--ink-secondary)]">
+              顶部统一前缀（选填，支持 Spintax 与 <code v-pre>{{group_title}}</code>）
+            </label>
+            <input
+              v-model="prependHeader"
+              maxlength="500"
+              class="input !bg-[var(--surface)] text-xs"
+              placeholder="例如：🔥 【快讯】来源：{{group_title}}"
+            />
+          </div>
           <div>
             <label class="mb-1 block text-[11.5px] font-medium text-[var(--ink-secondary)]">
               底部追加自有品牌/引流尾部（选填，支持 Spintax 与 <code v-pre>{{group_title}}</code>）
             </label>
             <input
               v-model="appendFooter"
+              maxlength="1000"
               class="input !bg-[var(--surface)] text-xs"
               placeholder="例如：👇 商务合作请联系 @my_support"
             />
           </div>
-          <div v-if="aiRewrite">
-            <label class="mb-1 block text-[11.5px] font-medium text-[var(--accent)]">
-              AI 洗稿 / 翻译指令（留空按默认频道编辑风格改写）
-            </label>
-            <input
-              v-model="aiPrompt"
-              class="input !bg-[var(--surface)] text-xs"
-              placeholder="例如：将英文快讯精准翻译为简练中文财经播报，保留所有数字和币种符号"
-            />
-          </div>
         </div>
 
-        <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line-subtle)]/70 pt-2.5">
-          <span class="text-[11.5px] text-[var(--muted)]">
-            7×24 热备替补标签池（读取号或跨号发布号失效时自动拉起健康号无缝接管）
-          </span>
-          <AppSelect
-            v-model="standbyTag"
-            :options="standbyTagOptions"
-            size="xs"
-            fit
-            align="right"
-            :menu-min-width="190"
+        <div v-if="aiRewrite">
+          <label class="mb-1 block text-[11.5px] font-medium text-[var(--accent)]">
+            AI 洗稿 / 翻译指令（留空按默认频道编辑风格改写）
+          </label>
+          <input
+            v-model="aiPrompt"
+            class="input !bg-[var(--surface)] text-xs"
+            placeholder="例如：将英文快讯精准翻译为简练中文财经播报，保留所有数字和币种符号"
           />
+        </div>
+
+        <div class="grid grid-cols-1 gap-3 border-t border-[var(--line-subtle)]/70 pt-2.5 md:grid-cols-3">
+          <div>
+            <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">
+              跨源内容指纹去重（多源快讯防重复搬运）
+            </label>
+            <AppSelect
+              v-model="dedupWindowMins"
+              :options="DEDUP_WINDOW_OPTIONS"
+              size="xs"
+              surface="card"
+            />
+          </div>
+          <div>
+            <label
+              class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]"
+              title="清洗替换后正文少于该字符数则自动跳过（0 表示不限）"
+            >
+              最短正文字数门槛（0 = 不限）
+            </label>
+            <input
+              v-model.number="minTextLen"
+              type="number"
+              min="0"
+              max="2000"
+              class="input !bg-[var(--surface)] !py-1 tabular-nums text-xs"
+              placeholder="0"
+            />
+          </div>
+          <div>
+            <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">
+              7×24 异常掉线热备替补标签池
+            </label>
+            <AppSelect
+              v-model="standbyTag"
+              :options="standbyTagOptions"
+              size="xs"
+              surface="card"
+            />
+          </div>
         </div>
       </div>
 
@@ -1182,7 +1685,18 @@ async function del(id: string) {
               </td>
             </tr>
             <tr v-for="t in relayTasks" :key="t.id">
-              <td class="font-medium text-[var(--ink)]">{{ t.name }}</td>
+              <td class="font-medium text-[var(--ink)]">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span>{{ t.name }}</span>
+                  <span
+                    v-if="(t.config as any)?.publish_bot_id"
+                    class="badge badge-blue !py-0 !text-[10px]"
+                    title="由托管 Bot 官方通道协同发布（支持贴底 CTA 按钮与防转发保护）"
+                  >
+                    Bot协同
+                  </span>
+                </div>
+              </td>
               <td><span class="badge" :class="statusBadgeClass(t.status)">{{ t.status }}</span></td>
               <td class="tabular-nums text-xs">
                 <span class="font-semibold text-emerald-700 dark:text-emerald-400">{{ t.succeeded }}</span> /

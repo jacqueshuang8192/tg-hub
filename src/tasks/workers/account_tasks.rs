@@ -852,6 +852,12 @@ pub(crate) async fn run_security_harden(
         && !cfg.restrict_group_invite
         && !cfg.hide_last_seen
         && !cfg.hide_forwards
+        && !cfg.archive_stranger_dms
+        && !cfg.hide_read_marks
+        && cfg.default_ttl_days.is_none()
+        && cfg.account_ttl_days.is_none()
+        && !cfg.enable_sensitive_content
+        && !cfg.disable_contact_signup_notify
         && !cfg.kick_other_devices
         && !cfg.set_twofa
     {
@@ -963,6 +969,12 @@ pub(crate) async fn run_security_harden(
                 || cfg_arc.restrict_group_invite
                 || cfg_arc.hide_last_seen
                 || cfg_arc.hide_forwards
+                || cfg_arc.archive_stranger_dms
+                || cfg_arc.hide_read_marks
+                || cfg_arc.default_ttl_days.is_some()
+                || cfg_arc.account_ttl_days.is_some()
+                || cfg_arc.enable_sensitive_content
+                || cfg_arc.disable_contact_signup_notify
             {
                 let priv_opt = tokio::select! {
                     biased;
@@ -978,6 +990,12 @@ pub(crate) async fn run_security_harden(
                         cfg_arc.restrict_group_invite,
                         cfg_arc.hide_last_seen,
                         cfg_arc.hide_forwards,
+                        cfg_arc.archive_stranger_dms,
+                        cfg_arc.hide_read_marks,
+                        cfg_arc.default_ttl_days,
+                        cfg_arc.account_ttl_days,
+                        cfg_arc.enable_sensitive_content,
+                        cfg_arc.disable_contact_signup_notify,
                     ) => Some(r),
                 };
                 if let Some(priv_res) = priv_opt {

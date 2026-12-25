@@ -69,6 +69,20 @@ watch(activeTab, (tab) => {
   if (tab !== 'rules') {
     rulesMenuOpen.value = false
     showGroupPicker.value = false
+  } else {
+    api
+      .listKb()
+      .then((entries) => {
+        if (isUnmounted) return
+        enabledKbCount.value = entries.filter((k) => k.enabled).length
+        const cats = new Set<string>()
+        for (const k of entries) {
+          const c = (k.category || '').trim()
+          if (c) cats.add(c)
+        }
+        kbAvailableCategories.value = Array.from(cats).sort()
+      })
+      .catch(() => {})
   }
 })
 
@@ -93,11 +107,41 @@ const ruleAiPrompt = ref('')
 const ruleAutoLeadTag = ref('')
 const ruleAutoLeadStatus = ref<'' | 'contacted' | 'replied' | 'converted'>('')
 const ruleAutoAssignTo = ref('')
+const ruleScene = ref<'all' | 'dm' | 'group'>('all')
+const ruleAccountTags = ref<string[]>([])
+const ruleKbCategories = ref<string[]>([])
 const ruleEnabled = ref(true)
 const inboxAgents = ref<InboxAgentInfo[]>([])
+const kbAvailableCategories = ref<string[]>([])
 const uploadingImg = ref(false)
 const uploadingMedia = ref(false)
 const savingRule = ref(false)
+
+const knownAccountTags = computed(() => {
+  if (store.role !== 'admin' && store.allowedTags.length > 0) {
+    return [...store.allowedTags].sort()
+  }
+  const set = new Set<string>()
+  for (const a of store.accounts) {
+    for (const t of a.tags || []) {
+      const clean = t.trim()
+      if (clean) set.add(clean)
+    }
+  }
+  return Array.from(set).sort()
+})
+
+function toggleRuleAccountTag(tag: string) {
+  const idx = ruleAccountTags.value.findIndex((t) => t.toLowerCase() === tag.toLowerCase())
+  if (idx >= 0) ruleAccountTags.value = ruleAccountTags.value.filter((_, i) => i !== idx)
+  else ruleAccountTags.value = [...ruleAccountTags.value, tag]
+}
+
+function toggleRuleKbCategory(cat: string) {
+  const idx = ruleKbCategories.value.findIndex((c) => c.toLowerCase() === cat.toLowerCase())
+  if (idx >= 0) ruleKbCategories.value = ruleKbCategories.value.filter((_, i) => i !== idx)
+  else ruleKbCategories.value = [...ruleKbCategories.value, cat]
+}
 
 /** 自动回复正文 UTF-16 实时计长：附带配图/文件时 Telegram 配文上限 1024，纯文本上限 4096。 */
 const ruleHasAttachment = computed(() => Boolean(ruleImagePath.value || ruleFilePath.value))
@@ -216,7 +260,9 @@ const sortedAutoReplyRules = computed(() => {
       r.reply_text.toLowerCase().includes(q) ||
       (r.ai_prompt || '').toLowerCase().includes(q) ||
       r.keywords.some((k) => k.toLowerCase().includes(q)) ||
-      (r.auto_lead_tag || '').toLowerCase().includes(q)
+      (r.auto_lead_tag || '').toLowerCase().includes(q) ||
+      (r.account_tags || []).some((t) => t.toLowerCase().includes(q)) ||
+      (r.kb_categories || []).some((c) => c.toLowerCase().includes(q))
     )
   })
   if (ruleSortMode.value === 'hits') {
@@ -368,6 +414,9 @@ function exportRulesJson() {
     auto_lead_tag: r.auto_lead_tag || '',
     auto_lead_status: r.auto_lead_status || '',
     auto_assign_to: r.auto_assign_to || '',
+    scene: r.scene || 'all',
+    account_tags: Array.isArray(r.account_tags) ? r.account_tags : [],
+    kb_categories: Array.isArray(r.kb_categories) ? r.kb_categories : [],
   }))
   const blob = new Blob([JSON.stringify(payload, null, 2) + '\n'], {
     type: 'application/json;charset=utf-8',
@@ -481,6 +530,14 @@ async function onImportRulesJson(e: Event) {
           auto_lead_tag: String(row?.auto_lead_tag ?? '').trim(),
           auto_lead_status: String(row?.auto_lead_status ?? '').trim(),
           auto_assign_to: autoAssign,
+          scene:
+            row?.scene === 'dm' || row?.scene === 'group' ? row.scene : 'all',
+          account_tags: Array.isArray(row?.account_tags)
+            ? row.account_tags.map((s: unknown) => String(s ?? '').trim()).filter(Boolean)
+            : [],
+          kb_categories: Array.isArray(row?.kb_categories)
+            ? row.kb_categories.map((s: unknown) => String(s ?? '').trim()).filter(Boolean)
+            : [],
         })
         imported++
       } catch (rowErr: any) {
@@ -535,12 +592,14 @@ async function resetRuleHitStats(rule?: AutoReplyRule) {
 // 规则在线命中试测器状态
 const ruleTestText = ref('')
 const ruleTestScene = ref<'dm' | 'group'>('dm')
+const ruleTestAccountTag = ref('')
 const ruleTesting = ref(false)
 const ruleTestResult = ref<{
   matched: boolean
   scene: 'dm' | 'group'
   checked_rules: number
   skipped_any_in_group: boolean
+  skipped_by_scope?: number
   rule: AutoReplyRule | null
   matched_keyword: string
   rendered_preview: string
@@ -557,6 +616,7 @@ async function runRuleTest() {
       text: ruleTestText.value.trim(),
       scene: ruleTestScene.value,
       rule_ids: Array.from(selectedRuleIds.value),
+      account_tags: ruleTestAccountTag.value ? [ruleTestAccountTag.value] : [],
     })
     if (!isUnmounted && reqSeq === ruleTestSeq) {
       ruleTestResult.value = res
@@ -572,7 +632,7 @@ async function runRuleTest() {
   }
 }
 
-watch([ruleTestScene, () => Array.from(selectedRuleIds.value).sort().join(',')], () => {
+watch([ruleTestScene, ruleTestAccountTag, () => Array.from(selectedRuleIds.value).sort().join(',')], () => {
   ruleTestSeq += 1
   ruleTesting.value = false
   ruleTestResult.value = null
@@ -581,6 +641,24 @@ watch([ruleTestScene, () => Array.from(selectedRuleIds.value).sort().join(',')],
 // 启动自动回复监听任务表单
 const taskName = ref('')
 const selectedAccountIds = ref<Set<string>>(new Set())
+
+function consumePreselectedAutoReplyAccounts() {
+  const handoff = store.preselectedAccounts
+  if (!handoff || handoff.target !== 'auto_reply') return
+  store.preselectedAccounts = null
+  const valid = new Set(store.accounts.map((a) => a.id))
+  const picked = handoff.ids.filter((id) => valid.has(id))
+  if (picked.length > 0) {
+    selectedAccountIds.value = new Set(picked)
+    activeTab.value = 'rules'
+    toast(`已从账号管理带入 ${picked.length} 个监听账号`, 'success')
+  }
+}
+consumePreselectedAutoReplyAccounts()
+watch(
+  () => store.preselectedAccounts,
+  () => consumePreselectedAutoReplyAccounts(),
+)
 const selectedRuleIds = ref<Set<string>>(new Set())
 const pollInterval = ref(10)
 const replyDelayMin = ref(2)
@@ -683,6 +761,12 @@ onMounted(() => {
     .then((entries) => {
       if (isUnmounted) return
       enabledKbCount.value = entries.filter((k) => k.enabled).length
+      const cats = new Set<string>()
+      for (const k of entries) {
+        const c = (k.category || '').trim()
+        if (c) cats.add(c)
+      }
+      kbAvailableCategories.value = Array.from(cats).sort()
     })
     .catch(() => {})
   api
@@ -724,6 +808,9 @@ function resetRuleForm(force = false) {
   ruleAutoLeadTag.value = ''
   ruleAutoLeadStatus.value = ''
   ruleAutoAssignTo.value = ''
+  ruleScene.value = 'all'
+  ruleAccountTags.value = []
+  ruleKbCategories.value = []
   ruleEnabled.value = true
 }
 
@@ -764,6 +851,9 @@ function loadRuleForEdit(r: AutoReplyRule) {
     )
     ruleAutoAssignTo.value = matchedAgent ? matchedAgent.username : rawAssign
   }
+  ruleScene.value = r.scene === 'dm' || r.scene === 'group' ? r.scene : 'all'
+  ruleAccountTags.value = Array.isArray(r.account_tags) ? [...r.account_tags] : []
+  ruleKbCategories.value = Array.isArray(r.kb_categories) ? [...r.kb_categories] : []
   ruleEnabled.value = r.enabled
   window.scrollTo({ top: 0, behavior: 'smooth' })
 }
@@ -907,6 +997,9 @@ async function submitRule() {
   if (!Number.isFinite(parsedCooldown) || parsedCooldown < 0 || parsedCooldown > 10080) {
     return toast('冷却时间需在 0–10080 分钟之间', 'error')
   }
+  if (ruleScene.value === 'group' && ruleMatchMode.value === 'any') {
+    return toast('「仅群答疑」场景不支持任意兜底欢迎语模式，请改用包含或正则关键词模式', 'error')
+  }
   const effectiveCooldown = Math.floor(parsedCooldown)
   const wasEditing = Boolean(editingId.value)
   savingRule.value = true
@@ -931,6 +1024,9 @@ async function submitRule() {
       auto_lead_tag: ruleAutoLeadTag.value.trim(),
       auto_lead_status: ruleAutoLeadStatus.value,
       auto_assign_to: ruleAutoAssignTo.value,
+      scene: ruleScene.value,
+      account_tags: ruleAccountTags.value,
+      kb_categories: ruleKbCategories.value,
     })
     toast(wasEditing ? '自动回复规则已更新（运行中任务自动热加载）' : '自动回复规则已创建', 'success')
     resetRuleForm(true)
@@ -1220,6 +1316,56 @@ function crmStatusLabel(st?: string): string {
             </div>
           </div>
 
+          <!-- 多品牌/多语种隔离：生效场景 + 账号标签范围 -->
+          <div class="grid grid-cols-1 gap-3 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/55 p-3 sm:grid-cols-12">
+            <div class="sm:col-span-4">
+              <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">生效场景</label>
+              <AppSelect
+                v-model="ruleScene"
+                size="sm"
+                :options="[
+                  { value: 'all', label: '全部（私聊 + 群答疑）' },
+                  { value: 'dm', label: '仅私聊（DM）' },
+                  { value: 'group', label: '仅群聊答疑' },
+                ]"
+              />
+            </div>
+            <div class="sm:col-span-8">
+              <div class="mb-1 flex items-center justify-between gap-2">
+                <label class="block text-[11px] font-medium text-[var(--ink-secondary)]">
+                  限定账号分组标签（留空=全号生效，勾选实现多品牌/多语种隔离）
+                </label>
+                <button
+                  v-if="ruleAccountTags.length > 0"
+                  type="button"
+                  class="text-[11px] text-[var(--muted)] hover:text-[var(--ink)]"
+                  @click="ruleAccountTags = []"
+                >
+                  清空（恢复全号）
+                </button>
+              </div>
+              <div v-if="knownAccountTags.length > 0" class="flex flex-wrap gap-1.5">
+                <button
+                  v-for="tg in knownAccountTags"
+                  :key="tg"
+                  type="button"
+                  class="rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition"
+                  :class="
+                    ruleAccountTags.some((x) => x.toLowerCase() === tg.toLowerCase())
+                      ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                      : 'border-[var(--line-subtle)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)]'
+                  "
+                  @click="toggleRuleAccountTag(tg)"
+                >
+                  #{{ tg }}
+                </button>
+              </div>
+              <p v-else class="text-[11px] text-[var(--muted)]">
+                暂无账号分组标签，可先在「账号管理」为不同业务线打标后在此限定生效范围。
+              </p>
+            </div>
+          </div>
+
           <div class="grid grid-cols-1 gap-3" :class="ruleMatchMode !== 'any' ? 'sm:grid-cols-2' : ''">
             <div v-if="ruleMatchMode !== 'any'">
               <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
@@ -1256,17 +1402,50 @@ function crmStatusLabel(st?: string): string {
                 自动检索「AI 企业知识库」中匹配 FAQ 注入上下文；超时/故障自动降级为下方静态话术
               </span>
             </div>
-            <div v-if="ruleAiEnabled">
-              <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">
-                AI 角色设定与业务知识库提示词（System Prompt，留空使用默认专业客服人设）
-              </label>
-              <textarea
-                v-model="ruleAiPrompt"
-                rows="3"
-                maxlength="4000"
-                class="textarea text-xs"
-                placeholder="例如：你是 XX 品牌海外客服专员，语气友好简短（不超过 2 句话），使用客户相同的语言回复。套餐：基础版 29U/月，专业版 79U/月；如需人工开通请引导客户留下邮箱。"
-              ></textarea>
+            <div v-if="ruleAiEnabled" class="space-y-2.5">
+              <div>
+                <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">
+                  AI 角色设定与业务知识库提示词（System Prompt，留空使用默认专业客服人设）
+                </label>
+                <textarea
+                  v-model="ruleAiPrompt"
+                  rows="3"
+                  maxlength="4000"
+                  class="textarea text-xs"
+                  placeholder="例如：你是 XX 品牌海外客服专员，语气友好简短（不超过 2 句话），使用客户相同的语言回复。套餐：基础版 29U/月，专业版 79U/月；如需人工开通请引导客户留下邮箱。"
+                ></textarea>
+              </div>
+              <div v-if="kbAvailableCategories.length > 0">
+                <div class="mb-1 flex items-center justify-between gap-2">
+                  <label class="block text-[11px] font-medium text-[var(--ink-secondary)]">
+                    限定检索的 AI 知识库分类（留空=检索全部启用分类，多产品线可防串库报价）
+                  </label>
+                  <button
+                    v-if="ruleKbCategories.length > 0"
+                    type="button"
+                    class="text-[11px] text-[var(--muted)] hover:text-[var(--ink)]"
+                    @click="ruleKbCategories = []"
+                  >
+                    清空（全库检索）
+                  </button>
+                </div>
+                <div class="flex flex-wrap gap-1.5">
+                  <button
+                    v-for="cat in kbAvailableCategories"
+                    :key="cat"
+                    type="button"
+                    class="rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition"
+                    :class="
+                      ruleKbCategories.some((x) => x.toLowerCase() === cat.toLowerCase())
+                        ? 'border-violet-500/60 bg-violet-500/15 text-violet-700 dark:text-violet-300'
+                        : 'border-[var(--line-subtle)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)]'
+                    "
+                    @click="toggleRuleKbCategory(cat)"
+                  >
+                    {{ cat }}
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -1632,6 +1811,16 @@ function crmStatusLabel(st?: string): string {
                   群聊答疑模拟
                 </button>
               </div>
+              <AppSelect
+                v-if="knownAccountTags.length > 0"
+                v-model="ruleTestAccountTag"
+                size="xs"
+                fit
+                :options="[
+                  { value: '', label: '全部账号标签' },
+                  ...knownAccountTags.map((t) => ({ value: t, label: `#${t}` })),
+                ]"
+              />
               <input
                 v-model="ruleTestText"
                 maxlength="8192"
@@ -1681,6 +1870,10 @@ function crmStatusLabel(st?: string): string {
                 未命中任何启用规则（已检查 {{ ruleTestResult.checked_rules }} 条{{
                   ruleTestResult.skipped_any_in_group
                     ? '；群聊模式已自动跳过兜底欢迎语规则防刷屏'
+                    : ''
+                }}{{
+                  ruleTestResult.skipped_by_scope
+                    ? `；另有 ${ruleTestResult.skipped_by_scope} 条因场景或账号分组标签范围跳过`
                     : ''
                 }}）。
               </div>
@@ -1784,8 +1977,25 @@ function crmStatusLabel(st?: string): string {
                   <span class="badge badge-gray mono">P{{ r.priority }}</span>
                   <span class="font-semibold text-[var(--ink)]">{{ r.name }}</span>
                   <span class="badge badge-blue">{{ matchModeLabel(r.match_mode) }}</span>
+                  <span v-if="r.scene === 'dm'" class="badge badge-gray">仅私聊</span>
+                  <span v-else-if="r.scene === 'group'" class="badge badge-amber">仅群答疑</span>
+                  <span
+                    v-for="tg in r.account_tags || []"
+                    :key="`at-${tg}`"
+                    class="badge badge-blue"
+                    title="仅对携带该分组标签的监听账号生效"
+                  >
+                    #{{ tg }}
+                  </span>
                   <span v-if="r.ai_enabled" class="badge bg-violet-100 text-violet-700 dark:bg-violet-950/60 dark:text-violet-300">
                     <Sparkles class="mr-0.5 inline h-3 w-3" />AI 智能
+                  </span>
+                  <span
+                    v-if="r.ai_enabled && (r.kb_categories || []).length > 0"
+                    class="badge bg-violet-50 text-violet-700 dark:bg-violet-950/40 dark:text-violet-300"
+                    :title="`AI 仅检索知识库分类：${(r.kb_categories || []).join('、')}`"
+                  >
+                    库:{{ (r.kb_categories || []).slice(0, 2).join('/') }}{{ (r.kb_categories || []).length > 2 ? `+${(r.kb_categories || []).length - 2}` : '' }}
                   </span>
                   <span v-if="r.parse_mode && r.parse_mode !== 'plain'" class="badge badge-gray uppercase">
                     {{ r.parse_mode }}

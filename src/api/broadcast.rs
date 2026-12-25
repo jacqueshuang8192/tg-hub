@@ -13,8 +13,8 @@ use crate::models::{BroadcastContent, BroadcastTarget, TaskKind};
 use crate::tasks::workers::BroadcastTaskConfig;
 use crate::telegram::broadcast_ops::{
     apply_message_options, build_formatted_message, forward_message_with_options,
-    preload_content_images, resolve_forward_source, send_document_with_cache,
-    send_photo_with_cache,
+    preload_content_images, resolve_forward_source, send_document_with_cache_opts,
+    send_photo_album_with_cache, send_photo_with_cache_opts, send_poll_message,
 };
 use crate::telegram::group_ops::load_dialog_map;
 use crate::telegram::parser::{
@@ -533,30 +533,54 @@ pub async fn test_send_to_saved_messages(
                     .map_err(|e| AppError::bad_request(crate::error::safe_invocation_error(&e)))?;
             }
             "photo" => {
-                let (fname, bytes) = preloaded
-                    .first()
-                    .ok_or_else(|| AppError::bad_request("请先上传至少一张配图"))?;
-                let step = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return Err(AppError::bad_request("服务正在关闭，已中止试投预览")),
-                    r = tokio::time::timeout(
-                        std::time::Duration::from_secs(45),
-                        send_photo_with_cache(
-                            client,
-                            me_peer,
-                            &rendered,
-                            parse_mode,
-                            fname,
-                            bytes,
-                            None,
-                            None,
-                            req.content.no_webpage,
-                            req.content.silent,
-                        ),
-                    ) => r,
-                };
-                step.map_err(|_| AppError::bad_request("试投配图上传超时"))?
-                    .map_err(|e| AppError::bad_request(crate::error::safe_invocation_error(&e)))?;
+                if req.content.send_as_album && preloaded.len() >= 2 {
+                    let empty_cache = std::collections::HashMap::new();
+                    let step = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(AppError::bad_request("服务正在关闭，已中止试投预览")),
+                        r = tokio::time::timeout(
+                            std::time::Duration::from_secs(60),
+                            send_photo_album_with_cache(
+                                client,
+                                me_peer,
+                                &rendered,
+                                parse_mode,
+                                &preloaded,
+                                &empty_cache,
+                                None,
+                                req.content.spoiler,
+                            ),
+                        ) => r,
+                    };
+                    step.map_err(|_| AppError::bad_request("试投相册组上传超时"))?
+                        .map_err(|e| AppError::bad_request(crate::error::safe_invocation_error(&e)))?;
+                } else {
+                    let (fname, bytes) = preloaded
+                        .first()
+                        .ok_or_else(|| AppError::bad_request("请先上传至少一张配图"))?;
+                    let step = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(AppError::bad_request("服务正在关闭，已中止试投预览")),
+                        r = tokio::time::timeout(
+                            std::time::Duration::from_secs(45),
+                            send_photo_with_cache_opts(
+                                client,
+                                me_peer,
+                                &rendered,
+                                parse_mode,
+                                fname,
+                                bytes,
+                                None,
+                                None,
+                                req.content.no_webpage,
+                                req.content.silent,
+                                req.content.spoiler,
+                            ),
+                        ) => r,
+                    };
+                    step.map_err(|_| AppError::bad_request("试投配图上传超时"))?
+                        .map_err(|e| AppError::bad_request(crate::error::safe_invocation_error(&e)))?;
+                }
             }
             "document" => {
                 let (fname, bytes) = preloaded
@@ -567,7 +591,7 @@ pub async fn test_send_to_saved_messages(
                     _ = cancel.cancelled() => return Err(AppError::bad_request("服务正在关闭，已中止试投预览")),
                     r = tokio::time::timeout(
                         std::time::Duration::from_secs(60),
-                        send_document_with_cache(
+                        send_document_with_cache_opts(
                             client,
                             me_peer,
                             &rendered,
@@ -578,6 +602,7 @@ pub async fn test_send_to_saved_messages(
                             None,
                             req.content.no_webpage,
                             req.content.silent,
+                            req.content.spoiler,
                         ),
                     ) => r,
                 };
@@ -614,6 +639,41 @@ pub async fn test_send_to_saved_messages(
                     ) => r,
                 };
                 step.map_err(|_| AppError::bad_request("试投转发超时"))?
+                    .map_err(|e| AppError::bad_request(crate::error::safe_invocation_error(&e)))?;
+            }
+            "poll" => {
+                let poll = req
+                    .content
+                    .poll
+                    .as_ref()
+                    .ok_or_else(|| AppError::bad_request("缺少投票配置"))?;
+                let q = render_message_template_for_mode(&poll.question, &ctx, "plain");
+                let opts: Vec<String> = poll
+                    .options
+                    .iter()
+                    .map(|o| render_message_template_for_mode(o, &ctx, "plain").trim().to_string())
+                    .filter(|o| !o.is_empty())
+                    .take(10)
+                    .collect();
+                let step = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(AppError::bad_request("服务正在关闭，已中止试投预览")),
+                    r = tokio::time::timeout(
+                        std::time::Duration::from_secs(20),
+                        send_poll_message(
+                            client,
+                            me_peer,
+                            poll,
+                            &q,
+                            &opts,
+                            true,
+                            None,
+                            req.content.silent,
+                            None,
+                        ),
+                    ) => r,
+                };
+                step.map_err(|_| AppError::bad_request("试投投票预览超时"))?
                     .map_err(|e| AppError::bad_request(crate::error::safe_invocation_error(&e)))?;
             }
             _ => return Err(AppError::bad_request("不支持的消息内容类型")),

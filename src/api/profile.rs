@@ -364,3 +364,86 @@ pub async fn apply_profile(
     );
     Ok(Json(task))
 }
+
+#[derive(Debug, Deserialize)]
+pub struct GenerateAiPersonasReq {
+    #[serde(default)]
+    pub style: String,
+    #[serde(default)]
+    pub language: String,
+    #[serde(default)]
+    pub count: Option<usize>,
+    #[serde(default)]
+    pub instruction: String,
+}
+
+/// 批量生成拟真账号人设池（姓名行 + <=70 字符简介行），可直接一键填充至「批量改资料」。
+pub async fn generate_ai_personas_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<GenerateAiPersonasReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let count = req.count.unwrap_or(10);
+    if !(1..=30).contains(&count) {
+        return Err(AppError::bad_request("单次生成人设数量需在 1 ~ 30 之间"));
+    }
+    if req.style.chars().count() > 80 {
+        return Err(AppError::bad_request("人设风格描述不能超过 80 字符"));
+    }
+    if req.language.chars().count() > 40 {
+        return Err(AppError::bad_request("语言风格不能超过 40 字符"));
+    }
+    if req.instruction.chars().count() > 600 {
+        return Err(AppError::bad_request("补充要求不能超过 600 字符"));
+    }
+    let settings = state.storage.get_settings()?;
+    let personas = crate::notify::generate_ai_personas(
+        &settings,
+        &req.style,
+        &req.language,
+        count,
+        &req.instruction,
+    )
+    .await?;
+    let name_lines: Vec<String> = personas
+        .iter()
+        .map(|p| {
+            if p.last_name.is_empty() {
+                p.first_name.clone()
+            } else {
+                format!("{} | {}", p.first_name, p.last_name)
+            }
+        })
+        .collect();
+    let about_lines: Vec<String> = personas
+        .iter()
+        .map(|p| p.about.clone())
+        .filter(|s| !s.is_empty())
+        .collect();
+    state.tasks.append_audit_log(
+        "-",
+        "AI 生成账号人设池",
+        "成功",
+        &format!(
+            "生成 {} 组拟真人设（风格={}，语言={}）",
+            personas.len(),
+            if req.style.trim().is_empty() {
+                "默认"
+            } else {
+                req.style.trim()
+            },
+            if req.language.trim().is_empty() {
+                "默认"
+            } else {
+                req.language.trim()
+            }
+        ),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "count": personas.len(),
+        "personas": personas,
+        "name_lines": name_lines,
+        "about_lines": about_lines,
+    })))
+}

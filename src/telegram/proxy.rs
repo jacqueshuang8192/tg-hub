@@ -1171,3 +1171,83 @@ fn percent_decode(s: &str) -> String {
     }
     String::from_utf8_lossy(&out).to_string()
 }
+
+// ---------- Proxy Real Exit-IP Probe ----------
+
+/// 将 [`ProxyConfig`] 构造为 `reqwest::Proxy` 可直接使用的上游 URL（SOCKS5 统一使用 `socks5h://` 避免本地 DNS 泄露）。
+pub fn build_reqwest_proxy_url(cfg: &ProxyConfig) -> Result<String, String> {
+    validate_proxy(cfg).map_err(|e| e.to_string())?;
+    let scheme = match cfg.proxy_type {
+        ProxyType::Socks5 => "socks5h",
+        ProxyType::Http => "http",
+    };
+    let host = format_url_host(&cfg.addr);
+    Ok(format!("{scheme}://{host}:{}", cfg.port))
+}
+
+/// 从 `api.ipify.org`（JSON `{"ip":"..."}`）或 `ifconfig.me/ip`（纯文本）响应中安全提取并校验合法 `IpAddr`。
+pub fn parse_exit_ip_response(body: &str) -> Option<String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return None;
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(ip_str) = val.get("ip").and_then(|v| v.as_str()) {
+            let clean = ip_str.trim();
+            if let Ok(parsed) = clean.parse::<IpAddr>() {
+                return Some(parsed.to_string());
+            }
+        }
+    }
+    let first_line = trimmed.lines().next().unwrap_or("").trim();
+    first_line.parse::<IpAddr>().ok().map(|ip| ip.to_string())
+}
+
+/// 经由指定代理主动请求公网出口 IP 探测端点，返回 `(真实公网出口 IP, 耗时毫秒)`，用于排查“不同代理端口背后共用同一真实出口 IP”的连坐风控隐患。
+pub async fn probe_proxy_exit_ip(cfg: &ProxyConfig) -> Result<(String, u64), String> {
+    let proxy_url = build_reqwest_proxy_url(cfg)?;
+    let mut proxy = reqwest::Proxy::all(&proxy_url).map_err(|e| format!("代理 URL 无效: {e}"))?;
+    if !cfg.username.is_empty() || !cfg.password.is_empty() {
+        proxy = proxy.basic_auth(&cfg.username, &cfg.password);
+    }
+    let client = reqwest::Client::builder()
+        .proxy(proxy)
+        .timeout(Duration::from_secs(8))
+        .connect_timeout(Duration::from_secs(6))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("TG-Hub/0.5 ProxyExitProbe")
+        .build()
+        .map_err(|e| format!("初始化探测客户端失败: {e}"))?;
+
+    let endpoints = [
+        "https://api.ipify.org?format=json",
+        "https://ifconfig.me/ip",
+    ];
+    let started = Instant::now();
+    let mut last_err = String::from("未能获取公网出口 IP");
+    for ep in endpoints {
+        match client.get(ep).send().await {
+            Ok(resp) => {
+                if !resp.status().is_success() {
+                    last_err = format!("探测服务返回 HTTP {}", resp.status().as_u16());
+                    continue;
+                }
+                match resp.text().await {
+                    Ok(body) => {
+                        if let Some(ip) = parse_exit_ip_response(&body) {
+                            return Ok((ip, started.elapsed().as_millis() as u64));
+                        }
+                        last_err = "探测服务返回内容不是合法 IP 地址".to_string();
+                    }
+                    Err(e) => {
+                        last_err = format!("读取探测响应失败: {e}");
+                    }
+                }
+            }
+            Err(e) => {
+                last_err = format!("经代理连接公网探测失败: {e}");
+            }
+        }
+    }
+    Err(last_err)
+}

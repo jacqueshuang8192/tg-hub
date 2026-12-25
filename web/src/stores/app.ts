@@ -18,6 +18,7 @@ import {
   type AutoReplyRule,
   type DashboardData,
   type LogEntry,
+  type ManagedBotView,
   type MessageTemplate,
   type PanelUser,
   type ScheduledJob,
@@ -51,7 +52,7 @@ export interface AccountsPresetFilter {
 }
 
 export interface LogsPresetFilter {
-  quickPreset?: 'all' | 'errors' | 'mine' | 'audit'
+  quickPreset?: 'all' | 'errors' | 'mine' | 'audit' | 'bot'
   operator?: string
   phone?: string
   search?: string
@@ -60,7 +61,7 @@ export interface LogsPresetFilter {
 
 export interface GroupDirPresetFilter {
   search?: string
-  scope?: 'all' | 'postable' | 'overlap' | 'groups' | 'channels' | 'low_health'
+  scope?: 'all' | 'postable' | 'overlap' | 'groups' | 'channels' | 'forum' | 'low_health'
   tag?: string
 }
 
@@ -128,6 +129,7 @@ export const store = reactive({
   presets: [] as TargetPreset[],
   schedules: [] as ScheduledJob[],
   autoReplyRules: [] as AutoReplyRule[],
+  managedBots: [] as ManagedBotView[],
   panelUsers: [] as PanelUser[],
   settings: null as AppSettings | null,
   dashboard: null as DashboardData | null,
@@ -155,6 +157,12 @@ export const store = reactive({
   leadScrapeDraftGroups: [] as import('../api/client').BroadcastTarget[],
   /** 由「群组资产库」一键带入「批量加群」的公开群链接文本（用于新号池镜像扩军） */
   joinGroupsDraftLinks: '' as string,
+  /** 由「群组资产库」一键带入「频道搬运」的监听源或发布目标列表 */
+  relayDraftSources: [] as import('../api/client').BroadcastTarget[],
+  relayDraftTargets: [] as import('../api/client').BroadcastTarget[],
+  /** 由「对话与收件箱」一键带入「批量群发（转发源帖）」与「养号 → 帖子氛围组」的帖子链接 */
+  broadcastForwardDraftLink: '' as string,
+  warmupEngageDraftLink: '' as string,
   /** ⌘K 命令面板直达子标签页的一次性跳转指令 */
   joinOpenTab: '' as '' | 'join' | 'invite',
   warmupOpenTab: '' as '' | 'warmup' | 'engage',
@@ -172,6 +180,24 @@ export const store = reactive({
   leadsPresetFilter: null as LeadsPresetFilter | null,
   /** 由「运营驾驶舱」自动回复命中榜钻取到「自动回复规则」的一次性搜索关键词 */
   autoReplyPresetSearch: '' as string,
+  /** 由「任务详情弹窗」点击「载入表单编辑重发」的一次性任务参数载体 */
+  taskEditLoad: null as {
+    kind: import('../api/client').TaskKind
+    name: string
+    config: Record<string, any>
+  } | null,
+  /** 由「账号管理」勾选批量账号一键带入养号/改资料/加群/自动回复的一次性账号 ID 载体 */
+  preselectedAccounts: null as {
+    target: 'warmup' | 'profile' | 'join' | 'auto_reply'
+    ids: string[]
+  } | null,
+  /** ⌘K 命令面板直达指定托管 Bot 或多 Bot 全局大屏的一次性跳转指令 */
+  botsPresetAction: null as {
+    botId?: string
+    openGlobalFeed?: boolean
+    openMatrixAnalytics?: boolean
+    openSubSearch?: boolean
+  } | null,
   confirmDialog: null as ConfirmOptions | null,
 })
 
@@ -210,6 +236,7 @@ export function clearSessionState() {
   store.presets = []
   store.schedules = []
   store.autoReplyRules = []
+  store.managedBots = []
   store.panelUsers = []
   store.settings = null
   store.dashboard = null
@@ -225,6 +252,10 @@ export function clearSessionState() {
   store.broadcastDraftTargets = []
   store.leadScrapeDraftGroups = []
   store.joinGroupsDraftLinks = ''
+  store.relayDraftSources = []
+  store.relayDraftTargets = []
+  store.broadcastForwardDraftLink = ''
+  store.warmupEngageDraftLink = ''
   store.joinOpenTab = ''
   store.warmupOpenTab = ''
   store.autoReplyOpenTab = ''
@@ -236,6 +267,9 @@ export function clearSessionState() {
   store.groupDirPresetFilter = null
   store.leadsPresetFilter = null
   store.autoReplyPresetSearch = ''
+  store.taskEditLoad = null
+  store.preselectedAccounts = null
+  store.botsPresetAction = null
   if (confirmResolver) {
     confirmResolver(false)
     confirmResolver = null

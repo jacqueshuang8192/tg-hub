@@ -56,6 +56,44 @@ const filteredEngageAccounts = computed(() =>
   store.accounts.filter((a) => matchesAccountQuery(a, engageAccountSearch.value)),
 )
 const engagePostLink = ref('')
+
+function consumeWarmupEngageDraftLink() {
+  const url = store.warmupEngageDraftLink.trim()
+  if (!url) return
+  store.warmupEngageDraftLink = ''
+  activeTab.value = 'engage'
+  const existing = engagePostLink.value
+    .split('\n')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (!existing.some((x) => x.toLowerCase() === url.toLowerCase())) {
+    existing.push(url)
+    engagePostLink.value = existing.join('\n')
+  }
+  toast('已带入帖子链接到「帖子氛围组」，勾选账号即可启动互动', 'info')
+}
+
+consumeWarmupEngageDraftLink()
+watch(
+  () => store.warmupEngageDraftLink,
+  (v) => {
+    if (v) consumeWarmupEngageDraftLink()
+  },
+)
+const parsedEngagePostLinks = computed(() => {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const raw of engagePostLink.value.split(/[\n,，;；]+/)) {
+    const t = raw.trim()
+    if (!t) continue
+    const k = t.toLowerCase()
+    if (!seen.has(k)) {
+      seen.add(k)
+      out.push(t)
+    }
+  }
+  return out
+})
 const engageIncrementView = ref(true)
 const engageSendReaction = ref(true)
 const engageEmojisText = ref('👍 ❤️ 🔥 👏 🎉')
@@ -82,7 +120,12 @@ async function startEngageNow() {
   if (startingEngage.value) return
   const ids = Array.from(engageSelectedIds.value)
   if (ids.length === 0) return toast('请至少勾选一个参与互动的账号', 'error')
-  if (!engagePostLink.value.trim()) return toast('请输入目标频道帖子链接（如 https://t.me/channel/123）', 'error')
+  if (parsedEngagePostLinks.value.length === 0) {
+    return toast('请输入至少一条目标频道帖子链接（如 https://t.me/channel/123）', 'error')
+  }
+  if (parsedEngagePostLinks.value.length > 20) {
+    return toast('单次批量帖子互动最多支持 20 条帖子链接', 'error')
+  }
   const voteIdx =
     engageVoteOption.value !== '' && engageVoteOption.value !== null
       ? Number(engageVoteOption.value)
@@ -154,7 +197,8 @@ async function startEngageNow() {
     const task = await api.startEngageTask({
       name: engageTaskName.value.trim() || undefined,
       account_ids: ids,
-      post_link: engagePostLink.value.trim(),
+      post_link: parsedEngagePostLinks.value[0],
+      post_links: parsedEngagePostLinks.value,
       increment_view: engageIncrementView.value,
       send_reaction: engageSendReaction.value,
       reaction_emojis: engageSendReaction.value
@@ -181,6 +225,24 @@ async function startEngageNow() {
 }
 
 const selectedIds = ref<Set<string>>(new Set())
+
+function consumePreselectedWarmupAccounts() {
+  const handoff = store.preselectedAccounts
+  if (!handoff || handoff.target !== 'warmup') return
+  store.preselectedAccounts = null
+  const valid = new Set(store.accounts.map((a) => a.id))
+  const picked = handoff.ids.filter((id) => valid.has(id))
+  if (picked.length > 0) {
+    selectedIds.value = new Set(picked)
+    activeTab.value = 'warmup'
+    toast(`已从账号管理带入 ${picked.length} 个账号`, 'success')
+  }
+}
+consumePreselectedWarmupAccounts()
+watch(
+  () => store.preselectedAccounts,
+  () => consumePreselectedWarmupAccounts(),
+)
 const warmupAccountSearch = ref('')
 const filteredWarmupAccounts = computed(() =>
   store.accounts.filter((a) => matchesAccountQuery(a, warmupAccountSearch.value)),
@@ -1375,15 +1437,25 @@ async function deleteWarmupTask(id: string) {
             <div>
               <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">定向频道帖子互动与热评配置</h3>
               <p class="mt-0.5 text-xs text-[var(--muted)]">
-                粘贴单条频道消息链接，多号按随机时间间隔自然执行浏览量计数、随机 Emoji 表态、投票支持及讨论区 Spintax 热评。
+                粘贴单条或多条频道消息链接（每行一条，最多 20 帖），多号按随机时间间隔自然执行浏览量计数、随机 Emoji 表态、投票支持及讨论区 Spintax 热评。
               </p>
             </div>
           </div>
 
           <div class="grid grid-cols-1 gap-3 sm:grid-cols-12">
             <div class="sm:col-span-8">
-              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">目标频道帖子链接（必填）</label>
-              <input v-model="engagePostLink" class="input mono text-xs" placeholder="https://t.me/channel_name/123 或 https://t.me/c/123456789/12" />
+              <div class="mb-1 flex items-center justify-between gap-2">
+                <label class="text-xs font-medium text-[var(--ink-secondary)]">目标频道帖子链接（必填，支持每行一条批量多帖，最多 20 帖）</label>
+                <span v-if="parsedEngagePostLinks.length > 0" class="badge badge-blue tabular-nums">
+                  已识别 {{ parsedEngagePostLinks.length }} 帖
+                </span>
+              </div>
+              <textarea
+                v-model="engagePostLink"
+                rows="2"
+                class="textarea mono text-xs"
+                placeholder="https://t.me/channel_name/123&#10;https://t.me/channel_name/124"
+              ></textarea>
             </div>
             <div class="sm:col-span-4">
               <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">任务名称（选填）</label>
@@ -1456,11 +1528,17 @@ async function deleteWarmupTask(id: string) {
             <button
               type="button"
               class="btn btn-primary"
-              :disabled="startingEngage || engageSelectedIds.size === 0 || !engagePostLink.trim()"
+              :disabled="startingEngage || engageSelectedIds.size === 0 || parsedEngagePostLinks.length === 0"
               @click="startEngageNow"
             >
               <Play class="h-3.5 w-3.5" />
-              {{ startingEngage ? '启动中…' : `启动氛围组互动 (${engageSelectedIds.size} 号)` }}
+              {{
+                startingEngage
+                  ? '启动中…'
+                  : parsedEngagePostLinks.length > 1
+                    ? `启动氛围组互动 (${engageSelectedIds.size} 号 × ${parsedEngagePostLinks.length} 帖)`
+                    : `启动氛围组互动 (${engageSelectedIds.size} 号)`
+              }}
             </button>
           </div>
         </div>

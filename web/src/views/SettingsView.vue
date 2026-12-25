@@ -127,6 +127,15 @@ const EVENT_WEBHOOK_OPTIONS = [
   { key: 'task_finished', label: '任务执行完结 (task_finished)' },
   { key: 'account_error', label: '账号异常熔断 (account_error)' },
   { key: 'follow_up_due', label: '客服回访提醒到期 (follow_up_due)' },
+  { key: 'bot_message', label: 'Bot 收到消息 (bot_message)' },
+  { key: 'bot_callback', label: 'Bot 内联按钮回调 (bot_callback)' },
+  { key: 'bot_join_request', label: 'Bot 收到入群/频道申请 (bot_join_request)' },
+  { key: 'bot_inline_query', label: 'Bot 收到内联卡片查询 (bot_inline_query)' },
+  { key: 'bot_antispam', label: 'Bot 群防广告拦截处罚 (bot_antispam)' },
+  { key: 'bot_force_sub_verified', label: 'Bot 强制关注验证通过 (bot_force_sub_verified)' },
+  { key: 'bot_captcha_verified', label: 'Bot 群新成员真人验证通过 (bot_captcha_verified)' },
+  { key: 'bot_health_alert', label: 'Bot 定时巡检 Token/Webhook 异常告警 (bot_health_alert)' },
+  { key: 'bot_payment', label: 'Bot Telegram Stars 收款成交 (bot_payment)' },
 ]
 
 function toggleEventWebhookType(key: string) {

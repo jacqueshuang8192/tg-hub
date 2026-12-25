@@ -24,7 +24,30 @@ const hidePhone = ref(true)
 const restrictGroupInvite = ref(true)
 const hideLastSeen = ref(false)
 const hideForwards = ref(true)
+const archiveStrangerDms = ref(false)
+const hideReadMarks = ref(false)
+const defaultTtlChoice = ref<string>('keep')
+const accountTtlChoice = ref<string>('keep')
+const enableSensitiveContent = ref(false)
+const disableContactSignupNotify = ref(false)
 const kickOtherDevices = ref(false)
+
+const BATCH_TTL_OPTIONS = [
+  { value: 'keep', label: '保持原样（不修改）' },
+  { value: '0', label: '关闭默认自毁' },
+  { value: '1', label: '1 天（24 小时）' },
+  { value: '7', label: '7 天（1 周）' },
+  { value: '30', label: '30 天（1 个月）' },
+  { value: '90', label: '90 天（3 个月）' },
+]
+
+const BATCH_ACCOUNT_TTL_OPTIONS = [
+  { value: 'keep', label: '保持原样（不修改）' },
+  { value: '180', label: '6 个月（180 天）' },
+  { value: '365', label: '12 个月（365 天 · 推荐）' },
+  { value: '548', label: '18 个月（548 天 · 防休眠销号）' },
+  { value: '730', label: '24 个月（730 天 · 最长保号）' },
+]
 const setTwofa = ref(false)
 const currentTwofaPass = ref('')
 const newTwofaPass = ref('')
@@ -48,11 +71,19 @@ async function submitHarden() {
   if (props.accountIds.length === 0) {
     return toast('请先勾选至少一个账号', 'error')
   }
+  const ttlDays = defaultTtlChoice.value === 'keep' ? null : Number(defaultTtlChoice.value)
+  const accTtlDays = accountTtlChoice.value === 'keep' ? null : Number(accountTtlChoice.value)
   if (
     !hidePhone.value &&
     !restrictGroupInvite.value &&
     !hideLastSeen.value &&
     !hideForwards.value &&
+    !archiveStrangerDms.value &&
+    !hideReadMarks.value &&
+    ttlDays === null &&
+    accTtlDays === null &&
+    !enableSensitiveContent.value &&
+    !disableContactSignupNotify.value &&
     !kickOtherDevices.value &&
     !setTwofa.value
   ) {
@@ -67,6 +98,20 @@ async function submitHarden() {
   if (restrictGroupInvite.value) actions.push('禁止陌生人拉群')
   if (hideLastSeen.value) actions.push('隐藏上线时间')
   if (hideForwards.value) actions.push('隐藏转发消息来源链接')
+  if (archiveStrangerDms.value) actions.push('陌生人新私聊自动归档静音')
+  if (hideReadMarks.value) actions.push('隐藏私聊已读时间')
+  if (ttlDays !== null) {
+    actions.push(ttlDays === 0 ? '关闭默认消息自毁' : `新对话默认 ${ttlDays} 天消息自毁`)
+  }
+  if (accTtlDays !== null) {
+    actions.push(`离线防自毁周期延长至 ${accTtlDays} 天`)
+  }
+  if (enableSensitiveContent.value) {
+    actions.push('解锁敏感频道/媒体过滤')
+  }
+  if (disableContactSignupNotify.value) {
+    actions.push('屏蔽通讯录好友加入建聊通知')
+  }
   if (kickOtherDevices.value) actions.push('踢出其他所有设备')
   if (setTwofa.value) actions.push('统一更新 2FA 云密码')
 
@@ -90,6 +135,12 @@ async function submitHarden() {
       restrict_group_invite: restrictGroupInvite.value,
       hide_last_seen: hideLastSeen.value,
       hide_forwards: hideForwards.value,
+      archive_stranger_dms: archiveStrangerDms.value,
+      hide_read_marks: hideReadMarks.value,
+      default_ttl_days: ttlDays,
+      account_ttl_days: accTtlDays,
+      enable_sensitive_content: enableSensitiveContent.value,
+      disable_contact_signup_notify: disableContactSignupNotify.value,
       kick_other_devices: kickOtherDevices.value,
       set_twofa: setTwofa.value,
       current_twofa_password: setTwofa.value ? currentTwofaPass.value : '',
@@ -176,6 +227,64 @@ useEscapeKey(
               <div class="font-medium text-[var(--ink)]">隐藏转发消息来源链接（设为无人可见）</div>
               <div class="text-[11px] text-[var(--muted)]">
                 阻止他人转发该账号消息时附带主页直达链接，显著降低推广号被跨群溯源恶意举报风险
+              </div>
+            </div>
+          </label>
+          <label class="surface-muted flex cursor-pointer items-start gap-2.5 rounded-[6px] p-3">
+            <input v-model="archiveStrangerDms" type="checkbox" class="mt-0.5 rounded" :disabled="submitting" />
+            <div>
+              <div class="font-medium text-[var(--ink)]">自动归档并静音陌生人新私聊</div>
+              <div class="text-[11px] text-[var(--muted)]">
+                开启 Telegram 全局陌生人防骚扰开关，所有非联系人私聊自动沉入归档夹并静音（适合群发/搬运/养号矩阵）
+              </div>
+            </div>
+          </label>
+          <label class="surface-muted flex cursor-pointer items-start gap-2.5 rounded-[6px] p-3">
+            <input v-model="hideReadMarks" type="checkbox" class="mt-0.5 rounded" :disabled="submitting" />
+            <div>
+              <div class="font-medium text-[var(--ink)]">隐藏私聊已读时间戳</div>
+              <div class="text-[11px] text-[var(--muted)]">
+                隐藏私聊消息精确阅读时间，降低后台自动化查看/拉取历史消息的行为特征
+              </div>
+            </div>
+          </label>
+          <div class="surface-muted flex flex-wrap items-center justify-between gap-2 rounded-[6px] p-3">
+            <div>
+              <div class="font-medium text-[var(--ink)]">新对话默认消息定时自毁（Auto-Delete TTL）</div>
+              <div class="text-[11px] text-[var(--muted)]">
+                对后续新建对话自动应用定时销毁周期，降低长期留存敏感记录风险
+              </div>
+            </div>
+            <div class="w-44">
+              <AppSelect v-model="defaultTtlChoice" :options="BATCH_TTL_OPTIONS" size="sm" />
+            </div>
+          </div>
+          <div class="surface-muted flex flex-wrap items-center justify-between gap-2 rounded-[6px] p-3">
+            <div>
+              <div class="font-medium text-[var(--ink)]">离线防自动销号周期（Account Inactivity TTL）</div>
+              <div class="text-[11px] text-[var(--muted)]">
+                统一延长休眠号自动销毁期限（避免采购号默认为 1 个月不登录即被 Telegram 永久注销）
+              </div>
+            </div>
+            <div class="w-48">
+              <AppSelect v-model="accountTtlChoice" :options="BATCH_ACCOUNT_TTL_OPTIONS" size="sm" />
+            </div>
+          </div>
+          <label class="surface-muted flex cursor-pointer items-start gap-2.5 rounded-[6px] p-3">
+            <input v-model="enableSensitiveContent" type="checkbox" class="mt-0.5 rounded" :disabled="submitting" />
+            <div>
+              <div class="font-medium text-[var(--ink)]">批量解锁敏感频道/媒体过滤限制（Disable Filtering）</div>
+              <div class="text-[11px] text-[var(--muted)]">
+                解除 iOS/默认过滤导致的受限频道无法浏览、采集与搬运问题（若号段受地区锁定将自动跳过不中断任务）
+              </div>
+            </div>
+          </label>
+          <label class="surface-muted flex cursor-pointer items-start gap-2.5 rounded-[6px] p-3">
+            <input v-model="disableContactSignupNotify" type="checkbox" class="mt-0.5 rounded" :disabled="submitting" />
+            <div>
+              <div class="font-medium text-[var(--ink)]">批量屏蔽「通讯录好友加入 Telegram」建聊通知</div>
+              <div class="text-[11px] text-[var(--muted)]">
+                开启静默后，通讯录新注册联系人不会再自动建聊刷屏污染收件箱与未读计数
               </div>
             </div>
           </label>

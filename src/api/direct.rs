@@ -97,6 +97,9 @@ pub struct CreateDirectReq {
     /// 受控二次追单模式（Follow-up）：跳过一次性已发防重锁，但仍拦截黑名单与已回复/已转化/已忽略客户
     #[serde(default)]
     pub followup_mode: bool,
+    /// 多步递进追单话术（按线索当前 `follow_up_count` 匹配对应阶段话术，最多 10 阶）
+    #[serde(default)]
+    pub followup_step_texts: Vec<String>,
     /// 可选 7×24 热备替补标签池：发送号永久受限/掉线时自动从该标签拉起新健康号顶替入池
     #[serde(default)]
     pub standby_tag: String,
@@ -128,6 +131,11 @@ pub async fn create_task(
             ));
         }
         // Photo + caption is now enabled for direct messaging!
+        if req.content.kind == "poll" {
+            return Err(AppError::bad_request(
+                "私信暂不支持 Telegram 原生投票（Telegram 仅限群组/频道/收藏夹发投票），请在「批量群发」中使用。",
+            ));
+        }
         validate_broadcast_content(&req.content, true)?;
         crate::config::validate_content_upload_paths(&state.config.uploads_dir(), &req.content)?;
     }
@@ -401,6 +409,32 @@ pub async fn create_task(
             }
         }
     }
+    let followup_step_texts: Vec<String> = if req.followup_mode && kind == TaskKind::DirectList {
+        if req.followup_step_texts.len() > 10 {
+            return Err(AppError::bad_request("多步递进追单话术最多配置 10 个阶段。"));
+        }
+        let max_units = if req.content.kind == "photo" || req.content.kind == "document" {
+            1024
+        } else {
+            4096
+        };
+        let cleaned: Vec<String> = req
+            .followup_step_texts
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .collect();
+        for (idx, txt) in cleaned.iter().enumerate() {
+            if txt.encode_utf16().count() > max_units {
+                return Err(AppError::bad_request(format!(
+                    "第 {} 次递进追单话术超过 {max_units} 字符单位上限。",
+                    idx + 1
+                )));
+            }
+        }
+        cleaned
+    } else {
+        Vec::new()
+    };
     let standby_tag: String = req
         .standby_tag
         .trim()
@@ -447,6 +481,7 @@ pub async fn create_task(
         capture_only: req.capture_only,
         simulate_typing: req.simulate_typing,
         followup_mode: req.followup_mode && kind == TaskKind::DirectList,
+        followup_step_texts,
         standby_tag,
     };
 
@@ -1671,6 +1706,11 @@ pub struct BatchUpdateLeadCrmReq {
     pub user_ids: Vec<i64>,
     pub status: Option<String>,
     pub tag: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+    /// `"append"`（默认，用 ` | ` 追加去重）| `"replace"`（覆盖，空串可清空原备注）
+    #[serde(default)]
+    pub note_mode: Option<String>,
 }
 
 pub async fn batch_update_lead_pool(
@@ -1702,17 +1742,42 @@ pub async fn batch_update_lead_pool(
             .take(40)
             .collect()
     });
-    if status.is_none() && tag.is_none() {
-        return Err(AppError::bad_request("请至少指定新的跟进状态或分组标签"));
+    let note_mode = match req
+        .note_mode
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("") | Some("append") => "append".to_string(),
+        Some("replace") => "replace".to_string(),
+        Some(other) => {
+            return Err(AppError::bad_request(format!(
+                "无效的批量备注模式「{other}」，仅支持 append 或 replace"
+            )));
+        }
+    };
+    let note: Option<String> = req.note.map(|s| s.trim().chars().take(500).collect());
+    let apply_note = match note.as_deref() {
+        Some(n) => note_mode == "replace" || !n.is_empty(),
+        None => false,
+    };
+    if status.is_none() && tag.is_none() && !apply_note {
+        return Err(AppError::bad_request(
+            "请至少指定新的跟进状态、分组标签或批量备注",
+        ));
     }
     let storage = state.storage.clone();
     let user_ids_for_db = clean_user_ids.clone();
     let tag_for_db = tag.clone();
+    let note_for_db = if apply_note { note.clone() } else { None };
+    let note_mode_for_db = note_mode.clone();
     let (updated, funnel) = tokio::task::spawn_blocking(move || -> AppResult<_> {
-        let updated = storage.batch_update_leads_crm(
+        let updated = storage.batch_update_leads_crm_with_note(
             &user_ids_for_db,
             status,
             tag_for_db.as_deref(),
+            note_for_db.as_deref(),
+            &note_mode_for_db,
         )?;
         let funnel = storage.lead_funnel_stats()?;
         Ok((updated, funnel))
@@ -1725,10 +1790,19 @@ pub async fn batch_update_lead_pool(
             "批量更新线索 CRM",
             "成功",
             &format!(
-                "更新 {} 条线索（状态={}，标签={}）",
+                "更新 {} 条线索（状态={}，标签={}，备注={}）",
                 updated,
                 status.unwrap_or("不变"),
-                tag.as_deref().unwrap_or("不变")
+                tag.as_deref().unwrap_or("不变"),
+                if apply_note {
+                    if note_mode == "replace" {
+                        "覆盖更新"
+                    } else {
+                        "追加更新"
+                    }
+                } else {
+                    "不变"
+                }
             ),
             &principal.username,
         );
@@ -2251,6 +2325,16 @@ pub struct SaveAutoReplyRuleReq {
     pub auto_lead_status: String,
     #[serde(default)]
     pub auto_assign_to: String,
+    #[serde(default = "default_ar_scene_req")]
+    pub scene: String,
+    #[serde(default)]
+    pub account_tags: Vec<String>,
+    #[serde(default)]
+    pub kb_categories: Vec<String>,
+}
+
+fn default_ar_scene_req() -> String {
+    "all".to_string()
 }
 
 fn default_plain_pm() -> String {
@@ -2308,6 +2392,41 @@ pub async fn save_auto_reply_rule(
         "any" => "any".to_string(),
         _ => "contains".to_string(),
     };
+    let scene = match req.scene.trim().to_ascii_lowercase().as_str() {
+        "dm" => "dm".to_string(),
+        "group" => "group".to_string(),
+        _ => "all".to_string(),
+    };
+    if scene == "group" && match_mode == "any" {
+        return Err(AppError::bad_request(
+            "仅群聊答疑规则不支持「全部消息兜底 (any)」模式（避免群内刷屏），请改用包含或正则关键词模式",
+        ));
+    }
+    let mut seen_acc_tags = HashSet::new();
+    let account_tags: Vec<String> = req
+        .account_tags
+        .into_iter()
+        .map(|s| s.trim().trim_start_matches('#').trim().chars().take(24).collect::<String>())
+        .filter(|s| !s.is_empty() && seen_acc_tags.insert(s.to_ascii_lowercase()))
+        .take(20)
+        .collect();
+    if principal.is_account_scoped() {
+        for tag in &account_tags {
+            if !principal.allows_tag(tag) {
+                return Err(AppError::forbidden(format!(
+                    "无权为自动回复规则绑定未授权账号分组标签「#{tag}」"
+                )));
+            }
+        }
+    }
+    let mut seen_kb_cats = HashSet::new();
+    let kb_categories: Vec<String> = req
+        .kb_categories
+        .into_iter()
+        .map(|s| s.trim().chars().take(40).collect::<String>())
+        .filter(|s| !s.is_empty() && seen_kb_cats.insert(s.to_lowercase()))
+        .take(20)
+        .collect();
     if req.keywords.len() > 2_000 {
         return Err(AppError::bad_request("触发关键词参数数量超出上限（最多 2000 项，去重后最多保留 100 条）"));
     }
@@ -2465,6 +2584,9 @@ pub async fn save_auto_reply_rule(
         auto_lead_tag,
         auto_lead_status,
         auto_assign_to,
+        scene,
+        account_tags,
+        kb_categories,
         created_at,
         updated_at: now,
     };
@@ -2742,6 +2864,8 @@ pub struct TestAutoReplyRulesReq {
     pub group_title: String,
     #[serde(default)]
     pub rule_ids: Vec<String>,
+    #[serde(default)]
+    pub account_tags: Vec<String>,
 }
 
 fn default_test_scene_dm() -> String {
@@ -2781,14 +2905,29 @@ pub async fn test_auto_reply_rules(
         .filter(|r| r.enabled && (rule_filter.is_empty() || rule_filter.contains(&r.id)))
         .collect();
 
+    let test_acc_tags: Vec<String> = req
+        .account_tags
+        .into_iter()
+        .map(|s| s.trim().trim_start_matches('#').trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
     let mut skipped_any_in_group = false;
+    let mut skipped_by_scope = 0usize;
     let mut matched: Option<(AutoReplyRule, String)> = None;
     for r in &rules {
-        if is_group {
-            if r.match_mode.trim().eq_ignore_ascii_case("any") {
+        if !test_acc_tags.is_empty() && !r.matches_account_tags(&test_acc_tags) {
+            skipped_by_scope += 1;
+            continue;
+        }
+        if !r.matches_scene(is_group) {
+            if is_group && r.match_mode.trim().eq_ignore_ascii_case("any") {
                 skipped_any_in_group = true;
-                continue;
+            } else {
+                skipped_by_scope += 1;
             }
+            continue;
+        }
+        if is_group {
             if let Some(kw) = crate::tasks::workers::match_group_auto_reply_rule(r, text) {
                 matched = Some((r.clone(), kw));
                 break;
@@ -2807,6 +2946,7 @@ pub async fn test_auto_reply_rules(
             "scene": if is_group { "group" } else { "dm" },
             "checked_rules": rules.len(),
             "skipped_any_in_group": skipped_any_in_group,
+            "skipped_by_scope": skipped_by_scope,
             "rule": null,
             "matched_keyword": "",
             "rendered_preview": "",
@@ -2842,10 +2982,15 @@ pub async fn test_auto_reply_rules(
     );
     let kb_titles: Vec<String> = if rule.ai_enabled {
         let kb_all = state.storage.list_kb_entries().unwrap_or_default();
-        crate::notify::select_relevant_kb_entries(&kb_all, text, 5)
-            .into_iter()
-            .map(|k| k.title)
-            .collect()
+        crate::notify::select_relevant_kb_entries_for_categories(
+            &kb_all,
+            text,
+            &rule.kb_categories,
+            5,
+        )
+        .into_iter()
+        .map(|k| k.title)
+        .collect()
     } else {
         Vec::new()
     };

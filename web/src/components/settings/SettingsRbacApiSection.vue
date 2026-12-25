@@ -5,8 +5,9 @@
  * 仅对超级管理员展示与挂载，内部自维护子账号与 API Key 的加载、签发、角色/标签隔离与撤销流程。
  */
 import { computed, onMounted, ref } from 'vue'
-import { Code2, Copy, KeyRound, Plus, Power, RefreshCw, Trash2, UserPlus, Users } from 'lucide-vue-next'
+import { Code2, Copy, Download, KeyRound, Plus, Power, RefreshCw, Trash2, UserPlus, Users } from 'lucide-vue-next'
 import { api, roleLabel, type ApiKeyRecord, type PanelUser, type UserRole } from '../../api/client'
+import { downloadAuthenticatedFile } from '../../api/http'
 import { askConfirm, refreshPanelUsers, store, toast } from '../../stores/app'
 import { useEscapeKey } from '../../composables/useEscapeKey'
 import AppSelect from '../AppSelect.vue'
@@ -61,13 +62,27 @@ const revealedKeyId = ref('')
 const revealedKeyName = ref('')
 const revealedKeyActionLabel = ref('新生成的 API Key')
 const showApiDocsModal = ref(false)
-const apiDocsTab = ref<'curl' | 'webhook'>('curl')
+const apiDocsTab = ref<'curl' | 'webhook' | 'openapi'>('curl')
+const downloadingOpenApi = ref(false)
 useEscapeKey(
   () => showApiDocsModal.value,
   () => {
     showApiDocsModal.value = false
   },
 )
+
+async function downloadOpenApiSpec() {
+  if (downloadingOpenApi.value) return
+  downloadingOpenApi.value = true
+  try {
+    const res = await downloadAuthenticatedFile('/api/openapi.json', 'tg-hub-openapi.json')
+    toast(`已下载 OpenAPI 3.0 规范文件 ${res.filename}`, 'success')
+  } catch (e: any) {
+    toast(e?.message || '下载 OpenAPI 规范失败', 'error')
+  } finally {
+    downloadingOpenApi.value = false
+  }
+}
 
 const apiBaseOrigin = computed(() =>
   typeof window !== 'undefined' && window.location?.origin
@@ -143,7 +158,26 @@ curl -s -X POST "${base}/api/notifications/event-webhook-logs/replay-failed" \\
 curl -s -X DELETE "${base}/api/notifications/event-webhook-logs" \\
   -H "X-API-Key: tghub_YOUR_API_KEY"
 
-# 10. 通过 Bearer 令牌订阅 SSE 实时事件流
+# 10. 批量静音归档 / 代理真实出口 IP 撞 IP 排查 / 聚合收件箱批量处理
+curl -s -X POST "${base}/api/accounts/batch-mute-archive" \\
+  -H "Content-Type: application/json" \\
+  -H "X-API-Key: tghub_YOUR_API_KEY" \\
+  -d '{"account_ids":["ACC_ID_1","ACC_ID_2"],"concurrency":2}'
+
+curl -s -X POST "${base}/api/proxies/probe-exit-ips" \\
+  -H "Content-Type: application/json" \\
+  -H "X-API-Key: tghub_YOUR_API_KEY" \\
+  -d '{}'
+
+curl -s -X POST "${base}/api/inbox/batch-action" \\
+  -H "Content-Type: application/json" \\
+  -H "X-API-Key: tghub_YOUR_API_KEY" \\
+  -d '{"action":"claim","items":[{"account_id":"ACC_ID_1","dialog_id":123456}]}'
+
+# 11. 拉取自托管 OpenAPI 3.0.3 规范或订阅 SSE 实时事件流
+curl -s "${base}/api/openapi.json" \\
+  -H "X-API-Key: tghub_YOUR_API_KEY" -o tg-hub-openapi.json
+
 curl -N "${base}/api/events" \\
   -H "Authorization: Bearer tghub_YOUR_API_KEY"`
 })
@@ -1189,6 +1223,14 @@ async function removeApiKey(k: ApiKeyRecord) {
             >
               Webhook HMAC 验签
             </button>
+            <button
+              type="button"
+              class="segmented-btn"
+              :class="{ 'segmented-btn-active': apiDocsTab === 'openapi' }"
+              @click="apiDocsTab = 'openapi'"
+            >
+              OpenAPI 3.0
+            </button>
           </div>
         </div>
 
@@ -1207,7 +1249,7 @@ async function removeApiKey(k: ApiKeyRecord) {
           <pre class="mono overflow-x-auto whitespace-pre rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-3.5 text-[11.5px] leading-relaxed text-[var(--ink)]">{{ apiCurlGuide }}</pre>
         </div>
 
-        <div v-else class="space-y-2.5 text-xs">
+        <div v-else-if="apiDocsTab === 'webhook'" class="space-y-2.5 text-xs">
           <div class="flex items-center justify-between">
             <span class="font-medium text-[var(--ink-secondary)]">出站 JSON 事件请求头：<code>X-TGHub-Event</code> 与 <code>X-TGHub-Signature-256</code></span>
             <button
@@ -1220,6 +1262,45 @@ async function removeApiKey(k: ApiKeyRecord) {
             </button>
           </div>
           <pre class="mono overflow-x-auto whitespace-pre rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-3.5 text-[11.5px] leading-relaxed text-[var(--ink)]">{{ webhookVerifyGuide }}</pre>
+        </div>
+
+        <div v-else class="space-y-3 text-xs">
+          <div class="rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-3.5 space-y-2.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div class="font-semibold text-[var(--ink)]">自托管 OpenAPI 3.0.3 规范文件</div>
+                <div class="mt-0.5 text-[11.5px] text-[var(--muted)]">
+                  可直接导入 Postman、Apifox、Swagger Editor、Insomnia 或用于自动生成 TypeScript / Python SDK。
+                </div>
+              </div>
+              <div class="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  @click="copyDocSnippet(`${apiBaseOrigin}/api/openapi.json`, 'OpenAPI 规范地址')"
+                >
+                  <Copy class="h-3 w-3" />
+                  复制地址
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-primary btn-xs"
+                  :disabled="downloadingOpenApi"
+                  @click="downloadOpenApiSpec"
+                >
+                  <Download class="h-3 w-3" />
+                  {{ downloadingOpenApi ? '下载中…' : '下载 openapi.json' }}
+                </button>
+              </div>
+            </div>
+            <div class="mono rounded bg-[var(--surface)] px-2.5 py-1.5 text-[11.5px] text-[var(--ink)] border border-[var(--line-subtle)]">
+              GET {{ apiBaseOrigin }}/api/openapi.json
+            </div>
+          </div>
+          <pre class="mono overflow-x-auto whitespace-pre rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-3.5 text-[11.5px] leading-relaxed text-[var(--ink)]"># 携带长期 API Key 直接拉取最新 OpenAPI 3.0.3 规范文件
+curl -fsSL "{{ apiBaseOrigin }}/api/openapi.json" \
+  -H "X-API-Key: tghub_YOUR_API_KEY" \
+  -o tg-hub-openapi.json</pre>
         </div>
 
         <div class="flex justify-end pt-1">

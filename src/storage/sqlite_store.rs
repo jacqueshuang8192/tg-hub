@@ -59,6 +59,9 @@ pub struct SqliteSnapshot {
     pub auto_reply_rule_stats: HashMap<String, crate::models::AutoReplyRuleHitStats>,
     pub auto_reply_cooldowns: Vec<(String, i64, String, i64)>,
     pub pending_auto_deletes: Vec<crate::scheduler::PendingAutoDelete>,
+    pub pending_bot_auto_deletes: Vec<crate::scheduler::PendingBotAutoDelete>,
+    pub managed_bots: Vec<crate::models::ManagedBotRecord>,
+    pub bot_subscribers: Vec<crate::models::BotSubscriberRecord>,
 }
 
 /// 逐行宽容读取 JSONL 日志（使用字节级 `read_until(b'\n')` + `from_utf8_lossy`）：
@@ -269,6 +272,9 @@ impl SqliteStore {
                  auto_lead_tag TEXT NOT NULL DEFAULT '',
                  auto_lead_status TEXT NOT NULL DEFAULT '',
                  auto_assign_to TEXT NOT NULL DEFAULT '',
+                 scene TEXT NOT NULL DEFAULT 'all',
+                 account_tags_json TEXT NOT NULL DEFAULT '[]',
+                 kb_categories_json TEXT NOT NULL DEFAULT '[]',
                  created_at TEXT NOT NULL,
                  updated_at TEXT NOT NULL
              );
@@ -434,6 +440,18 @@ impl SqliteStore {
             [],
         );
         let _ = conn.execute(
+            "ALTER TABLE auto_reply_rules ADD COLUMN scene TEXT NOT NULL DEFAULT 'all'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE auto_reply_rules ADD COLUMN account_tags_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE auto_reply_rules ADD COLUMN kb_categories_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
+        let _ = conn.execute(
             "ALTER TABLE account_daily_quotas ADD COLUMN group_invites INTEGER NOT NULL DEFAULT 0",
             [],
         );
@@ -581,6 +599,9 @@ impl SqliteStore {
             auto_reply_rule_stats: HashMap::new(),
             auto_reply_cooldowns: Vec::new(),
             pending_auto_deletes: Vec::new(),
+            pending_bot_auto_deletes: Vec::new(),
+            managed_bots: Vec::new(),
+            bot_subscribers: Vec::new(),
         };
 
         if db_path.is_file() {
@@ -724,11 +745,26 @@ impl SqliteStore {
                 } else {
                     "''"
                 };
+                let sc_expr = if ar_cols.iter().any(|c| c == "scene") {
+                    "COALESCE(scene, 'all')"
+                } else {
+                    "'all'"
+                };
+                let at_expr = if ar_cols.iter().any(|c| c == "account_tags_json") {
+                    "COALESCE(account_tags_json, '[]')"
+                } else {
+                    "'[]'"
+                };
+                let kbc_expr = if ar_cols.iter().any(|c| c == "kb_categories_json") {
+                    "COALESCE(kb_categories_json, '[]')"
+                } else {
+                    "'[]'"
+                };
                 let sql = format!(
                     "SELECT id, name, enabled, priority, match_mode, keywords_json, exclude_keywords_json,
                             reply_text, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at,
                             {pm_expr}, {ai_en_expr}, {ai_pr_expr}, {fp_expr}, {nwp_expr},
-                            {alt_expr}, {als_expr}, {aas_expr}
+                            {alt_expr}, {als_expr}, {aas_expr}, {sc_expr}, {at_expr}, {kbc_expr}
                      FROM auto_reply_rules ORDER BY priority ASC, updated_at DESC"
                 );
                 let mut stmt = conn.prepare(&sql)?;
@@ -1061,6 +1097,34 @@ impl SqliteStore {
                         snap.group_annotations = list;
                     }
                 }
+                if let Ok(Some(raw_bots)) = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'managed_bots_json'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                {
+                    if let Ok(list) =
+                        serde_json::from_str::<Vec<crate::models::ManagedBotRecord>>(&raw_bots)
+                    {
+                        snap.managed_bots = list;
+                    }
+                }
+                if let Ok(Some(raw_subs)) = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'bot_subscribers_json'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                {
+                    if let Ok(list) =
+                        serde_json::from_str::<Vec<crate::models::BotSubscriberRecord>>(&raw_subs)
+                    {
+                        snap.bot_subscribers = list;
+                    }
+                }
                 if let Ok(Some(raw_wu)) = conn
                     .query_row(
                         "SELECT value FROM settings WHERE key = 'account_warmup_runs_json'",
@@ -1100,6 +1164,21 @@ impl SqliteStore {
                         serde_json::from_str::<Vec<crate::scheduler::PendingAutoDelete>>(&raw_del)
                     {
                         snap.pending_auto_deletes = list;
+                    }
+                }
+                if let Ok(Some(raw_bdel)) = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = ?1",
+                        params![crate::scheduler::PENDING_BOT_AUTO_DELETES_META_KEY],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                {
+                    if let Ok(list) = serde_json::from_str::<
+                        Vec<crate::scheduler::PendingBotAutoDelete>,
+                    >(&raw_bdel)
+                    {
+                        snap.pending_bot_auto_deletes = list;
                     }
                 }
             }
@@ -2609,7 +2688,8 @@ impl SqliteStore {
                     reply_text, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at,
                     COALESCE(parse_mode, 'plain'), COALESCE(ai_enabled, 0), COALESCE(ai_prompt, ''),
                     file_path, COALESCE(no_webpage, 0),
-                    COALESCE(auto_lead_tag, ''), COALESCE(auto_lead_status, ''), COALESCE(auto_assign_to, '')
+                    COALESCE(auto_lead_tag, ''), COALESCE(auto_lead_status, ''), COALESCE(auto_assign_to, ''),
+                    COALESCE(scene, 'all'), COALESCE(account_tags_json, '[]'), COALESCE(kb_categories_json, '[]')
              FROM auto_reply_rules ORDER BY priority ASC, updated_at DESC",
         )?;
         let rows = stmt.query_map([], map_auto_reply_rule_row)?;
@@ -2623,18 +2703,27 @@ impl SqliteStore {
     pub fn upsert_auto_reply_rule(&self, rule: &AutoReplyRule) -> AppResult<()> {
         let kw_json = serde_json::to_string(&rule.keywords).unwrap_or_else(|_| "[]".into());
         let ex_json = serde_json::to_string(&rule.exclude_keywords).unwrap_or_else(|_| "[]".into());
+        let acc_tags_json =
+            serde_json::to_string(&rule.account_tags).unwrap_or_else(|_| "[]".into());
+        let kb_cats_json =
+            serde_json::to_string(&rule.kb_categories).unwrap_or_else(|_| "[]".into());
         let pm = if matches!(rule.parse_mode.as_str(), "markdown" | "html") {
             rule.parse_mode.as_str()
         } else {
             "plain"
+        };
+        let sc = match rule.scene.trim() {
+            "dm" | "group" => rule.scene.trim(),
+            _ => "all",
         };
         let conn = self.db_conn();
         conn.execute(
             "INSERT INTO auto_reply_rules(
                 id, name, enabled, priority, match_mode, keywords_json, exclude_keywords_json,
                 reply_text, parse_mode, image_path, file_path, no_webpage, notify_on_hit, cooldown_minutes,
-                ai_enabled, ai_prompt, auto_lead_tag, auto_lead_status, auto_assign_to, created_at, updated_at
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
+                ai_enabled, ai_prompt, auto_lead_tag, auto_lead_status, auto_assign_to,
+                scene, account_tags_json, kb_categories_json, created_at, updated_at
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)
              ON CONFLICT(id) DO UPDATE SET
                 name=excluded.name,
                 enabled=excluded.enabled,
@@ -2654,6 +2743,9 @@ impl SqliteStore {
                 auto_lead_tag=excluded.auto_lead_tag,
                 auto_lead_status=excluded.auto_lead_status,
                 auto_assign_to=excluded.auto_assign_to,
+                scene=excluded.scene,
+                account_tags_json=excluded.account_tags_json,
+                kb_categories_json=excluded.kb_categories_json,
                 updated_at=excluded.updated_at",
             params![
                 rule.id,
@@ -2675,6 +2767,9 @@ impl SqliteStore {
                 rule.auto_lead_tag,
                 rule.auto_lead_status,
                 rule.auto_assign_to,
+                sc,
+                acc_tags_json,
+                kb_cats_json,
                 rule.created_at,
                 rule.updated_at,
             ],
@@ -2698,7 +2793,8 @@ impl SqliteStore {
                         reply_text, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at,
                         COALESCE(parse_mode, 'plain'), COALESCE(ai_enabled, 0), COALESCE(ai_prompt, ''),
                         file_path, COALESCE(no_webpage, 0),
-                        COALESCE(auto_lead_tag, ''), COALESCE(auto_lead_status, ''), COALESCE(auto_assign_to, '')
+                        COALESCE(auto_lead_tag, ''), COALESCE(auto_lead_status, ''), COALESCE(auto_assign_to, ''),
+                        COALESCE(scene, 'all'), COALESCE(account_tags_json, '[]'), COALESCE(kb_categories_json, '[]')
                  FROM auto_reply_rules WHERE id = ?1",
                 params![id],
                 map_auto_reply_rule_row,
@@ -2917,13 +3013,21 @@ impl SqliteStore {
         Ok(n > 0)
     }
 
-    pub fn batch_update_leads_crm(
+    pub fn batch_update_leads_crm_with_note(
         &self,
         user_ids: &[i64],
         status: Option<&str>,
         tag: Option<&str>,
+        note: Option<&str>,
+        note_mode: &str,
     ) -> AppResult<usize> {
-        if user_ids.is_empty() || (status.is_none() && tag.is_none()) {
+        let norm_mode = if note_mode == "replace" { "replace" } else { "append" };
+        let clean_note: Option<String> = note.map(|n| n.trim().chars().take(500).collect());
+        let apply_note = match clean_note.as_deref() {
+            Some(n) => norm_mode == "replace" || !n.is_empty(),
+            None => false,
+        };
+        if user_ids.is_empty() || (status.is_none() && tag.is_none() && !apply_note) {
             return Ok(0);
         }
         let mut seen = std::collections::HashSet::new();
@@ -2945,11 +3049,35 @@ impl SqliteStore {
         if tag.is_some() {
             sets.push("tag = ?");
         }
+        if apply_note {
+            sets.push("note = ?");
+        }
         let sql = format!("UPDATE lead_pool SET {} WHERE user_id = ?", sets.join(", "));
         let mut updated = 0usize;
         {
             let mut stmt = tx.prepare(&sql)?;
+            let mut sel_note = if apply_note && norm_mode == "append" {
+                Some(tx.prepare("SELECT note FROM lead_pool WHERE user_id = ?")?)
+            } else {
+                None
+            };
             for uid in unique_ids {
+                let merged_note = if apply_note {
+                    let incoming = clean_note.as_deref().unwrap_or("");
+                    if let Some(ref mut q) = sel_note {
+                        match q.query_row([uid], |r| r.get::<_, String>(0)) {
+                            Ok(existing) => Some(super::Storage::merge_crm_batch_note(
+                                &existing, incoming, "append",
+                            )),
+                            Err(rusqlite::Error::QueryReturnedNoRows) => continue,
+                            Err(e) => return Err(e.into()),
+                        }
+                    } else {
+                        Some(super::Storage::merge_crm_batch_note("", incoming, "replace"))
+                    }
+                } else {
+                    None
+                };
                 let mut vals: Vec<rusqlite::types::Value> =
                     vec![rusqlite::types::Value::Text(now.clone())];
                 if let Some(st) = status {
@@ -2957,6 +3085,9 @@ impl SqliteStore {
                 }
                 if let Some(t) = tag {
                     vals.push(rusqlite::types::Value::Text(t.to_string()));
+                }
+                if let Some(n) = merged_note {
+                    vals.push(rusqlite::types::Value::Text(n));
                 }
                 vals.push(rusqlite::types::Value::Integer(uid));
                 updated += stmt.execute(rusqlite::params_from_iter(vals))?;
@@ -4212,6 +4343,14 @@ fn map_auto_reply_rule_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AutoReplyR
     let auto_lead_tag: String = r.get(18).unwrap_or_default();
     let auto_lead_status: String = r.get(19).unwrap_or_default();
     let auto_assign_to: String = r.get(20).unwrap_or_default();
+    let scene_raw: String = r.get(21).unwrap_or_else(|_| "all".to_string());
+    let scene = match scene_raw.trim() {
+        "dm" => "dm".to_string(),
+        "group" => "group".to_string(),
+        _ => "all".to_string(),
+    };
+    let acc_tags_json: String = r.get(22).unwrap_or_else(|_| "[]".to_string());
+    let kb_cats_json: String = r.get(23).unwrap_or_else(|_| "[]".to_string());
     Ok(AutoReplyRule {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -4236,6 +4375,9 @@ fn map_auto_reply_rule_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AutoReplyR
         auto_lead_tag,
         auto_lead_status,
         auto_assign_to,
+        scene,
+        account_tags: serde_json::from_str(&acc_tags_json).unwrap_or_default(),
+        kb_categories: serde_json::from_str(&kb_cats_json).unwrap_or_default(),
         created_at: r.get(11)?,
         updated_at: r.get(12)?,
     })

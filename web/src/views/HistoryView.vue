@@ -10,6 +10,8 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   ArrowDown,
   Bookmark,
+  CheckSquare,
+  ChevronDown,
   ChevronUp,
   Clock,
   Copy,
@@ -18,9 +20,12 @@ import {
   Download,
   FileText,
   Filter,
+  Flame,
   Forward,
   KeyRound,
   Languages,
+  Link2,
+  Megaphone,
   MessageSquare,
   Pencil,
   Pin,
@@ -28,6 +33,7 @@ import {
   Radio,
   RefreshCw,
   Search,
+  Send,
   Shield,
   SmilePlus,
   Sparkles,
@@ -40,12 +46,17 @@ import { downloadAuthenticatedFile } from '../api/http'
 import {
   accountLabel,
   api,
+  type BroadcastPollConfig,
   type ChatMessageItem,
+  type DialogMediaCounts,
   type DialogNoteRecord,
   type DialogSummary,
   type InboxAgentInfo,
   type InboxSummaryResult,
   type LeadPoolEntry,
+  type PostCommentItem,
+  type PostCommentsThread,
+  type ScheduledMessageItem,
   type UnifiedInboxItem,
 } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
@@ -94,10 +105,536 @@ const hasMore = ref(false)
 const loadingMessages = ref(false)
 const loadingOlder = ref(false)
 const messageError = ref('')
+const scheduledMessages = ref<ScheduledMessageItem[]>([])
+const loadingScheduled = ref(false)
+const showScheduledDrawer = ref(false)
+const deletingScheduledId = ref<number | null>(null)
+let scheduledLoadSeq = 0
+
+async function loadScheduledMessages(silent = true) {
+  if (!selectedAccountId.value || !activeDialog.value || !activeDialog.value.can_send) {
+    scheduledMessages.value = []
+    showScheduledDrawer.value = false
+    return
+  }
+  const reqSeq = ++scheduledLoadSeq
+  const reqAcc = selectedAccountId.value
+  const reqDid = activeDialog.value.dialog_id
+  loadingScheduled.value = true
+  try {
+    const res = await api.listScheduledMessages(reqAcc, reqDid, activeDialog.value.access_hash)
+    if (
+      !isUnmounted &&
+      reqSeq === scheduledLoadSeq &&
+      selectedAccountId.value === reqAcc &&
+      activeDialog.value?.dialog_id === reqDid
+    ) {
+      scheduledMessages.value = res.messages || []
+      if (scheduledMessages.value.length === 0) {
+        showScheduledDrawer.value = false
+      }
+    }
+  } catch (e: any) {
+    if (!silent && !isUnmounted && reqSeq === scheduledLoadSeq) {
+      toast(e?.message || '读取定时发送队列失败', 'error')
+    }
+  } finally {
+    if (reqSeq === scheduledLoadSeq) {
+      loadingScheduled.value = false
+    }
+  }
+}
+
+const sendingScheduledId = ref<number | null>(null)
+const dialogActionMenuOpen = ref(false)
+const dialogActionBusy = ref(false)
+
+// 群组/频道直发 Telegram 原生投票弹窗
+const showPollModal = ref(false)
+const chatPollQuestion = ref('')
+const chatPollOptions = ref<string[]>(['', ''])
+const chatPollPublic = ref(false)
+const chatPollMultiple = ref(false)
+const chatPollQuiz = ref(false)
+const chatPollCorrect = ref(0)
+const chatPollSolution = ref('')
+const sendingChatPoll = ref(false)
+const votingPollMsgId = ref<number | null>(null)
+const pollMultiDraft = ref<Record<number, string[]>>({})
+
+function toggleMultiPollDraft(msgId: number, optionB64: string) {
+  const cur = pollMultiDraft.value[msgId] ? [...pollMultiDraft.value[msgId]] : []
+  const idx = cur.indexOf(optionB64)
+  if (idx >= 0) cur.splice(idx, 1)
+  else cur.push(optionB64)
+  pollMultiDraft.value = { ...pollMultiDraft.value, [msgId]: cur }
+}
+
+async function submitPollVote(msg: ChatMessageItem, options: string[]) {
+  if (!selectedAccountId.value || !activeDialog.value || votingPollMsgId.value !== null) return
+  const dlg = activeDialog.value
+  const reqAccId = selectedAccountId.value
+  votingPollMsgId.value = msg.id
+  try {
+    const res = await api.votePollMessage(reqAccId, {
+      dialog_id: dlg.dialog_id,
+      access_hash: dlg.access_hash,
+      msg_id: msg.id,
+      options,
+    })
+    if (res.poll) {
+      msg.poll = res.poll
+    }
+    const nextDraft = { ...pollMultiDraft.value }
+    delete nextDraft[msg.id]
+    pollMultiDraft.value = nextDraft
+    toast(options.length === 0 ? '已撤销投票' : '投票已提交', 'success')
+  } catch (e: any) {
+    toast(e?.message || '投票提交失败', 'error')
+  } finally {
+    if (votingPollMsgId.value === msg.id) votingPollMsgId.value = null
+  }
+}
+
+function pollHasVoted(msg: ChatMessageItem): boolean {
+  return Boolean(msg.poll?.options.some((o) => o.chosen))
+}
+
+function pollOptionPct(voters: number, total: number): number {
+  if (!total || total <= 0) return 0
+  return Math.min(100, Math.round((voters * 100) / total))
+}
+const moderatingMsgId = ref<number | null>(null)
+const modMenuMsgId = ref<number | null>(null)
+
+// 多选批量删除/转发消息 & 清空全部置顶
+const multiSelectMsgs = ref(false)
+const selectedMsgIds = ref<Set<number>>(new Set())
+const batchForwardIds = ref<number[]>([])
+const batchDeletingMsgs = ref(false)
+const unpinningAll = ref(false)
+
+function openBatchForwardModal() {
+  const ids = Array.from(selectedMsgIds.value)
+  if (ids.length === 0) return toast('请先勾选需要转发的消息', 'info')
+  if (ids.length > 100) return toast('单次批量转发最多支持 100 条消息', 'error')
+  forwardingMsg.value = null
+  batchForwardIds.value = ids.sort((a, b) => a - b)
+}
+
+/** 生成当前群组/频道消息的 Telegram 帖子链接（支持公开 `@username` 与私有超级群 `t.me/c/...`）。 */
+function buildMessagePostLink(msgId: number): string {
+  const dlg = activeDialog.value
+  if (!dlg || msgId <= 0) return ''
+  if (dlg.dialog_type !== 'group' && dlg.dialog_type !== 'channel') return ''
+  if (dlg.username) {
+    return `https://t.me/${dlg.username.replace(/^@+/, '')}/${msgId}`
+  }
+  if (dlg.peer_kind === 'channel') {
+    const s = String(dlg.dialog_id)
+    if (s.startsWith('-100') && s.length > 4) {
+      return `https://t.me/c/${s.slice(4)}/${msgId}`
+    }
+  }
+  return ''
+}
+
+function handoffMessageToBroadcast(msgId: number) {
+  const url = buildMessagePostLink(msgId)
+  if (!url) return toast('当前对话不支持生成帖子链接', 'info')
+  store.broadcastForwardDraftLink = url
+  emit('navigate', 'broadcast')
+}
+
+function handoffMessageToEngage(msgId: number) {
+  const url = buildMessagePostLink(msgId)
+  if (!url) return toast('当前对话不支持生成帖子链接', 'info')
+  store.warmupEngageDraftLink = url
+  store.warmupOpenTab = 'engage'
+  emit('navigate', 'warmup')
+}
+
+function toggleSelectMsg(id: number) {
+  const next = new Set(selectedMsgIds.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  selectedMsgIds.value = next
+}
+
+function toggleSelectAllLoadedMsgs() {
+  if (selectedMsgIds.value.size === messages.value.length && messages.value.length > 0) {
+    selectedMsgIds.value = new Set()
+  } else {
+    selectedMsgIds.value = new Set(messages.value.slice(-100).map((m) => m.id))
+  }
+}
+
+async function runBatchDeleteSelectedMsgs() {
+  if (!selectedAccountId.value || !activeDialog.value || batchDeletingMsgs.value) return
+  const ids = Array.from(selectedMsgIds.value)
+  if (ids.length === 0) return toast('请先勾选需要删除的消息', 'info')
+  if (ids.length > 100) return toast('单次批量删除最多支持 100 条消息', 'error')
+  const dlg = activeDialog.value
+  const reqAccId = selectedAccountId.value
+  const ok = await askConfirm({
+    title: `批量删除 ${ids.length} 条聊天消息`,
+    message: `确定从「${dlg.title}」一次性删除已选中的 ${ids.length} 条消息？删除后无法恢复。`,
+    confirmText: `确认删除 (${ids.length})`,
+    danger: true,
+  })
+  if (!ok) return
+  batchDeletingMsgs.value = true
+  try {
+    const res = await api.batchDeleteAccountMessages(reqAccId, {
+      dialog_id: dlg.dialog_id,
+      access_hash: dlg.access_hash,
+      msg_ids: ids,
+    })
+    const removed = new Set(res.msg_ids || ids)
+    messages.value = messages.value.filter((m) => !removed.has(m.id))
+    selectedMsgIds.value = new Set()
+    multiSelectMsgs.value = false
+    toast(`已一次性批量删除 ${res.deleted} 条消息`, 'success')
+  } catch (e: any) {
+    toast(e?.message || '批量删除消息失败', 'error')
+  } finally {
+    batchDeletingMsgs.value = false
+  }
+}
+
+async function runUnpinAllMessages() {
+  dialogActionMenuOpen.value = false
+  if (!selectedAccountId.value || !activeDialog.value || unpinningAll.value) return
+  const dlg = activeDialog.value
+  const ok = await askConfirm({
+    title: '清空当前对话全部置顶',
+    message: `确定取消「${dlg.title}」中的全部置顶消息？（群组内需管理员权限）`,
+    confirmText: '确认清空置顶',
+    danger: true,
+  })
+  if (!ok) return
+  unpinningAll.value = true
+  try {
+    await api.unpinAllAccountMessages(selectedAccountId.value, {
+      dialog_id: dlg.dialog_id,
+      access_hash: dlg.access_hash,
+    })
+    for (const m of messages.value) m.pinned = false
+    toast('已清空该对话全部置顶消息', 'success')
+  } catch (e: any) {
+    toast(e?.message || '清空全部置顶失败', 'error')
+  } finally {
+    unpinningAll.value = false
+  }
+}
+
+async function moderateMessageSender(
+  msg: ChatMessageItem,
+  action: 'mute_24h' | 'mute_forever' | 'ban',
+  alsoDeleteMsg = false,
+) {
+  modMenuMsgId.value = null
+  if (!selectedAccountId.value || !activeDialog.value || moderatingMsgId.value !== null) return
+  if (!msg.sender_id || msg.sender_id <= 0 || msg.sender_id === 777000) return
+  const dlg = activeDialog.value
+  const reqAccId = selectedAccountId.value
+  const label =
+    action === 'ban'
+      ? alsoDeleteMsg
+        ? '永久封禁踢出并删除该消息'
+        : '永久封禁并踢出本群'
+      : action === 'mute_forever'
+        ? '永久禁言'
+        : '禁言 24 小时'
+  const ok = await askConfirm({
+    title: `超级群管理 · ${label}`,
+    message: `确定在「${dlg.title}」对成员「${msg.sender_name}${msg.sender_username ? ` (@${msg.sender_username})` : ''}」执行「${label}」？（需要当前账号具备群主或管理员权限）`,
+    confirmText: action === 'ban' ? '确认封禁' : '确认禁言',
+    danger: action === 'ban' || action === 'mute_forever',
+  })
+  if (!ok) return
+  moderatingMsgId.value = msg.id
+  try {
+    const res = await api.moderateGroupMember(reqAccId, dlg.dialog_id, {
+      access_hash: dlg.access_hash,
+      user_id: msg.sender_id,
+      username: msg.sender_username || '',
+      msg_id: msg.id,
+      action,
+    })
+    let deletedNote = ''
+    if (alsoDeleteMsg) {
+      try {
+        await api.deleteAccountMessage(reqAccId, msg.id, dlg.dialog_id, dlg.access_hash)
+        messages.value = messages.value.filter((m) => m.id !== msg.id)
+        deletedNote = '，并已删除该条广告消息'
+      } catch {
+        deletedNote = '（删消息失败，请确认具备删消息权限）'
+      }
+    }
+    toast(`已执行：${res.label}${deletedNote}`, 'success')
+  } catch (e: any) {
+    toast(e?.message || '群管操作失败（请确认当前账号拥有管理员权限）', 'error')
+  } finally {
+    if (moderatingMsgId.value === msg.id) moderatingMsgId.value = null
+  }
+}
+
+async function runGroupPermissionPreset(preset: 'lockdown' | 'text_only' | 'open') {
+  dialogActionMenuOpen.value = false
+  if (!selectedAccountId.value || !activeDialog.value || dialogActionBusy.value) return
+  const dlg = activeDialog.value
+  const labelMap: Record<typeof preset, string> = {
+    lockdown: '全群禁言（防刷屏锁定）',
+    text_only: '仅限纯文字（禁发媒体与外链）',
+    open: '恢复全群自由发言',
+  }
+  const ok = await askConfirm({
+    title: `群全员权限 · ${labelMap[preset]}`,
+    message: `确定将群「${dlg.title}」的全员默认权限切换为「${labelMap[preset]}」？（需要当前账号为群主或管理员）`,
+    confirmText: '确认切换',
+    danger: preset === 'lockdown',
+  })
+  if (!ok) return
+  dialogActionBusy.value = true
+  try {
+    const res = await api.setGroupPermissions(selectedAccountId.value, dlg.dialog_id, {
+      access_hash: dlg.access_hash,
+      preset,
+    })
+    toast(`已执行：${res.label}`, 'success')
+  } catch (e: any) {
+    toast(e?.message || '修改群全员权限失败（请确认管理员权限）', 'error')
+  } finally {
+    dialogActionBusy.value = false
+  }
+}
+
+function openChatPollModal() {
+  chatPollQuestion.value = ''
+  chatPollOptions.value = ['', '']
+  chatPollPublic.value = false
+  chatPollMultiple.value = false
+  chatPollQuiz.value = false
+  chatPollCorrect.value = 0
+  chatPollSolution.value = ''
+  showPollModal.value = true
+}
+
+function addChatPollOption() {
+  if (chatPollOptions.value.length < 10) chatPollOptions.value.push('')
+}
+
+function removeChatPollOption(idx: number) {
+  if (chatPollOptions.value.length <= 2) return
+  chatPollOptions.value.splice(idx, 1)
+  if (chatPollCorrect.value >= chatPollOptions.value.length) chatPollCorrect.value = 0
+}
+
+watch(chatPollQuiz, (q) => {
+  if (q) chatPollMultiple.value = false
+})
+
+async function submitChatPoll() {
+  if (!selectedAccountId.value || !activeDialog.value || sendingChatPoll.value) return
+  const q = chatPollQuestion.value.trim()
+  if (!q) return toast('请填写投票问题标题', 'error')
+  const cleanOpts = chatPollOptions.value.map((s) => s.trim()).filter(Boolean)
+  if (cleanOpts.length < 2) return toast('请至少填写 2 个非空选项', 'error')
+  if (new Set(cleanOpts.map((o) => o.toLowerCase())).size !== cleanOpts.length) {
+    return toast('投票选项不能重复', 'error')
+  }
+  const reqAcc = selectedAccountId.value
+  const dlg = activeDialog.value
+  sendingChatPoll.value = true
+  try {
+    const poll: BroadcastPollConfig = {
+      question: q,
+      options: cleanOpts,
+      public_voters: dlg.dialog_type === 'channel' ? false : chatPollPublic.value,
+      multiple_choice: chatPollQuiz.value ? false : chatPollMultiple.value,
+      quiz: chatPollQuiz.value,
+      correct_option: chatPollQuiz.value ? chatPollCorrect.value : null,
+      solution: chatPollQuiz.value ? chatPollSolution.value.trim() : '',
+    }
+    await api.sendChatPoll(reqAcc, {
+      dialog_id: dlg.dialog_id,
+      access_hash: dlg.access_hash,
+      poll,
+      is_broadcast: dlg.dialog_type === 'channel',
+      dialog_title: dlg.title,
+    })
+    showPollModal.value = false
+    toast('已发送 Telegram 原生投票', 'success')
+    if (selectedAccountId.value === reqAcc && activeDialog.value?.dialog_id === dlg.dialog_id) {
+      void loadMessages(true)
+    }
+  } catch (e: any) {
+    toast(e?.message || '发送原生投票失败', 'error')
+  } finally {
+    sendingChatPoll.value = false
+  }
+}
+
+async function runDialogNativeAction(
+  action:
+    | 'archive'
+    | 'unarchive'
+    | 'mute'
+    | 'unmute'
+    | 'pin'
+    | 'unpin'
+    | 'mark_unread'
+    | 'mark_read'
+    | 'clear_mentions_reactions'
+    | 'block'
+    | 'unblock'
+    | 'ttl_off'
+    | 'ttl_1d'
+    | 'ttl_7d'
+    | 'ttl_30d',
+) {
+  if (!selectedAccountId.value || !activeDialog.value || dialogActionBusy.value) return
+  dialogActionMenuOpen.value = false
+  const dlg = activeDialog.value
+  const reqAcc = selectedAccountId.value
+  if (action === 'block') {
+    const ok = await askConfirm({
+      title: 'Telegram 原生拉黑用户',
+      message: `确定在 Telegram 原生层拉黑「${dlg.title}」？拉黑后对方将无法再向本账号发送消息或看到在线状态（可随时在此菜单解除拉黑）。`,
+      confirmText: '确认原生拉黑',
+      danger: true,
+    })
+    if (!ok) return
+  }
+  dialogActionBusy.value = true
+  try {
+    const res = await api.performDialogAction(reqAcc, {
+      dialog_id: dlg.dialog_id,
+      access_hash: dlg.access_hash,
+      action,
+      dialog_title: dlg.title,
+    })
+    if (selectedAccountId.value === reqAcc && activeDialog.value?.dialog_id === dlg.dialog_id) {
+      if (action === 'archive') activeDialog.value.archived = true
+      else if (action === 'unarchive') activeDialog.value.archived = false
+      else if (action === 'pin') activeDialog.value.pinned = true
+      else if (action === 'unpin') activeDialog.value.pinned = false
+      else if (action === 'mark_unread') {
+        activeDialog.value.unread_count = Math.max(1, activeDialog.value.unread_count || 0)
+      } else if (action === 'mark_read') activeDialog.value.unread_count = 0
+    }
+    const inList = dialogs.value.find((d) => d.dialog_id === dlg.dialog_id)
+    if (inList) {
+      if (action === 'archive') inList.archived = true
+      else if (action === 'unarchive') inList.archived = false
+      else if (action === 'pin') inList.pinned = true
+      else if (action === 'unpin') inList.pinned = false
+      else if (action === 'mark_unread') {
+        inList.unread_count = Math.max(1, inList.unread_count || 0)
+      } else if (action === 'mark_read') inList.unread_count = 0
+    }
+    toast(`已执行：${res.label}`, 'success')
+  } catch (e: any) {
+    toast(e?.message || '执行对话操作失败', 'error')
+  } finally {
+    dialogActionBusy.value = false
+  }
+}
+
+async function cancelScheduledMessage(item: ScheduledMessageItem) {
+  if (
+    !selectedAccountId.value ||
+    !activeDialog.value ||
+    deletingScheduledId.value !== null ||
+    sendingScheduledId.value !== null
+  ) {
+    return
+  }
+  const reqAcc = selectedAccountId.value
+  const reqDid = activeDialog.value.dialog_id
+  const reqHash = activeDialog.value.access_hash
+  deletingScheduledId.value = item.id
+  try {
+    await api.deleteScheduledMessage(reqAcc, item.id, reqDid, reqHash)
+    if (selectedAccountId.value === reqAcc && activeDialog.value?.dialog_id === reqDid) {
+      scheduledMessages.value = scheduledMessages.value.filter((x) => x.id !== item.id)
+      if (scheduledMessages.value.length === 0) showScheduledDrawer.value = false
+    }
+    toast('已取消该条 Telegram 定时消息', 'success')
+  } catch (e: any) {
+    toast(e?.message || '取消定时消息失败', 'error')
+  } finally {
+    if (deletingScheduledId.value === item.id) deletingScheduledId.value = null
+  }
+}
+
+async function sendScheduledNow(item: ScheduledMessageItem) {
+  if (
+    !selectedAccountId.value ||
+    !activeDialog.value ||
+    sendingScheduledId.value !== null ||
+    deletingScheduledId.value !== null
+  ) {
+    return
+  }
+  const reqAcc = selectedAccountId.value
+  const reqDid = activeDialog.value.dialog_id
+  const reqHash = activeDialog.value.access_hash
+  sendingScheduledId.value = item.id
+  try {
+    await api.sendScheduledMessageNow(reqAcc, item.id, reqDid, reqHash)
+    if (selectedAccountId.value === reqAcc && activeDialog.value?.dialog_id === reqDid) {
+      scheduledMessages.value = scheduledMessages.value.filter((x) => x.id !== item.id)
+      if (scheduledMessages.value.length === 0) showScheduledDrawer.value = false
+      void loadMessages(true)
+    }
+    toast('已立即发出该条定时消息', 'success')
+  } catch (e: any) {
+    toast(e?.message || '立即发送定时消息失败', 'error')
+  } finally {
+    if (sendingScheduledId.value === item.id) sendingScheduledId.value = null
+  }
+}
 
 // 可折叠搜索与时间区间筛选
 const showFilterBar = ref(false)
 const msgQuery = ref('')
+const mediaFilter = ref<'all' | 'photo_video' | 'document' | 'url' | 'voice' | 'poll' | 'pinned'>('all')
+const MEDIA_FILTER_OPTIONS: { k: 'all' | 'photo_video' | 'document' | 'url' | 'voice' | 'poll' | 'pinned'; l: string }[] = [
+  { k: 'all', l: '全部消息' },
+  { k: 'photo_video', l: '图片 / 视频' },
+  { k: 'document', l: '文件 / 文档' },
+  { k: 'url', l: '外链链接' },
+  { k: 'voice', l: '语音消息' },
+  { k: 'poll', l: '投票问答' },
+  { k: 'pinned', l: '置顶消息' },
+]
+const dialogMediaCounts = ref<DialogMediaCounts | null>(null)
+let mediaCountsLoadSeq = 0
+
+function getMediaFilterCount(k: 'all' | 'photo_video' | 'document' | 'url' | 'voice' | 'poll' | 'pinned'): number | null {
+  if (k === 'all' || !dialogMediaCounts.value) return null
+  return dialogMediaCounts.value[k] ?? 0
+}
+
+async function loadDialogMediaCounts(targetAccountId: string, d: DialogSummary) {
+  const seq = ++mediaCountsLoadSeq
+  try {
+    const res = await api.getAccountDialogMediaCounts(targetAccountId, d.dialog_id, d.access_hash)
+    if (
+      isUnmounted ||
+      seq !== mediaCountsLoadSeq ||
+      selectedAccountId.value !== targetAccountId ||
+      activeDialog.value?.dialog_id !== d.dialog_id
+    ) {
+      return
+    }
+    dialogMediaCounts.value = res.counts
+  } catch {
+    // 媒体计数属于增强展示信息，失败静默忽略以免干扰主聊天流
+  }
+}
 const timePreset = ref<TimePreset>('all')
 const customFrom = ref('')
 const customTo = ref('')
@@ -275,6 +812,18 @@ function onNotesUpdated(notes: DialogNoteRecord[]) {
     next[`${r.account_id}:${r.dialog_id}`] = r
   }
   dialogNotesMap.value = next
+}
+
+function onDialogsMarkedRead(dialogIds: number[]) {
+  const idSet = new Set(dialogIds)
+  for (const d of dialogs.value) {
+    if (idSet.has(d.dialog_id)) {
+      d.unread_count = 0
+    }
+  }
+  if (activeDialog.value && idSet.has(activeDialog.value.dialog_id)) {
+    activeDialog.value.unread_count = 0
+  }
 }
 
 function isFollowUpOverdue(raw?: string): boolean {
@@ -646,6 +1195,7 @@ async function pollNewMessages() {
           oldestId.value = messages.value[0]?.id ?? oldestId.value
           hasMore.value = true
         }
+        void runAutoTranslateForMessages(fresh)
         const latest = fresh[fresh.length - 1]
         activeDialog.value.last_message_text = latest.text
           ? latest.text.slice(0, 120)
@@ -674,7 +1224,9 @@ async function pollNewMessages() {
   }
 }
 
-const hasActiveMsgFilter = computed(() => Boolean(msgQuery.value.trim()) || timePreset.value !== 'all')
+const hasActiveMsgFilter = computed(
+  () => Boolean(msgQuery.value.trim()) || timePreset.value !== 'all' || mediaFilter.value !== 'all',
+)
 
 interface GroupedMessage {
   msg: ChatMessageItem
@@ -814,6 +1366,83 @@ async function loadDialogs(reconnect = false) {
   }
 }
 
+// 频道帖子评论区查看与直接回复抽屉状态
+const commentsModalMsg = ref<ChatMessageItem | null>(null)
+const commentsThread = ref<PostCommentsThread | null>(null)
+const loadingComments = ref(false)
+const commentsError = ref('')
+const commentInput = ref('')
+const commentReplyTo = ref<PostCommentItem | null>(null)
+const sendingComment = ref(false)
+
+async function openPostComments(msg: ChatMessageItem) {
+  if (!activeDialog.value || !selectedAccountId.value) return
+  commentsModalMsg.value = msg
+  commentsThread.value = null
+  commentsError.value = ''
+  commentInput.value = ''
+  commentReplyTo.value = null
+  loadingComments.value = true
+  try {
+    const res = await api.getPostComments(selectedAccountId.value, {
+      dialog_id: activeDialog.value.dialog_id,
+      msg_id: msg.id,
+      access_hash: activeDialog.value.access_hash,
+      limit: 60,
+    })
+    commentsThread.value = res.thread
+    if (res.thread && res.thread.total_count > (msg.replies_count || 0)) {
+      msg.replies_count = res.thread.total_count
+    }
+  } catch (e: any) {
+    commentsError.value = e?.message || '读取帖子评论区失败'
+  } finally {
+    loadingComments.value = false
+  }
+}
+
+async function submitPostComment() {
+  const msg = commentsModalMsg.value
+  const text = commentInput.value.trim()
+  if (!msg || !activeDialog.value || !selectedAccountId.value || !text || sendingComment.value) return
+  sendingComment.value = true
+  try {
+    const res = await api.sendPostComment(selectedAccountId.value, {
+      dialog_id: activeDialog.value.dialog_id,
+      access_hash: activeDialog.value.access_hash,
+      msg_id: msg.id,
+      text,
+      reply_to_comment_id: commentReplyTo.value?.id ?? null,
+    })
+    if (commentsThread.value) {
+      commentsThread.value.comments.push(res.comment)
+      commentsThread.value.total_count += 1
+    }
+    msg.replies_count = (msg.replies_count || 0) + 1
+    commentInput.value = ''
+    commentReplyTo.value = null
+    toast('评论已发布至讨论区', 'success')
+  } catch (e: any) {
+    toast(e?.message || '发表评论失败', 'error')
+  } finally {
+    sendingComment.value = false
+  }
+}
+
+async function dmCommentAuthor(username: string) {
+  if (!selectedAccountId.value || !username) return
+  try {
+    const res = await api.resolveAccountDialog(
+      selectedAccountId.value,
+      `@${username.replace(/^@+/, '')}`,
+    )
+    commentsModalMsg.value = null
+    await openDialog(res.dialog)
+  } catch (e: any) {
+    toast(e?.message || '发起私聊失败', 'error')
+  }
+}
+
 async function openDialog(d: DialogSummary): Promise<boolean> {
   const targetAccountId = selectedAccountId.value
   messagesLoadSeq += 1
@@ -827,6 +1456,7 @@ async function openDialog(d: DialogSummary): Promise<boolean> {
   activePinnedIdx.value = 0
   showJumpToBottom.value = false
   unreadBelowCount.value = 0
+  mediaFilter.value = 'all'
   replyTarget.value = null
   editingMsg.value = null
   editingMsgText.value = ''
@@ -837,7 +1467,18 @@ async function openDialog(d: DialogSummary): Promise<boolean> {
   imageLoaded.value = {}
   imageError.value = {}
   imageRetry.value = {}
+  scheduledMessages.value = []
+  showScheduledDrawer.value = false
+  scheduledLoadSeq += 1
+  dialogMediaCounts.value = null
+  mediaCountsLoadSeq += 1
   const loaded = await loadMessages(true)
+  if (loaded && selectedAccountId.value === targetAccountId && activeDialog.value?.dialog_id === d.dialog_id) {
+    void loadDialogMediaCounts(targetAccountId, d)
+  }
+  if (loaded && d.can_send && selectedAccountId.value === targetAccountId && activeDialog.value?.dialog_id === d.dialog_id) {
+    void loadScheduledMessages(true)
+  }
   // 仅当消息真正拉取成功且用户仍停留在当前对话时才标记已读，避免拉取失败或快速切换时误消未读红点
   if (
     loaded &&
@@ -883,6 +1524,7 @@ async function loadMessages(reset = true): Promise<boolean> {
       limit: 50,
       offset_id: reset ? 0 : (oldestId.value ?? 0),
       q: msgQuery.value,
+      media_filter: mediaFilter.value !== 'all' ? mediaFilter.value : undefined,
       date_from,
       date_to,
     })
@@ -901,6 +1543,7 @@ async function loadMessages(reset = true): Promise<boolean> {
       oldestId.value = page.oldest_id
       hasMore.value = page.has_more
       await scrollToBottom()
+      void runAutoTranslateForMessages(page.messages)
     } else {
       const existingIds = new Set(messages.value.map((m) => m.id))
       const older = page.messages.filter((m) => !existingIds.has(m.id))
@@ -911,6 +1554,7 @@ async function loadMessages(reset = true): Promise<boolean> {
       if (scrollBox.value) {
         scrollBox.value.scrollTop = scrollBox.value.scrollHeight - prevHeight
       }
+      void runAutoTranslateForMessages(older)
     }
     return true
   } catch (e: any) {
@@ -936,9 +1580,18 @@ async function loadMessages(reset = true): Promise<boolean> {
   }
 }
 
+function selectMediaFilter(
+  next: 'all' | 'photo_video' | 'document' | 'url' | 'voice' | 'poll' | 'pinned',
+) {
+  if (mediaFilter.value === next) return
+  mediaFilter.value = next
+  void loadMessages(true)
+}
+
 function resetMessageFilters() {
   const presetChanged = timePreset.value !== 'all'
   msgQuery.value = ''
+  mediaFilter.value = 'all'
   timePreset.value = 'all'
   customFrom.value = ''
   customTo.value = ''
@@ -962,6 +1615,7 @@ async function exportCurrent(format: 'txt' | 'json') {
     format,
     limit: 1000,
     q: msgQuery.value,
+    media_filter: mediaFilter.value !== 'all' ? mediaFilter.value : undefined,
     date_from,
     date_to,
     title: activeDialog.value.title,
@@ -984,21 +1638,24 @@ async function exportCurrent(format: 'txt' | 'json') {
 async function onComposerSent(payload: {
   message: ChatMessageItem
   previewText: string
+  scheduled?: boolean
   autoClaimed?: DialogNoteRecord | null
   crmAdvanced?: boolean
 }) {
-  if (!messages.value.some((m) => m.id === payload.message.id)) {
-    messages.value.push(payload.message)
-    if (!hasActiveMsgFilter.value && messages.value.length > MAX_LIVE_MESSAGES) {
-      messages.value = messages.value.slice(-MAX_LIVE_MESSAGES)
-      oldestId.value = messages.value[0]?.id ?? oldestId.value
-      hasMore.value = true
+  if (!payload.scheduled) {
+    if (!messages.value.some((m) => m.id === payload.message.id)) {
+      messages.value.push(payload.message)
+      if (!hasActiveMsgFilter.value && messages.value.length > MAX_LIVE_MESSAGES) {
+        messages.value = messages.value.slice(-MAX_LIVE_MESSAGES)
+        oldestId.value = messages.value[0]?.id ?? oldestId.value
+        hasMore.value = true
+      }
     }
-  }
-  if (activeDialog.value) {
-    activeDialog.value.last_message_text = payload.previewText
-    activeDialog.value.last_message_time = payload.message.date
-    activeDialog.value.last_message_ts = payload.message.date_ts
+    if (activeDialog.value) {
+      activeDialog.value.last_message_text = payload.previewText
+      activeDialog.value.last_message_time = payload.message.date
+      activeDialog.value.last_message_ts = payload.message.date_ts
+    }
   }
   if (payload.autoClaimed) {
     notesLoadSeq += 1
@@ -1008,7 +1665,12 @@ async function onComposerSent(payload: {
   if (payload.crmAdvanced && activeDialog.value && isPrivateCustomerDialog.value) {
     loadActiveLead(activeDialog.value.dialog_id)
   }
-  await scrollToBottom()
+  if (payload.scheduled) {
+    void loadScheduledMessages(true)
+    showScheduledDrawer.value = true
+  } else {
+    await scrollToBottom()
+  }
 }
 
 function findMessageSnippet(id: number): string {
@@ -1043,10 +1705,124 @@ const activeAccountLabel = computed(() => {
   return acc ? accountLabel(acc) : ''
 })
 
-// 消息实时翻译结果缓存（切对话自动清空）
+// 消息实时翻译结果缓存（切对话清空当前视图映射，并保留有界跨切对话内存缓存防重复调用接口）
 const translatedMap = ref<Record<number, string>>({})
 const translatingMsgIds = ref<Set<number>>(new Set())
 const translateEnabled = computed(() => Boolean(store.settings?.translate_enabled))
+const autoTranslateIncoming = ref<boolean>(
+  (() => {
+    try {
+      return localStorage.getItem('tg_inbox_auto_translate') === '1'
+    } catch {
+      return false
+    }
+  })(),
+)
+const translationCache = new Map<string, string>()
+
+function cacheTranslation(key: string, translated: string) {
+  if (translationCache.size >= 2000) {
+    const firstKey = translationCache.keys().next().value
+    if (firstKey !== undefined) translationCache.delete(firstKey)
+  }
+  translationCache.set(key, translated)
+}
+
+function shouldAutoTranslateText(text: string, targetLang: string): boolean {
+  const trimmed = text.trim()
+  if (trimmed.length < 2) return false
+  // 跳过纯数字/符号/链接，节省翻译额度
+  if (!/[A-Za-z\u00C0-\u024F\u0400-\u04FF\u3040-\u30FF\uAC00-\uD7AF\u0E00-\u0E7F\u0600-\u06FF\u4E00-\u9FFF]/.test(trimmed)) {
+    return false
+  }
+  if (targetLang.toLowerCase().startsWith('zh')) {
+    const cjk = (trimmed.match(/[\u4E00-\u9FFF]/g) || []).length
+    const foreign = (trimmed.match(/[A-Za-z\u0400-\u04FF\u3040-\u30FF\uAC00-\uD7AF\u0E00-\u0E7F\u0600-\u06FF]/g) || []).length
+    if (cjk >= 2 && cjk >= foreign) return false
+  }
+  return true
+}
+
+function toggleAutoTranslateIncoming() {
+  autoTranslateIncoming.value = !autoTranslateIncoming.value
+  try {
+    localStorage.setItem('tg_inbox_auto_translate', autoTranslateIncoming.value ? '1' : '0')
+  } catch {
+    // ignore storage errors
+  }
+  if (autoTranslateIncoming.value) {
+    toast('已开启来信自动翻译（仅翻译外语来信并缓存结果）', 'info')
+    void runAutoTranslateForMessages(messages.value)
+  } else {
+    toast('已关闭来信自动翻译', 'info')
+  }
+}
+
+async function runAutoTranslateForMessages(list: ChatMessageItem[]) {
+  if (
+    isUnmounted ||
+    !autoTranslateIncoming.value ||
+    !translateEnabled.value ||
+    !selectedAccountId.value ||
+    !activeDialog.value ||
+    list.length === 0
+  ) {
+    return
+  }
+  const reqAccId = selectedAccountId.value
+  const reqDialogId = activeDialog.value.dialog_id
+  const reqKey = `${reqAccId}:${reqDialogId}`
+  const targetLang = store.settings?.translate_default_target || 'zh-CN'
+
+  // 先同步命中本地缓存
+  const pending: ChatMessageItem[] = []
+  const cachedPatch: Record<number, string> = {}
+  for (const m of list) {
+    if (m.outgoing || !m.text?.trim()) continue
+    if (translatedMap.value[m.id] || translatingMsgIds.value.has(m.id)) continue
+    const ckey = `${reqKey}:${m.id}:${targetLang}`
+    const hit = translationCache.get(ckey)
+    if (hit) {
+      cachedPatch[m.id] = hit
+      continue
+    }
+    if (shouldAutoTranslateText(m.text, targetLang)) {
+      pending.push(m)
+    }
+  }
+  if (Object.keys(cachedPatch).length > 0 && `${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey) {
+    translatedMap.value = { ...translatedMap.value, ...cachedPatch }
+  }
+  if (pending.length === 0) return
+
+  // 仅自动翻译最新 12 条未译外语来信，限制并发 2 路避免打满翻译配额
+  const queue = pending.slice(-12)
+  let cursor = 0
+  const worker = async () => {
+    while (cursor < queue.length) {
+      if (isUnmounted || !autoTranslateIncoming.value) return
+      if (`${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` !== reqKey) return
+      const msg = queue[cursor++]
+      if (!msg || translatedMap.value[msg.id] || translatingMsgIds.value.has(msg.id)) continue
+      setMsgBusyFlag(translatingMsgIds, msg.id, true)
+      try {
+        const res = await api.translateInboxText(msg.text, targetLang)
+        const ckey = `${reqKey}:${msg.id}:${targetLang}`
+        cacheTranslation(ckey, res.translated)
+        if (!isUnmounted && `${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey) {
+          translatedMap.value = { ...translatedMap.value, [msg.id]: res.translated }
+        }
+      } catch {
+        // 静默跳过单条自动翻译失败，不弹刷屏错误
+      } finally {
+        if (`${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey) {
+          setMsgBusyFlag(translatingMsgIds, msg.id, false)
+        }
+      }
+    }
+  }
+  await Promise.all([worker(), worker()])
+}
 
 // AI 对话摘要与客户意向评级状态（切对话自动清空）
 const aiSummary = ref<InboxSummaryResult | null>(null)
@@ -1064,6 +1840,12 @@ watch(
     aiSummarySeq += 1
     aiSummary.value = null
     summarizingDialog.value = false
+    modMenuMsgId.value = null
+    multiSelectMsgs.value = false
+    selectedMsgIds.value = new Set()
+    batchForwardIds.value = []
+    pollMultiDraft.value = {}
+    votingPollMsgId.value = null
   },
 )
 
@@ -1120,12 +1902,17 @@ async function runAiSummary() {
 async function translateMessage(msg: ChatMessageItem) {
   if (!msg.text?.trim() || translatingMsgIds.value.has(msg.id) || deletingMsgId.value === msg.id) return
   const reqKey = `${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}`
+  const targetLang = store.settings?.translate_default_target || 'zh-CN'
+  const ckey = `${reqKey}:${msg.id}:${targetLang}`
+  const cached = translationCache.get(ckey)
+  if (cached) {
+    translatedMap.value = { ...translatedMap.value, [msg.id]: cached }
+    return
+  }
   setMsgBusyFlag(translatingMsgIds, msg.id, true)
   try {
-    const res = await api.translateInboxText(
-      msg.text,
-      store.settings?.translate_default_target || 'zh-CN',
-    )
+    const res = await api.translateInboxText(msg.text, targetLang)
+    cacheTranslation(ckey, res.translated)
     if (!isUnmounted && `${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey) {
       translatedMap.value = { ...translatedMap.value, [msg.id]: res.translated }
     }
@@ -1194,6 +1981,8 @@ watch(selectedAccountId, (nextId) => {
   }
   messagesLoadSeq += 1
   resolveSeq += 1
+  mediaCountsLoadSeq += 1
+  dialogMediaCounts.value = null
   loadingMessages.value = false
   loadingOlder.value = false
   activeDialog.value = null
@@ -1204,6 +1993,7 @@ watch(selectedAccountId, (nextId) => {
   activePinnedIdx.value = 0
   showJumpToBottom.value = false
   unreadBelowCount.value = 0
+  mediaFilter.value = 'all'
   replyTarget.value = null
   editingMsg.value = null
   editingMsgText.value = ''
@@ -1426,6 +2216,7 @@ onBeforeUnmount(() => {
       @select-inbox-item="openInboxItem"
       @dialog-resolved="onDialogResolved"
       @notes-updated="onNotesUpdated"
+      @dialogs-marked-read="onDialogsMarkedRead"
     />
 
     <!-- Right Column: Recessed Chat Window + Inline Images + Collapsible Search + Composer -->
@@ -1569,6 +2360,34 @@ onBeforeUnmount(() => {
               CRM
             </button>
             <button
+              v-if="activeDialog.can_send && (activeDialog.dialog_type === 'group' || activeDialog.dialog_type === 'channel')"
+              class="btn btn-xs"
+              title="在当前群组或频道直接发起一条 Telegram 原生投票/问答"
+              @click="openChatPollModal"
+            >
+              <Sparkles class="h-3 w-3 text-[var(--accent)]" />
+              发投票
+            </button>
+            <button
+              v-if="activeDialog.can_send && scheduledMessages.length > 0"
+              class="btn btn-xs !bg-amber-100 !text-amber-800 dark:!bg-amber-500/20 dark:!text-amber-200"
+              title="查看或取消当前对话挂在 Telegram 服务端的待发定时消息"
+              @click="showScheduledDrawer = !showScheduledDrawer"
+            >
+              <Clock class="h-3 w-3" />
+              <span class="tabular-nums">定时队列 ({{ scheduledMessages.length }})</span>
+            </button>
+            <button
+              v-if="translateEnabled"
+              class="btn btn-xs"
+              :class="autoTranslateIncoming ? '!bg-[var(--accent-soft)] !text-[var(--accent)]' : ''"
+              title="开启后自动将本对话新加载或新到达的外语来信译为中文（自动缓存防重复消耗额度）"
+              @click="toggleAutoTranslateIncoming"
+            >
+              <Languages class="h-3 w-3" />
+              {{ autoTranslateIncoming ? '自动译:开' : '自动译' }}
+            </button>
+            <button
               class="btn btn-xs"
               :class="livePoll ? '!bg-[#dcf2e7] !text-[#0a6b48] dark:!bg-emerald-500/20 dark:!text-emerald-200' : ''"
               title="开启后每 6 秒自动增量拉取新消息"
@@ -1589,6 +2408,16 @@ onBeforeUnmount(() => {
               <Filter class="h-3 w-3" />
               搜索 / 筛选
             </button>
+            <button
+              class="btn btn-xs"
+              :class="multiSelectMsgs ? '!bg-[var(--accent)] !text-[var(--accent-ink)]' : ''"
+              :disabled="messages.length === 0"
+              title="开启消息多选模式，一次勾选并批量删除多条消息"
+              @click="multiSelectMsgs = !multiSelectMsgs; selectedMsgIds = new Set()"
+            >
+              <CheckSquare class="h-3 w-3" />
+              多选
+            </button>
             <button class="btn btn-xs" :disabled="loadingMessages" title="刷新消息" @click="loadMessages(true)">
               <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': loadingMessages }" />
               刷新
@@ -1601,6 +2430,157 @@ onBeforeUnmount(() => {
               <Download class="h-3 w-3" />
               JSON
             </button>
+            <div class="relative">
+              <button
+                type="button"
+                class="btn btn-xs"
+                :disabled="dialogActionBusy"
+                title="归档/静音当前对话，或对私聊用户执行 Telegram 原生拉黑/解封"
+                @click.stop="dialogActionMenuOpen = !dialogActionMenuOpen"
+              >
+                <span>{{ dialogActionBusy ? '处理中…' : '管理' }}</span>
+                <ChevronDown class="h-3 w-3 opacity-70" />
+              </button>
+              <div
+                v-if="dialogActionMenuOpen"
+                class="fixed inset-0 z-20"
+                @click="dialogActionMenuOpen = false"
+              ></div>
+              <div
+                v-if="dialogActionMenuOpen"
+                class="absolute right-0 z-30 mt-1 w-44 overflow-hidden rounded-[8px] border border-[var(--line)] bg-[var(--surface)] p-1 text-xs shadow-lg"
+              >
+                <button
+                  type="button"
+                  class="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                  @click="runDialogNativeAction(activeDialog.pinned ? 'unpin' : 'pin')"
+                >
+                  <span>{{ activeDialog.pinned ? '取消置顶对话' : '置顶此对话' }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                  @click="runDialogNativeAction('mark_unread')"
+                >
+                  <span>标记为未读</span>
+                </button>
+                <button
+                  type="button"
+                  class="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                  @click="runDialogNativeAction('clear_mentions_reactions')"
+                >
+                  <span>清空 @提及 / ❤反应红点</span>
+                </button>
+                <button
+                  type="button"
+                  class="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                  @click="runDialogNativeAction(activeDialog.archived ? 'unarchive' : 'archive')"
+                >
+                  <span>{{ activeDialog.archived ? '移出归档' : '归档此对话' }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                  @click="runDialogNativeAction('mute')"
+                >
+                  <span>静音通知</span>
+                </button>
+                <button
+                  type="button"
+                  class="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                  @click="runDialogNativeAction('unmute')"
+                >
+                  <span>取消静音</span>
+                </button>
+                <button
+                  type="button"
+                  class="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                  :disabled="unpinningAll"
+                  @click="runUnpinAllMessages"
+                >
+                  <span>清空全部置顶消息</span>
+                </button>
+                <div
+                  v-if="!activeDialog.is_official && activeDialog.dialog_id !== 777000"
+                  class="my-1 border-t border-[var(--line-subtle)] px-2 pt-1.5 pb-1"
+                >
+                  <div class="mb-1 text-[10.5px] font-medium text-[var(--muted)]">
+                    消息定时自毁（Auto-Delete）
+                  </div>
+                  <div class="grid grid-cols-4 gap-1">
+                    <button
+                      type="button"
+                      class="rounded-[4px] border border-[var(--line)] bg-[var(--surface-alt)] px-1.5 py-1 text-center text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]"
+                      @click="runDialogNativeAction('ttl_off')"
+                    >
+                      关闭
+                    </button>
+                    <button
+                      type="button"
+                      class="rounded-[4px] border border-[var(--line)] bg-[var(--surface-alt)] px-1.5 py-1 text-center text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]"
+                      @click="runDialogNativeAction('ttl_1d')"
+                    >
+                      1 天
+                    </button>
+                    <button
+                      type="button"
+                      class="rounded-[4px] border border-[var(--line)] bg-[var(--surface-alt)] px-1.5 py-1 text-center text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]"
+                      @click="runDialogNativeAction('ttl_7d')"
+                    >
+                      7 天
+                    </button>
+                    <button
+                      type="button"
+                      class="rounded-[4px] border border-[var(--line)] bg-[var(--surface-alt)] px-1.5 py-1 text-center text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]"
+                      @click="runDialogNativeAction('ttl_30d')"
+                    >
+                      30 天
+                    </button>
+                  </div>
+                </div>
+                <template v-if="store.role !== 'support' && activeDialog.dialog_type === 'group'">
+                  <div class="my-1 border-t border-[var(--line-subtle)]"></div>
+                  <button
+                    type="button"
+                    class="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-500/10"
+                    @click="runGroupPermissionPreset('lockdown')"
+                  >
+                    <span>全群禁言（防刷屏）</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-amber-700 hover:bg-amber-50 dark:text-amber-300 dark:hover:bg-amber-500/10"
+                    @click="runGroupPermissionPreset('text_only')"
+                  >
+                    <span>仅限纯文字发言</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-emerald-700 hover:bg-emerald-50 dark:text-emerald-300 dark:hover:bg-emerald-500/10"
+                    @click="runGroupPermissionPreset('open')"
+                  >
+                    <span>恢复全群自由发言</span>
+                  </button>
+                </template>
+                <template v-if="activeDialog.dialog_type === 'private' && !activeDialog.is_official && activeDialog.dialog_id !== 777000">
+                  <div class="my-1 border-t border-[var(--line-subtle)]"></div>
+                  <button
+                    type="button"
+                    class="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-500/10"
+                    @click="runDialogNativeAction('block')"
+                  >
+                    <span>Telegram 原生拉黑</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                    @click="runDialogNativeAction('unblock')"
+                  >
+                    <span>解除原生拉黑</span>
+                  </button>
+                </template>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -1680,6 +2660,36 @@ onBeforeUnmount(() => {
             </button>
           </div>
 
+          <!-- Telegram 原生共享媒体库分类服务端直筛 (InputMessagesFilter*) -->
+          <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+            <span class="text-[var(--muted)]">共享媒体直筛：</span>
+            <button
+              v-for="opt in MEDIA_FILTER_OPTIONS"
+              :key="opt.k"
+              type="button"
+              class="cursor-pointer rounded-full px-2.5 py-0.5 font-medium transition-colors"
+              :class="
+                mediaFilter === opt.k
+                  ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
+                  : 'bg-[var(--surface)] text-[var(--ink-secondary)] hover:text-[var(--ink)]'
+              "
+              @click="selectMediaFilter(opt.k)"
+            >
+              <span>{{ opt.l }}</span>
+              <span
+                v-if="(getMediaFilterCount(opt.k) ?? 0) > 0"
+                class="ml-1 inline-block rounded-full px-1.5 text-[10px] tabular-nums"
+                :class="
+                  mediaFilter === opt.k
+                    ? 'bg-white/20 text-[var(--accent-ink)]'
+                    : 'bg-[var(--surface-alt)] text-[var(--muted)]'
+                "
+              >
+                {{ getMediaFilterCount(opt.k) }}
+              </span>
+            </button>
+          </div>
+
           <div v-if="timePreset === 'custom'" class="flex flex-wrap items-center gap-2 text-xs">
             <span class="text-[var(--muted)]">时间范围</span>
             <input v-model="customFrom" type="datetime-local" class="input !w-auto !bg-[var(--surface)] !py-1 !text-xs" />
@@ -1689,15 +2699,58 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- 置顶消息快速定位条（类似 Telegram 原生顶部置顶栏，点击循环定位至置顶消息） -->
-        <button
-          v-if="activePinnedMsg"
-          type="button"
-          class="flex w-full cursor-pointer items-center justify-between gap-2.5 border-b border-[var(--line-subtle)] bg-[var(--surface)] px-4 py-2 text-left text-xs transition hover:bg-[var(--surface-hover)]"
-          title="点击定位至置顶消息（多条置顶时依次循环切换）"
-          @click="cycleAndJumpPinned"
+        <!-- 消息多选批量删除工具条 -->
+        <div
+          v-if="multiSelectMsgs"
+          class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] bg-[var(--accent-soft)] px-4 py-2 text-xs"
         >
-          <div class="flex min-w-0 items-center gap-2">
+          <div class="flex items-center gap-2 font-medium text-[var(--ink)]">
+            <span class="tabular-nums">已勾选 {{ selectedMsgIds.size }} 条消息</span>
+            <button type="button" class="btn btn-xs" @click="toggleSelectAllLoadedMsgs">
+              {{ selectedMsgIds.size === messages.length && messages.length > 0 ? '取消全选' : '全选当前 (≤100)' }}
+            </button>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              class="btn btn-primary btn-xs"
+              :disabled="batchDeletingMsgs || selectedMsgIds.size === 0"
+              @click="openBatchForwardModal"
+            >
+              <Forward class="h-3 w-3" />
+              批量转发 ({{ selectedMsgIds.size }})
+            </button>
+            <button
+              type="button"
+              class="btn btn-danger btn-xs"
+              :disabled="batchDeletingMsgs || selectedMsgIds.size === 0"
+              @click="runBatchDeleteSelectedMsgs"
+            >
+              <Trash2 class="h-3 w-3" />
+              {{ batchDeletingMsgs ? '删除中…' : `批量删除 (${selectedMsgIds.size})` }}
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs"
+              :disabled="batchDeletingMsgs"
+              @click="multiSelectMsgs = false; selectedMsgIds = new Set()"
+            >
+              取消
+            </button>
+          </div>
+        </div>
+
+        <!-- 置顶消息快速定位条（类似 Telegram 原生顶部置顶栏，点击循环定位至置顶消息 + 一键清空全部置顶） -->
+        <div
+          v-if="activePinnedMsg"
+          class="flex w-full items-center justify-between gap-2 border-b border-[var(--line-subtle)] bg-[var(--surface)] px-4 py-2 text-xs"
+        >
+          <button
+            type="button"
+            class="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left transition hover:opacity-80"
+            title="点击定位至置顶消息（多条置顶时依次循环切换）"
+            @click="cycleAndJumpPinned"
+          >
             <Pin class="h-3.5 w-3.5 shrink-0 text-amber-600" />
             <div class="min-w-0">
               <div class="flex items-center gap-1.5 text-[11px] font-semibold text-amber-700 dark:text-amber-400">
@@ -1710,9 +2763,17 @@ onBeforeUnmount(() => {
                 {{ activePinnedMsg.text || activePinnedMsg.media_label || `消息 #${activePinnedMsg.id}` }}
               </div>
             </div>
-          </div>
-          <span class="shrink-0 text-[11px] text-[var(--muted)]">点击定位</span>
-        </button>
+          </button>
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs shrink-0 text-[11px] text-[var(--muted)] hover:text-rose-600"
+            :disabled="unpinningAll"
+            title="清空当前对话中的全部置顶消息"
+            @click="runUnpinAllMessages"
+          >
+            {{ unpinningAll ? '清空中…' : '全部取消置顶' }}
+          </button>
+        </div>
 
         <!-- Recessed Chat Canvas with Date Dividers, Grouped Avatars, Real Images & Floating Jump-to-Latest -->
         <div class="relative flex-1 overflow-hidden">
@@ -1780,8 +2841,17 @@ onBeforeUnmount(() => {
                   entry.msg.outgoing ? 'justify-end' : 'justify-start',
                   entry.isFirstInGroup ? 'mt-3' : 'mt-1',
                   highlightedMsgId === entry.msg.id ? 'ring-2 ring-[var(--accent)] ring-offset-2 ring-offset-[var(--chat-canvas)]' : '',
+                  multiSelectMsgs && selectedMsgIds.has(entry.msg.id) ? 'bg-[var(--accent-soft)] px-1.5 py-0.5' : '',
                 ]"
+                @click="multiSelectMsgs && toggleSelectMsg(entry.msg.id)"
               >
+                <input
+                  v-if="multiSelectMsgs"
+                  type="checkbox"
+                  class="mb-2 shrink-0 cursor-pointer"
+                  :checked="selectedMsgIds.has(entry.msg.id)"
+                  @click.stop="toggleSelectMsg(entry.msg.id)"
+                />
                 <!-- Incoming Sender Monogram Avatar (only on first message in turn, spacer otherwise) -->
                 <template v-if="!entry.msg.outgoing">
                   <div
@@ -1863,6 +2933,33 @@ onBeforeUnmount(() => {
                     @click="forwardingMsg = entry.msg"
                   >
                     <Forward class="h-3 w-3" />
+                  </button>
+                  <button
+                    v-if="buildMessagePostLink(entry.msg.id)"
+                    type="button"
+                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)]"
+                    title="复制帖子链接 (t.me/...)"
+                    @click="copyText(buildMessagePostLink(entry.msg.id))"
+                  >
+                    <Link2 class="h-3 w-3" />
+                  </button>
+                  <button
+                    v-if="store.role !== 'support' && buildMessagePostLink(entry.msg.id)"
+                    type="button"
+                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--accent)]"
+                    title="一键设为「批量转发群发」源帖"
+                    @click="handoffMessageToBroadcast(entry.msg.id)"
+                  >
+                    <Megaphone class="h-3 w-3" />
+                  </button>
+                  <button
+                    v-if="store.role !== 'support' && buildMessagePostLink(entry.msg.id)"
+                    type="button"
+                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-amber-600 hover:bg-amber-50 dark:text-amber-400 dark:hover:bg-amber-500/15"
+                    title="一键带入「帖子氛围组」点赞/刷浏览/评论"
+                    @click="handoffMessageToEngage(entry.msg.id)"
+                  >
+                    <Flame class="h-3 w-3" />
                   </button>
                   <button
                     v-if="activeDialog.can_send"
@@ -2048,7 +3145,148 @@ onBeforeUnmount(() => {
                     </button>
                   </div>
 
-                  <!-- Other non-downloadable media tags (poll / contact / geo / webpage) -->
+                  <!-- Interactive Native Telegram Poll / Quiz Card -->
+                  <div
+                    v-else-if="entry.msg.poll"
+                    class="px-3.5 pt-2.5 pb-1"
+                  >
+                    <div
+                      class="min-w-[240px] max-w-[340px] space-y-2 rounded-[6px] p-2.5 text-xs"
+                      :class="
+                        entry.msg.outgoing
+                          ? 'bg-white/15 text-[var(--accent-ink)] dark:bg-black/20'
+                          : 'border border-[var(--line-subtle)] bg-[var(--surface-alt)] text-[var(--ink)]'
+                      "
+                    >
+                      <div class="flex items-start justify-between gap-2">
+                        <div class="font-semibold leading-snug">{{ entry.msg.poll.question }}</div>
+                        <span
+                          class="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium"
+                          :class="
+                            entry.msg.outgoing
+                              ? 'bg-white/20 text-[var(--accent-ink)]'
+                              : 'bg-[var(--surface)] text-[var(--muted)]'
+                          "
+                        >
+                          {{
+                            entry.msg.poll.closed
+                              ? '已截止'
+                              : entry.msg.poll.quiz
+                                ? '问答'
+                                : entry.msg.poll.multiple_choice
+                                  ? '多选投票'
+                                  : '投票'
+                          }}
+                        </span>
+                      </div>
+                      <div class="space-y-1.5">
+                        <button
+                          v-for="opt in entry.msg.poll.options"
+                          :key="opt.option_b64"
+                          type="button"
+                          :disabled="
+                            votingPollMsgId === entry.msg.id ||
+                            entry.msg.poll.closed ||
+                            (pollHasVoted(entry.msg) && !entry.msg.poll.multiple_choice)
+                          "
+                          class="relative block w-full overflow-hidden rounded-[5px] border px-2.5 py-1.5 text-left transition disabled:cursor-default"
+                          :class="[
+                            opt.correct
+                              ? 'border-emerald-500/70 bg-emerald-500/15'
+                              : opt.chosen || pollMultiDraft[entry.msg.id]?.includes(opt.option_b64)
+                                ? entry.msg.outgoing
+                                  ? 'border-white/70 bg-white/25'
+                                  : 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                                : entry.msg.outgoing
+                                  ? 'border-white/20 hover:bg-white/10'
+                                  : 'border-[var(--line)] bg-[var(--surface)] hover:bg-[var(--surface-hover)]',
+                          ]"
+                          @click.stop="
+                            entry.msg.poll.multiple_choice && !pollHasVoted(entry.msg)
+                              ? toggleMultiPollDraft(entry.msg.id, opt.option_b64)
+                              : !pollHasVoted(entry.msg) && !entry.msg.poll.closed
+                                ? submitPollVote(entry.msg, [opt.option_b64])
+                                : undefined
+                          "
+                        >
+                          <div
+                            v-if="pollHasVoted(entry.msg) || entry.msg.poll.closed || entry.msg.poll.total_voters > 0"
+                            class="pointer-events-none absolute inset-y-0 left-0 transition-all duration-300"
+                            :class="
+                              opt.correct
+                                ? 'bg-emerald-500/20'
+                                : entry.msg.outgoing
+                                  ? 'bg-white/15'
+                                  : 'bg-[var(--accent)]/12'
+                            "
+                            :style="{ width: `${pollOptionPct(opt.voters, entry.msg.poll.total_voters)}%` }"
+                          ></div>
+                          <div class="relative flex items-center justify-between gap-2">
+                            <span class="flex min-w-0 items-center gap-1.5">
+                              <span v-if="opt.chosen" class="font-bold">✓</span>
+                              <span
+                                v-else-if="entry.msg.poll.multiple_choice && !pollHasVoted(entry.msg)"
+                                class="inline-block h-3 w-3 shrink-0 rounded border"
+                                :class="
+                                  pollMultiDraft[entry.msg.id]?.includes(opt.option_b64)
+                                    ? 'border-current bg-current opacity-80'
+                                    : 'border-current opacity-40'
+                                "
+                              ></span>
+                              <span class="break-words">{{ opt.text }}</span>
+                            </span>
+                            <span
+                              v-if="pollHasVoted(entry.msg) || entry.msg.poll.closed || opt.voters > 0"
+                              class="shrink-0 text-[10.5px] font-medium tabular-nums opacity-85"
+                            >
+                              {{ pollOptionPct(opt.voters, entry.msg.poll.total_voters) }}% ({{ opt.voters }})
+                            </span>
+                          </div>
+                        </button>
+                      </div>
+                      <div
+                        v-if="entry.msg.poll.solution"
+                        class="rounded-[4px] px-2 py-1 text-[11px] leading-snug"
+                        :class="
+                          entry.msg.outgoing
+                            ? 'bg-white/15 text-[var(--accent-ink)]'
+                            : 'bg-emerald-50 text-emerald-800 dark:bg-emerald-500/15 dark:text-emerald-200'
+                        "
+                      >
+                        解析：{{ entry.msg.poll.solution }}
+                      </div>
+                      <div class="flex items-center justify-between gap-2 text-[10.5px] opacity-80">
+                        <span class="tabular-nums">
+                          共 {{ entry.msg.poll.total_voters }} 人参与{{ entry.msg.poll.public_voters ? ' · 公开投票' : ' · 匿名' }}
+                        </span>
+                        <button
+                          v-if="
+                            entry.msg.poll.multiple_choice &&
+                            !pollHasVoted(entry.msg) &&
+                            !entry.msg.poll.closed &&
+                            (pollMultiDraft[entry.msg.id]?.length || 0) > 0
+                          "
+                          type="button"
+                          class="rounded px-2 py-0.5 font-semibold underline hover:opacity-100"
+                          :disabled="votingPollMsgId === entry.msg.id"
+                          @click.stop="submitPollVote(entry.msg, pollMultiDraft[entry.msg.id] || [])"
+                        >
+                          {{ votingPollMsgId === entry.msg.id ? '提交中…' : `提交投票 (${pollMultiDraft[entry.msg.id]?.length})` }}
+                        </button>
+                        <button
+                          v-else-if="pollHasVoted(entry.msg) && !entry.msg.poll.quiz && !entry.msg.poll.closed"
+                          type="button"
+                          class="underline hover:opacity-100"
+                          :disabled="votingPollMsgId === entry.msg.id"
+                          @click.stop="submitPollVote(entry.msg, [])"
+                        >
+                          {{ votingPollMsgId === entry.msg.id ? '处理中…' : '撤销投票' }}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- Other non-downloadable media tags (contact / geo / webpage) -->
                   <div
                     v-else-if="entry.msg.media_label"
                     class="px-3.5 pt-2"
@@ -2187,6 +3425,32 @@ onBeforeUnmount(() => {
                         <span>{{ r.count }}</span>
                       </button>
                     </div>
+                    <!-- 频道帖子评论区快捷直达按钮（messages.getDiscussionMessage / getReplies） -->
+                    <div
+                      v-if="
+                        entry.msg.has_comments ||
+                        (entry.msg.replies_count && entry.msg.replies_count > 0) ||
+                        activeDialog.dialog_type === 'channel'
+                      "
+                      class="mt-1.5 border-t pt-1.5"
+                      :class="entry.msg.outgoing ? 'border-white/20' : 'border-[var(--line-subtle)]'"
+                    >
+                      <button
+                        type="button"
+                        class="inline-flex items-center gap-1 text-[11.5px] font-medium transition hover:underline"
+                        :class="entry.msg.outgoing ? 'text-[var(--accent-ink)]' : 'text-[var(--accent)]'"
+                        @click="openPostComments(entry.msg)"
+                      >
+                        <MessageSquare class="h-3 w-3" />
+                        <span>
+                          {{
+                            entry.msg.replies_count && entry.msg.replies_count > 0
+                              ? `查看/回复评论 (${entry.msg.replies_count})`
+                              : '查看/回复帖子评论区'
+                          }}
+                        </span>
+                      </button>
+                    </div>
                   </div>
                 </div>
 
@@ -2252,6 +3516,92 @@ onBeforeUnmount(() => {
                   >
                     <Forward class="h-3 w-3" />
                   </button>
+                  <button
+                    v-if="buildMessagePostLink(entry.msg.id)"
+                    type="button"
+                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)]"
+                    title="复制帖子链接 (t.me/...)"
+                    @click="copyText(buildMessagePostLink(entry.msg.id))"
+                  >
+                    <Link2 class="h-3 w-3" />
+                  </button>
+                  <button
+                    v-if="store.role !== 'support' && buildMessagePostLink(entry.msg.id)"
+                    type="button"
+                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--accent)]"
+                    title="一键设为「批量转发群发」源帖"
+                    @click="handoffMessageToBroadcast(entry.msg.id)"
+                  >
+                    <Megaphone class="h-3 w-3" />
+                  </button>
+                  <button
+                    v-if="store.role !== 'support' && buildMessagePostLink(entry.msg.id)"
+                    type="button"
+                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-amber-600 hover:bg-amber-50 dark:text-amber-400 dark:hover:bg-amber-500/15"
+                    title="一键带入「帖子氛围组」点赞/刷浏览/评论"
+                    @click="handoffMessageToEngage(entry.msg.id)"
+                  >
+                    <Flame class="h-3 w-3" />
+                  </button>
+                  <!-- 超级群广告治理菜单：禁言 24h / 永久禁言 / 封禁踢出 / 封禁并删消息 -->
+                  <div
+                    v-if="
+                      store.role !== 'support' &&
+                      activeDialog.dialog_type === 'group' &&
+                      entry.msg.sender_id &&
+                      entry.msg.sender_id !== 777000
+                    "
+                    class="relative"
+                  >
+                    <button
+                      type="button"
+                      class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-amber-600 hover:bg-amber-50 hover:text-amber-700 disabled:opacity-45 dark:text-amber-400 dark:hover:bg-amber-500/15"
+                      :disabled="moderatingMsgId !== null"
+                      title="超级群管：禁言 / 封禁踢出该发言者（需管理员权限）"
+                      @click.stop="modMenuMsgId = modMenuMsgId === entry.msg.id ? null : entry.msg.id"
+                    >
+                      <Shield class="h-3 w-3" />
+                    </button>
+                    <div
+                      v-if="modMenuMsgId === entry.msg.id"
+                      class="fixed inset-0 z-20"
+                      @click="modMenuMsgId = null"
+                    ></div>
+                    <div
+                      v-if="modMenuMsgId === entry.msg.id"
+                      class="absolute bottom-7 left-0 z-30 w-44 overflow-hidden rounded-[8px] border border-[var(--line)] bg-[var(--surface)] p-1 text-xs shadow-lg"
+                    >
+                      <button
+                        type="button"
+                        class="flex w-full cursor-pointer items-center rounded-[5px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                        @click="moderateMessageSender(entry.msg, 'mute_24h', false)"
+                      >
+                        禁言 24 小时
+                      </button>
+                      <button
+                        type="button"
+                        class="flex w-full cursor-pointer items-center rounded-[5px] px-2.5 py-1.5 text-left text-amber-700 hover:bg-amber-50 dark:text-amber-300 dark:hover:bg-amber-500/10"
+                        @click="moderateMessageSender(entry.msg, 'mute_forever', false)"
+                      >
+                        永久禁言
+                      </button>
+                      <div class="my-1 border-t border-[var(--line-subtle)]"></div>
+                      <button
+                        type="button"
+                        class="flex w-full cursor-pointer items-center rounded-[5px] px-2.5 py-1.5 text-left text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-500/10"
+                        @click="moderateMessageSender(entry.msg, 'ban', false)"
+                      >
+                        永久封禁踢出
+                      </button>
+                      <button
+                        type="button"
+                        class="flex w-full cursor-pointer items-center rounded-[5px] px-2.5 py-1.5 text-left font-medium text-rose-700 hover:bg-rose-50 dark:text-rose-300 dark:hover:bg-rose-500/10"
+                        @click="moderateMessageSender(entry.msg, 'ban', true)"
+                      >
+                        封禁踢出并删此消息
+                      </button>
+                    </div>
+                  </div>
                 </div>
               </div>
             </template>
@@ -2272,6 +3622,76 @@ onBeforeUnmount(() => {
             </span>
             <span v-else>回到底部</span>
           </button>
+        </div>
+
+        <!-- Telegram 原生待发定时消息队列抽屉 -->
+        <div
+          v-if="showScheduledDrawer && scheduledMessages.length > 0"
+          class="border-t border-amber-300/70 bg-amber-50/75 px-4 py-2.5 text-xs dark:border-amber-500/35 dark:bg-amber-500/10"
+        >
+          <div class="mb-1.5 flex items-center justify-between gap-2">
+            <span class="flex items-center gap-1.5 font-semibold text-amber-900 dark:text-amber-100">
+              <Clock class="h-3.5 w-3.5 text-amber-600 dark:text-amber-300" />
+              Telegram 服务端待发定时队列（{{ scheduledMessages.length }} 条）
+            </span>
+            <div class="flex items-center gap-1.5">
+              <button
+                type="button"
+                class="btn btn-ghost btn-xs"
+                :disabled="loadingScheduled"
+                @click="loadScheduledMessages(false)"
+              >
+                <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': loadingScheduled }" />
+                刷新
+              </button>
+              <button type="button" class="btn btn-ghost btn-xs" @click="showScheduledDrawer = false">
+                收起
+              </button>
+            </div>
+          </div>
+          <div class="max-h-36 space-y-1 overflow-y-auto">
+            <div
+              v-for="sm in scheduledMessages"
+              :key="sm.id"
+              class="flex items-center justify-between gap-2 rounded-[5px] border border-amber-200/80 bg-[var(--surface)] px-2.5 py-1.5 dark:border-amber-500/25"
+            >
+              <div class="min-w-0 flex-1">
+                <div class="flex items-center gap-2 text-[11px]">
+                  <span class="mono font-semibold text-amber-700 dark:text-amber-300 tabular-nums">
+                    ⏰ {{ sm.date }}
+                  </span>
+                  <span v-if="sm.media_label" class="badge badge-gray !py-0 !text-[10px]">
+                    {{ sm.media_label }}
+                  </span>
+                </div>
+                <div class="mt-0.5 truncate text-[11.5px] text-[var(--ink)]">
+                  {{ sm.text || sm.media_label || '（媒体消息）' }}
+                </div>
+              </div>
+              <div class="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  class="btn btn-primary btn-xs"
+                  :disabled="sendingScheduledId === sm.id || deletingScheduledId === sm.id"
+                  title="跳过等待，立即将此条定时消息发给对方"
+                  @click="sendScheduledNow(sm)"
+                >
+                  <Send class="h-3 w-3" />
+                  {{ sendingScheduledId === sm.id ? '发送中…' : '立即发送' }}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-danger btn-xs"
+                  :disabled="deletingScheduledId === sm.id || sendingScheduledId === sm.id"
+                  title="取消并删除该条待发定时消息"
+                  @click="cancelScheduledMessage(sm)"
+                >
+                  <Trash2 class="h-3 w-3" />
+                  {{ deletingScheduledId === sm.id ? '取消中…' : '撤回定时' }}
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
 
         <!-- 底部回复与发图/文件输入栏 -->
@@ -2329,16 +3749,237 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- 单条消息站内转发弹窗 -->
+    <!-- 单条或批量多选消息站内转发弹窗 -->
     <MessageForwardModal
-      :open="Boolean(forwardingMsg)"
+      :open="Boolean(forwardingMsg) || batchForwardIds.length > 0"
       :account-id="selectedAccountId"
       :account-label="activeAccountLabel || selectedAccountId"
       :from-dialog="activeDialog"
       :message="forwardingMsg"
+      :batch-msg-ids="batchForwardIds"
       :cached-dialogs="loadedDialogsAccountId === selectedAccountId ? dialogs : []"
-      @close="forwardingMsg = null"
+      @forwarded="multiSelectMsgs = false; selectedMsgIds = new Set(); batchForwardIds = []"
+      @close="forwardingMsg = null; batchForwardIds = []"
     />
+
+    <!-- 频道帖子评论区抽屉弹窗（查看讨论区留言 + 直接评论回复 + 一键私聊评论者） -->
+    <div
+      v-if="commentsModalMsg && activeDialog"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      @click.self="!sendingComment && (commentsModalMsg = null)"
+    >
+      <div class="modal-panel flex max-h-[82vh] w-full max-w-xl flex-col overflow-hidden">
+        <div class="flex items-start justify-between gap-2 border-b border-[var(--line-subtle)] px-5 py-3.5">
+          <div class="min-w-0">
+            <h3 class="flex items-center gap-1.5 text-[14.5px] font-semibold text-[var(--ink)]">
+              <MessageSquare class="h-4 w-4 text-[var(--accent)]" />
+              <span>频道帖子评论区 · #{{ commentsModalMsg.id }}</span>
+              <span v-if="commentsThread" class="badge badge-blue !py-0 !text-[10.5px] tabular-nums">
+                {{ commentsThread.total_count }} 条
+              </span>
+            </h3>
+            <p class="mt-0.5 truncate text-xs text-[var(--muted)]">
+              {{ commentsThread?.discussion_title ? `关联讨论群：${commentsThread.discussion_title}` : activeDialog.title }}
+              <template v-if="commentsModalMsg.text"> · “{{ commentsModalMsg.text.slice(0, 60) }}”</template>
+            </p>
+          </div>
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs shrink-0"
+            @click="commentsModalMsg = null"
+          >
+            <X class="h-4 w-4" />
+          </button>
+        </div>
+
+        <div class="flex-1 space-y-2.5 overflow-y-auto px-5 py-3.5 text-xs">
+          <div v-if="loadingComments" class="py-10 text-center text-[var(--muted)]">
+            正在实时拉取帖子评论讨论区…
+          </div>
+          <div
+            v-else-if="commentsError"
+            class="rounded-[6px] border border-rose-200 bg-rose-50 px-3.5 py-3 text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300"
+          >
+            {{ commentsError }}
+          </div>
+          <div
+            v-else-if="!commentsThread || commentsThread.comments.length === 0"
+            class="py-10 text-center text-[var(--muted)]"
+          >
+            该帖子下暂无评论，可在下方抢先发一条评论互动
+          </div>
+          <template v-else>
+            <div
+              v-for="c in commentsThread.comments"
+              :key="c.id"
+              class="rounded-[8px] border border-[var(--line-subtle)] p-3"
+              :class="c.outgoing ? 'bg-[var(--accent-soft)]/50' : 'bg-[var(--surface-alt)]'"
+            >
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="font-semibold text-[var(--ink)]">{{ c.sender_name }}</span>
+                  <span v-if="c.sender_username" class="mono text-[11px] text-[var(--accent)]">@{{ c.sender_username }}</span>
+                  <span v-if="c.outgoing" class="badge badge-blue !py-0 !text-[10px]">我</span>
+                </div>
+                <div class="flex items-center gap-1.5">
+                  <span class="tabular-nums text-[10.5px] text-[var(--muted)]">{{ c.date }}</span>
+                  <button
+                    type="button"
+                    class="btn btn-xs !px-1.5 !py-0.5 !text-[10.5px]"
+                    @click="commentReplyTo = c"
+                  >
+                    回复
+                  </button>
+                  <button
+                    v-if="c.sender_username && !c.outgoing"
+                    type="button"
+                    class="btn btn-xs !px-1.5 !py-0.5 !text-[10.5px] text-[var(--accent)]"
+                    title="直接切换至与该评论用户的 1 对 1 私聊"
+                    @click="dmCommentAuthor(c.sender_username)"
+                  >
+                    私聊TA
+                  </button>
+                </div>
+              </div>
+              <div v-if="c.media_label" class="mt-1 text-[11px] text-[var(--muted)]">[{{ c.media_label }}]</div>
+              <div class="mt-1 whitespace-pre-wrap break-words text-[12.5px] text-[var(--ink)]">
+                {{ c.text || '(非文本媒体评论)' }}
+              </div>
+            </div>
+          </template>
+        </div>
+
+        <div
+          v-if="!commentsError && !loadingComments"
+          class="space-y-2 border-t border-[var(--line-subtle)] bg-[var(--surface-alt)] px-5 py-3"
+        >
+          <div
+            v-if="commentReplyTo"
+            class="flex items-center justify-between gap-2 rounded bg-[var(--surface)] px-2.5 py-1 text-[11px] text-[var(--ink-secondary)]"
+          >
+            <span class="truncate">正在回复 {{ commentReplyTo.sender_name }}：{{ commentReplyTo.text.slice(0, 50) }}</span>
+            <button type="button" class="text-[var(--muted)] hover:text-[var(--ink)]" @click="commentReplyTo = null">
+              <X class="h-3 w-3" />
+            </button>
+          </div>
+          <div class="flex items-center gap-2">
+            <input
+              v-model="commentInput"
+              class="input flex-1 !bg-[var(--surface)] !py-1.5 text-xs"
+              placeholder="输入评论内容，按 Enter 直接发送至该帖评论区…"
+              @keydown.enter.prevent="submitPostComment"
+            />
+            <button
+              type="button"
+              class="btn btn-primary btn-xs shrink-0"
+              :disabled="sendingComment || !commentInput.trim()"
+              @click="submitPostComment"
+            >
+              <Send class="h-3 w-3" />
+              {{ sendingComment ? '发送中…' : '发评论' }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 群组/频道原生投票发送弹窗 -->
+    <div
+      v-if="showPollModal && activeDialog"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      @click.self="!sendingChatPoll && (showPollModal = false)"
+    >
+      <div class="modal-panel w-full max-w-lg space-y-3.5 p-6">
+        <div class="flex items-start justify-between gap-2">
+          <div>
+            <h3 class="text-[15px] font-semibold text-[var(--ink)]">发起 Telegram 原生投票</h3>
+            <p class="mt-0.5 text-xs text-[var(--muted)]">目标：{{ activeDialog.title }}</p>
+          </div>
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs"
+            :disabled="sendingChatPoll"
+            @click="showPollModal = false"
+          >
+            <X class="h-4 w-4" />
+          </button>
+        </div>
+        <div>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">投票问题（最多 255 字）</label>
+          <input v-model="chatPollQuestion" maxlength="255" class="input" placeholder="输入投票问题…" />
+        </div>
+        <div class="space-y-1.5">
+          <div class="flex items-center justify-between text-xs">
+            <span class="font-medium text-[var(--ink-secondary)]">
+              选项（2–10 项{{ chatPollQuiz ? '，勾选正确答案' : '' }}）
+            </span>
+            <button
+              type="button"
+              class="btn btn-xs"
+              :disabled="chatPollOptions.length >= 10"
+              @click="addChatPollOption"
+            >
+              + 添加选项 ({{ chatPollOptions.length }}/10)
+            </button>
+          </div>
+          <div v-for="(_opt, idx) in chatPollOptions" :key="idx" class="flex items-center gap-2">
+            <input
+              v-if="chatPollQuiz"
+              type="radio"
+              name="chat_poll_correct"
+              :checked="chatPollCorrect === idx"
+              @change="chatPollCorrect = idx"
+            />
+            <span class="mono w-5 text-center text-[11px] text-[var(--muted)]">{{ idx + 1 }}.</span>
+            <input
+              v-model="chatPollOptions[idx]"
+              maxlength="100"
+              class="input flex-1 !py-1.5 text-xs"
+              :placeholder="`选项 ${idx + 1}`"
+            />
+            <button
+              type="button"
+              class="btn btn-ghost btn-xs"
+              :disabled="chatPollOptions.length <= 2"
+              @click="removeChatPollOption(idx)"
+            >
+              <X class="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+        <div class="flex flex-wrap items-center gap-3.5 text-xs text-[var(--ink-secondary)]">
+          <label v-if="activeDialog.dialog_type !== 'channel'" class="flex cursor-pointer items-center gap-1.5">
+            <input v-model="chatPollPublic" type="checkbox" />
+            <span>公开投票人</span>
+          </label>
+          <label class="flex cursor-pointer items-center gap-1.5" :class="chatPollQuiz ? 'opacity-50' : ''">
+            <input v-model="chatPollMultiple" type="checkbox" :disabled="chatPollQuiz" />
+            <span>允许多选</span>
+          </label>
+          <label class="flex cursor-pointer items-center gap-1.5 font-medium text-[var(--accent)]">
+            <input v-model="chatPollQuiz" type="checkbox" />
+            <span>知识问答（Quiz）</span>
+          </label>
+        </div>
+        <div v-if="chatPollQuiz">
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">答案解析（选填，最多 200 字）</label>
+          <input v-model="chatPollSolution" maxlength="200" class="input text-xs" placeholder="答题后显示的解析提示…" />
+        </div>
+        <div class="flex justify-end gap-2 pt-1">
+          <button type="button" class="btn btn-sm" :disabled="sendingChatPoll" @click="showPollModal = false">
+            取消
+          </button>
+          <button type="button" class="btn btn-primary btn-sm" :disabled="sendingChatPoll" @click="submitChatPoll">
+            <Send class="h-3.5 w-3.5" />
+            {{ sendingChatPoll ? '发送中…' : '立即发起投票' }}
+          </button>
+        </div>
+      </div>
+    </div>
 
     <!-- 全屏图片灯箱预览 -->
     <MediaLightbox :item="lightbox" @close="lightbox = null" />

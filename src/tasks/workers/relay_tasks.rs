@@ -16,14 +16,21 @@ use grammers_client::media::Media;
 use grammers_session::types::PeerRef;
 use grammers_tl_types as tl;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{WaitKind, extract_wait_error, safe_invocation_error};
-use crate::models::{BroadcastTarget, TaskRecord};
+use crate::models::{BotInlineButton, BroadcastTarget, TaskRecord};
 use crate::notify::rewrite_relay_text_with_ai;
 use crate::scheduler::is_within_active_window;
+use crate::storage::now_str;
 use crate::tasks::TaskManager;
 use crate::tasks::workers::auto_reply_tasks::compute_poll_flood_backoff_secs;
+use crate::telegram::bot_ops::{
+    BotActivityEvent, BotAlbumPhotoPart, BotRunnerManager, send_bot_document_bytes,
+    send_bot_document_file_id, send_bot_media_group, send_bot_media_group_bytes,
+    send_bot_message_protected, send_bot_photo_bytes_protected,
+};
 use crate::telegram::broadcast_ops::{
     apply_message_options, build_formatted_caption, build_formatted_message,
     forward_messages_batch_with_options, send_document_with_cache, send_photo_with_cache,
@@ -36,7 +43,7 @@ use crate::telegram::parser::{TemplateContext, render_message_template};
 pub use crate::models::TextReplacementRule;
 
 /// 频道 / 群组 7×24 实时搬运任务配置。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ChannelRelayTaskConfig {
     /// 监听的源频道 / 群组列表（均使用首个源的 `account_id` 作为读取号）
     pub sources: Vec<BroadcastTarget>,
@@ -62,6 +69,9 @@ pub struct ChannelRelayTaskConfig {
     /// 自动剥离原文中的 `http(s)://...` / `t.me/...` 链接与 `@username` 引流词
     #[serde(default)]
     pub strip_links: bool,
+    /// 搬运后统一拼接在正文顶部的头部前缀（支持 Spintax 与 `{{group_title}}`）
+    #[serde(default)]
+    pub prepend_header: String,
     /// 搬运后追加在底部的自有品牌/客服尾部文案（支持 Spintax 与 `{{group_title}}`）
     #[serde(default)]
     pub append_footer: String,
@@ -97,6 +107,136 @@ pub struct ChannelRelayTaskConfig {
     /// 是否跳过无文字配文的纯图片/贴纸/语音等纯媒体帖
     #[serde(default)]
     pub skip_media_only: bool,
+    /// 是否仅搬运含图片/视频/文档等媒体附件的帖子（跳过纯文字消息）
+    #[serde(default)]
+    pub require_media: bool,
+    /// 跨源内容指纹去重窗口（分钟，0 表示关闭，上限 10080 = 7 天）
+    #[serde(default)]
+    pub dedup_window_mins: u64,
+    /// 清洗后正文最短字数门槛（0 表示不限，上限 2000，用于过滤短噪音消息）
+    #[serde(default)]
+    pub min_text_len: usize,
+    /// 可选：托管 Bot 协同发布 ID（非空时通过官方 Bot API 发布至目标频道/群组，支持贴底 CTA 按钮与防转发保护）
+    #[serde(default)]
+    pub publish_bot_id: String,
+    /// Bot 协同发布的目标频道/群组列表（支持 `@channel` 或 `-100...` 数字 Chat ID，最多 50 个）
+    #[serde(default)]
+    pub publish_bot_targets: Vec<String>,
+    /// Bot 协同发布每条帖子贴底附带的多行官方 CTA 内联按钮
+    #[serde(default)]
+    pub publish_bot_buttons: Vec<Vec<BotInlineButton>>,
+    /// Bot 协同发布是否启用防转发/防保存保护（`protect_content`）
+    #[serde(default)]
+    pub publish_bot_protect_content: bool,
+    /// Bot 协同发布成功后是否静默自动置顶该帖（`pinChatMessage`）
+    #[serde(default)]
+    pub publish_bot_pin_after_send: bool,
+    /// Bot 协同发布后持久化定时自动撤回分钟数（0=不撤回，1–1440 分钟，跨容器重启生效）
+    #[serde(default)]
+    pub publish_bot_auto_delete_after_mins: u64,
+}
+
+/// 归一化 Bot 频道搬运发布目标列表：支持 `-100...` 数字 Chat ID、`@username` 或 `t.me/username` 链接，自动去重并限制最多 50 个。
+pub fn normalize_bot_relay_targets(raw: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in raw {
+        let s = item.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let (base_raw, topic_opt) =
+            crate::telegram::bot_ops::parse_bot_chat_target_and_thread(s);
+        let base_norm = if let Ok(num) = base_raw.parse::<i64>() {
+            if num == 0 {
+                continue;
+            }
+            num.to_string()
+        } else {
+            let trimmed = base_raw
+                .trim_start_matches("https://")
+                .trim_start_matches("http://")
+                .trim_start_matches("t.me/")
+                .trim_start_matches("telegram.me/")
+                .trim_start_matches('@')
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or("")
+                .trim();
+            if trimmed.len() < 3
+                || trimmed.len() > 64
+                || !trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                continue;
+            }
+            format!("@{trimmed}")
+        };
+        let normalized = match topic_opt {
+            Some(tid) if tid > 0 => format!("{base_norm}#{tid}"),
+            _ => base_norm,
+        };
+        if seen.insert(normalized.to_ascii_lowercase()) {
+            out.push(normalized);
+            if out.len() >= 50 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// 纯函数：检测 Bot 协同发布目标中的数字 Chat ID（含 `-100{id}` 频道完整格式）是否与监听源 `group_id` 重叠，防止 7×24 自转发死循环。
+pub fn find_bot_relay_self_loop(
+    sources: &[BroadcastTarget],
+    bot_targets: &[String],
+) -> Vec<String> {
+    let mut src_ids: HashSet<i64> = HashSet::new();
+    for s in sources {
+        let abs = s.group_id.abs();
+        src_ids.insert(s.group_id);
+        src_ids.insert(abs);
+        src_ids.insert(-abs);
+        if abs < 1_000_000_000_000 {
+            src_ids.insert(-(1_000_000_000_000i64 + abs));
+        } else if abs > 1_000_000_000_000 {
+            src_ids.insert(abs - 1_000_000_000_000);
+        }
+    }
+    let mut overlaps = Vec::new();
+    for raw in bot_targets {
+        let (base_raw, _) = crate::telegram::bot_ops::parse_bot_chat_target_and_thread(raw);
+        if let Ok(cid) = base_raw.parse::<i64>() {
+            if src_ids.contains(&cid) {
+                overlaps.push(raw.trim().to_string());
+            }
+        }
+    }
+    overlaps
+}
+
+fn infer_relay_media_mime(filename: &str, is_photo: bool) -> &'static str {
+    let lower = filename.to_ascii_lowercase();
+    if is_photo {
+        if lower.ends_with(".png") {
+            "image/png"
+        } else if lower.ends_with(".webp") {
+            "image/webp"
+        } else {
+            "image/jpeg"
+        }
+    } else if lower.ends_with(".mp4") {
+        "video/mp4"
+    } else if lower.ends_with(".pdf") {
+        "application/pdf"
+    } else if lower.ends_with(".zip") {
+        "application/zip"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else {
+        "application/octet-stream"
+    }
 }
 
 fn default_relay_poll() -> u64 {
@@ -158,6 +298,7 @@ pub(crate) fn format_relay_item_key(
 }
 
 /// 内容类型前置过滤（在关键词/替换管线之前执行），返回跳过原因 `Some(...)` 或允许继续 `None`。
+#[cfg(test)]
 pub fn should_skip_relay_content(
     raw_text: &str,
     has_media: bool,
@@ -165,8 +306,30 @@ pub fn should_skip_relay_content(
     skip_forwarded: bool,
     skip_media_only: bool,
 ) -> Option<&'static str> {
+    should_skip_relay_content_ext(
+        raw_text,
+        has_media,
+        is_forwarded,
+        skip_forwarded,
+        skip_media_only,
+        false,
+    )
+}
+
+/// 扩展版内容类型前置过滤（含 `require_media` 仅搬运含媒体帖过滤）。
+pub fn should_skip_relay_content_ext(
+    raw_text: &str,
+    has_media: bool,
+    is_forwarded: bool,
+    skip_forwarded: bool,
+    skip_media_only: bool,
+    require_media: bool,
+) -> Option<&'static str> {
     if skip_forwarded && is_forwarded {
         return Some("已开启「跳过二手转发帖」，该条原为转发消息已拦截跳过");
+    }
+    if require_media && !has_media {
+        return Some("已开启「仅搬运含媒体帖」，该条为纯文字消息已拦截跳过");
     }
     if skip_media_only && raw_text.trim().is_empty() && has_media {
         return Some("已开启「跳过纯媒体无文案帖」，该条无文字配文已拦截跳过");
@@ -216,9 +379,85 @@ fn strip_relay_links_and_mentions(text: &str) -> String {
         .to_string()
 }
 
-/// 纯函数正文过滤与预处理管线（排除词 / 白名单 / 顺序替换 / 剥离外链与 @提及，不含底部品牌尾巴）：
+/// 校验频道搬运文本替换规则中的正则表达式合法性与编译复杂度上限，在保存/启动前拦截非法正则。
+pub fn validate_relay_replacements(rules: &[TextReplacementRule]) -> crate::error::AppResult<()> {
+    for (idx, r) in rules.iter().enumerate() {
+        let pat = r.find.trim();
+        if r.is_regex && !pat.is_empty() {
+            regex::RegexBuilder::new(pat)
+                .size_limit(1 << 20)
+                .dfa_size_limit(1 << 20)
+                .build()
+                .map_err(|e| {
+                    crate::error::AppError::bad_request(format!(
+                        "第 {} 条正则替换规则语法无效（{pat}）：{e}",
+                        idx + 1
+                    ))
+                })?;
+        }
+    }
+    Ok(())
+}
+
+/// 生成跨源内容去重指纹（剥离链接/@提及/标点空白并统一小写后取 SHA-256 前 24 位十六进制）；
+/// 有效字符不足 12 位时返回 `None`（避免极短通用配文如「最新通知」触发误杀）。
+pub fn compute_relay_dedup_fingerprint(body_text: &str) -> Option<String> {
+    let stripped = strip_relay_links_and_mentions(body_text);
+    let norm: String = stripped
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .take(512)
+        .collect();
+    if norm.chars().count() < 12 {
+        return None;
+    }
+    let digest = Sha256::digest(norm.as_bytes());
+    Some(hex::encode(&digest[..12]))
+}
+
+fn load_seen_hashes(stats: &serde_json::Value) -> HashMap<String, i64> {
+    let mut out = HashMap::new();
+    if let Some(obj) = stats.get("seen_hashes").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if let Some(ts) = v.as_i64() {
+                out.insert(k.clone(), ts);
+            }
+        }
+    }
+    out
+}
+
+fn prune_and_save_seen_hashes(
+    stats: &mut serde_json::Value,
+    seen: &mut HashMap<String, i64>,
+    now_ts: i64,
+    window_secs: i64,
+) {
+    let cutoff = now_ts.saturating_sub(window_secs.max(60));
+    seen.retain(|_, ts| *ts >= cutoff);
+    if seen.len() > 2000 {
+        let mut pairs: Vec<(String, i64)> = seen.drain().collect();
+        pairs.sort_by(|a, b| b.1.cmp(&a.1));
+        pairs.truncate(1500);
+        for (k, ts) in pairs {
+            seen.insert(k, ts);
+        }
+    }
+    let mut map = serde_json::Map::new();
+    for (k, v) in seen.iter() {
+        map.insert(k.clone(), serde_json::json!(v));
+    }
+    if let Some(obj) = stats.as_object_mut() {
+        obj.insert("seen_hashes".into(), serde_json::Value::Object(map));
+    } else {
+        *stats = serde_json::json!({ "seen_hashes": map });
+    }
+}
+
+/// 纯函数正文过滤与预处理管线（排除词 / 白名单 / 顺序替换含可选正则 / 剥离外链与 @提及，不含头尾文案）：
 /// - 返回 `None` 表示被白名单或排除词拦截跳过；
-/// - 返回 `Some((body_text, was_modified))` 表示允许进入后续 AI 洗稿与品牌尾巴拼接。
+/// - 返回 `Some((body_text, was_modified))` 表示允许进入后续 AI 洗稿与头尾拼接。
 pub fn apply_relay_body_pipeline(
     raw_text: &str,
     include_keywords: &[String],
@@ -256,7 +495,35 @@ pub fn apply_relay_body_pipeline(
 
     for r in replacements {
         let find = r.find.trim();
-        if !find.is_empty() && text.contains(find) {
+        if find.is_empty() {
+            continue;
+        }
+        if r.is_regex {
+            if let Ok(re) = regex::RegexBuilder::new(find)
+                .size_limit(1 << 20)
+                .dfa_size_limit(1 << 20)
+                .build()
+            {
+                if re.is_match(&text) {
+                    let replaced = re.replace_all(&text, r.replace.as_str()).into_owned();
+                    let bounded = if replaced.len() > MAX_RELAY_BODY_BYTES {
+                        let mut c = MAX_RELAY_BODY_BYTES;
+                        while c > 0 && !replaced.is_char_boundary(c) {
+                            c -= 1;
+                        }
+                        replaced[..c].to_string()
+                    } else {
+                        replaced
+                    };
+                    if bounded != text {
+                        text = bounded;
+                        modified = true;
+                    }
+                }
+            }
+            continue;
+        }
+        if text.contains(find) {
             // 有界替换，杜绝多条链式替换触发指数级字符串膨胀导致 OOM 进程崩溃
             let mut out = String::with_capacity(text.len().min(MAX_RELAY_BODY_BYTES));
             let mut last = 0usize;
@@ -328,17 +595,37 @@ pub fn render_relay_footer(append_footer: &str, source_title: &str) -> String {
     render_message_template(footer_raw, &ctx).trim().to_string()
 }
 
-/// 将已渲染的品牌尾部文案拼接至正文末尾，返回 `(最终文本, 是否发生了拼接改动)`。
-pub fn append_rendered_relay_footer(body: &str, rendered_footer: &str) -> (String, bool) {
+/// 将已渲染的顶部前缀与底部品牌尾巴拼接至正文首尾，返回 `(最终文本, 是否发生了拼接改动)`。
+pub fn combine_relay_affixes(
+    rendered_header: &str,
+    body: &str,
+    rendered_footer: &str,
+) -> (String, bool) {
+    let h = rendered_header.trim();
+    let b = body.trim();
     let f = rendered_footer.trim();
-    if f.is_empty() {
-        return (body.to_string(), false);
+    let modified = !h.is_empty() || !f.is_empty();
+    let mut parts: Vec<&str> = Vec::with_capacity(3);
+    if !h.is_empty() {
+        parts.push(h);
     }
-    if body.trim().is_empty() {
-        (f.to_string(), true)
+    if !b.is_empty() {
+        parts.push(b);
+    }
+    if !f.is_empty() {
+        parts.push(f);
+    }
+    if parts.is_empty() {
+        (body.to_string(), false)
     } else {
-        (format!("{}\n\n{f}", body.trim()), true)
+        (parts.join("\n\n"), modified)
     }
+}
+
+/// 将已渲染的品牌尾部文案拼接至正文末尾，返回 `(最终文本, 是否发生了拼接改动)`。
+#[cfg(test)]
+pub fn append_rendered_relay_footer(body: &str, rendered_footer: &str) -> (String, bool) {
+    combine_relay_affixes("", body, rendered_footer)
 }
 
 fn truncate_to_utf16_units(s: &str, max_units: usize) -> String {
@@ -358,9 +645,10 @@ fn truncate_to_utf16_units(s: &str, max_units: usize) -> String {
     out
 }
 
-/// 按 Telegram MTProto 的 UTF-16 码元上限（媒体配文 1024、纯文本 4096）安全裁剪搬运文本，
-/// 在超长时优先完整保留底部自有品牌尾巴并截断过长正文，防止触发 `MEDIA_CAPTION_TOO_LONG` / `MESSAGE_TOO_LONG`。
-pub fn fit_relay_text_to_telegram_limit(
+/// 按 Telegram MTProto UTF-16 码元上限（媒体配文 1024、纯文本 4096）安全裁剪搬运文本，
+/// 在超长时优先完整保留顶部品牌前缀与底部品牌尾巴并裁剪过长正文。
+pub fn fit_relay_text_with_affixes(
+    rendered_header: &str,
     body: &str,
     rendered_footer: &str,
     max_utf16_units: usize,
@@ -368,40 +656,50 @@ pub fn fit_relay_text_to_telegram_limit(
     if max_utf16_units == 0 {
         return String::new();
     }
+    let h = rendered_header.trim();
     let b = body.trim();
     let f = rendered_footer.trim();
-    if b.is_empty() && f.is_empty() {
+    if h.is_empty() && b.is_empty() && f.is_empty() {
         return String::new();
     }
-    if f.is_empty() {
-        if b.encode_utf16().count() <= max_utf16_units {
-            return b.to_string();
-        }
-        let clipped = truncate_to_utf16_units(b, max_utf16_units.saturating_sub(1));
-        return format!("{}…", clipped.trim_end());
-    }
-    if b.is_empty() {
-        if f.encode_utf16().count() <= max_utf16_units {
-            return f.to_string();
-        }
-        let clipped = truncate_to_utf16_units(f, max_utf16_units.saturating_sub(1));
-        return format!("{}…", clipped.trim_end());
-    }
-    let combined = format!("{b}\n\n{f}");
+    let (combined, _) = combine_relay_affixes(h, b, f);
     if combined.encode_utf16().count() <= max_utf16_units {
         return combined;
     }
-    let f_units = f.encode_utf16().count();
-    if f_units + 4 <= max_utf16_units {
-        let body_budget = max_utf16_units - f_units - 3;
-        let clipped = truncate_to_utf16_units(b, body_budget);
-        return format!("{}…\n\n{f}", clipped.trim_end());
+    if h.is_empty() && f.is_empty() {
+        let clipped = truncate_to_utf16_units(b, max_utf16_units.saturating_sub(1));
+        return format!("{}…", clipped.trim_end());
     }
-    if f_units <= max_utf16_units {
+    let h_units = h.encode_utf16().count();
+    let f_units = f.encode_utf16().count();
+    let sep_units = (if !h.is_empty() && !b.is_empty() { 2 } else { 0 })
+        + (if !f.is_empty() && (!b.is_empty() || !h.is_empty()) { 2 } else { 0 });
+    let affix_total = h_units + f_units + sep_units;
+    if !b.is_empty() && affix_total + 2 <= max_utf16_units {
+        let body_budget = max_utf16_units - affix_total - 1;
+        let clipped_b = format!("{}…", truncate_to_utf16_units(b, body_budget).trim_end());
+        return combine_relay_affixes(h, &clipped_b, f).0;
+    }
+    // 极端场景：头尾本身超出上限，优先保留尾部与截断头部
+    let (affix_only, _) = combine_relay_affixes(h, "", f);
+    if affix_only.encode_utf16().count() <= max_utf16_units {
+        return affix_only;
+    }
+    if !f.is_empty() && f_units <= max_utf16_units {
         return f.to_string();
     }
-    let clipped = truncate_to_utf16_units(f, max_utf16_units.saturating_sub(1));
+    let clipped = truncate_to_utf16_units(&affix_only, max_utf16_units.saturating_sub(1));
     format!("{}…", clipped.trim_end())
+}
+
+/// 按 Telegram MTProto 的 UTF-16 码元上限（媒体配文 1024、纯文本 4096）安全裁剪搬运文本，
+/// 在超长时优先完整保留底部自有品牌尾巴并截断过长正文，防止触发 `MEDIA_CAPTION_TOO_LONG` / `MESSAGE_TOO_LONG`。
+pub fn fit_relay_text_to_telegram_limit(
+    body: &str,
+    rendered_footer: &str,
+    max_utf16_units: usize,
+) -> String {
+    fit_relay_text_with_affixes("", body, rendered_footer, max_utf16_units)
 }
 
 /// 纯函数文本过滤与洗稿预处理管线（供单元测试兼容调用）：
@@ -631,9 +929,33 @@ pub(crate) async fn run_channel_relay(
             return;
         }
     };
-    if cfg.sources.is_empty() || cfg.targets.is_empty() {
-        mgr.finish_worker(task, "异常结束", "请至少配置 1 个监听源频道和 1 个搬运目标频道/群组");
+    let bot_id_clean = cfg.publish_bot_id.trim().to_string();
+    let bot_targets_clean = if bot_id_clean.is_empty() {
+        Vec::new()
+    } else {
+        normalize_bot_relay_targets(&cfg.publish_bot_targets)
+    };
+    let has_bot_publish_targets = !bot_id_clean.is_empty() && !bot_targets_clean.is_empty();
+    if cfg.sources.is_empty() || (cfg.targets.is_empty() && !has_bot_publish_targets) {
+        mgr.finish_worker(
+            task,
+            "异常结束",
+            "请至少配置 1 个监听源频道和 1 个搬运目标频道/群组（个人号目标或托管 Bot 目标）",
+        );
         return;
+    }
+    if has_bot_publish_targets {
+        match mgr.storage.get_managed_bot(&bot_id_clean) {
+            Ok(Some(b)) if !b.token.trim().is_empty() => {}
+            _ => {
+                mgr.finish_worker(
+                    task,
+                    "异常结束",
+                    "配置的协同发布 Bot 不存在或 Token 为空，请检查 Bot 矩阵管理",
+                );
+                return;
+            }
+        }
     }
 
     let settings = mgr.storage.get_settings().unwrap_or_default();
@@ -826,7 +1148,17 @@ pub(crate) async fn run_channel_relay(
             }
         }
     }
-    if resolved_targets.is_empty() {
+    // 运行期剔除与监听源重叠的 Bot 数字目标
+    let bot_self_loops: HashSet<String> = find_bot_relay_self_loop(&cfg.sources, &bot_targets_clean)
+        .into_iter()
+        .collect();
+    let active_bot_targets: Vec<String> = bot_targets_clean
+        .into_iter()
+        .filter(|t| !bot_self_loops.contains(t))
+        .collect();
+    let has_bot_publish_targets = !bot_id_clean.is_empty() && !active_bot_targets.is_empty();
+
+    if resolved_targets.is_empty() && !has_bot_publish_targets {
         mgr.finish_worker(
             task,
             "异常结束",
@@ -837,6 +1169,12 @@ pub(crate) async fn run_channel_relay(
 
     // 初始化高水位（首次启动按 backfill_count 决定是否冷启动回溯最近历史帖；断点重启沿用已有水位）
     let backfill_n = cfg.backfill_count.min(30);
+    let dedup_window_secs = (cfg.dedup_window_mins.min(10080) as i64).saturating_mul(60);
+    let mut seen_hashes = if dedup_window_secs > 0 {
+        load_seen_hashes(&task.stats)
+    } else {
+        HashMap::new()
+    };
     let mut watermarks = load_watermarks(&task.stats);
     for (src, pref) in &source_peers {
         if cancel.is_cancelled() {
@@ -1083,12 +1421,13 @@ pub(crate) async fn run_channel_relay(
                         new_max_id = new_max_id.max(unit_max_id);
                         continue;
                     }
-                    if let Some(skip_reason) = should_skip_relay_content(
+                    if let Some(skip_reason) = should_skip_relay_content_ext(
                         &raw_text,
                         has_media,
                         is_forwarded,
                         cfg.skip_forwarded,
                         cfg.skip_media_only,
+                        cfg.require_media,
                     ) {
                         task.skipped = task.skipped.saturating_add(1);
                         new_max_id = new_max_id.max(unit_max_id);
@@ -1115,7 +1454,53 @@ pub(crate) async fn run_channel_relay(
                         continue;
                     };
 
-                    // AI 洗稿仅处理源帖正文，严禁将品牌尾巴一并送入大模型改写/破坏（亦不对无文案纯媒体帖空耗 AI 调用）
+                    // 最短正文字数门槛：拦截清洗后字数过短的灌水/噪音消息
+                    let min_len = cfg.min_text_len.min(2000);
+                    if min_len > 0 && body_text.trim().chars().count() < min_len {
+                        task.skipped = task.skipped.saturating_add(1);
+                        new_max_id = new_max_id.max(unit_max_id);
+                        mgr.append_log(
+                            &reader_acc.phone,
+                            "频道实时搬运",
+                            "跳过",
+                            &format!(
+                                "{} #{} · 清洗后正文不足 {min_len} 字，已按最短字数门槛跳过",
+                                src.group_title, primary_mid
+                            ),
+                        );
+                        mgr.save_task_snapshot(task);
+                        continue;
+                    }
+
+                    // 跨源内容指纹去重（在 AI 洗稿前拦截重复快讯，节省大模型 token 并杜绝多源刷屏）
+                    let dedup_fp = if dedup_window_secs > 0 {
+                        compute_relay_dedup_fingerprint(&body_text)
+                    } else {
+                        None
+                    };
+                    if let Some(ref fp) = dedup_fp {
+                        let now_ts = chrono::Utc::now().timestamp();
+                        if seen_hashes
+                            .get(fp)
+                            .is_some_and(|&ts| now_ts.saturating_sub(ts) < dedup_window_secs)
+                        {
+                            task.skipped = task.skipped.saturating_add(1);
+                            new_max_id = new_max_id.max(unit_max_id);
+                            mgr.append_log(
+                                &reader_acc.phone,
+                                "频道实时搬运",
+                                "跳过",
+                                &format!(
+                                    "{} #{} · {} 分钟去重窗口内已搬运过高度雷同内容，跨源防重跳过",
+                                    src.group_title, primary_mid, cfg.dedup_window_mins
+                                ),
+                            );
+                            mgr.save_task_snapshot(task);
+                            continue;
+                        }
+                    }
+
+                    // AI 洗稿仅处理源帖正文，严禁将头尾品牌文案一并送入大模型改写/破坏（亦不对无文案纯媒体帖空耗 AI 调用）
                     let mut ai_tag = "";
                     if cfg.ai_rewrite && !body_text.trim().is_empty() {
                         let ai_res = tokio::select! {
@@ -1142,19 +1527,22 @@ pub(crate) async fn run_channel_relay(
                         }
                     }
 
-                    // 品牌尾巴在 AI 洗稿之后原样拼接，并按 Telegram UTF-16 限制（媒体配文 1024 / 纯文 4096）自动保尾防超长报错
+                    // 顶部前缀与底部品牌尾巴在 AI 洗稿之后原样拼接，并按 Telegram UTF-16 限制（媒体配文 1024 / 纯文 4096）自动保头保尾防超长报错
+                    let rendered_header = render_relay_footer(&cfg.prepend_header, &src.group_title);
                     let rendered_footer = render_relay_footer(&cfg.append_footer, &src.group_title);
-                    let (final_text, footer_modified) =
-                        append_rendered_relay_footer(&body_text, &rendered_footer);
-                    if footer_modified {
+                    let (final_text, affix_modified) =
+                        combine_relay_affixes(&rendered_header, &body_text, &rendered_footer);
+                    if affix_modified {
                         text_modified = true;
                     }
-                    let caption_text = fit_relay_text_to_telegram_limit(
+                    let caption_text = fit_relay_text_with_affixes(
+                        &rendered_header,
                         &body_text,
                         &rendered_footer,
                         1024,
                     );
-                    let plain_text = fit_relay_text_to_telegram_limit(
+                    let plain_text = fit_relay_text_with_affixes(
+                        &rendered_header,
                         &body_text,
                         &rendered_footer,
                         4096,
@@ -1175,9 +1563,9 @@ pub(crate) async fn run_channel_relay(
                         continue;
                     }
 
-                    // 若存在跨号发布目标且原帖含图片/视频/文件，由读取号提前下载一次供所有跨号目标复用上传
+                    // 若存在跨号发布目标或托管 Bot 发布目标且原帖含图片/视频/文件，由读取号提前下载一次供所有目标复用上传
                     let mut downloaded_media: Vec<DownloadedRelayMedia> = Vec::new();
-                    if has_cross_account_target && has_media {
+                    if (has_cross_account_target || has_bot_publish_targets) && has_media {
                         for (m_id, med) in &unit_medias {
                             if cancel.is_cancelled() {
                                 break;
@@ -1701,6 +2089,467 @@ pub(crate) async fn run_channel_relay(
                         }
                     }
 
+                    // 托管 Bot 官方通道协同发布（支持贴底 CTA 按钮、防转发保护与跨频道 file_id 复用）
+                    if !unit_aborted && has_bot_publish_targets {
+                        if let Ok(Some(pub_bot)) = mgr.storage.get_managed_bot(&bot_id_clean) {
+                            let latest_settings = mgr.storage.get_settings().unwrap_or_default();
+                            let bot_label = format!("🤖 {}", pub_bot.display_label());
+                            let mut bot_file_id_cache: HashMap<usize, String> = HashMap::new();
+                            let mut bot_album_file_ids: Option<Vec<String>> = None;
+                            let mut bot_sent_ok_count = 0u64;
+
+                            for b_target in &active_bot_targets {
+                                if cancel.is_cancelled() {
+                                    unit_aborted = true;
+                                    break;
+                                }
+                                if unit_attempted_any {
+                                    let iv = pick_interval(cfg.send_interval, cfg.send_interval_max);
+                                    if iv > 0
+                                        && !sleep_with_countdown(iv, cancel, |rem| {
+                                            task.countdown = format!("Bot 下个目标等待 {rem}s");
+                                            mgr.emit_task_countdown(task);
+                                        })
+                                        .await
+                                    {
+                                        unit_aborted = true;
+                                        break;
+                                    }
+                                    task.countdown.clear();
+                                }
+                                unit_attempted_any = true;
+                                let item_key = format!(
+                                    "bot:{}:{}:{}:{}",
+                                    pub_bot.id, src.group_id, primary_mid, b_target
+                                );
+                                let tgt_label = format!("{} → {} (Bot)", src.group_title, b_target);
+
+                                if downloaded_media.is_empty() && plain_text.trim().is_empty() {
+                                    seq = seq.saturating_add(1);
+                                    task.processed = task.processed.saturating_add(1);
+                                    task.skipped = task.skipped.saturating_add(1);
+                                    task.total = task.total.max(task.processed);
+                                    mgr.record_item(
+                                        &task.id,
+                                        &item_key,
+                                        seq,
+                                        &bot_label,
+                                        &tgt_label,
+                                        "跳过",
+                                        "Bot 协同发布跳过不可下载媒体（超 25MB 或特殊消息类型）",
+                                    );
+                                    continue;
+                                }
+
+                                let mut bot_ok = true;
+                                let mut bot_err_msg: Option<String> = None;
+                                let mut published_mids: Vec<i64> = Vec::new();
+
+                                if downloaded_media.len() >= 2
+                                    && downloaded_media.len() <= 10
+                                    && downloaded_media.iter().all(|d| d.is_photo)
+                                    && cfg.publish_bot_buttons.is_empty()
+                                {
+                                    // 多图相册直接调用官方 sendMediaGroup 合并发布，首目标直传后缓存 file_id 复用加速后续目标
+                                    let parts: Vec<BotAlbumPhotoPart<'_>> = downloaded_media
+                                        .iter()
+                                        .map(|dl| BotAlbumPhotoPart {
+                                            filename: &dl.filename,
+                                            content_type: infer_relay_media_mime(
+                                                &dl.filename,
+                                                dl.is_photo,
+                                            ),
+                                            bytes: &dl.bytes,
+                                        })
+                                        .collect();
+                                    let send_album = || async {
+                                        if let Some(ref fids) = bot_album_file_ids {
+                                            send_bot_media_group(
+                                                &latest_settings,
+                                                &pub_bot.token,
+                                                b_target,
+                                                fids,
+                                                &caption_text,
+                                                "plain",
+                                                cfg.silent,
+                                                cfg.publish_bot_protect_content,
+                                                false,
+                                            )
+                                            .await
+                                        } else {
+                                            send_bot_media_group_bytes(
+                                                &latest_settings,
+                                                &pub_bot.token,
+                                                b_target,
+                                                &parts,
+                                                &caption_text,
+                                                "plain",
+                                                cfg.silent,
+                                                cfg.publish_bot_protect_content,
+                                                false,
+                                            )
+                                            .await
+                                        }
+                                    };
+                                    let mut res = send_album().await;
+                                    if let Err(ref err) = res {
+                                        if err.code == 429 {
+                                            let wait = err.retry_after.unwrap_or(3).min(30);
+                                            if sleep_with_countdown(wait, cancel, |rem| {
+                                                task.countdown = format!("Bot 限流退避 {rem}s");
+                                                mgr.emit_task_countdown(task);
+                                            })
+                                            .await
+                                            {
+                                                task.countdown.clear();
+                                                res = send_album().await;
+                                            } else {
+                                                unit_aborted = true;
+                                            }
+                                        }
+                                    }
+                                    if !unit_aborted {
+                                        match res {
+                                            Ok((mids, fids)) => {
+                                                for m in mids {
+                                                    if m > 0 {
+                                                        published_mids.push(m);
+                                                    }
+                                                }
+                                                if bot_album_file_ids.is_none()
+                                                    && fids.len() == downloaded_media.len()
+                                                {
+                                                    bot_album_file_ids = Some(fids);
+                                                }
+                                            }
+                                            Err(err) => {
+                                                bot_ok = false;
+                                                bot_err_msg = Some(format!(
+                                                    "Bot API {}: {}",
+                                                    err.code, err.description
+                                                ));
+                                            }
+                                        }
+                                    }
+                                } else if !downloaded_media.is_empty() {
+                                    for (m_idx, dl) in downloaded_media.iter().enumerate() {
+                                        if cancel.is_cancelled() {
+                                            unit_aborted = true;
+                                            break;
+                                        }
+                                        let cap = if m_idx == 0 {
+                                            caption_text.as_str()
+                                        } else {
+                                            ""
+                                        };
+                                        let btns: &[Vec<BotInlineButton>] = if m_idx == 0 {
+                                            &cfg.publish_bot_buttons
+                                        } else {
+                                            &[]
+                                        };
+                                        let mime = infer_relay_media_mime(&dl.filename, dl.is_photo);
+                                        let send_attempt = || async {
+                                            if let Some(fid) = bot_file_id_cache.get(&m_idx) {
+                                                if dl.is_photo {
+                                                    send_bot_message_protected(
+                                                        &latest_settings,
+                                                        &pub_bot.token,
+                                                        b_target,
+                                                        cap,
+                                                        "plain",
+                                                        Some(fid.as_str()),
+                                                        btns,
+                                                        cfg.no_webpage,
+                                                        cfg.silent,
+                                                        cfg.publish_bot_protect_content,
+                                                    )
+                                                    .await
+                                                    .map(|mid| (mid, None))
+                                                } else {
+                                                    send_bot_document_file_id(
+                                                        &latest_settings,
+                                                        &pub_bot.token,
+                                                        b_target,
+                                                        fid,
+                                                        cap,
+                                                        "plain",
+                                                        btns,
+                                                        cfg.silent,
+                                                        cfg.publish_bot_protect_content,
+                                                    )
+                                                    .await
+                                                    .map(|mid| (mid, None))
+                                                }
+                                            } else if dl.is_photo {
+                                                send_bot_photo_bytes_protected(
+                                                    &latest_settings,
+                                                    &pub_bot.token,
+                                                    b_target,
+                                                    cap,
+                                                    "plain",
+                                                    btns,
+                                                    cfg.silent,
+                                                    cfg.publish_bot_protect_content,
+                                                    &dl.filename,
+                                                    mime,
+                                                    &dl.bytes,
+                                                )
+                                                .await
+                                            } else {
+                                                send_bot_document_bytes(
+                                                    &latest_settings,
+                                                    &pub_bot.token,
+                                                    b_target,
+                                                    cap,
+                                                    "plain",
+                                                    btns,
+                                                    cfg.silent,
+                                                    cfg.publish_bot_protect_content,
+                                                    &dl.filename,
+                                                    mime,
+                                                    &dl.bytes,
+                                                )
+                                                .await
+                                            }
+                                        };
+                                        let mut res = send_attempt().await;
+                                        if let Err(ref err) = res {
+                                            if err.code == 429 {
+                                                let wait = err.retry_after.unwrap_or(3).min(30);
+                                                if sleep_with_countdown(wait, cancel, |rem| {
+                                                    task.countdown = format!("Bot 限流退避 {rem}s");
+                                                    mgr.emit_task_countdown(task);
+                                                })
+                                                .await
+                                                {
+                                                    task.countdown.clear();
+                                                    res = send_attempt().await;
+                                                } else {
+                                                    unit_aborted = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        match res {
+                                            Ok((mid, maybe_fid)) => {
+                                                if mid > 0 {
+                                                    published_mids.push(mid);
+                                                }
+                                                if let Some(fid) = maybe_fid {
+                                                    bot_file_id_cache.insert(m_idx, fid);
+                                                }
+                                            }
+                                            Err(err) => {
+                                                bot_ok = false;
+                                                bot_err_msg = Some(format!(
+                                                    "Bot API {}: {}",
+                                                    err.code, err.description
+                                                ));
+                                                break;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    let send_txt = || async {
+                                        send_bot_message_protected(
+                                            &latest_settings,
+                                            &pub_bot.token,
+                                            b_target,
+                                            &plain_text,
+                                            "plain",
+                                            None,
+                                            &cfg.publish_bot_buttons,
+                                            cfg.no_webpage,
+                                            cfg.silent,
+                                            cfg.publish_bot_protect_content,
+                                        )
+                                        .await
+                                    };
+                                    let mut res = send_txt().await;
+                                    if let Err(ref err) = res {
+                                        if err.code == 429 {
+                                            let wait = err.retry_after.unwrap_or(3).min(30);
+                                            if sleep_with_countdown(wait, cancel, |rem| {
+                                                task.countdown = format!("Bot 限流退避 {rem}s");
+                                                mgr.emit_task_countdown(task);
+                                            })
+                                            .await
+                                            {
+                                                task.countdown.clear();
+                                                res = send_txt().await;
+                                            } else {
+                                                unit_aborted = true;
+                                            }
+                                        }
+                                    }
+                                    if !unit_aborted {
+                                        match res {
+                                            Ok(mid) => {
+                                                if mid > 0 {
+                                                    published_mids.push(mid);
+                                                }
+                                            }
+                                            Err(err) => {
+                                                bot_ok = false;
+                                                bot_err_msg = Some(format!(
+                                                    "Bot API {}: {}",
+                                                    err.code, err.description
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if unit_aborted {
+                                    break;
+                                }
+
+                                seq = seq.saturating_add(1);
+                                task.processed = task.processed.saturating_add(1);
+                                task.total = task.total.max(task.processed);
+                                if bot_ok {
+                                    unit_any_delivered = true;
+                                    bot_sent_ok_count += 1;
+                                    task.succeeded = task.succeeded.saturating_add(1);
+                                    let first_mid = published_mids.first().copied().unwrap_or(0);
+                                    let mut pinned_ok = false;
+                                    if cfg.publish_bot_pin_after_send && first_mid > 0 {
+                                        pinned_ok = crate::telegram::bot_ops::pin_bot_chat_message(
+                                            &latest_settings,
+                                            &pub_bot.token,
+                                            b_target,
+                                            first_mid,
+                                        )
+                                        .await
+                                        .is_ok();
+                                    }
+                                    let auto_del_mins =
+                                        cfg.publish_bot_auto_delete_after_mins.min(1440);
+                                    if auto_del_mins > 0 && !published_mids.is_empty() {
+                                        let del_at = chrono::Utc::now().timestamp()
+                                            + (auto_del_mins as i64) * 60;
+                                        for &m in &published_mids {
+                                            crate::scheduler::enqueue_pending_bot_auto_delete(
+                                                &mgr.storage,
+                                                crate::scheduler::PendingBotAutoDelete {
+                                                    bot_id: pub_bot.id.clone(),
+                                                    chat_target: b_target.clone(),
+                                                    message_id: m,
+                                                    delete_at_ts: del_at,
+                                                    retry_count: 0,
+                                                },
+                                            );
+                                        }
+                                    }
+                                    let cta_tag = if cfg.publish_bot_buttons.is_empty() {
+                                        ""
+                                    } else {
+                                        "[含CTA按钮] "
+                                    };
+                                    let extra_tag = format!(
+                                        "{}{}",
+                                        if pinned_ok { "[已置顶] " } else { "" },
+                                        if auto_del_mins > 0 {
+                                            format!("[{auto_del_mins}分后自毁] ")
+                                        } else {
+                                            String::new()
+                                        }
+                                    );
+                                    let note = format!(
+                                        "{ai_tag}{album_tag}[Bot协同] {cta_tag}{extra_tag}已搬运消息 #{primary_mid}"
+                                    );
+                                    mgr.record_item(
+                                        &task.id,
+                                        &item_key,
+                                        seq,
+                                        &bot_label,
+                                        &tgt_label,
+                                        "成功",
+                                        &note,
+                                    );
+                                    mgr.append_log(
+                                        &bot_label,
+                                        "频道实时搬运",
+                                        "成功",
+                                        &format!("{tgt_label} · {note}"),
+                                    );
+                                    let (relay_chat_str, relay_tid) =
+                                        crate::telegram::bot_ops::parse_bot_chat_target_and_thread(&b_target);
+                                    BotRunnerManager::global().record_event(BotActivityEvent {
+                                        id: uuid::Uuid::new_v4().to_string(),
+                                        bot_id: pub_bot.id.clone(),
+                                        direction: "out".to_string(),
+                                        kind: "relay".to_string(),
+                                        chat_id: relay_chat_str.parse::<i64>().unwrap_or(0),
+                                        message_id: first_mid,
+                                        thread_id: relay_tid.unwrap_or(0),
+                                        group_chat_id: 0,
+                                        sender_user_id: 0,
+                                        chat_type: "channel".to_string(),
+                                        sender_name: b_target.clone(),
+                                        username: String::new(),
+                                        text: plain_text.chars().take(360).collect(),
+                                        note: format!(
+                                            "频道搬运协同发布 · 源「{}」#{primary_mid}{}",
+                                            src.group_title,
+                                            if first_mid > 0 {
+                                                format!(" -> #{first_mid}")
+                                            } else {
+                                                String::new()
+                                            }
+                                        ),
+                                        created_at: now_str(),
+                                    });
+                                } else {
+                                    task.failed = task.failed.saturating_add(1);
+                                    let err_note =
+                                        bot_err_msg.unwrap_or_else(|| "Bot 发布失败".into());
+                                    mgr.record_item(
+                                        &task.id,
+                                        &item_key,
+                                        seq,
+                                        &bot_label,
+                                        &tgt_label,
+                                        "失败",
+                                        &err_note,
+                                    );
+                                    mgr.append_log(
+                                        &bot_label,
+                                        "频道实时搬运",
+                                        "失败",
+                                        &format!("{tgt_label} · {err_note}"),
+                                    );
+                                }
+                            }
+
+                            if bot_sent_ok_count > 0 {
+                                let _ = mgr.storage.update_managed_bot_in_place(&pub_bot.id, |b| {
+                                    b.total_sent = b.total_sent.saturating_add(bot_sent_ok_count);
+                                    b.updated_at = now_str();
+                                });
+                            }
+                        } else {
+                            mgr.append_log(
+                                "-",
+                                "频道实时搬运",
+                                "失败",
+                                &format!("协同发布 Bot ({bot_id_clean}) 已被删除，跳过 Bot 推送"),
+                            );
+                        }
+                    }
+
+                    if unit_any_delivered {
+                        if let Some(fp) = dedup_fp {
+                            let now_ts = chrono::Utc::now().timestamp();
+                            seen_hashes.insert(fp, now_ts);
+                            prune_and_save_seen_hashes(
+                                &mut task.stats,
+                                &mut seen_hashes,
+                                now_ts,
+                                dedup_window_secs,
+                            );
+                        }
+                    }
                     if (!unit_aborted && unit_attempted_any) || unit_any_delivered {
                         new_max_id = new_max_id.max(unit_max_id);
                     }

@@ -493,8 +493,74 @@ pub fn validate_broadcast_content(content: &BroadcastContent, allow_photo: bool)
             }
             Ok(())
         }
+        "poll" => {
+            let poll = content
+                .poll
+                .as_ref()
+                .ok_or_else(|| AppError::bad_request("请填写投票问题与至少 2 个选项。"))?;
+            validate_poll_config(poll)
+        }
         _ => Err(AppError::bad_request("不支持的发送模式。")),
     }
+}
+
+/// 校验 Telegram 原生投票/知识问答（`InputMediaPoll`）参数合法性与 UTF-16 上限。
+pub fn validate_poll_config(poll: &crate::models::BroadcastPollConfig) -> AppResult<()> {
+    let q = poll.question.trim();
+    if q.is_empty() {
+        return Err(AppError::bad_request("请填写投票问题标题。"));
+    }
+    if q.encode_utf16().count() > 255 {
+        return Err(AppError::bad_request(
+            "投票问题最多 255 个字符单位（Telegram 协议限制）。",
+        ));
+    }
+    let clean_opts: Vec<&str> = poll
+        .options
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if clean_opts.len() < 2 {
+        return Err(AppError::bad_request("投票至少需要填写 2 个非空选项。"));
+    }
+    if clean_opts.len() > 10 {
+        return Err(AppError::bad_request("Telegram 投票最多支持 10 个选项。"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for opt in &clean_opts {
+        if opt.encode_utf16().count() > 100 {
+            return Err(AppError::bad_request(
+                "单个投票选项最多 100 个字符单位（Telegram 协议限制）。",
+            ));
+        }
+        if !seen.insert(opt.to_lowercase()) {
+            return Err(AppError::bad_request(format!(
+                "投票选项存在重复内容：「{opt}」"
+            )));
+        }
+    }
+    if poll.quiz {
+        if poll.multiple_choice {
+            return Err(AppError::bad_request(
+                "知识问答模式（Quiz）不支持多选，请关闭「允许多选」。",
+            ));
+        }
+        match poll.correct_option {
+            Some(idx) if idx < clean_opts.len() => {}
+            _ => {
+                return Err(AppError::bad_request(
+                    "知识问答模式（Quiz）必须指定一个有效的正确答案选项。",
+                ));
+            }
+        }
+        if poll.solution.trim().encode_utf16().count() > 200 {
+            return Err(AppError::bad_request(
+                "知识问答解析说明最多 200 个字符单位。",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Render Spintax randomization `{option1|option2|option3}` (including nested braces)

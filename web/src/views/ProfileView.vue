@@ -3,7 +3,7 @@
  * 批量资料修改视图：支持多行姓名池、简介池（Spintax）、多头像池随机/轮询分配，以及随机用户名生成与预检。
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { Copy, ImagePlus, Play, RotateCcw, Search, Shuffle, Sparkles, Square, Trash2, Upload, X } from 'lucide-vue-next'
+import { Copy, Download, ImagePlus, Play, RotateCcw, Search, Shuffle, Sparkles, Square, Trash2, Upload, X } from 'lucide-vue-next'
 import {
   accountLabel,
   api,
@@ -19,6 +19,23 @@ import { askConfirm, store, toast } from '../stores/app'
 
 const selectedIds = ref<Set<string>>(new Set())
 const search = ref('')
+
+function consumePreselectedProfileAccounts() {
+  const handoff = store.preselectedAccounts
+  if (!handoff || handoff.target !== 'profile') return
+  store.preselectedAccounts = null
+  const valid = new Set(store.accounts.map((a) => a.id))
+  const picked = handoff.ids.filter((id) => valid.has(id))
+  if (picked.length > 0) {
+    selectedIds.value = new Set(picked)
+    toast(`已从账号管理带入 ${picked.length} 个账号`, 'success')
+  }
+}
+consumePreselectedProfileAccounts()
+watch(
+  () => store.preselectedAccounts,
+  () => consumePreselectedProfileAccounts(),
+)
 
 const enableName = ref(false)
 const namePoolMode = ref(false)
@@ -50,6 +67,66 @@ const taskName = ref('')
 const intervalSecs = ref<number>(store.settings?.account_interval ?? 5)
 const intervalTouched = ref(false)
 const taskActionBusyId = ref('')
+// AI 批量人设生成器
+const aiPersonaOpen = ref(false)
+const aiPersonaStyle = ref('海外跨境商务')
+const aiPersonaLang = ref('英文 / 国际化')
+const aiPersonaCount = ref<number>(10)
+const aiPersonaInstruction = ref('')
+const aiPersonaMode = ref<'append' | 'replace'>('append')
+const aiPersonaBusy = ref(false)
+const AI_PERSONA_PRESETS: { label: string; style: string; lang: string }[] = [
+  { label: '海外商务', style: '海外跨境商务 / BD 经理', lang: '英文 / 国际化' },
+  { label: 'Web3 玩家', style: 'Web3 / 加密社区活跃投资者与开发者', lang: '英文为主' },
+  { label: '跨境客服', style: '专业耐心、亲和力强的跨境电商客服顾问', lang: '中英双语' },
+  { label: '欧美日常', style: '欧美真实普通生活用户（摄影、旅行、咖啡、科技）', lang: '纯英文' },
+  { label: '东南亚日常', style: '东南亚本地真实年轻用户', lang: '英文 / 东南亚常见姓名' },
+  { label: '中文真实用户', style: '自然真实的中文互联网/外贸从业者', lang: '简体中文' },
+]
+
+async function runGenerateAiPersonas() {
+  if (aiPersonaBusy.value) return
+  const count = Math.max(1, Math.min(30, Math.round(Number(aiPersonaCount.value) || 10)))
+  aiPersonaCount.value = count
+  aiPersonaBusy.value = true
+  try {
+    const res = await api.generateAiPersonas({
+      style: aiPersonaStyle.value.trim(),
+      language: aiPersonaLang.value.trim(),
+      count,
+      instruction: aiPersonaInstruction.value.trim(),
+    })
+    if (isUnmounted) return
+    const namesBlock = (res.name_lines || []).join('\n')
+    const aboutsBlock = (res.about_lines || []).join('\n')
+    if (namesBlock) {
+      poolGen.name++
+      enableName.value = true
+      namePoolMode.value = true
+      namePoolText.value =
+        aiPersonaMode.value === 'replace' || !namePoolText.value.trim()
+          ? namesBlock
+          : `${namePoolText.value.trim()}\n${namesBlock}`
+    }
+    if (aboutsBlock) {
+      poolGen.about++
+      enableAbout.value = true
+      aboutPoolMode.value = true
+      aboutPoolText.value =
+        aiPersonaMode.value === 'replace' || !aboutPoolText.value.trim()
+          ? aboutsBlock
+          : `${aboutPoolText.value.trim()}\n${aboutsBlock}`
+    }
+    toast(
+      `AI 已生成 ${res.count} 组拟真人设并${aiPersonaMode.value === 'replace' ? '覆盖' : '追加'}填入姓名库与简介库`,
+      'success',
+    )
+  } catch (e: any) {
+    toast(e.message || 'AI 生成人设池失败', 'error')
+  } finally {
+    aiPersonaBusy.value = false
+  }
+}
 let generateSeq = 0
 let isUnmounted = false
 const activeReaders = new Set<FileReader>()
@@ -66,6 +143,74 @@ onBeforeUnmount(() => {
   }
   activeReaders.clear()
 })
+
+const personaPoolImportInput = ref<HTMLInputElement | null>(null)
+
+function exportPersonaPoolJson() {
+  const nameLines = namePoolText.value
+    .split('\n')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const aboutLines = aboutPoolText.value
+    .split('\n')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (nameLines.length === 0 && aboutLines.length === 0) {
+    return toast('当前姓名池和简介池均为空，无法导出', 'info')
+  }
+  const payload = {
+    version: 1,
+    exported_at: new Date().toISOString(),
+    name_lines: nameLines,
+    about_lines: aboutLines,
+  }
+  const blob = new Blob([JSON.stringify(payload, null, 2)], {
+    type: 'application/json;charset=utf-8',
+  })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `tg-hub-personas-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}.json`
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+  URL.revokeObjectURL(url)
+  toast(`已导出人设池（${nameLines.length} 条姓名 + ${aboutLines.length} 条简介）`, 'success')
+}
+
+async function handleImportPersonaPoolJson(ev: Event) {
+  const input = ev.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  try {
+    const raw = JSON.parse(await file.text())
+    const names = Array.isArray(raw?.name_lines)
+      ? raw.name_lines.map((s: any) => String(s ?? '').trim()).filter(Boolean)
+      : []
+    const abouts = Array.isArray(raw?.about_lines)
+      ? raw.about_lines.map((s: any) => String(s ?? '').trim()).filter(Boolean)
+      : []
+    if (names.length === 0 && abouts.length === 0) {
+      return toast('JSON 文件中未找到有效的 name_lines 或 about_lines', 'error')
+    }
+    if (names.length > 0) {
+      poolGen.name++
+      enableName.value = true
+      namePoolMode.value = true
+      namePoolText.value = names.join('\n')
+    }
+    if (abouts.length > 0) {
+      poolGen.about++
+      enableAbout.value = true
+      aboutPoolMode.value = true
+      aboutPoolText.value = abouts.join('\n')
+    }
+    toast(`已导入人设池（${names.length} 条姓名 + ${abouts.length} 条简介）`, 'success')
+  } catch (e: any) {
+    toast(e?.message || '解析人设池 JSON 失败', 'error')
+  }
+}
 
 function clearPoolText(kind: 'name' | 'about') {
   poolGen[kind]++
@@ -620,11 +765,130 @@ async function deleteProfileTask(id: string) {
             <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">配置资料修改方案（支持防同质化随机资料库）</h3>
             <p class="mt-0.5 text-xs text-[var(--muted)]">可统一修改，也可开启多行姓名库、简介库与多头像图库随机分发给每个账号。</p>
           </div>
-          <label class="flex cursor-pointer items-center gap-1.5 rounded-[5px] bg-[var(--surface-alt)] px-2.5 py-1.5 text-xs font-medium text-[var(--ink-secondary)]">
-            <input type="checkbox" v-model="randomizeOrder" />
-            <Shuffle class="h-3.5 w-3.5 text-[var(--accent)]" />
-            <span>随机分配</span>
-          </label>
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              class="btn btn-xs"
+              :class="aiPersonaOpen ? 'btn-primary' : ''"
+              @click="aiPersonaOpen = !aiPersonaOpen"
+            >
+              <Sparkles class="h-3.5 w-3.5" />
+              AI 批量生成人设池
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs"
+              title="将当前姓名池与简介池导出为 JSON 文件备份或团队复用"
+              @click="exportPersonaPoolJson"
+            >
+              <Download class="h-3 w-3" />
+              导出人设池
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs"
+              title="导入先前导出的 JSON 人设池文件"
+              @click="personaPoolImportInput?.click()"
+            >
+              <Upload class="h-3 w-3" />
+              导入人设池
+            </button>
+            <input
+              ref="personaPoolImportInput"
+              type="file"
+              accept="application/json,.json"
+              class="hidden"
+              @change="handleImportPersonaPoolJson"
+            />
+            <label class="flex cursor-pointer items-center gap-1.5 rounded-[5px] bg-[var(--surface-alt)] px-2.5 py-1.5 text-xs font-medium text-[var(--ink-secondary)]">
+              <input type="checkbox" v-model="randomizeOrder" />
+              <Shuffle class="h-3.5 w-3.5 text-[var(--accent)]" />
+              <span>随机分配</span>
+            </label>
+          </div>
+        </div>
+
+        <!-- AI 批量人设生成器 -->
+        <div
+          v-if="aiPersonaOpen"
+          class="space-y-2.5 rounded-[6px] border border-[var(--accent)]/25 bg-[var(--accent-soft)]/45 p-3.5 text-xs"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-1.5 font-semibold text-[var(--ink)]">
+              <Sparkles class="h-3.5 w-3.5 text-[var(--accent)]" />
+              <span>AI 拟真人设池生成器</span>
+              <span class="font-normal text-[11px] text-[var(--muted)]">自动生成差异化姓名 + ≤70 字简介并填入下方资料库</span>
+            </div>
+            <button type="button" class="btn btn-ghost btn-xs" @click="aiPersonaOpen = false">
+              <X class="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="text-[11px] text-[var(--muted)]">快捷风格：</span>
+            <button
+              v-for="p in AI_PERSONA_PRESETS"
+              :key="p.label"
+              type="button"
+              class="rounded-[4px] border border-[var(--line)] bg-[var(--surface)] px-2 py-0.5 text-[11px] text-[var(--ink-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+              @click="aiPersonaStyle = p.style; aiPersonaLang = p.lang"
+            >
+              {{ p.label }}
+            </button>
+          </div>
+          <div class="grid grid-cols-1 gap-2 sm:grid-cols-12">
+            <div class="sm:col-span-5">
+              <label class="mb-1 block text-[11px] text-[var(--muted)]">人设风格 / 行业</label>
+              <input v-model="aiPersonaStyle" class="input !py-1.5 text-xs" placeholder="如：海外商务 / Web3 社区 / 真实日常" />
+            </div>
+            <div class="sm:col-span-4">
+              <label class="mb-1 block text-[11px] text-[var(--muted)]">语言与地区风格</label>
+              <input v-model="aiPersonaLang" class="input !py-1.5 text-xs" placeholder="如：英文 / 东南亚 / 简体中文" />
+            </div>
+            <div class="sm:col-span-3">
+              <label class="mb-1 block text-[11px] text-[var(--muted)]">生成数量 (1–30)</label>
+              <input
+                v-model.number="aiPersonaCount"
+                type="number"
+                min="1"
+                max="30"
+                class="input !py-1.5 text-xs tabular-nums"
+              />
+            </div>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <input
+              v-model="aiPersonaInstruction"
+              class="input min-w-[200px] flex-1 !py-1.5 text-xs"
+              placeholder="可选补充要求，如：偏年轻化、带少量职场/生活 emoji、禁止出现币圈词…"
+            />
+            <div class="segmented">
+              <button
+                type="button"
+                class="segmented-btn !py-1 !text-[11px]"
+                :class="aiPersonaMode === 'append' ? 'segmented-btn-active' : ''"
+                @click="aiPersonaMode = 'append'"
+              >
+                追加
+              </button>
+              <button
+                type="button"
+                class="segmented-btn !py-1 !text-[11px]"
+                :class="aiPersonaMode === 'replace' ? 'segmented-btn-active' : ''"
+                @click="aiPersonaMode = 'replace'"
+              >
+                覆盖
+              </button>
+            </div>
+            <button
+              type="button"
+              class="btn btn-primary btn-xs"
+              :disabled="aiPersonaBusy"
+              @click="runGenerateAiPersonas"
+            >
+              <Sparkles class="h-3.5 w-3.5" :class="aiPersonaBusy ? 'animate-spin' : ''" />
+              {{ aiPersonaBusy ? 'AI 生成中…' : `生成 ${aiPersonaCount} 组人设` }}
+            </button>
+          </div>
         </div>
 
         <!-- Name -->

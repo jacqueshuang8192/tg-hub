@@ -27,7 +27,7 @@ use crate::models::{
 use crate::storage::Storage;
 use crate::telegram::broadcast_ops::{
     ResolvedForward, apply_message_options, build_formatted_message, forward_message_with_options,
-    send_document_with_cache, send_photo_with_cache,
+    send_document_with_cache_opts, send_photo_album_with_cache, send_photo_with_cache_opts,
 };
 use crate::telegram::group_ops::load_dialog_map;
 use crate::telegram::limiter::{BroadcastLimiter, PolicyWaitOutcome, request_with_wait_policy};
@@ -1147,33 +1147,51 @@ where
                         ),
                     )
                     .await
-                    .map(|_| None),
+                    .map(|_| Vec::new()),
                 "photo" => {
-                    let Some(idx) = photo_idx else {
-                        return Err(grammers_mtsender::InvocationError::Dropped("未找到待发送图片"));
-                    };
-                    let (fname, bytes) = &preloaded_images[idx];
-                    send_photo_with_cache(
-                        sender_client,
-                        recipient_peer,
-                        &rendered_text,
-                        parse_mode,
-                        fname,
-                        bytes,
-                        cached_media.as_ref(),
-                        None,
-                        content.no_webpage,
-                        content.silent,
-                    )
-                    .await
-                    .map(|(_, med)| med)
+                    if content.send_as_album && preloaded_images.len() >= 2 {
+                        send_photo_album_with_cache(
+                            sender_client,
+                            recipient_peer,
+                            &rendered_text,
+                            parse_mode,
+                            preloaded_images,
+                            photo_cache,
+                            None,
+                            content.spoiler,
+                        )
+                        .await
+                        .map(|(_, fresh)| fresh)
+                    } else {
+                        let Some(idx) = photo_idx else {
+                            return Err(grammers_mtsender::InvocationError::Dropped(
+                                "未找到待发送图片",
+                            ));
+                        };
+                        let (fname, bytes) = &preloaded_images[idx];
+                        send_photo_with_cache_opts(
+                            sender_client,
+                            recipient_peer,
+                            &rendered_text,
+                            parse_mode,
+                            fname,
+                            bytes,
+                            cached_media.as_ref(),
+                            None,
+                            content.no_webpage,
+                            content.silent,
+                            content.spoiler,
+                        )
+                        .await
+                        .map(|(_, med)| med.map(|m| vec![(idx, m)]).unwrap_or_default())
+                    }
                 }
                 "document" => {
                     let Some(idx) = photo_idx else {
                         return Err(grammers_mtsender::InvocationError::Dropped("未找到待发送附件"));
                     };
                     let (fname, bytes) = &preloaded_images[idx];
-                    send_document_with_cache(
+                    send_document_with_cache_opts(
                         sender_client,
                         recipient_peer,
                         &rendered_text,
@@ -1184,9 +1202,10 @@ where
                         None,
                         content.no_webpage,
                         content.silent,
+                        content.spoiler,
                     )
                     .await
-                    .map(|(_, med)| med)
+                    .map(|(_, med)| med.map(|m| vec![(idx, m)]).unwrap_or_default())
                 }
                 "forward" => {
                     // 安全判空，避免异常状态触发工作线程 panic
@@ -1204,7 +1223,7 @@ where
                         content.silent,
                     )
                     .await
-                    .map(|_| None)
+                    .map(|_| Vec::new())
                 }
                 _ => Err(grammers_mtsender::InvocationError::Dropped(
                     "仅支持文字、图片+配文或转发频道消息",
@@ -1215,8 +1234,8 @@ where
     .await;
 
     match res {
-        Ok(maybe_media) => {
-            if let (Some(idx), Some(m)) = (photo_idx, maybe_media) {
+        Ok(fresh_media) => {
+            for (idx, m) in fresh_media {
                 photo_cache.insert(idx, m);
             }
             DirectSendOutcome::Sent("Telegram 已确认发送".into())

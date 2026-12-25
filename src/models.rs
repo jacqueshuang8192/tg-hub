@@ -245,7 +245,21 @@ pub struct JoinedGroupInfo {
     pub archived: bool,
     pub is_creator: bool,
     pub is_broadcast: bool,
+    #[serde(default)]
+    pub is_forum: bool,
     pub can_post: bool,
+}
+
+/// Telegram 话题超级群（Forum Supergroup）的子话题信息。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForumTopicInfo {
+    pub id: i32,
+    pub title: String,
+    pub closed: bool,
+    pub pinned: bool,
+    pub hidden: bool,
+    pub icon_color: i32,
+    pub unread_count: i32,
 }
 
 /// 群组资产库持久化人工标注（跨号共享的业务标签与运营备注，存于双引擎 `settings` 元数据）。
@@ -283,6 +297,8 @@ pub struct GroupDirectoryEntry {
     pub group_type: String,
     pub participants_count: Option<i32>,
     pub is_broadcast: bool,
+    #[serde(default)]
+    pub is_forum: bool,
     pub can_post_any: bool,
     pub covered_accounts: Vec<GroupCoverageAccount>,
     pub sent_ok: usize,
@@ -361,9 +377,35 @@ pub struct BroadcastTarget {
     pub topic_id: Option<i32>,
 }
 
+/// Telegram 原生投票/知识问答（`InputMediaPoll`）内容配置（用于群组/频道群发及群聊收件箱直发）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BroadcastPollConfig {
+    /// 投票问题（1–255 UTF-16 单位，群发支持 Spintax 与动态变量）
+    #[serde(default)]
+    pub question: String,
+    /// 投票选项列表（2–10 项，每项 1–100 UTF-16 单位）
+    #[serde(default)]
+    pub options: Vec<String>,
+    /// `true` 公开投票人（非匿名），`false` 匿名投票（广播频道仅支持匿名）
+    #[serde(default)]
+    pub public_voters: bool,
+    /// 是否允许多选（与知识问答模式 `quiz` 互斥）
+    #[serde(default)]
+    pub multiple_choice: bool,
+    /// 是否开启知识问答（Quiz）模式（单选并揭示正确答案与解析）
+    #[serde(default)]
+    pub quiz: bool,
+    /// 知识问答正确答案的 0-based 选项索引
+    #[serde(default)]
+    pub correct_option: Option<usize>,
+    /// 知识问答答题后显示的解析说明（选填，最多 200 UTF-16 单位）
+    #[serde(default)]
+    pub solution: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BroadcastContent {
-    /// "text" | "photo" | "document" | "forward"
+    /// "text" | "photo" | "document" | "forward" | "poll"
     pub kind: String,
     #[serde(default)]
     pub text: String,
@@ -392,6 +434,15 @@ pub struct BroadcastContent {
     /// Send silently without notification sound
     #[serde(default)]
     pub silent: bool,
+    /// 多张配图（2–10 张）合并为单条 Telegram 原生相册组发送（`false` 则按群/按人单图轮换）
+    #[serde(default)]
+    pub send_as_album: bool,
+    /// 为图片/相册/视频附件开启 Telegram 原生剧透模糊遮罩（Spoiler）
+    #[serde(default)]
+    pub spoiler: bool,
+    /// Telegram 原生投票/知识问答配置（`kind == "poll"` 时生效）
+    #[serde(default)]
+    pub poll: Option<BroadcastPollConfig>,
 }
 
 fn default_parse_mode() -> String {
@@ -913,16 +964,19 @@ pub struct TargetPreset {
     pub updated_at: String,
 }
 
-/// 频道搬运单条文本替换规则（按顺序执行，空 `find` 自动忽略）。
+/// 频道搬运单条文本替换规则（按顺序执行，空 `find` 自动忽略；`is_regex == true` 时按正则表达式替换）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextReplacementRule {
     pub find: String,
     #[serde(default)]
     pub replace: String,
+    /// 是否作为正则表达式执行替换（默认 `false` 表示纯字面子串替换）
+    #[serde(default)]
+    pub is_regex: bool,
 }
 
 /// 可复用 7×24 频道/群组搬运方案预设（持久化于双引擎 `app_meta`，支持备份恢复与跨库迁移）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RelayPreset {
     pub id: String,
     pub name: String,
@@ -944,6 +998,9 @@ pub struct RelayPreset {
     pub replacements: Vec<TextReplacementRule>,
     #[serde(default)]
     pub strip_links: bool,
+    /// 搬运后统一拼接在正文顶部的标题/来源前缀（支持 Spintax 与 `{{group_title}}`）
+    #[serde(default)]
+    pub prepend_header: String,
     #[serde(default)]
     pub append_footer: String,
     #[serde(default = "default_true")]
@@ -972,6 +1029,33 @@ pub struct RelayPreset {
     /// 跳过无文字说明的纯媒体/贴纸/语音帖
     #[serde(default)]
     pub skip_media_only: bool,
+    /// 仅搬运含图片/视频/文档等媒体附件的帖子（跳过纯文字水贴）
+    #[serde(default)]
+    pub require_media: bool,
+    /// 跨源内容指纹去重窗口（分钟，0 表示关闭，上限 10080=7天；避免多源转发同一热点重复刷屏）
+    #[serde(default)]
+    pub dedup_window_mins: u64,
+    /// 最短正文字数门槛（字符数，0 表示不限，上限 2000；清洗后正文不足该字数时跳过噪音帖）
+    #[serde(default)]
+    pub min_text_len: usize,
+    /// 可选：托管 Bot 协同发布 ID（非空时通过官方 Bot API 发布至目标频道/群组，支持贴底 CTA 按钮与防转发保护）
+    #[serde(default)]
+    pub publish_bot_id: String,
+    /// Bot 协同发布的目标频道/群组列表（支持 `@channel` 或 `-100...` 数字 Chat ID，最多 50 个）
+    #[serde(default)]
+    pub publish_bot_targets: Vec<String>,
+    /// Bot 协同发布每条帖子贴底附带的多行官方 CTA 内联按钮
+    #[serde(default)]
+    pub publish_bot_buttons: Vec<Vec<BotInlineButton>>,
+    /// Bot 协同发布是否启用防转发/防保存保护（`protect_content`）
+    #[serde(default)]
+    pub publish_bot_protect_content: bool,
+    /// Bot 协同发布成功后是否静默自动置顶该帖（`pinChatMessage`）
+    #[serde(default)]
+    pub publish_bot_pin_after_send: bool,
+    /// Bot 协同发布后持久化定时自动撤回分钟数（0=不撤回，1–1440 分钟，跨容器重启生效）
+    #[serde(default)]
+    pub publish_bot_auto_delete_after_mins: u64,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -1094,12 +1178,24 @@ pub struct ActiveDeviceInfo {
     pub date_active: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TwoFaStatus {
     pub has_password: bool,
     pub has_recovery: bool,
     pub hint: String,
     pub email_unconfirmed_pattern: String,
+    /// 若对方/号商已发起「7 天强制重置 2FA」，Telegram 返回待生效的 Unix 秒级时间戳（高危防回收告警）
+    #[serde(default)]
+    pub pending_reset_date: Option<i32>,
+    /// 格式化后的 2FA 重置生效本地时间（无重置倒计时时为空）
+    #[serde(default)]
+    pub pending_reset_at: String,
+    /// 账号当前绑定的登录验证码邮箱脱敏样式（防号商邮箱验证码偷登劫持）
+    #[serde(default)]
+    pub login_email_pattern: String,
+    /// 是否存有 Telegram Passport 敏感加密认证数据
+    #[serde(default)]
+    pub has_secure_values: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1207,8 +1303,48 @@ pub struct AutoReplyRule {
     /// 命中规则后自动将对话转派给指定坐席（`""` 不指派 | `"__round_robin__"` 均衡轮询派单 | 坐席用户名）
     #[serde(default)]
     pub auto_assign_to: String,
+    /// 规则生效场景：`"all"`（私聊 + 群答疑）| `"dm"`（仅私聊）| `"group"`（仅群答疑）
+    #[serde(default = "default_rule_scene")]
+    pub scene: String,
+    /// 规则绑定的账号分组标签白名单（留空表示对全量账号生效；非空时仅命中携带任一标签的监听账号）
+    #[serde(default)]
+    pub account_tags: Vec<String>,
+    /// 规则启用 AI 回复时的企业知识库分类过滤（留空表示检索全部分类；非空时仅注入对应分类与未分类常驻背景）
+    #[serde(default)]
+    pub kb_categories: Vec<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+fn default_rule_scene() -> String {
+    "all".to_string()
+}
+
+impl AutoReplyRule {
+    /// 判断该规则是否允许在当前场景（私聊 `is_group = false` / 群聊 `is_group = true`）下触发。
+    pub fn matches_scene(&self, is_group: bool) -> bool {
+        let sc = self.scene.trim().to_ascii_lowercase();
+        if is_group {
+            sc != "dm" && !self.match_mode.trim().eq_ignore_ascii_case("any")
+        } else {
+            sc != "group"
+        }
+    }
+
+    /// 判断该规则是否允许在携带指定标签集合 `acc_tags` 的监听账号上触发（规则未限定 `account_tags` 时默认全账号放行）。
+    pub fn matches_account_tags(&self, acc_tags: &[String]) -> bool {
+        if self.account_tags.is_empty() {
+            return true;
+        }
+        self.account_tags.iter().any(|want| {
+            let wn = want.trim().trim_start_matches('#').trim();
+            !wn.is_empty()
+                && acc_tags.iter().any(|have| {
+                    let hn = have.trim().trim_start_matches('#').trim();
+                    !hn.is_empty() && hn.eq_ignore_ascii_case(wn)
+                })
+        })
+    }
 }
 
 fn default_rule_priority() -> i32 {
@@ -1537,6 +1673,381 @@ pub struct AutoReplyRuleHitStats {
     pub group_hit_count: u64,
     #[serde(default)]
     pub last_hit_at: String,
+}
+
+fn default_bot_parse_mode() -> String {
+    "html".to_string()
+}
+
+/// Telegram Bot 命令菜单项（对应 Bot API `BotCommand` / `setMyCommands`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotCommandItem {
+    pub command: String,
+    pub description: String,
+}
+
+/// Telegram Bot 消息内联按钮（支持跳转外链 `url` 或触发自动化回调 `callback_data`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotInlineButton {
+    pub text: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub callback_data: String,
+}
+
+/// Telegram Bot 自动回复与菜单交互规则（支持 `/start` 命令、内联按钮回调、关键词、正则与兜底回复）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BotAutoReplyRule {
+    pub id: String,
+    /// `"command"` | `"callback"` | `"contains"` | `"exact"` | `"regex"` | `"fallback"`
+    pub match_type: String,
+    #[serde(default)]
+    pub pattern: String,
+    pub reply_text: String,
+    /// 可选：自动回复附带公网 HTTPS 配图（发送图文欢迎卡 / 产品报价图，留空发纯文本）
+    #[serde(default)]
+    pub photo_url: String,
+    /// 可选：当用户触发本规则时自动给该订阅者打上的业务标签（如 `VIP询盘`，用于后续分群精准广播）
+    #[serde(default)]
+    pub auto_tag: String,
+    /// 可选：当用户发消息命中本规则时自动调用 `setMessageReaction` 给用户原消息贴上的标准 Emoji（如 `👍` / `🔥` / `❤️`）
+    #[serde(default)]
+    pub react_emoji: String,
+    /// `"html"` | `"markdown"` | `"plain"`
+    #[serde(default = "default_bot_parse_mode")]
+    pub parse_mode: String,
+    /// 多行内联按钮矩阵
+    #[serde(default)]
+    pub inline_buttons: Vec<Vec<BotInlineButton>>,
+    /// 可选：私聊命中本规则时切换/挂载的底部常驻快捷键盘子菜单（`ReplyKeyboardMarkup`，最多 6 行 × 4 列）
+    #[serde(default)]
+    pub reply_keyboard: Vec<Vec<String>>,
+    /// 生效会话场景：`""` / `"all"`（全部会话，兜底 fallback 自动仅限私聊防群刷屏）| `"private"`（仅私聊）| `"group"`（仅群聊）
+    #[serde(default)]
+    pub chat_scope: String,
+    /// 单会话同规则触发冷却时间（秒，0=不限，1–86400；群聊关键词防连续刷屏）
+    #[serde(default)]
+    pub cooldown_secs: u64,
+    /// 命中普通消息时是否通过 `reply_parameters` 引用回复触发者的原消息（群聊答疑精准对号入座）
+    #[serde(default)]
+    pub reply_to_trigger: bool,
+    /// 规则回复发出后持久化定时自动撤回分钟数（0=永久保留，1–60 分钟防群刷屏，跨容器重启仍生效）
+    #[serde(default)]
+    pub auto_delete_after_mins: u32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub hit_count: u64,
+}
+
+/// Telegram Bot Inline Mode（`@bot 关键词`）随打随发内联卡片条目。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BotInlineArticle {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    /// 触发关键词（逗号/竖线分隔；留空时仅空输入或标题命中展示）
+    #[serde(default)]
+    pub keywords: String,
+    /// 点击卡片后发送至当前聊天的消息正文（支持 `{first_name}` / `{username}` / `{chat_id}` / `{bot_name}`）
+    #[serde(default)]
+    pub message_text: String,
+    /// `"html"` | `"markdown"` | `"plain"`
+    #[serde(default = "default_bot_parse_mode")]
+    pub parse_mode: String,
+    /// 可选 HTTPS 缩略图地址
+    #[serde(default)]
+    pub thumb_url: String,
+    /// 发送后随消息附带的多行内联按钮（用于推广链接或回调交互）
+    #[serde(default)]
+    pub inline_buttons: Vec<Vec<BotInlineButton>>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// 多 Bot 矩阵托管记录（支持 7×24 长轮询自动回复、Webhook 管理、命令菜单、资料修改、多群/订阅者广播、入群申请自动审批漏斗与 AI 知识库接入）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ManagedBotRecord {
+    pub id: String,
+    /// 原始 Telegram Bot Token（仅保存在数据库，任何列表/查询 API 均严格脱敏返回，绝不回传前端明文）。
+    pub token: String,
+    #[serde(default)]
+    pub bot_user_id: i64,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub short_description: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub can_join_groups: bool,
+    #[serde(default)]
+    pub can_read_all_group_messages: bool,
+    #[serde(default)]
+    pub supports_inline_queries: bool,
+    #[serde(default)]
+    pub webhook_url: String,
+    /// 内置自托管 Webhook 接收器密钥（用于校验 `X-Telegram-Bot-Api-Secret-Token`，永不向前端明文暴露）
+    #[serde(default)]
+    pub webhook_secret: String,
+    #[serde(default)]
+    pub webhook_pending_count: i64,
+    #[serde(default)]
+    pub webhook_last_error: String,
+    /// 是否启用内置 7×24 长轮询托管引擎（自动记录交互用户/群组并执行规则/AI 回复）
+    #[serde(default)]
+    pub polling_enabled: bool,
+    #[serde(default)]
+    pub last_update_id: i64,
+    #[serde(default)]
+    pub commands: Vec<BotCommandItem>,
+    #[serde(default)]
+    pub auto_replies: Vec<BotAutoReplyRule>,
+    /// 未命中静态规则的私聊是否交由全局 AI 大模型 + 企业知识库回答
+    #[serde(default)]
+    pub ai_fallback_enabled: bool,
+    #[serde(default)]
+    pub ai_prompt: String,
+    #[serde(default)]
+    pub kb_categories: Vec<String>,
+    /// 收到 `chat_join_request` 入群/频道申请时自动调用 `approveChatJoinRequest` 放行
+    #[serde(default)]
+    pub auto_approve_join_requests: bool,
+    /// 收到 `chat_join_request` 时立即向申请人发送私聊欢迎词（支持 `{first_name}` / `{username}` / `{chat_title}` / `{bot_name}`）
+    #[serde(default)]
+    pub join_request_welcome_text: String,
+    /// 可选：入群申请私聊欢迎图文卡片公网 HTTPS 配图 URL
+    #[serde(default)]
+    pub join_request_welcome_photo_url: String,
+    /// 入群申请私聊欢迎词附带的内联 CTA 按钮行
+    #[serde(default)]
+    pub join_request_welcome_buttons: Vec<Vec<BotInlineButton>>,
+    /// 收到 `chat_join_request` 时自动将申请人写入统一 CRM 线索池
+    #[serde(default)]
+    pub join_request_auto_crm: bool,
+    /// 群组有真人新成员加入（`new_chat_members`）时是否在群内自动发送欢迎卡片
+    #[serde(default)]
+    pub group_welcome_enabled: bool,
+    /// 群新成员欢迎词（支持 `{first_name}` / `{username}` / `{chat_title}` / `{bot_name}`）
+    #[serde(default)]
+    pub group_welcome_text: String,
+    /// 可选：群新成员入群图文欢迎卡片公网 HTTPS 配图 URL
+    #[serde(default)]
+    pub group_welcome_photo_url: String,
+    /// 群新成员欢迎卡片附带的内联 CTA 按钮行
+    #[serde(default)]
+    pub group_welcome_buttons: Vec<Vec<BotInlineButton>>,
+    /// 群新成员欢迎卡片发后自动撤回防刷屏分钟数（0=不自毁，1–60 分钟持久化自毁撤回）
+    #[serde(default)]
+    pub group_welcome_auto_delete_mins: u64,
+    /// 自动秒删群内系统服务消息（如“XXX 加入了群组 / XXX 退出了群组 / 置顶了消息”防大群刷屏）
+    #[serde(default)]
+    pub group_delete_service_messages: bool,
+    /// Inline Mode（`@bot 关键词`）全网随打随发内联卡片库
+    #[serde(default)]
+    pub inline_articles: Vec<BotInlineArticle>,
+    /// 启用 7×24 群聊防广告/违禁词自动清理守护（自动豁免群主与群管理员）
+    #[serde(default)]
+    pub group_antispam_enabled: bool,
+    /// 群防广告：自动拦截包含外部网址（http/https/t.me/www）或 `@username` 引流的群消息
+    #[serde(default)]
+    pub group_antispam_block_links: bool,
+    /// 群防广告：官方放行域名/频道白名单（开启拦截外链时自动放行，如 `mybrand.com` / `t.me/myofficial` / `@myofficial`，最多 50 条）
+    #[serde(default)]
+    pub group_antispam_whitelist_domains: Vec<String>,
+    /// 群防广告：自动拦截群内转发帖（`forward_origin` / `forward_from_chat`）
+    #[serde(default)]
+    pub group_antispam_block_forwards: bool,
+    /// 群防广告：违禁词/广告词/竞品词黑名单（最多 100 条，不区分大小写子串匹配）
+    #[serde(default)]
+    pub group_antispam_keywords: Vec<String>,
+    /// 群防广告命中处置动作：`"delete"` | `"delete_mute_1h"` | `"delete_mute_24h"` | `"delete_ban"`
+    #[serde(default)]
+    pub group_antispam_action: String,
+    /// 可选：删帖/处罚后在群内发出的简短警示语（留空静默清理，支持 `{first_name}` / `{reason}` / `{chat_title}`）
+    #[serde(default)]
+    pub group_antispam_warn_text: String,
+    /// 防广告群内警示语发后自动撤回防刷屏分钟数（0=不自毁，1–60 分钟持久化自毁撤回）
+    #[serde(default)]
+    pub group_antispam_warn_auto_delete_mins: u64,
+    /// 群防炸群滑窗频控阈值：同一普通成员 10 秒内发送超过 N 条消息立即触发拦截处罚（0=关闭，2–30）
+    #[serde(default)]
+    pub group_antiflood_max_msgs: u32,
+    /// 开启群新成员进群真人点击验证门禁（进群即临时禁言，仅本人点击按钮验证后解禁并清理验证卡）
+    #[serde(default)]
+    pub group_captcha_enabled: bool,
+    /// 进群真人验证提示卡自动清理防刷屏时间（分钟，1–15，默认 5 分钟）
+    #[serde(default)]
+    pub group_captcha_timeout_mins: u64,
+    /// 可选：进群真人验证自定义文案（支持 `{first_name}` / `{chat_title}` / `{timeout_mins}`，留空用默认提示）
+    #[serde(default)]
+    pub group_captcha_prompt: String,
+    /// 开启私聊强制关注频道/群组门禁（Force-Subscribe：未关注前拦截自动回复并引导关注+点击验证）
+    #[serde(default)]
+    pub force_sub_enabled: bool,
+    /// 强制关注门禁目标频道或群组（`@channel_username` 或 `-100...` 数字 Chat ID，需将 Bot 设为该频道/群管理员）
+    #[serde(default)]
+    pub force_sub_chat_id: String,
+    /// 强制关注引导按钮跳转链接（留空且目标为 `@xxx` 时自动推导 `https://t.me/xxx`；私有频道填邀请链接）
+    #[serde(default)]
+    pub force_sub_invite_url: String,
+    /// 未关注用户收到的自定义引导文案（支持 `{first_name}` / `{bot_name}`，留空使用默认引导语）
+    #[serde(default)]
+    pub force_sub_prompt: String,
+    /// Telegram Stars (`XTR`) 支付成功后的自动发货私聊文案（留空则不自动发消息；支持 `{first_name}` / `{amount}` / `{currency}` / `{payload}` / `{charge_id}` / `{bot_name}`）
+    #[serde(default)]
+    pub stars_fulfillment_text: String,
+    /// Telegram Stars 支付成功自动发货消息附带的内联按钮（如 VIP 专属群链接 / 下载链接）
+    #[serde(default)]
+    pub stars_fulfillment_buttons: Vec<Vec<BotInlineButton>>,
+    /// Telegram Stars 支付成功后自动将付款客户写入/推进统一 CRM 线索池为「已转化 (converted)」
+    #[serde(default)]
+    pub stars_auto_crm: bool,
+    /// 可选：将客户私聊实时抄送/人工转接到的管理员或内部客服通知群 Chat ID（如 `-100...` 或数字用户 ID）
+    #[serde(default)]
+    pub admin_forward_chat_id: String,
+    /// 客户私聊转接模式：`"off"`（关闭）| `"unmatched"`（仅未命中静态规则的真实咨询）| `"all"`（全部私聊来信）
+    #[serde(default)]
+    pub admin_forward_mode: String,
+    /// 私聊常驻底部快捷键盘（`ReplyKeyboardMarkup`，最多 6 行 × 4 列；用户 `/start` 时自动挂载，也可一键群发推送/更新）
+    #[serde(default)]
+    pub persistent_keyboard: Vec<Vec<String>>,
+    /// 底部常驻快捷键盘输入框占位提示语（Telegram `input_field_placeholder`，最长 64 字符）
+    #[serde(default)]
+    pub persistent_keyboard_placeholder: String,
+    /// `"正常"` | `"Token异常"` | `"待检测"`
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub last_error: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub remark: String,
+    #[serde(default)]
+    pub total_sent: u64,
+    #[serde(default)]
+    pub total_received: u64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl ManagedBotRecord {
+    pub fn display_label(&self) -> String {
+        if !self.username.is_empty() {
+            format!("@{} ({})", self.username, self.name)
+        } else if !self.name.is_empty() {
+            self.name.clone()
+        } else {
+            self.id.clone()
+        }
+    }
+}
+
+/// 前端安全视图：严格隐藏明文 Bot Token，附带运行时长轮询状态与订阅者统计。
+#[derive(Debug, Clone, Serialize)]
+pub struct ManagedBotPublicView {
+    pub id: String,
+    pub token_masked: String,
+    pub has_token: bool,
+    pub bot_user_id: i64,
+    pub username: String,
+    pub name: String,
+    pub short_description: String,
+    pub description: String,
+    pub can_join_groups: bool,
+    pub can_read_all_group_messages: bool,
+    pub supports_inline_queries: bool,
+    pub webhook_url: String,
+    pub has_webhook_secret: bool,
+    pub webhook_pending_count: i64,
+    pub webhook_last_error: String,
+    pub polling_enabled: bool,
+    pub polling_running: bool,
+    pub last_update_id: i64,
+    pub commands: Vec<BotCommandItem>,
+    pub auto_replies: Vec<BotAutoReplyRule>,
+    pub ai_fallback_enabled: bool,
+    pub ai_prompt: String,
+    pub kb_categories: Vec<String>,
+    pub auto_approve_join_requests: bool,
+    pub join_request_welcome_text: String,
+    pub join_request_welcome_photo_url: String,
+    pub join_request_welcome_buttons: Vec<Vec<BotInlineButton>>,
+    pub join_request_auto_crm: bool,
+    pub group_welcome_enabled: bool,
+    pub group_welcome_text: String,
+    pub group_welcome_photo_url: String,
+    pub group_welcome_buttons: Vec<Vec<BotInlineButton>>,
+    pub group_welcome_auto_delete_mins: u64,
+    pub group_delete_service_messages: bool,
+    pub inline_articles: Vec<BotInlineArticle>,
+    pub group_antispam_enabled: bool,
+    pub group_antispam_block_links: bool,
+    pub group_antispam_whitelist_domains: Vec<String>,
+    pub group_antispam_block_forwards: bool,
+    pub group_antispam_keywords: Vec<String>,
+    pub group_antispam_action: String,
+    pub group_antispam_warn_text: String,
+    pub group_antispam_warn_auto_delete_mins: u64,
+    pub group_antiflood_max_msgs: u32,
+    pub group_captcha_enabled: bool,
+    pub group_captcha_timeout_mins: u64,
+    pub group_captcha_prompt: String,
+    pub force_sub_enabled: bool,
+    pub force_sub_chat_id: String,
+    pub force_sub_invite_url: String,
+    pub force_sub_prompt: String,
+    pub stars_fulfillment_text: String,
+    pub stars_fulfillment_buttons: Vec<Vec<BotInlineButton>>,
+    pub stars_auto_crm: bool,
+    pub admin_forward_chat_id: String,
+    pub admin_forward_mode: String,
+    pub persistent_keyboard: Vec<Vec<String>>,
+    pub persistent_keyboard_placeholder: String,
+    pub status: String,
+    pub last_error: String,
+    pub tags: Vec<String>,
+    pub remark: String,
+    pub total_sent: u64,
+    pub total_received: u64,
+    pub subscriber_count: usize,
+    pub active_subscriber_count: usize,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Bot 交互过的私聊用户、群组或频道记录（支持自动采集、深链 `/start <payload>` 渠道归因、手动登记、拉黑标记与一键群发广播）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BotSubscriberRecord {
+    pub bot_id: String,
+    pub chat_id: i64,
+    /// `"private"` | `"group"` | `"supergroup"` | `"channel"`
+    pub chat_type: String,
+    pub title: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub last_text: String,
+    /// 用户首次通过深链 `https://t.me/<bot>?start=<payload>` 激活时的推广渠道参数（保留首次归因）
+    #[serde(default)]
+    pub start_param: String,
+    /// 订阅者业务分群标签（支持规则命中自动打标、Stars 付费自动打标及后台手动/批量打标）
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// 运营自定义备注
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub blocked: bool,
+    pub first_seen_at: String,
+    pub last_seen_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

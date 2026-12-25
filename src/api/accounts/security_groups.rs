@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Extension, Path, Query, State};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::Semaphore;
@@ -18,7 +18,9 @@ use crate::tasks::workers::{
     AccountIdsTaskConfig, MuteArchiveTaskConfig, SecurityHardenTaskConfig, WarmupTaskConfig,
 };
 use crate::telegram::account_ops::{
-    get_twofa_status, kick_account_devices, list_active_devices, update_twofa_password,
+    clear_account_all_drafts, decline_password_reset, get_twofa_status, kick_account_devices,
+    kick_account_web_authorizations, list_account_web_authorizations, list_active_devices,
+    set_account_authorization_ttl, update_twofa_password, validate_authorization_ttl_days,
 };
 use crate::telegram::group_ops::fetch_joined_groups;
 use crate::telegram::proxy::{
@@ -250,7 +252,9 @@ pub async fn start_mute_archive(
 
     let cfg = MuteArchiveTaskConfig {
         account_id: acc.id.clone(),
+        account_ids: Vec::new(),
         exclusions,
+        concurrency: 1,
     };
     let name = format!(
         "静音归档 · {} · {}",
@@ -269,6 +273,105 @@ pub async fn start_mute_archive(
         "启动静音归档",
         "成功",
         &name,
+        &principal.username,
+    );
+    Ok(Json(task))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchMuteArchiveReq {
+    pub account_ids: Vec<String>,
+    pub exclusions: Option<Vec<String>>,
+    #[serde(default)]
+    pub save_exclusions: bool,
+    #[serde(default = "default_batch_mute_conc")]
+    pub concurrency: usize,
+}
+
+fn default_batch_mute_conc() -> usize {
+    2
+}
+
+/// 多账号一键批量静音并归档：对勾选的多个账号并发执行非白名单对话静音归档（支持断点续跑与标签隔离校验）。
+pub async fn start_batch_mute_archive(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<BatchMuteArchiveReq>,
+) -> AppResult<Json<crate::models::TaskRecord>> {
+    if req.account_ids.is_empty() {
+        return Err(AppError::bad_request("请先勾选要静音归档的账号"));
+    }
+    if req.account_ids.len() > 2_000 {
+        return Err(AppError::bad_request("单次批量静音归档最多选择 2000 个账号"));
+    }
+    let mut seen_ids = HashSet::new();
+    let mut account_ids = Vec::with_capacity(req.account_ids.len());
+    for raw in req.account_ids {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen_ids.insert(trimmed.to_string()) {
+            account_ids.push(trimmed.to_string());
+        }
+    }
+    if account_ids.is_empty() {
+        return Err(AppError::bad_request("请提供有效的账号 ID"));
+    }
+    principal.ensure_scoped_existing_account_ids_access(&state.storage, &account_ids)?;
+
+    let mut settings = state.storage.get_settings()?;
+    let exclusions: Vec<String> = match req.exclusions {
+        Some(raw) => {
+            if raw.len() > 2_000 {
+                return Err(AppError::bad_request("静音归档白名单单次最多提交 2000 条记录"));
+            }
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for item in raw {
+                let clean: String = item.trim().chars().take(100).collect();
+                if !clean.is_empty() && seen.insert(clean.to_lowercase()) {
+                    out.push(clean);
+                    if out.len() >= 500 {
+                        break;
+                    }
+                }
+            }
+            out
+        }
+        None => settings.archive_exclusions.clone(),
+    };
+    if req.save_exclusions {
+        if principal.role != "admin" {
+            return Err(AppError::forbidden(
+                "仅超级管理员可修改全局默认归档白名单；普通运营可直接提交本次生效",
+            ));
+        }
+        settings.archive_exclusions = exclusions.clone();
+        state.storage.save_settings(&settings)?;
+    }
+
+    let total = account_ids.len();
+    let concurrency = req.concurrency.clamp(1, 3);
+    let cfg = MuteArchiveTaskConfig {
+        account_id: account_ids[0].clone(),
+        account_ids,
+        exclusions,
+        concurrency,
+    };
+    let name = format!(
+        "批量静音归档 ({total}号) · {}",
+        chrono::Local::now().format("%H:%M:%S")
+    );
+    let task = state.tasks.start_task(
+        name.clone(),
+        TaskKind::MuteArchive,
+        serde_json::to_value(cfg)
+            .map_err(|e| AppError::internal(format!("序列化任务配置失败: {e}")))?,
+        total,
+    )?;
+    state.tasks.append_audit_log(
+        "-",
+        "启动批量静音归档",
+        "成功",
+        &format!("{name}（并发 {concurrency}）"),
         &principal.username,
     );
     Ok(Json(task))
@@ -600,7 +703,7 @@ pub async fn list_devices(
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     principal.ensure_account_access(&acc)?;
     let settings = state.storage.get_settings()?;
-    let devices = match list_active_devices(&acc, &settings, &state.history_pool).await {
+    let snap = match list_active_devices(&acc, &settings, &state.history_pool).await {
         Ok(d) => d,
         Err(e) => {
             state
@@ -609,7 +712,10 @@ pub async fn list_devices(
             return Err(e);
         }
     };
-    Ok(Json(json!({ "devices": devices })))
+    Ok(Json(json!({
+        "devices": snap.devices,
+        "authorization_ttl_days": snap.authorization_ttl_days,
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -674,6 +780,107 @@ pub async fn kick_devices(
     Ok(Json(json!({ "ok": true, "message": note })))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct SetAuthTtlReq {
+    pub ttl_days: i32,
+}
+
+/// 修改当前账号不活跃设备会话自动下线天数（`POST /api/accounts/{id}/devices/ttl`，7–365 天，仅管理员）。
+pub async fn set_device_ttl(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(id): Path<String>,
+    Json(req): Json<SetAuthTtlReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let valid_days = validate_authorization_ttl_days(req.ttl_days)?;
+    let acc = state
+        .storage
+        .get_account(&id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    let settings = state.storage.get_settings()?;
+    if let Err(e) =
+        set_account_authorization_ttl(&acc, &settings, &state.history_pool, valid_days).await
+    {
+        state
+            .tasks
+            .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+        return Err(e);
+    }
+    let msg = format!("已将不活跃会话自动下线周期设为 {valid_days} 天");
+    state
+        .tasks
+        .append_audit_log(&acc.phone, "设备安全管理", "成功", &msg, &principal.username);
+    Ok(Json(json!({
+        "ok": true,
+        "authorization_ttl_days": valid_days,
+        "message": msg,
+    })))
+}
+
+/// 列出当前账号通过 Telegram Login 授权登录的全部第三方网站（`GET /api/accounts/{id}/web-sessions`，仅管理员）。
+pub async fn list_web_sessions(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let acc = state
+        .storage
+        .get_account(&id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    let settings = state.storage.get_settings()?;
+    let items = match list_account_web_authorizations(&acc, &settings, &state.history_pool).await {
+        Ok(v) => v,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
+    Ok(Json(json!({ "web_sessions": items })))
+}
+
+/// 断开单个或全部第三方网站 Telegram Login 授权会话（`POST /api/accounts/{id}/web-sessions/kick`，仅管理员）。
+pub async fn kick_web_sessions(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(id): Path<String>,
+    Json(req): Json<KickDeviceReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let parsed_hash = parse_kick_device_hash(req.hash.as_deref())?;
+    let acc = state
+        .storage
+        .get_account(&id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    let settings = state.storage.get_settings()?;
+    let normalized_hash = parsed_hash.map(|h| h.to_string());
+    if let Err(e) = kick_account_web_authorizations(
+        &acc,
+        &settings,
+        &state.history_pool,
+        normalized_hash.as_deref(),
+    )
+    .await
+    {
+        state
+            .tasks
+            .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+        return Err(e);
+    }
+    let note = if parsed_hash.is_some() {
+        "已断开指定第三方网站授权会话"
+    } else {
+        "已断开全部第三方网站授权会话"
+    };
+    state
+        .tasks
+        .append_audit_log(&acc.phone, "网站授权审计", "成功", note, &principal.username);
+    Ok(Json(json!({ "ok": true, "message": note })))
+}
+
 pub async fn get_twofa(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
@@ -695,6 +902,68 @@ pub async fn get_twofa(
         }
     };
     Ok(Json(st))
+}
+
+/// 一键中止正在进行的 7 天强制重置 2FA 倒计时（`POST /api/accounts/{id}/2fa/decline-reset`，仅超级管理员可用）。
+pub async fn decline_twofa_reset(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let acc = state
+        .storage
+        .get_account(&id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    let settings = state.storage.get_settings()?;
+    if let Err(e) = decline_password_reset(&acc, &settings, &state.history_pool).await {
+        state
+            .tasks
+            .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+        return Err(e);
+    }
+    state.tasks.append_audit_log(
+        &acc.phone,
+        "中止 2FA 强制重置",
+        "成功",
+        "已通过 account.declinePasswordReset 撤销恶意/待生效 2FA 重置倒计时",
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "message": "已成功中止 7 天 2FA 密码重置倒计时",
+    })))
+}
+
+/// 一键清空指定账号云端全部对话中的未发送草稿（`POST /api/accounts/{id}/drafts/clear`）。
+pub async fn clear_account_drafts(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let acc = state
+        .storage
+        .get_account(&id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    let settings = state.storage.get_settings()?;
+    if let Err(e) = clear_account_all_drafts(&acc, &settings, &state.history_pool).await {
+        state
+            .tasks
+            .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+        return Err(e);
+    }
+    state.tasks.append_audit_log(
+        &acc.phone,
+        "清空云端全部草稿",
+        "成功",
+        "已通过 messages.clearAllDrafts 清理全部会话残留草稿",
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "message": "已清空该账号云端全部会话草稿",
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -747,6 +1016,796 @@ pub async fn update_twofa(
         .tasks
         .append_audit_log(&acc.phone, "2FA 密码管理", "成功", msg, &principal.username);
     Ok(Json(json!({ "ok": true, "message": msg })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListBlockedQuery {
+    pub limit: Option<i32>,
+}
+
+/// 读取当前 Telegram 账号原生黑名单列表（`GET /api/accounts/{id}/blocked`）。
+pub async fn list_blocked_peers(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<ListBlockedQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    let acc = state
+        .storage
+        .get_account(id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法读取黑名单"));
+    }
+    let settings = state.storage.get_settings()?;
+    let (total, items) = match crate::telegram::account_ops::list_account_blocked_peers(
+        &acc,
+        &settings,
+        &state.history_pool,
+        q.limit.unwrap_or(50),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
+    Ok(Json(json!({
+        "account_id": acc.id,
+        "total": total,
+        "items": items,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UnblockPeerReq {
+    pub peer_id: i64,
+    #[serde(default)]
+    pub peer_kind: String,
+    #[serde(default)]
+    pub access_hash: Option<String>,
+}
+
+/// 解除当前 Telegram 账号对指定目标的原生拉黑状态（`POST /api/accounts/{id}/blocked/unblock`）。
+pub async fn unblock_blocked_peer(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(id): Path<String>,
+    Json(req): Json<UnblockPeerReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if req.peer_id == 0 {
+        return Err(AppError::bad_request("缺少有效的目标用户/频道 ID"));
+    }
+    let acc = state
+        .storage
+        .get_account(id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法解除拉黑"));
+    }
+    let settings = state.storage.get_settings()?;
+    let ah = crate::telegram::history_ops::parse_access_hash_str(&req.access_hash);
+    if let Err(e) = crate::telegram::account_ops::unblock_account_peer(
+        &acc,
+        &settings,
+        &state.history_pool,
+        req.peer_id,
+        &req.peer_kind,
+        ah,
+    )
+    .await
+    {
+        state
+            .tasks
+            .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+        return Err(e);
+    }
+    state.tasks.append_audit_log(
+        &acc.phone,
+        "解除原生黑名单",
+        "成功",
+        &format!("已解除拉黑目标 {}", req.peer_id),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "peer_id": req.peer_id,
+        "message": "已从 Telegram 原生黑名单解除",
+    })))
+}
+
+/// 读取单个账号的 5 项核心 Telegram 隐私设置快照（`GET /api/accounts/{id}/privacy`，仅管理员）。
+pub async fn get_account_privacy(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(id): Path<String>,
+) -> AppResult<Json<crate::telegram::account_ops::AccountPrivacySnapshot>> {
+    let acc = state
+        .storage
+        .get_account(id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法读取隐私设置"));
+    }
+    let settings = state.storage.get_settings()?;
+    let snap = match crate::telegram::account_ops::fetch_account_privacy(
+        &acc,
+        &settings,
+        &state.history_pool,
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
+    Ok(Json(snap))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateAccountPrivacyReq {
+    #[serde(default)]
+    pub phone_number: Option<String>,
+    #[serde(default)]
+    pub chat_invite: Option<String>,
+    #[serde(default)]
+    pub last_seen: Option<String>,
+    #[serde(default)]
+    pub forwards: Option<String>,
+    #[serde(default)]
+    pub profile_photo: Option<String>,
+    #[serde(default)]
+    pub archive_and_mute_new_noncontact_peers: Option<bool>,
+    #[serde(default)]
+    pub hide_read_marks: Option<bool>,
+    #[serde(default)]
+    pub new_noncontact_peers_require_premium: Option<bool>,
+    #[serde(default)]
+    pub default_history_ttl_days: Option<i32>,
+    #[serde(default)]
+    pub account_ttl_days: Option<i32>,
+    #[serde(default)]
+    pub sensitive_enabled: Option<bool>,
+    #[serde(default)]
+    pub contact_signup_silent: Option<bool>,
+    #[serde(default)]
+    pub noncontact_peers_paid_stars: Option<i64>,
+}
+
+/// 在线修改单个账号的核心 Telegram 隐私设置、全局防骚扰开关与新对话默认自毁定时器（`PATCH /api/accounts/{id}/privacy`，仅管理员）。
+pub async fn patch_account_privacy(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateAccountPrivacyReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let acc = state
+        .storage
+        .get_account(id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法修改隐私设置"));
+    }
+    let settings = state.storage.get_settings()?;
+    let updated = match crate::telegram::account_ops::update_account_privacy(
+        &acc,
+        &settings,
+        &state.history_pool,
+        req.phone_number.as_deref(),
+        req.chat_invite.as_deref(),
+        req.last_seen.as_deref(),
+        req.forwards.as_deref(),
+        req.profile_photo.as_deref(),
+        req.archive_and_mute_new_noncontact_peers,
+        req.hide_read_marks,
+        req.new_noncontact_peers_require_premium,
+        req.default_history_ttl_days,
+        req.account_ttl_days,
+        req.sensitive_enabled,
+        req.contact_signup_silent,
+        req.noncontact_peers_paid_stars,
+    )
+    .await
+    {
+        Ok(u) => u,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
+    let summary = updated.join("、");
+    state.tasks.append_audit_log(
+        &acc.phone,
+        "修改账号隐私",
+        "成功",
+        &summary,
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "updated": updated,
+        "message": format!("已同步更新隐私设置：{summary}"),
+    })))
+}
+
+/// 读取当前 Telegram 账号的原生通讯录联系人列表（`GET /api/accounts/{id}/contacts`）。
+pub async fn list_account_contacts_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let acc = state
+        .storage
+        .get_account(id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法读取通讯录"));
+    }
+    let settings = state.storage.get_settings()?;
+    let contacts = match crate::telegram::account_ops::list_account_contacts(
+        &acc,
+        &settings,
+        &state.history_pool,
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
+    Ok(Json(json!({
+        "account_id": acc.id,
+        "account_label": acc.display_label(),
+        "count": contacts.len(),
+        "contacts": contacts,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AddContactReq {
+    pub phone: String,
+    pub first_name: String,
+    #[serde(default)]
+    pub last_name: String,
+}
+
+/// 按国际手机号添加单个 Telegram 通讯录联系人（`POST /api/accounts/{id}/contacts/add`）。
+pub async fn add_account_contact_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(id): Path<String>,
+    Json(req): Json<AddContactReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let acc = state
+        .storage
+        .get_account(id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法添加联系人"));
+    }
+    let settings = state.storage.get_settings()?;
+    let matched = match crate::telegram::account_ops::add_account_contact(
+        &acc,
+        &settings,
+        &state.history_pool,
+        &req.phone,
+        &req.first_name,
+        &req.last_name,
+    )
+    .await
+    {
+        Ok(m) => m,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
+    state.tasks.append_audit_log(
+        &acc.phone,
+        "添加通讯录联系人",
+        "成功",
+        &format!(
+            "{}{}",
+            req.first_name.trim(),
+            matched
+                .as_ref()
+                .map(|c| format!(" · 匹配 Telegram 用户 {}", c.user_id))
+                .unwrap_or_else(|| " · 该手机号未匹配到公开 Telegram 账号".into())
+        ),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "matched": matched.is_some(),
+        "contact": matched,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DeleteContactReq {
+    pub user_id: i64,
+    #[serde(default)]
+    pub access_hash: Option<String>,
+}
+
+/// 从 Telegram 账号通讯录删除指定联系人（`POST /api/accounts/{id}/contacts/delete`）。
+pub async fn delete_account_contact_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(id): Path<String>,
+    Json(req): Json<DeleteContactReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if req.user_id <= 0 {
+        return Err(AppError::bad_request("缺少有效的联系人用户 ID"));
+    }
+    let acc = state
+        .storage
+        .get_account(id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法删除联系人"));
+    }
+    let settings = state.storage.get_settings()?;
+    let ah = crate::telegram::history_ops::parse_access_hash_str(&req.access_hash);
+    if let Err(e) = crate::telegram::account_ops::delete_account_contact(
+        &acc,
+        &settings,
+        &state.history_pool,
+        req.user_id,
+        ah,
+    )
+    .await
+    {
+        state
+            .tasks
+            .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+        return Err(e);
+    }
+    state.tasks.append_audit_log(
+        &acc.phone,
+        "删除通讯录联系人",
+        "成功",
+        &format!("已移除联系人 {}", req.user_id),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "user_id": req.user_id,
+        "message": "已从通讯录删除该联系人",
+    })))
+}
+
+/// 读取当前账号在 Telegram 服务器的实时完整个人资料（含 Bio 简介、会员/风控标记）并顺便同步姓名与用户名到本地库。
+pub async fn get_account_live_profile_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(id): Path<String>,
+) -> AppResult<Json<crate::telegram::account_ops::AccountLiveProfile>> {
+    let mut acc = state
+        .storage
+        .get_account(id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法读取实时资料"));
+    }
+    let settings = state.storage.get_settings()?;
+    let prof = match crate::telegram::account_ops::fetch_account_live_profile(
+        &acc,
+        &settings,
+        &state.history_pool,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
+    let mut changed = false;
+    let combined_name = [prof.first_name.as_str(), prof.last_name.as_str()]
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !combined_name.is_empty() && acc.name != combined_name {
+        acc.name = combined_name;
+        changed = true;
+    }
+    if acc.username != prof.username {
+        acc.username = prof.username.clone();
+        changed = true;
+    }
+    let next_about = if prof.about.trim().is_empty() {
+        None
+    } else {
+        Some(prof.about.clone())
+    };
+    if acc.about != next_about {
+        acc.about = next_about;
+        changed = true;
+    }
+    if changed {
+        acc.updated_at = now_str();
+        let _ = state.storage.upsert_account(&acc);
+    }
+    Ok(Json(prof))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PatchAccountLiveProfileReq {
+    #[serde(default)]
+    pub first_name: Option<String>,
+    #[serde(default)]
+    pub last_name: Option<String>,
+    #[serde(default)]
+    pub about: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+    /// 可选：设置或清除账号生日（`clear: true` 清除，否则提供 `month` + `day` + 可选 `year`）
+    #[serde(default)]
+    pub birthday: Option<PatchAccountBirthdayReq>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PatchAccountBirthdayReq {
+    #[serde(default)]
+    pub clear: bool,
+    #[serde(default)]
+    pub day: Option<i32>,
+    #[serde(default)]
+    pub month: Option<i32>,
+    #[serde(default)]
+    pub year: Option<i32>,
+}
+
+/// 在线即时修改单个 Telegram 账号的姓名、简介、公开 `@username` 与生日（`PATCH /api/accounts/{id}/profile/live`），并同步更新本地缓存与推送 SSE。
+pub async fn patch_account_live_profile_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(id): Path<String>,
+    Json(req): Json<PatchAccountLiveProfileReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let has_profile_fields = req.first_name.is_some()
+        || req.last_name.is_some()
+        || req.about.is_some()
+        || req.username.is_some();
+    if !has_profile_fields && req.birthday.is_none() {
+        return Err(AppError::bad_request("请至少修改姓名、简介、用户名或生日中的一项"));
+    }
+    let (fn_opt, ln_opt, about_opt, uname_opt) = if has_profile_fields {
+        crate::telegram::account_ops::validate_single_profile_patch(
+            req.first_name.as_deref(),
+            req.last_name.as_deref(),
+            req.about.as_deref(),
+            req.username.as_deref(),
+        )?
+    } else {
+        (None, None, None, None)
+    };
+    let birthday_patch = match req.birthday {
+        Some(b) if b.clear => Some(None),
+        Some(b) => {
+            let day = b.day.ok_or_else(|| AppError::bad_request("请填写生日日期（1–31）"))?;
+            let month = b.month.ok_or_else(|| AppError::bad_request("请填写生日月份（1–12）"))?;
+            let valid = crate::telegram::account_ops::validate_account_birthday(day, month, b.year)?;
+            Some(Some(valid))
+        }
+        None => None,
+    };
+    let mut acc = state
+        .storage
+        .get_account(id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法修改在线资料"));
+    }
+    let settings = state.storage.get_settings()?;
+    let mut updated = if has_profile_fields {
+        match crate::telegram::account_ops::update_account_live_profile(
+            &acc,
+            &settings,
+            &state.history_pool,
+            fn_opt.clone(),
+            ln_opt.clone(),
+            about_opt.clone(),
+            uname_opt.clone(),
+        )
+        .await
+        {
+            Ok(u) => u,
+            Err(e) => {
+                state
+                    .tasks
+                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+                return Err(e);
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    if let Some(b_opt) = birthday_patch {
+        match crate::telegram::account_ops::update_account_birthday(
+            &acc,
+            &settings,
+            &state.history_pool,
+            b_opt,
+        )
+        .await
+        {
+            Ok(lbl) => updated.push(lbl),
+            Err(e) => {
+                state
+                    .tasks
+                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+                return Err(e);
+            }
+        }
+    }
+
+    if fn_opt.is_some() || ln_opt.is_some() {
+        let combined = [
+            fn_opt.as_deref().unwrap_or(""),
+            ln_opt.as_deref().unwrap_or(""),
+        ]
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+        if !combined.is_empty() {
+            acc.name = combined;
+        }
+    }
+    if let Some(ref ab) = about_opt {
+        acc.about = if ab.is_empty() { None } else { Some(ab.clone()) };
+    }
+    if let Some(ref un) = uname_opt {
+        acc.username = un.clone();
+    }
+    acc.updated_at = now_str();
+    let _ = state.storage.upsert_account(&acc);
+    let _ = state
+        .sse_tx
+        .send(crate::models::SseEvent::AccountUpdated(Box::new(acc.clone())));
+    let summary = updated.join("、");
+    state.tasks.append_audit_log(
+        &acc.phone,
+        "在线修改账号资料",
+        "成功",
+        &summary,
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "updated": updated,
+        "message": format!("已同步更新账号资料：{summary}"),
+    })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct UpdateAccountAvatarQuery {
+    #[serde(default)]
+    pub remove: bool,
+    #[serde(default)]
+    pub clear_old: bool,
+}
+
+/// 在线即时更换或清空单个账号的 Telegram 头像（`POST /api/accounts/{id}/profile/avatar`）。
+pub async fn update_account_avatar_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(id): Path<String>,
+    Query(q): Query<UpdateAccountAvatarQuery>,
+    multipart: Option<axum::extract::Multipart>,
+) -> AppResult<Json<serde_json::Value>> {
+    let acc = state
+        .storage
+        .get_account(id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法修改头像"));
+    }
+
+    let mut jpeg_opt: Option<Vec<u8>> = None;
+    let mut clear_old = q.clear_old || q.remove;
+    if !q.remove {
+        let mut mp =
+            multipart.ok_or_else(|| AppError::bad_request("请上传 PNG / JPG / WebP 头像图片"))?;
+        let mut raw_img: Option<Vec<u8>> = None;
+        while let Some(field) = mp
+            .next_field()
+            .await
+            .map_err(|e| AppError::bad_request(format!("上传解析失败: {e}")))?
+        {
+            if field.name() == Some("clear_old") && field.file_name().is_none() {
+                if let Ok(txt) = field.text().await {
+                    let v = txt.trim().to_ascii_lowercase();
+                    if v == "1" || v == "true" {
+                        clear_old = true;
+                    }
+                }
+                continue;
+            }
+            if field.file_name().is_none() {
+                continue;
+            }
+            let bytes = field
+                .bytes()
+                .await
+                .map_err(|e| AppError::bad_request(format!("读取头像文件失败: {e}")))?;
+            if bytes.is_empty() {
+                continue;
+            }
+            if bytes.len() > 10 * 1024 * 1024 {
+                return Err(AppError::bad_request("头像图片不能超过 10 MB"));
+            }
+            raw_img = Some(bytes.to_vec());
+            break;
+        }
+        let raw = raw_img.ok_or_else(|| AppError::bad_request("请上传有效的头像图片文件"))?;
+        let jpeg = tokio::task::spawn_blocking(move || {
+            crate::telegram::account_ops::process_avatar_square_jpeg(&raw)
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("裁剪头像线程异常: {e}")))??;
+        jpeg_opt = Some(jpeg);
+    }
+
+    let settings = state.storage.get_settings()?;
+    let (deleted_count, uploaded_new) = match crate::telegram::account_ops::update_account_live_avatar(
+        &acc,
+        &settings,
+        &state.history_pool,
+        jpeg_opt,
+        clear_old,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
+    let (action, msg) = if uploaded_new {
+        let detail = if deleted_count > 0 {
+            format!("已清理 {deleted_count} 张旧头像并上传新头像")
+        } else {
+            "已上传并应用新头像".to_string()
+        };
+        ("在线更换账号头像", detail)
+    } else if deleted_count > 0 {
+        ("在线清除账号头像", format!("已清空 {deleted_count} 张历史头像"))
+    } else {
+        ("在线清除账号头像", "当前账号已无历史头像".to_string())
+    };
+    state.tasks.append_audit_log(&acc.phone, action, "成功", &msg, &principal.username);
+    Ok(Json(json!({
+        "ok": true,
+        "deleted_count": deleted_count,
+        "uploaded": uploaded_new,
+        "message": msg,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetPersonalChannelReq {
+    #[serde(default)]
+    pub channel_id: Option<i64>,
+    #[serde(default)]
+    pub access_hash: Option<String>,
+}
+
+/// 绑定或解绑账号个人主页资料卡展示的公开频道（`POST /api/accounts/{id}/profile/personal-channel`）。
+pub async fn set_account_personal_channel_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(id): Path<String>,
+    Json(req): Json<SetPersonalChannelReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let acc = state
+        .storage
+        .get_account(id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法设置主页频道"));
+    }
+    let mut ah = crate::telegram::history_ops::parse_access_hash_str(&req.access_hash);
+    if ah.is_none() {
+        if let Some(cid) = req.channel_id.filter(|&v| v != 0) {
+            let bare = if cid < 0 {
+                grammers_session::types::PeerId::from_bot_api_dialog_id(cid)
+                    .and_then(|p| p.bare_id())
+                    .unwrap_or(cid)
+            } else {
+                cid
+            };
+            if let Ok(Some((_, _, _, groups))) = state.storage.get_joined_groups_cache(&acc.id) {
+                ah = groups
+                    .iter()
+                    .find(|g| {
+                        g.id == cid
+                            || grammers_session::types::PeerId::from_bot_api_dialog_id(g.id)
+                                .and_then(|p| p.bare_id())
+                                .is_some_and(|b| b == bare)
+                    })
+                    .and_then(|g| g.access_hash);
+            }
+            if ah.is_none() && cid < 0 {
+                if let Ok(pref) = state.history_pool.resolve_peer_ref(&acc.id, cid, None).await {
+                    ah = Some(pref.auth.hash());
+                }
+            }
+        }
+    }
+    let settings = state.storage.get_settings()?;
+    let bound = match crate::telegram::account_ops::update_account_personal_channel(
+        &acc,
+        &settings,
+        &state.history_pool,
+        req.channel_id,
+        ah,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
+    let msg = if bound {
+        "已将该公开频道绑定到账号个人主页资料卡".to_string()
+    } else {
+        "已解绑账号个人主页展示频道".to_string()
+    };
+    state.tasks.append_audit_log(
+        &acc.phone,
+        if bound { "绑定主页频道" } else { "解绑主页频道" },
+        "成功",
+        &msg,
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "bound": bound,
+        "message": msg,
+    })))
 }
 
 /// 校验养号任务请求的 `account_tags` 清洗去重与标签隔离边界（防止隔离运营号混传未授权标签越权拉起他组账号）。
@@ -975,6 +2034,18 @@ pub struct BatchSecurityHardenReq {
     #[serde(default)]
     pub hide_forwards: bool,
     #[serde(default)]
+    pub archive_stranger_dms: bool,
+    #[serde(default)]
+    pub hide_read_marks: bool,
+    #[serde(default)]
+    pub default_ttl_days: Option<i32>,
+    #[serde(default)]
+    pub account_ttl_days: Option<i32>,
+    #[serde(default)]
+    pub enable_sensitive_content: bool,
+    #[serde(default)]
+    pub disable_contact_signup_notify: bool,
+    #[serde(default)]
     pub kick_other_devices: bool,
     #[serde(default)]
     pub set_twofa: bool,
@@ -1009,10 +2080,22 @@ pub async fn start_batch_security_harden(
         && !req.restrict_group_invite
         && !req.hide_last_seen
         && !req.hide_forwards
+        && !req.archive_stranger_dms
+        && !req.hide_read_marks
+        && req.default_ttl_days.is_none()
+        && req.account_ttl_days.is_none()
+        && !req.enable_sensitive_content
+        && !req.disable_contact_signup_notify
         && !req.kick_other_devices
         && !req.set_twofa
     {
         return Err(AppError::bad_request("请至少勾选一项安全加固策略"));
+    }
+    if let Some(days) = req.default_ttl_days {
+        let _ = crate::telegram::account_ops::validate_default_history_ttl_days(days)?;
+    }
+    if let Some(acc_days) = req.account_ttl_days {
+        let _ = crate::telegram::account_ops::validate_account_ttl_days(acc_days)?;
     }
     let twofa_secret_id = if req.set_twofa {
         let pw_chars = req.new_twofa_password.chars().count();
@@ -1048,6 +2131,12 @@ pub async fn start_batch_security_harden(
         restrict_group_invite: req.restrict_group_invite,
         hide_last_seen: req.hide_last_seen,
         hide_forwards: req.hide_forwards,
+        archive_stranger_dms: req.archive_stranger_dms,
+        hide_read_marks: req.hide_read_marks,
+        default_ttl_days: req.default_ttl_days,
+        account_ttl_days: req.account_ttl_days,
+        enable_sensitive_content: req.enable_sensitive_content,
+        disable_contact_signup_notify: req.disable_contact_signup_notify,
         kick_other_devices: req.kick_other_devices,
         set_twofa: req.set_twofa,
         twofa_secret_id: twofa_secret_id.clone(),
@@ -1068,6 +2157,24 @@ pub async fn start_batch_security_harden(
     }
     if cfg.hide_forwards {
         actions.push("隐转发溯源");
+    }
+    if cfg.archive_stranger_dms {
+        actions.push("陌生人归档");
+    }
+    if cfg.hide_read_marks {
+        actions.push("隐已读");
+    }
+    if let Some(d) = cfg.default_ttl_days {
+        actions.push(if d == 0 { "关自毁" } else { "设自毁TTL" });
+    }
+    if let Some(ad) = cfg.account_ttl_days {
+        actions.push(if ad >= 365 { "延保号期" } else { "改注销期" });
+    }
+    if cfg.enable_sensitive_content {
+        actions.push("解敏感限制");
+    }
+    if cfg.disable_contact_signup_notify {
+        actions.push("静默建聊通知");
     }
     if cfg.kick_other_devices {
         actions.push("踢设备");

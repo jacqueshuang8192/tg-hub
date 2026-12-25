@@ -360,6 +360,9 @@ user3:pass3@13.14.15.16:9090
             views: None,
             pinned: false,
             reactions: vec![],
+            poll: None,
+            replies_count: 0,
+            has_comments: false,
         }],
     );
     assert!(txt.contains("Login code: 12345"));
@@ -670,6 +673,9 @@ fn test_mysql_storage_full_roundtrip() {
         auto_lead_tag: "高意向报价".into(),
         auto_lead_status: "replied".into(),
         auto_assign_to: "__round_robin__".into(),
+        scene: "all".into(),
+        account_tags: vec![],
+        kb_categories: vec![],
         created_at: now.clone(),
         updated_at: now.clone(),
     };
@@ -745,6 +751,7 @@ fn test_mysql_storage_full_roundtrip() {
             archived: false,
             is_creator: false,
             is_broadcast: false,
+            is_forum: false,
             can_post: true,
         }],
     )
@@ -983,8 +990,12 @@ fn test_mysql_storage_full_roundtrip() {
             replacements: vec![crate::models::TextReplacementRule {
                 find: "@old".into(),
                 replace: "@new".into(),
+
+                is_regex: false,
+
             }],
             strip_links: true,
+            prepend_header: String::new(),
             append_footer: "— 官方频道".into(),
             drop_author: true,
             ai_rewrite: false,
@@ -997,8 +1008,12 @@ fn test_mysql_storage_full_roundtrip() {
             backfill_count: 5,
             skip_forwarded: true,
             skip_media_only: false,
+            require_media: false,
+            dedup_window_mins: 0,
+            min_text_len: 0,
             created_at: now.clone(),
             updated_at: now.clone(),
+            ..Default::default()
         })
         .unwrap();
         sq.dedup_reserve(99001, 5).unwrap();
@@ -1334,6 +1349,9 @@ fn test_upload_path_sandbox_and_validation() {
         drop_author: false,
         no_webpage: false,
         silent: false,
+        send_as_album: false,
+        spoiler: false,
+        poll: None,
     };
     assert!(validate_content_upload_paths(&uploads, &content).is_ok());
 
@@ -1498,6 +1516,9 @@ fn test_new_features_tags_rbac_autoreply_and_analytics() {
         auto_lead_tag: String::new(),
         auto_lead_status: String::new(),
         auto_assign_to: String::new(),
+        scene: "all".into(),
+        account_tags: vec![],
+        kb_categories: vec![],
         created_at: now.clone(),
         updated_at: now.clone(),
     };
@@ -1524,6 +1545,9 @@ fn test_new_features_tags_rbac_autoreply_and_analytics() {
         auto_lead_tag: String::new(),
         auto_lead_status: String::new(),
         auto_assign_to: String::new(),
+        scene: "all".into(),
+        account_tags: vec![],
+        kb_categories: vec![],
         created_at: now.clone(),
         updated_at: now.clone(),
     };
@@ -1820,6 +1844,9 @@ fn test_csrf_guard_otp_cache_audit_csv_and_vacuum_backup() {
         auto_lead_tag: String::new(),
         auto_lead_status: String::new(),
         auto_assign_to: String::new(),
+        scene: "all".into(),
+        account_tags: vec![],
+        kb_categories: vec![],
         created_at: now.clone(),
         updated_at: now.clone(),
     })
@@ -1873,6 +1900,7 @@ fn test_csrf_guard_otp_cache_audit_csv_and_vacuum_backup() {
     let _ = std::fs::remove_dir_all(&tmp);
     let _ = std::fs::remove_dir_all(&tmp2);
 }
+
 
 
 #[test]
@@ -1965,6 +1993,9 @@ fn test_upload_protection_webhook_ssrf_proxy_status_and_scheduler_guard() {
         auto_lead_tag: String::new(),
         auto_lead_status: String::new(),
         auto_assign_to: String::new(),
+        scene: "all".into(),
+        account_tags: vec![],
+        kb_categories: vec![],
         created_at: now.clone(),
         updated_at: now.clone(),
     })
@@ -2260,6 +2291,7 @@ fn test_rbac_hardening_secret_masking_token_isolation_and_pool_sig() {
     let _ = std::fs::remove_dir_all(&tmp);
     let _ = std::fs::remove_dir_all(&tmp2);
 }
+
 
 
 #[test]
@@ -2882,6 +2914,9 @@ fn test_round9_csp_preservation_sse_rbac_and_ring_logs() {
         auto_lead_tag: String::new(),
         auto_lead_status: String::new(),
         auto_assign_to: String::new(),
+        scene: "all".into(),
+        account_tags: vec![],
+        kb_categories: vec![],
         created_at: "2026-12-17 09:00:00".into(),
         updated_at: "2026-12-17 09:00:00".into(),
     };
@@ -2966,6 +3001,9 @@ fn test_round10_backup_restore_sanitization() {
         auto_lead_tag: String::new(),
         auto_lead_status: String::new(),
         auto_assign_to: String::new(),
+        scene: "all".into(),
+        account_tags: vec![],
+        kb_categories: vec![],
         created_at: "2026-12-17 09:00:00".into(),
         updated_at: "2026-12-17 09:00:00".into(),
     };
@@ -3699,6 +3737,9 @@ fn test_round14_plan_b_protocol_and_business_upgrades() {
         auto_lead_tag: String::new(),
         auto_lead_status: String::new(),
         auto_assign_to: String::new(),
+        scene: "all".into(),
+        account_tags: vec![],
+        kb_categories: vec![],
         created_at: now.clone(),
         updated_at: now.clone(),
     };
@@ -3890,6 +3931,7 @@ fn test_round14_plan_b_protocol_and_business_upgrades() {
     let _ = std::fs::remove_dir_all(&tmp);
     let _ = std::fs::remove_dir_all(&tmp2);
 }
+
 
 #[test]
 fn test_round15_stage_abc_business_suite() {
@@ -4238,6 +4280,7 @@ fn test_round15_stage_abc_business_suite() {
     let _ = std::fs::remove_dir_all(&tmp2);
 }
 
+
 #[test]
 fn test_round16_ha_security_and_crm_suite() {
     use crate::api::system::logs_backup::{create_and_prune_local_backup, validate_backup_filename};
@@ -4437,6 +4480,12 @@ fn test_round16_ha_security_and_crm_suite() {
         restrict_group_invite: true,
         hide_last_seen: false,
         hide_forwards: true,
+        archive_stranger_dms: false,
+        hide_read_marks: false,
+        default_ttl_days: None,
+        account_ttl_days: None,
+        enable_sensitive_content: false,
+        disable_contact_signup_notify: false,
         kick_other_devices: true,
         set_twofa: true,
         twofa_secret_id: Some(secret_tok.clone()),
@@ -4596,6 +4645,9 @@ fn test_round17_resume_ai_precheck_qr_suite() {
         auto_lead_tag: String::new(),
         auto_lead_status: String::new(),
         auto_assign_to: String::new(),
+        scene: "all".into(),
+        account_tags: vec![],
+        kb_categories: vec![],
         created_at: now.clone(),
         updated_at: now.clone(),
     };
@@ -5131,6 +5183,9 @@ fn test_round20_abc_full_suite() {
         drop_author: false,
         no_webpage: true,
         silent: true,
+        send_as_album: false,
+        spoiler: false,
+        poll: None,
     };
     assert!(validate_broadcast_content(&doc_content, true).is_ok());
     assert!(validate_content_upload_paths(&uploads, &doc_content).is_ok());
@@ -5146,6 +5201,9 @@ fn test_round20_abc_full_suite() {
         &[TextReplacementRule {
             find: "BTC".into(),
             replace: "比特币(BTC)".into(),
+
+            is_regex: false,
+
         }],
         true,
         "— 独家行情来自 {{group_title}}",
@@ -5297,6 +5355,7 @@ fn test_round20_abc_full_suite() {
     let _ = std::fs::remove_dir_all(&tmp);
     let _ = std::fs::remove_dir_all(&tmp2);
 }
+
 
 #[test]
 fn test_round21_relay_v2_csrf_apikey_webhook_logs() {
@@ -5567,6 +5626,11 @@ fn test_round23_scoped_rbac_next_run_and_metrics() {
         auto_reply_group_hits_total: 7,
         warmup_warmed_accounts: 8,
         warmup_runs_total: 27,
+        bots_total: 3,
+        bots_online: 2,
+        bots_polling: 1,
+        bot_subscribers_total: 45,
+        ..Default::default()
     };
     let prom = format_prometheus_metrics(&snap);
     assert!(prom.contains("tghub_uptime_seconds 3661"));
@@ -5708,8 +5772,12 @@ fn test_round25_relay_presets_and_backup_roundtrip() {
         replacements: vec![TextReplacementRule {
             find: "@source".into(),
             replace: "@mybrand".into(),
+
+            is_regex: false,
+
         }],
         strip_links: true,
+        prepend_header: String::new(),
         append_footer: "— 关注 @mybrand".into(),
         drop_author: true,
         ai_rewrite: true,
@@ -5722,8 +5790,12 @@ fn test_round25_relay_presets_and_backup_roundtrip() {
         backfill_count: 10,
         skip_forwarded: true,
         skip_media_only: true,
+        require_media: false,
+        dedup_window_mins: 0,
+        min_text_len: 0,
         created_at: now.clone(),
         updated_at: now.clone(),
+        ..Default::default()
     };
     st.upsert_relay_preset(&preset).unwrap();
     let list = st.list_relay_presets().unwrap();
@@ -5774,6 +5846,7 @@ fn test_round25_relay_presets_and_backup_roundtrip() {
     let _ = std::fs::remove_dir_all(&tmp);
     let _ = std::fs::remove_dir_all(&tmp2);
 }
+
 
 #[test]
 fn test_round26_broadcast_anticollision_group_dir_and_ar_crm() {
@@ -5933,6 +6006,9 @@ fn test_round26_broadcast_anticollision_group_dir_and_ar_crm() {
         auto_lead_tag: "高意向大单".into(),
         auto_lead_status: "replied".into(),
         auto_assign_to: "__round_robin__".into(),
+        scene: "all".into(),
+        account_tags: vec![],
+        kb_categories: vec![],
         created_at: now.clone(),
         updated_at: now.clone(),
     };
@@ -5992,6 +6068,7 @@ fn test_round26_broadcast_anticollision_group_dir_and_ar_crm() {
     let _ = std::fs::remove_dir_all(&tmp);
     let _ = std::fs::remove_dir_all(&tmp2);
 }
+
 
 #[test]
 fn test_round27_inbox_sla_variant_roi_and_standby_failover() {
@@ -6165,6 +6242,7 @@ fn test_round27_inbox_sla_variant_roi_and_standby_failover() {
     let _ = std::fs::remove_dir_all(&tmp2);
 }
 
+
 #[test]
 fn test_round28_relay_standby_preset_followup_due_and_reports() {
     use std::collections::HashSet;
@@ -6323,6 +6401,7 @@ fn test_round28_relay_standby_preset_followup_due_and_reports() {
     let _ = std::fs::remove_dir_all(&tmp2);
 }
 
+
 #[test]
 fn test_round29_group_autoreply_sync_groups_schedule_and_tag_transition() {
     use std::collections::HashSet;
@@ -6359,6 +6438,9 @@ fn test_round29_group_autoreply_sync_groups_schedule_and_tag_transition() {
         auto_lead_tag: String::new(),
         auto_lead_status: String::new(),
         auto_assign_to: String::new(),
+        scene: "all".into(),
+        account_tags: vec![],
+        kb_categories: vec![],
         created_at: now.clone(),
         updated_at: now.clone(),
     };
@@ -6482,6 +6564,7 @@ fn test_round29_group_autoreply_sync_groups_schedule_and_tag_transition() {
     let _ = std::fs::remove_dir_all(&tmp2);
 }
 
+
 #[test]
 fn test_round30_durable_auto_delete_and_scoped_rbac_closure() {
     use crate::api::accounts::ensure_scoped_tags_retained;
@@ -6595,6 +6678,7 @@ fn test_round30_durable_auto_delete_and_scoped_rbac_closure() {
         is_creator: false,
         role: "成员".into(),
         is_broadcast: false,
+        is_forum: false,
         can_post: true,
         archived: false,
     };
@@ -7684,6 +7768,9 @@ async fn test_round36_task_rbac_closure_profile_clear_and_dashboard() {
             auto_lead_tag: String::new(),
             auto_lead_status: String::new(),
             auto_assign_to: String::new(),
+            scene: "all".into(),
+            account_tags: vec![],
+            kb_categories: vec![],
             created_at: now.clone(),
             updated_at: now.clone(),
         })
@@ -8427,6 +8514,8 @@ async fn test_round39_crm_export_parity_batch_audit_and_archive_guard() {
             user_ids: vec![9001],
             status: Some("converted".into()),
             tag: Some("VIP成单".into()),
+            note: None,
+            note_mode: None,
         }),
     )
     .await
@@ -8732,6 +8821,9 @@ async fn test_round41_digest_and_prometheus_warmup_rule_metrics() {
         auto_lead_tag: String::new(),
         auto_lead_status: String::new(),
         auto_assign_to: String::new(),
+        scene: "all".into(),
+        account_tags: vec![],
+        kb_categories: vec![],
         created_at: now.clone(),
         updated_at: now,
     })
@@ -9202,6 +9294,9 @@ async fn test_round43_ai_draft_rbac_and_rule_schedule_audit() {
             auto_lead_tag: String::new(),
             auto_lead_status: String::new(),
             auto_assign_to: String::new(),
+            scene: "all".into(),
+            account_tags: vec![],
+            kb_categories: vec![],
         }),
     )
     .await
@@ -9550,6 +9645,7 @@ async fn test_round45_growth_dedup_validation_and_backup_download_audit() {
             exclude_keywords: vec![],
             replacements: vec![],
             strip_links: false,
+            prepend_header: String::new(),
             append_footer: String::new(),
             drop_author: true,
             ai_rewrite: false,
@@ -9562,6 +9658,10 @@ async fn test_round45_growth_dedup_validation_and_backup_download_audit() {
             backfill_count: 0,
             skip_forwarded: false,
             skip_media_only: false,
+            require_media: false,
+            dedup_window_mins: 0,
+            min_text_len: 0,
+            ..Default::default()
         }),
     )
     .await
@@ -9581,6 +9681,7 @@ async fn test_round45_growth_dedup_validation_and_backup_download_audit() {
         exclude_keywords: vec![],
         replacements: vec![],
         strip_links: false,
+        prepend_header: String::new(),
         append_footer: String::new(),
         drop_author: true,
         ai_rewrite: false,
@@ -9593,8 +9694,12 @@ async fn test_round45_growth_dedup_validation_and_backup_download_audit() {
         backfill_count: 0,
         skip_forwarded: false,
         skip_media_only: false,
+        require_media: false,
+        dedup_window_mins: 0,
+        min_text_len: 0,
         created_at: now.clone(),
         updated_at: now,
+        ..Default::default()
     };
     let allowed_eu: HashSet<String> = ["acc_eu_45".to_string()].into_iter().collect();
     assert!(!relay_preset_allowed_for_principal(
@@ -10005,6 +10110,9 @@ fn test_round48_auto_reply_rule_tag_only_lead_creation() {
         auto_lead_tag: tag.into(),
         auto_lead_status: status.into(),
         auto_assign_to: String::new(),
+        scene: "all".into(),
+        account_tags: vec![],
+        kb_categories: vec![],
         created_at: "2026-12-21 02:00:00".into(),
         updated_at: "2026-12-21 02:00:00".into(),
     };
@@ -10176,6 +10284,7 @@ async fn test_round49_telegram_utf16_truncation_and_groups_cache_rbac() {
             link: "https://t.me/secret_grp".into(),
             can_post: true,
             is_broadcast: false,
+            is_forum: false,
             is_creator: false,
             participants_count: Some(42),
             access_hash: Some(99),
@@ -10498,6 +10607,7 @@ async fn test_round51_groups_sync_rbac_and_dedup_group_audit() {
             link: "https://t.me/orphan_grp".into(),
             can_post: true,
             is_broadcast: false,
+            is_forum: false,
             is_creator: false,
             participants_count: Some(10),
             access_hash: Some(1),
@@ -11649,6 +11759,9 @@ async fn test_round59_scoped_login_tags_api_fallback_isolation_owner_check_and_s
         auto_lead_tag: String::new(),
         auto_lead_status: String::new(),
         auto_assign_to: String::new(),
+        scene: "all".into(),
+        account_tags: vec![],
+        kb_categories: vec![],
         created_at: now_str(),
         updated_at: now_str(),
     };
@@ -12054,6 +12167,9 @@ async fn test_round61_direct_alt_text_bounds_tag_hash_normalization_and_readable
                 drop_author: false,
                 no_webpage: false,
                 silent: false,
+                send_as_album: false,
+                spoiler: false,
+                poll: None,
             },
             interval: Some(10),
             interval_max: None,
@@ -12071,6 +12187,7 @@ async fn test_round61_direct_alt_text_bounds_tag_hash_normalization_and_readable
             capture_only: false,
             simulate_typing: false,
             followup_mode: false,
+            followup_step_texts: vec![],
             standby_tag: "#热备池".into(),
         }),
     )
@@ -12135,6 +12252,9 @@ async fn test_round61_direct_alt_text_bounds_tag_hash_normalization_and_readable
             auto_lead_tag: "#询价".into(),
             auto_lead_status: "replied".into(),
             auto_assign_to: String::new(),
+            scene: "all".into(),
+            account_tags: vec![],
+            kb_categories: vec![],
         }),
     )
     .await
@@ -12357,6 +12477,9 @@ async fn test_round62_atomic_backup_log_export_audit_and_metrics_group_hits() {
         auto_lead_tag: String::new(),
         auto_lead_status: String::new(),
         auto_assign_to: String::new(),
+        scene: "all".into(),
+        account_tags: vec![],
+        kb_categories: vec![],
         created_at: now.clone(),
         updated_at: now,
     };
@@ -12866,6 +12989,9 @@ fn test_round65_auth_ip_sanitization_tag_hash_secret_mode_prompt_and_digest_filt
             auto_lead_tag: String::new(),
             auto_lead_status: String::new(),
             auto_assign_to: String::new(),
+            scene: "all".into(),
+            account_tags: vec![],
+            kb_categories: vec![],
             created_at: now.clone(),
             updated_at: now,
         })
@@ -13012,6 +13138,9 @@ async fn test_round68_cached_regex_matcher_image_pool_dedup_and_case_parse_mode(
         auto_lead_tag: String::new(),
         auto_lead_status: String::new(),
         auto_assign_to: String::new(),
+        scene: "all".into(),
+        account_tags: vec![],
+        kb_categories: vec![],
         created_at: now.clone(),
         updated_at: now,
     };
@@ -13054,6 +13183,9 @@ async fn test_round68_cached_regex_matcher_image_pool_dedup_and_case_parse_mode(
         drop_author: false,
         no_webpage: false,
         silent: false,
+        send_as_album: false,
+        spoiler: false,
+        poll: None,
     };
     let loaded = preload_content_images(&uploads, &content).await.unwrap();
     assert_eq!(loaded.len(), 20);
@@ -13360,6 +13492,9 @@ fn test_round71_auto_reply_crm_tag_normalization_and_group_loss_classifier() {
         auto_lead_tag: long_tag,
         auto_lead_status: "replied".into(),
         auto_assign_to: String::new(),
+        scene: "all".into(),
+        account_tags: vec![],
+        kb_categories: vec![],
         created_at: "2026-12-21 14:00:00".into(),
         updated_at: "2026-12-21 14:00:00".into(),
     };
@@ -13980,6 +14115,7 @@ async fn test_round78_api_dedup_scoped_group_dir_telemetry_and_validation() {
         archived: false,
         is_creator: false,
         is_broadcast: false,
+        is_forum: false,
         can_post: true,
     };
     storage
@@ -14129,6 +14265,12 @@ async fn test_round78_api_dedup_scoped_group_dir_telemetry_and_validation() {
             restrict_group_invite: false,
             hide_last_seen: false,
             hide_forwards: false,
+            archive_stranger_dms: false,
+            hide_read_marks: false,
+            default_ttl_days: None,
+            account_ttl_days: None,
+            enable_sensitive_content: false,
+            disable_contact_signup_notify: false,
             kick_other_devices: false,
             set_twofa: false,
             current_twofa_password: String::new(),
@@ -14151,6 +14293,12 @@ async fn test_round78_api_dedup_scoped_group_dir_telemetry_and_validation() {
             restrict_group_invite: false,
             hide_last_seen: false,
             hide_forwards: false,
+            archive_stranger_dms: false,
+            hide_read_marks: false,
+            default_ttl_days: None,
+            account_ttl_days: None,
+            enable_sensitive_content: false,
+            disable_contact_signup_notify: false,
             kick_other_devices: false,
             set_twofa: true,
             current_twofa_password: String::new(),
@@ -14196,6 +14344,7 @@ async fn test_round78_api_dedup_scoped_group_dir_telemetry_and_validation() {
             exclude_keywords: vec![],
             replacements: vec![],
             strip_links: false,
+            prepend_header: String::new(),
             append_footer: String::new(),
             drop_author: true,
             ai_rewrite: false,
@@ -14208,6 +14357,10 @@ async fn test_round78_api_dedup_scoped_group_dir_telemetry_and_validation() {
             backfill_count: 0,
             skip_forwarded: false,
             skip_media_only: false,
+            require_media: false,
+            dedup_window_mins: 0,
+            min_text_len: 0,
+            ..Default::default()
         }),
     )
     .await
@@ -14233,6 +14386,7 @@ async fn test_round78_api_dedup_scoped_group_dir_telemetry_and_validation() {
             comment_texts: vec![],
             interval: 5,
             interval_max: None,
+            post_links: vec![],
         }),
     )
     .await
@@ -14378,6 +14532,9 @@ async fn test_round79_direct_crm_autoreply_validation_and_tag_trimming() {
         auto_lead_tag: String::new(),
         auto_lead_status: String::new(),
         auto_assign_to: String::new(),
+        scene: "all".into(),
+        account_tags: vec![],
+        kb_categories: vec![],
         created_at: now_str(),
         updated_at: now_str(),
     };
@@ -15709,6 +15866,9 @@ fn test_round86_storage_crash_recovery_batch_dedup_backup_sanitization_and_strea
         auto_lead_tag: String::new(),
         auto_lead_status: String::new(),
         auto_assign_to: String::new(),
+        scene: "all".into(),
+        account_tags: vec![],
+        kb_categories: vec![],
         created_at: now.clone(),
         updated_at: now.clone(),
     };
@@ -15752,6 +15912,9 @@ fn test_round86_storage_crash_recovery_batch_dedup_backup_sanitization_and_strea
         auto_lead_tag: String::new(),
         auto_lead_status: String::new(),
         auto_assign_to: String::new(),
+        scene: "all".into(),
+        account_tags: vec![],
+        kb_categories: vec![],
         created_at: now.clone(),
         updated_at: now.clone(),
     };
@@ -16375,6 +16538,9 @@ async fn test_round90_telegram_peer_refs_cap_proxy_validation_range_and_preload_
         drop_author: false,
         no_webpage: false,
         silent: false,
+        send_as_album: false,
+        spoiler: false,
+        poll: None,
     };
     assert!(preload_content_images(&uploads, &empty_photo_content).await.is_err());
 
@@ -16390,6 +16556,9 @@ async fn test_round90_telegram_peer_refs_cap_proxy_validation_range_and_preload_
         drop_author: false,
         no_webpage: false,
         silent: false,
+        send_as_album: false,
+        spoiler: false,
+        poll: None,
     };
     assert!(preload_content_images(&uploads, &empty_doc_content).await.is_err());
 
@@ -17330,6 +17499,9 @@ async fn test_round104_batch_toggle_auto_reply_rules_and_keyword_bounds() {
             auto_lead_tag: String::new(),
             auto_lead_status: String::new(),
             auto_assign_to: String::new(),
+            scene: "all".into(),
+            account_tags: vec![],
+            kb_categories: vec![],
         }),
     )
     .await
@@ -17361,6 +17533,9 @@ async fn test_round104_batch_toggle_auto_reply_rules_and_keyword_bounds() {
             auto_lead_tag: String::new(),
             auto_lead_status: String::new(),
             auto_assign_to: String::new(),
+            scene: "all".into(),
+            account_tags: vec![],
+            kb_categories: vec![],
         }),
     )
     .await
@@ -17973,6 +18148,11 @@ async fn test_round108_prometheus_openmetrics_headers_group_tags_and_growth_boun
         auto_reply_group_hits_total: 2,
         warmup_warmed_accounts: 4,
         warmup_runs_total: 11,
+        bots_total: 2,
+        bots_online: 2,
+        bots_polling: 1,
+        bot_subscribers_total: 12,
+        ..Default::default()
     };
     let prom = format_prometheus_metrics(&snap);
     assert!(prom.contains("tghub_accounts_total{state=\"frozen\"} 1"));
@@ -18120,11 +18300,14 @@ async fn test_round108_prometheus_openmetrics_headers_group_tags_and_growth_boun
             exclude_keywords: vec![],
             replacements: vec![],
             strip_links: false,
+            prepend_header: String::new(),
             append_footer: String::new(),
             ai_rewrite: false,
             ai_prompt: String::new(),
             skip_forwarded: false,
             skip_media_only: false,
+            require_media: false,
+            min_text_len: 0,
             sample_is_forwarded: false,
             sample_has_media: false,
         }),
@@ -18145,6 +18328,7 @@ async fn test_round108_prometheus_openmetrics_headers_group_tags_and_growth_boun
             interval: 20,
             interval_max: None,
             daily_limit_per_account: 20,
+            standby_tag: String::new(),
         }),
     )
     .await
@@ -18296,6 +18480,9 @@ async fn test_round109_scheduled_broadcast_skips_dead_daily_digest_frozen_and_ba
             parse_mode: "plain".into(),
             no_webpage: false,
             silent: false,
+            send_as_album: false,
+            spoiler: false,
+            poll: None,
         },
         interval: 5,
         interval_max: None,
@@ -18655,6 +18842,9 @@ async fn test_round111_autoreply_tenant_aware_assignment_and_proxy_bounds() {
         auto_lead_tag: String::new(),
         auto_lead_status: String::new(),
         auto_assign_to: assign.into(),
+        scene: "all".into(),
+        account_tags: vec![],
+        kb_categories: vec![],
         created_at: now.clone(),
         updated_at: now.clone(),
     };
@@ -19414,6 +19604,9 @@ async fn test_round114_autoreply_assignee_rbac_dedup_export_filter_and_lead_boun
         auto_lead_tag: String::new(),
         auto_lead_status: String::new(),
         auto_assign_to: assign.into(),
+        scene: "all".into(),
+        account_tags: vec![],
+        kb_categories: vec![],
     };
 
     // 1. save_auto_reply_rule 严格校验自动派单坐席存在性、启用态与多租户可见性
@@ -19544,6 +19737,8 @@ async fn test_round114_autoreply_assignee_rbac_dedup_export_filter_and_lead_boun
             user_ids: over_ids.clone(),
             status: Some("contacted".into()),
             tag: None,
+            note: None,
+            note_mode: None,
         }),
     )
     .await
@@ -20394,6 +20589,12 @@ async fn test_round118_profile_and_security_groups_task_bounds() {
                 restrict_group_invite: false,
                 hide_last_seen: false,
                 hide_forwards: false,
+                archive_stranger_dms: false,
+                hide_read_marks: false,
+                default_ttl_days: None,
+                account_ttl_days: None,
+                enable_sensitive_content: false,
+                disable_contact_signup_notify: false,
                 kick_other_devices: false,
                 set_twofa: false,
                 current_twofa_password: String::new(),
@@ -20813,6 +21014,7 @@ async fn test_round120_growth_broadcast_history_bounds_and_clean_scope_validatio
                 interval: 5,
                 interval_max: None,
                 daily_limit_per_account: 20,
+                standby_tag: String::new(),
             }),
         )
         .await
@@ -20837,6 +21039,7 @@ async fn test_round120_growth_broadcast_history_bounds_and_clean_scope_validatio
                 comment_texts: vec![],
                 interval: 5,
                 interval_max: None,
+                post_links: vec![],
             }),
         )
         .await
@@ -22114,6 +22317,9 @@ fn test_round126_quota_pause_resume_broadcast_collision_and_relay_footer_limit()
         &[TextReplacementRule {
             find: "快讯".into(),
             replace: "独家".into(),
+
+            is_regex: false,
+
         }],
         true,
     )
@@ -22448,6 +22654,9 @@ fn test_round130_scheduled_broadcast_standby_prebind_fifo_leads_autodelete_and_p
             parse_mode: "plain".into(),
             no_webpage: false,
             silent: false,
+            send_as_album: false,
+            spoiler: false,
+            poll: None,
         },
         interval: 5,
         interval_max: None,
@@ -23495,6 +23704,7 @@ fn test_round140_auth_allows_tag_structured_csv_leads_and_restriction_stop_state
         exclude_keywords: Vec::new(),
         replacements: Vec::new(),
         strip_links: false,
+        prepend_header: String::new(),
         append_footer: String::new(),
         drop_author: true,
         ai_rewrite: false,
@@ -23507,8 +23717,12 @@ fn test_round140_auth_allows_tag_structured_csv_leads_and_restriction_stop_state
         backfill_count: 0,
         skip_forwarded: false,
         skip_media_only: false,
+        require_media: false,
+        dedup_window_mins: 0,
+        min_text_len: 0,
         created_at: String::new(),
         updated_at: String::new(),
+        ..Default::default()
     };
     assert!(relay_preset_allowed_for_principal(&preset, &scoped, &HashSet::new()));
     let mut blocked_preset = preset.clone();
@@ -24204,6 +24418,7 @@ async fn test_round146_api_key_update_rotate_and_relay_preset_tag_governance() {
             exclude_keywords: vec![],
             replacements: vec![],
             strip_links: false,
+            prepend_header: String::new(),
             append_footer: String::new(),
             drop_author: true,
             ai_rewrite: false,
@@ -24216,8 +24431,12 @@ async fn test_round146_api_key_update_rotate_and_relay_preset_tag_governance() {
             backfill_count: 0,
             skip_forwarded: false,
             skip_media_only: false,
+            require_media: false,
+            dedup_window_mins: 0,
+            min_text_len: 0,
             created_at: now.clone(),
             updated_at: now,
+            ..Default::default()
         })
         .unwrap();
 
@@ -24510,6 +24729,7 @@ async fn test_round147_batch_tasks_and_group_directory_tag_governance() {
         archived: false,
         is_creator: false,
         is_broadcast: false,
+        is_forum: false,
         can_post: true,
     };
     storage
@@ -24697,6 +24917,9 @@ async fn test_round148_lead_pool_tag_counts_and_governance() {
             auto_lead_tag: "#old_vip".into(),
             auto_lead_status: "replied".into(),
             auto_assign_to: String::new(),
+            scene: "all".into(),
+            account_tags: vec![],
+            kb_categories: vec![],
             created_at: now.clone(),
             updated_at: now.clone(),
         })
@@ -25540,6 +25763,9 @@ async fn test_round151_batch_delete_schedules_rules_and_templates_rbac() {
         auto_lead_tag: String::new(),
         auto_lead_status: String::new(),
         auto_assign_to: String::new(),
+        scene: "all".into(),
+        account_tags: vec![],
+        kb_categories: vec![],
         created_at: now.clone(),
         updated_at: now.clone(),
     };
@@ -28447,6 +28673,7 @@ async fn test_r169_growth_parsers_engage_cancel_and_zero_prob_guard() {
             comment_texts: vec![],
             interval: 5,
             interval_max: None,
+            post_links: vec![],
         }),
     )
     .await
@@ -28598,6 +28825,9 @@ async fn test_r170_broadcast_interval_max_respects_explicit_fixed_interval_and_t
                 drop_author: false,
                 no_webpage: false,
                 silent: false,
+                send_as_album: false,
+                spoiler: false,
+                poll: None,
             },
             interval: Some(30),
             interval_max: None,
@@ -29193,6 +29423,9 @@ async fn test_r174_batch_toggle_blank_ids_guard_and_login_proxy_pk_lookup() {
             auto_lead_tag: String::new(),
             auto_lead_status: String::new(),
             auto_assign_to: String::new(),
+            scene: "all".into(),
+            account_tags: vec![],
+            kb_categories: vec![],
             created_at: now.clone(),
             updated_at: now.clone(),
         })
@@ -29548,6 +29781,7 @@ async fn test_r176_silent_lead_dedup_skip_and_growth_guards() {
             exclude_keywords: vec![],
             replacements: vec![],
             strip_links: false,
+            prepend_header: String::new(),
             append_footer: String::new(),
             drop_author: true,
             ai_rewrite: false,
@@ -29560,6 +29794,10 @@ async fn test_r176_silent_lead_dedup_skip_and_growth_guards() {
             backfill_count: 0,
             skip_forwarded: false,
             skip_media_only: false,
+            require_media: false,
+            dedup_window_mins: 0,
+            min_text_len: 0,
+            ..Default::default()
         }),
     )
     .await;
@@ -29581,6 +29819,7 @@ async fn test_r176_silent_lead_dedup_skip_and_growth_guards() {
             exclude_keywords: vec![],
             replacements: vec![],
             strip_links: false,
+            prepend_header: String::new(),
             append_footer: String::new(),
             drop_author: true,
             ai_rewrite: false,
@@ -29593,6 +29832,10 @@ async fn test_r176_silent_lead_dedup_skip_and_growth_guards() {
             backfill_count: 0,
             skip_forwarded: false,
             skip_media_only: false,
+            require_media: false,
+            dedup_window_mins: 0,
+            min_text_len: 0,
+            ..Default::default()
         }),
     )
     .await
@@ -29619,6 +29862,7 @@ async fn test_r176_silent_lead_dedup_skip_and_growth_guards() {
             comment_texts: vec![],
             interval: 5,
             interval_max: Some(0),
+            post_links: vec![],
         }),
     )
     .await
@@ -30456,6 +30700,9 @@ async fn test_r181_worker_cancel_fast_exit_and_direct_startup_classification() {
             drop_author: false,
             no_webpage: false,
             silent: false,
+            send_as_album: false,
+            spoiler: false,
+            poll: None,
         },
         alt_texts: vec![],
         interval: 10,
@@ -30463,6 +30710,7 @@ async fn test_r181_worker_cancel_fast_exit_and_direct_startup_classification() {
         daily_limit_per_account: 0,
         use_dedup_ledger: true,
         followup_mode: false,
+        followup_step_texts: vec![],
         capture_only: false,
         save_to_lead_pool: false,
         lead_tag: String::new(),
@@ -30653,6 +30901,7 @@ async fn test_r182_growth_ops_and_relay_cancel_fast_exit() {
         interval: 20,
         interval_max: None,
         daily_limit_per_account: 20,
+        standby_tag: String::new(),
     };
     let mut invite_task = mk_task(
         "task-r182-invite",
@@ -30677,6 +30926,7 @@ async fn test_r182_growth_ops_and_relay_cancel_fast_exit() {
         comment_texts: vec![],
         interval: 5,
         interval_max: None,
+        post_links: vec![],
     };
     let mut engage_task = mk_task(
         "task-r182-engage",
@@ -30750,6 +31000,7 @@ async fn test_r182_growth_ops_and_relay_cancel_fast_exit() {
         exclude_keywords: vec![],
         replacements: vec![],
         strip_links: false,
+        prepend_header: String::new(),
         append_footer: String::new(),
         drop_author: true,
         ai_rewrite: false,
@@ -30762,6 +31013,10 @@ async fn test_r182_growth_ops_and_relay_cancel_fast_exit() {
         backfill_count: 0,
         skip_forwarded: false,
         skip_media_only: false,
+        require_media: false,
+        dedup_window_mins: 0,
+        min_text_len: 0,
+        ..Default::default()
     };
     let mut relay_task = mk_task(
         "task-r182-relay",
@@ -31055,8 +31310,12 @@ fn test_r184_scheduler_auto_delete_requeue_and_lead_followup_zero_max_interval()
                 drop_author: false,
                 no_webpage: false,
                 silent: false,
+                send_as_album: false,
+                spoiler: false,
+                poll: None,
             },
             alt_texts: vec![],
+            followup_step_texts: vec![],
             interval: 25,
             interval_max: Some(0),
             active_start: None,
@@ -31340,6 +31599,7 @@ async fn test_r186_history_api_prevalidation_blank_guards_and_filename_sanitize(
                 offset_id: 0,
                 min_id: 0,
                 q: None,
+                media_filter: None,
                 date_from: None,
                 date_to: None,
             }),
@@ -31362,6 +31622,7 @@ async fn test_r186_history_api_prevalidation_blank_guards_and_filename_sanitize(
                 offset_id: 0,
                 min_id: 0,
                 q: None,
+                media_filter: None,
                 date_from: Some(2000),
                 date_to: Some(1000),
             }),
@@ -31383,6 +31644,7 @@ async fn test_r186_history_api_prevalidation_blank_guards_and_filename_sanitize(
                 format: "txt".into(),
                 limit: Some(100),
                 q: None,
+                media_filter: None,
                 date_from: Some(5000),
                 date_to: Some(1000),
                 title: None,
@@ -31471,6 +31733,9 @@ async fn test_r186_history_api_prevalidation_blank_guards_and_filename_sanitize(
                 text: "hello".into(),
                 reply_to_id: None,
                 dialog_title: String::new(),
+                schedule_date: None,
+                silent: false,
+                no_webpage: false,
             }),
         )
         .await
@@ -31771,6 +32036,9 @@ async fn test_r187_zero_gid_guards_relay_trim_and_username_check_noop() {
                     drop_author: false,
                     no_webpage: false,
                     silent: false,
+                    send_as_album: false,
+                    spoiler: false,
+                    poll: None,
                 },
                 interval: Some(10),
                 interval_max: None,
@@ -31816,6 +32084,7 @@ async fn test_r187_zero_gid_guards_relay_trim_and_username_check_noop() {
                 exclude_keywords: vec![],
                 replacements: vec![],
                 strip_links: false,
+                prepend_header: String::new(),
                 append_footer: String::new(),
                 drop_author: true,
                 ai_rewrite: false,
@@ -31828,6 +32097,10 @@ async fn test_r187_zero_gid_guards_relay_trim_and_username_check_noop() {
                 backfill_count: 0,
                 skip_forwarded: false,
                 skip_media_only: false,
+                require_media: false,
+                dedup_window_mins: 0,
+                min_text_len: 0,
+                ..Default::default()
             }),
         )
         .await
@@ -31868,6 +32141,7 @@ async fn test_r187_zero_gid_guards_relay_trim_and_username_check_noop() {
             exclude_keywords: vec![],
             replacements: vec![],
             strip_links: false,
+            prepend_header: String::new(),
             append_footer: String::new(),
             drop_author: true,
             ai_rewrite: false,
@@ -31880,6 +32154,10 @@ async fn test_r187_zero_gid_guards_relay_trim_and_username_check_noop() {
             backfill_count: 0,
             skip_forwarded: false,
             skip_media_only: false,
+            require_media: false,
+            dedup_window_mins: 0,
+            min_text_len: 0,
+            ..Default::default()
         }),
     )
     .await
@@ -32051,6 +32329,9 @@ async fn test_r188_direct_blank_widening_positive_uid_and_dos_guards() {
             auto_lead_tag: String::new(),
             auto_lead_status: String::new(),
             auto_assign_to: String::new(),
+            scene: "all".into(),
+            account_tags: vec![],
+            kb_categories: vec![],
             created_at: now.clone(),
             updated_at: now.clone(),
         })
@@ -32208,6 +32489,8 @@ async fn test_r188_direct_blank_widening_positive_uid_and_dos_guards() {
                 user_ids: vec![0, -1],
                 status: Some("replied".into()),
                 tag: None,
+                note: None,
+                note_mode: None,
             }),
         )
         .await
@@ -32263,6 +32546,7 @@ async fn test_r188_direct_blank_widening_positive_uid_and_dos_guards() {
                 sender_name: String::new(),
                 group_title: String::new(),
                 rule_ids: vec!["   ".into(), "".into()],
+                account_tags: vec![],
             }),
         )
         .await
@@ -32322,6 +32606,7 @@ async fn test_r188_direct_blank_widening_positive_uid_and_dos_guards() {
                 sender_name: String::new(),
                 group_title: String::new(),
                 rule_ids: vec![],
+                account_tags: vec![],
             }),
         )
         .await
@@ -34245,6 +34530,9 @@ async fn test_r196_worker_empty_guards_twofa_raii_erasure_and_cancel_fast_exit()
             drop_author: false,
             no_webpage: false,
             silent: false,
+            send_as_album: false,
+            spoiler: false,
+            poll: None,
         },
         interval: 1,
         interval_max: None,
@@ -34355,6 +34643,12 @@ async fn test_r196_worker_empty_guards_twofa_raii_erasure_and_cancel_fast_exit()
         restrict_group_invite: false,
         hide_last_seen: false,
         hide_forwards: false,
+        archive_stranger_dms: false,
+        hide_read_marks: false,
+        default_ttl_days: None,
+        account_ttl_days: None,
+        enable_sensitive_content: false,
+        disable_contact_signup_notify: false,
         kick_other_devices: false,
         set_twofa: true,
         twofa_secret_id: Some(secret_tok.clone()),
@@ -34488,6 +34782,9 @@ async fn test_r197_auto_reply_group_loss_chinese_media_bounds_and_invite_retire(
             drop_author: false,
             no_webpage: false,
             silent: false,
+            send_as_album: false,
+            spoiler: false,
+            poll: None,
         },
         interval: 5,
         interval_max: None,
@@ -34501,6 +34798,7 @@ async fn test_r197_auto_reply_group_loss_chinese_media_bounds_and_invite_retire(
         capture_only: false,
         simulate_typing: false,
         followup_mode: false,
+        followup_step_texts: vec![],
         standby_tag: String::new(),
     };
     let mut t_direct = TaskRecord {
@@ -34905,6 +35203,9 @@ async fn test_r201_private_atomic_writes_and_api_hardening() {
             auto_lead_tag: String::new(),
             auto_lead_status: String::new(),
             auto_assign_to: String::new(),
+            scene: "all".into(),
+            account_tags: vec![],
+            kb_categories: vec![],
         }),
     )
     .await
@@ -34920,6 +35221,7 @@ async fn test_r201_private_atomic_writes_and_api_hardening() {
             sender_name: String::new(),
             group_title: String::new(),
             rule_ids: too_many_ids,
+            account_tags: vec![],
         }),
     )
     .await
@@ -35147,6 +35449,7 @@ fn test_r203_sqlite_0600_backup_sanitizers_and_twofa_ephemeral() {
         exclude_keywords: vec![],
         replacements: vec![],
         strip_links: false,
+        prepend_header: String::new(),
         append_footer: String::new(),
         drop_author: true,
         ai_rewrite: false,
@@ -35159,8 +35462,12 @@ fn test_r203_sqlite_0600_backup_sanitizers_and_twofa_ephemeral() {
         backfill_count: 999,
         skip_forwarded: false,
         skip_media_only: false,
+        require_media: false,
+        dedup_window_mins: 0,
+        min_text_len: 0,
         created_at: now.clone(),
         updated_at: now.clone(),
+        ..Default::default()
     };
     assert!(Storage::sanitize_restored_relay_preset(loop_preset.clone()).is_none());
 
@@ -35223,6 +35530,9 @@ fn test_r203_sqlite_0600_backup_sanitizers_and_twofa_ephemeral() {
             auto_lead_tag: String::new(),
             auto_lead_status: String::new(),
             auto_assign_to: String::new(),
+            scene: "all".into(),
+            account_tags: vec![],
+            kb_categories: vec![],
             created_at: now.clone(),
             updated_at: now,
         };
@@ -35349,6 +35659,9 @@ fn test_r204_backup_migration_sanitizers_upload_caps_and_overflow_guards() {
         auto_lead_tag: String::new(),
         auto_lead_status: String::new(),
         auto_assign_to: String::new(),
+        scene: "all".into(),
+        account_tags: vec![],
+        kb_categories: vec![],
         created_at: "2026-12-22 00:00:00".into(),
         updated_at: "2026-12-22 00:00:00".into(),
     };
@@ -35375,6 +35688,9 @@ fn test_r204_backup_migration_sanitizers_upload_caps_and_overflow_guards() {
         drop_author: false,
         no_webpage: false,
         silent: false,
+        send_as_album: false,
+        spoiler: false,
+        poll: None,
     };
     assert!(validate_broadcast_content(&over_content, true).is_err());
     assert!(validate_content_upload_paths(&uploads, &over_content).is_err());
@@ -37028,6 +37344,7 @@ async fn test_round227_system_api_security_creator_protection_and_bounds() {
             archived: false,
             is_creator: true,
             is_broadcast: false,
+            is_forum: false,
             can_post: true,
         }],
     )
@@ -37540,6 +37857,7 @@ async fn test_round228_accounts_profile_groups_growth_hardening() {
                 interval: 20,
                 interval_max: None,
                 daily_limit_per_account: 20,
+                standby_tag: String::new(),
             }),
         )
         .await
@@ -37573,6 +37891,7 @@ async fn test_round228_accounts_profile_groups_growth_hardening() {
                 exclude_keywords: vec![],
                 replacements: vec![],
                 strip_links: false,
+                prepend_header: String::new(),
                 append_footer: String::new(),
                 drop_author: true,
                 ai_rewrite: false,
@@ -37585,6 +37904,10 @@ async fn test_round228_accounts_profile_groups_growth_hardening() {
                 backfill_count: 0,
                 skip_forwarded: false,
                 skip_media_only: false,
+                require_media: false,
+                dedup_window_mins: 0,
+                min_text_len: 0,
+                ..Default::default()
             }),
         )
         .await
@@ -37920,6 +38243,9 @@ async fn test_round229_history_and_direct_api_hardening() {
                 auto_lead_tag: String::new(),
                 auto_lead_status: String::new(),
                 auto_assign_to: String::new(),
+                scene: "all".into(),
+                account_tags: vec![],
+                kb_categories: vec![],
             }),
         )
         .await
@@ -38268,6 +38594,9 @@ fn test_round231_storage_restore_sanitization_and_worker_hardening() {
         auto_lead_tag: "#vip".into(),
         auto_lead_status: "replied".into(),
         auto_assign_to: " @agent_alice ".into(),
+        scene: "all".into(),
+        account_tags: vec![],
+        kb_categories: vec![],
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -38298,6 +38627,9 @@ fn test_round231_storage_restore_sanitization_and_worker_hardening() {
         auto_lead_tag: String::new(),
         auto_lead_status: String::new(),
         auto_assign_to: " __round_robin__ ".into(),
+        scene: "all".into(),
+        account_tags: vec![],
+        kb_categories: vec![],
         created_at: String::new(),
         updated_at: String::new(),
     };
@@ -38785,6 +39117,12 @@ async fn test_round236_workers_and_scheduler_hardening() {
         restrict_group_invite: false,
         hide_last_seen: false,
         hide_forwards: false,
+        archive_stranger_dms: false,
+        hide_read_marks: false,
+        default_ttl_days: None,
+        account_ttl_days: None,
+        enable_sensitive_content: false,
+        disable_contact_signup_notify: false,
         kick_other_devices: false,
         set_twofa: false,
         twofa_secret_id: Some(secret_tok.clone()),
@@ -39129,6 +39467,9 @@ async fn test_round240_api_security_oom_overflow_and_storage_hardening() {
         .map(|_| TextReplacementRule {
             find: "a".into(),
             replace: "a".repeat(200),
+
+            is_regex: false,
+
         })
         .collect();
     let (out_text, modified) =
@@ -39152,6 +39493,7 @@ async fn test_round240_api_security_oom_overflow_and_storage_hardening() {
             interval: 5,
             interval_max: None,
             daily_limit_per_account: 20,
+            standby_tag: String::new(),
         }),
     )
     .await;
@@ -39172,6 +39514,7 @@ async fn test_round240_api_security_oom_overflow_and_storage_hardening() {
             comment_texts: vec![],
             interval: 5,
             interval_max: None,
+            post_links: vec![],
         }),
     )
     .await;
@@ -39190,6 +39533,7 @@ async fn test_round240_api_security_oom_overflow_and_storage_hardening() {
         exclude_keywords: vec![],
         replacements: vec![],
         strip_links: false,
+        prepend_header: String::new(),
         append_footer: String::new(),
         drop_author: true,
         ai_rewrite: false,
@@ -39202,8 +39546,12 @@ async fn test_round240_api_security_oom_overflow_and_storage_hardening() {
         backfill_count: 0,
         skip_forwarded: false,
         skip_media_only: false,
+        require_media: false,
+        dedup_window_mins: 0,
+        min_text_len: 0,
         created_at: String::new(),
         updated_at: String::new(),
+        ..Default::default()
     };
     assert!(!relay_preset_allowed_for_principal(
         &global_empty_preset,
@@ -39225,6 +39573,7 @@ async fn test_round240_api_security_oom_overflow_and_storage_hardening() {
             exclude_keywords: vec![],
             replacements: vec![],
             strip_links: false,
+            prepend_header: String::new(),
             append_footer: String::new(),
             drop_author: true,
             ai_rewrite: false,
@@ -39237,6 +39586,10 @@ async fn test_round240_api_security_oom_overflow_and_storage_hardening() {
             backfill_count: 0,
             skip_forwarded: false,
             skip_media_only: false,
+            require_media: false,
+            dedup_window_mins: 0,
+            min_text_len: 0,
+            ..Default::default()
         }),
     )
     .await;
@@ -39268,6 +39621,7 @@ async fn test_round240_api_security_oom_overflow_and_storage_hardening() {
             exclude_keywords: vec![],
             replacements: vec![],
             strip_links: false,
+            prepend_header: String::new(),
             append_footer: String::new(),
             drop_author: true,
             ai_rewrite: false,
@@ -39280,6 +39634,10 @@ async fn test_round240_api_security_oom_overflow_and_storage_hardening() {
             backfill_count: 0,
             skip_forwarded: false,
             skip_media_only: false,
+            require_media: false,
+            dedup_window_mins: 0,
+            min_text_len: 0,
+            ..Default::default()
         }),
     )
     .await;
@@ -39298,6 +39656,7 @@ async fn test_round240_api_security_oom_overflow_and_storage_hardening() {
             exclude_keywords: vec![],
             replacements: vec![],
             strip_links: false,
+            prepend_header: String::new(),
             append_footer: String::new(),
             drop_author: true,
             ai_rewrite: false,
@@ -39310,6 +39669,10 @@ async fn test_round240_api_security_oom_overflow_and_storage_hardening() {
             backfill_count: 0,
             skip_forwarded: false,
             skip_media_only: false,
+            require_media: false,
+            dedup_window_mins: 0,
+            min_text_len: 0,
+            ..Default::default()
         }),
     )
     .await;
@@ -39327,6 +39690,7 @@ async fn test_round240_api_security_oom_overflow_and_storage_hardening() {
             interval: 5,
             interval_max: None,
             daily_limit_per_account: 20,
+            standby_tag: String::new(),
         }),
     )
     .await;
@@ -39532,6 +39896,9 @@ async fn test_round240_api_security_oom_overflow_and_storage_hardening() {
                 drop_author: false,
                 no_webpage: false,
                 silent: false,
+                send_as_album: false,
+                spoiler: false,
+                poll: None,
             },
             interval: Some(10),
             interval_max: None,
@@ -39581,6 +39948,12 @@ async fn test_round240_api_security_oom_overflow_and_storage_hardening() {
             restrict_group_invite: false,
             hide_last_seen: false,
             hide_forwards: false,
+            archive_stranger_dms: false,
+            hide_read_marks: false,
+            default_ttl_days: None,
+            account_ttl_days: None,
+            enable_sensitive_content: false,
+            disable_contact_signup_notify: false,
             kick_other_devices: false,
             set_twofa: true,
             current_twofa_password: String::new(),
@@ -41502,6 +41875,9 @@ async fn test_round251_rbac_proxy_redaction_tenant_tags_limiter_and_exports() {
             auto_lead_tag: String::new(),
             auto_lead_status: String::new(),
             auto_assign_to: String::new(),
+            scene: "all".into(),
+            account_tags: vec![],
+            kb_categories: vec![],
             created_at: now.clone(),
             updated_at: now.clone(),
         })
@@ -41972,3 +42348,13004 @@ async fn test_round254_session_dos_defense_http2_headers_scheduler_shutdown_and_
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_round255_auto_reply_scoping_and_kb_categories() {
+    use std::sync::Arc;
+    use axum::extract::{Extension, State};
+    use axum::Json;
+    use crate::api::accounts::{ManageAccountTagReq, manage_account_tag};
+    use crate::api::direct::{
+        SaveAutoReplyRuleReq, TestAutoReplyRulesReq, save_auto_reply_rule, test_auto_reply_rules,
+    };
+    use crate::api::system::kb_apikeys::{ManageKbCategoryReq, manage_kb_category};
+    use crate::auth::AuthPrincipal;
+    use crate::models::{AccountConnection, AccountRecord, KnowledgeBaseEntry};
+    use crate::notify::select_relevant_kb_entries_for_categories;
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+
+    let tmp = std::env::temp_dir().join(format!("tg_r255_ar_{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let mut cfg = crate::config::AppConfig::load().expect("load cfg");
+    cfg.data_dir = tmp.clone();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .expect("open storage"),
+    );
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = crate::api::AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(crate::telegram::account_ops::PhoneLoginManager::new()),
+        login_limiter: Arc::new(crate::auth::LoginRateLimiter::new()),
+        token_version: Arc::new(std::sync::atomic::AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        allowed_tags: vec![],
+        api_key_id: None,
+    };
+    let scoped_en = AuthPrincipal {
+        username: "op_en".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        allowed_tags: vec!["brand_en".into()],
+        api_key_id: None,
+    };
+
+    // 1. Reject group-only + any catch-all rule
+    let bad_group_any = save_auto_reply_rule(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(SaveAutoReplyRuleReq {
+            id: None,
+            name: "bad group catchall".into(),
+            enabled: true,
+            priority: 10,
+            match_mode: "any".into(),
+            keywords: vec![],
+            exclude_keywords: vec![],
+            reply_text: "hi".into(),
+            parse_mode: "plain".into(),
+            image_path: None,
+            file_path: None,
+            no_webpage: false,
+            notify_on_hit: false,
+            cooldown_minutes: 60,
+            ai_enabled: false,
+            ai_prompt: String::new(),
+            auto_lead_tag: String::new(),
+            auto_lead_status: String::new(),
+            auto_assign_to: String::new(),
+            scene: "group".into(),
+            account_tags: vec![],
+            kb_categories: vec![],
+        }),
+    )
+    .await;
+    assert!(bad_group_any.is_err());
+
+    // 2. Scoped operator cannot bind unauthorized account_tags
+    let forbidden_tag = save_auto_reply_rule(
+        State(state.clone()),
+        Extension(scoped_en.clone()),
+        Json(SaveAutoReplyRuleReq {
+            id: None,
+            name: "cross tenant rule".into(),
+            enabled: true,
+            priority: 5,
+            match_mode: "contains".into(),
+            keywords: vec!["price".into()],
+            exclude_keywords: vec![],
+            reply_text: "USD 99".into(),
+            parse_mode: "plain".into(),
+            image_path: None,
+            file_path: None,
+            no_webpage: false,
+            notify_on_hit: false,
+            cooldown_minutes: 30,
+            ai_enabled: false,
+            ai_prompt: String::new(),
+            auto_lead_tag: String::new(),
+            auto_lead_status: String::new(),
+            auto_assign_to: String::new(),
+            scene: "dm".into(),
+            account_tags: vec!["brand_cn".into()],
+            kb_categories: vec![],
+        }),
+    )
+    .await;
+    assert!(forbidden_tag.is_err());
+
+    // 3. Seed KB entries across two brands + one global uncategorized always_include
+    let now = crate::storage::now_str();
+    let kb_en = KnowledgeBaseEntry {
+        id: "kb_en".into(),
+        title: "EN Pricing".into(),
+        category: "BrandEN".into(),
+        keywords: vec!["price".into()],
+        content: "Pro plan is $99/mo".into(),
+        always_include: false,
+        enabled: true,
+        priority: 5,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    let kb_cn = KnowledgeBaseEntry {
+        id: "kb_cn".into(),
+        title: "CN Pricing".into(),
+        category: "BrandCN".into(),
+        keywords: vec!["price".into()],
+        content: "中文套餐 199 元".into(),
+        always_include: true,
+        enabled: true,
+        priority: 1,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    let kb_global = KnowledgeBaseEntry {
+        id: "kb_global".into(),
+        title: "Safety Policy".into(),
+        category: String::new(),
+        keywords: vec![],
+        content: "Never promise guaranteed profit".into(),
+        always_include: true,
+        enabled: true,
+        priority: 2,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    for e in [&kb_en, &kb_cn, &kb_global] {
+        storage.upsert_kb_entry(e).expect("upsert kb");
+    }
+    let filtered_kb = select_relevant_kb_entries_for_categories(
+        &[kb_en.clone(), kb_cn.clone(), kb_global.clone()],
+        "what is the price?",
+        &["BrandEN".into()],
+        5,
+    );
+    let titles: Vec<&str> = filtered_kb.iter().map(|k| k.title.as_str()).collect();
+    assert!(titles.contains(&"EN Pricing"));
+    assert!(titles.contains(&"Safety Policy"));
+    assert!(!titles.contains(&"CN Pricing"), "BrandCN must not bleed into BrandEN rule");
+
+    // 4. Save DM-only BrandEN rule & Group-only global rule and verify SQLite roundtrip + simulator
+    let Json(r_en) = save_auto_reply_rule(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(SaveAutoReplyRuleReq {
+            id: None,
+            name: "EN DM Pricing".into(),
+            enabled: true,
+            priority: 1,
+            match_mode: "contains".into(),
+            keywords: vec!["price".into()],
+            exclude_keywords: vec![],
+            reply_text: "EN price sheet".into(),
+            parse_mode: "plain".into(),
+            image_path: None,
+            file_path: None,
+            no_webpage: false,
+            notify_on_hit: false,
+            cooldown_minutes: 30,
+            ai_enabled: true,
+            ai_prompt: "EN agent".into(),
+            auto_lead_tag: String::new(),
+            auto_lead_status: String::new(),
+            auto_assign_to: String::new(),
+            scene: "dm".into(),
+            account_tags: vec!["#brand_en".into()],
+            kb_categories: vec!["BrandEN".into()],
+        }),
+    )
+    .await
+    .expect("save r_en");
+    assert_eq!(r_en.scene, "dm");
+    assert_eq!(r_en.account_tags, vec!["brand_en".to_string()]);
+    assert_eq!(r_en.kb_categories, vec!["BrandEN".to_string()]);
+
+    let _ = save_auto_reply_rule(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(SaveAutoReplyRuleReq {
+            id: None,
+            name: "Group Price Redirect".into(),
+            enabled: true,
+            priority: 2,
+            match_mode: "contains".into(),
+            keywords: vec!["price".into()],
+            exclude_keywords: vec![],
+            reply_text: "DM us for price!".into(),
+            parse_mode: "plain".into(),
+            image_path: None,
+            file_path: None,
+            no_webpage: false,
+            notify_on_hit: false,
+            cooldown_minutes: 30,
+            ai_enabled: false,
+            ai_prompt: String::new(),
+            auto_lead_tag: String::new(),
+            auto_lead_status: String::new(),
+            auto_assign_to: String::new(),
+            scene: "group".into(),
+            account_tags: vec![],
+            kb_categories: vec![],
+        }),
+    )
+    .await
+    .expect("save r_grp");
+
+    // DM test with #brand_en hits EN DM Pricing and ONLY returns BrandEN + Safety Policy KB titles
+    let Json(sim_dm_en) = test_auto_reply_rules(
+        State(state.clone()),
+        Json(TestAutoReplyRulesReq {
+            text: "what is the price?".into(),
+            scene: "dm".into(),
+            sender_name: String::new(),
+            group_title: String::new(),
+            rule_ids: vec![],
+            account_tags: vec!["brand_en".into()],
+        }),
+    )
+    .await
+    .expect("sim dm en");
+    assert_eq!(sim_dm_en["matched"], true);
+    assert_eq!(sim_dm_en["rule"]["name"], "EN DM Pricing");
+    let kb_arr = sim_dm_en["kb_titles"].as_array().unwrap();
+    assert!(kb_arr.iter().any(|v| v == "EN Pricing"));
+    assert!(!kb_arr.iter().any(|v| v == "CN Pricing"));
+
+    // DM test with #brand_cn skips EN DM Pricing and skips Group-only rule -> no match!
+    let Json(sim_dm_cn) = test_auto_reply_rules(
+        State(state.clone()),
+        Json(TestAutoReplyRulesReq {
+            text: "what is the price?".into(),
+            scene: "dm".into(),
+            sender_name: String::new(),
+            group_title: String::new(),
+            rule_ids: vec![],
+            account_tags: vec!["brand_cn".into()],
+        }),
+    )
+    .await
+    .expect("sim dm cn");
+    assert_eq!(sim_dm_cn["matched"], false);
+    assert_eq!(sim_dm_cn["skipped_by_scope"], 2);
+
+    // Group test with #brand_en skips DM-only EN rule -> hits Group Price Redirect
+    let Json(sim_grp) = test_auto_reply_rules(
+        State(state.clone()),
+        Json(TestAutoReplyRulesReq {
+            text: "what is the price?".into(),
+            scene: "group".into(),
+            sender_name: String::new(),
+            group_title: String::new(),
+            rule_ids: vec![],
+            account_tags: vec!["brand_en".into()],
+        }),
+    )
+    .await
+    .expect("sim grp");
+    assert_eq!(sim_grp["matched"], true);
+    assert_eq!(sim_grp["rule"]["name"], "Group Price Redirect");
+
+    // 5. Cascade sync: renaming account tag & KB category updates auto_reply_rules automatically
+    storage
+        .upsert_account(&AccountRecord {
+            id: "acc_en_1".into(),
+            session_path: String::new(),
+            json_path: String::new(),
+            phone: "+15550001".into(),
+            fingerprint: "fp_r255_1".into(),
+            name: "EN1".into(),
+            username: String::new(),
+            status: "可用".into(),
+            about: None,
+            restriction_status: "正常".into(),
+            restriction_checked_at: String::new(),
+            restriction_note: String::new(),
+            restriction_raw: String::new(),
+            restriction_until: String::new(),
+            connection: AccountConnection::default(),
+            remark: String::new(),
+            tags: vec!["brand_en".into()],
+            is_master: false,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .expect("upsert acc");
+    let _ = manage_account_tag(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(ManageAccountTagReq {
+            action: "rename".into(),
+            from_tag: "brand_en".into(),
+            to_tag: "brand_us".into(),
+            sync_references: true,
+        }),
+    )
+    .await
+    .expect("rename account tag");
+    let _ = manage_kb_category(
+        State(state.clone()),
+        Extension(admin),
+        Json(ManageKbCategoryReq {
+            action: "rename".into(),
+            from_category: "BrandEN".into(),
+            to_category: "BrandUS".into(),
+        }),
+    )
+    .await
+    .expect("rename kb cat");
+    let reloaded = storage
+        .list_auto_reply_rules()
+        .expect("list rules")
+        .into_iter()
+        .find(|r| r.id == r_en.id)
+        .expect("find r_en");
+    assert_eq!(reloaded.account_tags, vec!["brand_us".to_string()]);
+    assert_eq!(reloaded.kb_categories, vec!["BrandUS".to_string()]);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round256_channel_relay_dedup_header_regex_and_min_len() {
+    use std::sync::Arc;
+    use axum::extract::State;
+    use axum::Json;
+    use crate::api::growth::{PreviewRelayReq, preview_relay_pipeline};
+    use crate::models::TextReplacementRule;
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::{
+        apply_relay_body_pipeline, compute_relay_dedup_fingerprint, fit_relay_text_with_affixes,
+        validate_relay_replacements,
+    };
+
+    // 1. Regex replacement + validation
+    let bad_rules = vec![TextReplacementRule {
+        find: "[unclosed".into(),
+        replace: String::new(),
+        is_regex: true,
+    }];
+    assert!(validate_relay_replacements(&bad_rules).is_err());
+
+    let regex_rules = vec![
+        TextReplacementRule {
+            find: r"来源[:：]\s*\S+".into(),
+            replace: String::new(),
+            is_regex: true,
+        },
+        TextReplacementRule {
+            find: r"#广告\S*".into(),
+            replace: "#资讯".into(),
+            is_regex: true,
+        },
+    ];
+    assert!(validate_relay_replacements(&regex_rules).is_ok());
+    let (cleaned, modified) = apply_relay_body_pipeline(
+        "BTC 突破新高！来源：@old_news #广告推广",
+        &[],
+        &[],
+        &regex_rules,
+        false,
+    )
+    .expect("pass pipeline");
+    assert!(modified);
+    assert!(!cleaned.contains("old_news"));
+    assert!(cleaned.contains("#资讯"));
+
+    // 2. Cross-source content dedup fingerprint ignores links, @mentions, punctuation & whitespace
+    let fp_a = compute_relay_dedup_fingerprint(
+        "🔥 BTC 强势突破 120,000 美元！关注 @srcA https://t.me/srcA",
+    )
+    .expect("fp a");
+    let fp_b = compute_relay_dedup_fingerprint(
+        "BTC强势突破120000美元 关注 @srcB https://example.com/news",
+    )
+    .expect("fp b");
+    assert_eq!(fp_a, fp_b);
+    assert!(compute_relay_dedup_fingerprint("ok!").is_none());
+
+    // 3. Header + Body + Footer UTF-16 limit fitting preserves both header & footer
+    let header = "🔥 【快讯】";
+    let footer = "👇 @my_brand";
+    let long_body = "行情分析".repeat(300);
+    let fitted = fit_relay_text_with_affixes(header, &long_body, footer, 120);
+    assert!(fitted.encode_utf16().count() <= 120);
+    assert!(fitted.starts_with(header));
+    assert!(fitted.ends_with(footer));
+
+    // 4. Preview API enforces min_text_len and applies prepend_header + regex replacement
+    let tmp = std::env::temp_dir().join(format!("tg_r256_relay_{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let mut cfg = crate::config::AppConfig::load().expect("load cfg");
+    cfg.data_dir = tmp.clone();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .expect("open storage"),
+    );
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = crate::api::AppState {
+        config: cfg,
+        storage,
+        tasks,
+        phone_logins: Arc::new(crate::telegram::account_ops::PhoneLoginManager::new()),
+        login_limiter: Arc::new(crate::auth::LoginRateLimiter::new()),
+        token_version: Arc::new(std::sync::atomic::AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+
+    let Json(short_res) = preview_relay_pipeline(
+        State(state.clone()),
+        Json(PreviewRelayReq {
+            sample_text: "gm".into(),
+            source_title: "源A".into(),
+            include_keywords: vec![],
+            exclude_keywords: vec![],
+            replacements: vec![],
+            strip_links: false,
+            prepend_header: "🔥 快讯".into(),
+            append_footer: "联系 @me".into(),
+            ai_rewrite: false,
+            ai_prompt: String::new(),
+            skip_forwarded: false,
+            skip_media_only: false,
+            require_media: false,
+            min_text_len: 10,
+            sample_is_forwarded: false,
+            sample_has_media: false,
+        }),
+    )
+    .await
+    .expect("short preview");
+    assert_eq!(short_res["passed"], false);
+
+    let Json(ok_res) = preview_relay_pipeline(
+        State(state),
+        Json(PreviewRelayReq {
+            sample_text: "今日比特币行情突破关键阻力位 来源：@old_src".into(),
+            source_title: "快讯源".into(),
+            include_keywords: vec![],
+            exclude_keywords: vec![],
+            replacements: regex_rules,
+            strip_links: false,
+            prepend_header: "🔥 【{{group_title}}】".into(),
+            append_footer: "👇 @brand".into(),
+            ai_rewrite: false,
+            ai_prompt: String::new(),
+            skip_forwarded: false,
+            skip_media_only: false,
+            require_media: false,
+            min_text_len: 8,
+            sample_is_forwarded: false,
+            sample_has_media: false,
+        }),
+    )
+    .await
+    .expect("ok preview");
+    assert_eq!(ok_res["passed"], true);
+    let out = ok_res["output_text"].as_str().unwrap();
+    assert!(out.starts_with("🔥 【快讯源】"));
+    assert!(out.ends_with("👇 @brand"));
+    assert!(!out.contains("@old_src"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round257_forum_topics_tl_extraction_and_sorting() {
+    use grammers_tl_types as tl;
+    use crate::telegram::group_ops::extract_forum_topics_from_tl;
+
+    let dummy_peer = tl::enums::Peer::Channel(tl::types::PeerChannel { channel_id: 12345 });
+    let dummy_notify = tl::enums::PeerNotifySettings::Settings(tl::types::PeerNotifySettings {
+        show_previews: None,
+        silent: None,
+        mute_until: None,
+        ios_sound: None,
+        android_sound: None,
+        other_sound: None,
+        stories_muted: None,
+        stories_hide_sender: None,
+        stories_ios_sound: None,
+        stories_android_sound: None,
+        stories_other_sound: None,
+    });
+    let mk_topic = |id: i32, title: &str, pinned: bool, closed: bool| {
+        tl::enums::ForumTopic::Topic(tl::types::ForumTopic {
+            my: false,
+            closed,
+            pinned,
+            short: false,
+            hidden: false,
+            title_missing: false,
+            id,
+            date: 1_700_000_000,
+            peer: dummy_peer.clone(),
+            title: title.to_string(),
+            icon_color: 0x6FB9F0,
+            icon_emoji_id: None,
+            top_message: 100,
+            read_inbox_max_id: 90,
+            read_outbox_max_id: 90,
+            unread_count: 5,
+            unread_mentions_count: 0,
+            unread_reactions_count: 0,
+            unread_poll_votes_count: 0,
+            from_id: dummy_peer.clone(),
+            notify_settings: dummy_notify.clone(),
+            draft: None,
+        })
+    };
+    let resp = tl::enums::messages::ForumTopics::Topics(tl::types::messages::ForumTopics {
+        order_by_create_date: false,
+        count: 4,
+        topics: vec![
+            tl::enums::ForumTopic::Deleted(tl::types::ForumTopicDeleted { id: 99 }),
+            mk_topic(42, "商务合作", false, false),
+            mk_topic(1, "", false, false),
+            mk_topic(88, "置顶公告", true, true),
+        ],
+        messages: vec![],
+        chats: vec![],
+        users: vec![],
+        pts: 1,
+    });
+    let parsed = extract_forum_topics_from_tl(resp);
+    assert_eq!(parsed.len(), 3, "deleted topic must be excluded");
+    assert_eq!(parsed[0].id, 88, "pinned topic must come first");
+    assert!(parsed[0].pinned && parsed[0].closed);
+    assert_eq!(parsed[1].id, 1);
+    assert_eq!(parsed[1].title, "General", "empty title for topic #1 defaults to General");
+    assert_eq!(parsed[2].id, 42);
+    assert_eq!(parsed[2].title, "商务合作");
+}
+
+#[test]
+fn test_round258_broadcast_album_and_spoiler() {
+    use crate::models::BroadcastContent;
+    use crate::telegram::broadcast_ops::apply_input_media_spoiler;
+    use grammers_tl_types as tl;
+
+    // 1. Legacy BroadcastContent JSON without send_as_album / spoiler defaults to false
+    let legacy_json = r#"{"kind":"photo","text":"hi","image_paths":["a.jpg","b.jpg"]}"#;
+    let parsed: BroadcastContent = serde_json::from_str(legacy_json).expect("deserialize legacy");
+    assert!(!parsed.send_as_album);
+    assert!(!parsed.spoiler);
+    assert_eq!(parsed.image_paths.len(), 2);
+
+    // 2. Round-trip with send_as_album + spoiler enabled
+    let full_json = r#"{"kind":"photo","text":"album","image_paths":["a.jpg","b.jpg"],"send_as_album":true,"spoiler":true}"#;
+    let full: BroadcastContent = serde_json::from_str(full_json).expect("deserialize full");
+    assert!(full.send_as_album);
+    assert!(full.spoiler);
+
+    // 3. apply_input_media_spoiler flips spoiler flag on Photo & Document TL variants
+    let raw_photo = tl::enums::InputMedia::Photo(tl::types::InputMediaPhoto {
+        spoiler: false,
+        live_photo: false,
+        id: tl::enums::InputPhoto::Empty,
+        ttl_seconds: None,
+        video: None,
+    });
+    match apply_input_media_spoiler(raw_photo.clone(), false) {
+        tl::enums::InputMedia::Photo(p) => assert!(!p.spoiler),
+        other => panic!("unexpected variant: {other:?}"),
+    }
+    match apply_input_media_spoiler(raw_photo, true) {
+        tl::enums::InputMedia::Photo(p) => assert!(p.spoiler, "photo spoiler must be enabled"),
+        other => panic!("unexpected variant: {other:?}"),
+    }
+
+    let raw_doc = tl::enums::InputMedia::Document(tl::types::InputMediaDocument {
+        spoiler: false,
+        id: tl::enums::InputDocument::Empty,
+        video_cover: None,
+        video_timestamp: None,
+        ttl_seconds: None,
+        query: None,
+    });
+    match apply_input_media_spoiler(raw_doc, true) {
+        tl::enums::InputMedia::Document(d) => assert!(d.spoiler, "document spoiler must be enabled"),
+        other => panic!("unexpected variant: {other:?}"),
+    }
+}
+
+#[test]
+fn test_round259_crm_drip_steps_and_schedule_payload() {
+    use crate::api::system::templates_schedules::validate_schedule_payload;
+    use crate::scheduler::LeadFollowupSchedulePayload;
+    use crate::tasks::workers::select_followup_step_text;
+
+    // 1. select_followup_step_text maps follow_up_count -> step 1/2/3 with blank fallback & clamp
+    let steps = vec![
+        "第一次温和提醒".to_string(),
+        "   ".to_string(),
+        "第三次限时收口".to_string(),
+    ];
+    assert_eq!(select_followup_step_text(&steps, 0), Some((1, "第一次温和提醒")));
+    assert_eq!(
+        select_followup_step_text(&steps, 1),
+        Some((1, "第一次温和提醒")),
+        "blank step 2 falls back to nearest earlier non-empty step"
+    );
+    assert_eq!(select_followup_step_text(&steps, 2), Some((3, "第三次限时收口")));
+    assert_eq!(
+        select_followup_step_text(&steps, 9),
+        Some((3, "第三次限时收口")),
+        "counts beyond configured steps clamp to last step"
+    );
+    assert_eq!(select_followup_step_text(&["  ".to_string()], 0), None);
+    assert_eq!(select_followup_step_text(&[], 0), None);
+
+    // 2. LeadFollowupSchedulePayload deserializes legacy JSON without followup_step_texts
+    let tmp = std::env::temp_dir().join("tg_r259_drip_uploads");
+    let _ = std::fs::create_dir_all(&tmp);
+    let legacy = serde_json::json!({
+        "silent_hours": 48,
+        "max_followups": 2,
+        "max_leads_per_run": 50,
+        "content": { "kind": "text", "text": "默认追单话术" },
+        "interval": 20
+    });
+    let parsed_legacy: LeadFollowupSchedulePayload =
+        serde_json::from_value(legacy.clone()).expect("legacy payload");
+    assert!(parsed_legacy.followup_step_texts.is_empty());
+    assert!(validate_schedule_payload(&tmp, "lead_followup", &legacy).is_ok());
+
+    // 3. Valid drip steps pass validation; >10 steps or over UTF-16 limit rejected
+    let ok_drip = serde_json::json!({
+        "silent_hours": 48,
+        "max_followups": 2,
+        "max_leads_per_run": 50,
+        "content": { "kind": "text", "text": "默认追单话术" },
+        "followup_step_texts": ["第1次追单", "第2次追单", "第3次追单"],
+        "interval": 20
+    });
+    assert!(validate_schedule_payload(&tmp, "lead_followup", &ok_drip).is_ok());
+
+    let too_many_steps = serde_json::json!({
+        "silent_hours": 48,
+        "max_followups": 2,
+        "max_leads_per_run": 50,
+        "content": { "kind": "text", "text": "默认追单话术" },
+        "followup_step_texts": vec!["step"; 11],
+        "interval": 20
+    });
+    assert!(validate_schedule_payload(&tmp, "lead_followup", &too_many_steps).is_err());
+
+    let over_len = serde_json::json!({
+        "silent_hours": 48,
+        "max_followups": 2,
+        "max_leads_per_run": 50,
+        "content": { "kind": "text", "text": "默认追单话术" },
+        "followup_step_texts": ["a".repeat(4100)],
+        "interval": 20
+    });
+    assert!(validate_schedule_payload(&tmp, "lead_followup", &over_len).is_err());
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round260_inbox_schedule_date_and_batch_action() {
+    use std::sync::Arc;
+    use axum::extract::{Extension, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::Json;
+    use crate::api::history::{InboxBatchActionItem, InboxBatchActionReq, batch_inbox_action};
+    use crate::auth::AuthPrincipal;
+    use crate::models::{AccountConnection, AccountRecord, DialogNoteRecord};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::telegram::history_ops::parse_valid_schedule_date;
+
+    // 1. parse_valid_schedule_date bounds checks
+    assert!(parse_valid_schedule_date(None).unwrap().is_none());
+    assert!(parse_valid_schedule_date(Some(0)).unwrap().is_none());
+    let now_sec = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    assert!(parse_valid_schedule_date(Some(now_sec - 10)).is_err());
+    assert!(parse_valid_schedule_date(Some(now_sec + 30)).is_err(), "<60s must be rejected");
+    assert!(
+        parse_valid_schedule_date(Some(now_sec + 366 * 86_400)).is_err(),
+        ">365d must be rejected"
+    );
+    assert!(parse_valid_schedule_date(Some(now_sec + 600)).unwrap().is_some());
+
+    // 2. batch_inbox_action validation, RBAC scoping, and claim/resolve persistence
+    let tmp = std::env::temp_dir().join(format!(
+        "tg_r260_inbox_batch_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .expect("open storage"),
+    );
+    let mut cfg = crate::config::AppConfig::load().expect("load cfg");
+    cfg.data_dir = tmp.clone();
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = crate::api::AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(crate::telegram::account_ops::PhoneLoginManager::new()),
+        login_limiter: Arc::new(crate::auth::LoginRateLimiter::new()),
+        token_version: Arc::new(std::sync::atomic::AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let now = now_str();
+    let mk_acc = |id: &str, phone: &str, tag: &str| AccountRecord {
+        id: id.into(),
+        session_path: format!("{id}.session"),
+        json_path: format!("{id}.json"),
+        phone: phone.into(),
+        fingerprint: format!("fp_{id}"),
+        name: id.into(),
+        username: String::new(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec![tag.into()],
+        is_master: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    let acc_a = mk_acc("acc_r260_a", "+8613800001111", "teamA");
+    let acc_b = mk_acc("acc_r260_b", "+8613800002222", "teamB");
+    storage.upsert_account(&acc_a).unwrap();
+    storage.upsert_account(&acc_b).unwrap();
+
+    // Seed an existing note so we verify note text is preserved on batch claim/resolve
+    storage
+        .upsert_dialog_note(&DialogNoteRecord {
+            account_id: acc_a.id.clone(),
+            dialog_id: 9001,
+            assignee: String::new(),
+            note: "VIP 客户备忘".into(),
+            status: "open".into(),
+            follow_up_at: "2027-01-01 10:00".into(),
+            updated_at: now_str(),
+        })
+        .unwrap();
+
+    let support_a = AuthPrincipal {
+        username: "agent_a".into(),
+        role: "support".into(),
+        api_key_id: None,
+        allowed_tags: vec!["teamA".into()],
+        is_primary_admin: false,
+        token_version: 1,
+    };
+
+    // Invalid action -> 400
+    assert!(
+        batch_inbox_action(
+            State(state.clone()),
+            Extension(support_a.clone()),
+            Json(InboxBatchActionReq {
+                action: "delete_all".into(),
+                items: vec![InboxBatchActionItem {
+                    account_id: acc_a.id.clone(),
+                    dialog_id: 9001,
+                    access_hash: None,
+                }],
+            }),
+        )
+        .await
+        .is_err()
+    );
+
+    // Cross-tag account -> 403 and atomic (nothing modified)
+    let err = batch_inbox_action(
+        State(state.clone()),
+        Extension(support_a.clone()),
+        Json(InboxBatchActionReq {
+            action: "claim".into(),
+            items: vec![
+                InboxBatchActionItem {
+                    account_id: acc_a.id.clone(),
+                    dialog_id: 9001,
+                    access_hash: None,
+                },
+                InboxBatchActionItem {
+                    account_id: acc_b.id.clone(),
+                    dialog_id: 9002,
+                    access_hash: None,
+                },
+            ],
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.into_response().status(), StatusCode::FORBIDDEN);
+    let unchanged = storage
+        .list_dialog_notes(None)
+        .unwrap()
+        .into_iter()
+        .find(|n| n.dialog_id == 9001)
+        .unwrap();
+    assert!(unchanged.assignee.is_empty(), "atomic RBAC failure must not mutate first item");
+
+    // Batch claim on allowed account preserves note & follow_up_at
+    let Json(claim_res) = batch_inbox_action(
+        State(state.clone()),
+        Extension(support_a.clone()),
+        Json(InboxBatchActionReq {
+            action: "claim".into(),
+            items: vec![
+                InboxBatchActionItem {
+                    account_id: acc_a.id.clone(),
+                    dialog_id: 9001,
+                    access_hash: None,
+                },
+                InboxBatchActionItem {
+                    account_id: acc_a.id.clone(),
+                    dialog_id: 9001,
+                    access_hash: None,
+                },
+            ],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(claim_res["succeeded"], 1, "duplicates must be deduped");
+    let claimed = storage
+        .list_dialog_notes(None)
+        .unwrap()
+        .into_iter()
+        .find(|n| n.dialog_id == 9001)
+        .unwrap();
+    assert_eq!(claimed.assignee, "agent_a");
+    assert_eq!(claimed.note, "VIP 客户备忘");
+    assert_eq!(claimed.follow_up_at, "2027-01-01 10:00");
+    assert_eq!(claimed.status, "following");
+
+    // Batch resolve clears follow_up_at while preserving note & assignee
+    let Json(resolve_res) = batch_inbox_action(
+        State(state.clone()),
+        Extension(support_a),
+        Json(InboxBatchActionReq {
+            action: "resolve".into(),
+            items: vec![InboxBatchActionItem {
+                account_id: acc_a.id.clone(),
+                dialog_id: 9001,
+                access_hash: None,
+            }],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resolve_res["succeeded"], 1);
+    let resolved = storage
+        .list_dialog_notes(None)
+        .unwrap()
+        .into_iter()
+        .find(|n| n.dialog_id == 9001)
+        .unwrap();
+    assert_eq!(resolved.status, "resolved");
+    assert_eq!(resolved.note, "VIP 客户备忘");
+    assert_eq!(resolved.assignee, "agent_a");
+    assert!(resolved.follow_up_at.is_empty());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round261_batch_mute_archive_and_proxy_exit_ip() {
+    use std::sync::Arc;
+    use axum::extract::{Extension, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::Json;
+    use crate::api::accounts::security_groups::{BatchMuteArchiveReq, start_batch_mute_archive};
+    use crate::api::system::proxies::{ProbeExitIpsReq, compute_duplicate_exit_ip_groups, probe_proxy_exit_ips};
+    use crate::auth::AuthPrincipal;
+    use crate::models::{AccountConnection, AccountRecord, ProxyConfig, ProxyType};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::{MuteArchiveTaskConfig, resolve_mute_archive_target_ids};
+    use crate::telegram::proxy::{build_reqwest_proxy_url, parse_exit_ip_response};
+
+    // 1. Proxy exit-IP parsing, reqwest proxy URL formatting, and duplicate IP collision grouping
+    assert_eq!(parse_exit_ip_response(r#"{"ip":"203.0.113.42"}"#), Some("203.0.113.42".into()));
+    assert_eq!(parse_exit_ip_response("  2001:db8::1 \n"), Some("2001:db8::1".into()));
+    assert_eq!(parse_exit_ip_response("<html>Blocked</html>"), None);
+    assert_eq!(parse_exit_ip_response(""), None);
+
+    let s5 = ProxyConfig {
+        proxy_type: ProxyType::Socks5,
+        addr: "198.51.100.1".into(),
+        port: 1080,
+        username: "u".into(),
+        password: "p".into(),
+    };
+    assert_eq!(build_reqwest_proxy_url(&s5).unwrap(), "socks5h://198.51.100.1:1080");
+    let v6 = ProxyConfig {
+        proxy_type: ProxyType::Http,
+        addr: "2001:db8::8".into(),
+        port: 8080,
+        username: String::new(),
+        password: String::new(),
+    };
+    assert_eq!(build_reqwest_proxy_url(&v6).unwrap(), "http://[2001:db8::8]:8080");
+
+    let dups = compute_duplicate_exit_ip_groups(&[
+        ("p1".into(), "socks5://1.1.1.1:1001".into(), Some("45.10.20.30".into())),
+        ("p2".into(), "socks5://1.1.1.1:1002".into(), Some("45.10.20.30".into())),
+        ("p3".into(), "socks5://2.2.2.2:1003".into(), Some("99.88.77.66".into())),
+        ("p4".into(), "socks5://3.3.3.3:1004".into(), None),
+    ]);
+    assert_eq!(dups.len(), 1);
+    assert_eq!(dups[0]["exit_ip"], "45.10.20.30");
+    assert_eq!(dups[0]["count"], 2);
+
+    // 2. MuteArchiveTaskConfig legacy deserialization & multi-account dedup resolution
+    let legacy_cfg: MuteArchiveTaskConfig =
+        serde_json::from_str(r#"{"account_id":"acc1","exclusions":["VIP"]}"#).unwrap();
+    assert_eq!(resolve_mute_archive_target_ids(&legacy_cfg), vec!["acc1".to_string()]);
+    assert_eq!(legacy_cfg.concurrency, 1);
+
+    let batch_cfg = MuteArchiveTaskConfig {
+        account_id: "acc1".into(),
+        account_ids: vec!["acc1".into(), "acc2".into(), "acc1".into()],
+        exclusions: vec![],
+        concurrency: 2,
+    };
+    assert_eq!(
+        resolve_mute_archive_target_ids(&batch_cfg),
+        vec!["acc1".to_string(), "acc2".to_string()]
+    );
+
+    // 3. RBAC enforcement on start_batch_mute_archive & probe_proxy_exit_ips
+    let tmp = std::env::temp_dir().join(format!(
+        "tg_r261_batch_mute_proxy_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .expect("open storage"),
+    );
+    let mut cfg = crate::config::AppConfig::load().expect("load cfg");
+    cfg.data_dir = tmp.clone();
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = crate::api::AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(crate::telegram::account_ops::PhoneLoginManager::new()),
+        login_limiter: Arc::new(crate::auth::LoginRateLimiter::new()),
+        token_version: Arc::new(std::sync::atomic::AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let now = now_str();
+    let mk_acc = |id: &str, phone: &str, tag: &str| AccountRecord {
+        id: id.into(),
+        session_path: format!("{id}.session"),
+        json_path: format!("{id}.json"),
+        phone: phone.into(),
+        fingerprint: format!("fp_{id}"),
+        name: id.into(),
+        username: String::new(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec![tag.into()],
+        is_master: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    storage.upsert_account(&mk_acc("acc_m1", "+8613800003333", "grp1")).unwrap();
+    storage.upsert_account(&mk_acc("acc_m2", "+8613800004444", "grp2")).unwrap();
+
+    let scoped_op = AuthPrincipal {
+        username: "op_grp1".into(),
+        role: "operator".into(),
+        api_key_id: None,
+        allowed_tags: vec!["grp1".into()],
+        is_primary_admin: false,
+        token_version: 1,
+    };
+
+    // Scoped operator rejected from cross-tag batch mute-archive
+    let err_mute = start_batch_mute_archive(
+        State(state.clone()),
+        Extension(scoped_op.clone()),
+        Json(BatchMuteArchiveReq {
+            account_ids: vec!["acc_m1".into(), "acc_m2".into()],
+            exclusions: None,
+            save_exclusions: false,
+            concurrency: 2,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_mute.into_response().status(), StatusCode::FORBIDDEN);
+
+    // Non-admin rejected from saving global archive_exclusions
+    let err_save = start_batch_mute_archive(
+        State(state.clone()),
+        Extension(scoped_op.clone()),
+        Json(BatchMuteArchiveReq {
+            account_ids: vec!["acc_m1".into()],
+            exclusions: Some(vec!["Official".into()]),
+            save_exclusions: true,
+            concurrency: 1,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_save.into_response().status(), StatusCode::FORBIDDEN);
+
+    // Scoped operator rejected from probing global proxy pool exit IPs
+    let err_probe = probe_proxy_exit_ips(
+        State(state.clone()),
+        Extension(scoped_op),
+        Json(ProbeExitIpsReq { ids: vec![] }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_probe.into_response().status(), StatusCode::FORBIDDEN);
+
+    // >50 ids rejected on probe_proxy_exit_ips
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        api_key_id: None,
+        allowed_tags: vec![],
+        is_primary_admin: true,
+        token_version: 1,
+    };
+    let err_many = probe_proxy_exit_ips(
+        State(state),
+        Extension(admin),
+        Json(ProbeExitIpsReq {
+            ids: (0..51).map(|i| format!("p{i}")).collect(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_many.into_response().status(), StatusCode::BAD_REQUEST);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round262_openapi_spec_valid_and_new_route_rbac() {
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::role_allows_route;
+
+    // 1. OpenAPI 3.0.3 document structure, auth schemes, and key endpoints
+    let spec = build_openapi_spec();
+    assert_eq!(spec["openapi"], "3.0.3");
+    assert_eq!(spec["info"]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        spec["components"]["securitySchemes"]["ApiKeyAuth"]["name"],
+        "X-API-Key"
+    );
+    assert_eq!(
+        spec["components"]["securitySchemes"]["BearerAuth"]["scheme"],
+        "bearer"
+    );
+    let paths = spec["paths"].as_object().expect("paths object");
+    for required in [
+        "/openapi.json",
+        "/accounts/batch-mute-archive",
+        "/accounts/{id}/groups/{group_id}/topics",
+        "/proxies/probe-exit-ips",
+        "/inbox/batch-action",
+        "/accounts/{id}/messages/send",
+        "/relay/tasks",
+        "/auto-reply/rules",
+        "/direct/leads",
+    ] {
+        assert!(paths.contains_key(required), "OpenAPI spec missing path: {required}");
+    }
+
+    // 2. RBAC verification across all newly introduced routes
+    assert!(role_allows_route("admin", "POST", "/api/inbox/batch-action"));
+    assert!(role_allows_route("operator", "POST", "/api/inbox/batch-action"));
+    assert!(role_allows_route("support", "POST", "/api/inbox/batch-action"));
+
+    assert!(role_allows_route("admin", "POST", "/api/accounts/batch-mute-archive"));
+    assert!(role_allows_route("operator", "POST", "/api/accounts/batch-mute-archive"));
+    assert!(!role_allows_route("support", "POST", "/api/accounts/batch-mute-archive"));
+
+    assert!(role_allows_route("admin", "POST", "/api/proxies/probe-exit-ips"));
+    assert!(role_allows_route("operator", "POST", "/api/proxies/probe-exit-ips"));
+    assert!(!role_allows_route("support", "POST", "/api/proxies/probe-exit-ips"));
+
+    assert!(role_allows_route("admin", "GET", "/api/accounts/acc1/groups/-1001/topics"));
+    assert!(role_allows_route("operator", "GET", "/api/accounts/acc1/groups/-1001/topics"));
+    assert!(!role_allows_route("support", "GET", "/api/accounts/acc1/groups/-1001/topics"));
+
+    assert!(role_allows_route("admin", "GET", "/api/openapi.json"));
+    assert!(role_allows_route("operator", "GET", "/api/openapi.json"));
+    assert!(!role_allows_route("support", "GET", "/api/openapi.json"));
+}
+
+#[test]
+fn test_round263_scheduled_history_extraction_and_rbac() {
+    use crate::auth::role_allows_route;
+    use crate::telegram::history_ops::extract_scheduled_messages_from_tl;
+    use grammers_tl_types as tl;
+
+    let mk_msg = |id: i32, date: i32, text: &str, media: Option<tl::enums::MessageMedia>| {
+        tl::enums::Message::Message(tl::types::Message {
+            out: true,
+            mentioned: false,
+            media_unread: false,
+            silent: false,
+            post: false,
+            from_scheduled: true,
+            legacy: false,
+            edit_hide: false,
+            pinned: false,
+            noforwards: false,
+            invert_media: false,
+            offline: false,
+            video_processing_pending: false,
+            paid_suggested_post_stars: false,
+            paid_suggested_post_ton: false,
+            id,
+            from_id: None,
+            from_boosts_applied: None,
+            from_rank: None,
+            peer_id: tl::enums::Peer::User(tl::types::PeerUser { user_id: 100 }),
+            saved_peer_id: None,
+            fwd_from: None,
+            via_bot_id: None,
+            via_business_bot_id: None,
+            guestchat_via_from: None,
+            reply_to: None,
+            date,
+            message: text.to_string(),
+            media,
+            reply_markup: None,
+            entities: None,
+            views: None,
+            forwards: None,
+            replies: None,
+            edit_date: None,
+            post_author: None,
+            grouped_id: None,
+            reactions: None,
+            restriction_reason: None,
+            ttl_period: None,
+            quick_reply_shortcut_id: None,
+            effect: None,
+            factcheck: None,
+            report_delivery_until_date: None,
+            paid_message_stars: None,
+            suggested_post: None,
+            schedule_repeat_period: None,
+            summary_from_language: None,
+            rich_message: None,
+        })
+    };
+
+    let resp = tl::enums::messages::Messages::Messages(tl::types::messages::Messages {
+        messages: vec![
+            mk_msg(12, 1_800_005_000, "晚一点发", None),
+            tl::enums::Message::Empty(tl::types::MessageEmpty { id: 99, peer_id: None }),
+            mk_msg(
+                10,
+                1_800_001_000,
+                "早一点发",
+                Some(tl::enums::MessageMedia::Photo(tl::types::MessageMediaPhoto {
+                    spoiler: false,
+                    live_photo: false,
+                    photo: None,
+                    ttl_seconds: None,
+                    video: None,
+                })),
+            ),
+        ],
+        topics: vec![],
+        chats: vec![],
+        users: vec![],
+    });
+
+    let extracted = extract_scheduled_messages_from_tl(resp);
+    assert_eq!(extracted.len(), 2, "empty messages must be skipped");
+    assert_eq!(extracted[0].id, 10, "must sort ascending by scheduled delivery time");
+    assert_eq!(extracted[0].text, "早一点发");
+    assert_eq!(extracted[0].media_label, "[图片]");
+    assert_eq!(extracted[1].id, 12);
+    assert!(extracted[1].media_label.is_empty());
+
+    // Scheduled history & cancellation routes must be accessible to admin, operator, and support
+    for role in ["admin", "operator", "support"] {
+        assert!(role_allows_route(role, "GET", "/api/accounts/a1/messages/scheduled"));
+        assert!(role_allows_route(
+            role,
+            "DELETE",
+            "/api/accounts/a1/messages/scheduled/42"
+        ));
+    }
+}
+
+#[tokio::test]
+async fn test_round264_multi_post_engage_and_invite_standby_rbac() {
+    use std::sync::Arc;
+    use axum::extract::{Extension, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::Json;
+    use crate::api::growth::{StartEngageReq, StartInviteReq, start_engage_task, start_invite_task};
+    use crate::auth::AuthPrincipal;
+    use crate::models::{AccountConnection, AccountRecord};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::{PostEngageTaskConfig, resolve_engage_post_links};
+
+    // 1. resolve_engage_post_links falls back to legacy post_link and dedups up to 20
+    let legacy: PostEngageTaskConfig = serde_json::from_value(serde_json::json!({
+        "account_ids": ["a1"],
+        "post_link": "https://t.me/demo/10"
+    }))
+    .unwrap();
+    assert_eq!(
+        resolve_engage_post_links(&legacy),
+        vec!["https://t.me/demo/10".to_string()]
+    );
+
+    let multi = PostEngageTaskConfig {
+        account_ids: vec!["a1".into()],
+        post_link: "https://t.me/demo/10".into(),
+        post_links: vec![
+            "https://t.me/demo/10".into(),
+            "https://t.me/demo/11".into(),
+            "https://t.me/DEMO/10".into(),
+        ],
+        increment_view: true,
+        send_reaction: false,
+        reaction_emojis: vec![],
+        reaction_probability: 90,
+        vote_option_index: None,
+        enable_comment: false,
+        comment_texts: vec![],
+        interval: 5,
+        interval_max: None,
+    };
+    assert_eq!(
+        resolve_engage_post_links(&multi),
+        vec![
+            "https://t.me/demo/10".to_string(),
+            "https://t.me/demo/11".to_string()
+        ]
+    );
+
+    // 2. API tests: multi-post validation (>20 rejected, 2 posts -> total = accs * 2) & Invite standby_tag RBAC
+    let tmp = std::env::temp_dir().join(format!(
+        "tg_r264_engage_invite_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .expect("open storage"),
+    );
+    let mut cfg = crate::config::AppConfig::load().expect("load cfg");
+    cfg.data_dir = tmp.clone();
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = crate::api::AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(crate::telegram::account_ops::PhoneLoginManager::new()),
+        login_limiter: Arc::new(crate::auth::LoginRateLimiter::new()),
+        token_version: Arc::new(std::sync::atomic::AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let now = now_str();
+    storage
+        .upsert_account(&AccountRecord {
+            id: "acc_r264_1".into(),
+            session_path: "acc_r264_1.session".into(),
+            json_path: "acc_r264_1.json".into(),
+            phone: "+8613800009999".into(),
+            fingerprint: "fp_r264_1".into(),
+            name: "R264".into(),
+            username: String::new(),
+            status: "可用".into(),
+            about: None,
+            restriction_status: "正常".into(),
+            restriction_checked_at: String::new(),
+            restriction_note: String::new(),
+            restriction_raw: String::new(),
+            restriction_until: String::new(),
+            connection: AccountConnection::default(),
+            remark: String::new(),
+            tags: vec!["teamX".into()],
+            is_master: false,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+        .unwrap();
+
+    let scoped_op = AuthPrincipal {
+        username: "op_x".into(),
+        role: "operator".into(),
+        api_key_id: None,
+        allowed_tags: vec!["teamX".into()],
+        is_primary_admin: false,
+        token_version: 1,
+    };
+
+    // Unauthorized standby_tag on InviteGroup -> 403 Forbidden
+    let err_sb = start_invite_task(
+        State(state.clone()),
+        Extension(scoped_op.clone()),
+        Json(StartInviteReq {
+            name: None,
+            account_ids: vec!["acc_r264_1".into()],
+            group_link: "@target_grp".into(),
+            targets: vec!["@lead1".into()],
+            interval: 20,
+            interval_max: None,
+            daily_limit_per_account: 10,
+            standby_tag: "#other_team".into(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_sb.into_response().status(), StatusCode::FORBIDDEN);
+
+    // >20 post_links on PostEngage -> 400 Bad Request
+    let too_many_links: Vec<String> = (1..=21).map(|i| format!("https://t.me/demo/{i}")).collect();
+    let err_many = start_engage_task(
+        State(state.clone()),
+        Extension(scoped_op.clone()),
+        Json(StartEngageReq {
+            name: None,
+            account_ids: vec!["acc_r264_1".into()],
+            post_link: String::new(),
+            post_links: too_many_links,
+            increment_view: true,
+            send_reaction: false,
+            reaction_emojis: vec![],
+            reaction_probability: 90,
+            vote_option_index: None,
+            enable_comment: false,
+            comment_texts: vec![],
+            interval: 5,
+            interval_max: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_many.into_response().status(), StatusCode::BAD_REQUEST);
+
+    // Valid 3-post Engage task creates total = 1 * 3 = 3 and stops cleanly
+    let Json(eng_task) = start_engage_task(
+        State(state.clone()),
+        Extension(scoped_op),
+        Json(StartEngageReq {
+            name: None,
+            account_ids: vec!["acc_r264_1".into()],
+            post_link: String::new(),
+            post_links: vec![
+                "https://t.me/demo/101".into(),
+                "https://t.me/demo/102".into(),
+                "https://t.me/demo/103".into(),
+            ],
+            increment_view: true,
+            send_reaction: false,
+            reaction_emojis: vec![],
+            reaction_probability: 90,
+            vote_option_index: None,
+            enable_comment: false,
+            comment_texts: vec![],
+            interval: 5,
+            interval_max: None,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(eng_task.total, 3);
+    assert_eq!(eng_task.config["post_links"].as_array().unwrap().len(), 3);
+    let _ = state.tasks.stop_task(&eng_task.id);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round265_backup_restore_wave1_sanitization_and_roundtrip() {
+    use crate::models::{AutoReplyRule, BroadcastTarget, RelayPreset, TextReplacementRule};
+    use crate::storage::{Storage, now_str};
+
+    let now = now_str();
+    // 1. sanitize_restored_rule normalizes invalid scene, blocks group+any, dedups account_tags & kb_categories
+    let bad_rule = AutoReplyRule {
+        id: "r_san_1".into(),
+        name: "Bad Restored Rule".into(),
+        enabled: true,
+        priority: 10,
+        match_mode: "any".into(),
+        keywords: vec![],
+        exclude_keywords: vec![],
+        reply_text: "hi".into(),
+        image_path: None,
+        file_path: None,
+        parse_mode: "plain".into(),
+        no_webpage: false,
+        cooldown_minutes: 30,
+        ai_enabled: false,
+        ai_prompt: String::new(),
+        auto_lead_tag: String::new(),
+        auto_lead_status: String::new(),
+        auto_assign_to: String::new(),
+        notify_on_hit: false,
+        scene: "group".into(),
+        account_tags: vec!["#VIP".into(), "vip".into(), "  ".into(), "#CN".into()],
+        kb_categories: vec![" 售后 ".into(), "售后".into(), "报价".into()],
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    let clean_rule = Storage::sanitize_restored_rule(bad_rule, None).expect("sanitized");
+    assert_eq!(clean_rule.scene, "all", "group + any catch-all must downgrade to all");
+    assert_eq!(clean_rule.account_tags, vec!["VIP".to_string(), "CN".to_string()]);
+    assert_eq!(clean_rule.kb_categories, vec!["售后".to_string(), "报价".to_string()]);
+
+    // 2. sanitize_restored_relay_preset clamps dedup_window_mins/min_text_len/prepend_header & downgrades bad regex
+    let bad_preset = RelayPreset {
+        id: "rp_san_1".into(),
+        name: "Sanitized Relay".into(),
+        sources: vec![BroadcastTarget {
+            account_id: "a1".into(),
+            account_label: String::new(),
+            group_id: -1001,
+            group_title: "Src".into(),
+            group_type: String::new(),
+            peer_kind: String::new(),
+            access_hash: None,
+            topic_id: None,
+        }],
+        targets: vec![BroadcastTarget {
+            account_id: "a1".into(),
+            account_label: String::new(),
+            group_id: -1002,
+            group_title: "Dst".into(),
+            group_type: String::new(),
+            peer_kind: String::new(),
+            access_hash: None,
+            topic_id: None,
+        }],
+        poll_interval_secs: 15,
+        send_interval: 3,
+        send_interval_max: None,
+        include_keywords: vec![],
+        exclude_keywords: vec![],
+        replacements: vec![
+            TextReplacementRule {
+                find: "[broken_regex".into(),
+                replace: "x".into(),
+                is_regex: true,
+            },
+            TextReplacementRule {
+                find: r"来源[:：]\S+".into(),
+                replace: String::new(),
+                is_regex: true,
+            },
+        ],
+        strip_links: false,
+        prepend_header: format!("  {}  ", "H".repeat(600)),
+        append_footer: String::new(),
+        drop_author: true,
+        ai_rewrite: false,
+        ai_prompt: String::new(),
+        no_webpage: false,
+        silent: false,
+        active_start: None,
+        active_end: None,
+        standby_tag: String::new(),
+        backfill_count: 50,
+        skip_forwarded: false,
+        skip_media_only: false,
+        require_media: false,
+        dedup_window_mins: 999_999,
+        min_text_len: 99_999,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        ..Default::default()
+    };
+    let clean_preset = Storage::sanitize_restored_relay_preset(bad_preset).expect("clean preset");
+    assert_eq!(clean_preset.prepend_header.chars().count(), 500);
+    assert_eq!(clean_preset.dedup_window_mins, 10_080);
+    assert_eq!(clean_preset.min_text_len, 2_000);
+    assert_eq!(clean_preset.backfill_count, 30);
+    assert!(!clean_preset.replacements[0].is_regex, "broken regex must downgrade to literal");
+    assert!(clean_preset.replacements[1].is_regex, "valid regex preserved");
+
+    // 3. Full backup ZIP export -> restore roundtrip preserves Wave 1 AutoReplyRule & RelayPreset fields
+    let tmp = std::env::temp_dir().join(format!(
+        "tg_r265_backup_parity_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let src_dir = tmp.join("src");
+    let dst_dir = tmp.join("dst");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&dst_dir).unwrap();
+
+    let st_src = Storage::open(
+        src_dir.join("panel.sqlite3"),
+        src_dir.join("dedup.sqlite3"),
+        src_dir.join("tasks.jsonl"),
+    )
+    .unwrap();
+    let mut rule_ok = clean_rule.clone();
+    rule_ok.match_mode = "contains".into();
+    rule_ok.keywords = vec!["price".into()];
+    rule_ok.scene = "dm".into();
+    st_src.upsert_auto_reply_rule(&rule_ok).unwrap();
+    st_src.upsert_relay_preset(&clean_preset).unwrap();
+
+    let mut cfg = crate::config::AppConfig::load().expect("load cfg");
+    cfg.data_dir = src_dir.clone();
+    let zip_bytes = st_src.build_backup_zip_for_config(&cfg).expect("build backup zip");
+
+    let st_dst = Storage::open(
+        dst_dir.join("panel.sqlite3"),
+        dst_dir.join("dedup.sqlite3"),
+        dst_dir.join("tasks.jsonl"),
+    )
+    .unwrap();
+    let report = st_dst.restore_from_backup_zip(&zip_bytes).expect("restore backup zip");
+    assert_eq!(report.auto_reply_rules, 1);
+
+    let restored_rules = st_dst.list_auto_reply_rules().unwrap();
+    assert_eq!(restored_rules.len(), 1);
+    assert_eq!(restored_rules[0].scene, "dm");
+    assert_eq!(restored_rules[0].account_tags, vec!["VIP".to_string(), "CN".to_string()]);
+    assert_eq!(restored_rules[0].kb_categories, vec!["售后".to_string(), "报价".to_string()]);
+
+    let restored_presets = st_dst.list_relay_presets().unwrap();
+    assert_eq!(restored_presets.len(), 1);
+    assert_eq!(restored_presets[0].dedup_window_mins, 10_080);
+    assert_eq!(restored_presets[0].min_text_len, 2_000);
+    assert_eq!(restored_presets[0].prepend_header.chars().count(), 500);
+    assert!(restored_presets[0].replacements[1].is_regex);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round266_ai_persona_parser_and_endpoint_guards() {
+    use crate::api::profile::{GenerateAiPersonasReq, generate_ai_personas_handler};
+    use crate::auth::{AuthPrincipal, role_allows_route};
+    use crate::notify::parse_ai_personas_response;
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use axum::extract::{Extension, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::Json;
+    use std::sync::Arc;
+
+    // 1. Parser handles <think>, markdown JSON fence, duplicate case-insensitive names, bio > 70 clamp, and name splitting
+    let raw_json = format!(
+        "<think>planning personas</think>\n```json\n[\n\
+          {{\"first_name\":\"Alex\",\"last_name\":\"Chen\",\"about\":\"{}\"}},\n\
+          {{\"first_name\":\"alex\",\"last_name\":\"chen\",\"about\":\"duplicate skipped\"}},\n\
+          {{\"name\":\"Sophia Lin\",\"bio\":\"Product designer & traveler\"}},\n\
+          {{\"first_name\":\"  \",\"last_name\":\"OnlyLast\",\"about\":\"Bio line1\\nline2\"}}\n\
+        ]\n```",
+        "A".repeat(95)
+    );
+    let parsed = parse_ai_personas_response(&raw_json, 10);
+    assert_eq!(parsed.len(), 3);
+    assert_eq!(parsed[0].first_name, "Alex");
+    assert_eq!(parsed[0].last_name, "Chen");
+    assert_eq!(parsed[0].about.chars().count(), 70);
+    assert_eq!(parsed[1].first_name, "Sophia");
+    assert_eq!(parsed[1].last_name, "Lin");
+    assert_eq!(parsed[2].first_name, "OnlyLast");
+    assert_eq!(parsed[2].last_name, "");
+    assert_eq!(parsed[2].about, "Bio line1 line2");
+
+    // 2. Fallback pipe-delimited line parser
+    let pipe_raw = "1. Leo | Wang | Coffee & crypto\n2. Mia Park | Indie builder";
+    let parsed_pipe = parse_ai_personas_response(pipe_raw, 5);
+    assert_eq!(parsed_pipe.len(), 2);
+    assert_eq!(parsed_pipe[0].first_name, "Leo");
+    assert_eq!(parsed_pipe[0].last_name, "Wang");
+    assert_eq!(parsed_pipe[1].first_name, "Mia");
+    assert_eq!(parsed_pipe[1].last_name, "Park");
+
+    // 3. RBAC & parameter bounds
+    assert!(!role_allows_route("support", "POST", "/api/profile/ai-personas"));
+    assert!(role_allows_route("operator", "POST", "/api/profile/ai-personas"));
+    assert!(role_allows_route("admin", "POST", "/api/profile/ai-personas"));
+
+    let tmp = std::env::temp_dir().join(format!(
+        "tg_r266_ai_personas_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let mut cfg = crate::config::AppConfig::load().unwrap();
+    cfg.data_dir = tmp.clone();
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = crate::api::AppState {
+        config: cfg,
+        storage,
+        tasks,
+        phone_logins: Arc::new(crate::telegram::account_ops::PhoneLoginManager::new()),
+        login_limiter: Arc::new(crate::auth::LoginRateLimiter::new()),
+        token_version: Arc::new(std::sync::atomic::AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        api_key_id: None,
+        allowed_tags: vec![],
+        is_primary_admin: true,
+        token_version: 1,
+    };
+
+    // count > 30 -> 400
+    let err = generate_ai_personas_handler(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(GenerateAiPersonasReq {
+            style: "biz".into(),
+            language: "en".into(),
+            count: Some(31),
+            instruction: String::new(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
+
+    // AI engine disabled -> 400
+    let err2 = generate_ai_personas_handler(
+        State(state),
+        Extension(admin),
+        Json(GenerateAiPersonasReq {
+            style: "biz".into(),
+            language: "en".into(),
+            count: Some(5),
+            instruction: String::new(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err2.into_response().status(), StatusCode::BAD_REQUEST);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round267_crm_batch_note_append_replace_and_api() {
+    use crate::api::direct::{BatchUpdateLeadCrmReq, batch_update_lead_pool};
+    use crate::auth::AuthPrincipal;
+    use crate::models::LeadPoolEntry;
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use axum::extract::{Extension, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::Json;
+    use std::sync::Arc;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "tg_r267_crm_batch_note_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let now = now_str();
+    storage
+        .upsert_leads(&[
+            LeadPoolEntry {
+                user_id: 267001,
+                username: "lead_a".into(),
+                name: "Lead A".into(),
+                phone: String::new(),
+                source_group: "G1".into(),
+                source: "members".into(),
+                last_seen_label: "最近".into(),
+                is_premium: false,
+                tag: "init".into(),
+                status: "new".into(),
+                note: String::new(),
+                follow_up_count: 0,
+                last_contacted_at: String::new(),
+                last_variant: String::new(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+            LeadPoolEntry {
+                user_id: 267002,
+                username: "lead_b".into(),
+                name: "Lead B".into(),
+                phone: String::new(),
+                source_group: "G1".into(),
+                source: "members".into(),
+                last_seen_label: "最近".into(),
+                is_premium: true,
+                tag: "init".into(),
+                status: "new".into(),
+                note: String::new(),
+                follow_up_count: 0,
+                last_contacted_at: String::new(),
+                last_variant: String::new(),
+                created_at: now.clone(),
+                updated_at: now,
+            },
+        ])
+        .unwrap();
+    storage
+        .update_lead_crm(267001, None, None, Some("初始需求"))
+        .unwrap();
+
+    // 1. Append joins with " | " and is idempotent on repeat
+    let n1 = storage
+        .batch_update_leads_crm_with_note(
+            &[267001, 267002],
+            Some("contacted"),
+            Some("vip"),
+            Some("圣诞活动已报价"),
+            "append",
+        )
+        .unwrap();
+    assert_eq!(n1, 2);
+    let l1 = storage.get_lead_by_user_id(267001).unwrap().unwrap();
+    let l2 = storage.get_lead_by_user_id(267002).unwrap().unwrap();
+    assert_eq!(l1.note, "初始需求 | 圣诞活动已报价");
+    assert_eq!(l1.status, "contacted");
+    assert_eq!(l1.tag, "vip");
+    assert_eq!(l2.note, "圣诞活动已报价");
+
+    // Repeat same append -> does not duplicate
+    storage
+        .batch_update_leads_crm_with_note(&[267001], None, None, Some("圣诞活动已报价"), "append")
+        .unwrap();
+    assert_eq!(
+        storage.get_lead_by_user_id(267001).unwrap().unwrap().note,
+        "初始需求 | 圣诞活动已报价"
+    );
+
+    // 2. Replace overwrites and allows empty string to clear
+    let mut cfg = crate::config::AppConfig::load().unwrap();
+    cfg.data_dir = tmp.clone();
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = crate::api::AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(crate::telegram::account_ops::PhoneLoginManager::new()),
+        login_limiter: Arc::new(crate::auth::LoginRateLimiter::new()),
+        token_version: Arc::new(std::sync::atomic::AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        api_key_id: None,
+        allowed_tags: vec![],
+        is_primary_admin: true,
+        token_version: 1,
+    };
+
+    // Invalid note_mode -> 400
+    let bad_mode = batch_update_lead_pool(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(BatchUpdateLeadCrmReq {
+            user_ids: vec![267001],
+            status: None,
+            tag: None,
+            note: Some("x".into()),
+            note_mode: Some("invalid_mode".into()),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(bad_mode.into_response().status(), StatusCode::BAD_REQUEST);
+
+    // Replace via HTTP handler
+    let Json(resp) = batch_update_lead_pool(
+        State(state),
+        Extension(admin),
+        Json(BatchUpdateLeadCrmReq {
+            user_ids: vec![267001],
+            status: None,
+            tag: None,
+            note: Some("已成交年付".into()),
+            note_mode: Some("replace".into()),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp["updated"], 1);
+    assert_eq!(
+        storage.get_lead_by_user_id(267001).unwrap().unwrap().note,
+        "已成交年付"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round268_forum_flag_precheck_and_directory_aggregation() {
+    use crate::api::groups::list_group_directory;
+    use crate::auth::AuthPrincipal;
+    use crate::models::{AccountConnection, AccountRecord, JoinedGroupInfo};
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::TaskManager;
+    use axum::extract::{Extension, State};
+    use axum::Json;
+    use std::sync::Arc;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "tg_r268_forum_dir_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let now = now_str();
+    for aid in ["acc_f1", "acc_f2"] {
+        storage
+            .upsert_account(&AccountRecord {
+                id: aid.into(),
+                session_path: format!("{aid}.session"),
+                json_path: format!("{aid}.json"),
+                phone: format!("+861380000{aid}"),
+                fingerprint: format!("fp_{aid}"),
+                name: aid.into(),
+                username: String::new(),
+                status: "可用".into(),
+                about: None,
+                restriction_status: "正常".into(),
+                restriction_checked_at: String::new(),
+                restriction_note: String::new(),
+                restriction_raw: String::new(),
+                restriction_until: String::new(),
+                connection: AccountConnection::default(),
+                remark: String::new(),
+                tags: vec![],
+                is_master: false,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
+            .unwrap();
+    }
+    // acc_f1 cached without is_forum (legacy), acc_f2 cached with is_forum = true -> aggregated entry must have is_forum = true
+    let mk = |is_forum: bool| JoinedGroupInfo {
+        id: -100268001,
+        access_hash: Some(777),
+        peer_kind: "channel".into(),
+        title: "Forum Hub".into(),
+        username: "forum_hub".into(),
+        link: "https://t.me/forum_hub".into(),
+        group_type: "群组（超级群）".into(),
+        participants_count: Some(250),
+        role: "成员".into(),
+        archived: false,
+        is_creator: false,
+        is_broadcast: false,
+        is_forum,
+        can_post: true,
+    };
+    storage.save_joined_groups("acc_f1", true, "ok", &[mk(false)]).unwrap();
+    storage.save_joined_groups("acc_f2", true, "ok", &[mk(true)]).unwrap();
+
+    let mut cfg = crate::config::AppConfig::load().unwrap();
+    cfg.data_dir = tmp.clone();
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = crate::api::AppState {
+        config: cfg,
+        storage,
+        tasks,
+        phone_logins: Arc::new(crate::telegram::account_ops::PhoneLoginManager::new()),
+        login_limiter: Arc::new(crate::auth::LoginRateLimiter::new()),
+        token_version: Arc::new(std::sync::atomic::AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        api_key_id: None,
+        allowed_tags: vec![],
+        is_primary_admin: true,
+        token_version: 1,
+    };
+    let Json(dir) = list_group_directory(State(state), Extension(admin))
+        .await
+        .unwrap();
+    let entries = dir["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["is_forum"], true);
+    assert_eq!(entries[0]["covered_accounts"].as_array().unwrap().len(), 2);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round269_scheduled_send_now_guards_and_openapi_wave3_parity() {
+    use crate::api::history::{DeleteMsgQuery, send_scheduled_message_now_handler};
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::{AuthPrincipal, role_allows_route};
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use axum::extract::{Extension, Path, Query, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use std::sync::Arc;
+
+    // 1. RBAC allows support/operator/admin for scheduled send-now
+    assert!(role_allows_route(
+        "support",
+        "POST",
+        "/api/accounts/acc1/messages/scheduled/42/send"
+    ));
+    assert!(role_allows_route(
+        "operator",
+        "POST",
+        "/api/accounts/acc1/messages/scheduled/42/send"
+    ));
+
+    // 2. Handler rejects dialog_id == 0 or msg_id <= 0 before touching Telegram
+    let tmp = std::env::temp_dir().join(format!(
+        "tg_r269_sched_send_now_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let mut cfg = crate::config::AppConfig::load().unwrap();
+    cfg.data_dir = tmp.clone();
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = crate::api::AppState {
+        config: cfg,
+        storage,
+        tasks,
+        phone_logins: Arc::new(crate::telegram::account_ops::PhoneLoginManager::new()),
+        login_limiter: Arc::new(crate::auth::LoginRateLimiter::new()),
+        token_version: Arc::new(std::sync::atomic::AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let support = AuthPrincipal {
+        username: "sup".into(),
+        role: "support".into(),
+        api_key_id: None,
+        allowed_tags: vec![],
+        is_primary_admin: false,
+        token_version: 1,
+    };
+
+    let err_zero = send_scheduled_message_now_handler(
+        State(state.clone()),
+        Extension(support.clone()),
+        Path(("acc1".to_string(), 0)),
+        Query(DeleteMsgQuery {
+            dialog_id: 123,
+            access_hash: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_zero.into_response().status(), StatusCode::BAD_REQUEST);
+
+    let err_missing = send_scheduled_message_now_handler(
+        State(state),
+        Extension(support),
+        Path(("no_such_acc".to_string(), 12)),
+        Query(DeleteMsgQuery {
+            dialog_id: 123,
+            access_hash: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_missing.into_response().status(), StatusCode::NOT_FOUND);
+
+    // 3. OpenAPI 3.0.3 spec documents all Wave 3 routes cleanly
+    let spec = build_openapi_spec();
+    let paths = spec["paths"].as_object().unwrap();
+    assert!(paths.contains_key("/profile/ai-personas"));
+    assert!(paths.contains_key("/direct/leads/batch"));
+    assert!(paths.contains_key("/accounts/{id}/messages/scheduled/{msg_id}/send"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round270_account_otp_rbac_and_missing_account_guard() {
+    use crate::api::history::{AccountOtpQuery, get_account_otp_handler};
+    use crate::auth::{AuthPrincipal, role_allows_route};
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use axum::extract::{Extension, Path, Query, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use std::sync::Arc;
+
+    // 1. RBAC denies support from reading raw account login OTPs, allows admin & operator
+    assert!(!role_allows_route("support", "GET", "/api/accounts/acc1/otp"));
+    assert!(role_allows_route("operator", "GET", "/api/accounts/acc1/otp"));
+    assert!(role_allows_route("admin", "GET", "/api/accounts/acc1/otp"));
+
+    let tmp = std::env::temp_dir().join(format!(
+        "tg_r270_account_otp_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let mut cfg = crate::config::AppConfig::load().unwrap();
+    cfg.data_dir = tmp.clone();
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = crate::api::AppState {
+        config: cfg,
+        storage,
+        tasks,
+        phone_logins: Arc::new(crate::telegram::account_ops::PhoneLoginManager::new()),
+        login_limiter: Arc::new(crate::auth::LoginRateLimiter::new()),
+        token_version: Arc::new(std::sync::atomic::AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let op = AuthPrincipal {
+        username: "op".into(),
+        role: "operator".into(),
+        api_key_id: None,
+        allowed_tags: vec![],
+        is_primary_admin: false,
+        token_version: 1,
+    };
+
+    let err = get_account_otp_handler(
+        State(state),
+        Extension(op),
+        Path("nonexistent_acc".to_string()),
+        Query(AccountOtpQuery { limit: Some(5) }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.into_response().status(), StatusCode::NOT_FOUND);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round271_dialog_native_action_guards_and_rbac() {
+    use crate::api::history::{DialogActionReq, dialog_action_handler};
+    use crate::auth::{AuthPrincipal, role_allows_route};
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use axum::extract::{Extension, Path, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::Json;
+    use std::sync::Arc;
+
+    // Support, operator, admin can access /accounts/{id}/dialogs/action
+    assert!(role_allows_route("support", "POST", "/api/accounts/a1/dialogs/action"));
+    assert!(role_allows_route("operator", "POST", "/api/accounts/a1/dialogs/action"));
+
+    let tmp = std::env::temp_dir().join(format!(
+        "tg_r271_dialog_action_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let mut cfg = crate::config::AppConfig::load().unwrap();
+    cfg.data_dir = tmp.clone();
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = crate::api::AppState {
+        config: cfg,
+        storage,
+        tasks,
+        phone_logins: Arc::new(crate::telegram::account_ops::PhoneLoginManager::new()),
+        login_limiter: Arc::new(crate::auth::LoginRateLimiter::new()),
+        token_version: Arc::new(std::sync::atomic::AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let support = AuthPrincipal {
+        username: "sup".into(),
+        role: "support".into(),
+        api_key_id: None,
+        allowed_tags: vec![],
+        is_primary_admin: false,
+        token_version: 1,
+    };
+
+    // Blocking 777000 official -> 400
+    let err_777 = dialog_action_handler(
+        State(state.clone()),
+        Extension(support.clone()),
+        Path("acc1".to_string()),
+        Json(DialogActionReq {
+            dialog_id: 777000,
+            access_hash: None,
+            action: "block".into(),
+            dialog_title: "Telegram".into(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_777.into_response().status(), StatusCode::BAD_REQUEST);
+
+    // Blocking a negative group ID -> 400
+    let err_grp = dialog_action_handler(
+        State(state.clone()),
+        Extension(support.clone()),
+        Path("acc1".to_string()),
+        Json(DialogActionReq {
+            dialog_id: -100123456,
+            access_hash: None,
+            action: "block".into(),
+            dialog_title: "Group".into(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_grp.into_response().status(), StatusCode::BAD_REQUEST);
+
+    // Invalid action -> 400
+    let err_bad = dialog_action_handler(
+        State(state),
+        Extension(support),
+        Path("acc1".to_string()),
+        Json(DialogActionReq {
+            dialog_id: 12345,
+            access_hash: None,
+            action: "nuke".into(),
+            dialog_title: String::new(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_bad.into_response().status(), StatusCode::BAD_REQUEST);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round272_group_invite_link_validation_and_rbac() {
+    use crate::api::groups::validate_group_invite_params;
+    use crate::auth::role_allows_route;
+
+    assert!(!role_allows_route(
+        "support",
+        "POST",
+        "/api/accounts/a1/groups/-1001/invite-link"
+    ));
+    assert!(role_allows_route(
+        "operator",
+        "POST",
+        "/api/accounts/a1/groups/-1001/invite-link"
+    ));
+
+    // Title > 32 chars rejected
+    assert!(validate_group_invite_params(&"x".repeat(33), None, None, false, 1_700_000_000).is_err());
+    // Expire > 8760h rejected
+    assert!(validate_group_invite_params("vip", Some(8761), None, false, 1_700_000_000).is_err());
+    // Usage limit > 99999 rejected
+    assert!(validate_group_invite_params("vip", None, Some(100_000), false, 1_700_000_000).is_err());
+    // request_needed + usage_limit mutually exclusive (Telegram API constraint)
+    assert!(validate_group_invite_params("vip", Some(24), Some(50), true, 1_700_000_000).is_err());
+
+    // Valid combinations
+    let (exp, lim) = validate_group_invite_params("VIP 活动", Some(24), Some(100), false, 1_700_000_000).unwrap();
+    assert_eq!(exp, Some(1_700_000_000 + 24 * 3600));
+    assert_eq!(lim, Some(100));
+
+    let (exp2, lim2) = validate_group_invite_params("审批群", Some(0), Some(0), true, 1_700_000_000).unwrap();
+    assert_eq!(exp2, None);
+    assert_eq!(lim2, None);
+}
+
+#[tokio::test]
+async fn test_round273_relay_require_media_pipeline_and_openapi_wave4_parity() {
+    use crate::api::growth::{PreviewRelayReq, preview_relay_pipeline};
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::should_skip_relay_content_ext;
+    use axum::extract::State;
+    use axum::Json;
+    use std::sync::Arc;
+
+    // 1. should_skip_relay_content_ext enforces require_media
+    assert!(
+        should_skip_relay_content_ext("plain text post", false, false, false, false, true).is_some()
+    );
+    assert!(
+        should_skip_relay_content_ext("photo caption", true, false, false, false, true).is_none()
+    );
+
+    // 2. preview_relay_pipeline blocks pure text when require_media = true and passes when sample_has_media = true
+    let tmp = std::env::temp_dir().join(format!(
+        "tg_r273_relay_req_media_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let mut cfg = crate::config::AppConfig::load().unwrap();
+    cfg.data_dir = tmp.clone();
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = crate::api::AppState {
+        config: cfg,
+        storage,
+        tasks,
+        phone_logins: Arc::new(crate::telegram::account_ops::PhoneLoginManager::new()),
+        login_limiter: Arc::new(crate::auth::LoginRateLimiter::new()),
+        token_version: Arc::new(std::sync::atomic::AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+
+    let Json(blocked) = preview_relay_pipeline(
+        State(state.clone()),
+        Json(PreviewRelayReq {
+            sample_text: "纯文字水贴".into(),
+            source_title: "Src".into(),
+            include_keywords: vec![],
+            exclude_keywords: vec![],
+            replacements: vec![],
+            strip_links: false,
+            prepend_header: String::new(),
+            append_footer: String::new(),
+            ai_rewrite: false,
+            ai_prompt: String::new(),
+            skip_forwarded: false,
+            skip_media_only: false,
+            require_media: true,
+            min_text_len: 0,
+            sample_is_forwarded: false,
+            sample_has_media: false,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(blocked["passed"], false);
+
+    let Json(passed) = preview_relay_pipeline(
+        State(state),
+        Json(PreviewRelayReq {
+            sample_text: "带图产品更新".into(),
+            source_title: "Src".into(),
+            include_keywords: vec![],
+            exclude_keywords: vec![],
+            replacements: vec![],
+            strip_links: false,
+            prepend_header: String::new(),
+            append_footer: String::new(),
+            ai_rewrite: false,
+            ai_prompt: String::new(),
+            skip_forwarded: false,
+            skip_media_only: false,
+            require_media: true,
+            min_text_len: 0,
+            sample_is_forwarded: false,
+            sample_has_media: true,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(passed["passed"], true);
+
+    // 3. OpenAPI 3.0.3 documents all Wave 4 routes
+    let spec = build_openapi_spec();
+    let paths = spec["paths"].as_object().unwrap();
+    assert!(paths.contains_key("/accounts/{id}/otp"));
+    assert!(paths.contains_key("/accounts/{id}/dialogs/action"));
+    assert!(paths.contains_key("/accounts/{id}/groups/{group_id}/invite-link"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round274_poll_config_validation_and_tl_builder() {
+    use crate::models::BroadcastPollConfig;
+    use crate::telegram::broadcast_ops::build_input_media_poll;
+    use crate::telegram::parser::validate_poll_config;
+    use grammers_tl_types as tl;
+
+    // 1. Rejects empty question, <2 options, >10 options, duplicate options, quiz+multi, bad correct_option
+    assert!(validate_poll_config(&BroadcastPollConfig::default()).is_err());
+    assert!(
+        validate_poll_config(&BroadcastPollConfig {
+            question: "Q?".into(),
+            options: vec!["Only one".into()],
+            ..Default::default()
+        })
+        .is_err()
+    );
+    assert!(
+        validate_poll_config(&BroadcastPollConfig {
+            question: "Q?".into(),
+            options: (0..11).map(|i| format!("Opt {i}")).collect(),
+            ..Default::default()
+        })
+        .is_err()
+    );
+    assert!(
+        validate_poll_config(&BroadcastPollConfig {
+            question: "Q?".into(),
+            options: vec!["Alpha".into(), "alpha".into()],
+            ..Default::default()
+        })
+        .is_err()
+    );
+    assert!(
+        validate_poll_config(&BroadcastPollConfig {
+            question: "Quiz?".into(),
+            options: vec!["A".into(), "B".into()],
+            multiple_choice: true,
+            quiz: true,
+            correct_option: Some(0),
+            ..Default::default()
+        })
+        .is_err()
+    );
+    assert!(
+        validate_poll_config(&BroadcastPollConfig {
+            question: "Quiz?".into(),
+            options: vec!["A".into(), "B".into()],
+            quiz: true,
+            correct_option: Some(5),
+            ..Default::default()
+        })
+        .is_err()
+    );
+
+    // 2. Valid quiz config builds InputMedia::Poll cleanly and honors force_anonymous for channels
+    let valid_quiz = BroadcastPollConfig {
+        question: "Which DB engines does TG-Hub support?".into(),
+        options: vec!["SQLite & MySQL".into(), "Only CSV".into()],
+        public_voters: true,
+        multiple_choice: false,
+        quiz: true,
+        correct_option: Some(0),
+        solution: "Both SQLite WAL and MySQL/MariaDB are natively supported.".into(),
+    };
+    validate_poll_config(&valid_quiz).expect("valid quiz");
+
+    let media = build_input_media_poll(
+        &valid_quiz,
+        &valid_quiz.question,
+        &valid_quiz.options,
+        true,
+    );
+    let tl::enums::InputMedia::Poll(imp) = media else {
+        panic!("expected InputMedia::Poll");
+    };
+    assert_eq!(imp.correct_answers, Some(vec![0]));
+    assert!(imp.solution.as_deref().unwrap().contains("MySQL"));
+    let tl::enums::Poll::Poll(p) = imp.poll;
+    assert!(!p.public_voters, "channel force_anonymous must override public_voters");
+    assert!(p.quiz);
+    assert_eq!(p.answers.len(), 2);
+}
+
+#[tokio::test]
+async fn test_round275_poll_blocked_in_direct_and_followup_allowed_in_broadcast() {
+    use crate::api::direct::{CreateDirectReq, create_task as create_direct_task};
+    use crate::api::system::templates_schedules::validate_schedule_payload;
+    use crate::auth::AuthPrincipal;
+    use crate::models::{BroadcastContent, BroadcastPollConfig, BroadcastTarget};
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use axum::extract::{Extension, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::Json;
+    use std::sync::Arc;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "tg_r275_poll_scope_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let mut cfg = crate::config::AppConfig::load().unwrap();
+    cfg.data_dir = tmp.clone();
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = crate::api::AppState {
+        config: cfg.clone(),
+        storage,
+        tasks,
+        phone_logins: Arc::new(crate::telegram::account_ops::PhoneLoginManager::new()),
+        login_limiter: Arc::new(crate::auth::LoginRateLimiter::new()),
+        token_version: Arc::new(std::sync::atomic::AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        api_key_id: None,
+        allowed_tags: vec![],
+        is_primary_admin: true,
+        token_version: 1,
+    };
+
+    let poll_content = BroadcastContent {
+        kind: "poll".into(),
+        text: String::new(),
+        image_path: None,
+        image_paths: vec![],
+        file_path: None,
+        file_name: String::new(),
+        link: String::new(),
+        parse_mode: "plain".into(),
+        drop_author: false,
+        no_webpage: false,
+        silent: false,
+        send_as_album: false,
+        spoiler: false,
+        poll: Some(BroadcastPollConfig {
+            question: "Best day?".into(),
+            options: vec!["Mon".into(), "Fri".into()],
+            ..Default::default()
+        }),
+    };
+
+    // 1. Direct messaging rejects kind == "poll"
+    let err_dm = create_direct_task(
+        State(state),
+        Extension(admin),
+        Json(CreateDirectReq {
+            mode: "list".into(),
+            name: String::new(),
+            reader_account_id: "a1".into(),
+            sender_account_id: "a1".into(),
+            sender_account_ids: vec!["a1".into()],
+            daily_limit_per_account: 0,
+            group_id: 0,
+            group_title: String::new(),
+            extra_groups: vec![],
+            custom_targets: vec!["@user1".into()],
+            content: poll_content.clone(),
+            interval: Some(15),
+            interval_max: None,
+            history_scope: None,
+            keywords: vec![],
+            exclude_keywords: vec![],
+            match_mode: "contains".into(),
+            consent_confirmed: true,
+            use_dedup_ledger: true,
+            active_start: None,
+            active_end: None,
+            alt_texts: vec![],
+            save_to_lead_pool: false,
+            lead_tag: String::new(),
+            capture_only: false,
+            simulate_typing: false,
+            followup_mode: false,
+            followup_step_texts: vec![],
+            standby_tag: String::new(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_dm.into_response().status(), StatusCode::BAD_REQUEST);
+
+    // 2. Schedule payload validator rejects poll on lead_followup, accepts poll on broadcast
+    let followup_pl = serde_json::json!({
+        "sender_account_ids": ["a1"],
+        "silent_hours": 24,
+        "max_followups": 3,
+        "max_leads_per_run": 20,
+        "content": poll_content,
+    });
+    assert!(validate_schedule_payload(&cfg.uploads_dir(), "lead_followup", &followup_pl).is_err());
+
+    let broadcast_pl = serde_json::json!({
+        "targets": [BroadcastTarget {
+            account_id: "a1".into(),
+            account_label: "A1".into(),
+            group_id: -1001,
+            group_title: "G1".into(),
+            group_type: "超级群".into(),
+            access_hash: Some(1),
+            peer_kind: "channel".into(),
+            topic_id: None,
+        }],
+        "content": poll_content,
+        "interval": 10,
+        "rounds": 1,
+        "round_interval": 60,
+        "concurrency": 1,
+    });
+    assert!(validate_schedule_payload(&cfg.uploads_dir(), "broadcast", &broadcast_pl).is_ok());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round276_inbox_send_poll_guards_rbac_and_openapi_wave5_parity() {
+    use crate::api::history::{SendPollMsgReq, send_poll_message_handler};
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::{AuthPrincipal, role_allows_route};
+    use crate::models::BroadcastPollConfig;
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use axum::extract::{Extension, Path, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::Json;
+    use std::sync::Arc;
+
+    // 1. RBAC allows support/operator/admin for /messages/send-poll
+    assert!(role_allows_route("support", "POST", "/api/accounts/a1/messages/send-poll"));
+    assert!(role_allows_route("operator", "POST", "/api/accounts/a1/messages/send-poll"));
+
+    let tmp = std::env::temp_dir().join(format!(
+        "tg_r276_inbox_poll_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let mut cfg = crate::config::AppConfig::load().unwrap();
+    cfg.data_dir = tmp.clone();
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = crate::api::AppState {
+        config: cfg,
+        storage,
+        tasks,
+        phone_logins: Arc::new(crate::telegram::account_ops::PhoneLoginManager::new()),
+        login_limiter: Arc::new(crate::auth::LoginRateLimiter::new()),
+        token_version: Arc::new(std::sync::atomic::AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let support = AuthPrincipal {
+        username: "sup".into(),
+        role: "support".into(),
+        api_key_id: None,
+        allowed_tags: vec![],
+        is_primary_admin: false,
+        token_version: 1,
+    };
+
+    // Private user dialog_id > 0 -> 400 Bad Request
+    let err_priv = send_poll_message_handler(
+        State(state.clone()),
+        Extension(support.clone()),
+        Path("acc1".to_string()),
+        Json(SendPollMsgReq {
+            dialog_id: 123456,
+            access_hash: None,
+            poll: BroadcastPollConfig {
+                question: "Vote?".into(),
+                options: vec!["Yes".into(), "No".into()],
+                ..Default::default()
+            },
+            is_broadcast: false,
+            silent: false,
+            schedule_date: None,
+            dialog_title: "User".into(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_priv.into_response().status(), StatusCode::BAD_REQUEST);
+
+    // Group dialog_id < 0 with valid poll -> reaches account lookup (404 Not Found)
+    let err_missing = send_poll_message_handler(
+        State(state),
+        Extension(support),
+        Path("no_such_acc".to_string()),
+        Json(SendPollMsgReq {
+            dialog_id: -100123456,
+            access_hash: None,
+            poll: BroadcastPollConfig {
+                question: "Vote?".into(),
+                options: vec!["Yes".into(), "No".into()],
+                ..Default::default()
+            },
+            is_broadcast: false,
+            silent: false,
+            schedule_date: None,
+            dialog_title: "Group".into(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_missing.into_response().status(), StatusCode::NOT_FOUND);
+
+    // 2. OpenAPI 3.0.3 documents /accounts/{id}/messages/send-poll
+    let spec = build_openapi_spec();
+    let paths = spec["paths"].as_object().unwrap();
+    assert!(paths.contains_key("/accounts/{id}/messages/send-poll"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round277_create_group_validation_tl_extract_and_rbac() {
+    use crate::api::groups::validate_create_group_params;
+    use crate::auth::role_allows_route;
+    use crate::telegram::group_ops::extract_created_topic_id_from_updates;
+    use grammers_tl_types as tl;
+
+    // 1. RBAC blocks support from creating groups or forum topics, allows admin & operator
+    assert!(!role_allows_route("support", "POST", "/api/accounts/a1/groups/create"));
+    assert!(role_allows_route("operator", "POST", "/api/accounts/a1/groups/create"));
+    assert!(!role_allows_route("support", "POST", "/api/accounts/a1/groups/-1001/topics"));
+    assert!(role_allows_route("operator", "POST", "/api/accounts/a1/groups/-1001/topics"));
+
+    // 2. Parameter validation
+    assert!(validate_create_group_params("invalid", "My Group", "", "").is_err());
+    assert!(validate_create_group_params("supergroup", "   ", "", "").is_err());
+    assert!(validate_create_group_params("channel", &"T".repeat(129), "", "").is_err());
+    assert!(validate_create_group_params("forum", "Forum", &"A".repeat(256), "").is_err());
+    assert!(validate_create_group_params("channel", "Chan", "", "ab").is_err()); // username < 5 chars
+    assert!(validate_create_group_params("channel", "Chan", "", "bad__name").is_err());
+
+    let (kind, title, about, uname) =
+        validate_create_group_params("FORUM", "  VIP 话题社区  ", "  官方交流  ", "@vip_forum_01")
+            .expect("valid forum params");
+    assert_eq!(kind, "forum");
+    assert_eq!(title, "VIP 话题社区");
+    assert_eq!(about, "官方交流");
+    assert_eq!(uname.as_deref(), Some("vip_forum_01"));
+
+    // 3. Topic ID extraction from Updates::Updates(Update::MessageId)
+    let upd = tl::enums::Updates::Updates(tl::types::Updates {
+        updates: vec![tl::enums::Update::MessageId(tl::types::UpdateMessageId {
+            id: 77,
+            random_id: 1,
+        })],
+        users: vec![],
+        chats: vec![],
+        date: 1_700_000_000,
+        seq: 1,
+    });
+    assert_eq!(extract_created_topic_id_from_updates(&upd), Some(77));
+}
+
+#[tokio::test]
+async fn test_round278_create_group_and_topic_handler_guards_and_openapi_wave6_parity() {
+    use crate::api::groups::{
+        CreateForumTopicReq, CreateGroupReq, create_forum_topic_handler, create_group_handler,
+    };
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::AuthPrincipal;
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use axum::extract::{Extension, Path, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::Json;
+    use std::sync::Arc;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "tg_r278_create_grp_topic_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let mut cfg = crate::config::AppConfig::load().unwrap();
+    cfg.data_dir = tmp.clone();
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = crate::api::AppState {
+        config: cfg,
+        storage,
+        tasks,
+        phone_logins: Arc::new(crate::telegram::account_ops::PhoneLoginManager::new()),
+        login_limiter: Arc::new(crate::auth::LoginRateLimiter::new()),
+        token_version: Arc::new(std::sync::atomic::AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let op = AuthPrincipal {
+        username: "op".into(),
+        role: "operator".into(),
+        api_key_id: None,
+        allowed_tags: vec![],
+        is_primary_admin: false,
+        token_version: 1,
+    };
+
+    // Missing account -> 404
+    let err1 = create_group_handler(
+        State(state.clone()),
+        Extension(op.clone()),
+        Path("missing_acc".to_string()),
+        Json(CreateGroupReq {
+            kind: "forum".into(),
+            title: "Test Forum".into(),
+            about: String::new(),
+            username: String::new(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err1.into_response().status(), StatusCode::NOT_FOUND);
+
+    // Blank topic title -> 400
+    let err2 = create_forum_topic_handler(
+        State(state),
+        Extension(op),
+        Path(("a1".to_string(), -100123)),
+        Json(CreateForumTopicReq {
+            access_hash: None,
+            title: "   ".into(),
+            icon_color: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err2.into_response().status(), StatusCode::BAD_REQUEST);
+
+    // OpenAPI 3.0.3 documents both Wave 6 routes
+    let spec = build_openapi_spec();
+    let paths = spec["paths"].as_object().unwrap();
+    assert!(paths.contains_key("/accounts/{id}/groups/create"));
+    assert!(paths["/accounts/{id}/groups/{group_id}/topics"]["post"].is_object());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round279_ai_kb_extractor_parser_and_endpoint_guards() {
+    use crate::api::system::kb_apikeys::{AiExtractKbReq, ai_extract_kb};
+    use crate::auth::{AuthPrincipal, role_allows_route};
+    use crate::notify::parse_ai_kb_extract_response;
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use axum::extract::{Extension, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::Json;
+    use std::sync::Arc;
+
+    // 1. Parser handles <think>, markdown JSON fence, title dedup, string/array keywords, and fallback category
+    let raw = "<think>analyzing doc</think>\n```json\n[\n\
+        {\"title\":\"套餐价格\",\"category\":\"\",\"keywords\":[\"价格\",\"报价\",\"价格\"],\"content\":\"基础版 29U/月。\"},\n\
+        {\"question\":\"套餐价格\",\"answer\":\"重复标题应忽略\"},\n\
+        {\"question\":\"退款政策\",\"category\":\"售后\",\"keywords\":\"退款, 售后，保障\",\"answer\":\"开通前支持全额退款。\"}\n\
+    ]\n```";
+    let items = parse_ai_kb_extract_response(raw, "默认产品", 10);
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].title, "套餐价格");
+    assert_eq!(items[0].category, "默认产品");
+    assert_eq!(items[0].keywords, vec!["价格".to_string(), "报价".to_string()]);
+    assert_eq!(items[1].title, "退款政策");
+    assert_eq!(items[1].category, "售后");
+    assert_eq!(
+        items[1].keywords,
+        vec!["退款".to_string(), "售后".to_string(), "保障".to_string()]
+    );
+
+    // 2. RBAC blocks support from /api/kb/ai-extract
+    assert!(!role_allows_route("support", "POST", "/api/kb/ai-extract"));
+    assert!(role_allows_route("operator", "POST", "/api/kb/ai-extract"));
+
+    let tmp = std::env::temp_dir().join(format!(
+        "tg_r279_kb_ai_extract_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let mut cfg = crate::config::AppConfig::load().unwrap();
+    cfg.data_dir = tmp.clone();
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = crate::api::AppState {
+        config: cfg,
+        storage,
+        tasks,
+        phone_logins: Arc::new(crate::telegram::account_ops::PhoneLoginManager::new()),
+        login_limiter: Arc::new(crate::auth::LoginRateLimiter::new()),
+        token_version: Arc::new(std::sync::atomic::AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let scoped_op = AuthPrincipal {
+        username: "scoped".into(),
+        role: "operator".into(),
+        api_key_id: None,
+        allowed_tags: vec!["teamA".into()],
+        is_primary_admin: false,
+        token_version: 1,
+    };
+    // Scoped operator denied mutating global KB -> 403
+    let err_scoped = ai_extract_kb(
+        State(state.clone()),
+        Extension(scoped_op),
+        Json(AiExtractKbReq {
+            raw_text: "这是一段足够长的产品介绍文档，包含价格和售后服务政策。".into(),
+            default_category: String::new(),
+            max_count: Some(5),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_scoped.into_response().status(), StatusCode::FORBIDDEN);
+
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        api_key_id: None,
+        allowed_tags: vec![],
+        is_primary_admin: true,
+        token_version: 1,
+    };
+    // Too short raw_text -> 400
+    let err_short = ai_extract_kb(
+        State(state),
+        Extension(admin),
+        Json(AiExtractKbReq {
+            raw_text: "太短".into(),
+            default_category: String::new(),
+            max_count: Some(5),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_short.into_response().status(), StatusCode::BAD_REQUEST);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round280_group_info_and_topic_edit_validation_and_openapi_wave7_parity() {
+    use crate::api::groups::validate_edit_group_info_params;
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::role_allows_route;
+
+    // 1. Slowmode only accepts official Telegram values
+    assert!(validate_edit_group_info_params(None, None, None).is_err());
+    assert!(validate_edit_group_info_params(Some("  "), None, None).is_err());
+    assert!(validate_edit_group_info_params(None, None, Some(15)).is_err());
+    assert!(validate_edit_group_info_params(None, Some(&"a".repeat(256)), None).is_err());
+    let (t, a, s) =
+        validate_edit_group_info_params(Some("  新群名  "), Some("  新简介  "), Some(60))
+            .expect("valid edit group info");
+    assert_eq!(t.as_deref(), Some("新群名"));
+    assert_eq!(a.as_deref(), Some("新简介"));
+    assert_eq!(s, Some(60));
+
+    // 2. RBAC blocks support from mutating group info or forum topics
+    assert!(!role_allows_route("support", "PATCH", "/api/accounts/a1/groups/-1001/info"));
+    assert!(role_allows_route("operator", "PATCH", "/api/accounts/a1/groups/-1001/info"));
+    assert!(!role_allows_route("support", "PATCH", "/api/accounts/a1/groups/-1001/topics/5"));
+    assert!(role_allows_route("operator", "PATCH", "/api/accounts/a1/groups/-1001/topics/5"));
+
+    // 3. OpenAPI 3.0.3 documents all Wave 7 routes
+    let spec = build_openapi_spec();
+    let paths = spec["paths"].as_object().unwrap();
+    assert!(paths.contains_key("/kb/ai-extract"));
+    assert!(paths.contains_key("/accounts/{id}/groups/{group_id}/info"));
+    assert!(paths.contains_key("/accounts/{id}/groups/{group_id}/topics/{topic_id}"));
+}
+
+#[test]
+fn test_round281_group_invite_attribution_revoke_join_requests_and_openapi_wave8_parity() {
+    use crate::api::groups::validate_invite_link_arg;
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::role_allows_route;
+    use crate::telegram::group_ops::extract_exported_invites_from_tl;
+    use grammers_tl_types as tl;
+
+    // 1. Invite link validation
+    assert!(validate_invite_link_arg("").is_err());
+    assert!(validate_invite_link_arg("https://evil.example.com/abc").is_err());
+    assert_eq!(
+        validate_invite_link_arg("  https://t.me/+AbCdEf123  ").unwrap(),
+        "https://t.me/+AbCdEf123"
+    );
+
+    // 2. TL invite attribution extraction (usage & requested counts)
+    let resp = tl::enums::messages::ExportedChatInvites::Invites(
+        tl::types::messages::ExportedChatInvites {
+            count: 1,
+            invites: vec![tl::enums::ExportedChatInvite::ChatInviteExported(
+                tl::types::ChatInviteExported {
+                    revoked: false,
+                    permanent: false,
+                    request_needed: true,
+                    link: "https://t.me/+PromoLink".into(),
+                    admin_id: 1001,
+                    date: 1_700_000_000,
+                    start_date: None,
+                    expire_date: Some(1_700_086_400),
+                    usage_limit: None,
+                    usage: Some(42),
+                    requested: Some(7),
+                    subscription_expired: None,
+                    title: Some("TikTok 投放".into()),
+                    subscription_pricing: None,
+                },
+            )],
+            users: vec![],
+        },
+    );
+    let parsed = extract_exported_invites_from_tl(resp);
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].title, "TikTok 投放");
+    assert_eq!(parsed[0].usage, 42);
+    assert_eq!(parsed[0].requested, 7);
+    assert!(parsed[0].request_needed);
+
+    // 3. RBAC blocks support from listing/revoking invites or resolving join requests
+    assert!(!role_allows_route("support", "GET", "/api/accounts/a1/groups/-1001/invite-links"));
+    assert!(role_allows_route("operator", "GET", "/api/accounts/a1/groups/-1001/invite-links"));
+    assert!(!role_allows_route("support", "POST", "/api/accounts/a1/groups/-1001/invite-link/revoke"));
+    assert!(role_allows_route("operator", "POST", "/api/accounts/a1/groups/-1001/invite-link/revoke"));
+    assert!(!role_allows_route("support", "POST", "/api/accounts/a1/groups/-1001/join-requests/resolve"));
+    assert!(role_allows_route("operator", "POST", "/api/accounts/a1/groups/-1001/join-requests/resolve"));
+
+    // 4. OpenAPI 3.0.3 documents all Wave 8 routes
+    let spec = build_openapi_spec();
+    let paths = spec["paths"].as_object().unwrap();
+    assert!(paths.contains_key("/accounts/{id}/groups/{group_id}/invite-links"));
+    assert!(paths.contains_key("/accounts/{id}/groups/{group_id}/invite-link/revoke"));
+    assert!(paths.contains_key("/accounts/{id}/groups/{group_id}/join-requests/resolve"));
+}
+
+#[test]
+fn test_round282_global_group_search_moderation_and_openapi_wave9_parity() {
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::role_allows_route;
+    use crate::telegram::group_ops::{
+        build_moderation_banned_rights, extract_public_groups_from_contacts_found,
+    };
+    use grammers_tl_types as tl;
+
+    // 1. Moderation rights builder validates actions & durations
+    assert!(build_moderation_banned_rights("invalid", 1_700_000_000).is_err());
+    let tl::enums::ChatBannedRights::Rights(ban_r) =
+        build_moderation_banned_rights("ban", 1_700_000_000).unwrap();
+    assert!(ban_r.view_messages && ban_r.send_messages);
+    let tl::enums::ChatBannedRights::Rights(mute_r) =
+        build_moderation_banned_rights("mute_24h", 1_700_000_000).unwrap();
+    assert!(!mute_r.view_messages && mute_r.send_messages);
+    assert_eq!(mute_r.until_date, 1_700_086_400);
+    let tl::enums::ChatBannedRights::Rights(unban_r) =
+        build_moderation_banned_rights("unban", 1_700_000_000).unwrap();
+    assert!(!unban_r.view_messages && !unban_r.send_messages);
+
+    // 2. Empty contacts.Found extraction returns empty cleanly
+    let empty = tl::enums::contacts::Found::Found(tl::types::contacts::Found {
+        my_results: vec![],
+        results: vec![],
+        chats: vec![],
+        users: vec![],
+    });
+    assert!(extract_public_groups_from_contacts_found(empty).is_empty());
+
+    // 3. RBAC blocks support from global group discovery & supergroup moderation
+    assert!(!role_allows_route("support", "GET", "/api/accounts/a1/groups/search"));
+    assert!(role_allows_route("operator", "GET", "/api/accounts/a1/groups/search"));
+    assert!(!role_allows_route("support", "POST", "/api/accounts/a1/groups/-1001/moderate"));
+    assert!(role_allows_route("operator", "POST", "/api/accounts/a1/groups/-1001/moderate"));
+
+    // 4. OpenAPI 3.0.3 documents both Wave 9 routes
+    let spec = build_openapi_spec();
+    let paths = spec["paths"].as_object().unwrap();
+    assert!(paths.contains_key("/accounts/{id}/groups/search"));
+    assert!(paths.contains_key("/accounts/{id}/groups/{group_id}/moderate"));
+}
+
+#[test]
+fn test_round283_group_full_telemetry_blocked_peers_and_openapi_wave10_parity() {
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::role_allows_route;
+    use crate::telegram::account_ops::extract_blocked_peers_from_tl;
+    use crate::telegram::group_ops::extract_group_full_telemetry;
+    use grammers_tl_types as tl;
+
+    // 1. Group full telemetry extraction (basic ChatFull with exported invite & pending requests)
+    let chat_full = tl::enums::messages::ChatFull::Full(tl::types::messages::ChatFull {
+        full_chat: tl::enums::ChatFull::Full(tl::types::ChatFull {
+            can_set_username: false,
+            has_scheduled: false,
+            translations_disabled: false,
+            has_welcome_messages: false,
+            id: 12345,
+            about: "Official Web3 Hub".into(),
+            participants: tl::enums::ChatParticipants::Participants(tl::types::ChatParticipants {
+                chat_id: 12345,
+                participants: vec![],
+                version: 1,
+            }),
+            chat_photo: None,
+            notify_settings: tl::enums::PeerNotifySettings::Settings(
+                tl::types::PeerNotifySettings {
+                    show_previews: None,
+                    silent: None,
+                    mute_until: None,
+                    ios_sound: None,
+                    android_sound: None,
+                    other_sound: None,
+                    stories_muted: None,
+                    stories_hide_sender: None,
+                    stories_ios_sound: None,
+                    stories_android_sound: None,
+                    stories_other_sound: None,
+                },
+            ),
+            exported_invite: Some(tl::enums::ExportedChatInvite::ChatInviteExported(
+                tl::types::ChatInviteExported {
+                    revoked: false,
+                    permanent: true,
+                    request_needed: false,
+                    link: "https://t.me/+testfull".into(),
+                    admin_id: 1,
+                    date: 1_700_000_000,
+                    start_date: None,
+                    expire_date: None,
+                    usage_limit: None,
+                    usage: Some(9),
+                    requested: None,
+                    subscription_expired: None,
+                    title: None,
+                    subscription_pricing: None,
+                },
+            )),
+            bot_info: None,
+            pinned_msg_id: None,
+            folder_id: None,
+            call: None,
+            ttl_period: None,
+            groupcall_default_join_as: None,
+            theme_emoticon: None,
+            requests_pending: Some(5),
+            recent_requesters: None,
+            available_reactions: None,
+            reactions_limit: None,
+        }),
+        chats: vec![],
+        users: vec![],
+    });
+    let tel = extract_group_full_telemetry(chat_full);
+    assert_eq!(tel.about, "Official Web3 Hub");
+    assert_eq!(tel.participants_count, Some(0));
+    assert_eq!(tel.requests_pending, Some(5));
+    assert_eq!(tel.exported_invite_link.as_deref(), Some("https://t.me/+testfull"));
+
+    // 2. Native blocked peers extraction from contacts.Blocked
+    let blocked = tl::enums::contacts::Blocked::Blocked(tl::types::contacts::Blocked {
+        blocked: vec![
+            tl::enums::PeerBlocked::Blocked(tl::types::PeerBlocked {
+                peer_id: tl::enums::Peer::User(tl::types::PeerUser { user_id: 888999 }),
+                date: 1_700_000_123,
+            }),
+            tl::enums::PeerBlocked::Blocked(tl::types::PeerBlocked {
+                peer_id: tl::enums::Peer::Chat(tl::types::PeerChat { chat_id: 777 }),
+                date: 1_700_000_456,
+            }),
+        ],
+        chats: vec![],
+        users: vec![],
+    });
+    let (total, items) = extract_blocked_peers_from_tl(blocked);
+    assert_eq!(total, 2);
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].peer_id, 888999);
+    assert_eq!(items[0].peer_kind, "user");
+    assert_eq!(items[1].peer_id, -777);
+    assert_eq!(items[1].peer_kind, "chat");
+
+    // 3. RBAC blocks support from account native blocklist & full group telemetry
+    assert!(!role_allows_route("support", "GET", "/api/accounts/a1/blocked"));
+    assert!(role_allows_route("operator", "GET", "/api/accounts/a1/blocked"));
+    assert!(!role_allows_route("support", "POST", "/api/accounts/a1/blocked/unblock"));
+    assert!(role_allows_route("operator", "POST", "/api/accounts/a1/blocked/unblock"));
+    assert!(!role_allows_route("support", "GET", "/api/accounts/a1/groups/-1001/full-info"));
+    assert!(role_allows_route("operator", "GET", "/api/accounts/a1/groups/-1001/full-info"));
+
+    // 4. OpenAPI 3.0.3 documents all Wave 10 routes
+    let spec = build_openapi_spec();
+    let paths = spec["paths"].as_object().unwrap();
+    assert!(paths.contains_key("/accounts/{id}/blocked"));
+    assert!(paths.contains_key("/accounts/{id}/blocked/unblock"));
+    assert!(paths.contains_key("/accounts/{id}/groups/{group_id}/full-info"));
+}
+
+#[test]
+fn test_round284_supergroup_members_privacy_contacts_and_openapi_wave11_parity() {
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::role_allows_route;
+    use crate::telegram::account_ops::{
+        build_input_privacy_rules, classify_privacy_rules, extract_account_contacts_from_tl,
+    };
+    use crate::telegram::group_ops::extract_supergroup_members_from_tl;
+    use grammers_tl_types as tl;
+
+    // 1. Privacy classification & input builder
+    assert_eq!(
+        classify_privacy_rules(&[tl::enums::PrivacyRule::PrivacyValueAllowAll]),
+        "all"
+    );
+    assert_eq!(
+        classify_privacy_rules(&[tl::enums::PrivacyRule::PrivacyValueAllowContacts]),
+        "contacts"
+    );
+    assert_eq!(
+        classify_privacy_rules(&[tl::enums::PrivacyRule::PrivacyValueDisallowAll]),
+        "nobody"
+    );
+    assert_eq!(classify_privacy_rules(&[]), "custom");
+    assert!(build_input_privacy_rules("all").is_ok());
+    assert!(build_input_privacy_rules("contacts").is_ok());
+    assert!(build_input_privacy_rules("nobody").is_ok());
+    assert!(build_input_privacy_rules("invalid").is_err());
+
+    // 2. Supergroup members extraction (Creator + Banned/Muted)
+    let resp = tl::enums::channels::ChannelParticipants::Participants(
+        tl::types::channels::ChannelParticipants {
+            count: 2,
+            participants: vec![
+                tl::enums::ChannelParticipant::Creator(tl::types::ChannelParticipantCreator {
+                    user_id: 1001,
+                    admin_rights: tl::enums::ChatAdminRights::Rights(tl::types::ChatAdminRights {
+                        change_info: true,
+                        post_messages: true,
+                        edit_messages: true,
+                        delete_messages: true,
+                        ban_users: true,
+                        invite_users: true,
+                        pin_messages: true,
+                        add_admins: true,
+                        anonymous: false,
+                        manage_call: true,
+                        other: true,
+                        manage_topics: true,
+                        post_stories: true,
+                        edit_stories: true,
+                        delete_stories: true,
+                        manage_direct_messages: true,
+                        manage_ranks: true,
+                        manage_linked_peers: true,
+                        manage_welcome_messages: true,
+                    }),
+                    rank: Some("Owner".into()),
+                }),
+                tl::enums::ChannelParticipant::Banned(tl::types::ChannelParticipantBanned {
+                    left: false,
+                    peer: tl::enums::Peer::User(tl::types::PeerUser { user_id: 2002 }),
+                    kicked_by: 1001,
+                    date: 1_700_000_000,
+                    banned_rights: tl::enums::ChatBannedRights::Rights(
+                        tl::types::ChatBannedRights {
+                            view_messages: false,
+                            send_messages: true,
+                            send_media: true,
+                            send_stickers: true,
+                            send_gifs: true,
+                            send_games: true,
+                            send_inline: true,
+                            embed_links: true,
+                            send_polls: true,
+                            change_info: true,
+                            invite_users: true,
+                            pin_messages: true,
+                            manage_topics: true,
+                            send_photos: true,
+                            send_videos: true,
+                            send_roundvideos: true,
+                            send_audios: true,
+                            send_voices: true,
+                            send_docs: true,
+                            send_plain: true,
+                            edit_rank: true,
+                            send_reactions: true,
+                            manage_linked_peers: true,
+                            until_date: 0,
+                        },
+                    ),
+                    rank: None,
+                }),
+            ],
+            chats: vec![],
+            users: vec![],
+        },
+    );
+    let (total, rows) = extract_supergroup_members_from_tl(resp);
+    assert_eq!(total, 2);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].role, "creator");
+    assert_eq!(rows[0].rank, "Owner");
+    assert_eq!(rows[1].role, "banned");
+    assert_eq!(rows[1].until_label, "永久");
+
+    // 3. Contacts extraction handles NotModified cleanly
+    assert!(
+        extract_account_contacts_from_tl(tl::enums::contacts::Contacts::NotModified, 1_700_000_000)
+            .is_empty()
+    );
+
+    // 4. RBAC: privacy is admin-only; contacts & group members allow operator/admin and deny support
+    assert!(role_allows_route("admin", "GET", "/api/accounts/a1/privacy"));
+    assert!(role_allows_route("admin", "PATCH", "/api/accounts/a1/privacy"));
+    assert!(!role_allows_route("operator", "GET", "/api/accounts/a1/privacy"));
+    assert!(!role_allows_route("support", "GET", "/api/accounts/a1/privacy"));
+    assert!(!role_allows_route("support", "GET", "/api/accounts/a1/contacts"));
+    assert!(role_allows_route("operator", "GET", "/api/accounts/a1/contacts"));
+    assert!(!role_allows_route("support", "GET", "/api/accounts/a1/groups/-1001/members"));
+    assert!(role_allows_route("operator", "GET", "/api/accounts/a1/groups/-1001/members"));
+
+    // 5. OpenAPI 3.0.3 documents all Wave 11 routes
+    let spec = build_openapi_spec();
+    let paths = spec["paths"].as_object().unwrap();
+    assert!(paths.contains_key("/accounts/{id}/privacy"));
+    assert!(paths.contains_key("/accounts/{id}/contacts"));
+    assert!(paths.contains_key("/accounts/{id}/groups/{group_id}/members"));
+}
+
+#[test]
+fn test_round285_group_permissions_contact_ops_and_openapi_wave12_parity() {
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::role_allows_route;
+    use crate::telegram::group_ops::build_group_default_permissions;
+    use grammers_tl_types as tl;
+
+    // 1. Group default permissions presets
+    let (lock_rights, lock_lbl) = build_group_default_permissions("lockdown").unwrap();
+    assert!(lock_lbl.contains("全群禁言"));
+    let tl::enums::ChatBannedRights::Rights(lr) = lock_rights;
+    assert!(lr.send_messages && lr.send_plain && lr.send_media && lr.invite_users);
+
+    let (txt_rights, _) = build_group_default_permissions("text_only").unwrap();
+    let tl::enums::ChatBannedRights::Rights(tr) = txt_rights;
+    assert!(!tr.send_messages && !tr.send_plain && tr.send_media && tr.embed_links);
+
+    let (open_rights, _) = build_group_default_permissions("open").unwrap();
+    let tl::enums::ChatBannedRights::Rights(or) = open_rights;
+    assert!(!or.send_messages && !or.send_plain && !or.send_media && or.pin_messages);
+
+    assert!(build_group_default_permissions("invalid").is_err());
+
+    // 2. RBAC blocks support from group permissions & contact mutation endpoints
+    assert!(!role_allows_route("support", "POST", "/api/accounts/a1/groups/-1001/permissions"));
+    assert!(role_allows_route("operator", "POST", "/api/accounts/a1/groups/-1001/permissions"));
+    assert!(!role_allows_route("support", "POST", "/api/accounts/a1/contacts/add"));
+    assert!(role_allows_route("operator", "POST", "/api/accounts/a1/contacts/add"));
+    assert!(!role_allows_route("support", "POST", "/api/accounts/a1/contacts/delete"));
+    assert!(role_allows_route("operator", "POST", "/api/accounts/a1/contacts/delete"));
+
+    // 3. OpenAPI 3.0.3 documents all Wave 12 routes
+    let spec = build_openapi_spec();
+    let paths = spec["paths"].as_object().unwrap();
+    assert!(paths.contains_key("/accounts/{id}/groups/{group_id}/permissions"));
+    assert!(paths.contains_key("/accounts/{id}/contacts/add"));
+    assert!(paths.contains_key("/accounts/{id}/contacts/delete"));
+}
+
+#[test]
+fn test_round286_group_admin_promotion_live_profile_and_openapi_wave13_parity() {
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::role_allows_route;
+    use crate::telegram::group_ops::build_admin_rights_preset;
+    use grammers_tl_types as tl;
+
+    // 1. Admin role presets
+    let (poster, _) = build_admin_rights_preset("poster").unwrap();
+    let tl::enums::ChatAdminRights::Rights(pr) = poster;
+    assert!(pr.post_messages && pr.edit_messages && !pr.ban_users && !pr.add_admins);
+
+    let (mod_r, _) = build_admin_rights_preset("moderator").unwrap();
+    let tl::enums::ChatAdminRights::Rights(mr) = mod_r;
+    assert!(mr.ban_users && mr.delete_messages && !mr.add_admins);
+
+    let (full, _) = build_admin_rights_preset("full").unwrap();
+    let tl::enums::ChatAdminRights::Rights(fr) = full;
+    assert!(fr.change_info && fr.ban_users && fr.post_messages && !fr.add_admins);
+
+    let (demote, _) = build_admin_rights_preset("demote").unwrap();
+    let tl::enums::ChatAdminRights::Rights(dr) = demote;
+    assert!(!dr.post_messages && !dr.ban_users && !dr.delete_messages && !dr.other);
+
+    assert!(build_admin_rights_preset("superroot").is_err());
+
+    // 2. RBAC blocks support from admin promotion & live profile endpoint
+    assert!(!role_allows_route("support", "POST", "/api/accounts/a1/groups/-1001/admins"));
+    assert!(role_allows_route("operator", "POST", "/api/accounts/a1/groups/-1001/admins"));
+    assert!(!role_allows_route("support", "GET", "/api/accounts/a1/profile/live"));
+    assert!(role_allows_route("operator", "GET", "/api/accounts/a1/profile/live"));
+
+    // 3. OpenAPI 3.0.3 documents both Wave 13 routes
+    let spec = build_openapi_spec();
+    let paths = spec["paths"].as_object().unwrap();
+    assert!(paths.contains_key("/accounts/{id}/groups/{group_id}/admins"));
+    assert!(paths.contains_key("/accounts/{id}/profile/live"));
+}
+
+#[test]
+fn test_round287_dialog_folders_extraction_rbac_and_openapi_wave14_parity() {
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::role_allows_route;
+    use crate::telegram::history_ops::extract_dialog_folders_from_tl;
+    use grammers_tl_types as tl;
+
+    // 1. Native DialogFilter + DialogFilterChatlist + Default extraction
+    let resp = tl::enums::messages::DialogFilters::Filters(tl::types::messages::DialogFilters {
+        tags_enabled: true,
+        filters: vec![
+            tl::enums::DialogFilter::Default,
+            tl::enums::DialogFilter::Filter(tl::types::DialogFilter {
+                contacts: true,
+                non_contacts: false,
+                groups: true,
+                broadcasts: false,
+                bots: false,
+                exclude_muted: false,
+                exclude_read: false,
+                exclude_archived: true,
+                title_noanimate: false,
+                id: 2,
+                title: tl::enums::TextWithEntities::Entities(tl::types::TextWithEntities {
+                    text: "VIP Clients".into(),
+                    entities: vec![],
+                }),
+                emoticon: Some("⭐".into()),
+                color: None,
+                pinned_peers: vec![tl::enums::InputPeer::User(tl::types::InputPeerUser {
+                    user_id: 555,
+                    access_hash: 1,
+                })],
+                include_peers: vec![tl::enums::InputPeer::Channel(tl::types::InputPeerChannel {
+                    channel_id: 999,
+                    access_hash: 2,
+                })],
+                exclude_peers: vec![tl::enums::InputPeer::Chat(tl::types::InputPeerChat {
+                    chat_id: 88,
+                })],
+            }),
+            tl::enums::DialogFilter::Chatlist(tl::types::DialogFilterChatlist {
+                has_my_invites: true,
+                title_noanimate: false,
+                id: 3,
+                title: tl::enums::TextWithEntities::Entities(tl::types::TextWithEntities {
+                    text: "Web3 Matrix".into(),
+                    entities: vec![],
+                }),
+                emoticon: None,
+                color: None,
+                pinned_peers: vec![],
+                include_peers: vec![tl::enums::InputPeer::Channel(tl::types::InputPeerChannel {
+                    channel_id: 1234,
+                    access_hash: 3,
+                })],
+            }),
+        ],
+    });
+    let folders = extract_dialog_folders_from_tl(resp);
+    assert_eq!(folders.len(), 2);
+    assert_eq!(folders[0].title, "VIP Clients");
+    assert_eq!(folders[0].emoticon, "⭐");
+    assert!(!folders[0].is_chatlist);
+    assert_eq!(folders[0].pinned_peer_ids, vec![555]);
+    assert_eq!(folders[0].include_peer_ids, vec![-1_000_000_000_999]);
+    assert_eq!(folders[0].exclude_peer_ids, vec![-88]);
+    assert!(folders[1].is_chatlist);
+    assert_eq!(folders[1].include_peer_ids, vec![-1_000_000_001_234]);
+
+    // 2. RBAC allows support, operator, and admin to read account dialog folders
+    assert!(role_allows_route("support", "GET", "/api/accounts/a1/dialogs/folders"));
+    assert!(role_allows_route("operator", "GET", "/api/accounts/a1/dialogs/folders"));
+    assert!(role_allows_route("admin", "GET", "/api/accounts/a1/dialogs/folders"));
+
+    // 3. OpenAPI 3.0.3 documents Wave 14 dialog folders route
+    let spec = build_openapi_spec();
+    let paths = spec["paths"].as_object().unwrap();
+    assert!(paths.contains_key("/accounts/{id}/dialogs/folders"));
+}
+
+#[test]
+fn test_round288_global_message_search_group_photo_and_openapi_wave15_parity() {
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::role_allows_route;
+    use crate::telegram::history_ops::extract_global_search_hits;
+    use grammers_tl_types as tl;
+
+    // 1. Global search extractor gracefully handles empty/NotModified responses
+    assert!(
+        extract_global_search_hits(tl::enums::messages::Messages::NotModified(
+            tl::types::messages::MessagesNotModified { count: 0 }
+        ))
+        .is_empty()
+    );
+    let empty_msgs = tl::enums::messages::Messages::Messages(tl::types::messages::Messages {
+        messages: vec![],
+        topics: vec![],
+        chats: vec![],
+        users: vec![],
+    });
+    assert!(extract_global_search_hits(empty_msgs).is_empty());
+
+    // 2. RBAC: support allowed global message search (/messages/*), blocked from group photo edit
+    assert!(role_allows_route("support", "GET", "/api/accounts/a1/messages/search-global"));
+    assert!(role_allows_route("operator", "GET", "/api/accounts/a1/messages/search-global"));
+    assert!(!role_allows_route("support", "POST", "/api/accounts/a1/groups/-1001/photo"));
+    assert!(role_allows_route("operator", "POST", "/api/accounts/a1/groups/-1001/photo"));
+
+    // 3. OpenAPI 3.0.3 documents both Wave 15 routes
+    let spec = build_openapi_spec();
+    let paths = spec["paths"].as_object().unwrap();
+    assert!(paths.contains_key("/accounts/{id}/messages/search-global"));
+    assert!(paths.contains_key("/accounts/{id}/groups/{group_id}/photo"));
+}
+
+#[test]
+fn test_round289_join_requests_batch_delete_unpin_all_and_openapi_wave16_parity() {
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::role_allows_route;
+    use crate::telegram::group_ops::extract_join_requests_from_tl;
+    use crate::telegram::history_ops::sanitize_batch_delete_msg_ids;
+    use grammers_tl_types as tl;
+
+    // 1. Batch delete message ID validator dedups, rejects empty/non-positive, enforces <=100 cap
+    assert!(sanitize_batch_delete_msg_ids(&[]).is_err());
+    assert!(sanitize_batch_delete_msg_ids(&[0, -5]).is_err());
+    assert_eq!(
+        sanitize_batch_delete_msg_ids(&[10, 20, 10, -1, 30]).unwrap(),
+        vec![10, 20, 30]
+    );
+    let too_many: Vec<i32> = (1..=101).collect();
+    assert!(sanitize_batch_delete_msg_ids(&too_many).is_err());
+
+    // 2. Join requests extractor
+    let jr = tl::enums::messages::ChatInviteImporters::Importers(
+        tl::types::messages::ChatInviteImporters {
+            count: 1,
+            importers: vec![tl::enums::ChatInviteImporter::Importer(
+                tl::types::ChatInviteImporter {
+                    requested: true,
+                    via_chatlist: false,
+                    user_id: 990011,
+                    date: 1_700_000_000,
+                    about: Some("Interested in OTC".into()),
+                    approved_by: None,
+                },
+            )],
+            users: vec![],
+        },
+    );
+    let (total, rows) = extract_join_requests_from_tl(jr);
+    assert_eq!(total, 1);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].user_id, 990011);
+    assert_eq!(rows[0].about, "Interested in OTC");
+
+    // 3. RBAC: support allowed /messages/batch-delete & /unpin-all, denied /groups/*/join-requests*
+    assert!(role_allows_route("support", "POST", "/api/accounts/a1/messages/batch-delete"));
+    assert!(role_allows_route("support", "POST", "/api/accounts/a1/messages/unpin-all"));
+    assert!(!role_allows_route("support", "GET", "/api/accounts/a1/groups/-1001/join-requests"));
+    assert!(role_allows_route("operator", "GET", "/api/accounts/a1/groups/-1001/join-requests"));
+    assert!(!role_allows_route("support", "POST", "/api/accounts/a1/groups/-1001/join-requests/one"));
+    assert!(role_allows_route("operator", "POST", "/api/accounts/a1/groups/-1001/join-requests/one"));
+
+    // 4. OpenAPI 3.0.3 documents all 4 Wave 16 routes
+    let spec = build_openapi_spec();
+    let paths = spec["paths"].as_object().unwrap();
+    assert!(paths.contains_key("/accounts/{id}/groups/{group_id}/join-requests"));
+    assert!(paths.contains_key("/accounts/{id}/groups/{group_id}/join-requests/one"));
+    assert!(paths.contains_key("/accounts/{id}/messages/batch-delete"));
+    assert!(paths.contains_key("/accounts/{id}/messages/unpin-all"));
+}
+
+#[test]
+fn test_round290_admin_log_batch_forward_and_openapi_wave17_parity() {
+    use crate::api::history::collect_forward_msg_ids;
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::role_allows_route;
+    use crate::telegram::group_ops::extract_admin_log_events_from_tl;
+    use grammers_tl_types as tl;
+
+    // 1. Batch forward message IDs helper preserves backward compatibility, sorts ascending & caps at 100
+    assert_eq!(collect_forward_msg_ids(42, &[]).unwrap(), vec![42]);
+    assert_eq!(
+        collect_forward_msg_ids(0, &[30, 10, 20, 10, -1]).unwrap(),
+        vec![10, 20, 30]
+    );
+    assert!(collect_forward_msg_ids(0, &[]).is_err());
+    let too_many: Vec<i32> = (1..=101).collect();
+    assert!(collect_forward_msg_ids(0, &too_many).is_err());
+
+    // 2. Admin log extraction formats change title & slowmode events cleanly
+    let resp = tl::enums::channels::AdminLogResults::Results(tl::types::channels::AdminLogResults {
+        events: vec![
+            tl::enums::ChannelAdminLogEvent::Event(tl::types::ChannelAdminLogEvent {
+                id: 9001,
+                date: 1_700_000_000,
+                user_id: 12345,
+                action: tl::enums::ChannelAdminLogEventAction::ChangeTitle(
+                    tl::types::ChannelAdminLogEventActionChangeTitle {
+                        prev_value: "Old Group".into(),
+                        new_value: "New Group".into(),
+                    },
+                ),
+            }),
+            tl::enums::ChannelAdminLogEvent::Event(tl::types::ChannelAdminLogEvent {
+                id: 9002,
+                date: 1_700_000_050,
+                user_id: 12345,
+                action: tl::enums::ChannelAdminLogEventAction::ToggleSlowMode(
+                    tl::types::ChannelAdminLogEventActionToggleSlowMode {
+                        prev_value: 0,
+                        new_value: 30,
+                    },
+                ),
+            }),
+        ],
+        chats: vec![],
+        users: vec![],
+    });
+    let events = extract_admin_log_events_from_tl(resp);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].action_kind, "改群名");
+    assert!(events[0].summary.contains("Old Group") && events[0].summary.contains("New Group"));
+    assert_eq!(events[1].action_kind, "慢速");
+    assert!(events[1].summary.contains("0s → 30s"));
+
+    // 3. RBAC blocks support from admin-log endpoint while allowing operator/admin
+    assert!(!role_allows_route("support", "GET", "/api/accounts/a1/groups/-1001/admin-log"));
+    assert!(role_allows_route("operator", "GET", "/api/accounts/a1/groups/-1001/admin-log"));
+
+    // 4. OpenAPI 3.0.3 documents admin-log route
+    let spec = build_openapi_spec();
+    let paths = spec["paths"].as_object().unwrap();
+    assert!(paths.contains_key("/accounts/{id}/groups/{group_id}/admin-log"));
+}
+
+#[test]
+fn test_round291_group_security_toggles_username_edit_and_openapi_wave18_parity() {
+    use crate::api::groups::validate_optional_group_username;
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::role_allows_route;
+    use crate::telegram::group_ops::group_security_toggle_label;
+
+    // 1. Security toggle validation & labels
+    assert!(group_security_toggle_label("noforwards", true).unwrap().contains("防转发"));
+    assert!(group_security_toggle_label("participants_hidden", true).unwrap().contains("隐藏群成员"));
+    assert!(group_security_toggle_label("antispam", true).unwrap().contains("反垃圾"));
+    assert!(group_security_toggle_label("hidden_prehistory", false).unwrap().contains("历史消息"));
+    assert!(group_security_toggle_label("unknown_flag", true).is_err());
+
+    // 2. Group @username edit validation (None = untouched, "" = make private, valid handle = bind)
+    assert_eq!(validate_optional_group_username(None).unwrap(), None);
+    assert_eq!(validate_optional_group_username(Some("  ")).unwrap(), Some(String::new()));
+    assert_eq!(
+        validate_optional_group_username(Some("@web3_hub_2026")).unwrap(),
+        Some("web3_hub_2026".to_string())
+    );
+    assert!(validate_optional_group_username(Some("ab")).is_err());
+    assert!(validate_optional_group_username(Some("123_bad")).is_err());
+    assert!(validate_optional_group_username(Some("bad__name")).is_err());
+
+    // 3. RBAC blocks support from group security toggles
+    assert!(!role_allows_route("support", "POST", "/api/accounts/a1/groups/-1001/toggles"));
+    assert!(role_allows_route("operator", "POST", "/api/accounts/a1/groups/-1001/toggles"));
+
+    // 4. OpenAPI 3.0.3 documents Wave 18 toggles route
+    let spec = build_openapi_spec();
+    let paths = spec["paths"].as_object().unwrap();
+    assert!(paths.contains_key("/accounts/{id}/groups/{group_id}/toggles"));
+}
+
+#[test]
+fn test_round292_shareable_folder_export_and_openapi_wave19_parity() {
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::role_allows_route;
+    use crate::telegram::group_ops::{pick_next_dialog_filter_id, validate_share_folder_title};
+
+    // 1. Folder title validation (1–12 chars)
+    assert!(validate_share_folder_title("   ").is_err());
+    assert!(validate_share_folder_title("1234567890123").is_err());
+    assert_eq!(validate_share_folder_title(" 精选矩阵 ").unwrap(), "精选矩阵");
+
+    // 2. Dialog filter ID allocator skips used IDs and stays within 2..=255
+    assert_eq!(pick_next_dialog_filter_id(&[]).unwrap(), 2);
+    assert_eq!(pick_next_dialog_filter_id(&[2, 3, 5]).unwrap(), 4);
+    let full: Vec<i32> = (2..=255).collect();
+    assert!(pick_next_dialog_filter_id(&full).is_err());
+
+    // 3. RBAC blocks support from share-folder generation while allowing operator/admin
+    assert!(!role_allows_route("support", "POST", "/api/accounts/a1/groups/share-folder"));
+    assert!(role_allows_route("operator", "POST", "/api/accounts/a1/groups/share-folder"));
+
+    // 4. OpenAPI 3.0.3 documents Wave 19 share-folder route
+    let spec = build_openapi_spec();
+    let paths = spec["paths"].as_object().unwrap();
+    assert!(paths.contains_key("/accounts/{id}/groups/share-folder"));
+}
+
+#[test]
+fn test_round293_live_profile_edit_and_openapi_wave20_parity() {
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::role_allows_route;
+    use crate::telegram::account_ops::validate_single_profile_patch;
+
+    // 1. Single-account live profile patch validation
+    assert!(validate_single_profile_patch(None, None, None, None).is_err());
+    assert!(validate_single_profile_patch(Some("  "), None, None, None).is_err());
+    assert!(validate_single_profile_patch(None, None, None, Some("ab")).is_err());
+    assert!(validate_single_profile_patch(None, None, None, Some("123_abc")).is_err());
+    let (fn_o, ln_o, ab_o, un_o) = validate_single_profile_patch(
+        Some(" Alex "),
+        Some("Chen"),
+        Some("Web3 Ops Lead"),
+        Some("@alex_ops_99"),
+    )
+    .unwrap();
+    assert_eq!(fn_o.as_deref(), Some("Alex"));
+    assert_eq!(ln_o.as_deref(), Some("Chen"));
+    assert_eq!(ab_o.as_deref(), Some("Web3 Ops Lead"));
+    assert_eq!(un_o.as_deref(), Some("alex_ops_99"));
+    // Clearing username with blank string is allowed
+    let (_, _, _, clear_un) = validate_single_profile_patch(None, None, None, Some("  ")).unwrap();
+    assert_eq!(clear_un.as_deref(), Some(""));
+
+    // 2. RBAC blocks support from PATCH /accounts/{id}/profile/live while allowing operator/admin
+    assert!(!role_allows_route("support", "PATCH", "/api/accounts/a1/profile/live"));
+    assert!(role_allows_route("operator", "PATCH", "/api/accounts/a1/profile/live"));
+    assert!(role_allows_route("admin", "PATCH", "/api/accounts/a1/profile/live"));
+
+    // 3. OpenAPI 3.0.3 documents PATCH /accounts/{id}/profile/live
+    let spec = build_openapi_spec();
+    let paths = spec["paths"].as_object().unwrap();
+    assert!(paths["/accounts/{id}/profile/live"].get("patch").is_some());
+}
+
+#[test]
+fn test_round294_avatar_personal_channel_and_openapi_wave21_parity() {
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::role_allows_route;
+    use crate::telegram::account_ops::build_personal_channel_input;
+    use grammers_tl_types as tl;
+
+    // 1. Personal channel input builder: None / 0 unbinds; -100... extracts bare id; basic chat rejected
+    assert!(matches!(
+        build_personal_channel_input(None, None).unwrap(),
+        tl::enums::InputChannel::Empty
+    ));
+    assert!(matches!(
+        build_personal_channel_input(Some(0), None).unwrap(),
+        tl::enums::InputChannel::Empty
+    ));
+    match build_personal_channel_input(Some(-1001234567890), Some(42)).unwrap() {
+        tl::enums::InputChannel::Channel(ch) => {
+            assert_eq!(ch.channel_id, 1234567890);
+            assert_eq!(ch.access_hash, 42);
+        }
+        other => panic!("expected Channel, got {other:?}"),
+    }
+    match build_personal_channel_input(Some(987654), Some(77)).unwrap() {
+        tl::enums::InputChannel::Channel(ch) => {
+            assert_eq!(ch.channel_id, 987654);
+            assert_eq!(ch.access_hash, 77);
+        }
+        other => panic!("expected Channel, got {other:?}"),
+    }
+    assert!(build_personal_channel_input(Some(-1001234567890), None).is_err());
+    assert!(build_personal_channel_input(Some(-12345), Some(1)).is_err());
+
+    // 2. RBAC blocks support while allowing operator/admin
+    assert!(!role_allows_route("support", "POST", "/api/accounts/a1/profile/avatar"));
+    assert!(role_allows_route("operator", "POST", "/api/accounts/a1/profile/avatar"));
+    assert!(!role_allows_route("support", "POST", "/api/accounts/a1/profile/personal-channel"));
+    assert!(role_allows_route("operator", "POST", "/api/accounts/a1/profile/personal-channel"));
+
+    // 3. OpenAPI 3.0.3 documents both Wave 21 endpoints
+    let spec = build_openapi_spec();
+    let paths = spec["paths"].as_object().unwrap();
+    assert!(paths.contains_key("/accounts/{id}/profile/avatar"));
+    assert!(paths.contains_key("/accounts/{id}/profile/personal-channel"));
+}
+
+#[test]
+fn test_round295_global_privacy_and_history_ttl_wave22_parity() {
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::telegram::account_ops::validate_default_history_ttl_days;
+    use crate::telegram::history_ops::parse_dialog_ttl_action;
+
+    // 1. Default history TTL days validator (0 = off, 1..=365 days -> seconds)
+    assert_eq!(validate_default_history_ttl_days(0).unwrap(), 0);
+    assert_eq!(validate_default_history_ttl_days(7).unwrap(), 604_800);
+    assert_eq!(validate_default_history_ttl_days(365).unwrap(), 365 * 86_400);
+    assert!(validate_default_history_ttl_days(-1).is_err());
+    assert!(validate_default_history_ttl_days(366).is_err());
+
+    // 2. Per-dialog TTL action parser
+    assert_eq!(parse_dialog_ttl_action("ttl_off").unwrap().0, 0);
+    assert_eq!(parse_dialog_ttl_action("TTL_1D").unwrap().0, 86_400);
+    assert_eq!(parse_dialog_ttl_action("ttl_7d").unwrap().0, 604_800);
+    assert_eq!(parse_dialog_ttl_action("ttl_30d").unwrap().0, 2_592_000);
+    assert!(parse_dialog_ttl_action("ttl_99d").is_none());
+
+    // 3. OpenAPI 3.0.3 documents global privacy toggles + default TTL + per-dialog TTL actions
+    let spec = build_openapi_spec();
+    let priv_props = &spec["paths"]["/accounts/{id}/privacy"]["patch"]["requestBody"]["content"]
+        ["application/json"]["schema"]["properties"];
+    assert!(priv_props.get("archive_and_mute_new_noncontact_peers").is_some());
+    assert!(priv_props.get("hide_read_marks").is_some());
+    assert!(priv_props.get("default_history_ttl_days").is_some());
+    let act_enum = spec["paths"]["/accounts/{id}/dialogs/action"]["post"]["requestBody"]["content"]
+        ["application/json"]["schema"]["properties"]["action"]["enum"]
+        .as_array()
+        .unwrap();
+    assert!(act_enum.iter().any(|v| v == "ttl_7d"));
+}
+
+#[test]
+fn test_round296_interactive_poll_vote_and_batch_harden_wave23_parity() {
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::role_allows_route;
+    use crate::tasks::workers::SecurityHardenTaskConfig;
+    use crate::telegram::history_ops::{decode_poll_vote_options, extract_poll_info_from_tl};
+    use grammers_tl_types as tl;
+
+    // 1. Extract structured Poll / Quiz card from MessageMediaPoll TL
+    let mp = tl::types::MessageMediaPoll {
+        poll: tl::enums::Poll::Poll(tl::types::Poll {
+            id: 999,
+            closed: false,
+            public_voters: true,
+            multiple_choice: false,
+            quiz: true,
+            open_answers: false,
+            revoting_disabled: false,
+            shuffle_answers: false,
+            hide_results_until_close: false,
+            creator: false,
+            subscribers_only: false,
+            question: tl::enums::TextWithEntities::Entities(tl::types::TextWithEntities {
+                text: "Rust 2024?".into(),
+                entities: vec![],
+            }),
+            answers: vec![
+                tl::enums::PollAnswer::Answer(tl::types::PollAnswer {
+                    text: tl::enums::TextWithEntities::Entities(tl::types::TextWithEntities {
+                        text: "Yes".into(),
+                        entities: vec![],
+                    }),
+                    option: b"0".to_vec(),
+                    media: None,
+                    added_by: None,
+                    date: None,
+                }),
+                tl::enums::PollAnswer::Answer(tl::types::PollAnswer {
+                    text: tl::enums::TextWithEntities::Entities(tl::types::TextWithEntities {
+                        text: "No".into(),
+                        entities: vec![],
+                    }),
+                    option: b"1".to_vec(),
+                    media: None,
+                    added_by: None,
+                    date: None,
+                }),
+            ],
+            close_period: None,
+            close_date: None,
+            countries_iso2: None,
+            hash: 0,
+        }),
+        results: tl::enums::PollResults::Results(Box::new(tl::types::PollResults {
+            min: false,
+            has_unread_votes: false,
+            can_view_stats: false,
+            results: Some(vec![tl::enums::PollAnswerVoters::Voters(
+                tl::types::PollAnswerVoters {
+                    chosen: true,
+                    correct: true,
+                    option: b"0".to_vec(),
+                    voters: Some(12),
+                    recent_voters: None,
+                },
+            )]),
+            total_voters: Some(15),
+            recent_voters: None,
+            solution: Some("Rust is fast!".into()),
+            solution_entities: None,
+            solution_media: None,
+        })),
+        attached_media: None,
+    };
+    let info = extract_poll_info_from_tl(&mp);
+    assert_eq!(info.question, "Rust 2024?");
+    assert!(info.quiz && info.public_voters && !info.closed);
+    assert_eq!(info.total_voters, 15);
+    assert_eq!(info.solution, "Rust is fast!");
+    assert_eq!(info.options.len(), 2);
+    assert!(info.options[0].chosen && info.options[0].correct && info.options[0].voters == 12);
+
+    // 2. Base64 option decode & validation
+    let decoded = decode_poll_vote_options(&[info.options[0].option_b64.clone()]).unwrap();
+    assert_eq!(decoded, vec![b"0".to_vec()]);
+    assert!(decode_poll_vote_options(&[]).unwrap().is_empty());
+    assert!(decode_poll_vote_options(&["!!!invalid!!!".into()]).is_err());
+    assert!(decode_poll_vote_options(&vec!["MA==".into(); 11]).is_err());
+
+    // 3. RBAC allows support/operator/admin to vote in Inbox
+    assert!(role_allows_route("support", "POST", "/api/accounts/a1/messages/vote"));
+    assert!(role_allows_route("operator", "POST", "/api/accounts/a1/messages/vote"));
+
+    // 4. SecurityHardenTaskConfig backward-compatible serde defaults
+    let old_cfg: SecurityHardenTaskConfig = serde_json::from_value(serde_json::json!({
+        "account_ids": ["a1"],
+        "hide_phone": true
+    }))
+    .unwrap();
+    assert!(!old_cfg.archive_stranger_dms);
+    assert!(!old_cfg.hide_read_marks);
+    assert_eq!(old_cfg.default_ttl_days, None);
+
+    // 5. OpenAPI 3.0.3 documents /accounts/{id}/messages/vote
+    let spec = build_openapi_spec();
+    let paths = spec["paths"].as_object().unwrap();
+    assert!(paths.contains_key("/accounts/{id}/messages/vote"));
+}
+
+#[test]
+fn test_round297_channel_discussion_and_dialog_pin_unread_wave24_parity() {
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::role_allows_route;
+    use crate::telegram::group_ops::build_discussion_group_input;
+    use grammers_session::types::{PeerAuth, PeerId, PeerRef};
+    use grammers_tl_types as tl;
+
+    // 1. Channel discussion group input builder
+    assert!(matches!(
+        build_discussion_group_input(-1001111111111, None).unwrap(),
+        tl::enums::InputChannel::Empty
+    ));
+    let self_ref = PeerRef {
+        id: PeerId::from_bot_api_dialog_id(-1001111111111).unwrap(),
+        auth: PeerAuth::from_hash(7),
+    };
+    assert!(build_discussion_group_input(-1001111111111, Some(self_ref)).is_err());
+    let chat_ref = PeerRef {
+        id: PeerId::from_bot_api_dialog_id(-5555).unwrap(),
+        auth: PeerAuth::default(),
+    };
+    assert!(build_discussion_group_input(-1001111111111, Some(chat_ref)).is_err());
+    let super_ref = PeerRef {
+        id: PeerId::from_bot_api_dialog_id(-1001222333444).unwrap(),
+        auth: PeerAuth::from_hash(99),
+    };
+    match build_discussion_group_input(-1001111111111, Some(super_ref)).unwrap() {
+        tl::enums::InputChannel::Channel(c) => {
+            assert_eq!(c.channel_id, 1222333444);
+            assert_eq!(c.access_hash, 99);
+        }
+        other => panic!("expected Channel, got {other:?}"),
+    }
+
+    // 2. RBAC: support blocked from channel discussion binding, allowed for dialog pin/unread
+    assert!(!role_allows_route("support", "POST", "/api/accounts/a1/groups/-100111/discussion"));
+    assert!(role_allows_route("operator", "POST", "/api/accounts/a1/groups/-100111/discussion"));
+    assert!(role_allows_route("support", "POST", "/api/accounts/a1/dialogs/action"));
+
+    // 3. OpenAPI 3.0.3 documents discussion route and pin/mark_unread actions
+    let spec = build_openapi_spec();
+    let paths = spec["paths"].as_object().unwrap();
+    assert!(paths.contains_key("/accounts/{id}/groups/{group_id}/discussion"));
+    let act_enum = spec["paths"]["/accounts/{id}/dialogs/action"]["post"]["requestBody"]["content"]
+        ["application/json"]["schema"]["properties"]["action"]["enum"]
+        .as_array()
+        .unwrap();
+    assert!(act_enum.iter().any(|v| v == "pin"));
+    assert!(act_enum.iter().any(|v| v == "mark_unread"));
+}
+
+#[test]
+fn test_round298_multi_bot_management_platform_parity() {
+    use crate::api::bots::principal_allows_bot;
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::{AuthPrincipal, role_allows_route};
+    use crate::models::{
+        BotAutoReplyRule, BotCommandItem, BotInlineButton, BotSubscriberRecord, ManagedBotRecord,
+    };
+    use crate::storage::{Storage, now_str};
+    use crate::telegram::bot_ops::{
+        build_inline_keyboard_markup, mask_bot_token, match_bot_auto_reply,
+        parse_batch_bot_import_lines, render_bot_reply_template, to_public_view,
+        validate_bot_auto_replies, validate_bot_commands, validate_inline_buttons,
+    };
+
+    // 1. Token masking never exposes raw secret
+    let raw_tok = "123456789:AAH0SecretTokenValue9876xyz";
+    let masked = mask_bot_token(raw_tok);
+    assert_eq!(masked, "123456789:AAH0***6xyz");
+    assert!(!masked.contains("SecretToken"));
+
+    // 2. Batch multi-line import parser (dedup + tags + remark + validation)
+    let lines = format!(
+        "# comment\n{raw_tok} | 客服主Bot | #客服,#出海\n{raw_tok} | 重复跳过\n987654321:BBG9AnotherValidSecret1234 | 告警Bot\n"
+    );
+    let parsed = parse_batch_bot_import_lines(&lines).unwrap();
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].1, "客服主Bot");
+    assert_eq!(parsed[0].2, vec!["客服".to_string(), "出海".to_string()]);
+    assert_eq!(parsed[1].1, "告警Bot");
+    assert!(parse_batch_bot_import_lines("bad_token_no_colon").is_err());
+
+    // 3. Slash commands validation
+    let cmds = validate_bot_commands(&[
+        BotCommandItem {
+            command: "/Start".into(),
+            description: "开始菜单".into(),
+        },
+        BotCommandItem {
+            command: "help_me".into(),
+            description: "帮助说明".into(),
+        },
+    ])
+    .unwrap();
+    assert_eq!(cmds[0].command, "start");
+    assert_eq!(cmds[1].command, "help_me");
+    assert!(validate_bot_commands(&[BotCommandItem {
+        command: "bad-cmd!".into(),
+        description: "invalid".into(),
+    }])
+    .is_err());
+
+    // 4. Inline keyboard validation & Telegram markup builder
+    let btns = validate_inline_buttons(&[vec![
+        BotInlineButton {
+            text: "官网".into(),
+            url: "https://example.com".into(),
+            callback_data: String::new(),
+        },
+        BotInlineButton {
+            text: "报价".into(),
+            url: String::new(),
+            callback_data: "menu_price".into(),
+        },
+    ]])
+    .unwrap();
+    let markup = build_inline_keyboard_markup(&btns).unwrap();
+    assert_eq!(markup["inline_keyboard"][0][0]["url"], "https://example.com");
+    assert_eq!(markup["inline_keyboard"][0][1]["callback_data"], "menu_price");
+    assert!(validate_inline_buttons(&[vec![BotInlineButton {
+        text: "bad".into(),
+        url: "javascript:alert(1)".into(),
+        callback_data: String::new(),
+    }]])
+    .is_err());
+
+    // 5. Auto-reply rule validation, template rendering & matcher (command / callback / contains / regex / fallback)
+    let rules = validate_bot_auto_replies(&[
+        BotAutoReplyRule {
+            id: "r1".into(),
+            match_type: "command".into(),
+            pattern: "/start".into(),
+            reply_text: "Hi {first_name} ({username}) from {bot_name} #{chat_id}".into(),
+            parse_mode: "html".into(),
+            inline_buttons: btns.clone(),
+            enabled: true,
+            hit_count: 0,
+            ..Default::default()
+        },
+        BotAutoReplyRule {
+            id: "r2".into(),
+            match_type: "callback".into(),
+            pattern: "menu_price".into(),
+            reply_text: "Price list".into(),
+            parse_mode: "plain".into(),
+            inline_buttons: vec![],
+            enabled: true,
+            hit_count: 0,
+            ..Default::default()
+        },
+        BotAutoReplyRule {
+            id: "r3".into(),
+            match_type: "contains".into(),
+            pattern: "价格|报价".into(),
+            reply_text: "Keyword hit".into(),
+            parse_mode: "plain".into(),
+            inline_buttons: vec![],
+            enabled: true,
+            hit_count: 0,
+            ..Default::default()
+        },
+        BotAutoReplyRule {
+            id: "r4".into(),
+            match_type: "fallback".into(),
+            pattern: String::new(),
+            reply_text: "Fallback".into(),
+            parse_mode: "plain".into(),
+            inline_buttons: vec![],
+            enabled: true,
+            hit_count: 0,
+            ..Default::default()
+        },
+    ])
+    .unwrap();
+    assert_eq!(match_bot_auto_reply(&rules, "/start@DemoBot ref_99", false, "demobot"), Some(0));
+    assert_eq!(match_bot_auto_reply(&rules, "/start@OtherBot", false, "demobot"), Some(3));
+    assert_eq!(match_bot_auto_reply(&rules, "menu_price", true, "demobot"), Some(1));
+    assert_eq!(match_bot_auto_reply(&rules, "请问报价多少？", false, "demobot"), Some(2));
+    assert_eq!(match_bot_auto_reply(&rules, "随便聊聊", false, "demobot"), Some(3));
+    assert_eq!(
+        render_bot_reply_template(&rules[0].reply_text, "Alice", "alice_tg", 42, "DemoBot"),
+        "Hi Alice (@alice_tg) from DemoBot #42"
+    );
+
+    // 6. Dual storage CRUD + Subscriber tracking + Backup/Restore parity
+    let tmp = std::env::temp_dir().join(format!("tg_bot_test_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Storage::open(
+        tmp.join("panel.sqlite3"),
+        tmp.join("detection_sent.sqlite3"),
+        tmp.join("tasks.jsonl"),
+    )
+    .unwrap();
+    let now = now_str();
+    let bot = ManagedBotRecord {
+        id: "bot_1".into(),
+        token: raw_tok.into(),
+        bot_user_id: 123456789,
+        username: "demo_support_bot".into(),
+        name: "Demo Support".into(),
+        short_description: "24/7 Support".into(),
+        description: "Welcome!".into(),
+        can_join_groups: true,
+        can_read_all_group_messages: false,
+        supports_inline_queries: false,
+        webhook_url: String::new(),
+        webhook_pending_count: 0,
+        webhook_last_error: String::new(),
+        polling_enabled: true,
+        last_update_id: 100,
+        commands: cmds,
+        auto_replies: rules,
+        ai_fallback_enabled: true,
+        ai_prompt: String::new(),
+        kb_categories: vec!["售后".into()],
+        status: "正常".into(),
+        last_error: String::new(),
+        tags: vec!["客服".into()],
+        remark: "主力客服".into(),
+        total_sent: 5,
+        total_received: 8,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        ..ManagedBotRecord::default()
+    };
+    storage.upsert_managed_bot(&bot).unwrap();
+    storage
+        .upsert_bot_subscriber(BotSubscriberRecord {
+            bot_id: "bot_1".into(),
+            chat_id: 556677,
+            chat_type: "private".into(),
+            title: "Bob".into(),
+            username: "bob_u".into(),
+            last_text: "/start".into(),
+            start_param: String::new(),
+            blocked: false,
+            first_seen_at: now.clone(),
+            last_seen_at: now,
+            ..Default::default()
+        })
+        .unwrap();
+    let loaded = storage.get_managed_bot("bot_1").unwrap().unwrap();
+    let subs = storage.list_bot_subscribers("bot_1").unwrap();
+    let pub_view = to_public_view(&loaded, true, &subs);
+    assert_eq!(pub_view.token_masked, masked);
+    assert_eq!(pub_view.subscriber_count, 1);
+    assert_eq!(pub_view.active_subscriber_count, 1);
+    storage.mark_bot_subscriber_blocked("bot_1", 556677, true).unwrap();
+    assert!(storage.list_bot_subscribers("bot_1").unwrap()[0].blocked);
+
+    // Backup ZIP roundtrip preserves managed bots & subscribers, resetting polling_enabled=false for safety
+    let cfg = crate::config::AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8080,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_12345678901234567890".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let zip_bytes = storage.build_backup_zip_for_config(&cfg).unwrap();
+    let inspect = Storage::inspect_backup_zip(&zip_bytes).unwrap();
+    assert_eq!(inspect.managed_bots, 1);
+    let tmp2 = std::env::temp_dir().join(format!("tg_bot_restore_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp2).unwrap();
+    let storage2 = Storage::open(
+        tmp2.join("panel.sqlite3"),
+        tmp2.join("detection_sent.sqlite3"),
+        tmp2.join("tasks.jsonl"),
+    )
+    .unwrap();
+    let report = storage2
+        .restore_from_backup_zip_safe(&zip_bytes, None, "admin")
+        .unwrap();
+    assert_eq!(report.managed_bots, 1);
+    let restored_bot = storage2.get_managed_bot("bot_1").unwrap().unwrap();
+    assert!(!restored_bot.polling_enabled);
+    assert_eq!(storage2.list_bot_subscribers("bot_1").unwrap().len(), 1);
+
+    // 7. RBAC & Tag isolation
+    assert!(!role_allows_route("support", "GET", "/api/bots"));
+    assert!(role_allows_route("operator", "GET", "/api/bots"));
+    assert!(role_allows_route("operator", "POST", "/api/bots/b1/broadcast"));
+    assert!(!role_allows_route("operator", "POST", "/api/bots/b1/set-alert-bot"));
+    assert!(role_allows_route("admin", "POST", "/api/bots/b1/set-alert-bot"));
+    let scoped_ok = AuthPrincipal {
+        username: "op1".into(),
+        role: "operator".into(),
+        allowed_tags: vec!["客服".into()],
+        api_key_id: None,
+        is_primary_admin: false,
+        token_version: 1,
+    };
+    let scoped_deny = AuthPrincipal {
+        username: "op2".into(),
+        role: "operator".into(),
+        allowed_tags: vec!["其他组".into()],
+        api_key_id: None,
+        is_primary_admin: false,
+        token_version: 1,
+    };
+    assert!(principal_allows_bot(&scoped_ok, &bot));
+    assert!(!principal_allows_bot(&scoped_deny, &bot));
+
+    // 8. OpenAPI 3.0.3 documents all core Multi-Bot endpoints
+    let spec = build_openapi_spec();
+    let paths = spec["paths"].as_object().unwrap();
+    for key in [
+        "/bots",
+        "/bots/import",
+        "/bots/sync-all",
+        "/bots/{id}",
+        "/bots/{id}/sync",
+        "/bots/{id}/profile",
+        "/bots/{id}/commands",
+        "/bots/{id}/webhook",
+        "/bots/{id}/polling",
+        "/bots/{id}/send",
+        "/bots/{id}/broadcast",
+        "/bots/{id}/subscribers",
+        "/bots/{id}/set-alert-bot",
+    ] {
+        assert!(paths.contains_key(key), "OpenAPI missing bot path: {key}");
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&tmp2);
+}
+
+#[test]
+fn test_round299_multi_bot_pro_features_and_metrics_wave26_parity() {
+    use crate::api::system::logs_backup::{SystemMetricsSnapshot, format_prometheus_metrics};
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::models::BotInlineButton;
+    use crate::telegram::bot_ops::{
+        BotActivityEvent, BotMenuButtonConfig, BotRunnerManager, build_chat_menu_button_payload,
+        build_multipart_send_photo_body,
+    };
+
+    // 1. Mini App / Chat Menu Button payload builder & HTTPS/SSRF guards
+    let cmd_btn = build_chat_menu_button_payload(&BotMenuButtonConfig {
+        kind: "commands".into(),
+        text: String::new(),
+        web_app_url: String::new(),
+    })
+    .unwrap();
+    assert_eq!(cmd_btn["menu_button"]["type"], "commands");
+    let wa_btn = build_chat_menu_button_payload(&BotMenuButtonConfig {
+        kind: "web_app".into(),
+        text: "Open Shop".into(),
+        web_app_url: "https://shop.example.com/miniapp".into(),
+    })
+    .unwrap();
+    assert_eq!(wa_btn["menu_button"]["type"], "web_app");
+    assert_eq!(wa_btn["menu_button"]["text"], "Open Shop");
+    assert_eq!(
+        wa_btn["menu_button"]["web_app"]["url"],
+        "https://shop.example.com/miniapp"
+    );
+    assert!(
+        build_chat_menu_button_payload(&BotMenuButtonConfig {
+            kind: "web_app".into(),
+            text: "Bad".into(),
+            web_app_url: "http://shop.example.com".into(),
+        })
+        .is_err()
+    );
+    assert!(
+        build_chat_menu_button_payload(&BotMenuButtonConfig {
+            kind: "web_app".into(),
+            text: "SSRF".into(),
+            web_app_url: "https://127.0.0.1/admin".into(),
+        })
+        .is_err()
+    );
+
+    // 2. Zero-dependency multipart/form-data sendPhoto builder
+    let body = build_multipart_send_photo_body(
+        "BOUND123",
+        "@my_channel",
+        "<b>Promo</b>",
+        "html",
+        &[vec![BotInlineButton {
+            text: "Buy".into(),
+            url: "https://example.com".into(),
+            callback_data: String::new(),
+        }]],
+        true,
+        "banner.jpg",
+        "image/jpeg",
+        b"\xff\xd8\xff\xe0TESTIMG",
+    );
+    let body_str = String::from_utf8_lossy(&body);
+    assert!(body_str.contains("--BOUND123\r\n"));
+    assert!(body_str.contains("name=\"chat_id\"\r\n\r\n@my_channel"));
+    assert!(body_str.contains("name=\"parse_mode\"\r\n\r\nHTML"));
+    assert!(body_str.contains("name=\"disable_notification\"\r\n\r\ntrue"));
+    assert!(body_str.contains("filename=\"banner.jpg\""));
+    assert!(body_str.contains("--BOUND123--\r\n"));
+
+    // 3. In-memory live Bot activity event ring buffer (100-item cap & clear)
+    let mgr = BotRunnerManager::global();
+    let test_bid = format!("test_bot_ev_{}", uuid::Uuid::new_v4());
+    for i in 0..105 {
+        mgr.record_event(BotActivityEvent {
+            id: format!("ev_{i}"),
+            bot_id: test_bid.clone(),
+            direction: "in".into(),
+            kind: "message".into(),
+            chat_id: 1000 + i,
+            message_id: 0,
+            thread_id: 0,
+            group_chat_id: 0,
+            sender_user_id: 0,
+            chat_type: "private".into(),
+            sender_name: format!("User {i}"),
+            username: String::new(),
+            text: format!("msg {i}"),
+            note: String::new(),
+            created_at: "2026-12-25 09:00:00".into(),
+        });
+    }
+    let evs = mgr.list_events(&test_bid);
+    assert_eq!(evs.len(), 100);
+    assert_eq!(evs[0].id, "ev_104");
+    mgr.clear_events(&test_bid);
+    assert!(mgr.list_events(&test_bid).is_empty());
+
+    // 4. Prometheus metrics expose tghub_bots_total and tghub_bot_subscribers_total with HELP/TYPE
+    let snap = SystemMetricsSnapshot {
+        version: "0.5.0".into(),
+        uptime_seconds: 10,
+        db_backend: "sqlite".into(),
+        accounts_total: 1,
+        accounts_valid: 1,
+        accounts_restricted: 0,
+        accounts_frozen: 0,
+        accounts_invalid: 0,
+        tasks_running: 0,
+        tasks_total: 0,
+        schedules_enabled: 0,
+        pool_connections: 0,
+        pool_active_leases: 0,
+        proxies_total: 0,
+        proxies_ok: 0,
+        proxies_failed: 0,
+        leads_total: 0,
+        leads_replied: 0,
+        leads_converted: 0,
+        dedup_sent: 0,
+        dedup_pending: 0,
+        webhook_recent_ok: 0,
+        webhook_recent_failed: 0,
+        due_follow_ups: 0,
+        pending_auto_deletes: 0,
+        auto_reply_rules_enabled: 0,
+        kb_entries_enabled: 0,
+        relay_presets_total: 0,
+        group_annotations_total: 0,
+        auto_reply_hits_total: 0,
+        auto_reply_ai_hits_total: 0,
+        auto_reply_group_hits_total: 0,
+        warmup_warmed_accounts: 0,
+        warmup_runs_total: 0,
+        bots_total: 5,
+        bots_online: 4,
+        bots_polling: 3,
+        bot_subscribers_total: 120,
+        ..Default::default()
+    };
+    let prom = format_prometheus_metrics(&snap);
+    assert!(prom.contains("tghub_bots_total{state=\"all\"} 5"));
+    assert!(prom.contains("tghub_bots_total{state=\"polling\"} 3"));
+    assert!(prom.contains("tghub_bot_subscribers_total 120"));
+
+    // 5. OpenAPI 3.0.3 documents all Wave 26 Multi-Bot 2.0 endpoints
+    let spec = build_openapi_spec();
+    let paths = spec["paths"].as_object().unwrap();
+    for key in [
+        "/bots/batch-polling",
+        "/bots/{id}/menu-button",
+        "/bots/{id}/clone-config",
+        "/bots/{id}/events",
+        "/bots/{id}/send-photo",
+    ] {
+        assert!(paths.contains_key(key), "OpenAPI missing Wave 26 bot path: {key}");
+    }
+}
+
+#[tokio::test]
+async fn test_round300_multi_bot_matrix_broadcast_poll_chat_actions_wave27_parity() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use axum::Json;
+    use axum::extract::{Extension, Path, State};
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::bots::{
+        BotChatActionReq, BotSendPollReq, MatrixBotBroadcastReq, bot_chat_action_handler,
+        matrix_broadcast_bots_handler, send_bot_poll_handler,
+    };
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::{AuthPrincipal, LoginRateLimiter, role_allows_route};
+    use crate::config::AppConfig;
+    use crate::models::ManagedBotRecord;
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::telegram::bot_ops::{
+        BotPollConfig, validate_and_build_bot_poll_payload, validate_bot_chat_action_params,
+    };
+
+    // 1. Poll payload validation & Bot API 7.3+ InputPollOption generation
+    let reg_poll = BotPollConfig {
+        question: "你最关注哪项更新？".into(),
+        options: vec!["多Bot协同广播".into(), "原生投票".into(), "  ".into()],
+        is_anonymous: false,
+        poll_type: "regular".into(),
+        allows_multiple_answers: true,
+        correct_option_id: None,
+        explanation: String::new(),
+        disable_notification: true,
+        protect_content: true,
+    };
+    let payload = validate_and_build_bot_poll_payload("-1001234567890", &reg_poll).unwrap();
+    assert_eq!(payload["chat_id"], -1001234567890i64);
+    assert_eq!(payload["type"], "regular");
+    assert_eq!(payload["allows_multiple_answers"], true);
+    assert_eq!(payload["protect_content"], true);
+    assert_eq!(payload["options"].as_array().unwrap().len(), 2);
+    assert_eq!(payload["options"][0]["text"], "多Bot协同广播");
+
+    // Quiz mode requires valid correct_option_id and omits allows_multiple_answers
+    let mut quiz_poll = reg_poll.clone();
+    quiz_poll.poll_type = "quiz".into();
+    assert!(validate_and_build_bot_poll_payload("@mychan", &quiz_poll).is_err());
+    quiz_poll.correct_option_id = Some(5);
+    assert!(validate_and_build_bot_poll_payload("@mychan", &quiz_poll).is_err());
+    quiz_poll.correct_option_id = Some(1);
+    quiz_poll.explanation = "原生投票支持 regular 与 quiz 双模式".into();
+    let q_payload = validate_and_build_bot_poll_payload("mychan", &quiz_poll).unwrap();
+    assert_eq!(q_payload["chat_id"], "@mychan");
+    assert_eq!(q_payload["type"], "quiz");
+    assert_eq!(q_payload["correct_option_id"], 1);
+    assert!(q_payload.get("allows_multiple_answers").is_none());
+
+    // Rejects invalid question / <2 options / >10 options / >100 char option / >200 char explanation
+    let mut bad_q = reg_poll.clone();
+    bad_q.question = "   ".into();
+    assert!(validate_and_build_bot_poll_payload("123", &bad_q).is_err());
+    let mut bad_opts = reg_poll.clone();
+    bad_opts.options = vec!["only one".into()];
+    assert!(validate_and_build_bot_poll_payload("123", &bad_opts).is_err());
+    let mut long_opt = reg_poll.clone();
+    long_opt.options = vec!["a".repeat(101), "b".into()];
+    assert!(validate_and_build_bot_poll_payload("123", &long_opt).is_err());
+
+    // 2. Bot chat action validation (member_count / create_invite / leave / refresh)
+    assert_eq!(
+        validate_bot_chat_action_params(-1001234567890, "member_count", None, None, false).unwrap(),
+        "member_count"
+    );
+    assert_eq!(
+        validate_bot_chat_action_params(-1001234567890, "create_invite", Some("VIP入口"), Some(50), false).unwrap(),
+        "create_invite"
+    );
+    assert_eq!(
+        validate_bot_chat_action_params(-1001234567890, "leave", None, None, false).unwrap(),
+        "leave"
+    );
+    assert_eq!(
+        validate_bot_chat_action_params(-1001234567890, "refresh", None, None, false).unwrap(),
+        "refresh"
+    );
+    assert!(validate_bot_chat_action_params(0, "leave", None, None, false).is_err());
+    assert!(validate_bot_chat_action_params(-1001, "ban_all", None, None, false).is_err());
+    // Telegram forbids combining creates_join_request with member_limit
+    assert!(
+        validate_bot_chat_action_params(-1001, "create_invite", None, Some(10), true).is_err()
+    );
+    assert!(
+        validate_bot_chat_action_params(-1001, "create_invite", Some(&"a".repeat(33)), None, false)
+            .is_err()
+    );
+
+    // 3. Handler-level RBAC tag isolation & pre-flight validation guards
+    let tmp = std::env::temp_dir().join(format!("tg-hub-r300-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8000,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "secret".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(crate::telegram::account_ops::PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+
+    let mk_bot = |id: &str, tag: &str| ManagedBotRecord {
+        id: id.into(),
+        token: format!("10000{}:AAH0123456789abcdefghijklmnop", id.len()),
+        bot_user_id: 100001,
+        username: format!("bot_{id}"),
+        name: format!("Bot {id}"),
+        short_description: String::new(),
+        description: String::new(),
+        can_join_groups: true,
+        can_read_all_group_messages: false,
+        supports_inline_queries: false,
+        webhook_url: String::new(),
+        webhook_pending_count: 0,
+        webhook_last_error: String::new(),
+        polling_enabled: false,
+        last_update_id: 0,
+        commands: vec![],
+        auto_replies: vec![],
+        ai_fallback_enabled: false,
+        ai_prompt: String::new(),
+        kb_categories: vec![],
+        status: "正常".into(),
+        last_error: String::new(),
+        tags: vec![tag.into()],
+        remark: String::new(),
+        total_sent: 0,
+        total_received: 0,
+        created_at: "2026-12-25 10:00:00".into(),
+        updated_at: "2026-12-25 10:00:00".into(),
+        ..ManagedBotRecord::default()
+    };
+    storage.upsert_managed_bot(&mk_bot("b_alpha", "brandA")).unwrap();
+    storage.upsert_managed_bot(&mk_bot("b_beta", "brandB")).unwrap();
+
+    let op_a = AuthPrincipal {
+        username: "op_a".into(),
+        role: "operator".into(),
+        allowed_tags: vec!["brandA".into()],
+        api_key_id: None,
+        is_primary_admin: false,
+        token_version: 1,
+    };
+
+    // Matrix broadcast rejects empty bot_ids
+    let err = matrix_broadcast_bots_handler(
+        State(state.clone()),
+        Extension(op_a.clone()),
+        Json(MatrixBotBroadcastReq {
+            bot_ids: vec![],
+            scope: "all".into(),
+            text: "hi".into(),
+            parse_mode: "html".into(),
+            photo_url: None,
+            inline_buttons: vec![],
+            disable_web_page_preview: false,
+            disable_notification: false,
+            protect_content: false,
+            pin_after_send: false,
+            delay_ms: None,
+            max_targets_per_bot: None,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("至少选择一个"));
+
+    // Matrix broadcast blocks operator A from including brandB bot
+    let err = matrix_broadcast_bots_handler(
+        State(state.clone()),
+        Extension(op_a.clone()),
+        Json(MatrixBotBroadcastReq {
+            bot_ids: vec!["b_alpha".into(), "b_beta".into()],
+            scope: "all".into(),
+            text: "campaign".into(),
+            parse_mode: "html".into(),
+            photo_url: None,
+            inline_buttons: vec![],
+            disable_web_page_preview: false,
+            disable_notification: false,
+            protect_content: false,
+            pin_after_send: false,
+            delay_ms: None,
+            max_targets_per_bot: None,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("无权操作"));
+
+    // Matrix broadcast rejects when authorized bots have 0 active subscribers
+    let err = matrix_broadcast_bots_handler(
+        State(state.clone()),
+        Extension(op_a.clone()),
+        Json(MatrixBotBroadcastReq {
+            bot_ids: vec!["b_alpha".into()],
+            scope: "all".into(),
+            text: "campaign".into(),
+            parse_mode: "html".into(),
+            photo_url: None,
+            inline_buttons: vec![],
+            disable_web_page_preview: false,
+            disable_notification: false,
+            protect_content: false,
+            pin_after_send: false,
+            delay_ms: None,
+            max_targets_per_bot: None,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("暂无活跃"));
+
+    // Chat action & Poll handlers enforce operator tag isolation
+    let err = bot_chat_action_handler(
+        State(state.clone()),
+        Extension(op_a.clone()),
+        Path("b_beta".into()),
+        Json(BotChatActionReq {
+            chat_id: -1001234567890,
+            action: "member_count".into(),
+            invite_name: None,
+            member_limit: None,
+            creates_join_request: false,
+            expire_seconds: None,
+            remove_record: false,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("无权操作"));
+
+    let err = send_bot_poll_handler(
+        State(state.clone()),
+        Extension(op_a),
+        Path("b_beta".into()),
+        Json(BotSendPollReq {
+            mode: "single".into(),
+            chat_id: "-1001234567890".into(),
+            scope: "all".into(),
+            delay_ms: None,
+            poll: reg_poll,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("无权操作"));
+
+    // 4. RBAC & OpenAPI 3.0.3 parity for Wave 27 endpoints
+    for path in [
+        "/api/bots/matrix-broadcast",
+        "/api/bots/b1/send-poll",
+        "/api/bots/b1/chat-action",
+    ] {
+        assert!(role_allows_route("admin", "POST", path));
+        assert!(role_allows_route("operator", "POST", path));
+        assert!(!role_allows_route("support", "POST", path));
+    }
+    let spec = build_openapi_spec();
+    let paths = spec["paths"].as_object().unwrap();
+    for key in [
+        "/bots/matrix-broadcast",
+        "/bots/{id}/send-poll",
+        "/bots/{id}/chat-action",
+    ] {
+        assert!(paths.contains_key(key), "OpenAPI missing Wave 27 bot path: {key}");
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round301_bot_crm_sync_scheduled_bot_broadcast_and_webhooks_wave28_parity() {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use axum::Json;
+    use axum::extract::{Extension, Path, State};
+    use serde_json::json;
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::bots::{SyncBotSubscribersToCrmReq, sync_bot_subscribers_to_crm_handler};
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::api::system::templates_schedules::{
+        schedule_allowed_for_principal_with_storage, validate_schedule_payload,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter, role_allows_route};
+    use crate::config::AppConfig;
+    use crate::models::{BotSubscriberRecord, ManagedBotRecord};
+    use crate::scheduler::resolve_scheduled_bots;
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+
+    let tmp = std::env::temp_dir().join(format!("tg-hub-r301-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8000,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "secret".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(crate::telegram::account_ops::PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+
+    let mk_bot = |id: &str, tag: &str| ManagedBotRecord {
+        id: id.into(),
+        token: format!("20000{}:AAH0123456789abcdefghijklmnop", id.len()),
+        bot_user_id: 200001,
+        username: format!("bot_{id}"),
+        name: format!("Bot {id}"),
+        short_description: String::new(),
+        description: String::new(),
+        can_join_groups: true,
+        can_read_all_group_messages: false,
+        supports_inline_queries: false,
+        webhook_url: String::new(),
+        webhook_pending_count: 0,
+        webhook_last_error: String::new(),
+        polling_enabled: false,
+        last_update_id: 0,
+        commands: vec![],
+        auto_replies: vec![],
+        ai_fallback_enabled: false,
+        ai_prompt: String::new(),
+        kb_categories: vec![],
+        status: "正常".into(),
+        last_error: String::new(),
+        tags: vec![tag.into()],
+        remark: String::new(),
+        total_sent: 0,
+        total_received: 0,
+        created_at: "2026-12-25 10:00:00".into(),
+        updated_at: "2026-12-25 10:00:00".into(),
+        ..ManagedBotRecord::default()
+    };
+    let bot_a = mk_bot("b_alpha", "brandA");
+    let bot_b = mk_bot("b_beta", "brandB");
+    storage.upsert_managed_bot(&bot_a).unwrap();
+    storage.upsert_managed_bot(&bot_b).unwrap();
+
+    // Seed mixed subscribers for bot_a: active private, blocked private, active group
+    for sub in [
+        BotSubscriberRecord {
+            bot_id: "b_alpha".into(),
+            chat_id: 777001,
+            chat_type: "private".into(),
+            title: "Alice VIP".into(),
+            username: "alice_vip".into(),
+            last_text: "想了解企业版价格".into(),
+            start_param: String::new(),
+            blocked: false,
+            first_seen_at: "2026-12-25 09:00:00".into(),
+            last_seen_at: "2026-12-25 09:05:00".into(),
+            ..Default::default()
+        },
+        BotSubscriberRecord {
+            bot_id: "b_alpha".into(),
+            chat_id: 777002,
+            chat_type: "private".into(),
+            title: "Blocked Bob".into(),
+            username: "bob_blk".into(),
+            last_text: "/start".into(),
+            start_param: String::new(),
+            blocked: true,
+            first_seen_at: "2026-12-25 09:00:00".into(),
+            last_seen_at: "2026-12-25 09:01:00".into(),
+            ..Default::default()
+        },
+        BotSubscriberRecord {
+            bot_id: "b_alpha".into(),
+            chat_id: -1001234567890,
+            chat_type: "supergroup".into(),
+            title: "VIP Group".into(),
+            username: String::new(),
+            last_text: "hi".into(),
+            start_param: String::new(),
+            blocked: false,
+            first_seen_at: "2026-12-25 09:00:00".into(),
+            last_seen_at: "2026-12-25 09:02:00".into(),
+            ..Default::default()
+        },
+    ] {
+        storage.upsert_bot_subscriber(sub).unwrap();
+    }
+
+    let op_a = AuthPrincipal {
+        username: "op_a".into(),
+        role: "operator".into(),
+        allowed_tags: vec!["brandA".into()],
+        api_key_id: None,
+        is_primary_admin: false,
+        token_version: 1,
+    };
+
+    // 1. Sync active private subscribers to CRM Lead Pool (skips group & blocked)
+    let Json(sync_res) = sync_bot_subscribers_to_crm_handler(
+        State(state.clone()),
+        Extension(op_a.clone()),
+        Path("b_alpha".into()),
+        Json(SyncBotSubscribersToCrmReq {
+            tag: Some("#Bot引流".into()),
+            initial_status: Some("replied".into()),
+            only_with_username: false,
+            chat_ids: vec![],
+            campaign_filter: None,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sync_res["synced"], 1);
+    assert_eq!(sync_res["skipped_non_private"], 1);
+    assert_eq!(sync_res["skipped_blocked"], 1);
+    assert_eq!(sync_res["tag"], "Bot引流");
+    let lead = storage.get_lead_by_user_id(777001).unwrap().unwrap();
+    assert_eq!(lead.username, "alice_vip");
+    assert_eq!(lead.status, "replied");
+    assert_eq!(lead.source, "bot_subscriber");
+    assert_eq!(lead.tag, "Bot引流");
+    assert!(lead.note.contains("企业版价格"));
+    assert!(storage.get_lead_by_user_id(777002).unwrap().is_none());
+
+    // Foreign-tag operator blocked from syncing bot_b
+    let err = sync_bot_subscribers_to_crm_handler(
+        State(state.clone()),
+        Extension(op_a.clone()),
+        Path("b_beta".into()),
+        Json(SyncBotSubscribersToCrmReq::default()),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("无权操作"));
+
+    // 2. Scheduled bot_broadcast payload validation & resolution & multi-tenant isolation
+    let uploads = tmp.join("uploads");
+    let valid_pl = json!({
+        "bot_ids": ["b_alpha"],
+        "bot_tags": [],
+        "scope": "all",
+        "text": "<b>早安播报</b> {first_name}",
+        "parse_mode": "html",
+        "delay_ms": 100,
+        "max_targets_per_bot": 150,
+        "inline_buttons": [[{ "text": "打开官网", "url": "https://example.com", "callback_data": "" }]]
+    });
+    validate_schedule_payload(&uploads, "bot_broadcast", &valid_pl).unwrap();
+
+    // Rejects empty text+photo, bad photo scheme, and out-of-range delay
+    assert!(validate_schedule_payload(&uploads, "bot_broadcast", &json!({ "text": "  " })).is_err());
+    assert!(
+        validate_schedule_payload(
+            &uploads,
+            "bot_broadcast",
+            &json!({ "text": "ok", "photo_url": "javascript:alert(1)" })
+        )
+        .is_err()
+    );
+    assert!(
+        validate_schedule_payload(
+            &uploads,
+            "bot_broadcast",
+            &json!({ "text": "ok", "delay_ms": 10 })
+        )
+        .is_err()
+    );
+
+    // Resolve scheduled bots by explicit id, tag, and wildcard
+    let all_bots = vec![bot_a.clone(), bot_b.clone()];
+    assert_eq!(resolve_scheduled_bots(&all_bots, &["b_alpha".into()], &[]).len(), 1);
+    assert_eq!(resolve_scheduled_bots(&all_bots, &[], &["#brandB".into()]).len(), 1);
+    assert_eq!(resolve_scheduled_bots(&all_bots, &[], &[]).len(), 2);
+
+    // Multi-tenant isolation for bot_broadcast schedules
+    let empty_acc_ids: HashSet<String> = HashSet::new();
+    assert!(schedule_allowed_for_principal_with_storage(
+        &storage,
+        "bot_broadcast",
+        &valid_pl,
+        &op_a,
+        &empty_acc_ids
+    ));
+    assert!(!schedule_allowed_for_principal_with_storage(
+        &storage,
+        "bot_broadcast",
+        &json!({ "bot_ids": ["b_beta"], "text": "hi" }),
+        &op_a,
+        &empty_acc_ids
+    ));
+    assert!(!schedule_allowed_for_principal_with_storage(
+        &storage,
+        "bot_broadcast",
+        &json!({ "bot_ids": [], "bot_tags": [], "text": "wildcard" }),
+        &op_a,
+        &empty_acc_ids
+    ));
+    assert!(schedule_allowed_for_principal_with_storage(
+        &storage,
+        "bot_broadcast",
+        &json!({ "bot_ids": [], "bot_tags": ["#brandA"], "text": "tag ok" }),
+        &op_a,
+        &empty_acc_ids
+    ));
+
+    // 3. RBAC & OpenAPI 3.0.3 parity for Wave 28
+    assert!(role_allows_route("admin", "POST", "/api/bots/b1/subscribers/sync-crm"));
+    assert!(role_allows_route("operator", "POST", "/api/bots/b1/subscribers/sync-crm"));
+    assert!(!role_allows_route("support", "POST", "/api/bots/b1/subscribers/sync-crm"));
+    let spec = build_openapi_spec();
+    assert!(spec["paths"]["/bots/{id}/subscribers/sync-crm"].is_object());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round302_bot_join_request_funnel_group_welcome_and_rule_sandbox_wave29_parity() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    use axum::Json;
+    use axum::extract::{Extension, Path, State};
+    use tokio_util::sync::CancellationToken;
+
+    use crate::api::AppState;
+    use crate::api::bots::{TestBotRuleReq, UpdateBotReq, test_bot_rule_handler, update_bot_handler};
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::{AuthPrincipal, LoginRateLimiter, role_allows_route};
+    use crate::config::AppConfig;
+    use crate::models::{BotAutoReplyRule, BotInlineButton, ManagedBotRecord};
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::telegram::bot_ops::{render_bot_welcome_template, simulate_bot_auto_reply};
+
+    // 1. Welcome template variable rendering (includes {chat_title})
+    let rendered = render_bot_welcome_template(
+        "欢迎 {first_name} ({username}) 加入「{chat_title}」，我是 {bot_name}！",
+        "Alice",
+        "alice_tg",
+        9988,
+        "VIP助手",
+        "核心交流群",
+    );
+    assert_eq!(
+        rendered,
+        "欢迎 Alice (@alice_tg) 加入「核心交流群」，我是 VIP助手！"
+    );
+
+    // 2. Offline rule sandbox simulation (command match, callback match, AI fallback, silent miss)
+    let rules = vec![
+        BotAutoReplyRule {
+            id: "r1".into(),
+            match_type: "command".into(),
+            pattern: "/start".into(),
+            reply_text: "你好 {first_name}，欢迎使用 {bot_name}".into(),
+            parse_mode: "html".into(),
+            inline_buttons: vec![vec![BotInlineButton {
+                text: "看报价".into(),
+                url: String::new(),
+                callback_data: "price".into(),
+            }]],
+            enabled: true,
+            hit_count: 0,
+            ..Default::default()
+        },
+        BotAutoReplyRule {
+            id: "r2".into(),
+            match_type: "callback".into(),
+            pattern: "price".into(),
+            reply_text: "标准版 $99/月".into(),
+            parse_mode: "plain".into(),
+            inline_buttons: vec![],
+            enabled: true,
+            hit_count: 0,
+            ..Default::default()
+        },
+    ];
+    let hit_cmd = simulate_bot_auto_reply(
+        &rules,
+        true,
+        "vip_bot",
+        "VIPBot",
+        "/start@vip_bot ref123",
+        false,
+        "Tom",
+        "tom88",
+    );
+    assert!(hit_cmd.matched);
+    assert_eq!(hit_cmd.rule_index, Some(1));
+    assert_eq!(hit_cmd.rendered_reply, "你好 Tom，欢迎使用 VIPBot");
+    assert_eq!(hit_cmd.inline_buttons.len(), 1);
+    assert!(!hit_cmd.would_trigger_ai_fallback);
+
+    let hit_cb = simulate_bot_auto_reply(&rules, true, "vip_bot", "VIPBot", "price", true, "Tom", "tom88");
+    assert!(hit_cb.matched);
+    assert_eq!(hit_cb.rule_index, Some(2));
+    assert_eq!(hit_cb.rendered_reply, "标准版 $99/月");
+
+    let ai_fall = simulate_bot_auto_reply(&rules, true, "vip_bot", "VIPBot", "怎么付款？", false, "Tom", "");
+    assert!(!ai_fall.matched);
+    assert!(ai_fall.would_trigger_ai_fallback);
+
+    let miss_no_ai = simulate_bot_auto_reply(&rules, false, "vip_bot", "VIPBot", "hello", false, "Tom", "");
+    assert!(!miss_no_ai.matched);
+    assert!(!miss_no_ai.would_trigger_ai_fallback);
+
+    // 3. Handler persistence for Join-Request Funnel + Group Welcome + Draft Rule Sandbox
+    let tmp = std::env::temp_dir().join(format!("tg-hub-r302-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8000,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "secret".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 50,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        tmp.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(crate::telegram::account_ops::PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let bot = ManagedBotRecord {
+        id: "b_funnel".into(),
+        token: "300001:AAH0123456789abcdefghijklmnop".into(),
+        bot_user_id: 300001,
+        username: "funnel_bot".into(),
+        name: "FunnelBot".into(),
+        status: "正常".into(),
+        tags: vec!["growth".into()],
+        created_at: "2026-12-25 10:00:00".into(),
+        updated_at: "2026-12-25 10:00:00".into(),
+        ..ManagedBotRecord::default()
+    };
+    storage.upsert_managed_bot(&bot).unwrap();
+
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        allowed_tags: vec![],
+        api_key_id: None,
+        is_primary_admin: true,
+        token_version: 1,
+    };
+
+    let Json(upd_res) = update_bot_handler(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Path("b_funnel".into()),
+        Json(UpdateBotReq {
+            token: None,
+            remark: None,
+            tags: None,
+            auto_replies: Some(rules.clone()),
+            ai_fallback_enabled: Some(true),
+            ai_prompt: None,
+            kb_categories: None,
+            auto_approve_join_requests: Some(true),
+            join_request_welcome_text: Some("欢迎 {first_name} 申请加入 {chat_title}！".into()),
+            join_request_welcome_buttons: Some(vec![vec![BotInlineButton {
+                text: "进入官网".into(),
+                url: "https://example.com".into(),
+                callback_data: String::new(),
+            }]]),
+            join_request_auto_crm: Some(true),
+            group_welcome_enabled: Some(true),
+            group_welcome_text: Some("🎉 欢迎 {first_name} 来到 {chat_title}！".into()),
+            group_welcome_buttons: Some(vec![]),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(upd_res["bot"]["auto_approve_join_requests"], true);
+    assert_eq!(upd_res["bot"]["join_request_auto_crm"], true);
+    assert_eq!(upd_res["bot"]["group_welcome_enabled"], true);
+    assert_eq!(
+        upd_res["bot"]["join_request_welcome_buttons"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Sandbox test endpoint works on saved rules and unsaved draft override
+    let Json(test_res) = test_bot_rule_handler(
+        State(state.clone()),
+        Extension(admin),
+        Path("b_funnel".into()),
+        Json(TestBotRuleReq {
+            text: "/start".into(),
+            first_name: Some("Lily".into()),
+            username: Some("lily_vip".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(test_res["result"]["matched"], true);
+    assert_eq!(test_res["result"]["rendered_reply"], "你好 Lily，欢迎使用 FunnelBot");
+
+    // 4. RBAC & OpenAPI 3.0.3 parity for Wave 29
+    assert!(role_allows_route("admin", "POST", "/api/bots/b1/test-rule"));
+    assert!(role_allows_route("operator", "POST", "/api/bots/b1/test-rule"));
+    assert!(!role_allows_route("support", "POST", "/api/bots/b1/test-rule"));
+    let spec = build_openapi_spec();
+    assert!(spec["paths"]["/bots/{id}/test-rule"].is_object());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round303_bot_document_multipart_pin_protect_wave30_parity() {
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::role_allows_route;
+    use crate::models::BotInlineButton;
+    use crate::telegram::bot_ops::build_multipart_send_document_body;
+
+    // 1. Multipart document upload payload carries protect_content, reply_markup, safe filename & payload bytes
+    let btns = vec![vec![BotInlineButton {
+        text: "查看详情".into(),
+        url: "https://example.com/pdf".into(),
+        callback_data: String::new(),
+    }]];
+    let body = build_multipart_send_document_body(
+        "BOUND303",
+        "-1001234567890",
+        "<b>最新报价单</b>",
+        "html",
+        &btns,
+        true,
+        true,
+        "../evil\"quote/price_list.pdf",
+        "application/pdf",
+        b"%PDF-1.7-DATA",
+    );
+    let txt = String::from_utf8_lossy(&body);
+    assert!(txt.contains("name=\"chat_id\"\r\n\r\n-1001234567890"));
+    assert!(txt.contains("name=\"parse_mode\"\r\n\r\nHTML"));
+    assert!(txt.contains("name=\"disable_notification\"\r\n\r\ntrue"));
+    assert!(txt.contains("name=\"protect_content\"\r\n\r\ntrue"));
+    assert!(txt.contains("name=\"reply_markup\""));
+    assert!(txt.contains("name=\"document\"; filename=\"..evilquoteprice_list.pdf\""));
+    assert!(txt.contains("Content-Type: application/pdf"));
+    assert!(txt.contains("%PDF-1.7-DATA"));
+
+    // 2. RBAC & OpenAPI 3.0.3 parity for /bots/{id}/send-document
+    assert!(role_allows_route("admin", "POST", "/api/bots/b1/send-document"));
+    assert!(role_allows_route("operator", "POST", "/api/bots/b1/send-document"));
+    assert!(!role_allows_route("support", "POST", "/api/bots/b1/send-document"));
+    let spec = build_openapi_spec();
+    assert!(spec["paths"]["/bots/{id}/send-document"].is_object());
+}
+
+#[test]
+fn test_round304_account_ttl_and_sensitive_content_settings_wave31_parity() {
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::tasks::workers::SecurityHardenTaskConfig;
+    use crate::telegram::account_ops::validate_account_ttl_days;
+
+    // 1. Account inactivity self-destruct TTL validator (30..=730 days)
+    assert_eq!(validate_account_ttl_days(30).unwrap(), 30);
+    assert_eq!(validate_account_ttl_days(180).unwrap(), 180);
+    assert_eq!(validate_account_ttl_days(365).unwrap(), 365);
+    assert_eq!(validate_account_ttl_days(548).unwrap(), 548);
+    assert_eq!(validate_account_ttl_days(730).unwrap(), 730);
+    assert!(validate_account_ttl_days(0).is_err());
+    assert!(validate_account_ttl_days(29).is_err());
+    assert!(validate_account_ttl_days(731).is_err());
+
+    // 2. SecurityHardenTaskConfig deserializes Wave 31 fields cleanly with backward-compatible defaults
+    let legacy_cfg: SecurityHardenTaskConfig = serde_json::from_value(serde_json::json!({
+        "account_ids": ["a1"],
+        "hide_phone": true
+    }))
+    .unwrap();
+    assert_eq!(legacy_cfg.account_ttl_days, None);
+    assert!(!legacy_cfg.enable_sensitive_content);
+
+    let full_cfg: SecurityHardenTaskConfig = serde_json::from_value(serde_json::json!({
+        "account_ids": ["a1"],
+        "account_ttl_days": 548,
+        "enable_sensitive_content": true
+    }))
+    .unwrap();
+    assert_eq!(full_cfg.account_ttl_days, Some(548));
+    assert!(full_cfg.enable_sensitive_content);
+
+    // 3. OpenAPI 3.0.3 documents account_ttl_days & sensitive_enabled on /accounts/{id}/privacy
+    let spec = build_openapi_spec();
+    let props = &spec["paths"]["/accounts/{id}/privacy"]["patch"]["requestBody"]["content"]
+        ["application/json"]["schema"]["properties"];
+    assert!(props["account_ttl_days"].is_object());
+    assert!(props["sensitive_enabled"].is_object());
+}
+
+#[test]
+fn test_round305_phone_dialog_resolver_and_forum_signature_toggles_wave32_parity() {
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::telegram::group_ops::group_security_toggle_label;
+    use crate::telegram::history_ops::normalize_telegram_phone_input;
+
+    // 1. Phone number detection for contacts.resolvePhone (rejects invite links & usernames)
+    assert_eq!(
+        normalize_telegram_phone_input("+86 138-0013-8000"),
+        Some("8613800138000".into())
+    );
+    assert_eq!(
+        normalize_telegram_phone_input("+1 (415) 555-0199"),
+        Some("14155550199".into())
+    );
+    assert_eq!(normalize_telegram_phone_input("@alice_tg"), None);
+    assert_eq!(normalize_telegram_phone_input("t.me/+AbCdEf12345"), None);
+    assert_eq!(normalize_telegram_phone_input("+123"), None); // too short
+    assert_eq!(normalize_telegram_phone_input("+1234567890123456"), None); // too long
+    assert_eq!(normalize_telegram_phone_input("8613800138000"), None); // missing explicit +
+
+    // 2. Group/channel Forum & Signature toggle labels
+    assert!(group_security_toggle_label("forum", true).unwrap().contains("Forum"));
+    assert!(group_security_toggle_label("forum", false).is_ok());
+    assert!(group_security_toggle_label("signatures", true).unwrap().contains("署名"));
+    assert!(group_security_toggle_label("signatures", false).is_ok());
+    assert!(group_security_toggle_label("signature_profiles", true).is_ok());
+    assert!(group_security_toggle_label("unknown_toggle", true).is_err());
+
+    // 3. OpenAPI 3.0.3 enum parity for /accounts/{id}/groups/{group_id}/toggles
+    let spec = build_openapi_spec();
+    let toggle_enum = spec["paths"]["/accounts/{id}/groups/{group_id}/toggles"]["post"]
+        ["requestBody"]["content"]["application/json"]["schema"]["properties"]["setting"]["enum"]
+        .as_array()
+        .unwrap();
+    assert!(toggle_enum.iter().any(|v| v == "forum"));
+    assert!(toggle_enum.iter().any(|v| v == "signatures"));
+    assert!(toggle_enum.iter().any(|v| v == "signature_profiles"));
+}
+
+#[tokio::test]
+async fn test_round306_bot_inline_mode_command_scopes_and_sandbox_wave33_parity() {
+    use axum::Json;
+    use axum::extract::{Extension, Path, State};
+    use crate::api::AppState;
+    use crate::api::bots::{
+        CloneBotConfigReq, TestBotRuleReq, UpdateBotReq, clone_bot_config_handler,
+        test_bot_rule_handler, update_bot_handler,
+    };
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::{AuthPrincipal, LoginRateLimiter, role_allows_route};
+    use crate::config::AppConfig;
+    use crate::models::{BotInlineArticle, BotInlineButton, ManagedBotRecord};
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::telegram::bot_ops::{
+        bot_command_scope_payload, build_inline_query_results_for_user,
+        normalize_bot_command_scope, validate_bot_inline_articles,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    // 1. BotCommandScope normalization & official payload
+    assert_eq!(normalize_bot_command_scope(None).unwrap(), "default");
+    assert_eq!(normalize_bot_command_scope(Some("private")).unwrap(), "all_private_chats");
+    assert_eq!(normalize_bot_command_scope(Some("all_group_chats")).unwrap(), "all_group_chats");
+    assert_eq!(
+        normalize_bot_command_scope(Some("all_chat_administrators")).unwrap(),
+        "all_chat_administrators"
+    );
+    assert!(normalize_bot_command_scope(Some("bad_scope")).is_err());
+    assert!(bot_command_scope_payload("default").is_none());
+    assert_eq!(
+        bot_command_scope_payload("all_private_chats").unwrap()["type"],
+        "all_private_chats"
+    );
+
+    // 2. Inline article validation (SSRF / non-HTTPS / missing fields / valid normalization)
+    let bad_ssrf = vec![BotInlineArticle {
+        title: "内网探测".into(),
+        message_text: "test".into(),
+        thumb_url: "https://127.0.0.1/a.png".into(),
+        ..BotInlineArticle::default()
+    }];
+    assert!(validate_bot_inline_articles(&bad_ssrf).is_err());
+    let bad_http = vec![BotInlineArticle {
+        title: "明文缩略图".into(),
+        message_text: "test".into(),
+        thumb_url: "http://example.com/a.png".into(),
+        ..BotInlineArticle::default()
+    }];
+    assert!(validate_bot_inline_articles(&bad_http).is_err());
+
+    let articles = validate_bot_inline_articles(&[
+        BotInlineArticle {
+            id: "vip_card".into(),
+            title: "官方 VIP 报价卡".into(),
+            description: "点击直达套餐说明".into(),
+            keywords: "vip,报价,price".into(),
+            message_text: "嗨 {first_name}，欢迎查看 {bot_name} VIP 方案！".into(),
+            parse_mode: "html".into(),
+            thumb_url: "https://example.com/thumb.png".into(),
+            inline_buttons: vec![vec![BotInlineButton {
+                text: "立即开通".into(),
+                url: "https://example.com/buy".into(),
+                callback_data: String::new(),
+            }]],
+            enabled: true,
+        },
+        BotInlineArticle {
+            id: "support_card".into(),
+            title: "7x24 人工客服入口".into(),
+            description: "售后问题联系".into(),
+            keywords: "客服,help".into(),
+            message_text: "请联系官方客服 @{username}".into(),
+            parse_mode: "plain".into(),
+            enabled: true,
+            ..BotInlineArticle::default()
+        },
+        BotInlineArticle {
+            id: "disabled_card".into(),
+            title: "禁用卡片".into(),
+            keywords: "vip".into(),
+            message_text: "不应返回".into(),
+            enabled: false,
+            ..BotInlineArticle::default()
+        },
+    ])
+    .unwrap();
+    assert_eq!(articles.len(), 3);
+
+    // 3. Inline query matching & official answerInlineQuery result serialization
+    let (all_api, all_prev) =
+        build_inline_query_results_for_user(&articles, "MatrixBot", "", "Alice", "alice_tg", 88);
+    assert_eq!(all_api.len(), 2); // disabled skipped
+    assert_eq!(all_prev[0].id, "vip_card");
+    assert_eq!(all_api[0]["type"], "article");
+    assert_eq!(all_api[0]["thumbnail_url"], "https://example.com/thumb.png");
+    assert_eq!(
+        all_api[0]["input_message_content"]["message_text"],
+        "嗨 Alice，欢迎查看 MatrixBot VIP 方案！"
+    );
+    assert!(all_api[0]["reply_markup"]["inline_keyboard"].is_array());
+
+    let (_, matched_vip) =
+        build_inline_query_results_for_user(&articles, "MatrixBot", "VIP", "Bob", "bob", 99);
+    assert_eq!(matched_vip.len(), 1);
+    assert_eq!(matched_vip[0].id, "vip_card");
+    assert!(matched_vip[0].score >= 30);
+
+    // 4. End-to-end API update + inline sandbox + cross-bot clone parity
+    let tmp = std::env::temp_dir().join(format!("tghub_w33_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let now = crate::storage::now_str();
+    storage
+        .upsert_managed_bot(&ManagedBotRecord {
+            id: "b_src".into(),
+            token: "9000111222:AAInlineSourceToken0123456789abcdef".into(),
+            bot_user_id: 9000111222,
+            username: "inline_src_bot".into(),
+            name: "InlineSrcBot".into(),
+            supports_inline_queries: true,
+            status: "正常".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            ..ManagedBotRecord::default()
+        })
+        .unwrap();
+    storage
+        .upsert_managed_bot(&ManagedBotRecord {
+            id: "b_dst".into(),
+            token: "9000333444:AAInlineTargetToken0123456789abcdef".into(),
+            bot_user_id: 9000333444,
+            username: "inline_dst_bot".into(),
+            name: "InlineDstBot".into(),
+            status: "正常".into(),
+            created_at: now.clone(),
+            updated_at: now,
+            ..ManagedBotRecord::default()
+        })
+        .unwrap();
+
+    let (sse_tx, _) = broadcast::channel(16);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let uploads = tmp.join("uploads");
+    std::fs::create_dir_all(&uploads).unwrap();
+    let tasks = TaskManager::new(storage.clone(), uploads, history_pool.clone(), sse_tx.clone());
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8000,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_32_bytes_long_enough!!".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let state = AppState {
+        config: cfg,
+        storage: storage.clone(),
+        tasks,
+        phone_logins: Arc::new(crate::telegram::account_ops::PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        allowed_tags: vec![],
+        api_key_id: None,
+        is_primary_admin: true,
+        token_version: 1,
+    };
+
+    let Json(upd) = update_bot_handler(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Path("b_src".into()),
+        Json(UpdateBotReq {
+            inline_articles: Some(articles.clone()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(upd["bot"]["inline_articles"].as_array().unwrap().len(), 3);
+
+    // Inline sandbox allows empty query (default recommended cards) & keyword query
+    let Json(sb_empty) = test_bot_rule_handler(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Path("b_src".into()),
+        Json(TestBotRuleReq {
+            text: String::new(),
+            is_inline_query: true,
+            first_name: Some("Tom".into()),
+            username: Some("tom_tg".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sb_empty["mode"], "inline_query");
+    assert_eq!(sb_empty["count"], 2);
+    assert_eq!(sb_empty["supports_inline_queries"], true);
+
+    // Clone config copies inline_articles to target Bot
+    let Json(cl_res) = clone_bot_config_handler(
+        State(state.clone()),
+        Extension(admin),
+        Path("b_src".into()),
+        Json(CloneBotConfigReq {
+            target_bot_ids: vec!["b_dst".into()],
+            copy_auto_replies: true,
+            copy_ai_config: false,
+            copy_commands: false,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cl_res["cloned_count"], 1);
+    let cloned_dst = storage.get_managed_bot("b_dst").unwrap().unwrap();
+    assert_eq!(cloned_dst.inline_articles.len(), 3);
+    assert_eq!(cloned_dst.inline_articles[0].title, "官方 VIP 报价卡");
+
+    // 5. RBAC & OpenAPI parity
+    assert!(role_allows_route("admin", "GET", "/api/bots/b1/commands"));
+    assert!(role_allows_route("operator", "GET", "/api/bots/b1/commands"));
+    assert!(!role_allows_route("support", "GET", "/api/bots/b1/commands"));
+    let spec = build_openapi_spec();
+    assert!(spec["paths"]["/bots/{id}/commands"]["get"].is_object());
+    assert!(spec["paths"]["/bots/{id}/commands"]["put"].is_object());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round307_channel_relay_bot_dual_engine_publish_wave34_parity() {
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use crate::api::AppState;
+    use crate::api::growth::{CreateRelayReq, SaveRelayPresetReq, create_relay_task, save_relay_preset};
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, BotInlineButton, BroadcastTarget, ManagedBotRecord};
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::{find_bot_relay_self_loop, normalize_bot_relay_targets};
+    use crate::telegram::bot_ops::build_multipart_send_photo_body_protected;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    // 1. Bot target normalization & deduplication
+    let targets = normalize_bot_relay_targets(&[
+        "https://t.me/OfficialNews".into(),
+        "@officialnews".into(),
+        "-1001999888777".into(),
+        "0".into(),
+        "bad target with spaces".into(),
+        "t.me/vip_channel/123".into(),
+    ]);
+    assert_eq!(targets, vec!["@OfficialNews", "-1001999888777", "@vip_channel"]);
+
+    // 2. Bot self-loop detector catches -100{group_id} and raw group_id overlaps
+    let src = vec![BroadcastTarget {
+        account_id: "acc1".into(),
+        account_label: "Reader1".into(),
+        group_id: 1999888777,
+        group_title: "SourceCh".into(),
+        group_type: "频道".into(),
+        access_hash: None,
+        peer_kind: "channel".into(),
+        topic_id: None,
+    }];
+    let loops = find_bot_relay_self_loop(&src, &["-1001999888777".into(), "@other_ch".into()]);
+    assert_eq!(loops, vec!["-1001999888777"]);
+
+    // 3. Protected photo multipart builder encodes protect_content & reply_markup
+    let btns = vec![vec![BotInlineButton {
+        text: "官网直达".into(),
+        url: "https://example.com".into(),
+        callback_data: String::new(),
+    }]];
+    let mp = build_multipart_send_photo_body_protected(
+        "BND34",
+        "@OfficialNews",
+        "洗稿快讯正文",
+        "plain",
+        &btns,
+        true,
+        true,
+        "news.jpg",
+        "image/jpeg",
+        b"JPEGDATA",
+    );
+    let mp_str = String::from_utf8_lossy(&mp);
+    assert!(mp_str.contains("name=\"protect_content\"\r\n\r\ntrue"));
+    assert!(mp_str.contains("name=\"disable_notification\"\r\n\r\ntrue"));
+    assert!(mp_str.contains("name=\"reply_markup\""));
+    assert!(mp_str.contains("官网直达"));
+
+    // 4. End-to-end pure-Bot relay preset + task creation + RBAC tag isolation + self-loop rejection
+    let tmp = std::env::temp_dir().join(format!("tghub_w34_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let now = crate::storage::now_str();
+    storage
+        .upsert_account(&AccountRecord {
+            id: "acc_reader".into(),
+            session_path: tmp.join("reader.session").to_string_lossy().into(),
+            json_path: tmp.join("reader.json").to_string_lossy().into(),
+            phone: "+8613800001111".into(),
+            fingerprint: "fp_r".into(),
+            name: "ReaderA".into(),
+            username: "reader_a".into(),
+            status: "可用".into(),
+            about: None,
+            restriction_status: "正常".into(),
+            restriction_checked_at: now.clone(),
+            restriction_note: String::new(),
+            restriction_raw: String::new(),
+            restriction_until: String::new(),
+            connection: AccountConnection::default(),
+            remark: String::new(),
+            tags: vec!["teamA".into()],
+            is_master: false,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+    storage
+        .upsert_managed_bot(&ManagedBotRecord {
+            id: "bot_a".into(),
+            token: "8800112233:AABotRelayTeamAToken0123456789abcdef".into(),
+            bot_user_id: 8800112233,
+            username: "relay_pub_a_bot".into(),
+            name: "RelayPubA".into(),
+            tags: vec!["teamA".into()],
+            status: "正常".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            ..ManagedBotRecord::default()
+        })
+        .unwrap();
+    storage
+        .upsert_managed_bot(&ManagedBotRecord {
+            id: "bot_b".into(),
+            token: "8800445566:AABotRelayTeamBToken0123456789abcdef".into(),
+            bot_user_id: 8800445566,
+            username: "relay_pub_b_bot".into(),
+            name: "RelayPubB".into(),
+            tags: vec!["teamB".into()],
+            status: "正常".into(),
+            created_at: now.clone(),
+            updated_at: now,
+            ..ManagedBotRecord::default()
+        })
+        .unwrap();
+
+    let (sse_tx, _) = broadcast::channel(16);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let uploads = tmp.join("uploads");
+    std::fs::create_dir_all(&uploads).unwrap();
+    let tasks = TaskManager::new(storage.clone(), uploads, history_pool.clone(), sse_tx.clone());
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8000,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_32_bytes_long_enough!!".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let state = AppState {
+        config: cfg,
+        storage: storage.clone(),
+        tasks,
+        phone_logins: Arc::new(crate::telegram::account_ops::PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+    let op_a = AuthPrincipal {
+        username: "op_a".into(),
+        role: "operator".into(),
+        allowed_tags: vec!["teamA".into()],
+        api_key_id: None,
+        is_primary_admin: false,
+        token_version: 1,
+    };
+
+    let reader_src = vec![BroadcastTarget {
+        account_id: "acc_reader".into(),
+        account_label: "ReaderA".into(),
+        group_id: 222333444,
+        group_title: "NewsSource".into(),
+        group_type: "频道".into(),
+        access_hash: None,
+        peer_kind: "channel".into(),
+        topic_id: None,
+    }];
+
+    // Cross-tenant Bot B must be forbidden for teamA operator
+    let cross_bot_err = create_relay_task(
+        State(state.clone()),
+        Extension(op_a.clone()),
+        Json(CreateRelayReq {
+            sources: reader_src.clone(),
+            targets: vec![],
+            publish_bot_id: "bot_b".into(),
+            publish_bot_targets: vec!["@my_ch".into()],
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert!(cross_bot_err.is_err());
+
+    // Self-loop via Bot numeric chat_id must be rejected
+    let loop_err = create_relay_task(
+        State(state.clone()),
+        Extension(op_a.clone()),
+        Json(CreateRelayReq {
+            sources: reader_src.clone(),
+            targets: vec![],
+            publish_bot_id: "bot_a".into(),
+            publish_bot_targets: vec!["-1000222333444".into(), "-100222333444".into()],
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert!(loop_err.is_err());
+
+    // Valid pure-Bot preset save succeeds with empty personal-account targets
+    let Json(saved_preset) = save_relay_preset(
+        State(state.clone()),
+        Extension(op_a.clone()),
+        Json(SaveRelayPresetReq {
+            name: "Bot双引擎快讯预设".into(),
+            sources: reader_src.clone(),
+            targets: vec![],
+            publish_bot_id: "bot_a".into(),
+            publish_bot_targets: vec!["https://t.me/teamA_news".into()],
+            publish_bot_buttons: btns.clone(),
+            publish_bot_protect_content: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved_preset.publish_bot_id, "bot_a");
+    assert_eq!(saved_preset.publish_bot_targets, vec!["@teamA_news"]);
+    assert_eq!(saved_preset.publish_bot_buttons.len(), 1);
+    assert!(saved_preset.publish_bot_protect_content);
+
+    // Valid pure-Bot relay task creation succeeds even with empty personal-account targets
+    let Json(created_task) = create_relay_task(
+        State(state.clone()),
+        Extension(op_a),
+        Json(CreateRelayReq {
+            name: Some("Bot快讯搬运".into()),
+            sources: reader_src,
+            targets: vec![],
+            publish_bot_id: "bot_a".into(),
+            publish_bot_targets: vec!["@teamA_news".into()],
+            publish_bot_buttons: btns,
+            publish_bot_protect_content: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(created_task.config["publish_bot_id"], "bot_a");
+    assert_eq!(created_task.config["publish_bot_protect_content"], true);
+    let _ = state.tasks.stop_task(&created_task.id);
+
+    // 5. OpenAPI summary updated
+    let spec = build_openapi_spec();
+    assert!(
+        spec["paths"]["/relay/tasks"]["post"]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Managed Bot")
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round308_bot_deeplink_attribution_and_batch_governance_wave35_parity() {
+    use axum::Json;
+    use axum::extract::{Extension, Path, State};
+    use crate::api::AppState;
+    use crate::api::bots::{
+        BatchDeleteBotsReq, BatchUpdateBotTagsReq, SyncBotSubscribersToCrmReq,
+        batch_delete_bots_handler, batch_update_bot_tags_handler, list_bot_subscribers_handler,
+        sync_bot_subscribers_to_crm_handler,
+    };
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::{AuthPrincipal, LoginRateLimiter, role_allows_route};
+    use crate::config::AppConfig;
+    use crate::models::{BotSubscriberRecord, ManagedBotRecord};
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::telegram::bot_ops::{compute_bot_campaign_stats, extract_bot_start_param};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    // 1. /start deep-link extraction (with @botname, whitespace, illegal char stripping)
+    assert_eq!(extract_bot_start_param("/start kol_alice"), "kol_alice");
+    assert_eq!(extract_bot_start_param("/START@my_bot   ads-2026!@# "), "ads-2026");
+    assert_eq!(extract_bot_start_param("/start"), "");
+    assert_eq!(extract_bot_start_param("hello world"), "");
+
+    // 2. First-touch attribution persistence + campaign retention statistics
+    let tmp = std::env::temp_dir().join(format!("tghub_w35_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let now = crate::storage::now_str();
+    for (id, tag) in [("b1", "teamA"), ("b2", "teamA"), ("b3", "teamB")] {
+        storage
+            .upsert_managed_bot(&ManagedBotRecord {
+                id: id.into(),
+                token: format!("77001122{}:AADeepLinkGovToken0123456789abcdef", id.chars().last().unwrap()),
+                bot_user_id: 770011220,
+                username: format!("gov_{id}_bot"),
+                name: format!("GovBot {id}"),
+                tags: vec![tag.into()],
+                status: "正常".into(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                ..ManagedBotRecord::default()
+            })
+            .unwrap();
+    }
+
+    // First-touch attribution preserved on subsequent interactions
+    storage
+        .upsert_bot_subscriber(BotSubscriberRecord {
+            bot_id: "b1".into(),
+            chat_id: 5001,
+            chat_type: "private".into(),
+            title: "Alice".into(),
+            username: "alice_dl".into(),
+            last_text: "/start kol_alice".into(),
+            start_param: "kol_alice".into(),
+            blocked: false,
+            first_seen_at: "2026-12-25 08:00:00".into(),
+            last_seen_at: "2026-12-25 08:00:00".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    storage
+        .upsert_bot_subscriber(BotSubscriberRecord {
+            bot_id: "b1".into(),
+            chat_id: 5001,
+            chat_type: "private".into(),
+            title: "Alice".into(),
+            username: "alice_dl".into(),
+            last_text: "/start another_campaign".into(),
+            start_param: "another_campaign".into(),
+            blocked: false,
+            first_seen_at: "2026-12-25 08:00:00".into(),
+            last_seen_at: "2026-12-25 09:00:00".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    storage
+        .upsert_bot_subscriber(BotSubscriberRecord {
+            bot_id: "b1".into(),
+            chat_id: 5002,
+            chat_type: "private".into(),
+            title: "Bob".into(),
+            username: "bob_dl".into(),
+            last_text: "/start kol_alice".into(),
+            start_param: "kol_alice".into(),
+            blocked: true,
+            first_seen_at: "2026-12-25 08:05:00".into(),
+            last_seen_at: "2026-12-25 08:10:00".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    storage
+        .upsert_bot_subscriber(BotSubscriberRecord {
+            bot_id: "b1".into(),
+            chat_id: 5003,
+            chat_type: "private".into(),
+            title: "Carol".into(),
+            username: "carol_dl".into(),
+            last_text: "/start ads_google".into(),
+            start_param: "ads_google".into(),
+            blocked: false,
+            first_seen_at: "2026-12-25 08:20:00".into(),
+            last_seen_at: "2026-12-25 08:20:00".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let subs = storage.list_bot_subscribers("b1").unwrap();
+    let u5001 = subs.iter().find(|s| s.chat_id == 5001).unwrap();
+    assert_eq!(u5001.start_param, "kol_alice"); // first-touch preserved!
+
+    let stats = compute_bot_campaign_stats(&subs);
+    assert_eq!(stats.len(), 2);
+    assert_eq!(stats[0].campaign, "kol_alice");
+    assert_eq!(stats[0].total, 2);
+    assert_eq!(stats[0].active, 1);
+    assert_eq!(stats[0].retention_pct, 50);
+    assert_eq!(stats[1].campaign, "ads_google");
+    assert_eq!(stats[1].retention_pct, 100);
+
+    // 3. End-to-end API: campaigns in subscribers response, campaign-filtered CRM sync, batch tags & batch delete with RBAC
+    let (sse_tx, _) = broadcast::channel(16);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let uploads = tmp.join("uploads");
+    std::fs::create_dir_all(&uploads).unwrap();
+    let tasks = TaskManager::new(storage.clone(), uploads, history_pool.clone(), sse_tx.clone());
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8000,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_32_bytes_long_enough!!".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let state = AppState {
+        config: cfg,
+        storage: storage.clone(),
+        tasks,
+        phone_logins: Arc::new(crate::telegram::account_ops::PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+    let op_a = AuthPrincipal {
+        username: "op_a".into(),
+        role: "operator".into(),
+        allowed_tags: vec!["teamA".into()],
+        api_key_id: None,
+        is_primary_admin: false,
+        token_version: 1,
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        allowed_tags: vec![],
+        api_key_id: None,
+        is_primary_admin: true,
+        token_version: 1,
+    };
+
+    let Json(sub_list) = list_bot_subscribers_handler(
+        State(state.clone()),
+        Extension(op_a.clone()),
+        Path("b1".into()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sub_list["campaigns"].as_array().unwrap().len(), 2);
+
+    // Sync only kol_alice campaign to CRM (5002 is blocked so only 5001 should sync)
+    let Json(crm_res) = sync_bot_subscribers_to_crm_handler(
+        State(state.clone()),
+        Extension(op_a.clone()),
+        Path("b1".into()),
+        Json(SyncBotSubscribersToCrmReq {
+            tag: Some("src_kol_alice".into()),
+            initial_status: Some("replied".into()),
+            only_with_username: false,
+            chat_ids: vec![],
+            campaign_filter: Some("kol_alice".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(crm_res["synced"], 1);
+    let leads = storage.list_leads(None, None, None, 100).unwrap();
+    assert_eq!(leads.len(), 1);
+    assert_eq!(leads[0].user_id, 5001);
+    assert!(leads[0].note.contains("kol_alice"));
+    assert!(leads[0].source_group.contains("kol_alice"));
+
+    // Scoped operator cannot strip its own only authorized tag from b1
+    let orphan_err = batch_update_bot_tags_handler(
+        State(state.clone()),
+        Extension(op_a.clone()),
+        Json(BatchUpdateBotTagsReq {
+            bot_ids: vec!["b1".into()],
+            mode: "remove".into(),
+            tags: vec!["teamA".into()],
+        }),
+    )
+    .await;
+    assert!(orphan_err.is_err());
+
+    // Admin batch-adds #vip tag across b1 & b2
+    let Json(tag_res) = batch_update_bot_tags_handler(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(BatchUpdateBotTagsReq {
+            bot_ids: vec!["b1".into(), "b2".into()],
+            mode: "add".into(),
+            tags: vec!["vip".into()],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(tag_res["updated"], 2);
+    assert!(storage.get_managed_bot("b2").unwrap().unwrap().tags.contains(&"vip".to_string()));
+
+    // Scoped operator batch-delete skips unauthorized b3 and deletes authorized b2
+    let Json(del_res) = batch_delete_bots_handler(
+        State(state.clone()),
+        Extension(op_a),
+        Json(BatchDeleteBotsReq {
+            bot_ids: vec!["b2".into(), "b3".into()],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(del_res["deleted"], 1);
+    assert_eq!(del_res["skipped"], 1);
+    assert!(storage.get_managed_bot("b2").unwrap().is_none());
+    assert!(storage.get_managed_bot("b3").unwrap().is_some());
+
+    // 4. RBAC & OpenAPI 3.0.3 parity
+    assert!(role_allows_route("admin", "POST", "/api/bots/batch-tags"));
+    assert!(role_allows_route("operator", "POST", "/api/bots/batch-delete"));
+    assert!(!role_allows_route("support", "POST", "/api/bots/batch-tags"));
+    let spec = build_openapi_spec();
+    assert!(spec["paths"]["/bots/batch-tags"].is_object());
+    assert!(spec["paths"]["/bots/batch-delete"].is_object());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round309_channel_post_comments_thread_and_account_birthday_wave36_parity() {
+    use grammers_tl_types as tl;
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::role_allows_route;
+    use crate::telegram::account_ops::validate_account_birthday;
+    use crate::telegram::history_ops::extract_post_comments_from_tl;
+
+    // 1. Account birthday validation (leap year, month/day bounds, optional year)
+    let b1 = validate_account_birthday(29, 2, Some(2000)).unwrap();
+    assert_eq!((b1.day, b1.month, b1.year), (29, 2, Some(2000)));
+    assert!(validate_account_birthday(29, 2, Some(1999)).is_err()); // non-leap year rejected
+    assert!(validate_account_birthday(29, 2, None).is_ok()); // year omitted allows Feb 29
+    assert!(validate_account_birthday(31, 4, Some(1995)).is_err());
+    assert!(validate_account_birthday(10, 13, Some(1995)).is_err());
+    assert!(validate_account_birthday(10, 5, Some(1800)).is_err());
+
+    // 2. Post comments TL extraction resolves senders and sorts chronologically ascending
+    let raw_resp = tl::enums::messages::Messages::ChannelMessages(
+        tl::types::messages::ChannelMessages {
+            inexact: false,
+            pts: 10,
+            count: 2,
+            offset_id_offset: None,
+            messages: vec![
+                tl::enums::Message::Message(tl::types::Message {
+                    out: false,
+                    mentioned: false,
+                    media_unread: false,
+                    silent: false,
+                    post: false,
+                    from_scheduled: false,
+                    legacy: false,
+                    edit_hide: false,
+                    pinned: false,
+                    noforwards: false,
+                    invert_media: false,
+                    offline: false,
+                    video_processing_pending: false,
+                    paid_suggested_post_stars: false,
+                    paid_suggested_post_ton: false,
+                    id: 202,
+                    from_id: Some(tl::enums::Peer::User(tl::types::PeerUser { user_id: 9001 })),
+                    from_boosts_applied: None,
+                    from_rank: None,
+                    peer_id: tl::enums::Peer::Channel(tl::types::PeerChannel { channel_id: 555 }),
+                    saved_peer_id: None,
+                    fwd_from: None,
+                    via_bot_id: None,
+                    via_business_bot_id: None,
+                    guestchat_via_from: None,
+                    reply_to: None,
+                    date: 1700000200,
+                    message: "请问企业版多少钱？".into(),
+                    media: None,
+                    reply_markup: None,
+                    entities: None,
+                    views: None,
+                    forwards: None,
+                    replies: None,
+                    edit_date: None,
+                    post_author: None,
+                    grouped_id: None,
+                    reactions: None,
+                    restriction_reason: None,
+                    ttl_period: None,
+                    quick_reply_shortcut_id: None,
+                    effect: None,
+                    factcheck: None,
+                    report_delivery_until_date: None,
+                    paid_message_stars: None,
+                    suggested_post: None,
+                    schedule_repeat_period: None,
+                    summary_from_language: None,
+                    rich_message: None,
+                }),
+                tl::enums::Message::Message(tl::types::Message {
+                    out: true,
+                    mentioned: false,
+                    media_unread: false,
+                    silent: false,
+                    post: false,
+                    from_scheduled: false,
+                    legacy: false,
+                    edit_hide: false,
+                    pinned: false,
+                    noforwards: false,
+                    invert_media: false,
+                    offline: false,
+                    video_processing_pending: false,
+                    paid_suggested_post_stars: false,
+                    paid_suggested_post_ton: false,
+                    id: 201,
+                    from_id: None,
+                    from_boosts_applied: None,
+                    from_rank: None,
+                    peer_id: tl::enums::Peer::Channel(tl::types::PeerChannel { channel_id: 555 }),
+                    saved_peer_id: None,
+                    fwd_from: None,
+                    via_bot_id: None,
+                    via_business_bot_id: None,
+                    guestchat_via_from: None,
+                    reply_to: None,
+                    date: 1700000100,
+                    message: "欢迎留言咨询".into(),
+                    media: None,
+                    reply_markup: None,
+                    entities: None,
+                    views: None,
+                    forwards: None,
+                    replies: None,
+                    edit_date: None,
+                    post_author: None,
+                    grouped_id: None,
+                    reactions: None,
+                    restriction_reason: None,
+                    ttl_period: None,
+                    quick_reply_shortcut_id: None,
+                    effect: None,
+                    factcheck: None,
+                    report_delivery_until_date: None,
+                    paid_message_stars: None,
+                    suggested_post: None,
+                    schedule_repeat_period: None,
+                    summary_from_language: None,
+                    rich_message: None,
+                }),
+            ],
+            topics: vec![],
+            chats: vec![],
+            users: vec![tl::enums::User::User(tl::types::User {
+                is_self: false,
+                contact: false,
+                mutual_contact: false,
+                deleted: false,
+                bot: false,
+                bot_chat_history: false,
+                bot_nochats: false,
+                verified: false,
+                restricted: false,
+                min: false,
+                bot_inline_geo: false,
+                support: false,
+                scam: false,
+                apply_min_photo: false,
+                fake: false,
+                bot_attach_menu: false,
+                premium: false,
+                attach_menu_enabled: false,
+                bot_can_edit: false,
+                close_friend: false,
+                stories_hidden: false,
+                stories_unavailable: false,
+                contact_require_premium: false,
+                bot_business: false,
+                bot_has_main_app: false,
+                bot_forum_view: false,
+                bot_forum_can_manage_topics: false,
+                bot_can_manage_bots: false,
+                bot_guestchat: false,
+                bot_guard: false,
+                bot_forum_sidebar: false,
+                id: 9001,
+                access_hash: None,
+                first_name: Some("Alice".into()),
+                last_name: Some("Chen".into()),
+                username: Some("alice_buyer".into()),
+                phone: None,
+                photo: None,
+                status: None,
+                bot_info_version: None,
+                restriction_reason: None,
+                bot_inline_placeholder: None,
+                lang_code: None,
+                emoji_status: None,
+                usernames: None,
+                stories_max_id: None,
+                color: None,
+                profile_color: None,
+                bot_active_users: None,
+                bot_verification_icon: None,
+                send_paid_messages_stars: None,
+                linked_community_id: None,
+            })],
+        },
+    );
+    let thread = extract_post_comments_from_tl(
+        -100555,
+        Some("12345".into()),
+        "官方交流讨论群".into(),
+        100,
+        raw_resp,
+    );
+    assert_eq!(thread.total_count, 2);
+    assert_eq!(thread.comments.len(), 2);
+    assert_eq!(thread.comments[0].id, 201); // sorted chronologically ascending
+    assert_eq!(thread.comments[1].id, 202);
+    assert_eq!(thread.comments[1].sender_name, "Alice Chen");
+    assert_eq!(thread.comments[1].sender_username, "alice_buyer");
+
+    // 3. RBAC (support/operator/admin all allowed on /messages/comments) & OpenAPI parity
+    assert!(role_allows_route("admin", "GET", "/api/accounts/a1/messages/comments"));
+    assert!(role_allows_route("operator", "POST", "/api/accounts/a1/messages/comments"));
+    assert!(role_allows_route("support", "GET", "/api/accounts/a1/messages/comments"));
+    assert!(role_allows_route("support", "POST", "/api/accounts/a1/messages/comments"));
+    let spec = build_openapi_spec();
+    assert!(spec["paths"]["/accounts/{id}/messages/comments"]["get"].is_object());
+    assert!(spec["paths"]["/accounts/{id}/messages/comments"]["post"].is_object());
+}
+
+#[tokio::test]
+async fn test_round310_bot_group_antispam_guard_and_sandbox_wave37_parity() {
+    use axum::Json;
+    use axum::extract::{Extension, Path, State};
+    use crate::api::AppState;
+    use crate::api::bots::{
+        CloneBotConfigReq, TestBotRuleReq, UpdateBotReq, clone_bot_config_handler,
+        test_bot_rule_handler, update_bot_handler,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::ManagedBotRecord;
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::telegram::bot_ops::{
+        evaluate_bot_group_antispam, text_contains_group_ad_link, validate_bot_antispam_config,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    // 1. Ad link & handle detection (ignores emails & self @bot_username)
+    assert!(text_contains_group_ad_link("加群 t.me/spam_channel", "guard_bot"));
+    assert!(text_contains_group_ad_link("访问 https://promo.example.com", "guard_bot"));
+    assert!(text_contains_group_ad_link("私聊 @competitor_vip 领红包", "guard_bot"));
+    assert!(!text_contains_group_ad_link("请问 @guard_bot 怎么用？", "guard_bot"));
+    assert!(!text_contains_group_ad_link("联系邮箱 support@example.com", "guard_bot"));
+
+    // 2. Config validator rejects unknown actions & deduplicates keywords
+    assert!(validate_bot_antispam_config(Some("nuke_all"), None, None).is_err());
+    let (act, kws, warn) = validate_bot_antispam_config(
+        Some("delete_mute_24h"),
+        Some(&["博彩".into(), "博彩".into(), " 竞品 ".into()]),
+        Some("⚠️ {first_name} 因 {reason} 被禁言"),
+    )
+    .unwrap();
+    assert_eq!(act.as_deref(), Some("delete_mute_24h"));
+    assert_eq!(kws.unwrap(), vec!["博彩", "竞品"]);
+    assert!(warn.unwrap().contains("{reason}"));
+
+    // 3. Deterministic anti-spam evaluator (forwards, links, keywords, clean pass)
+    let kws_vec = vec!["博彩".to_string(), "兼职刷单".to_string()];
+    let hit_fwd = evaluate_bot_group_antispam(
+        true,
+        true,
+        true,
+        &kws_vec,
+        "delete_ban",
+        "⚠️ {first_name} 触发 {reason}",
+        "guard_bot",
+        "GuardBot",
+        "普通文字",
+        true,
+        false,
+        "广告号",
+        "spammer",
+        "VIP群",
+    );
+    assert!(hit_fwd.triggered);
+    assert_eq!(hit_fwd.action, "delete_ban");
+    assert!(hit_fwd.rendered_warning.contains("广告号"));
+
+    let hit_kw = evaluate_bot_group_antispam(
+        true,
+        false,
+        false,
+        &kws_vec,
+        "delete_mute_1h",
+        "",
+        "guard_bot",
+        "GuardBot",
+        "日赚千元兼职刷单私聊我",
+        false,
+        false,
+        "小王",
+        "",
+        "VIP群",
+    );
+    assert!(hit_kw.triggered);
+    assert!(hit_kw.reason.contains("兼职刷单"));
+
+    let clean = evaluate_bot_group_antispam(
+        true,
+        true,
+        true,
+        &kws_vec,
+        "delete",
+        "",
+        "guard_bot",
+        "GuardBot",
+        "今天产品更新非常好用！",
+        false,
+        false,
+        "老客户",
+        "vip_user",
+        "VIP群",
+    );
+    assert!(!clean.triggered);
+
+    // 4. End-to-end API update + antispam sandbox + cross-bot clone parity
+    let tmp = std::env::temp_dir().join(format!("tghub_w37_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let now = crate::storage::now_str();
+    for id in ["b_guard_src", "b_guard_dst"] {
+        storage
+            .upsert_managed_bot(&ManagedBotRecord {
+                id: id.into(),
+                token: format!("66001122{}:AAGuardAntispamToken0123456789abc", id.len()),
+                bot_user_id: 66001122,
+                username: format!("{id}_bot"),
+                name: format!("Guard {id}"),
+                status: "正常".into(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                ..ManagedBotRecord::default()
+            })
+            .unwrap();
+    }
+    let (sse_tx, _) = broadcast::channel(16);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let uploads = tmp.join("uploads");
+    std::fs::create_dir_all(&uploads).unwrap();
+    let tasks = TaskManager::new(storage.clone(), uploads, history_pool.clone(), sse_tx.clone());
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8000,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_32_bytes_long_enough!!".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let state = AppState {
+        config: cfg,
+        storage: storage.clone(),
+        tasks,
+        phone_logins: Arc::new(crate::telegram::account_ops::PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        allowed_tags: vec![],
+        api_key_id: None,
+        is_primary_admin: true,
+        token_version: 1,
+    };
+
+    let Json(upd) = update_bot_handler(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Path("b_guard_src".into()),
+        Json(UpdateBotReq {
+            group_antispam_enabled: Some(true),
+            group_antispam_block_links: Some(true),
+            group_antispam_block_forwards: Some(true),
+            group_antispam_keywords: Some(vec!["诈骗".into(), "外挂代充".into()]),
+            group_antispam_action: Some("delete_mute_24h".into()),
+            group_antispam_warn_text: Some("⚠️ {first_name} 因「{reason}」被禁言24h".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(upd["bot"]["group_antispam_enabled"], true);
+    assert_eq!(upd["bot"]["group_antispam_action"], "delete_mute_24h");
+
+    // Sandbox test in antispam mode hits link ad
+    let Json(sb_res) = test_bot_rule_handler(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Path("b_guard_src".into()),
+        Json(TestBotRuleReq {
+            text: "快来看 https://bad.example.com".into(),
+            is_antispam: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sb_res["mode"], "antispam");
+    assert_eq!(sb_res["antispam_result"]["triggered"], true);
+    assert_eq!(sb_res["antispam_result"]["action"], "delete_mute_24h");
+
+    // Cross-bot clone propagates antispam config
+    let _ = clone_bot_config_handler(
+        State(state.clone()),
+        Extension(admin),
+        Path("b_guard_src".into()),
+        Json(CloneBotConfigReq {
+            target_bot_ids: vec!["b_guard_dst".into()],
+            copy_auto_replies: true,
+            copy_ai_config: false,
+            copy_commands: false,
+        }),
+    )
+    .await
+    .unwrap();
+    let cloned = storage.get_managed_bot("b_guard_dst").unwrap().unwrap();
+    assert!(cloned.group_antispam_enabled);
+    assert_eq!(cloned.group_antispam_action, "delete_mute_24h");
+    assert_eq!(cloned.group_antispam_keywords, vec!["诈骗", "外挂代充"]);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round311_bot_force_sub_gate_and_message_actions_wave38_parity() {
+    use axum::Json;
+    use axum::extract::{Extension, Path, State};
+    use crate::api::AppState;
+    use crate::api::bots::{
+        CloneBotConfigReq, UpdateBotReq, clone_bot_config_handler, update_bot_handler,
+    };
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::{AuthPrincipal, LoginRateLimiter, role_allows_route};
+    use crate::config::AppConfig;
+    use crate::models::ManagedBotRecord;
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::telegram::bot_ops::{
+        BotActivityEvent, BotRunnerManager, FORCE_SUB_VERIFY_CALLBACK,
+        build_force_sub_gate_reply, validate_bot_force_sub_config, validate_bot_message_action,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    // 1. Force-sub config validation (SSRF guard, public handle auto-URL derivation, private numeric ID requires invite URL)
+    let (cid, url, _) =
+        validate_bot_force_sub_config(true, "https://t.me/OfficialVIP", "", "").unwrap();
+    assert_eq!(cid, "@OfficialVIP");
+    assert_eq!(url, "https://t.me/OfficialVIP");
+    assert!(validate_bot_force_sub_config(true, "", "", "").is_err());
+    assert!(validate_bot_force_sub_config(true, "-1001234567890", "", "").is_err());
+    assert!(
+        validate_bot_force_sub_config(true, "-1001234567890", "https://127.0.0.1/bad", "").is_err()
+    );
+    assert!(
+        validate_bot_force_sub_config(true, "-1001234567890", "https://t.me/+AbCdEf", "请加入")
+            .is_ok()
+    );
+
+    // 2. Force-sub gate reply contains follow URL & verify callback button
+    let (txt, btns) = build_force_sub_gate_reply(
+        "VIPBot",
+        "Alice",
+        "alice_tg",
+        101,
+        "嗨 {first_name}，先关注再领福利",
+        "@OfficialVIP",
+        "",
+    );
+    assert_eq!(txt, "嗨 Alice，先关注再领福利");
+    assert_eq!(btns.len(), 2);
+    assert_eq!(btns[0][0].url, "https://t.me/OfficialVIP");
+    assert_eq!(btns[1][0].callback_data, FORCE_SUB_VERIFY_CALLBACK);
+
+    // 3. Message action validator & in-memory ring-buffer sync on edit/delete
+    assert_eq!(
+        validate_bot_message_action("edit", "-100123", 42, Some("新公告")).unwrap(),
+        "edit"
+    );
+    assert!(validate_bot_message_action("edit", "-100123", 42, Some("   ")).is_err());
+    assert!(validate_bot_message_action("delete", "-100123", 0, None).is_err());
+    assert!(validate_bot_message_action("invalid", "-100123", 42, None).is_err());
+
+    let ev_bot = format!("ev_bot_{}", uuid::Uuid::new_v4().simple());
+    BotRunnerManager::global().record_event(BotActivityEvent {
+        id: "e1".into(),
+        bot_id: ev_bot.clone(),
+        direction: "out".into(),
+        kind: "manual".into(),
+        chat_id: -100123,
+        message_id: 99,
+        chat_type: "manual".into(),
+        sender_name: "-100123".into(),
+        text: "旧公告".into(),
+        note: "手动推送 (msg #99)".into(),
+        ..Default::default()
+    });
+    BotRunnerManager::global().patch_event_by_message_id(&ev_bot, 99, Some("已修正公告"), false);
+    let after_edit = BotRunnerManager::global().list_events(&ev_bot);
+    assert_eq!(after_edit[0].text, "已修正公告");
+    assert!(after_edit[0].note.contains("[已编辑]"));
+    BotRunnerManager::global().patch_event_by_message_id(&ev_bot, 99, None, true);
+    let after_del = BotRunnerManager::global().list_events(&ev_bot);
+    assert_eq!(after_del[0].message_id, 0);
+    assert!(after_del[0].note.contains("[已远程撤回]"));
+    BotRunnerManager::global().clear_events(&ev_bot);
+
+    // 4. End-to-end API update + cross-bot clone + RBAC + OpenAPI parity
+    let tmp = std::env::temp_dir().join(format!("tghub_w38_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let now = crate::storage::now_str();
+    for id in ["b_fs_src", "b_fs_dst"] {
+        storage
+            .upsert_managed_bot(&ManagedBotRecord {
+                id: id.into(),
+                token: format!("55001122{}:AAForceSubGateToken0123456789abcd", id.len()),
+                bot_user_id: 55001122,
+                username: format!("{id}_bot"),
+                name: format!("ForceSub {id}"),
+                status: "正常".into(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                ..ManagedBotRecord::default()
+            })
+            .unwrap();
+    }
+    let (sse_tx, _) = broadcast::channel(16);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let uploads = tmp.join("uploads");
+    std::fs::create_dir_all(&uploads).unwrap();
+    let tasks = TaskManager::new(storage.clone(), uploads, history_pool.clone(), sse_tx.clone());
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8000,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_32_bytes_long_enough!!".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let state = AppState {
+        config: cfg,
+        storage: storage.clone(),
+        tasks,
+        phone_logins: Arc::new(crate::telegram::account_ops::PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        allowed_tags: vec![],
+        api_key_id: None,
+        is_primary_admin: true,
+        token_version: 1,
+    };
+
+    let Json(upd) = update_bot_handler(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Path("b_fs_src".into()),
+        Json(UpdateBotReq {
+            force_sub_enabled: Some(true),
+            force_sub_chat_id: Some("@MyMainChannel".into()),
+            force_sub_prompt: Some("先关注主频道解锁福利".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(upd["bot"]["force_sub_enabled"], true);
+    assert_eq!(upd["bot"]["force_sub_chat_id"], "@MyMainChannel");
+    assert_eq!(upd["bot"]["force_sub_invite_url"], "https://t.me/MyMainChannel");
+
+    let _ = clone_bot_config_handler(
+        State(state.clone()),
+        Extension(admin),
+        Path("b_fs_src".into()),
+        Json(CloneBotConfigReq {
+            target_bot_ids: vec!["b_fs_dst".into()],
+            copy_auto_replies: true,
+            copy_ai_config: false,
+            copy_commands: false,
+        }),
+    )
+    .await
+    .unwrap();
+    let dst = storage.get_managed_bot("b_fs_dst").unwrap().unwrap();
+    assert!(dst.force_sub_enabled);
+    assert_eq!(dst.force_sub_chat_id, "@MyMainChannel");
+
+    assert!(role_allows_route("admin", "POST", "/api/bots/b1/message-action"));
+    assert!(role_allows_route("operator", "POST", "/api/bots/b1/message-action"));
+    assert!(!role_allows_route("support", "POST", "/api/bots/b1/message-action"));
+    let spec = build_openapi_spec();
+    assert!(spec["paths"]["/bots/{id}/message-action"].is_object());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round312_system_diagnostics_8dim_scoring_and_rbac_wave39_parity() {
+    use axum::Json;
+    use axum::extract::{Extension, State};
+    use crate::api::AppState;
+    use crate::api::system::{
+        SystemDiagnosticsInput, evaluate_system_diagnostics, system_diagnostics_handler,
+    };
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::{AuthPrincipal, LoginRateLimiter, role_allows_route};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, ManagedBotRecord};
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use std::time::Instant;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    // 1. Clean healthy admin snapshot -> 100/100 healthy across all 8 dimensions
+    let healthy = evaluate_system_diagnostics(&SystemDiagnosticsInput {
+        is_admin: true,
+        is_default_password: false,
+        total_accounts: 10,
+        healthy_accounts: 10,
+        total_bots: 3,
+        ai_enabled: true,
+        ai_has_key: true,
+        auto_backup_enabled: true,
+        local_backup_count: 5,
+        ..Default::default()
+    });
+    assert_eq!(healthy.score, 100);
+    assert_eq!(healthy.overall, "healthy");
+    assert_eq!(healthy.checks.len(), 8);
+    assert_eq!(healthy.error_count, 0);
+    assert_eq!(healthy.warn_count, 0);
+
+    // 2. Critical degraded snapshot catches default password, dead accounts, overloaded proxy, error bot, webhook failures & missing auto-backup
+    let critical = evaluate_system_diagnostics(&SystemDiagnosticsInput {
+        is_admin: true,
+        is_default_password: true,
+        total_accounts: 10,
+        healthy_accounts: 6,
+        invalid_accounts: 3,
+        frozen_accounts: 1,
+        overloaded_proxy_endpoints: 1,
+        total_bots: 2,
+        error_bots: 1,
+        failed_tasks_24h: 2,
+        ai_enabled: true,
+        ai_has_key: false,
+        webhook_enabled: true,
+        webhook_recent_total: 10,
+        webhook_recent_failed: 6,
+        auto_backup_enabled: false,
+        ..Default::default()
+    });
+    assert_eq!(critical.overall, "critical");
+    assert!(critical.score < 50);
+    assert!(critical.error_count >= 4);
+
+    // 3. End-to-end handler isolates tenant-scoped operator (5 checks, hides admin-only password/webhook/backup details)
+    let tmp = std::env::temp_dir().join(format!("tghub_w39_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let now = crate::storage::now_str();
+    storage
+        .upsert_account(&AccountRecord {
+            id: "acc_a".into(),
+            session_path: tmp.join("a.session").to_string_lossy().into(),
+            json_path: tmp.join("a.json").to_string_lossy().into(),
+            phone: "+8613800001001".into(),
+            fingerprint: "fp1".into(),
+            name: "AccA".into(),
+            username: "acc_a".into(),
+            status: "可用".into(),
+            about: None,
+            restriction_status: "正常".into(),
+            restriction_checked_at: now.clone(),
+            restriction_note: String::new(),
+            restriction_raw: String::new(),
+            restriction_until: String::new(),
+            connection: AccountConnection::default(),
+            remark: String::new(),
+            tags: vec!["teamA".into()],
+            is_master: false,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+    storage
+        .upsert_managed_bot(&ManagedBotRecord {
+            id: "bot_err_b".into(),
+            token: "4400112233:AADiagTeamBErrorBotToken0123456789ab".into(),
+            bot_user_id: 4400112233,
+            username: "err_b_bot".into(),
+            name: "ErrB".into(),
+            tags: vec!["teamB".into()],
+            status: "Token异常".into(),
+            created_at: now.clone(),
+            updated_at: now,
+            ..ManagedBotRecord::default()
+        })
+        .unwrap();
+
+    let (sse_tx, _) = broadcast::channel(16);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let uploads = tmp.join("uploads");
+    std::fs::create_dir_all(&uploads).unwrap();
+    let tasks = TaskManager::new(storage.clone(), uploads, history_pool.clone(), sse_tx.clone());
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8000,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_32_bytes_long_enough!!".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let state = AppState {
+        config: cfg,
+        storage: storage.clone(),
+        tasks,
+        phone_logins: Arc::new(crate::telegram::account_ops::PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+    let op_a = AuthPrincipal {
+        username: "op_a".into(),
+        role: "operator".into(),
+        allowed_tags: vec!["teamA".into()],
+        api_key_id: None,
+        is_primary_admin: false,
+        token_version: 1,
+    };
+
+    let Json(op_report) = system_diagnostics_handler(State(state), Extension(op_a))
+        .await
+        .unwrap();
+    // Operator only sees 5 tenant-scoped checks and does NOT see teamB's error bot or admin-only checks
+    assert_eq!(op_report.checks.len(), 5);
+    assert_eq!(op_report.error_count, 0);
+    assert!(op_report.checks.iter().all(|c| c.key != "admin_password"));
+    assert!(op_report.checks.iter().all(|c| c.key != "storage_backup"));
+
+    // 4. RBAC & OpenAPI 3.0.3 parity
+    assert!(role_allows_route("admin", "GET", "/api/system/diagnostics"));
+    assert!(role_allows_route("operator", "GET", "/api/system/diagnostics"));
+    assert!(!role_allows_route("support", "GET", "/api/system/diagnostics"));
+    let spec = build_openapi_spec();
+    assert!(spec["paths"]["/system/diagnostics"]["get"].is_object());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round313_bot_persistent_auto_delete_and_member_moderation_wave40_parity() {
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::scheduler::{
+        enqueue_pending_bot_auto_delete, pop_due_bot_auto_deletes,
+        prune_pending_bot_auto_deletes_for_bot, PendingBotAutoDelete,
+        PENDING_BOT_AUTO_DELETES_META_KEY,
+    };
+    use crate::telegram::bot_ops::validate_bot_chat_action_params_ext;
+    use std::sync::Arc;
+
+    let tmp = std::env::temp_dir().join(format!("tghub_w40_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+
+    // 1. Persistent Bot auto-delete queue: enqueue, deduplicate, due pop, and cascade prune on bot delete
+    enqueue_pending_bot_auto_delete(
+        &storage,
+        PendingBotAutoDelete {
+            bot_id: "bot_a".into(),
+            chat_target: "-100111".into(),
+            message_id: 101,
+            delete_at_ts: 1000,
+            retry_count: 0,
+        },
+    );
+    enqueue_pending_bot_auto_delete(
+        &storage,
+        PendingBotAutoDelete {
+            bot_id: "bot_a".into(),
+            chat_target: "-100111".into(),
+            message_id: 101,
+            delete_at_ts: 1000,
+            retry_count: 0,
+        },
+    );
+    enqueue_pending_bot_auto_delete(
+        &storage,
+        PendingBotAutoDelete {
+            bot_id: "bot_a".into(),
+            chat_target: "-100111".into(),
+            message_id: 102,
+            delete_at_ts: 5000,
+            retry_count: 0,
+        },
+    );
+    enqueue_pending_bot_auto_delete(
+        &storage,
+        PendingBotAutoDelete {
+            bot_id: "bot_b".into(),
+            chat_target: "-100222".into(),
+            message_id: 201,
+            delete_at_ts: 5000,
+            retry_count: 0,
+        },
+    );
+
+    let due_1500 = pop_due_bot_auto_deletes(&storage, 1500, 10);
+    assert_eq!(due_1500.len(), 1);
+    assert_eq!(due_1500[0].message_id, 101);
+    assert_eq!(due_1500[0].bot_id, "bot_a");
+
+    let pruned = prune_pending_bot_auto_deletes_for_bot(&storage, "bot_a");
+    assert_eq!(pruned, 1);
+    let raw_meta = storage
+        .get_meta_value(PENDING_BOT_AUTO_DELETES_META_KEY)
+        .unwrap()
+        .unwrap_or_default();
+    let remaining: Vec<PendingBotAutoDelete> = serde_json::from_str(&raw_meta).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].bot_id, "bot_b");
+    assert_eq!(remaining[0].message_id, 201);
+
+    // 2. Group member moderation chat-action validator (mute_1h / mute_24h / ban_member / unban_member)
+    for act in ["mute_1h", "mute_24h", "ban_member", "unban_member"] {
+        assert_eq!(
+            validate_bot_chat_action_params_ext(-100123456, act, None, None, false, Some(987654))
+                .unwrap(),
+            act
+        );
+        assert!(
+            validate_bot_chat_action_params_ext(-100123456, act, None, None, false, None).is_err()
+        );
+        assert!(
+            validate_bot_chat_action_params_ext(-100123456, act, None, None, false, Some(0))
+                .is_err()
+        );
+    }
+    assert_eq!(
+        validate_bot_chat_action_params_ext(-100123456, "member_count", None, None, false, None)
+            .unwrap(),
+        "member_count"
+    );
+    assert!(
+        validate_bot_chat_action_params_ext(-100123456, "unknown_act", None, None, false, None)
+            .is_err()
+    );
+
+    // 3. OpenAPI 3.0.3 parity
+    let spec = build_openapi_spec();
+    let summary = spec["paths"]["/bots/{id}/chat-action"]["post"]["summary"]
+        .as_str()
+        .unwrap_or("");
+    assert!(summary.contains("mute_24h"));
+    assert!(summary.contains("ban_member"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round314_bot_global_feed_auto_delete_mgmt_and_backup_wave41_parity() {
+    use crate::api::bots::{
+        cancel_bot_auto_deletes_handler, list_all_bots_events_handler,
+        list_bot_auto_deletes_handler, CancelBotAutoDeleteQuery, ListAllBotEventsQuery,
+    };
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::api::AppState;
+    use crate::auth::{role_allows_route, AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::ManagedBotRecord;
+    use crate::scheduler::{
+        cancel_pending_bot_auto_delete, enqueue_pending_bot_auto_delete,
+        list_pending_bot_auto_deletes_for_bot, PendingBotAutoDelete,
+    };
+    use crate::tasks::TaskManager;
+    use crate::telegram::bot_ops::{BotActivityEvent, BotRunnerManager};
+    use crate::telegram::history_ops::HistoryClientPool;
+    use axum::extract::{Extension, Path, Query, State};
+    use axum::Json;
+    use std::sync::atomic::AtomicI64;
+    use std::sync::Arc;
+    use std::time::Instant;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    let tmp = std::env::temp_dir().join(format!("tghub_w41_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let now = crate::storage::now_str();
+    let bid_a = format!("w41_a_{}", uuid::Uuid::new_v4().simple());
+    let bid_b = format!("w41_b_{}", uuid::Uuid::new_v4().simple());
+    storage
+        .upsert_managed_bot(&ManagedBotRecord {
+            id: bid_a.clone(),
+            token: "66001122:AAWave41BotAlphaToken0123456789abcd".into(),
+            bot_user_id: 66001122,
+            username: "alpha_w41_bot".into(),
+            name: "Alpha W41".into(),
+            tags: vec!["brandA".into()],
+            status: "正常".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            ..ManagedBotRecord::default()
+        })
+        .unwrap();
+    storage
+        .upsert_managed_bot(&ManagedBotRecord {
+            id: bid_b.clone(),
+            token: "66003344:AAWave41BotBetaToken0123456789abcde".into(),
+            bot_user_id: 66003344,
+            username: "beta_w41_bot".into(),
+            name: "Beta W41".into(),
+            tags: vec!["brandB".into()],
+            status: "正常".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            ..ManagedBotRecord::default()
+        })
+        .unwrap();
+
+    // 1. Cross-bot global live feed: monotonic ordering, kind/search filtering, and operator tag isolation
+    let mgr = BotRunnerManager::global();
+    mgr.record_event(BotActivityEvent {
+        id: "w41_e1".into(),
+        bot_id: bid_a.clone(),
+        direction: "in".into(),
+        kind: "message".into(),
+        chat_id: 1001,
+        sender_user_id: 1001,
+        chat_type: "private".into(),
+        sender_name: "Alice".into(),
+        text: "hello brandA".into(),
+        created_at: now.clone(),
+        ..Default::default()
+    });
+    mgr.record_event(BotActivityEvent {
+        id: "w41_e2".into(),
+        bot_id: bid_b.clone(),
+        direction: "out".into(),
+        kind: "antispam".into(),
+        chat_id: -100999,
+        sender_user_id: 7777,
+        chat_type: "supergroup".into(),
+        sender_name: "Spammer".into(),
+        text: "buy spam".into(),
+        created_at: now.clone(),
+        ..Default::default()
+    });
+    mgr.record_event(BotActivityEvent {
+        id: "w41_e3".into(),
+        bot_id: bid_a.clone(),
+        direction: "in".into(),
+        kind: "join_request".into(),
+        chat_id: 1002,
+        sender_user_id: 1002,
+        chat_type: "private".into(),
+        sender_name: "Bob".into(),
+        text: "VIP join".into(),
+        created_at: now.clone(),
+        ..Default::default()
+    });
+
+    let (sse_tx, _) = broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let uploads = tmp.join("uploads");
+    std::fs::create_dir_all(&uploads).unwrap();
+    let tasks = TaskManager::new(storage.clone(), uploads, history_pool.clone(), sse_tx.clone());
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8000,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_32_bytes_long_enough!!".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let state = AppState {
+        config: cfg.clone(),
+        storage: storage.clone(),
+        tasks,
+        phone_logins: Arc::new(crate::telegram::account_ops::PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+    let op_a = AuthPrincipal {
+        username: "op_a".into(),
+        role: "operator".into(),
+        allowed_tags: vec!["brandA".into()],
+        api_key_id: None,
+        is_primary_admin: false,
+        token_version: 1,
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        allowed_tags: vec![],
+        api_key_id: None,
+        is_primary_admin: true,
+        token_version: 1,
+    };
+
+    // Operator A only sees brandA's 2 events, newest first (w41_e3 before w41_e1), NEVER brandB's antispam
+    let Json(op_feed) = list_all_bots_events_handler(
+        State(state.clone()),
+        Extension(op_a.clone()),
+        Query(ListAllBotEventsQuery::default()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(op_feed["bots_covered"].as_u64(), Some(1));
+    let op_evs = op_feed["events"].as_array().unwrap();
+    assert_eq!(op_evs.len(), 2);
+    assert_eq!(op_evs[0]["id"].as_str(), Some("w41_e3"));
+    assert_eq!(op_evs[0]["bot_username"].as_str(), Some("alpha_w41_bot"));
+    assert_eq!(op_evs[1]["id"].as_str(), Some("w41_e1"));
+
+    // Admin with kind=antispam filter sees brandB's antispam event
+    let Json(admin_spam) = list_all_bots_events_handler(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Query(ListAllBotEventsQuery {
+            kind: Some("antispam".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let spam_evs = admin_spam["events"].as_array().unwrap();
+    assert_eq!(spam_evs.len(), 1);
+    assert_eq!(spam_evs[0]["id"].as_str(), Some("w41_e2"));
+
+    // 2. Pending Bot Auto-Delete listing + selective cancel + operator isolation
+    let future_ts = chrono::Utc::now().timestamp() + 3600;
+    enqueue_pending_bot_auto_delete(
+        &storage,
+        PendingBotAutoDelete {
+            bot_id: bid_a.clone(),
+            chat_target: "-100111".into(),
+            message_id: 501,
+            delete_at_ts: future_ts,
+            retry_count: 0,
+        },
+    );
+    enqueue_pending_bot_auto_delete(
+        &storage,
+        PendingBotAutoDelete {
+            bot_id: bid_a.clone(),
+            chat_target: "-100111".into(),
+            message_id: 502,
+            delete_at_ts: future_ts + 60,
+            retry_count: 0,
+        },
+    );
+    enqueue_pending_bot_auto_delete(
+        &storage,
+        PendingBotAutoDelete {
+            bot_id: bid_b.clone(),
+            chat_target: "-100222".into(),
+            message_id: 601,
+            delete_at_ts: future_ts,
+            retry_count: 0,
+        },
+    );
+
+    // Operator A cannot inspect brandB's auto-deletes
+    assert!(list_bot_auto_deletes_handler(
+        State(state.clone()),
+        Extension(op_a.clone()),
+        Path(bid_b.clone()),
+    )
+    .await
+    .is_err());
+
+    let Json(listed) = list_bot_auto_deletes_handler(
+        State(state.clone()),
+        Extension(op_a.clone()),
+        Path(bid_a.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed["total"].as_u64(), Some(2));
+
+    // Cancel single message #501
+    let Json(canceled) = cancel_bot_auto_deletes_handler(
+        State(state.clone()),
+        Extension(op_a.clone()),
+        Path(bid_a.clone()),
+        Query(CancelBotAutoDeleteQuery {
+            chat_target: Some("-100111".into()),
+            message_id: Some(501),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(canceled["removed"].as_u64(), Some(1));
+    assert_eq!(list_pending_bot_auto_deletes_for_bot(&storage, &bid_a).len(), 1);
+
+    // 3. Backup ZIP -> Inspect -> Restore parity for pending_bot_auto_deletes
+    let zip_bytes = storage.build_backup_zip_for_config(&cfg).unwrap();
+    let inspect = Storage::inspect_backup_zip(&zip_bytes).unwrap();
+    assert_eq!(inspect.pending_bot_auto_deletes, 2); // #502 (bid_a) + #601 (bid_b)
+
+    let tmp2 = std::env::temp_dir().join(format!("tghub_w41_rst_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp2).unwrap();
+    let storage2 = Storage::open(
+        tmp2.join("panel.sqlite3"),
+        tmp2.join("dedup.sqlite3"),
+        tmp2.join("tasks.jsonl"),
+    )
+    .unwrap();
+    let rst = storage2
+        .restore_from_backup_zip_safe(&zip_bytes, None, "admin")
+        .unwrap();
+    assert_eq!(rst.pending_bot_auto_deletes, 2);
+    assert_eq!(list_pending_bot_auto_deletes_for_bot(&storage2, &bid_a).len(), 1);
+    assert_eq!(list_pending_bot_auto_deletes_for_bot(&storage2, &bid_b).len(), 1);
+
+    // Cancel all remaining for bid_a on storage2
+    assert_eq!(cancel_pending_bot_auto_delete(&storage2, &bid_a, None, None), 1);
+    assert!(list_pending_bot_auto_deletes_for_bot(&storage2, &bid_a).is_empty());
+
+    // 4. RBAC & OpenAPI 3.0.3 parity
+    assert!(role_allows_route("admin", "GET", "/api/bots/events/all"));
+    assert!(role_allows_route("operator", "GET", "/api/bots/events/all"));
+    assert!(!role_allows_route("support", "GET", "/api/bots/events/all"));
+    assert!(role_allows_route("operator", "DELETE", "/api/bots/x/auto-deletes"));
+    assert!(!role_allows_route("support", "GET", "/api/bots/x/auto-deletes"));
+    let spec = build_openapi_spec();
+    assert!(spec["paths"]["/bots/events/all"]["get"].is_object());
+    assert!(spec["paths"]["/bots/{id}/auto-deletes"]["get"].is_object());
+    assert!(spec["paths"]["/bots/{id}/auto-deletes"]["delete"].is_object());
+
+    mgr.clear_events(&bid_a);
+    mgr.clear_events(&bid_b);
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&tmp2);
+}
+
+#[tokio::test]
+async fn test_round315_bot_telegram_stars_invoice_ledger_and_fulfillment_wave42_parity() {
+    use crate::api::bots::{
+        clone_bot_config_handler, create_or_send_bot_stars_invoice_handler, update_bot_handler,
+        BotStarsInvoiceReq, CloneBotConfigReq, UpdateBotReq,
+    };
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::api::AppState;
+    use crate::auth::{role_allows_route, AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{BotInlineButton, ManagedBotRecord};
+    use crate::tasks::TaskManager;
+    use crate::telegram::bot_ops::{
+        parse_star_transactions_value, render_bot_payment_fulfillment_template,
+        validate_bot_stars_invoice, BotStarsInvoiceConfig,
+    };
+    use crate::telegram::history_ops::HistoryClientPool;
+    use axum::extract::{Extension, Path, State};
+    use axum::Json;
+    use serde_json::json;
+    use std::sync::atomic::AtomicI64;
+    use std::sync::Arc;
+    use std::time::Instant;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    // 1. Validate official Telegram Stars (XTR) invoice payload builder & guards
+    let valid_cfg = BotStarsInvoiceConfig {
+        title: "VIP 月卡".into(),
+        description: "开通 30 天 VIP 专属频道权限".into(),
+        payload: "vip_30d".into(),
+        price_label: "VIP 会员".into(),
+        amount: 250,
+        photo_url: Some("https://cdn.example.com/vip.png".into()),
+        protect_content: true,
+        disable_notification: false,
+    };
+    let body = validate_bot_stars_invoice(&valid_cfg).unwrap();
+    assert_eq!(body["currency"].as_str(), Some("XTR"));
+    assert_eq!(body["provider_token"].as_str(), Some(""));
+    assert_eq!(body["prices"][0]["amount"].as_u64(), Some(250));
+    assert_eq!(body["payload"].as_str(), Some("vip_30d"));
+
+    // Reject zero amount, over-limit amount, too-long title, and SSRF photo_url
+    assert!(validate_bot_stars_invoice(&BotStarsInvoiceConfig {
+        amount: 0,
+        ..valid_cfg.clone()
+    })
+    .is_err());
+    assert!(validate_bot_stars_invoice(&BotStarsInvoiceConfig {
+        amount: 100_001,
+        ..valid_cfg.clone()
+    })
+    .is_err());
+    assert!(validate_bot_stars_invoice(&BotStarsInvoiceConfig {
+        title: "x".repeat(33),
+        ..valid_cfg.clone()
+    })
+    .is_err());
+    assert!(validate_bot_stars_invoice(&BotStarsInvoiceConfig {
+        photo_url: Some("http://127.0.0.1/secret.png".into()),
+        ..valid_cfg.clone()
+    })
+    .is_err());
+
+    // 2. Parse getStarTransactions ledger summary (net balance + incoming/outgoing breakdown)
+    let raw_tx = json!({
+        "transactions": [
+            {
+                "id": "stx_1",
+                "amount": 300,
+                "date": 1735000000,
+                "source": {
+                    "type": "user",
+                    "user": { "id": 111, "first_name": "Alice", "last_name": "Chen", "username": "alice_vip" },
+                    "invoice_payload": "vip_30d"
+                }
+            },
+            {
+                "id": "stx_2",
+                "amount": 50,
+                "date": 1735003600,
+                "receiver": {
+                    "type": "user",
+                    "user": { "id": 222, "first_name": "Bob", "username": "bob_refund" }
+                }
+            }
+        ]
+    });
+    let ledger = parse_star_transactions_value(&raw_tx);
+    assert_eq!(ledger.total_received_stars, 300);
+    assert_eq!(ledger.total_outgoing_stars, 50);
+    assert_eq!(ledger.net_stars, 250);
+    assert_eq!(ledger.transaction_count, 2);
+    assert_eq!(ledger.transactions[0].direction, "in");
+    assert_eq!(ledger.transactions[0].peer_label, "Alice Chen");
+    assert_eq!(ledger.transactions[0].invoice_payload, "vip_30d");
+    assert_eq!(ledger.transactions[1].direction, "out");
+
+    // 3. Payment fulfillment template rendering
+    let rendered = render_bot_payment_fulfillment_template(
+        "Hi {first_name} ({username}), paid {amount} {currency} for {payload} #{charge_id} via {bot_name}",
+        "Alice",
+        "alice_vip",
+        250,
+        "XTR",
+        "vip_30d",
+        "chg_99",
+        "ShopBot",
+    );
+    assert!(rendered.contains("Alice (@alice_vip)"));
+    assert!(rendered.contains("250 XTR"));
+    assert!(rendered.contains("vip_30d #chg_99 via ShopBot"));
+
+    // 4. End-to-end API update + cross-bot clone + operator RBAC + OpenAPI parity
+    let tmp = std::env::temp_dir().join(format!("tghub_w42_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let now = crate::storage::now_str();
+    storage
+        .upsert_managed_bot(&ManagedBotRecord {
+            id: "b_stars_src".into(),
+            token: "77001122:AAWave42StarsSrcToken0123456789abcd".into(),
+            bot_user_id: 77001122,
+            username: "stars_src_bot".into(),
+            name: "Stars Src".into(),
+            tags: vec!["brandA".into()],
+            status: "正常".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            ..ManagedBotRecord::default()
+        })
+        .unwrap();
+    storage
+        .upsert_managed_bot(&ManagedBotRecord {
+            id: "b_stars_dst".into(),
+            token: "77003344:AAWave42StarsDstToken0123456789abcd".into(),
+            bot_user_id: 77003344,
+            username: "stars_dst_bot".into(),
+            name: "Stars Dst".into(),
+            tags: vec!["brandA".into()],
+            status: "正常".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            ..ManagedBotRecord::default()
+        })
+        .unwrap();
+    storage
+        .upsert_managed_bot(&ManagedBotRecord {
+            id: "b_stars_other".into(),
+            token: "77005566:AAWave42StarsOtherToken0123456789ab".into(),
+            bot_user_id: 77005566,
+            username: "stars_other_bot".into(),
+            name: "Stars Other".into(),
+            tags: vec!["brandB".into()],
+            status: "正常".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            ..ManagedBotRecord::default()
+        })
+        .unwrap();
+
+    let (sse_tx, _) = broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let uploads = tmp.join("uploads");
+    std::fs::create_dir_all(&uploads).unwrap();
+    let tasks = TaskManager::new(storage.clone(), uploads, history_pool.clone(), sse_tx.clone());
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8000,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_32_bytes_long_enough!!".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let state = AppState {
+        config: cfg,
+        storage: storage.clone(),
+        tasks,
+        phone_logins: Arc::new(crate::telegram::account_ops::PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+    let op_a = AuthPrincipal {
+        username: "op_a".into(),
+        role: "operator".into(),
+        allowed_tags: vec!["brandA".into()],
+        api_key_id: None,
+        is_primary_admin: false,
+        token_version: 1,
+    };
+
+    let _ = update_bot_handler(
+        State(state.clone()),
+        Extension(op_a.clone()),
+        Path("b_stars_src".into()),
+        Json(UpdateBotReq {
+            stars_fulfillment_text: Some("欢迎 {first_name}，您的订单 {payload} 已交付！".into()),
+            stars_fulfillment_buttons: Some(vec![vec![BotInlineButton {
+                text: "进入 VIP 群".into(),
+                url: "https://t.me/+vipinvite".into(),
+                callback_data: String::new(),
+            }]]),
+            stars_auto_crm: Some(true),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let _ = clone_bot_config_handler(
+        State(state.clone()),
+        Extension(op_a.clone()),
+        Path("b_stars_src".into()),
+        Json(CloneBotConfigReq {
+            target_bot_ids: vec!["b_stars_dst".into()],
+            copy_auto_replies: true,
+            copy_ai_config: false,
+            copy_commands: false,
+        }),
+    )
+    .await
+    .unwrap();
+
+    let cloned = storage.get_managed_bot("b_stars_dst").unwrap().unwrap();
+    assert!(cloned.stars_auto_crm);
+    assert!(cloned.stars_fulfillment_text.contains("{payload}"));
+    assert_eq!(cloned.stars_fulfillment_buttons.len(), 1);
+
+    // Operator A cannot create invoice on brandB bot
+    let err = create_or_send_bot_stars_invoice_handler(
+        State(state.clone()),
+        Extension(op_a.clone()),
+        Path("b_stars_other".into()),
+        Json(BotStarsInvoiceReq {
+            mode: "link".into(),
+            chat_id: String::new(),
+            invoice: valid_cfg,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("无权操作"));
+
+    assert!(role_allows_route("admin", "POST", "/api/bots/x/stars/invoice"));
+    assert!(role_allows_route("operator", "GET", "/api/bots/x/stars/transactions"));
+    assert!(!role_allows_route("support", "POST", "/api/bots/x/stars/invoice"));
+    let spec = build_openapi_spec();
+    assert!(spec["paths"]["/bots/{id}/stars/invoice"]["post"].is_object());
+    assert!(spec["paths"]["/bots/{id}/stars/transactions"]["get"].is_object());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round316_bot_cohort_broadcast_and_schedule_full_parity_wave43() {
+    use crate::models::BotSubscriberRecord;
+    use crate::scheduler::BotBroadcastSchedulePayload;
+    use crate::telegram::bot_ops::filter_bot_broadcast_targets;
+
+    let mk = |chat_id: i64, chat_type: &str, start_param: &str, blocked: bool| BotSubscriberRecord {
+        bot_id: "b1".into(),
+        chat_id,
+        chat_type: chat_type.into(),
+        title: format!("Target {chat_id}"),
+        username: String::new(),
+        last_text: String::new(),
+        start_param: start_param.into(),
+        blocked,
+        first_seen_at: "2026-12-25 10:00:00".into(),
+        last_seen_at: "2026-12-25 10:00:00".into(),
+        ..Default::default()
+    };
+    let subs = vec![
+        mk(1, "private", "tiktok_vip", false),
+        mk(2, "private", "TIKTOK_VIP", false),
+        mk(3, "private", "tiktok_vip", true), // blocked -> always excluded
+        mk(4, "private", "", false),           // organic direct
+        mk(-1001, "supergroup", "", false),    // group
+    ];
+
+    // 1. Campaign cohort filtering is case-insensitive and skips blocked users
+    let vip = filter_bot_broadcast_targets(subs.clone(), "all", Some("tiktok_vip"), None);
+    assert_eq!(vip.iter().map(|s| s.chat_id).collect::<Vec<_>>(), vec![1, 2]);
+
+    // 2. "__direct__" matches only organic / empty start_param subscribers
+    let organic_dm =
+        filter_bot_broadcast_targets(subs.clone(), "private", Some("__direct__"), None);
+    assert_eq!(organic_dm.iter().map(|s| s.chat_id).collect::<Vec<_>>(), vec![4]);
+
+    // 3. Explicit chat_ids targeting combines cleanly with scope & blocked guard
+    let targeted = filter_bot_broadcast_targets(subs.clone(), "all", None, Some(&[2, 3, -1001]));
+    assert_eq!(targeted.iter().map(|s| s.chat_id).collect::<Vec<_>>(), vec![2, -1001]);
+
+    // 4. BotBroadcastSchedulePayload roundtrip preserves Wave 43 protect/pin/auto_delete/campaign_filter
+    let pl: BotBroadcastSchedulePayload = serde_json::from_value(serde_json::json!({
+        "bot_ids": ["b1"],
+        "scope": "private",
+        "campaign_filter": "tiktok_vip",
+        "text": "VIP Flash Sale",
+        "protect_content": true,
+        "pin_after_send": true,
+        "auto_delete_after_mins": 120
+    }))
+    .unwrap();
+    assert_eq!(pl.campaign_filter.as_deref(), Some("tiktok_vip"));
+    assert!(pl.protect_content);
+    assert!(pl.pin_after_send);
+    assert_eq!(pl.auto_delete_after_mins, Some(120));
+}
+
+#[test]
+fn test_round317_group_join_gates_and_native_stats_wave44_parity() {
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::role_allows_route;
+    use crate::telegram::group_ops::{
+        extract_broadcast_stats_from_tl, extract_megagroup_stats_from_tl,
+        group_security_toggle_label,
+    };
+    use grammers_tl_types as tl;
+
+    // 1. Join-gate switches validator (channels.toggleJoinToSend & channels.toggleJoinRequest)
+    assert!(group_security_toggle_label("join_to_send", true)
+        .unwrap()
+        .contains("必须先加群"));
+    assert!(group_security_toggle_label("join_to_send", false).is_ok());
+    assert!(group_security_toggle_label("join_request", true)
+        .unwrap()
+        .contains("入群需管理员审批"));
+    assert!(group_security_toggle_label("join_request", false).is_ok());
+
+    // 2. BroadcastStats extractor (followers, views/shares/reactions delta, notifications %, recent posts)
+    let empty_graph = || {
+        tl::enums::StatsGraph::Error(tl::types::StatsGraphError {
+            error: "none".into(),
+        })
+    };
+    let mk_abs = |current: f64, previous: f64| {
+        tl::enums::StatsAbsValueAndPrev::Prev(tl::types::StatsAbsValueAndPrev {
+            current,
+            previous,
+        })
+    };
+    let bstats = tl::enums::stats::BroadcastStats::Stats(tl::types::stats::BroadcastStats {
+        period: tl::enums::StatsDateRangeDays::Days(tl::types::StatsDateRangeDays {
+            min_date: 1734393600,
+            max_date: 1735084800,
+        }),
+        followers: mk_abs(1200.0, 1000.0),
+        views_per_post: mk_abs(640.0, 500.0),
+        shares_per_post: mk_abs(35.0, 25.0),
+        reactions_per_post: mk_abs(42.0, 40.0),
+        views_per_story: mk_abs(0.0, 0.0),
+        shares_per_story: mk_abs(0.0, 0.0),
+        reactions_per_story: mk_abs(0.0, 0.0),
+        enabled_notifications: tl::enums::StatsPercentValue::Value(
+            tl::types::StatsPercentValue {
+                part: 480.0,
+                total: 1200.0,
+            },
+        ),
+        growth_graph: empty_graph(),
+        followers_graph: empty_graph(),
+        mute_graph: empty_graph(),
+        top_hours_graph: empty_graph(),
+        interactions_graph: empty_graph(),
+        iv_interactions_graph: empty_graph(),
+        views_by_source_graph: empty_graph(),
+        new_followers_by_source_graph: empty_graph(),
+        languages_graph: empty_graph(),
+        reactions_by_emotion_graph: empty_graph(),
+        story_interactions_graph: empty_graph(),
+        story_reactions_by_emotion_graph: empty_graph(),
+        recent_posts_interactions: vec![
+            tl::enums::PostInteractionCounters::Message(
+                tl::types::PostInteractionCountersMessage {
+                    msg_id: 10,
+                    views: 500,
+                    forwards: 12,
+                    reactions: 20,
+                },
+            ),
+            tl::enums::PostInteractionCounters::Message(
+                tl::types::PostInteractionCountersMessage {
+                    msg_id: 25,
+                    views: 880,
+                    forwards: 30,
+                    reactions: 55,
+                },
+            ),
+        ],
+    });
+    let parsed_b = extract_broadcast_stats_from_tl(bstats);
+    assert_eq!(parsed_b.kind, "broadcast");
+    assert_eq!(parsed_b.metrics.len(), 4);
+    assert_eq!(parsed_b.metrics[0].current, 1200.0);
+    assert_eq!(parsed_b.metrics[0].delta, 200.0);
+    assert_eq!(parsed_b.metrics[0].delta_pct, Some(20.0));
+    assert_eq!(parsed_b.enabled_notifications_pct, Some(40.0));
+    assert_eq!(parsed_b.recent_posts.len(), 2);
+    assert_eq!(parsed_b.recent_posts[0].msg_id, 25); // sorted newest first
+
+    // 3. MegagroupStats extractor (members/messages/viewers/posters + top_posters joined with users)
+    let mstats = tl::enums::stats::MegagroupStats::Stats(tl::types::stats::MegagroupStats {
+        period: tl::enums::StatsDateRangeDays::Days(tl::types::StatsDateRangeDays {
+            min_date: 1734393600,
+            max_date: 1735084800,
+        }),
+        members: mk_abs(850.0, 800.0),
+        messages: mk_abs(3200.0, 2800.0),
+        viewers: mk_abs(410.0, 390.0),
+        posters: mk_abs(95.0, 80.0),
+        growth_graph: empty_graph(),
+        members_graph: empty_graph(),
+        new_members_by_source_graph: empty_graph(),
+        languages_graph: empty_graph(),
+        messages_graph: empty_graph(),
+        actions_graph: empty_graph(),
+        top_hours_graph: empty_graph(),
+        weekdays_graph: empty_graph(),
+        top_posters: vec![tl::enums::StatsGroupTopPoster::Poster(
+            tl::types::StatsGroupTopPoster {
+                user_id: 777,
+                messages: 120,
+                avg_chars: 48,
+            },
+        )],
+        top_admins: vec![],
+        top_inviters: vec![],
+        users: vec![tl::enums::User::User(tl::types::User {
+            is_self: false,
+            contact: false,
+            mutual_contact: false,
+            deleted: false,
+            bot: false,
+            bot_chat_history: false,
+            bot_nochats: false,
+            verified: false,
+            restricted: false,
+            min: false,
+            bot_inline_geo: false,
+            support: false,
+            scam: false,
+            apply_min_photo: false,
+            fake: false,
+            bot_attach_menu: false,
+            premium: true,
+            attach_menu_enabled: false,
+            bot_can_edit: false,
+            close_friend: false,
+            stories_hidden: false,
+            stories_unavailable: true,
+            contact_require_premium: false,
+            bot_business: false,
+            bot_has_main_app: false,
+            bot_forum_view: false,
+            bot_forum_can_manage_topics: false,
+            bot_can_manage_bots: false,
+            bot_guestchat: false,
+            bot_guard: false,
+            bot_forum_sidebar: false,
+            id: 777,
+            access_hash: None,
+            first_name: Some("Top".into()),
+            last_name: Some("Member".into()),
+            username: Some("top_mem".into()),
+            phone: None,
+            photo: None,
+            status: None,
+            bot_info_version: None,
+            restriction_reason: None,
+            bot_inline_placeholder: None,
+            lang_code: None,
+            emoji_status: None,
+            usernames: None,
+            stories_max_id: None,
+            color: None,
+            profile_color: None,
+            bot_active_users: None,
+            bot_verification_icon: None,
+            send_paid_messages_stars: None,
+            linked_community_id: None,
+        })],
+    });
+    let parsed_m = extract_megagroup_stats_from_tl(mstats);
+    assert_eq!(parsed_m.kind, "megagroup");
+    assert_eq!(parsed_m.metrics[0].current, 850.0);
+    assert_eq!(parsed_m.top_posters.len(), 1);
+    assert_eq!(parsed_m.top_posters[0].name, "Top Member");
+    assert_eq!(parsed_m.top_posters[0].username, "top_mem");
+    assert_eq!(parsed_m.top_posters[0].messages, 120);
+
+    // 4. RBAC & OpenAPI 3.0.3 parity
+    assert!(role_allows_route("admin", "GET", "/api/accounts/a1/groups/-1001/stats"));
+    assert!(role_allows_route("operator", "GET", "/api/accounts/a1/groups/-1001/stats"));
+    assert!(!role_allows_route("support", "GET", "/api/accounts/a1/groups/-1001/stats"));
+    let spec = build_openapi_spec();
+    assert!(spec["paths"]["/accounts/{id}/groups/{group_id}/stats"]["get"].is_object());
+    let toggle_sum = spec["paths"]["/accounts/{id}/groups/{group_id}/toggles"]["post"]["summary"]
+        .as_str()
+        .unwrap_or("");
+    assert!(toggle_sum.contains("join_to_send"));
+    assert!(toggle_sum.contains("join_request"));
+}
+
+#[test]
+fn test_round318_native_dialog_folders_and_bot_schedule_editor_wave45_parity() {
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::role_allows_route;
+    use crate::telegram::history_ops::{
+        pick_next_free_dialog_folder_id, validate_dialog_folder_config, DialogFolderInfo,
+        SaveDialogFolderConfig,
+    };
+
+    // 1. Native Telegram DialogFolder config validation (1-12 chars title, >=1 type, ID in 2..=255)
+    let ok_cfg = SaveDialogFolderConfig {
+        id: None,
+        title: "未读私聊".into(),
+        emoticon: String::new(),
+        contacts: true,
+        non_contacts: true,
+        groups: false,
+        broadcasts: false,
+        bots: false,
+        exclude_muted: false,
+        exclude_read: true,
+        exclude_archived: true,
+    };
+    assert_eq!(validate_dialog_folder_config(&ok_cfg).unwrap(), "未读私聊");
+    assert!(validate_dialog_folder_config(&SaveDialogFolderConfig {
+        title: "".into(),
+        ..ok_cfg.clone()
+    })
+    .is_err());
+    assert!(validate_dialog_folder_config(&SaveDialogFolderConfig {
+        title: "超过十二个字符的文件夹标题名称".into(),
+        ..ok_cfg.clone()
+    })
+    .is_err());
+    assert!(validate_dialog_folder_config(&SaveDialogFolderConfig {
+        contacts: false,
+        non_contacts: false,
+        ..ok_cfg.clone()
+    })
+    .is_err());
+    assert!(validate_dialog_folder_config(&SaveDialogFolderConfig {
+        id: Some(1),
+        ..ok_cfg.clone()
+    })
+    .is_err());
+
+    // 2. Auto-assign smallest free folder ID in 2..=255
+    let mk_folder = |id: i32| DialogFolderInfo {
+        id,
+        title: format!("F{id}"),
+        emoticon: String::new(),
+        is_chatlist: false,
+        contacts: true,
+        non_contacts: false,
+        groups: false,
+        broadcasts: false,
+        bots: false,
+        exclude_muted: false,
+        exclude_read: false,
+        exclude_archived: false,
+        include_peer_ids: vec![],
+        exclude_peer_ids: vec![],
+        pinned_peer_ids: vec![],
+    };
+    assert_eq!(
+        pick_next_free_dialog_folder_id(&[mk_folder(2), mk_folder(3), mk_folder(5)]).unwrap(),
+        4
+    );
+
+    // 3. RBAC defense-in-depth: support can READ folders, only admin/operator can CREATE or DELETE folders
+    assert!(role_allows_route("support", "GET", "/api/accounts/a1/dialogs/folders"));
+    assert!(!role_allows_route("support", "POST", "/api/accounts/a1/dialogs/folders"));
+    assert!(!role_allows_route("support", "DELETE", "/api/accounts/a1/dialogs/folders/2"));
+    assert!(role_allows_route("operator", "POST", "/api/accounts/a1/dialogs/folders"));
+    assert!(role_allows_route("admin", "DELETE", "/api/accounts/a1/dialogs/folders/2"));
+
+    // 4. OpenAPI 3.0.3 parity
+    let spec = build_openapi_spec();
+    assert!(spec["paths"]["/accounts/{id}/dialogs/folders"]["post"].is_object());
+    assert!(spec["paths"]["/accounts/{id}/dialogs/folders/{filter_id}"]["delete"].is_object());
+}
+
+#[test]
+fn test_round319_bot_rich_media_rules_and_stars_refund_wave46_parity() {
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::role_allows_route;
+    use crate::models::BotAutoReplyRule;
+    use crate::telegram::bot_ops::{
+        parse_star_transactions_value, simulate_bot_auto_reply, validate_bot_auto_replies,
+        validate_bot_stars_refund,
+    };
+    use serde_json::json;
+
+    // 1. Rich-media auto-reply rule validation (HTTPS photo_url + SSRF guard + 1024 caption cap)
+    let valid_media_rules = validate_bot_auto_replies(&[BotAutoReplyRule {
+        id: "r_img".into(),
+        match_type: "command".into(),
+        pattern: "/start".into(),
+        reply_text: "欢迎 {first_name}！".into(),
+        photo_url: "https://cdn.example.com/welcome-banner.jpg".into(),
+        parse_mode: "html".into(),
+        inline_buttons: vec![],
+        enabled: true,
+        hit_count: 0,
+        ..Default::default()
+    }])
+    .unwrap();
+    assert_eq!(
+        valid_media_rules[0].photo_url,
+        "https://cdn.example.com/welcome-banner.jpg"
+    );
+
+    // Reject SSRF localhost photo_url and >1024 caption when photo_url is set
+    assert!(validate_bot_auto_replies(&[BotAutoReplyRule {
+        id: "r_ssrf".into(),
+        match_type: "command".into(),
+        pattern: "/start".into(),
+        reply_text: "hi".into(),
+        photo_url: "http://127.0.0.1/img.png".into(),
+        parse_mode: "html".into(),
+        inline_buttons: vec![],
+        enabled: true,
+        hit_count: 0,
+        ..Default::default()
+    }])
+    .is_err());
+    assert!(validate_bot_auto_replies(&[BotAutoReplyRule {
+        id: "r_long".into(),
+        match_type: "command".into(),
+        pattern: "/start".into(),
+        reply_text: "a".repeat(1025),
+        photo_url: "https://cdn.example.com/banner.jpg".into(),
+        parse_mode: "html".into(),
+        inline_buttons: vec![],
+        enabled: true,
+        hit_count: 0,
+        ..Default::default()
+    }])
+    .is_err());
+
+    // Offline sandbox surfaces photo_url & marks 图文卡
+    let sim = simulate_bot_auto_reply(
+        &valid_media_rules,
+        false,
+        "demo_bot",
+        "DemoBot",
+        "/start",
+        false,
+        "Alice",
+        "alice",
+    );
+    assert!(sim.matched);
+    assert_eq!(sim.photo_url, "https://cdn.example.com/welcome-banner.jpg");
+    assert!(sim.note.contains("图文卡"));
+
+    // 2. Stars ledger user_id extraction & refund validator
+    let raw_tx = json!({
+        "transactions": [{
+            "id": "stx_charge_888",
+            "amount": 150,
+            "date": 1735000000,
+            "source": {
+                "type": "user",
+                "user": { "id": 987654, "first_name": "Buyer", "username": "buyer_vip" },
+                "invoice_payload": "vip_monthly"
+            }
+        }]
+    });
+    let ledger = parse_star_transactions_value(&raw_tx);
+    assert_eq!(ledger.transactions[0].user_id, 987654);
+    assert_eq!(
+        validate_bot_stars_refund(987654, "stx_charge_888").unwrap(),
+        "stx_charge_888"
+    );
+    assert!(validate_bot_stars_refund(0, "stx_charge_888").is_err());
+    assert!(validate_bot_stars_refund(987654, "   ").is_err());
+
+    // 3. RBAC & OpenAPI 3.0.3 parity
+    assert!(role_allows_route("admin", "POST", "/api/bots/b1/stars/refund"));
+    assert!(role_allows_route("operator", "POST", "/api/bots/b1/stars/refund"));
+    assert!(!role_allows_route("support", "POST", "/api/bots/b1/stars/refund"));
+    let spec = build_openapi_spec();
+    assert!(spec["paths"]["/bots/{id}/stars/refund"]["post"].is_object());
+}
+
+#[tokio::test]
+async fn test_round320_bot_self_hosted_webhook_receiver_and_dedup_wave47_parity() {
+    use crate::api::bots::receive_telegram_bot_webhook_handler;
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::api::AppState;
+    use crate::auth::LoginRateLimiter;
+    use crate::config::AppConfig;
+    use crate::models::ManagedBotRecord;
+    use crate::tasks::TaskManager;
+    use crate::telegram::bot_ops::{
+        process_bot_updates_batch, to_public_view, verify_bot_webhook_secret, BotRunnerManager,
+    };
+    use crate::telegram::history_ops::HistoryClientPool;
+    use axum::extract::{Path, State};
+    use axum::http::{HeaderMap, HeaderValue};
+    use axum::Json;
+    use serde_json::json;
+    use std::sync::atomic::AtomicI64;
+    use std::sync::Arc;
+    use std::time::Instant;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    // 1. Constant-time webhook secret verifier
+    assert!(verify_bot_webhook_secret("Secret_12345-xyz", Some("Secret_12345-xyz")));
+    assert!(!verify_bot_webhook_secret("Secret_12345-xyz", Some("Secret_12345-xy0")));
+    assert!(!verify_bot_webhook_secret("Secret_12345-xyz", None));
+    assert!(!verify_bot_webhook_secret("", Some("anything")));
+
+    // 2. Setup Bot with webhook_secret & verify public view NEVER leaks secret
+    let tmp = std::env::temp_dir().join(format!("tghub_w47_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let now = crate::storage::now_str();
+    let bid = format!("wh_bot_{}", uuid::Uuid::new_v4().simple());
+    let bot_rec = ManagedBotRecord {
+        id: bid.clone(),
+        token: "88001122:AAWave47SelfHostedWebhookToken012345".into(),
+        bot_user_id: 88001122,
+        username: "wh_demo_bot".into(),
+        name: "WH Demo".into(),
+        webhook_url: format!("https://example.com/api/webhooks/telegram-bot/{bid}"),
+        webhook_secret: "SuperSecretWebhookToken_998877".into(),
+        status: "正常".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        ..ManagedBotRecord::default()
+    };
+    storage.upsert_managed_bot(&bot_rec).unwrap();
+
+    let pub_view = to_public_view(&bot_rec, false, &[]);
+    assert!(pub_view.has_webhook_secret);
+    let pub_json = serde_json::to_string(&pub_view).unwrap();
+    assert!(!pub_json.contains("SuperSecretWebhookToken_998877"));
+
+    // 3. Handler enforces strict 403 on missing/wrong secret & accepts valid secret
+    let (sse_tx, _) = broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let uploads = tmp.join("uploads");
+    std::fs::create_dir_all(&uploads).unwrap();
+    let tasks = TaskManager::new(storage.clone(), uploads, history_pool.clone(), sse_tx.clone());
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8000,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_32_bytes_long_enough!!".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let state = AppState {
+        config: cfg,
+        storage: storage.clone(),
+        tasks,
+        phone_logins: Arc::new(crate::telegram::account_ops::PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+
+    // Missing header -> 403
+    assert!(receive_telegram_bot_webhook_handler(
+        State(state.clone()),
+        Path(bid.clone()),
+        HeaderMap::new(),
+        Json(json!({ "update_id": 100 })),
+    )
+    .await
+    .is_err());
+
+    // Wrong secret -> 403
+    let mut bad_hdrs = HeaderMap::new();
+    bad_hdrs.insert(
+        "x-telegram-bot-api-secret-token",
+        HeaderValue::from_static("wrong_secret"),
+    );
+    assert!(receive_telegram_bot_webhook_handler(
+        State(state.clone()),
+        Path(bid.clone()),
+        bad_hdrs,
+        Json(json!({ "update_id": 100 })),
+    )
+    .await
+    .is_err());
+
+    // Valid secret -> 200 OK
+    let mut good_hdrs = HeaderMap::new();
+    good_hdrs.insert(
+        "x-telegram-bot-api-secret-token",
+        HeaderValue::from_static("SuperSecretWebhookToken_998877"),
+    );
+    let Json(resp) = receive_telegram_bot_webhook_handler(
+        State(state.clone()),
+        Path(bid.clone()),
+        good_hdrs,
+        Json(json!({ "update_id": 100 })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp["ok"].as_bool(), Some(true));
+
+    // 4. Unified process_bot_updates_batch ingests inbound message & deduplicates replayed update_id
+    let settings = storage.get_settings().unwrap();
+    let cancel = CancellationToken::new();
+    let synth_upd = json!({
+        "update_id": 200,
+        "message": {
+            "message_id": 7,
+            "chat": { "id": 555111, "type": "private", "first_name": "Carol", "username": "carol_tg" },
+            "from": { "id": 555111, "first_name": "Carol", "username": "carol_tg" },
+            "text": "/start promo_wh"
+        }
+    });
+    let fresh_bot = storage.get_managed_bot(&bid).unwrap().unwrap();
+    process_bot_updates_batch(&storage, &fresh_bot, &settings, &[synth_upd.clone()], &cancel).await;
+    let after1 = storage.get_managed_bot(&bid).unwrap().unwrap();
+    assert_eq!(after1.last_update_id, 200);
+    assert_eq!(after1.total_received, 1);
+    let subs = storage.list_bot_subscribers(&bid).unwrap();
+    assert_eq!(subs.len(), 1);
+    assert_eq!(subs[0].start_param, "promo_wh");
+
+    // Replaying update_id 200 must be ignored (no double increment!)
+    process_bot_updates_batch(&storage, &after1, &settings, &[synth_upd], &cancel).await;
+    let after2 = storage.get_managed_bot(&bid).unwrap().unwrap();
+    assert_eq!(after2.total_received, 1);
+
+    // 5. OpenAPI 3.0.3 parity
+    let spec = build_openapi_spec();
+    assert!(spec["paths"]["/webhooks/telegram-bot/{bot_id}"]["post"].is_object());
+
+    BotRunnerManager::global().clear_events(&bid);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round321_bot_backup_ssrf_sanitization_and_webhook_metrics_wave48_parity() {
+    use crate::models::{BotAutoReplyRule, BotInlineArticle, BotInlineButton, ManagedBotRecord};
+
+    let malicious = ManagedBotRecord {
+        id: "bot_bak_sec".into(),
+        token: "99001122:AAWave48SanitizeRestoreToken01234567".into(),
+        webhook_url: "http://169.254.169.254/latest/meta-data/".into(),
+        webhook_secret: "leaked_sec".into(),
+        polling_enabled: true,
+        auto_replies: vec![BotAutoReplyRule {
+            id: "r1".into(),
+            match_type: "command".into(),
+            pattern: "/start".into(),
+            reply_text: "hi".into(),
+            photo_url: "http://127.0.0.1:8080/internal.png".into(),
+            parse_mode: "html".into(),
+            inline_buttons: vec![vec![
+                BotInlineButton {
+                    text: "XSS".into(),
+                    url: "javascript:alert(1)".into(),
+                    callback_data: String::new(),
+                },
+                BotInlineButton {
+                    text: "Good".into(),
+                    url: "https://example.com/ok".into(),
+                    callback_data: String::new(),
+                },
+            ]],
+            enabled: true,
+            hit_count: 0,
+            ..Default::default()
+        }],
+        inline_articles: vec![BotInlineArticle {
+            id: "a1".into(),
+            title: "Card".into(),
+            thumb_url: "http://10.0.0.1/ssrf.jpg".into(),
+            inline_buttons: vec![vec![BotInlineButton {
+                text: "TG".into(),
+                url: "tg://resolve?domain=telegram".into(),
+                callback_data: String::new(),
+            }]],
+            ..Default::default()
+        }],
+        force_sub_invite_url: "http://localhost:9000/bad".into(),
+        group_antispam_action: "drop_table_invalid".into(),
+        group_antispam_keywords: (0..120).map(|i| format!("kw_{i}")).collect(),
+        ..ManagedBotRecord::default()
+    };
+
+    let cleaned = Storage::sanitize_restored_managed_bot(malicious).unwrap();
+    assert!(!cleaned.polling_enabled);
+    assert!(cleaned.webhook_url.is_empty());
+    assert!(cleaned.webhook_secret.is_empty());
+    assert!(cleaned.auto_replies[0].photo_url.is_empty());
+    assert_eq!(cleaned.auto_replies[0].inline_buttons.len(), 1);
+    assert_eq!(cleaned.auto_replies[0].inline_buttons[0].len(), 1);
+    assert_eq!(
+        cleaned.auto_replies[0].inline_buttons[0][0].url,
+        "https://example.com/ok"
+    );
+    assert!(cleaned.inline_articles[0].thumb_url.is_empty());
+    assert_eq!(
+        cleaned.inline_articles[0].inline_buttons[0][0].url,
+        "tg://resolve?domain=telegram"
+    );
+    assert!(cleaned.force_sub_invite_url.is_empty());
+    assert_eq!(cleaned.group_antispam_action, "delete");
+    assert_eq!(cleaned.group_antispam_keywords.len(), 100);
+}
+
+#[test]
+fn test_round322_channel_recommendations_similar_discovery_wave49_parity() {
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::role_allows_route;
+    use crate::telegram::group_ops::{
+        extract_public_groups_from_chats, normalize_seed_channel_username,
+    };
+    use grammers_tl_types as tl;
+
+    // 1. Seed username normalizer handles @handle, raw handle, and t.me URLs cleanly
+    assert_eq!(
+        normalize_seed_channel_username("https://t.me/telegram/123").as_deref(),
+        Some("telegram")
+    );
+    assert_eq!(
+        normalize_seed_channel_username("@crypto_news_vip").as_deref(),
+        Some("crypto_news_vip")
+    );
+    assert!(normalize_seed_channel_username("ab").is_none());
+    assert!(normalize_seed_channel_username("bad host!").is_none());
+
+    // 2. Chat list extractor sorts by subscriber count desc and skips private channels without username
+    let mk_ch = |id: i64, title: &str, uname: Option<&str>, count: i32| {
+        tl::enums::Chat::Channel(tl::types::Channel {
+            creator: false,
+            left: true,
+            broadcast: true,
+            verified: count > 5000,
+            megagroup: false,
+            restricted: false,
+            signatures: false,
+            min: false,
+            scam: false,
+            has_link: false,
+            has_geo: false,
+            slowmode_enabled: false,
+            call_active: false,
+            call_not_empty: false,
+            fake: false,
+            gigagroup: false,
+            noforwards: false,
+            join_to_send: false,
+            join_request: false,
+            forum: false,
+            stories_hidden: false,
+            stories_hidden_min: false,
+            stories_unavailable: true,
+            signature_profiles: false,
+            autotranslation: false,
+            broadcast_messages_allowed: false,
+            monoforum: false,
+            forum_tabs: false,
+            in_news: false,
+            forum_sidebar: false,
+            id,
+            access_hash: Some(12345),
+            title: title.into(),
+            username: uname.map(String::from),
+            photo: tl::enums::ChatPhoto::Empty,
+            date: 1735000000,
+            restriction_reason: None,
+            admin_rights: None,
+            banned_rights: None,
+            default_banned_rights: None,
+            participants_count: Some(count),
+            usernames: None,
+            stories_max_id: None,
+            color: None,
+            profile_color: None,
+            emoji_status: None,
+            level: None,
+            subscription_until_date: None,
+            bot_verification_icon: None,
+            send_paid_messages_stars: None,
+            linked_monoforum_id: None,
+            linked_community_id: None,
+            pinned_msg_id: None,
+        })
+    };
+    let extracted = extract_public_groups_from_chats(vec![
+        mk_ch(1, "Small Ch", Some("small_ch"), 500),
+        mk_ch(2, "Private Ch", None, 99999),
+        mk_ch(3, "Big Verified Ch", Some("big_ch"), 12000),
+    ]);
+    assert_eq!(extracted.len(), 2);
+    assert_eq!(extracted[0].username, "big_ch");
+    assert!(extracted[0].verified);
+    assert_eq!(extracted[1].username, "small_ch");
+
+    // 3. RBAC & OpenAPI 3.0.3 parity
+    assert!(role_allows_route("admin", "GET", "/api/accounts/a1/groups/recommendations"));
+    assert!(role_allows_route("operator", "GET", "/api/accounts/a1/groups/recommendations"));
+    assert!(!role_allows_route("support", "GET", "/api/accounts/a1/groups/recommendations"));
+    let spec = build_openapi_spec();
+    assert!(spec["paths"]["/accounts/{id}/groups/recommendations"]["get"].is_object());
+}
+
+#[tokio::test]
+async fn test_round323_bot_subscriber_tagging_auto_seg_and_tag_broadcast_wave50_parity() {
+    use crate::api::bots::{
+        batch_update_bot_subscriber_tags_handler, update_bot_subscriber_meta_handler,
+        BatchBotSubscriberTagsReq, UpdateBotSubscriberMetaReq,
+    };
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::api::AppState;
+    use crate::auth::{role_allows_route, AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{BotAutoReplyRule, BotSubscriberRecord, ManagedBotRecord};
+    use crate::tasks::TaskManager;
+    use crate::telegram::bot_ops::{
+        filter_bot_broadcast_targets_with_tag, process_bot_updates_batch,
+        validate_bot_auto_replies, BotRunnerManager,
+    };
+    use crate::telegram::history_ops::HistoryClientPool;
+    use axum::extract::{Extension, Path, State};
+    use axum::Json;
+    use serde_json::json;
+    use std::sync::atomic::AtomicI64;
+    use std::sync::Arc;
+    use std::time::Instant;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
+
+    let tmp = std::env::temp_dir().join(format!("tghub_w50_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("tasks.jsonl"),
+        )
+        .unwrap(),
+    );
+    let now = crate::storage::now_str();
+    let bid = format!("w50_bot_{}", uuid::Uuid::new_v4().simple());
+    let rules = validate_bot_auto_replies(&[BotAutoReplyRule {
+        id: "r_vip".into(),
+        match_type: "contains".into(),
+        pattern: "批发".into(),
+        reply_text: "已登记批发询盘".into(),
+        auto_tag: "#批发询盘".into(),
+        parse_mode: "html".into(),
+        enabled: true,
+        ..Default::default()
+    }])
+    .unwrap();
+    assert_eq!(rules[0].auto_tag, "批发询盘");
+
+    storage
+        .upsert_managed_bot(&ManagedBotRecord {
+            id: bid.clone(),
+            token: "91001122:AAWave50SubscriberTagToken0123456789".into(),
+            bot_user_id: 91001122,
+            username: "seg_w50_bot".into(),
+            name: "Seg W50".into(),
+            tags: vec!["brandA".into()],
+            auto_replies: rules,
+            status: "正常".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            ..ManagedBotRecord::default()
+        })
+        .unwrap();
+
+    // 1. Stars successful_payment automatically assigns #Stars付费 tag to buyer
+    let settings = storage.get_settings().unwrap();
+    let bot_rec = storage.get_managed_bot(&bid).unwrap().unwrap();
+    let cancel = CancellationToken::new();
+    let pay_upd = json!({
+        "update_id": 500,
+        "message": {
+            "message_id": 9,
+            "chat": { "id": 88001, "type": "private", "first_name": "Dave", "username": "dave_vip" },
+            "from": { "id": 88001, "first_name": "Dave", "username": "dave_vip" },
+            "successful_payment": {
+                "currency": "XTR",
+                "total_amount": 500,
+                "invoice_payload": "vip_year",
+                "telegram_payment_charge_id": "stx_w50_1"
+            }
+        }
+    });
+    process_bot_updates_batch(&storage, &bot_rec, &settings, &[pay_upd], &cancel).await;
+    let subs_after_pay = storage.list_bot_subscribers(&bid).unwrap();
+    assert_eq!(subs_after_pay.len(), 1);
+    assert!(subs_after_pay[0].tags.iter().any(|t| t == "Stars付费"));
+
+    // 2. Subsequent upsert preserves existing tags & note while merging new tags
+    storage
+        .upsert_bot_subscriber(BotSubscriberRecord {
+            bot_id: bid.clone(),
+            chat_id: 88002,
+            chat_type: "private".into(),
+            title: "Eva".into(),
+            tags: vec!["高意向".into()],
+            note: "大客户".into(),
+            first_seen_at: now.clone(),
+            last_seen_at: now.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(storage.add_bot_subscriber_tag(&bid, 88002, "#批发询盘").unwrap());
+
+    // 3. API PATCH subscriber meta & POST batch-tags + operator RBAC check
+    let (sse_tx, _) = broadcast::channel(16);
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let uploads = tmp.join("uploads");
+    std::fs::create_dir_all(&uploads).unwrap();
+    let tasks = TaskManager::new(storage.clone(), uploads, history_pool.clone(), sse_tx.clone());
+    let cfg = AppConfig {
+        host: "127.0.0.1".into(),
+        port: 8000,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "test_secret_32_bytes_long_enough!!".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 32,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let state = AppState {
+        config: cfg,
+        storage: storage.clone(),
+        tasks,
+        phone_logins: Arc::new(crate::telegram::account_ops::PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: Instant::now(),
+    };
+    let op_a = AuthPrincipal {
+        username: "op_a".into(),
+        role: "operator".into(),
+        allowed_tags: vec!["brandA".into()],
+        api_key_id: None,
+        is_primary_admin: false,
+        token_version: 1,
+    };
+    let op_b = AuthPrincipal {
+        username: "op_b".into(),
+        role: "operator".into(),
+        allowed_tags: vec!["brandB".into()],
+        api_key_id: None,
+        is_primary_admin: false,
+        token_version: 1,
+    };
+
+    // op_b forbidden from touching brandA bot subscribers
+    assert!(update_bot_subscriber_meta_handler(
+        State(state.clone()),
+        Extension(op_b),
+        Path((bid.clone(), 88001)),
+        Json(UpdateBotSubscriberMetaReq {
+            tags: Some(vec!["VIP".into()]),
+            note: Some("VIP 买家".into()),
+        }),
+    )
+    .await
+    .is_err());
+
+    let _ = update_bot_subscriber_meta_handler(
+        State(state.clone()),
+        Extension(op_a.clone()),
+        Path((bid.clone(), 88001)),
+        Json(UpdateBotSubscriberMetaReq {
+            tags: Some(vec!["Stars付费".into(), "VIP".into()]),
+            note: Some("年卡用户".into()),
+        }),
+    )
+    .await
+    .unwrap();
+
+    let Json(batch_res) = batch_update_bot_subscriber_tags_handler(
+        State(state.clone()),
+        Extension(op_a),
+        Path(bid.clone()),
+        Json(BatchBotSubscriberTagsReq {
+            chat_ids: vec![88001, 88002],
+            mode: "add".into(),
+            tags: vec!["Q4活动".into()],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(batch_res["updated"].as_u64(), Some(2));
+
+    // 4. Tag-segmented broadcast target filter
+    let all_subs = storage.list_bot_subscribers(&bid).unwrap();
+    let vip_only = filter_bot_broadcast_targets_with_tag(
+        all_subs.clone(),
+        "private",
+        None,
+        Some("#VIP"),
+        None,
+    );
+    assert_eq!(vip_only.iter().map(|s| s.chat_id).collect::<Vec<_>>(), vec![88001]);
+    let q4_both = filter_bot_broadcast_targets_with_tag(
+        all_subs,
+        "all",
+        None,
+        Some("Q4活动"),
+        None,
+    );
+    assert_eq!(q4_both.len(), 2);
+
+    // 5. RBAC & OpenAPI 3.0.3 parity
+    assert!(role_allows_route("operator", "PATCH", "/api/bots/b1/subscribers/123"));
+    assert!(role_allows_route("operator", "POST", "/api/bots/b1/subscribers/batch-tags"));
+    assert!(!role_allows_route("support", "POST", "/api/bots/b1/subscribers/batch-tags"));
+    let spec = build_openapi_spec();
+    assert!(spec["paths"]["/bots/{id}/subscribers/batch-tags"]["post"].is_object());
+    assert!(spec["paths"]["/bots/{id}/subscribers/{chat_id}"]["patch"].is_object());
+
+    BotRunnerManager::global().clear_events(&bid);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round324_bot_subscribers_bulk_import_and_webhook_probe_wave51_parity() {
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::role_allows_route;
+    use crate::models::BotSubscriberRecord;
+    use crate::storage::{Storage, now_str};
+    use crate::telegram::bot_ops::{
+        is_harmless_webhook_probe, parse_bot_subscribers_import_lines, test_bot_webhook_endpoint,
+    };
+
+    let tmp = std::env::temp_dir().join(format!("tg_panel_r324_{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let storage = Storage::open(
+        tmp.join("test.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("logs.jsonl"),
+    )
+    .unwrap();
+
+    // 1. 预先存入 1 条带历史备注与标签的存量订阅者，验证批量导入不会覆盖老客备注/原归因
+    storage
+        .upsert_bot_subscriber(BotSubscriberRecord {
+            bot_id: "bot_imp".to_string(),
+            chat_id: 90001,
+            chat_type: "private".to_string(),
+            title: "VIP Alice".to_string(),
+            username: "alice_old".to_string(),
+            start_param: "origin_src".to_string(),
+            tags: vec!["历史高意向".to_string()],
+            note: "重点大客".to_string(),
+            first_seen_at: now_str(),
+            last_seen_at: now_str(),
+            last_text: "hello".to_string(),
+            blocked: false,
+        })
+        .unwrap();
+
+    // 2. 测试混合格式：纯 Chat ID + 简易逗号行 + 重复 ID 合并 + 非法行跳过 + 注释行
+    let raw_simple = "\
+# 注释行忽略
+90001, Alice New, @alice_new, 复购意向
+90002
+-1001987654321, 官方社区群, @my_group, 社群|高活, 主群备注
+90002, Bob Updated, @bob_u, 追加标
+not_a_number
+0
+";
+    let (parsed, skipped, errors) = parse_bot_subscribers_import_lines(
+        "bot_imp",
+        raw_simple,
+        &["#老客迁移".to_string()],
+        Some("legacy_2026"),
+    )
+    .unwrap();
+    assert_eq!(parsed.len(), 3);
+    assert_eq!(skipped, 2);
+    assert_eq!(errors.len(), 2);
+    // 90002 去重合并了后出现的 title/username/tags
+    let bob = parsed.iter().find(|s| s.chat_id == 90002).unwrap();
+    assert_eq!(bob.title, "Bob Updated");
+    assert_eq!(bob.username, "bob_u");
+    assert_eq!(bob.start_param, "legacy_2026");
+    assert!(bob.tags.iter().any(|t| t == "追加标"));
+    assert!(bob.tags.iter().any(|t| t == "老客迁移"));
+    // 负数 -100... 自动识别为 supergroup
+    let grp = parsed.iter().find(|s| s.chat_id == -1001987654321).unwrap();
+    assert_eq!(grp.chat_type, "supergroup");
+    assert_eq!(grp.note, "主群备注");
+
+    // 写入合并并验证老客 90001 的历史归因/备注保留且新标签并集生效
+    storage.merge_bot_subscribers(parsed).unwrap();
+    let stored_subs = storage.list_bot_subscribers("bot_imp").unwrap();
+    assert_eq!(stored_subs.len(), 3);
+    let alice = stored_subs.iter().find(|s| s.chat_id == 90001).unwrap();
+    assert_eq!(alice.start_param, "origin_src");
+    assert_eq!(alice.note, "重点大客");
+    assert!(alice.tags.iter().any(|t| t == "历史高意向"));
+    assert!(alice.tags.iter().any(|t| t == "老客迁移"));
+    assert!(alice.tags.iter().any(|t| t == "复购意向"));
+
+    // 3. 测试本系统导出的 11 列 CSV（含防公式注入前导 `'` 与双引号转义）完整往返导入
+    let exported_csv = "\u{feff}chat_id,type,title,username,start_param,tags,note,blocked,last_text,first_seen_at,last_seen_at\r\n\
+\"91005\",\"private\",\"'=FormulaUser\",\"'@csv_user\",\"tiktok_ad\",\"Stars付费|VIP\",\"\"\"quoted\"\" note\",\"no\",\"hi\",\"2026-01-01\",\"2026-01-02\"\r\n";
+    let (csv_parsed, csv_skipped, _) =
+        parse_bot_subscribers_import_lines("bot_csv", exported_csv, &[], None).unwrap();
+    assert_eq!(csv_skipped, 0);
+    assert_eq!(csv_parsed.len(), 1);
+    assert_eq!(csv_parsed[0].chat_id, 91005);
+    assert_eq!(csv_parsed[0].title, "=FormulaUser");
+    assert_eq!(csv_parsed[0].username, "csv_user");
+    assert_eq!(csv_parsed[0].start_param, "tiktok_ad");
+    assert_eq!(csv_parsed[0].note, "\"quoted\" note");
+    assert!(csv_parsed[0].tags.iter().any(|t| t == "Stars付费"));
+
+    // 4. 无害探针识别与 SSRF / 非 HTTPS 防护校验
+    assert!(is_harmless_webhook_probe(&serde_json::json!({
+        "update_id": 0,
+        "_tg_panel_probe": true
+    })));
+    assert!(!is_harmless_webhook_probe(&serde_json::json!({
+        "update_id": 0,
+        "message": { "message_id": 1, "text": "/start" }
+    })));
+    assert!(!is_harmless_webhook_probe(&serde_json::json!({
+        "update_id": 12345
+    })));
+    assert!(test_bot_webhook_endpoint("http://example.com/hook", None)
+        .await
+        .is_err());
+    assert!(test_bot_webhook_endpoint("https://127.0.0.1/hook", None)
+        .await
+        .is_err());
+    assert!(test_bot_webhook_endpoint("https://169.254.169.254/latest/meta-data", None)
+        .await
+        .is_err());
+
+    // 5. RBAC & OpenAPI 3.0.3 完整性校验
+    assert!(role_allows_route("operator", "POST", "/api/bots/b1/webhook/test"));
+    assert!(role_allows_route("operator", "POST", "/api/bots/b1/subscribers/import"));
+    assert!(!role_allows_route("support", "POST", "/api/bots/b1/subscribers/import"));
+    let spec = build_openapi_spec();
+    assert!(spec["paths"]["/bots/{id}/webhook/test"]["post"].is_object());
+    assert!(spec["paths"]["/bots/{id}/subscribers/import"]["post"].is_object());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round325_bot_media_group_and_analytics_wave52_parity() {
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::role_allows_route;
+    use crate::models::{BotAutoReplyRule, BotSubscriberRecord, ManagedBotRecord};
+    use crate::telegram::bot_ops::{
+        compute_bot_analytics, extract_media_group_sent_ids_and_file_ids,
+        validate_bot_media_group_photos,
+    };
+
+    // 1. 多图相册校验：拒绝 <2 / >10 / 非 HTTPS / SSRF loopback / 云元数据 / 超长 Caption
+    assert!(validate_bot_media_group_photos(&["https://example.com/1.jpg".into()], "ok").is_err());
+    let eleven: Vec<String> = (0..11)
+        .map(|i| format!("https://example.com/p{i}.jpg"))
+        .collect();
+    assert!(validate_bot_media_group_photos(&eleven, "ok").is_err());
+    assert!(
+        validate_bot_media_group_photos(
+            &["http://example.com/1.jpg".into(), "https://example.com/2.jpg".into()],
+            "ok"
+        )
+        .is_err()
+    );
+    assert!(
+        validate_bot_media_group_photos(
+            &["https://127.0.0.1/1.jpg".into(), "https://example.com/2.jpg".into()],
+            "ok"
+        )
+        .is_err()
+    );
+    assert!(
+        validate_bot_media_group_photos(
+            &[
+                "https://169.254.169.254/latest/meta-data".into(),
+                "https://example.com/2.jpg".into()
+            ],
+            "ok"
+        )
+        .is_err()
+    );
+    let long_caption = "a".repeat(1025);
+    assert!(
+        validate_bot_media_group_photos(
+            &["https://example.com/1.jpg".into(), "https://example.com/2.jpg".into()],
+            &long_caption
+        )
+        .is_err()
+    );
+    let clean = validate_bot_media_group_photos(
+        &[
+            "  https://cdn.example.com/a.jpg  ".into(),
+            "".into(),
+            "https://cdn.example.com/b.jpg".into(),
+        ],
+        "相册说明",
+    )
+    .unwrap();
+    assert_eq!(clean.len(), 2);
+
+    // 2. 提取 sendMediaGroup 返回的消息 ID 列表与每张最高清 photo.file_id
+    let tg_resp = serde_json::json!([
+        { "message_id": 501, "photo": [{ "file_id": "low_1" }, { "file_id": "hi_1" }] },
+        { "message_id": 502, "photo": [{ "file_id": "low_2" }, { "file_id": "hi_2" }] }
+    ]);
+    let (mids, fids) = extract_media_group_sent_ids_and_file_ids(&tg_resp);
+    assert_eq!(mids, vec![501, 502]);
+    assert_eq!(fids, vec!["hi_1".to_string(), "hi_2".to_string()]);
+
+    // 3. 单 Bot 14 天运营分析漏斗计算
+    let today_str = chrono::Local::now().format("%Y-%m-%d 10:00:00").to_string();
+    let bot = ManagedBotRecord {
+        id: "bot_anl".to_string(),
+        total_received: 120,
+        total_sent: 240,
+        auto_replies: vec![
+            BotAutoReplyRule {
+                id: "r1".into(),
+                match_type: "command".into(),
+                pattern: "/start".into(),
+                auto_tag: "新人".into(),
+                enabled: true,
+                hit_count: 75,
+                ..Default::default()
+            },
+            BotAutoReplyRule {
+                id: "r2".into(),
+                match_type: "contains".into(),
+                pattern: "报价".into(),
+                auto_tag: "VIP询盘".into(),
+                enabled: true,
+                hit_count: 25,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let subs = vec![
+        BotSubscriberRecord {
+            bot_id: "bot_anl".into(),
+            chat_id: 1,
+            chat_type: "private".into(),
+            title: "U1".into(),
+            start_param: "ads_a".into(),
+            tags: vec!["VIP询盘".into(), "Stars付费".into()],
+            first_seen_at: today_str.clone(),
+            last_seen_at: today_str.clone(),
+            blocked: false,
+            ..Default::default()
+        },
+        BotSubscriberRecord {
+            bot_id: "bot_anl".into(),
+            chat_id: 2,
+            chat_type: "private".into(),
+            title: "U2".into(),
+            start_param: "ads_a".into(),
+            tags: vec!["VIP询盘".into()],
+            first_seen_at: today_str.clone(),
+            last_seen_at: today_str.clone(),
+            blocked: true,
+            ..Default::default()
+        },
+        BotSubscriberRecord {
+            bot_id: "bot_anl".into(),
+            chat_id: -1001,
+            chat_type: "supergroup".into(),
+            title: "G1".into(),
+            tags: vec![],
+            first_seen_at: today_str.clone(),
+            last_seen_at: today_str,
+            blocked: false,
+            ..Default::default()
+        },
+    ];
+    let anl = compute_bot_analytics(&bot, &subs);
+    assert_eq!(anl.total_subscribers, 3);
+    assert_eq!(anl.active_subscribers, 2);
+    assert_eq!(anl.blocked_subscribers, 1);
+    assert_eq!(anl.retention_pct, 66);
+    assert_eq!(anl.private_active, 1);
+    assert_eq!(anl.group_active, 1);
+    assert_eq!(anl.tagged_subscribers, 2);
+    assert_eq!(anl.total_rule_hits, 100);
+    assert_eq!(anl.daily_growth_14d.len(), 14);
+    assert_eq!(anl.daily_growth_14d.last().unwrap().new_subscribers, 3);
+    assert_eq!(anl.daily_growth_14d.last().unwrap().new_private, 2);
+    assert_eq!(anl.daily_growth_14d.last().unwrap().new_groups, 1);
+    assert_eq!(anl.top_rules[0].pattern, "/start");
+    assert_eq!(anl.top_rules[0].share_pct, 75);
+    assert_eq!(anl.top_tags[0].tag, "VIP询盘");
+    assert_eq!(anl.top_campaigns[0].campaign, "ads_a");
+
+    // 4. RBAC & OpenAPI 3.0.3 完整性校验
+    assert!(role_allows_route("operator", "POST", "/api/bots/b1/send-media-group"));
+    assert!(role_allows_route("operator", "GET", "/api/bots/b1/analytics"));
+    assert!(!role_allows_route("support", "GET", "/api/bots/b1/analytics"));
+    let spec = build_openapi_spec();
+    assert!(spec["paths"]["/bots/{id}/send-media-group"]["post"].is_object());
+    assert!(spec["paths"]["/bots/{id}/analytics"]["get"].is_object());
+}
+
+#[test]
+fn test_round326_bot_matrix_analytics_and_admin_rights_check_wave53_parity() {
+    use std::collections::HashSet;
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::role_allows_route;
+    use crate::models::{BotAutoReplyRule, BotSubscriberRecord, ManagedBotRecord};
+    use crate::telegram::bot_ops::{
+        compute_bot_matrix_analytics, parse_bot_chat_rights_value,
+        validate_bot_chat_action_params_ext,
+    };
+
+    // 1. Bot 群/频道管理员权限位解析校验（creator / administrator / member）
+    let creator_r = parse_bot_chat_rights_value(&serde_json::json!({ "status": "creator" }));
+    assert!(creator_r.is_admin && creator_r.can_delete_messages && creator_r.can_post_messages);
+
+    let admin_r = parse_bot_chat_rights_value(&serde_json::json!({
+        "status": "administrator",
+        "can_delete_messages": true,
+        "can_restrict_members": true,
+        "can_pin_messages": false,
+        "can_invite_users": true,
+        "can_post_messages": false,
+        "can_manage_chat": true
+    }));
+    assert!(admin_r.is_admin);
+    assert!(admin_r.can_delete_messages);
+    assert!(admin_r.can_restrict_members);
+    assert!(!admin_r.can_pin_messages);
+    assert!(admin_r.can_invite_users);
+    assert!(!admin_r.can_post_messages);
+    assert!(admin_r.can_manage_chat);
+
+    let member_r = parse_bot_chat_rights_value(&serde_json::json!({ "status": "member" }));
+    assert!(!member_r.is_admin && !member_r.can_delete_messages);
+
+    assert_eq!(
+        validate_bot_chat_action_params_ext(-100123456, "check_rights", None, None, false, None)
+            .unwrap(),
+        "check_rights"
+    );
+
+    // 2. 全矩阵横向对比排行与高流失预警校验
+    let today = chrono::Local::now().format("%Y-%m-%d 12:00:00").to_string();
+    let bot_ok = ManagedBotRecord {
+        id: "b_ok".into(),
+        name: "主力客服Bot".into(),
+        username: "main_cs_bot".into(),
+        status: "正常".into(),
+        total_received: 50,
+        total_sent: 80,
+        auto_replies: vec![BotAutoReplyRule {
+            id: "r1".into(),
+            hit_count: 35,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let bot_churn = ManagedBotRecord {
+        id: "b_churn".into(),
+        name: "高流失推送Bot".into(),
+        username: "promo_bot".into(),
+        status: "正常".into(),
+        webhook_url: "https://example.com/wh".into(),
+        ..Default::default()
+    };
+    let mut subs = vec![
+        BotSubscriberRecord {
+            bot_id: "b_ok".into(),
+            chat_id: 101,
+            first_seen_at: today.clone(),
+            blocked: false,
+            ..Default::default()
+        },
+        BotSubscriberRecord {
+            bot_id: "b_ok".into(),
+            chat_id: 102,
+            first_seen_at: today.clone(),
+            blocked: false,
+            ..Default::default()
+        },
+    ];
+    // 给 b_churn 造 6 条订阅者其中 4 条已拉黑 -> 留存率 33% < 70% 触发高流失预警
+    for i in 1..=6 {
+        subs.push(BotSubscriberRecord {
+            bot_id: "b_churn".into(),
+            chat_id: 200 + i,
+            first_seen_at: today.clone(),
+            blocked: i <= 4,
+            ..Default::default()
+        });
+    }
+    let mut running = HashSet::new();
+    running.insert("b_ok".to_string());
+
+    let report = compute_bot_matrix_analytics(&[bot_ok, bot_churn], &subs, &running);
+    assert_eq!(report.total_bots, 2);
+    assert_eq!(report.active_bots, 2); // 1 polling + 1 webhook
+    assert_eq!(report.total_subscribers, 8);
+    assert_eq!(report.active_subscribers, 4);
+    assert_eq!(report.blocked_subscribers, 4);
+    assert_eq!(report.new_7d_total, 8);
+    assert_eq!(report.high_churn_bots, 1);
+    assert_eq!(report.total_rule_hits, 35);
+    let churn_row = report.ranking.iter().find(|r| r.bot_id == "b_churn").unwrap();
+    assert_eq!(churn_row.mode, "webhook");
+    assert!(churn_row.warning.contains("拉黑流失偏高"));
+    let ok_row = report.ranking.iter().find(|r| r.bot_id == "b_ok").unwrap();
+    assert_eq!(ok_row.mode, "polling");
+    assert!(ok_row.warning.is_empty());
+
+    // 3. RBAC & OpenAPI 3.0.3 完整性校验
+    assert!(role_allows_route("operator", "GET", "/api/bots/analytics/matrix"));
+    assert!(!role_allows_route("support", "GET", "/api/bots/analytics/matrix"));
+    let spec = build_openapi_spec();
+    assert!(spec["paths"]["/bots/analytics/matrix"]["get"].is_object());
+}
+
+#[test]
+fn test_round327_twofa_anti_reset_drafts_clear_and_observability_wave54_parity() {
+    use crate::api::system::logs_backup::{SystemMetricsSnapshot, format_prometheus_metrics};
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::api::system::{SystemDiagnosticsInput, evaluate_system_diagnostics};
+    use crate::auth::role_allows_route;
+    use crate::telegram::account_ops::parse_twofa_status_from_tl;
+    use grammers_tl_types as tl;
+
+    // 1. 解析 account.Password 中的高危 7 天 2FA 重置倒计时与登录邮箱防劫持字段
+    let tl_pw = tl::types::account::Password {
+        has_recovery: true,
+        has_secure_values: true,
+        has_password: true,
+        current_algo: None,
+        srp_b: None,
+        srp_id: None,
+        hint: Some("my-hint".into()),
+        email_unconfirmed_pattern: Some("u***@ex.com".into()),
+        new_algo: tl::enums::PasswordKdfAlgo::Unknown,
+        new_secure_algo: tl::enums::SecurePasswordKdfAlgo::Unknown,
+        secure_random: vec![],
+        pending_reset_date: Some(1_900_000_000),
+        login_email_pattern: Some("s***@gmail.com".into()),
+    };
+    let status = parse_twofa_status_from_tl(&tl_pw);
+    assert!(status.has_password && status.has_recovery && status.has_secure_values);
+    assert_eq!(status.hint, "my-hint");
+    assert_eq!(status.pending_reset_date, Some(1_900_000_000));
+    assert!(!status.pending_reset_at.is_empty());
+    assert_eq!(status.login_email_pattern, "s***@gmail.com");
+
+    // 2. 全站 8 维体检中心将 Bot 高流失预警与 Webhook 托管 / 自毁队列纳入评估
+    let churn_diag = evaluate_system_diagnostics(&SystemDiagnosticsInput {
+        is_admin: true,
+        total_bots: 5,
+        webhook_hosted_bots: 2,
+        high_churn_bots: 1,
+        pending_bot_auto_deletes: 4,
+        ..Default::default()
+    });
+    let bot_check = churn_diag
+        .checks
+        .iter()
+        .find(|c| c.key == "bots_matrix")
+        .unwrap();
+    assert_eq!(bot_check.level, "warn");
+    assert!(bot_check.summary.contains("拉黑高流失预警 1 个"));
+
+    // 3. Prometheus 指标输出 tghub_bots_total{state="webhook"}, tghub_bots_high_churn, tghub_pending_bot_auto_deletes
+    let snap = SystemMetricsSnapshot {
+        version: "0.5.0".into(),
+        db_backend: "sqlite".into(),
+        bots_total: 6,
+        bots_online: 6,
+        bots_polling: 4,
+        bots_webhook_hosted: 2,
+        bots_high_churn: 1,
+        bot_subscribers_total: 350,
+        pending_bot_auto_deletes: 9,
+        ..Default::default()
+    };
+    let prom = format_prometheus_metrics(&snap);
+    assert!(prom.contains("tghub_bots_total{state=\"webhook\"} 2"));
+    assert!(prom.contains("tghub_bots_high_churn 1"));
+    assert!(prom.contains("tghub_pending_bot_auto_deletes 9"));
+
+    // 4. RBAC 严格防护与 OpenAPI 3.0.3 完整性
+    assert!(role_allows_route("admin", "POST", "/api/accounts/a1/2fa/decline-reset"));
+    assert!(!role_allows_route("operator", "POST", "/api/accounts/a1/2fa/decline-reset"));
+    assert!(!role_allows_route("support", "POST", "/api/accounts/a1/2fa/decline-reset"));
+    assert!(role_allows_route("operator", "POST", "/api/accounts/a1/drafts/clear"));
+    assert!(!role_allows_route("support", "POST", "/api/accounts/a1/drafts/clear"));
+    let spec = build_openapi_spec();
+    assert!(spec["paths"]["/accounts/{id}/2fa/decline-reset"]["post"].is_object());
+    assert!(spec["paths"]["/accounts/{id}/drafts/clear"]["post"].is_object());
+}
+
+#[test]
+fn test_round328_bot_chat_governance_and_crm_tag_sync_wave55_parity() {
+    use crate::api::bots::{BotChatActionReq, SyncBotSubscribersToCrmReq};
+    use crate::telegram::bot_ops::{
+        validate_bot_chat_action_params_ext, validate_bot_chat_governance_text,
+    };
+
+    // 1. 群/频道治理三件套动作白名单与字数边界校验
+    assert_eq!(
+        validate_bot_chat_action_params_ext(-100999, "set_title", None, None, false, None).unwrap(),
+        "set_title"
+    );
+    assert_eq!(
+        validate_bot_chat_action_params_ext(-100999, "set_description", None, None, false, None)
+            .unwrap(),
+        "set_description"
+    );
+    assert_eq!(
+        validate_bot_chat_action_params_ext(-100999, "unpin_all", None, None, false, None).unwrap(),
+        "unpin_all"
+    );
+
+    assert!(validate_bot_chat_governance_text("set_title", Some("   "), None).is_err());
+    assert!(validate_bot_chat_governance_text("set_title", Some(&"名".repeat(129)), None).is_err());
+    let (ok_title, _) =
+        validate_bot_chat_governance_text("set_title", Some("  VIP 公告频道  "), None).unwrap();
+    assert_eq!(ok_title, "VIP 公告频道");
+
+    assert!(
+        validate_bot_chat_governance_text("set_description", None, Some(&"简".repeat(256)))
+            .is_err()
+    );
+    let (_, ok_empty_desc) =
+        validate_bot_chat_governance_text("set_description", None, Some("   ")).unwrap();
+    assert!(ok_empty_desc.is_empty());
+    let (_, ok_desc) =
+        validate_bot_chat_governance_text("set_description", None, Some("官方通知频道")).unwrap();
+    assert_eq!(ok_desc, "官方通知频道");
+    assert!(validate_bot_chat_governance_text("unpin_all", None, None).is_ok());
+
+    // 2. 请求结构体 JSON 反序列化向后兼容性校验
+    let req: BotChatActionReq = serde_json::from_str(
+        r#"{"chat_id":-100123,"action":"set_title","title":"新群名","description":"简介"}"#,
+    )
+    .unwrap();
+    assert_eq!(req.title.as_deref(), Some("新群名"));
+    assert_eq!(req.description.as_deref(), Some("简介"));
+
+    let sync_req: SyncBotSubscribersToCrmReq = serde_json::from_str(
+        r#"{"chat_ids":[1001],"tag_filter":"VIP询盘","campaign_filter":"ads_1"}"#,
+    )
+    .unwrap();
+    assert_eq!(sync_req.chat_ids, vec![1001]);
+    assert_eq!(sync_req.tag_filter.as_deref(), Some("VIP询盘"));
+}
+
+#[test]
+fn test_round329_bot_post_relay_copy_forward_wave56_parity() {
+    use crate::api::bots::BotRelayMessageReq;
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::role_allows_route;
+    use crate::telegram::bot_ops::parse_bot_relay_source;
+
+    // 1. 公开频道 / 私有 /c/ 频道 / 话题群三段 / 查询串贴文链接解析
+    assert_eq!(
+        parse_bot_relay_source(Some("https://t.me/my_official_ch/458?single"), None, None).unwrap(),
+        ("@my_official_ch".to_string(), 458)
+    );
+    assert_eq!(
+        parse_bot_relay_source(Some("t.me/c/1987654321/99"), None, None).unwrap(),
+        ("-1001987654321".to_string(), 99)
+    );
+    assert_eq!(
+        parse_bot_relay_source(Some("https://t.me/c/1987654321/12/777"), None, None).unwrap(),
+        ("-1001987654321".to_string(), 777)
+    );
+    assert_eq!(
+        parse_bot_relay_source(Some("https://telegram.me/group_pub/5/321#top"), None, None)
+            .unwrap(),
+        ("@group_pub".to_string(), 321)
+    );
+
+    // 2. 显式 from_chat_id + message_id 模式与非法输入拦截
+    assert_eq!(
+        parse_bot_relay_source(None, Some("-100123456"), Some(88)).unwrap(),
+        ("-100123456".to_string(), 88)
+    );
+    assert_eq!(
+        parse_bot_relay_source(None, Some("my_channel"), Some(42)).unwrap(),
+        ("@my_channel".to_string(), 42)
+    );
+    assert!(parse_bot_relay_source(Some("https://example.com/a/1"), None, None).is_err());
+    assert!(parse_bot_relay_source(Some("https://t.me/my_channel"), None, None).is_err());
+    assert!(parse_bot_relay_source(Some("https://t.me/c/abc/12"), None, None).is_err());
+    assert!(parse_bot_relay_source(None, Some("0"), Some(12)).is_err());
+    assert!(parse_bot_relay_source(None, Some("@my_channel"), Some(0)).is_err());
+
+    // 3. 请求结构默认 drop_author = true（无痕复制）与 RBAC / OpenAPI 校验
+    let req: BotRelayMessageReq = serde_json::from_str(
+        r#"{"mode":"broadcast","post_link":"https://t.me/news_ch/10","tag_filter":"VIP"}"#,
+    )
+    .unwrap();
+    assert!(req.drop_author);
+    assert_eq!(req.tag_filter.as_deref(), Some("VIP"));
+    assert!(role_allows_route("operator", "POST", "/api/bots/b1/relay-message"));
+    assert!(!role_allows_route("support", "POST", "/api/bots/b1/relay-message"));
+    let spec = build_openapi_spec();
+    assert!(spec["paths"]["/bots/{id}/relay-message"]["post"].is_object());
+}
+
+#[test]
+fn test_round330_bot_welcome_photo_cards_and_backup_ssrf_wave57_parity() {
+    use crate::models::{BotAutoReplyRule, ManagedBotRecord};
+    use crate::storage::Storage;
+    use crate::telegram::bot_ops::to_public_view;
+
+    // 1. 合法 HTTPS 欢迎海报被完整保留并在公共视图暴露
+    let bot = ManagedBotRecord {
+        id: "bot_w57".into(),
+        token: "123456:ABCdefGHIjklMNOpqrSTUvwxYZ_012345678".into(),
+        name: "WelcomeBot".into(),
+        join_request_welcome_text: "欢迎申请".into(),
+        join_request_welcome_photo_url: "https://cdn.example.com/jr-banner.jpg".into(),
+        group_welcome_enabled: true,
+        group_welcome_text: "欢迎入群".into(),
+        group_welcome_photo_url: "https://cdn.example.com/gw-banner.jpg".into(),
+        auto_replies: vec![BotAutoReplyRule {
+            id: "r1".into(),
+            auto_tag: "  #VIP客户  ".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let clean = Storage::sanitize_restored_managed_bot(bot).unwrap();
+    assert_eq!(
+        clean.join_request_welcome_photo_url,
+        "https://cdn.example.com/jr-banner.jpg"
+    );
+    assert_eq!(
+        clean.group_welcome_photo_url,
+        "https://cdn.example.com/gw-banner.jpg"
+    );
+    assert_eq!(clean.auto_replies[0].auto_tag, "VIP客户");
+    let pub_view = to_public_view(&clean, false, &[]);
+    assert_eq!(
+        pub_view.join_request_welcome_photo_url,
+        "https://cdn.example.com/jr-banner.jpg"
+    );
+    assert_eq!(
+        pub_view.group_welcome_photo_url,
+        "https://cdn.example.com/gw-banner.jpg"
+    );
+
+    // 2. 恶意非 HTTPS / Loopback / 云元数据 SSRF 欢迎海报在备份恢复时被自动清零拦截
+    let evil = ManagedBotRecord {
+        id: "bot_evil".into(),
+        token: "123456:ABCdefGHIjklMNOpqrSTUvwxYZ_012345678".into(),
+        join_request_welcome_photo_url: "http://10.0.0.1/internal.jpg".into(),
+        group_welcome_photo_url: "https://169.254.169.254/latest/meta-data".into(),
+        ..Default::default()
+    };
+    let sanitized = Storage::sanitize_restored_managed_bot(evil).unwrap();
+    assert!(sanitized.join_request_welcome_photo_url.is_empty());
+    assert!(sanitized.group_welcome_photo_url.is_empty());
+}
+
+#[test]
+fn test_round331_bot_welcome_and_antispam_warn_auto_delete_wave58_parity() {
+    use crate::api::bots::UpdateBotReq;
+    use crate::models::ManagedBotRecord;
+    use crate::storage::Storage;
+    use crate::telegram::bot_ops::to_public_view;
+
+    // 1. 超过 60 分钟上限的自毁参数在备份恢复和公开视图中都被严格夹紧到 60 分钟
+    let bot = ManagedBotRecord {
+        id: "bot_w58".into(),
+        token: "123456:ABCdefGHIjklMNOpqrSTUvwxYZ_012345678".into(),
+        name: "CleanGroupBot".into(),
+        group_welcome_auto_delete_mins: 999,
+        group_antispam_warn_auto_delete_mins: 120,
+        ..Default::default()
+    };
+    let sanitized = Storage::sanitize_restored_managed_bot(bot).unwrap();
+    assert_eq!(sanitized.group_welcome_auto_delete_mins, 60);
+    assert_eq!(sanitized.group_antispam_warn_auto_delete_mins, 60);
+
+    let view = to_public_view(&sanitized, false, &[]);
+    assert_eq!(view.group_welcome_auto_delete_mins, 60);
+    assert_eq!(view.group_antispam_warn_auto_delete_mins, 60);
+
+    // 2. 常规合法分钟数与 UpdateBotReq JSON 反序列化向后兼容
+    let req: UpdateBotReq = serde_json::from_str(
+        r#"{"group_welcome_auto_delete_mins":3,"group_antispam_warn_auto_delete_mins":1}"#,
+    )
+    .unwrap();
+    assert_eq!(req.group_welcome_auto_delete_mins, Some(3));
+    assert_eq!(req.group_antispam_warn_auto_delete_mins, Some(1));
+    let empty_req: UpdateBotReq = serde_json::from_str("{}").unwrap();
+    assert_eq!(empty_req.group_welcome_auto_delete_mins, None);
+    assert_eq!(empty_req.group_antispam_warn_auto_delete_mins, None);
+}
+
+#[test]
+fn test_round332_service_msg_cleaner_tag_matrix_and_batch_group_security_wave59_parity() {
+    use crate::api::bots::MatrixBotBroadcastReq;
+    use crate::api::groups::{
+        BatchGroupSecurityReq, BatchGroupSecurityTarget, validate_batch_group_security_req,
+    };
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::role_allows_route;
+    use crate::models::ManagedBotRecord;
+    use crate::telegram::bot_ops::{is_bot_group_service_message, to_public_view};
+
+    // 1. 群内系统服务消息识别（进群/退群/置顶/改名/改头像） vs 普通聊天文本
+    assert!(is_bot_group_service_message(&serde_json::json!({
+        "message_id": 10,
+        "new_chat_members": [{ "id": 123, "first_name": "Alice" }]
+    })));
+    assert!(is_bot_group_service_message(&serde_json::json!({
+        "message_id": 11,
+        "left_chat_member": { "id": 123 }
+    })));
+    assert!(is_bot_group_service_message(&serde_json::json!({
+        "message_id": 12,
+        "pinned_message": { "message_id": 5 }
+    })));
+    assert!(!is_bot_group_service_message(&serde_json::json!({
+        "message_id": 13,
+        "text": "大家好"
+    })));
+    let bot = ManagedBotRecord {
+        id: "bot_svc".into(),
+        group_delete_service_messages: true,
+        ..Default::default()
+    };
+    assert!(to_public_view(&bot, false, &[]).group_delete_service_messages);
+
+    // 2. 多 Bot 矩阵协同广播支持按 bot_tags 筛选
+    let mreq: MatrixBotBroadcastReq = serde_json::from_str(
+        r#"{"bot_tags":["海外出海","客服组"],"text":"活动通知"}"#,
+    )
+    .unwrap();
+    assert!(mreq.bot_ids.is_empty());
+    assert_eq!(mreq.bot_tags, vec!["海外出海".to_string(), "客服组".to_string()]);
+
+    // 3. 多群一键批量安全加固参数校验（空目标/超30群/非法慢速挡位/合法开关与慢速）
+    let sample_t = BatchGroupSecurityTarget {
+        account_id: "acc1".into(),
+        group_id: -100123456,
+        access_hash: None,
+        title: "TestGroup".into(),
+    };
+    assert!(
+        validate_batch_group_security_req(&BatchGroupSecurityReq {
+            targets: vec![],
+            setting: "noforwards".into(),
+            enabled: true,
+            slowmode_seconds: None,
+        })
+        .is_err()
+    );
+    assert!(
+        validate_batch_group_security_req(&BatchGroupSecurityReq {
+            targets: vec![sample_t.clone(); 31],
+            setting: "noforwards".into(),
+            enabled: true,
+            slowmode_seconds: None,
+        })
+        .is_err()
+    );
+    assert!(
+        validate_batch_group_security_req(&BatchGroupSecurityReq {
+            targets: vec![sample_t.clone()],
+            setting: "slowmode".into(),
+            enabled: false,
+            slowmode_seconds: Some(45), // 45s 不是 Telegram 合法挡位
+        })
+        .is_err()
+    );
+    let (s_ok, lbl_ok) = validate_batch_group_security_req(&BatchGroupSecurityReq {
+        targets: vec![sample_t.clone()],
+        setting: "slowmode".into(),
+        enabled: false,
+        slowmode_seconds: Some(30),
+    })
+    .unwrap();
+    assert_eq!(s_ok, "slowmode");
+    assert!(lbl_ok.contains("30s"));
+
+    let (nf_ok, nf_lbl) = validate_batch_group_security_req(&BatchGroupSecurityReq {
+        targets: vec![sample_t],
+        setting: "participants_hidden".into(),
+        enabled: true,
+        slowmode_seconds: None,
+    })
+    .unwrap();
+    assert_eq!(nf_ok, "participants_hidden");
+    assert!(!nf_lbl.is_empty());
+
+    // 4. RBAC & OpenAPI 3.0.3 完整性校验
+    assert!(role_allows_route("operator", "POST", "/api/groups/directory/batch-security"));
+    assert!(!role_allows_route("support", "POST", "/api/groups/directory/batch-security"));
+    let spec = build_openapi_spec();
+    assert!(spec["paths"]["/groups/directory/batch-security"]["post"].is_object());
+}
+
+#[test]
+fn test_round333_bot_antiflood_window_and_emoji_reaction_wave60_parity() {
+    use crate::models::{BotAutoReplyRule, ManagedBotRecord};
+    use crate::storage::Storage;
+    use crate::telegram::bot_ops::{
+        BotRunnerManager, normalize_bot_react_emoji, to_public_view, validate_bot_auto_replies,
+    };
+
+    // 1. 原生 Emoji 反应规范化（允许标准 Emoji，❤️ 统一为 ❤，拒绝普通文本/脚本注入）
+    assert_eq!(normalize_bot_react_emoji("👍"), "👍");
+    assert_eq!(normalize_bot_react_emoji("❤️"), "❤");
+    assert_eq!(normalize_bot_react_emoji("  🔥  "), "🔥");
+    assert_eq!(normalize_bot_react_emoji("<script>"), "");
+    assert_eq!(normalize_bot_react_emoji("hello"), "");
+
+    let validated = validate_bot_auto_replies(&[BotAutoReplyRule {
+        id: "r_emoji".into(),
+        match_type: "contains".into(),
+        pattern: "赞".into(),
+        reply_text: "感谢支持！".into(),
+        react_emoji: "🔥".into(),
+        parse_mode: "html".into(),
+        enabled: true,
+        ..Default::default()
+    }])
+    .unwrap();
+    assert_eq!(validated[0].react_emoji, "🔥");
+
+    // 2. 10 秒滑窗群防炸群频控精确触发与时间窗口过期重置
+    let mgr = BotRunnerManager::global();
+    let bid = format!("bot_flood_{}", uuid::Uuid::new_v4());
+    let base_ts = 1_800_000_000i64;
+    // 阈值 3：10 秒内前 3 条正常放行，第 4 条立即触发防刷屏
+    assert!(!mgr.check_group_antiflood(&bid, -1001, 555, 3, base_ts));
+    assert!(!mgr.check_group_antiflood(&bid, -1001, 555, 3, base_ts + 1));
+    assert!(!mgr.check_group_antiflood(&bid, -1001, 555, 3, base_ts + 2));
+    assert!(mgr.check_group_antiflood(&bid, -1001, 555, 3, base_ts + 3));
+    // 另一位群成员互不干扰
+    assert!(!mgr.check_group_antiflood(&bid, -1001, 666, 3, base_ts + 3));
+    // 超过 10 秒滑窗后旧记录过期，恢复放行
+    assert!(!mgr.check_group_antiflood(&bid, -1001, 555, 3, base_ts + 20));
+    // 阈值为 0 表示关闭频控
+    assert!(!mgr.check_group_antiflood(&bid, -1001, 555, 0, base_ts + 20));
+
+    // 3. 备份恢复清洗夹紧上限（30）与公开视图透传
+    let bot = ManagedBotRecord {
+        id: "bot_fl".into(),
+        token: "123456:ABCdefGHIjklMNOpqrSTUvwxYZ_012345678".into(),
+        group_antiflood_max_msgs: 99,
+        auto_replies: vec![BotAutoReplyRule {
+            id: "r1".into(),
+            react_emoji: "invalid_text".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let clean = Storage::sanitize_restored_managed_bot(bot).unwrap();
+    assert_eq!(clean.group_antiflood_max_msgs, 30);
+    assert!(clean.auto_replies[0].react_emoji.is_empty());
+    assert_eq!(to_public_view(&clean, false, &[]).group_antiflood_max_msgs, 30);
+}
+
+#[test]
+fn test_round334_bot_admin_handoff_forward_and_html_escape_wave61_parity() {
+    use crate::models::ManagedBotRecord;
+    use crate::storage::Storage;
+    use crate::telegram::bot_ops::{
+        format_bot_admin_handoff_card, normalize_admin_forward_config,
+        should_forward_bot_pm_to_admin, to_public_view,
+    };
+
+    // 1. 客服转接配置校验（开启模式缺目标 ID 拒绝；非法模式/0 ID 拒绝；合法通过）
+    assert!(normalize_admin_forward_config("unmatched", "").is_err());
+    assert!(normalize_admin_forward_config("invalid_mode", "-100123").is_err());
+    assert!(normalize_admin_forward_config("all", "0").is_err());
+    assert_eq!(
+        normalize_admin_forward_config("unmatched", " -1001999888777 ").unwrap(),
+        ("unmatched".to_string(), "-1001999888777".to_string())
+    );
+    assert_eq!(
+        normalize_admin_forward_config("", "").unwrap(),
+        ("off".to_string(), String::new())
+    );
+
+    // 2. 触发条件与防死循环自转保护校验
+    assert!(should_forward_bot_pm_to_admin("unmatched", "-1001", "private", 888, false));
+    assert!(!should_forward_bot_pm_to_admin("unmatched", "-1001", "private", 888, true));
+    assert!(should_forward_bot_pm_to_admin("all", "-1001", "private", 888, true));
+    // 非私聊群消息不转发；发件人正好是管理员自己时必须阻断防死循环！
+    assert!(!should_forward_bot_pm_to_admin("all", "-1001", "supergroup", -1001, false));
+    assert!(!should_forward_bot_pm_to_admin("all", "888", "private", 888, false));
+
+    // 3. 转接通知卡片严格 HTML 实体转义 + 一键私聊按钮生成（有 username 用 t.me，无 username 用 tg://user）
+    let (card_html, btns) = format_bot_admin_handoff_card(
+        "SalesBot",
+        "Alice <script>",
+        "alice_vip",
+        99001,
+        "tiktok_ad",
+        "请问 <b>价格</b> & 优惠？",
+    );
+    assert!(card_html.contains("Alice &lt;script&gt;"));
+    assert!(card_html.contains("&lt;b&gt;价格&lt;/b&gt; &amp; 优惠"));
+    assert!(card_html.contains("#tiktok_ad"));
+    assert_eq!(btns[0][0].url, "https://t.me/alice_vip");
+
+    let (_, btns_no_un) =
+        format_bot_admin_handoff_card("SalesBot", "NoUser", "", 99002, "", "你好");
+    assert_eq!(btns_no_un[0][0].url, "tg://user?id=99002");
+
+    // 4. 备份清洗与公开视图透传
+    let bad_bot = ManagedBotRecord {
+        id: "bot_hf".into(),
+        token: "123456:ABCdefGHIjklMNOpqrSTUvwxYZ_012345678".into(),
+        admin_forward_mode: "all".into(),
+        admin_forward_chat_id: String::new(),
+        ..Default::default()
+    };
+    let clean = Storage::sanitize_restored_managed_bot(bad_bot).unwrap();
+    assert_eq!(clean.admin_forward_mode, "off");
+    assert_eq!(to_public_view(&clean, false, &[]).admin_forward_mode, "off");
+}
+
+#[test]
+fn test_round335_bot_two_way_admin_support_ticket_reply_wave62_parity() {
+    use crate::telegram::bot_ops::{
+        extract_admin_handoff_target_chat_id, format_bot_admin_handoff_card,
+        matches_admin_forward_chat,
+    };
+
+    // 1. 管理员/客服通知群 Chat ID 与 @username 匹配校验
+    assert!(matches_admin_forward_chat("-1001999888777", -1001999888777, ""));
+    assert!(!matches_admin_forward_chat("-1001999888777", -1001999888778, ""));
+    assert!(matches_admin_forward_chat("@SupportDeskGrp", -1001, "supportdeskgrp"));
+    assert!(!matches_admin_forward_chat("", -1001, "supportdeskgrp"));
+
+    // 2. 端到端往返验证：format_bot_admin_handoff_card 生成的卡片（Telegram 渲染去标签后）被精准提取原客户 ID
+    let (html_card, _) = format_bot_admin_handoff_card(
+        "VipBot",
+        "Bob",
+        "bob_tg",
+        77889900,
+        "kol_x",
+        "我想咨询企业套餐",
+    );
+    let rendered_plain = html_card
+        .replace("<b>", "")
+        .replace("</b>", "")
+        .replace("<code>", "")
+        .replace("</code>", "");
+    let bot_reply_msg = serde_json::json!({
+        "message_id": 500,
+        "from": { "id": 12345, "is_bot": true },
+        "text": rendered_plain,
+    });
+    assert_eq!(
+        extract_admin_handoff_target_chat_id(&bot_reply_msg),
+        Some(77889900)
+    );
+
+    // 3. 安全边界：普通人类群成员消息（is_bot=false）即使包含 "Chat ID：77889900" 也严禁触发代回！
+    let human_msg = serde_json::json!({
+        "message_id": 501,
+        "from": { "id": 67890, "is_bot": false },
+        "text": "Chat ID：77889900",
+    });
+    assert_eq!(extract_admin_handoff_target_chat_id(&human_msg), None);
+
+    // 负数或 0 或缺少 Chat ID 标记的消息也必须拒绝
+    let neg_msg = serde_json::json!({
+        "message_id": 502,
+        "from": { "id": 12345, "is_bot": true },
+        "text": "Chat ID：-100123",
+    });
+    assert_eq!(extract_admin_handoff_target_chat_id(&neg_msg), None);
+}
+
+#[test]
+fn test_round336_dialog_shared_media_server_filter_wave63_parity() {
+    use crate::telegram::history_ops::{HistoryQuery, parse_messages_media_filter};
+    use grammers_tl_types as tl;
+
+    assert!(parse_messages_media_filter(None).unwrap().is_none());
+    assert!(parse_messages_media_filter(Some("")).unwrap().is_none());
+    assert!(parse_messages_media_filter(Some("all")).unwrap().is_none());
+    assert_eq!(
+        parse_messages_media_filter(Some("photo_video")).unwrap(),
+        Some(tl::enums::MessagesFilter::InputMessagesFilterPhotoVideo)
+    );
+    assert_eq!(
+        parse_messages_media_filter(Some("document")).unwrap(),
+        Some(tl::enums::MessagesFilter::InputMessagesFilterDocument)
+    );
+    assert_eq!(
+        parse_messages_media_filter(Some("url")).unwrap(),
+        Some(tl::enums::MessagesFilter::InputMessagesFilterUrl)
+    );
+    assert_eq!(
+        parse_messages_media_filter(Some("voice")).unwrap(),
+        Some(tl::enums::MessagesFilter::InputMessagesFilterRoundVoice)
+    );
+    assert_eq!(
+        parse_messages_media_filter(Some("poll")).unwrap(),
+        Some(tl::enums::MessagesFilter::InputMessagesFilterPoll)
+    );
+    assert_eq!(
+        parse_messages_media_filter(Some("pinned")).unwrap(),
+        Some(tl::enums::MessagesFilter::InputMessagesFilterPinned)
+    );
+    assert!(parse_messages_media_filter(Some("invalid_filter")).is_err());
+
+    let hq = HistoryQuery::default();
+    assert!(hq.media_filter.is_none());
+}
+
+#[test]
+fn test_round337_bot_persistent_reply_keyboard_wave64_parity() {
+    use crate::models::{BotAutoReplyRule, BotInlineButton, ManagedBotRecord};
+    use crate::storage::Storage;
+    use crate::telegram::bot_ops::{
+        build_remove_keyboard_markup, build_reply_keyboard_markup, resolve_send_bot_reply_markup,
+        sanitize_bot_reply_keyboard, to_public_view, validate_bot_auto_replies,
+    };
+
+    // 1. 清洗矩阵：最多 6 行 × 4 列、去空白、单按钮最多 48 字符
+    let dirty: Vec<Vec<String>> = (0..8)
+        .map(|r| {
+            vec![
+                format!("  按钮{r}-1  "),
+                "".to_string(),
+                "x".repeat(60),
+                "c3".to_string(),
+                "c4".to_string(),
+                "overflow_col".to_string(),
+            ]
+        })
+        .collect();
+    let cleaned = sanitize_bot_reply_keyboard(&dirty);
+    assert_eq!(cleaned.len(), 6);
+    assert_eq!(cleaned[0].len(), 3); // 空字符串在 4 列切片内被跳过
+    assert_eq!(cleaned[0][0], "按钮0-1");
+    assert_eq!(cleaned[0][1].chars().count(), 48);
+
+    // 2. ReplyKeyboardMarkup 与 ReplyKeyboardRemove JSON 构造
+    assert!(build_reply_keyboard_markup(&[], Some("hint")).is_none());
+    let kb_json = build_reply_keyboard_markup(
+        &[
+            vec!["💰 报价".into(), "📦 订单".into()],
+            vec!["📞 人工客服".into()],
+        ],
+        Some("  点击下方按钮操作  "),
+    )
+    .expect("should build markup");
+    assert_eq!(kb_json["resize_keyboard"], serde_json::json!(true));
+    assert_eq!(kb_json["is_persistent"], serde_json::json!(true));
+    assert_eq!(
+        kb_json["input_field_placeholder"],
+        serde_json::json!("点击下方按钮操作")
+    );
+    assert_eq!(kb_json["keyboard"][0][1]["text"], serde_json::json!("📦 订单"));
+    assert_eq!(
+        build_remove_keyboard_markup()["remove_keyboard"],
+        serde_json::json!(true)
+    );
+
+    // 3. keyboard_mode 解析与 Telegram 单 reply_markup 冲突防呆校验
+    let inline = vec![vec![BotInlineButton {
+        text: "官网".into(),
+        url: "https://example.com".into(),
+        callback_data: String::new(),
+    }]];
+    let bot_kb = vec![vec!["💰 报价".into()]];
+    assert!(
+        resolve_send_bot_reply_markup(&inline, "none", &bot_kb, "")
+            .unwrap()
+            .unwrap()
+            .get("inline_keyboard")
+            .is_some()
+    );
+    assert!(
+        resolve_send_bot_reply_markup(&[], "persistent", &bot_kb, "选一个")
+            .unwrap()
+            .unwrap()
+            .get("keyboard")
+            .is_some()
+    );
+    assert!(
+        resolve_send_bot_reply_markup(&[], "remove", &bot_kb, "")
+            .unwrap()
+            .unwrap()
+            .get("remove_keyboard")
+            .is_some()
+    );
+    // 禁止同时传内联按钮 + persistent/remove
+    assert!(resolve_send_bot_reply_markup(&inline, "persistent", &bot_kb, "").is_err());
+    assert!(resolve_send_bot_reply_markup(&inline, "remove", &bot_kb, "").is_err());
+    // 未配置常驻键盘时请求 persistent 应报错
+    assert!(resolve_send_bot_reply_markup(&[], "persistent", &[], "").is_err());
+    // 非法模式报错
+    assert!(resolve_send_bot_reply_markup(&[], "invalid_mode", &bot_kb, "").is_err());
+
+    // 4. 自动回复子菜单规则校验 + 备份恢复清洗 + PublicView 暴露一致
+    let rules = validate_bot_auto_replies(&[BotAutoReplyRule {
+        id: "r1".into(),
+        match_type: "exact".into(),
+        pattern: "📦 产品".into(),
+        reply_text: "请选择具体产品：".into(),
+        reply_keyboard: vec![
+            vec!["🔥 A".into(), "  ".into(), "⭐ B".into()],
+            vec!["⬅️ 返回".into()],
+        ],
+        enabled: true,
+        ..Default::default()
+    }])
+    .unwrap();
+    assert_eq!(rules[0].reply_keyboard, vec![vec!["🔥 A", "⭐ B"], vec!["⬅️ 返回"]]);
+
+    let bot = ManagedBotRecord {
+        id: "bot_kb_1".into(),
+        token: "123456:ABCdefGHIjklMNOpqrSTUvwxYZ_012345678".into(),
+        name: "MenuBot".into(),
+        persistent_keyboard: dirty,
+        persistent_keyboard_placeholder: "p".repeat(100),
+        auto_replies: rules,
+        ..Default::default()
+    };
+    let clean = Storage::sanitize_restored_managed_bot(bot).unwrap();
+    assert_eq!(clean.persistent_keyboard.len(), 6);
+    assert_eq!(clean.persistent_keyboard_placeholder.chars().count(), 64);
+    let view = to_public_view(&clean, false, &[]);
+    assert_eq!(view.persistent_keyboard.len(), 6);
+    assert_eq!(view.persistent_keyboard_placeholder.chars().count(), 64);
+}
+
+#[test]
+fn test_round338_bot_stars_subscription_invite_link_wave65_parity() {
+    use crate::telegram::bot_ops::{
+        BOT_STARS_SUBSCRIPTION_PERIOD_SECS, validate_bot_chat_action_params_ext,
+        validate_bot_subscription_invite_params,
+    };
+
+    // 1. 合法包月 Stars 频道订阅链接参数（默认 30 天 = 2592000 秒）
+    let norm = validate_bot_chat_action_params_ext(
+        -1001987654321,
+        "create_subscription_invite",
+        Some("VIP月卡"),
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    assert_eq!(norm, "create_subscription_invite");
+
+    let (price, period, name) = validate_bot_subscription_invite_params(
+        -1001987654321,
+        Some("  VIP月卡  "),
+        Some(299),
+        None,
+    )
+    .unwrap();
+    assert_eq!(price, 299);
+    assert_eq!(period, BOT_STARS_SUBSCRIPTION_PERIOD_SECS);
+    assert_eq!(name.as_deref(), Some("VIP月卡"));
+
+    // 2. 边界与非法参数拒绝
+    assert!(validate_bot_subscription_invite_params(123456, None, Some(100), None).is_err());
+    assert!(validate_bot_subscription_invite_params(-100123, None, Some(0), None).is_err());
+    assert!(validate_bot_subscription_invite_params(-100123, None, Some(10001), None).is_err());
+    assert!(validate_bot_subscription_invite_params(-100123, None, Some(100), Some(86400)).is_err());
+    let too_long_name = "a".repeat(33);
+    assert!(
+        validate_bot_subscription_invite_params(-100123, Some(&too_long_name), Some(100), None)
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn test_round339_unified_inbox_mark_all_dialogs_read_wave66_parity() {
+    use crate::api::history::{MarkAllDialogsReadReq, mark_all_dialogs_read};
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::{AuthPrincipal, role_allows_route};
+    use crate::telegram::history_ops::{
+        DialogSummary, normalize_mark_all_read_scope, select_unread_dialogs_for_scope,
+    };
+    use axum::extract::{Extension, Path, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    // 1. scope 校验与分类筛选 + 100 条硬上限
+    assert_eq!(normalize_mark_all_read_scope(None).unwrap(), "all");
+    assert_eq!(normalize_mark_all_read_scope(Some("")).unwrap(), "all");
+    assert_eq!(normalize_mark_all_read_scope(Some("CHANNEL")).unwrap(), "channel");
+    assert_eq!(normalize_mark_all_read_scope(Some("private")).unwrap(), "private");
+    assert!(normalize_mark_all_read_scope(Some("unknown")).is_err());
+
+    let mk = |id: i64, dtype: &str, unread: i32| DialogSummary {
+        dialog_id: id,
+        access_hash: None,
+        dialog_type: dtype.to_string(),
+        peer_kind: "user".to_string(),
+        title: format!("Chat {id}"),
+        username: String::new(),
+        phone: String::new(),
+        is_bot: dtype == "bot",
+        is_official: false,
+        is_self: false,
+        unread_count: unread,
+        pinned: false,
+        archived: false,
+        can_send: true,
+        last_message_id: 1,
+        last_message_text: String::new(),
+        last_message_time: String::new(),
+        last_message_ts: 1,
+    };
+    let dialogs = vec![
+        mk(1, "private", 3),
+        mk(2, "private", 0),
+        mk(3, "channel", 99),
+        mk(4, "group", 5),
+        mk(5, "channel", 2),
+    ];
+    assert_eq!(select_unread_dialogs_for_scope(&dialogs, "all", 100), vec![1, 3, 4, 5]);
+    assert_eq!(select_unread_dialogs_for_scope(&dialogs, "channel", 100), vec![3, 5]);
+    assert_eq!(select_unread_dialogs_for_scope(&dialogs, "all", 2), vec![1, 3]);
+
+    // 2. RBAC：admin / operator / support 均可访问收件箱批量标已读（具体账号受租户标签隔离约束）
+    assert!(role_allows_route("admin", "POST", "/accounts/acc-1/dialogs/read-all"));
+    assert!(role_allows_route("operator", "POST", "/accounts/acc-1/dialogs/read-all"));
+    assert!(role_allows_route("support", "POST", "/accounts/acc-1/dialogs/read-all"));
+
+    // 3. OpenAPI 3.0.3 路径已注册
+    let spec = build_openapi_spec();
+    assert!(spec["paths"].get("/accounts/{id}/dialogs/read-all").is_some());
+
+    // 4. Handler 非法 scope 返回 400（不触发网络建连）
+    let tmp = std::env::temp_dir().join(format!("tghub_r339_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = crate::config::AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18339,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "r339-jwt-secret-0123456789abcdef".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 25,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = std::sync::Arc::new(
+        crate::storage::Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = std::sync::Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = crate::tasks::TaskManager::new(
+        std::sync::Arc::clone(&storage),
+        cfg.uploads_dir(),
+        std::sync::Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = crate::api::AppState {
+        config: cfg,
+        storage,
+        tasks,
+        phone_logins: std::sync::Arc::new(crate::PhoneLoginManager::new()),
+        login_limiter: std::sync::Arc::new(crate::auth::LoginRateLimiter::new()),
+        token_version: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let res = mark_all_dialogs_read(
+        State(state),
+        Extension(admin),
+        Path("acc-missing".into()),
+        axum::Json(MarkAllDialogsReadReq {
+            scope: Some("bogus".into()),
+            limit: Some(10),
+        }),
+    )
+    .await
+    .unwrap_err()
+    .into_response();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round340_bot_group_captcha_gate_wave67_parity() {
+    use crate::models::ManagedBotRecord;
+    use crate::storage::Storage;
+    use crate::telegram::bot_ops::{
+        GROUP_CAPTCHA_CALLBACK_PREFIX, build_group_captcha_card,
+        normalize_group_captcha_timeout_mins, parse_group_captcha_callback, to_public_view,
+    };
+
+    // 1. 超时分钟数归一化（0 默认 5，范围 1–15）
+    assert_eq!(normalize_group_captcha_timeout_mins(0), 5);
+    assert_eq!(normalize_group_captcha_timeout_mins(3), 3);
+    assert_eq!(normalize_group_captcha_timeout_mins(99), 15);
+
+    // 2. 验证卡片 HTML 实体严格转义 + 专属回调编码与解析
+    let (html, btns) = build_group_captcha_card(
+        "",
+        "<script>alert(1)</script>",
+        "VIP & <Trade>",
+        -1001987654321,
+        778899,
+        0,
+    );
+    assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(html.contains("VIP &amp; &lt;Trade&gt;"));
+    assert!(html.contains("5 分钟"));
+    let cb = &btns[0][0].callback_data;
+    assert!(cb.starts_with(GROUP_CAPTCHA_CALLBACK_PREFIX));
+    assert_eq!(parse_group_captcha_callback(cb), Some((-1001987654321, 778899)));
+
+    // 3. 回调严格防伪（拒绝正数群 ID、非正 UID 或恶意拼装）
+    assert_eq!(parse_group_captcha_callback("__tghub_gcap__:12345:778899"), None);
+    assert_eq!(parse_group_captcha_callback("__tghub_gcap__:-100123:0"), None);
+    assert_eq!(parse_group_captcha_callback("__tghub_gcap__:-100123:-5"), None);
+    assert_eq!(parse_group_captcha_callback("other_cb"), None);
+
+    // 4. 备份恢复清洗 + PublicView 暴露一致
+    let bot = ManagedBotRecord {
+        id: "bot_cap_1".into(),
+        token: "123456:ABCdefGHIjklMNOpqrSTUvwxYZ_012345678".into(),
+        name: "ShieldBot".into(),
+        group_captcha_enabled: true,
+        group_captcha_timeout_mins: 99,
+        group_captcha_prompt: "a".repeat(2000),
+        ..Default::default()
+    };
+    let clean = Storage::sanitize_restored_managed_bot(bot).unwrap();
+    assert!(clean.group_captcha_enabled);
+    assert_eq!(clean.group_captcha_timeout_mins, 15);
+    assert_eq!(clean.group_captcha_prompt.chars().count(), 1024);
+    let view = to_public_view(&clean, false, &[]);
+    assert!(view.group_captcha_enabled);
+    assert_eq!(view.group_captcha_timeout_mins, 15);
+}
+
+#[test]
+fn test_round341_bot_default_admin_rights_and_revoke_invite_wave68_parity() {
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::telegram::bot_ops::{
+        BotDefaultAdminRights, build_bot_default_admin_rights_payload,
+        parse_bot_default_admin_rights, validate_bot_chat_action_params_ext,
+        validate_bot_revoke_invite_link,
+    };
+
+    // 1. 默认推荐管理员权限解析与 payload 构造（群组 vs 频道差异字段隔离）
+    let grp_cfg = BotDefaultAdminRights {
+        for_channels: false,
+        can_manage_chat: true,
+        can_delete_messages: true,
+        can_restrict_members: true,
+        can_invite_users: true,
+        can_pin_messages: true,
+        can_manage_topics: true,
+        can_post_messages: true, // 群组模式不应下发频道专用字段
+        ..Default::default()
+    };
+    let grp_payload = build_bot_default_admin_rights_payload(&grp_cfg);
+    assert_eq!(grp_payload["for_channels"], serde_json::json!(false));
+    assert_eq!(grp_payload["rights"]["can_pin_messages"], serde_json::json!(true));
+    assert!(grp_payload["rights"].get("can_post_messages").is_none());
+
+    let ch_cfg = BotDefaultAdminRights {
+        for_channels: true,
+        can_manage_chat: true,
+        can_post_messages: true,
+        can_edit_messages: true,
+        can_delete_messages: true,
+        can_invite_users: true,
+        can_pin_messages: true, // 频道模式不应下发群组专用字段
+        ..Default::default()
+    };
+    let ch_payload = build_bot_default_admin_rights_payload(&ch_cfg);
+    assert_eq!(ch_payload["for_channels"], serde_json::json!(true));
+    assert_eq!(ch_payload["rights"]["can_post_messages"], serde_json::json!(true));
+    assert!(ch_payload["rights"].get("can_pin_messages").is_none());
+
+    let parsed = parse_bot_default_admin_rights(&ch_payload["rights"], true);
+    assert!(parsed.for_channels);
+    assert!(parsed.can_post_messages);
+    assert!(parsed.can_invite_users);
+    assert!(!parsed.can_pin_messages);
+
+    // 2. 泄露邀请链接作废校验（支持 t.me 归一化，拒绝私聊 ID 与非 Telegram 域名）
+    assert_eq!(
+        validate_bot_chat_action_params_ext(-100123456, "revoke_invite", None, None, false, None)
+            .unwrap(),
+        "revoke_invite"
+    );
+    assert_eq!(
+        validate_bot_revoke_invite_link(-100123456, "t.me/+SecretInvite123").unwrap(),
+        "https://t.me/+SecretInvite123"
+    );
+    assert_eq!(
+        validate_bot_revoke_invite_link(-100123456, "https://t.me/+SecretInvite123").unwrap(),
+        "https://t.me/+SecretInvite123"
+    );
+    assert!(validate_bot_revoke_invite_link(123456, "https://t.me/+abc").is_err());
+    assert!(validate_bot_revoke_invite_link(-100123, "https://evil.example.com/+abc").is_err());
+    assert!(validate_bot_revoke_invite_link(-100123, "   ").is_err());
+
+    // 3. OpenAPI 3.0.3 路径已注册
+    let spec = build_openapi_spec();
+    assert!(spec["paths"].get("/bots/{id}/default-admin-rights").is_some());
+}
+
+#[test]
+fn test_round342_bot_multilang_localization_language_code_wave69_parity() {
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::telegram::bot_ops::normalize_bot_language_code;
+
+    // 1. ISO 639-1 语言代码归一化与强校验
+    assert_eq!(normalize_bot_language_code(None).unwrap(), "");
+    assert_eq!(normalize_bot_language_code(Some("   ")).unwrap(), "");
+    assert_eq!(normalize_bot_language_code(Some("EN")).unwrap(), "en");
+    assert_eq!(normalize_bot_language_code(Some(" zh ")).unwrap(), "zh");
+    assert_eq!(normalize_bot_language_code(Some("ru")).unwrap(), "ru");
+    // 拒绝非 2 位代码、带区域后缀、含数字或注入字符
+    assert!(normalize_bot_language_code(Some("zh-CN")).is_err());
+    assert!(normalize_bot_language_code(Some("eng")).is_err());
+    assert!(normalize_bot_language_code(Some("e")).is_err());
+    assert!(normalize_bot_language_code(Some("12")).is_err());
+    assert!(normalize_bot_language_code(Some("z1")).is_err());
+
+    // 2. OpenAPI 3.0.3 GET/PATCH /bots/{id}/profile 与 commands language_code 参数已登记
+    let spec = build_openapi_spec();
+    assert!(spec["paths"]["/bots/{id}/profile"].get("get").is_some());
+    assert!(spec["paths"]["/bots/{id}/profile"].get("patch").is_some());
+    let cmd_params = spec["paths"]["/bots/{id}/commands"]["get"]["parameters"]
+        .as_array()
+        .unwrap();
+    assert!(cmd_params.iter().any(|p| p["name"] == "language_code"));
+}
+
+#[test]
+fn test_round343_account_auth_ttl_and_web_oauth_sessions_wave70_parity() {
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::role_allows_route;
+    use crate::telegram::account_ops::{
+        parse_web_authorizations_from_tl, validate_authorization_ttl_days,
+    };
+    use grammers_tl_types as tl;
+
+    // 1. 不活跃会话自动下线周期严格限定 7–365 天
+    assert_eq!(validate_authorization_ttl_days(7).unwrap(), 7);
+    assert_eq!(validate_authorization_ttl_days(30).unwrap(), 30);
+    assert_eq!(validate_authorization_ttl_days(365).unwrap(), 365);
+    assert!(validate_authorization_ttl_days(6).is_err());
+    assert!(validate_authorization_ttl_days(0).is_err());
+    assert!(validate_authorization_ttl_days(366).is_err());
+
+    // 2. 第三方网站 WebAuthorizations TL 解析与 Bot 信息关联
+    let tl_res = tl::enums::account::WebAuthorizations::Authorizations(
+        tl::types::account::WebAuthorizations {
+            authorizations: vec![tl::enums::WebAuthorization::Authorization(
+                tl::types::WebAuthorization {
+                    hash: 9988776655,
+                    bot_id: 555001,
+                    domain: "fragment.com".into(),
+                    browser: "Chrome 130".into(),
+                    platform: "macOS".into(),
+                    date_created: 1_700_000_000,
+                    date_active: 1_700_100_000,
+                    ip: "1.2.3.4".into(),
+                    region: "Singapore".into(),
+                },
+            )],
+            users: vec![tl::enums::User::User(tl::types::User {
+                is_self: false,
+                contact: false,
+                mutual_contact: false,
+                deleted: false,
+                bot: true,
+                bot_chat_history: false,
+                bot_nochats: false,
+                verified: true,
+                restricted: false,
+                min: false,
+                bot_inline_geo: false,
+                support: false,
+                scam: false,
+                apply_min_photo: false,
+                fake: false,
+                bot_attach_menu: false,
+                premium: false,
+                attach_menu_enabled: false,
+                bot_can_edit: false,
+                close_friend: false,
+                stories_hidden: false,
+                stories_unavailable: false,
+                contact_require_premium: false,
+                bot_business: false,
+                bot_has_main_app: false,
+                bot_forum_view: false,
+                bot_forum_can_manage_topics: false,
+                bot_can_manage_bots: false,
+                bot_guestchat: false,
+                bot_guard: false,
+                bot_forum_sidebar: false,
+                id: 555001,
+                access_hash: None,
+                first_name: Some("Fragment".into()),
+                last_name: Some("Bot".into()),
+                username: Some("fragment_bot".into()),
+                phone: None,
+                photo: None,
+                status: None,
+                bot_info_version: None,
+                restriction_reason: None,
+                bot_inline_placeholder: None,
+                lang_code: None,
+                emoji_status: None,
+                usernames: None,
+                stories_max_id: None,
+                color: None,
+                profile_color: None,
+                bot_active_users: None,
+                bot_verification_icon: None,
+                send_paid_messages_stars: None,
+                linked_community_id: None,
+            })],
+        },
+    );
+    let parsed = parse_web_authorizations_from_tl(tl_res);
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].hash, "9988776655");
+    assert_eq!(parsed[0].domain, "fragment.com");
+    assert_eq!(parsed[0].bot_name, "Fragment Bot");
+    assert_eq!(parsed[0].bot_username, "fragment_bot");
+
+    // 3. RBAC 严格仅 admin 可调用 devices/ttl 与 web-sessions*
+    for (method, path) in [
+        ("POST", "/accounts/acc-1/devices/ttl"),
+        ("GET", "/accounts/acc-1/web-sessions"),
+        ("POST", "/accounts/acc-1/web-sessions/kick"),
+    ] {
+        assert!(role_allows_route("admin", method, path));
+        assert!(!role_allows_route("operator", method, path));
+        assert!(!role_allows_route("support", method, path));
+    }
+
+    // 4. OpenAPI 3.0.3 路径完整注册
+    let spec = build_openapi_spec();
+    assert!(spec["paths"].get("/accounts/{id}/devices/ttl").is_some());
+    assert!(spec["paths"].get("/accounts/{id}/web-sessions").is_some());
+    assert!(spec["paths"].get("/accounts/{id}/web-sessions/kick").is_some());
+}
+
+#[test]
+fn test_round344_bot_chat_photo_set_and_delete_wave71_parity() {
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::telegram::bot_ops::{
+        build_multipart_set_chat_photo_body, validate_bot_chat_action_params_ext,
+        validate_bot_chat_governance_text,
+    };
+
+    // 1. delete_photo 校验通过
+    assert_eq!(
+        validate_bot_chat_action_params_ext(-1001987654321, "delete_photo", None, None, false, None)
+            .unwrap(),
+        "delete_photo"
+    );
+    assert!(validate_bot_chat_governance_text("delete_photo", None, None).is_ok());
+
+    // 2. setChatPhoto multipart 请求体格式完整包含 chat_id、photo 字段名、image/jpeg 与二进制负载
+    let fake_jpg = b"\xff\xd8\xff\xe0TESTJPEGDATA\xff\xd9";
+    let body = build_multipart_set_chat_photo_body("TESTBOUNDARY", -100123456, fake_jpg);
+    let as_lossy = String::from_utf8_lossy(&body);
+    assert!(as_lossy.contains("--TESTBOUNDARY\r\n"));
+    assert!(as_lossy.contains("name=\"chat_id\"\r\n\r\n-100123456\r\n"));
+    assert!(as_lossy.contains("name=\"photo\"; filename=\"avatar.jpg\""));
+    assert!(as_lossy.contains("Content-Type: image/jpeg"));
+    assert!(as_lossy.contains("TESTJPEGDATA"));
+    assert!(as_lossy.ends_with("--TESTBOUNDARY--\r\n"));
+
+    // 3. OpenAPI 3.0.3 路径已登记
+    let spec = build_openapi_spec();
+    assert!(spec["paths"].get("/bots/{id}/chat-photo").is_some());
+}
+
+#[test]
+fn test_round345_bot_forum_topic_thread_id_and_relay_wave72_parity() {
+    use crate::models::BroadcastTarget;
+    use crate::tasks::workers::{find_bot_relay_self_loop, normalize_bot_relay_targets};
+    use crate::telegram::bot_ops::{
+        BotPollConfig, build_multipart_send_document_body,
+        build_multipart_send_photo_body_protected, extract_incoming_forum_thread_id,
+        format_bot_chat_target_with_thread, parse_bot_chat_target_and_thread,
+        validate_and_build_bot_poll_payload,
+    };
+
+    // 1. chat_id#topic_id 解析与格式化
+    assert_eq!(
+        parse_bot_chat_target_and_thread(" -1001987654321#42 "),
+        ("-1001987654321".to_string(), Some(42))
+    );
+    assert_eq!(
+        parse_bot_chat_target_and_thread("@myforum#9"),
+        ("@myforum".to_string(), Some(9))
+    );
+    assert_eq!(
+        parse_bot_chat_target_and_thread("-1001987654321#0"),
+        ("-1001987654321#0".to_string(), None)
+    );
+    assert_eq!(
+        parse_bot_chat_target_and_thread("-1001987654321"),
+        ("-1001987654321".to_string(), None)
+    );
+    assert_eq!(format_bot_chat_target_with_thread(-100123, Some(42)), "-100123#42");
+    assert_eq!(format_bot_chat_target_with_thread(-100123, None), "-100123");
+
+    // 2. 仅当 is_topic_message == true 时提取入站 message_thread_id（避免普通回复串台）
+    let forum_msg = serde_json::json!({ "is_topic_message": true, "message_thread_id": 77 });
+    let normal_reply = serde_json::json!({ "is_topic_message": false, "message_thread_id": 77 });
+    assert_eq!(extract_incoming_forum_thread_id(&forum_msg), Some(77));
+    assert_eq!(extract_incoming_forum_thread_id(&normal_reply), None);
+
+    // 3. sendPoll、multipart photo 与 multipart document 均注入 message_thread_id 且剥离 chat_id 中的 #topic
+    let poll_payload = validate_and_build_bot_poll_payload(
+        "-1001987654321#42",
+        &BotPollConfig {
+            question: "选哪个方案？".into(),
+            options: vec!["A".into(), "B".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(poll_payload["chat_id"], serde_json::json!(-1001987654321i64));
+    assert_eq!(poll_payload["message_thread_id"], serde_json::json!(42));
+
+    let photo_mp = build_multipart_send_photo_body_protected(
+        "B1",
+        "-1001987654321#42",
+        "hi",
+        "plain",
+        &[],
+        false,
+        false,
+        "a.jpg",
+        "image/jpeg",
+        b"JPEG",
+    );
+    let photo_s = String::from_utf8_lossy(&photo_mp);
+    assert!(photo_s.contains("name=\"chat_id\"\r\n\r\n-1001987654321\r\n"));
+    assert!(photo_s.contains("name=\"message_thread_id\"\r\n\r\n42\r\n"));
+
+    let doc_mp = build_multipart_send_document_body(
+        "B2",
+        "@forumgrp#88",
+        "doc",
+        "plain",
+        &[],
+        false,
+        false,
+        "a.pdf",
+        "application/pdf",
+        b"PDF",
+    );
+    let doc_s = String::from_utf8_lossy(&doc_mp);
+    assert!(doc_s.contains("name=\"chat_id\"\r\n\r\n@forumgrp\r\n"));
+    assert!(doc_s.contains("name=\"message_thread_id\"\r\n\r\n88\r\n"));
+
+    // 4. 频道搬运 Bot 双引擎目标归一化保留 #topic_id，且自环防护同样能拦住 -100...#42 回灌自身！
+    let norm = normalize_bot_relay_targets(&[
+        "-1001987654321#42".into(),
+        "https://t.me/my_forum_group#12".into(),
+        "-1001987654321#42".into(),
+    ]);
+    assert_eq!(norm, vec!["-1001987654321#42", "@my_forum_group#12"]);
+    let loops = find_bot_relay_self_loop(
+        &[BroadcastTarget {
+            account_id: "a1".into(),
+            account_label: "A1".into(),
+            group_id: 1987654321,
+            group_title: "Src".into(),
+            group_type: "supergroup".into(),
+            access_hash: None,
+            peer_kind: "channel".into(),
+            topic_id: None,
+        }],
+        &norm,
+    );
+    assert_eq!(loops, vec!["-1001987654321#42"]);
+}
+
+#[test]
+fn test_round346_bot_forum_topic_lifecycle_management_wave73_parity() {
+    use crate::telegram::bot_ops::{
+        BOT_FORUM_TOPIC_ICON_COLORS, validate_bot_chat_action_params_ext,
+        validate_bot_forum_topic_params,
+    };
+
+    // 1. 4 个论坛话题管理动作均注册并通过动作白名单校验
+    for act in [
+        "create_forum_topic",
+        "close_forum_topic",
+        "reopen_forum_topic",
+        "delete_forum_topic",
+    ] {
+        assert_eq!(
+            validate_bot_chat_action_params_ext(-1001987654321, act, None, None, false, None)
+                .unwrap(),
+            act
+        );
+    }
+
+    // 2. 新建话题校验：1–128 字、6 种官方图标色值
+    let (name, col, _) = validate_bot_forum_topic_params(
+        -1001987654321,
+        "create_forum_topic",
+        Some("  📢 官方公告  "),
+        Some(BOT_FORUM_TOPIC_ICON_COLORS[0]),
+        None,
+    )
+    .unwrap();
+    assert_eq!(name, "📢 官方公告");
+    assert_eq!(col, Some(0x6FB9F0));
+
+    // 拒绝私聊 ID、空名、超长名、非法色值
+    assert!(
+        validate_bot_forum_topic_params(123456, "create_forum_topic", Some("A"), None, None)
+            .is_err()
+    );
+    assert!(
+        validate_bot_forum_topic_params(-100123, "create_forum_topic", Some("   "), None, None)
+            .is_err()
+    );
+    let long_name = "x".repeat(129);
+    assert!(
+        validate_bot_forum_topic_params(-100123, "create_forum_topic", Some(&long_name), None, None)
+            .is_err()
+    );
+    assert!(
+        validate_bot_forum_topic_params(
+            -100123,
+            "create_forum_topic",
+            Some("Topic"),
+            Some(0x123456),
+            None
+        )
+        .is_err()
+    );
+
+    // 3. 关闭/重开/删除要求正整数 message_thread_id
+    for act in ["close_forum_topic", "reopen_forum_topic", "delete_forum_topic"] {
+        assert_eq!(
+            validate_bot_forum_topic_params(-100123, act, None, None, Some(42))
+                .unwrap()
+                .2,
+            42
+        );
+        assert!(validate_bot_forum_topic_params(-100123, act, None, None, Some(0)).is_err());
+        assert!(validate_bot_forum_topic_params(-100123, act, None, None, None).is_err());
+    }
+}
+
+#[tokio::test]
+async fn test_round347_bot_prune_blocked_and_daily_digest_bot_matrix_wave74_parity() {
+    use crate::api::bots::{
+        PruneBlockedBotSubscribersReq, normalize_prune_blocked_scope,
+        prune_blocked_bot_subscribers_handler,
+    };
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::AuthPrincipal;
+    use crate::models::{BotSubscriberRecord, ManagedBotRecord};
+    use crate::notify::build_daily_digest_report;
+    use axum::extract::{Extension, Path, State};
+
+    // 1. scope 归一化与非法范围拒绝
+    assert_eq!(normalize_prune_blocked_scope(None).unwrap(), "all");
+    assert_eq!(normalize_prune_blocked_scope(Some("private")).unwrap(), "private");
+    assert_eq!(normalize_prune_blocked_scope(Some("GROUPS")).unwrap(), "groups");
+    assert!(normalize_prune_blocked_scope(Some("channels")).is_err());
+
+    // 2. 端到端测试：清理 private blocked 仅删私聊拉黑，保留活跃用户与群组记录，且日报含多 Bot 矩阵 KPI
+    let tmp = std::env::temp_dir().join(format!("tghub_r347_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = crate::config::AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18347,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "r347-jwt-secret-0123456789abcdef".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 25,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = std::sync::Arc::new(
+        crate::storage::Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let today_ts = chrono::Local::now().format("%Y-%m-%d 10:00:00").to_string();
+    storage
+        .upsert_managed_bot(&ManagedBotRecord {
+            id: "bot_p1".into(),
+            token: "123456:ABCdefGHIjklMNOpqrSTUvwxYZ_012345678".into(),
+            username: "growth_bot".into(),
+            name: "GrowthBot".into(),
+            status: "正常".into(),
+            polling_enabled: true,
+            created_at: today_ts.clone(),
+            updated_at: today_ts.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    for (cid, ctype, blocked) in [
+        (1001i64, "private", false),
+        (1002i64, "private", true),
+        (-1003i64, "supergroup", true),
+    ] {
+        storage
+            .upsert_bot_subscriber(BotSubscriberRecord {
+                bot_id: "bot_p1".into(),
+                chat_id: cid,
+                chat_type: ctype.into(),
+                title: format!("Chat {cid}"),
+                blocked,
+                first_seen_at: today_ts.clone(),
+                last_seen_at: today_ts.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    // 每日战报应包含第 11 项多 Bot 矩阵概览与今日新增
+    let (_title, body) = build_daily_digest_report(&storage).unwrap();
+    assert!(body.contains("多 Bot 矩阵"));
+    assert!(body.contains("今日新增 +3"));
+    assert!(body.contains("@growth_bot"));
+
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = std::sync::Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = crate::tasks::TaskManager::new(
+        std::sync::Arc::clone(&storage),
+        cfg.uploads_dir(),
+        std::sync::Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = crate::api::AppState {
+        config: cfg,
+        storage: std::sync::Arc::clone(&storage),
+        tasks,
+        phone_logins: std::sync::Arc::new(crate::PhoneLoginManager::new()),
+        login_limiter: std::sync::Arc::new(crate::auth::LoginRateLimiter::new()),
+        token_version: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // 先仅清理 private blocked -> 仅删 1002，保留 1001 与 -1003
+    let axum::Json(res1) = prune_blocked_bot_subscribers_handler(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Path("bot_p1".into()),
+        axum::Json(PruneBlockedBotSubscribersReq {
+            scope: Some("private".into()),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res1["pruned_count"], 1);
+    assert_eq!(res1["remaining_count"], 2);
+
+    // 再清理 all blocked -> 删掉 -1003，仅剩活跃用户 1001
+    let axum::Json(res2) = prune_blocked_bot_subscribers_handler(
+        State(state),
+        Extension(admin),
+        Path("bot_p1".into()),
+        axum::Json(PruneBlockedBotSubscribersReq { scope: None }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res2["pruned_count"], 1);
+    assert_eq!(res2["remaining_count"], 1);
+    let remaining = storage.list_bot_subscribers("bot_p1").unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].chat_id, 1001);
+
+    // OpenAPI 3.0.3 路径已注册
+    let spec = build_openapi_spec();
+    assert!(spec["paths"].get("/bots/{id}/subscribers/prune-blocked").is_some());
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round348_bot_subscriber_5k_blocked_first_eviction_and_sched_kb_wave75_parity() {
+    use crate::api::system::templates_schedules::validate_schedule_payload;
+    use crate::models::{BotInlineButton, BotSubscriberRecord, ManagedBotRecord};
+    use crate::storage::Storage;
+    use crate::telegram::bot_ops::{
+        resolve_multi_bot_target_reply_markup, validate_bot_keyboard_mode_for_batch,
+    };
+
+    // 1. 失效优先淘汰算法验证：单 Bot 超过上限时优先淘汰 blocked=true 且最旧者，保护所有活跃订阅者，且不误伤其他 Bot
+    let make_sub = |bot_id: &str, chat_id: i64, blocked: bool, last_seen: &str| BotSubscriberRecord {
+        bot_id: bot_id.into(),
+        chat_id,
+        chat_type: "private".into(),
+        title: format!("U{chat_id}"),
+        username: String::new(),
+        last_text: String::new(),
+        start_param: String::new(),
+        tags: vec![],
+        note: String::new(),
+        blocked,
+        first_seen_at: last_seen.into(),
+        last_seen_at: last_seen.into(),
+    };
+    let mut list = vec![
+        make_sub("b1", 1, false, "2026-01-01 00:00:00"), // 最老活跃：应保留
+        make_sub("b1", 2, true, "2026-05-01 00:00:00"),  // 较新失效：应保留（超限仅需汰 1 个时先汰更旧的 blocked）
+        make_sub("b1", 3, true, "2026-02-01 00:00:00"),  // 最旧失效：应首当其冲被淘汰
+        make_sub("b1", 4, false, "2026-06-01 00:00:00"), // 最新活跃：应保留
+        make_sub("b2", 99, true, "2025-01-01 00:00:00"), // 其它 Bot：绝对不受影响
+    ];
+    Storage::evict_bot_subscribers_over_cap(&mut list, "b1", 3);
+    let b1_ids: Vec<i64> = list.iter().filter(|s| s.bot_id == "b1").map(|s| s.chat_id).collect();
+    assert_eq!(b1_ids, vec![1, 2, 4]);
+    assert!(list.iter().any(|s| s.bot_id == "b2" && s.chat_id == 99));
+
+    // 再压到 2：剩 1 个 blocked (#2) 必然在最老活跃 (#1) 之前被淘汰！
+    Storage::evict_bot_subscribers_over_cap(&mut list, "b1", 2);
+    let b1_ids2: Vec<i64> = list.iter().filter(|s| s.bot_id == "b1").map(|s| s.chat_id).collect();
+    assert_eq!(b1_ids2, vec![1, 4]);
+
+    // 2. O(N) 合并 + First-Touch 保留 + 300 字备注统一 + 单 Bot 5,000 上限不再被旧 500 截断
+    let tmp = std::env::temp_dir().join(format!("tghub_r348_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = Storage::open(
+        tmp.join("app.db"),
+        tmp.join("dedup.db"),
+        tmp.join("logs.jsonl"),
+    )
+    .unwrap();
+    let long_note = "客".repeat(280);
+    let mut bulk = Vec::with_capacity(620);
+    for i in 1..=620i64 {
+        let mut rec = make_sub("b_scale", i, false, "2026-10-01 00:00:00");
+        if i == 1 {
+            rec.start_param = "tiktok_first".into();
+            rec.tags = vec!["VIP".into()];
+            rec.note = long_note.clone();
+        }
+        bulk.push(rec);
+    }
+    assert_eq!(storage.merge_bot_subscribers(bulk).unwrap(), 620);
+    // 再来一个实时 upsert（过去 500 上限会在此处静默删掉 121 个订阅者！）
+    let mut rec_new = make_sub("b_scale", 9999, false, "2026-10-02 00:00:00");
+    rec_new.note = "长".repeat(350);
+    storage.upsert_bot_subscriber(rec_new).unwrap();
+    let stored = storage.list_bot_subscribers("b_scale").unwrap();
+    assert_eq!(stored.len(), 621, "5000 上限下 620 导入 + 1 upsert 不得丢失订阅者");
+    let u9999 = stored.iter().find(|s| s.chat_id == 9999).unwrap();
+    assert_eq!(u9999.note.chars().count(), 300);
+
+    // 重复合并（模拟 SQLite→MySQL 迁移 / 备份恢复）严格保留首触归因、备注与标签并集，且不回退 last_seen_at
+    let mut dup_list = stored.clone();
+    let mut incoming_dup = make_sub("b_scale", 1, false, "2026-09-01 00:00:00");
+    incoming_dup.start_param = "other_campaign".into();
+    incoming_dup.tags = vec!["Stars付费".into()];
+    incoming_dup.note = "应被忽略".into();
+    Storage::merge_bot_subscribers_into_list(&mut dup_list, vec![incoming_dup]);
+    let u1 = dup_list.iter().find(|s| s.chat_id == 1).unwrap();
+    assert_eq!(u1.start_param, "tiktok_first");
+    assert_eq!(u1.note, long_note);
+    assert_eq!(u1.last_seen_at, "2026-10-01 00:00:00");
+    assert!(u1.tags.iter().any(|t| t == "VIP") && u1.tags.iter().any(|t| t == "Stars付费"));
+
+    // 3. 多 Bot / 定时广播 keyboard_mode 校验与每目标 reply_markup 解析
+    let sample_btns = vec![vec![BotInlineButton {
+        text: "查看".into(),
+        url: "https://example.com".into(),
+        callback_data: String::new(),
+    }]];
+    assert_eq!(validate_bot_keyboard_mode_for_batch("", &sample_btns).unwrap(), "none");
+    assert_eq!(validate_bot_keyboard_mode_for_batch("persistent", &[]).unwrap(), "persistent");
+    assert_eq!(validate_bot_keyboard_mode_for_batch("REMOVE", &[]).unwrap(), "remove");
+    assert!(validate_bot_keyboard_mode_for_batch("persistent", &sample_btns).is_err());
+    assert!(validate_bot_keyboard_mode_for_batch("remove", &sample_btns).is_err());
+    assert!(validate_bot_keyboard_mode_for_batch("unknown", &[]).is_err());
+
+    let mut bot_with_kb = ManagedBotRecord::default();
+    bot_with_kb.persistent_keyboard = vec![vec!["🛍 商城".into(), "💬 客服".into()]];
+    bot_with_kb.persistent_keyboard_placeholder = "请选择".into();
+    let bot_no_kb = ManagedBotRecord::default();
+
+    let mk_priv = resolve_multi_bot_target_reply_markup(&[], "persistent", &bot_with_kb, "private")
+        .expect("private target with configured kb should get ReplyKeyboardMarkup");
+    assert_eq!(mk_priv["is_persistent"], true);
+    assert!(
+        resolve_multi_bot_target_reply_markup(&[], "persistent", &bot_with_kb, "channel").is_none(),
+        "channel target must skip ReplyKeyboardMarkup"
+    );
+    assert!(
+        resolve_multi_bot_target_reply_markup(&[], "persistent", &bot_no_kb, "private").is_none(),
+        "bot without persistent_keyboard gracefully falls back to None in multi-bot batch"
+    );
+    let mk_rm = resolve_multi_bot_target_reply_markup(&[], "remove", &bot_no_kb, "private").unwrap();
+    assert_eq!(mk_rm["remove_keyboard"], true);
+    assert!(resolve_multi_bot_target_reply_markup(&[], "remove", &bot_no_kb, "channel").is_none());
+
+    // 4. bot_broadcast 定时计划载荷校验支持 5000 上限、keyboard_mode 互斥与 tag_filter 长度上限
+    assert!(validate_schedule_payload(
+        &tmp,
+        "bot_broadcast",
+        &serde_json::json!({
+            "bot_ids": ["b1"],
+            "scope": "private",
+            "text": "新品上市",
+            "keyboard_mode": "persistent",
+            "tag_filter": "VIP询盘",
+            "max_targets_per_bot": 5000
+        })
+    )
+    .is_ok());
+    assert!(validate_schedule_payload(
+        &tmp,
+        "bot_broadcast",
+        &serde_json::json!({
+            "bot_ids": ["b1"],
+            "text": "超限",
+            "max_targets_per_bot": 5001
+        })
+    )
+    .is_err());
+    assert!(validate_schedule_payload(
+        &tmp,
+        "bot_broadcast",
+        &serde_json::json!({
+            "bot_ids": ["b1"],
+            "text": "互斥冲突",
+            "keyboard_mode": "persistent",
+            "inline_buttons": [[{"text": "CTA", "url": "https://example.com", "callback_data": ""}]]
+        })
+    )
+    .is_err());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round349_bot_antispam_domain_whitelist_and_text_link_antispoof_wave76() {
+    use crate::api::bots::{TestBotRuleReq, test_bot_rule_handler};
+    use crate::auth::AuthPrincipal;
+    use crate::models::ManagedBotRecord;
+    use crate::telegram::bot_ops::{
+        evaluate_bot_group_antispam_with_whitelist, extract_message_entity_urls,
+        normalize_bot_antispam_whitelist, url_matches_antispam_whitelist,
+    };
+    use axum::extract::{Extension, Path, State};
+
+    // 1. 白名单规范化：去协议、去 www、telegram.me -> t.me、大小写去重、保留 @handle
+    let wl = normalize_bot_antispam_whitelist(&[
+        "https://www.MyBrand.com/".into(),
+        "http://mybrand.com".into(),
+        "https://telegram.me/MyOfficial/123".into(),
+        "@MySupport".into(),
+        "docs.partner.io/guide/".into(),
+        "invalid_no_dot".into(),
+    ]);
+    assert_eq!(
+        wl,
+        vec![
+            "mybrand.com".to_string(),
+            "t.me/myofficial".to_string(),
+            "@mysupport".to_string(),
+            "docs.partner.io/guide".to_string(),
+        ]
+    );
+
+    // 2. 域边界、路径段边界与 user@evil.com 凭据欺骗防御
+    assert!(url_matches_antispam_whitelist("https://docs.mybrand.com/faq?a=1", &wl));
+    assert!(url_matches_antispam_whitelist("www.mybrand.com", &wl));
+    assert!(url_matches_antispam_whitelist("https://t.me/myofficial/42", &wl));
+    assert!(url_matches_antispam_whitelist("https://t.me/mysupport/9", &wl));
+    assert!(url_matches_antispam_whitelist("https://docs.partner.io/guide/v2", &wl));
+    assert!(!url_matches_antispam_whitelist("https://evilmybrand.com", &wl));
+    assert!(!url_matches_antispam_whitelist("https://mybrand.com.evil.org", &wl));
+    assert!(!url_matches_antispam_whitelist("https://mybrand.com@evil.com/phish", &wl));
+    assert!(!url_matches_antispam_whitelist("https://t.me/myofficial_scam", &wl));
+    assert!(!url_matches_antispam_whitelist("https://docs.partner.io/other", &wl));
+
+    // 3. 混合链接、@引流句柄与隐藏 text_link 反伪造校验
+    // 纯白名单官方链接 + 白名单 @句柄 -> 放行
+    let ok_eval = evaluate_bot_group_antispam_with_whitelist(
+        true,
+        true,
+        false,
+        &[],
+        &wl,
+        "delete",
+        "",
+        "helper_bot",
+        "Helper",
+        "请看官网 https://docs.mybrand.com/start 或频道 https://t.me/myofficial/10 找 @mysupport",
+        false,
+        &["https://docs.mybrand.com/start".into()],
+        "Alice",
+        "alice",
+        "官方群",
+    );
+    assert!(!ok_eval.triggered, "全白名单官方外链与官方 @句柄应正常放行");
+
+    // 混发一条官方链接 + 一条外部广告链接 -> 必须拦截
+    let mixed_eval = evaluate_bot_group_antispam_with_whitelist(
+        true,
+        true,
+        false,
+        &[],
+        &wl,
+        "delete_mute_1h",
+        "",
+        "helper_bot",
+        "Helper",
+        "官网 https://mybrand.com 顺便看看 https://spam-promo.xyz",
+        false,
+        &[],
+        "Bob",
+        "bob",
+        "官方群",
+    );
+    assert!(mixed_eval.triggered, "混发非白名单外链必须拦截");
+
+    // 隐藏 text_link 伪装：显示文字写官网，真实超链接指向钓鱼站 -> 必须拦截！
+    let spoof_msg = serde_json::json!({
+        "text": "点击官网 docs.mybrand.com",
+        "entities": [
+            { "type": "text_link", "offset": 5, "length": 16, "url": "https://phish-evil.cc/login" }
+        ]
+    });
+    let spoof_urls = extract_message_entity_urls(&spoof_msg, "点击官网 docs.mybrand.com");
+    assert_eq!(spoof_urls, vec!["https://phish-evil.cc/login"]);
+    let spoof_eval = evaluate_bot_group_antispam_with_whitelist(
+        true,
+        true,
+        false,
+        &[],
+        &wl,
+        "delete_ban",
+        "",
+        "helper_bot",
+        "Helper",
+        "点击官网 docs.mybrand.com",
+        false,
+        &spoof_urls,
+        "Phisher",
+        "phish",
+        "官方群",
+    );
+    assert!(spoof_eval.triggered, "隐藏 text_link 指向非白名单 URL 必须被拦截");
+
+    // 纯 Telegram url 实体（无协议裸域名）提取并匹配白名单
+    let bare_ok_msg = serde_json::json!({
+        "text": "看 mybrand.com 即可",
+        "entities": [
+            { "type": "url", "offset": 2, "length": 11 }
+        ]
+    });
+    let bare_ok_urls = extract_message_entity_urls(&bare_ok_msg, "看 mybrand.com 即可");
+    assert_eq!(bare_ok_urls, vec!["mybrand.com"]);
+    let bare_ok_eval = evaluate_bot_group_antispam_with_whitelist(
+        true,
+        true,
+        false,
+        &[],
+        &wl,
+        "delete",
+        "",
+        "helper_bot",
+        "Helper",
+        "看 mybrand.com 即可",
+        false,
+        &bare_ok_urls,
+        "Carol",
+        "carol",
+        "官方群",
+    );
+    assert!(!bare_ok_eval.triggered, "白名单裸域名 url 实体应自动放行");
+
+    // 4. 沙盒接口 test_bot_rule_handler 支持 antispam_whitelist_domains_override 实时预览
+    let tmp = std::env::temp_dir().join(format!("tghub_r349_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = crate::config::AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18349,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "r349-jwt-secret-0123456789abcdef".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 25,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = std::sync::Arc::new(
+        crate::storage::Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = std::sync::Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = crate::tasks::TaskManager::new(
+        std::sync::Arc::clone(&storage),
+        cfg.uploads_dir(),
+        std::sync::Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = crate::api::AppState {
+        config: cfg,
+        storage: std::sync::Arc::clone(&storage),
+        tasks,
+        phone_logins: std::sync::Arc::new(crate::PhoneLoginManager::new()),
+        login_limiter: std::sync::Arc::new(crate::auth::LoginRateLimiter::new()),
+        token_version: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let bot = ManagedBotRecord {
+        id: "bot_wl".into(),
+        name: "WLBot".into(),
+        username: "wl_test_bot".into(),
+        token: "123456:AA_wl_token".into(),
+        group_antispam_enabled: true,
+        group_antispam_block_links: true,
+        ..Default::default()
+    };
+    state.storage.upsert_managed_bot(&bot).unwrap();
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let axum::Json(r_pass) = test_bot_rule_handler(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Path("bot_wl".into()),
+        axum::Json(TestBotRuleReq {
+            text: "欢迎访问 https://docs.mybrand.com/help".into(),
+            is_antispam: true,
+            antispam_whitelist_domains_override: Some(vec!["mybrand.com".into()]),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_pass["antispam_result"]["triggered"], false);
+
+    let axum::Json(r_block) = test_bot_rule_handler(
+        State(state),
+        Extension(admin),
+        Path("bot_wl".into()),
+        axum::Json(TestBotRuleReq {
+            text: "欢迎访问 https://other-ad.net/promo".into(),
+            is_antispam: true,
+            antispam_whitelist_domains_override: Some(vec!["mybrand.com".into()]),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_block["antispam_result"]["triggered"], true);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round350_saved_messages_alias_and_resolve_dialog_guard_wave77() {
+    use crate::api::history::{ResolveDialogReq, resolve_dialog};
+    use crate::auth::AuthPrincipal;
+    use crate::telegram::history_ops::is_saved_messages_alias;
+    use axum::extract::{Extension, Path, State};
+
+    // 1. Saved Messages 别名识别
+    for alias in ["me", "ME", " @me ", "self", "saved", "Saved_Messages", "收藏夹"] {
+        assert!(is_saved_messages_alias(alias), "应识别收藏夹别名: {alias}");
+    }
+    for non_alias in ["", "m", "member", "me_bot", "+8613800000000", "telegram"] {
+        assert!(!is_saved_messages_alias(non_alias), "不应误判普通输入为收藏夹别名: {non_alias}");
+    }
+
+    // 2. resolve_dialog 校验逻辑：拒绝 2 字符无效用户名（400），放行 "me" 进入账号查找（404 账号不存在）
+    let tmp = std::env::temp_dir().join(format!("tghub_r350_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = crate::config::AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18350,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "r350-jwt-secret-0123456789abcdef".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 25,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = std::sync::Arc::new(
+        crate::storage::Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = std::sync::Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = crate::tasks::TaskManager::new(
+        std::sync::Arc::clone(&storage),
+        cfg.uploads_dir(),
+        std::sync::Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = crate::api::AppState {
+        config: cfg,
+        storage,
+        tasks,
+        phone_logins: std::sync::Arc::new(crate::PhoneLoginManager::new()),
+        login_limiter: std::sync::Arc::new(crate::auth::LoginRateLimiter::new()),
+        token_version: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    let err_short = resolve_dialog(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Path("acc_missing".into()),
+        axum::Json(ResolveDialogReq {
+            username: "ab".into(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err_short.to_string().contains("me（直达收藏夹）"));
+
+    let err_me = resolve_dialog(
+        State(state),
+        Extension(admin),
+        Path("acc_missing".into()),
+        axum::Json(ResolveDialogReq {
+            username: "me".into(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err_me.to_string().contains("账号不存在"),
+        "me 别名应通过参数校验并进入账号查询，实际错误: {err_me}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round351_openapi_100pct_router_operation_coverage_wave78() {
+    use crate::api::system::openapi::build_openapi_spec;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let spec = build_openapi_spec();
+    assert_eq!(spec["openapi"], "3.0.3");
+    let declared_tags: BTreeSet<String> = spec["tags"]
+        .as_array()
+        .expect("spec.tags must be an array")
+        .iter()
+        .filter_map(|t| t.get("name").and_then(|v| v.as_str()).map(String::from))
+        .collect();
+    assert!(declared_tags.contains("Bots"), "OpenAPI tags must declare Bots");
+    assert!(declared_tags.contains("Profile"), "OpenAPI tags must declare Profile");
+
+    let paths = spec["paths"].as_object().expect("spec.paths must be object");
+
+    // 1. 解析 src/api/mod.rs build_router 中全部挂载的 API 路由与 HTTP 方法
+    let mod_src = include_str!("api/mod.rs");
+    let start = mod_src.find("pub fn build_router").unwrap();
+    let end = mod_src[start..].find("let api_router = public_api").unwrap() + start;
+    let router_src = &mod_src[start..end];
+
+    let mut router_ops: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = router_src[cursor..].find(".route(") {
+        let pos = cursor + rel;
+        let bytes = router_src.as_bytes();
+        let mut depth = 0usize;
+        let mut i = pos + ".route".len();
+        while i < bytes.len() {
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        let call = &router_src[pos + ".route(".len()..i];
+        if let Some(q1) = call.find('"') {
+            if let Some(q2_rel) = call[q1 + 1..].find('"') {
+                let path = &call[q1 + 1..q1 + 1 + q2_rel];
+                let expr = &call[q1 + 1 + q2_rel + 1..];
+                if path.starts_with('/') {
+                    let entry = router_ops.entry(path.to_string()).or_default();
+                    for meth in ["get", "post", "put", "patch", "delete"] {
+                        let needle = format!("{meth}(");
+                        let mut search_from = 0usize;
+                        while let Some(m_rel) = expr[search_from..].find(&needle) {
+                            let abs = search_from + m_rel;
+                            let prev_ok = abs == 0
+                                || !expr.as_bytes()[abs - 1].is_ascii_alphanumeric()
+                                    && expr.as_bytes()[abs - 1] != b'_';
+                            if prev_ok {
+                                entry.insert(meth.to_string());
+                                break;
+                            }
+                            search_from = abs + needle.len();
+                        }
+                    }
+                }
+            }
+        }
+        cursor = i + 1;
+    }
+
+    assert!(
+        router_ops.len() >= 290,
+        "Expected >=290 router paths, got {}",
+        router_ops.len()
+    );
+
+    // 2. 断言 100% 路由与 100% HTTP 方法均已在 OpenAPI 3.0.3 中完整登记
+    let mut missing = Vec::new();
+    for (route_path, methods) in &router_ops {
+        let Some(path_item) = paths.get(route_path).and_then(|v| v.as_object()) else {
+            missing.push(format!("PATH {route_path}"));
+            continue;
+        };
+        for m in methods {
+            if !path_item.contains_key(m) {
+                missing.push(format!("{} {route_path}", m.to_uppercase()));
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "OpenAPI 3.0.3 缺少 {} 个路由操作: {:?}",
+        missing.len(),
+        missing
+    );
+
+    // 3. 断言所有 OpenAPI 操作均具备合法 summary、已声明 tag、responses 及完整路径参数声明
+    for (p, item) in paths {
+        let mut expected_params = Vec::new();
+        let mut rest = p.as_str();
+        while let Some(o) = rest.find('{') {
+            if let Some(c) = rest[o + 1..].find('}') {
+                expected_params.push(rest[o + 1..o + 1 + c].to_string());
+                rest = &rest[o + 1 + c + 1..];
+            } else {
+                break;
+            }
+        }
+        for (meth, op) in item.as_object().unwrap() {
+            if !matches!(meth.as_str(), "get" | "post" | "put" | "patch" | "delete") {
+                continue;
+            }
+            let summary = op.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+            assert!(!summary.trim().is_empty(), "{meth} {p} missing summary");
+            assert!(op.get("responses").is_some(), "{meth} {p} missing responses");
+            let op_tags = op.get("tags").and_then(|v| v.as_array()).expect("op.tags required");
+            assert!(!op_tags.is_empty(), "{meth} {p} has empty tags");
+            for t in op_tags {
+                let ts = t.as_str().unwrap_or("");
+                assert!(
+                    declared_tags.contains(ts),
+                    "{meth} {p} uses undeclared OpenAPI tag '{ts}'"
+                );
+            }
+            if !expected_params.is_empty() {
+                let declared_p: BTreeSet<String> = op
+                    .get("parameters")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter(|x| x.get("in").and_then(|v| v.as_str()) == Some("path"))
+                            .filter_map(|x| x.get("name").and_then(|v| v.as_str()).map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for ep in &expected_params {
+                    assert!(
+                        declared_p.contains(ep),
+                        "{meth} {p} missing OpenAPI path parameter declaration '{{{ep}}}'"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_round352_bot_chat_permissions_preset_and_unmute_member_wave79() {
+    use crate::telegram::bot_ops::{
+        validate_and_build_bot_chat_permissions_preset, validate_bot_chat_action_params_ext,
+    };
+
+    // 1. validate_bot_chat_action_params_ext 支持 set_permissions 与 unmute_member 及护栏校验
+    assert_eq!(
+        validate_bot_chat_action_params_ext(-100123456, "set_permissions", None, None, false, None)
+            .unwrap(),
+        "set_permissions"
+    );
+    assert!(
+        validate_bot_chat_action_params_ext(123456, "set_permissions", None, None, false, None)
+            .is_err(),
+        "私聊正数 chat_id 不可调用全群权限预设"
+    );
+    assert_eq!(
+        validate_bot_chat_action_params_ext(
+            -100123456,
+            "unmute_member",
+            None,
+            None,
+            false,
+            Some(998877)
+        )
+        .unwrap(),
+        "unmute_member"
+    );
+    assert!(
+        validate_bot_chat_action_params_ext(-100123456, "unmute_member", None, None, false, None)
+            .is_err(),
+        "unmute_member 必须提供正数 user_id"
+    );
+
+    // 2. 三档官方 setChatPermissions 预设标志位精准断言
+    let (k1, _, p_mute) =
+        validate_and_build_bot_chat_permissions_preset(-100123456, "mute_all").unwrap();
+    assert_eq!(k1, "mute_all");
+    assert_eq!(p_mute["can_send_messages"], false);
+    assert_eq!(p_mute["can_send_photos"], false);
+    assert_eq!(p_mute["can_add_web_page_previews"], false);
+
+    let (k2, _, p_text) =
+        validate_and_build_bot_chat_permissions_preset(-100123456, "TEXT_ONLY").unwrap();
+    assert_eq!(k2, "text_only");
+    assert_eq!(p_text["can_send_messages"], true);
+    assert_eq!(p_text["can_send_photos"], false);
+    assert_eq!(p_text["can_send_other_messages"], false);
+    assert_eq!(p_text["can_add_web_page_previews"], false);
+
+    let (k3, _, p_allow) =
+        validate_and_build_bot_chat_permissions_preset(-100123456, "allow_all").unwrap();
+    assert_eq!(k3, "allow_all");
+    assert_eq!(p_allow["can_send_messages"], true);
+    assert_eq!(p_allow["can_send_photos"], true);
+    assert_eq!(p_allow["can_send_videos"], true);
+    assert_eq!(p_allow["can_invite_users"], true);
+
+    assert!(validate_and_build_bot_chat_permissions_preset(-100123456, "bad_preset").is_err());
+    assert!(validate_and_build_bot_chat_permissions_preset(42, "mute_all").is_err());
+}
+
+#[test]
+fn test_round353_bot_rule_chat_scope_fallback_guard_and_cooldown_wave80() {
+    use crate::models::BotAutoReplyRule;
+    use crate::telegram::bot_ops::{
+        BotRunnerManager, match_bot_auto_reply_in_chat, simulate_bot_auto_reply_in_chat,
+        validate_bot_auto_replies,
+    };
+
+    // 1. validate_bot_auto_replies 规范化 chat_scope 与冷却上限 86400
+    let rules = validate_bot_auto_replies(&[
+        BotAutoReplyRule {
+            id: "r_dm_only".into(),
+            match_type: "contains".into(),
+            pattern: "客服".into(),
+            reply_text: "私聊专属客服回复".into(),
+            chat_scope: "private".into(),
+            cooldown_secs: 30,
+            enabled: true,
+            ..Default::default()
+        },
+        BotAutoReplyRule {
+            id: "r_grp_only".into(),
+            match_type: "contains".into(),
+            pattern: "群规".into(),
+            reply_text: "欢迎阅读群规".into(),
+            chat_scope: "group".into(),
+            cooldown_secs: 999_999,
+            enabled: true,
+            ..Default::default()
+        },
+        BotAutoReplyRule {
+            id: "r_fallback".into(),
+            match_type: "fallback".into(),
+            pattern: String::new(),
+            reply_text: "默认私聊兜底回复".into(),
+            chat_scope: "all".into(),
+            enabled: true,
+            ..Default::default()
+        },
+    ])
+    .unwrap();
+    assert_eq!(rules[0].chat_scope, "private");
+    assert_eq!(rules[0].cooldown_secs, 30);
+    assert_eq!(rules[1].chat_scope, "group");
+    assert_eq!(rules[1].cooldown_secs, 86_400);
+    assert_eq!(rules[2].chat_scope, "all");
+
+    // 2. 会话场景隔离与群聊 fallback 防刷屏护栏
+    assert_eq!(
+        match_bot_auto_reply_in_chat(&rules, "找客服", false, "demo_bot", "private"),
+        Some(0)
+    );
+    assert_eq!(
+        match_bot_auto_reply_in_chat(&rules, "找客服", false, "demo_bot", "supergroup"),
+        None,
+        "仅私聊规则在群聊中不得触发，且全场景 fallback 在群聊中也应自动跳过防刷屏"
+    );
+    assert_eq!(
+        match_bot_auto_reply_in_chat(&rules, "看群规", false, "demo_bot", "supergroup"),
+        Some(1)
+    );
+    assert_eq!(
+        match_bot_auto_reply_in_chat(&rules, "看群规", false, "demo_bot", "private"),
+        Some(2),
+        "私聊中不命中仅群聊规则，应自然回落到 fallback 规则"
+    );
+
+    // 3. 沙盒在群聊场景下不触发 AI 兜底（AI 仅限私聊）
+    let sim_grp = simulate_bot_auto_reply_in_chat(
+        &rules,
+        true,
+        "demo_bot",
+        "DemoBot",
+        "随便聊一句",
+        false,
+        "group",
+        "Alice",
+        "alice",
+    );
+    assert!(!sim_grp.matched);
+    assert!(!sim_grp.would_trigger_ai_fallback);
+
+    let sim_dm = simulate_bot_auto_reply_in_chat(
+        &rules[..2],
+        true,
+        "demo_bot",
+        "DemoBot",
+        "随便聊一句",
+        false,
+        "private",
+        "Alice",
+        "alice",
+    );
+    assert!(!sim_dm.matched);
+    assert!(sim_dm.would_trigger_ai_fallback);
+
+    // 4. BotRunnerManager 单 Bot × 单会话 × 单规则冷却期精确限流（不同群独立，过期后放行）
+    let mgr = BotRunnerManager::global();
+    let bid = format!("bot_cd_{}", uuid::Uuid::new_v4());
+    assert!(mgr.check_and_mark_rule_cooldown(&bid, -1001, "r1", 60, 1000));
+    assert!(!mgr.check_and_mark_rule_cooldown(&bid, -1001, "r1", 60, 1025), "冷却期内应拦截同群重复触发");
+    assert!(mgr.check_and_mark_rule_cooldown(&bid, -1002, "r1", 60, 1025), "不同群聊冷却应相互独立");
+    assert!(mgr.check_and_mark_rule_cooldown(&bid, -1001, "r2", 60, 1025), "同群不同规则冷却应相互独立");
+    assert!(mgr.check_and_mark_rule_cooldown(&bid, -1001, "r1", 60, 1060), "冷却期满后应重新放行");
+}
+
+#[tokio::test]
+async fn test_round354_matrix_bot_subscriber_global_search_and_rbac_wave81() {
+    use crate::api::bots::{MatrixBotSubscriberSearchQuery, search_matrix_bot_subscribers_handler};
+    use crate::auth::AuthPrincipal;
+    use crate::models::{BotSubscriberRecord, ManagedBotRecord};
+    use axum::extract::{Extension, Query, State};
+
+    let tmp = std::env::temp_dir().join(format!("tghub_r354_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = crate::config::AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18354,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "r354-jwt-secret-0123456789abcdef".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 25,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = std::sync::Arc::new(
+        crate::storage::Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    storage
+        .upsert_managed_bot(&ManagedBotRecord {
+            id: "bot_a1".into(),
+            name: "AlphaSales".into(),
+            username: "alpha_sales_bot".into(),
+            token: "111:AA_alpha1".into(),
+            tags: vec!["brandA".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    storage
+        .upsert_managed_bot(&ManagedBotRecord {
+            id: "bot_a2".into(),
+            name: "AlphaSupport".into(),
+            username: "alpha_support_bot".into(),
+            token: "222:AA_alpha2".into(),
+            tags: vec!["brandA".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    storage
+        .upsert_managed_bot(&ManagedBotRecord {
+            id: "bot_b1".into(),
+            name: "BetaSecret".into(),
+            username: "beta_secret_bot".into(),
+            token: "333:AA_beta1".into(),
+            tags: vec!["brandB".into()],
+            ..Default::default()
+        })
+        .unwrap();
+
+    // 同一 VIP 用户 555111 订阅了 bot_a1 和 bot_a2（验证跨 Bot 去重 unique_chats）
+    for (bid, camp, tags, blocked, ts) in [
+        ("bot_a1", "tiktok_may", vec!["Stars付费"], false, "2026-10-02 10:00:00"),
+        ("bot_a2", "", vec!["VIP询盘"], false, "2026-10-03 10:00:00"),
+    ] {
+        storage
+            .upsert_bot_subscriber(BotSubscriberRecord {
+                bot_id: bid.into(),
+                chat_id: 555111,
+                chat_type: "private".into(),
+                title: "Alice VIP".into(),
+                username: "alice_vip".into(),
+                start_param: camp.into(),
+                tags: tags.into_iter().map(String::from).collect(),
+                blocked,
+                first_seen_at: ts.into(),
+                last_seen_at: ts.into(),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    // brandB 下也有一个同名 VIP 用户（必须对 brandA 操作员完全不可见！）
+    storage
+        .upsert_bot_subscriber(BotSubscriberRecord {
+            bot_id: "bot_b1".into(),
+            chat_id: 777222,
+            chat_type: "private".into(),
+            title: "Alice Beta".into(),
+            username: "alice_beta".into(),
+            start_param: "tiktok_may".into(),
+            tags: vec!["Stars付费".into()],
+            blocked: true,
+            first_seen_at: "2026-10-04 10:00:00".into(),
+            last_seen_at: "2026-10-04 10:00:00".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = std::sync::Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = crate::tasks::TaskManager::new(
+        std::sync::Arc::clone(&storage),
+        cfg.uploads_dir(),
+        std::sync::Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = crate::api::AppState {
+        config: cfg,
+        storage,
+        tasks,
+        phone_logins: std::sync::Arc::new(crate::PhoneLoginManager::new()),
+        login_limiter: std::sync::Arc::new(crate::auth::LoginRateLimiter::new()),
+        token_version: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+
+    // 1. 受限 operator（仅授权 brandA）搜 "alice"：只能看到 bot_a1 + bot_a2，绝不泄露 bot_b1，且 unique_chats == 1
+    let op_a = AuthPrincipal {
+        username: "op_a".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["brandA".into()],
+    };
+    let axum::Json(r_op) = search_matrix_bot_subscribers_handler(
+        State(state.clone()),
+        Extension(op_a),
+        Query(MatrixBotSubscriberSearchQuery {
+            q: Some("alice".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_op["total_matched"], 2);
+    assert_eq!(r_op["unique_chats"], 1);
+    assert_eq!(r_op["bots_matched"], 2);
+    let items = r_op["items"].as_array().unwrap();
+    assert!(items.iter().all(|it| it["bot_id"] != "bot_b1"));
+
+    // 2. admin 按 tag + status=blocked 筛选 -> 精准命中 bot_b1 的 777222
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let axum::Json(r_blk) = search_matrix_bot_subscribers_handler(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Query(MatrixBotSubscriberSearchQuery {
+            tag: Some("#Stars付费".into()),
+            status: Some("blocked".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_blk["total_matched"], 1);
+    assert_eq!(r_blk["items"][0]["chat_id"], 777222);
+
+    // 3. __direct__ 自然无深链筛选 -> 命中 bot_a2
+    let axum::Json(r_dir) = search_matrix_bot_subscribers_handler(
+        State(state),
+        Extension(admin),
+        Query(MatrixBotSubscriberSearchQuery {
+            campaign: Some("__direct__".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_dir["total_matched"], 1);
+    assert_eq!(r_dir["items"][0]["bot_id"], "bot_a2");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round355_bot_multipart_media_group_and_relay_album_wave82() {
+    use crate::models::AppSettings;
+    use crate::telegram::bot_ops::{
+        BotAlbumPhotoPart, build_multipart_send_media_group_body, send_bot_media_group_bytes,
+    };
+
+    // 1. multipart/form-data sendMediaGroup 构造：含 #topic_id、attach://photo_0..1、仅首图带 caption/parse_mode、protect_content、文件名清洗
+    let p0 = b"JPEG_BYTES_ZERO";
+    let p1 = b"PNG_BYTES_ONE";
+    let parts = vec![
+        BotAlbumPhotoPart {
+            filename: "hero 1.jpg",
+            content_type: "image/jpeg",
+            bytes: p0,
+        },
+        BotAlbumPhotoPart {
+            filename: "../evil/2.png",
+            content_type: "image/png",
+            bytes: p1,
+        },
+    ];
+    let body = build_multipart_send_media_group_body(
+        "BOUND42",
+        "-100999888777#42",
+        &parts,
+        "<b>新品发布</b>",
+        "html",
+        true,
+        true,
+        false,
+    );
+    let body_str = String::from_utf8_lossy(&body);
+    assert!(body_str.contains("name=\"chat_id\"\r\n\r\n-100999888777\r\n"));
+    assert!(body_str.contains("name=\"message_thread_id\"\r\n\r\n42\r\n"));
+    assert!(body_str.contains("name=\"disable_notification\"\r\n\r\ntrue\r\n"));
+    assert!(body_str.contains("name=\"protect_content\"\r\n\r\ntrue\r\n"));
+    assert!(body_str.contains("attach://photo_0"));
+    assert!(body_str.contains("attach://photo_1"));
+    assert!(body_str.contains("\"caption\":\"<b>新品发布</b>\""));
+    assert!(body_str.contains("\"parse_mode\":\"HTML\""));
+    assert!(body_str.contains("name=\"photo_0\"; filename=\"hero1.jpg\""));
+    assert!(body_str.contains("name=\"photo_1\"; filename=\"..evil2.png\""));
+    assert!(body_str.contains("JPEG_BYTES_ZERO"));
+    assert!(body_str.contains("PNG_BYTES_ONE"));
+    assert!(body_str.ends_with("--BOUND42--\r\n"));
+
+    // 2. 边界护栏：少于 2 张或超过 10 张立即拒绝（无网络请求）
+    let settings = AppSettings::default();
+    let err_1 = send_bot_media_group_bytes(
+        &settings,
+        "123456:ABCdefGHIjklMNOpqrSTUvwxYZ_012345678",
+        "-1001",
+        &parts[..1],
+        "",
+        "plain",
+        false,
+        false,
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_1.code, 400);
+    assert!(err_1.description.contains("2–10"));
+
+    let eleven: Vec<BotAlbumPhotoPart<'_>> = (0..11)
+        .map(|_| BotAlbumPhotoPart {
+            filename: "a.jpg",
+            content_type: "image/jpeg",
+            bytes: p0,
+        })
+        .collect();
+    let err_11 = send_bot_media_group_bytes(
+        &settings,
+        "123456:ABCdefGHIjklMNOpqrSTUvwxYZ_012345678",
+        "-1001",
+        &eleven,
+        "",
+        "plain",
+        false,
+        false,
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_11.code, 400);
+}
+
+#[test]
+fn test_round356_scheduled_bot_sync_patrol_and_rbac_wave83() {
+    use crate::api::system::templates_schedules::{
+        schedule_allowed_for_principal_with_storage, validate_schedule_payload,
+    };
+    use crate::auth::AuthPrincipal;
+    use crate::models::ManagedBotRecord;
+    use crate::scheduler::{BotSyncSchedulePayload, select_bots_for_sync_schedule};
+    use std::collections::HashSet;
+
+    let tmp = std::env::temp_dir().join(format!("tghub_r356_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let storage = crate::storage::Storage::open(
+        tmp.join("app.db"),
+        tmp.join("dedup.db"),
+        tmp.join("logs.jsonl"),
+    )
+    .unwrap();
+    let b1 = ManagedBotRecord {
+        id: "b_a".into(),
+        name: "Alpha".into(),
+        tags: vec!["brandA".into()],
+        ..Default::default()
+    };
+    let b2 = ManagedBotRecord {
+        id: "b_b".into(),
+        name: "Beta".into(),
+        tags: vec!["brandB".into()],
+        ..Default::default()
+    };
+    storage.upsert_managed_bot(&b1).unwrap();
+    storage.upsert_managed_bot(&b2).unwrap();
+
+    // 1. select_bots_for_sync_schedule：空配全选、按标签筛选、按 ID 精确筛选
+    let all = vec![b1.clone(), b2.clone()];
+    assert_eq!(
+        select_bots_for_sync_schedule(all.clone(), &BotSyncSchedulePayload::default()).len(),
+        2
+    );
+    let only_a = select_bots_for_sync_schedule(
+        all.clone(),
+        &BotSyncSchedulePayload {
+            bot_tags: vec!["#brandA".into()],
+            ..Default::default()
+        },
+    );
+    assert_eq!(only_a.len(), 1);
+    assert_eq!(only_a[0].id, "b_a");
+
+    // 2. validate_schedule_payload 校验 bot_sync 边界
+    assert!(validate_schedule_payload(
+        &tmp,
+        "bot_sync",
+        &serde_json::json!({
+            "bot_tags": ["brandA"],
+            "alert_on_error": true,
+            "prune_blocked_subscribers": true
+        })
+    )
+    .is_ok());
+    let too_many_ids: Vec<String> = (0..51).map(|i| format!("b{i}")).collect();
+    assert!(validate_schedule_payload(
+        &tmp,
+        "bot_sync",
+        &serde_json::json!({ "bot_ids": too_many_ids })
+    )
+    .is_err());
+
+    // 3. 多租户 RBAC 标签隔离校验：受限 operator 禁止通配全巡检或跨品牌巡检
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let op_a = AuthPrincipal {
+        username: "op_a".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["brandA".into()],
+    };
+    let empty_acc = HashSet::new();
+    assert!(schedule_allowed_for_principal_with_storage(
+        &storage,
+        "bot_sync",
+        &serde_json::json!({ "bot_ids": [], "bot_tags": [] }),
+        &admin,
+        &empty_acc
+    ));
+    assert!(
+        !schedule_allowed_for_principal_with_storage(
+            &storage,
+            "bot_sync",
+            &serde_json::json!({ "bot_ids": [], "bot_tags": [] }),
+            &op_a,
+            &empty_acc
+        ),
+        "受限操作员不得创建通配全矩阵 bot_sync 计划"
+    );
+    assert!(
+        !schedule_allowed_for_principal_with_storage(
+            &storage,
+            "bot_sync",
+            &serde_json::json!({ "bot_ids": ["b_b"], "bot_tags": [] }),
+            &op_a,
+            &empty_acc
+        ),
+        "受限操作员不得巡检非授权品牌 Bot"
+    );
+    assert!(schedule_allowed_for_principal_with_storage(
+        &storage,
+        "bot_sync",
+        &serde_json::json!({ "bot_ids": ["b_a"], "bot_tags": ["brandA"] }),
+        &op_a,
+        &empty_acc
+    ));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round357_bot_chat_administrators_audit_wave84() {
+    use crate::telegram::bot_ops::{
+        parse_bot_chat_administrators, validate_bot_chat_action_params_ext,
+    };
+
+    // 1. 校验 list_admins 仅支持群组/频道（负数 chat_id）
+    assert_eq!(
+        validate_bot_chat_action_params_ext(-100999888, "list_admins", None, None, false, None)
+            .unwrap(),
+        "list_admins"
+    );
+    assert!(
+        validate_bot_chat_action_params_ext(12345, "list_admins", None, None, false, None).is_err()
+    );
+
+    // 2. 解析 getChatAdministrators 并验证排序（群主 -> 真人管理 -> Bot 管理）与权限位
+    let raw = serde_json::json!([
+        {
+            "status": "administrator",
+            "user": { "id": 9003, "is_bot": true, "first_name": "GuardBot", "username": "guard_bot" },
+            "can_delete_messages": true,
+            "can_restrict_members": true,
+            "can_promote_members": false
+        },
+        {
+            "status": "administrator",
+            "user": { "id": 9002, "is_bot": false, "first_name": "Bob", "last_name": "Ops", "username": "bob_ops" },
+            "custom_title": "社区经理",
+            "is_anonymous": true,
+            "can_promote_members": true,
+            "can_change_info": true,
+            "can_delete_messages": true
+        },
+        {
+            "status": "creator",
+            "user": { "id": 9001, "is_bot": false, "first_name": "Alice", "username": "alice_founder" },
+            "custom_title": "Founder",
+            "is_anonymous": false
+        }
+    ]);
+    let admins = parse_bot_chat_administrators(&raw);
+    assert_eq!(admins.len(), 3);
+    assert_eq!(admins[0].status, "creator");
+    assert_eq!(admins[0].user_id, 9001);
+    assert!(admins[0].can_promote_members && admins[0].can_delete_messages);
+    assert_eq!(admins[1].user_id, 9002);
+    assert!(!admins[1].is_bot);
+    assert_eq!(admins[1].custom_title, "社区经理");
+    assert!(admins[1].is_anonymous);
+    assert!(admins[1].can_promote_members);
+    assert_eq!(admins[2].user_id, 9003);
+    assert!(admins[2].is_bot);
+    assert!(!admins[2].can_promote_members);
+    assert!(admins[2].can_delete_messages);
+}
+
+#[test]
+fn test_round358_inbox_send_silent_no_webpage_and_spoiler_wave85() {
+    use crate::api::history::SendReplyReq;
+    use crate::api::system::openapi::build_openapi_spec;
+
+    // 1. 向后兼容默认反序列化：旧客户端不传 silent/no_webpage 时默认均为 false
+    let legacy: SendReplyReq = serde_json::from_value(serde_json::json!({
+        "dialog_id": 10001,
+        "text": "hi"
+    }))
+    .unwrap();
+    assert!(!legacy.silent);
+    assert!(!legacy.no_webpage);
+
+    // 2. 显式传入 silent + no_webpage 正确反序列化
+    let enhanced: SendReplyReq = serde_json::from_value(serde_json::json!({
+        "dialog_id": 10001,
+        "text": "https://example.com",
+        "silent": true,
+        "no_webpage": true
+    }))
+    .unwrap();
+    assert!(enhanced.silent);
+    assert!(enhanced.no_webpage);
+
+    // 3. OpenAPI 文档同步体现 silent / no_webpage / spoiler
+    let spec = build_openapi_spec();
+    let send_sum = spec["paths"]["/accounts/{id}/messages/send"]["post"]["summary"]
+        .as_str()
+        .unwrap_or("");
+    assert!(send_sum.contains("silent") && send_sum.contains("no_webpage"));
+    let media_sum = spec["paths"]["/accounts/{id}/messages/send-media"]["post"]["summary"]
+        .as_str()
+        .unwrap_or("");
+    assert!(media_sum.contains("silent") && media_sum.contains("spoiler"));
+}
+
+#[test]
+fn test_round359_dialog_media_counts_and_contact_signup_silent_wave86() {
+    use crate::api::accounts::security_groups::UpdateAccountPrivacyReq;
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::telegram::account_ops::AccountPrivacySnapshot;
+    use crate::telegram::history_ops::parse_search_counters_from_tl;
+    use grammers_tl_types as tl;
+
+    // 1. parse_search_counters_from_tl 准确聚合 6 类共享媒体计数并将异常负值钳位为 0
+    let counters = vec![
+        tl::enums::messages::SearchCounter::Counter(tl::types::messages::SearchCounter {
+            inexact: false,
+            filter: tl::enums::MessagesFilter::InputMessagesFilterPhotoVideo,
+            count: 42,
+        }),
+        tl::enums::messages::SearchCounter::Counter(tl::types::messages::SearchCounter {
+            inexact: false,
+            filter: tl::enums::MessagesFilter::InputMessagesFilterDocument,
+            count: 15,
+        }),
+        tl::enums::messages::SearchCounter::Counter(tl::types::messages::SearchCounter {
+            inexact: true,
+            filter: tl::enums::MessagesFilter::InputMessagesFilterUrl,
+            count: 9,
+        }),
+        tl::enums::messages::SearchCounter::Counter(tl::types::messages::SearchCounter {
+            inexact: false,
+            filter: tl::enums::MessagesFilter::InputMessagesFilterVoice,
+            count: -3,
+        }),
+        tl::enums::messages::SearchCounter::Counter(tl::types::messages::SearchCounter {
+            inexact: false,
+            filter: tl::enums::MessagesFilter::InputMessagesFilterChatPhotos,
+            count: 999,
+        }),
+        tl::enums::messages::SearchCounter::Counter(tl::types::messages::SearchCounter {
+            inexact: false,
+            filter: tl::enums::MessagesFilter::InputMessagesFilterPinned,
+            count: 4,
+        }),
+    ];
+    let parsed = parse_search_counters_from_tl(&counters);
+    assert_eq!(parsed.photo_video, 42);
+    assert_eq!(parsed.document, 15);
+    assert_eq!(parsed.url, 9);
+    assert_eq!(parsed.voice, 0, "负计数应钳位为 0");
+    assert_eq!(parsed.poll, 0);
+    assert_eq!(parsed.pinned, 4);
+
+    // 2. AccountPrivacySnapshot 与 UpdateAccountPrivacyReq 完整支持 contact_signup_silent
+    let snap = AccountPrivacySnapshot {
+        phone_number: "nobody".into(),
+        chat_invite: "contacts".into(),
+        last_seen: "nobody".into(),
+        forwards: "nobody".into(),
+        profile_photo: "all".into(),
+        archive_and_mute_new_noncontact_peers: true,
+        hide_read_marks: true,
+        new_noncontact_peers_require_premium: false,
+        default_history_ttl_days: 7,
+        account_ttl_days: 548,
+        sensitive_enabled: false,
+        sensitive_can_change: true,
+        contact_signup_silent: true,
+        noncontact_peers_paid_stars: 0,
+    };
+    let snap_val = serde_json::to_value(&snap).unwrap();
+    assert_eq!(snap_val["contact_signup_silent"], serde_json::json!(true));
+
+    let legacy_req: UpdateAccountPrivacyReq = serde_json::from_value(serde_json::json!({
+        "phone_number": "nobody"
+    }))
+    .unwrap();
+    assert_eq!(legacy_req.contact_signup_silent, None);
+
+    let full_req: UpdateAccountPrivacyReq = serde_json::from_value(serde_json::json!({
+        "contact_signup_silent": true
+    }))
+    .unwrap();
+    assert_eq!(full_req.contact_signup_silent, Some(true));
+
+    // 3. OpenAPI 完整收录 /accounts/{id}/messages/media-counts
+    let spec = build_openapi_spec();
+    let mc_summary = spec["paths"]["/accounts/{id}/messages/media-counts"]["get"]["summary"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        mc_summary.contains("getSearchCounters") || mc_summary.contains("共享媒体"),
+        "OpenAPI media-counts summary missing: {mc_summary}"
+    );
+}
+
+#[test]
+fn test_round360_batch_contact_signup_notify_and_clear_mentions_reactions_wave87() {
+    use crate::api::accounts::security_groups::BatchSecurityHardenReq;
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::tasks::workers::SecurityHardenTaskConfig;
+    use crate::telegram::history_ops::is_valid_dialog_action;
+
+    // 1. SecurityHardenTaskConfig & BatchSecurityHardenReq 向后兼容反序列化 disable_contact_signup_notify
+    let legacy_cfg: SecurityHardenTaskConfig = serde_json::from_value(serde_json::json!({
+        "account_ids": ["acc_1"]
+    }))
+    .unwrap();
+    assert!(!legacy_cfg.disable_contact_signup_notify);
+
+    let full_cfg: SecurityHardenTaskConfig = serde_json::from_value(serde_json::json!({
+        "account_ids": ["acc_1"],
+        "disable_contact_signup_notify": true
+    }))
+    .unwrap();
+    assert!(full_cfg.disable_contact_signup_notify);
+
+    let req: BatchSecurityHardenReq = serde_json::from_value(serde_json::json!({
+        "account_ids": ["acc_1"],
+        "disable_contact_signup_notify": true
+    }))
+    .unwrap();
+    assert!(req.disable_contact_signup_notify);
+
+    // 2. is_valid_dialog_action 接受 clear_mentions_reactions 并拒绝未知动作
+    assert!(is_valid_dialog_action("clear_mentions_reactions"));
+    assert!(is_valid_dialog_action(" CLEAR_MENTIONS_REACTIONS "));
+    assert!(is_valid_dialog_action("mark_unread"));
+    assert!(!is_valid_dialog_action("drop_table"));
+
+    // 3. OpenAPI 同步收录 clear_mentions_reactions 枚举与 batch-security 描述
+    let spec = build_openapi_spec();
+    let action_enum = spec["paths"]["/accounts/{id}/dialogs/action"]["post"]["requestBody"]
+        ["content"]["application/json"]["schema"]["properties"]["action"]["enum"]
+        .as_array()
+        .expect("dialog action enum");
+    assert!(
+        action_enum
+            .iter()
+            .any(|v| v.as_str() == Some("clear_mentions_reactions")),
+        "OpenAPI dialogs/action enum should contain clear_mentions_reactions"
+    );
+    let batch_sum = spec["paths"]["/accounts/batch-security"]["post"]["summary"]
+        .as_str()
+        .unwrap_or("");
+    assert!(batch_sum.contains("disable contact signup notify"));
+}
+
+#[test]
+fn test_round361_bot_quoted_reply_thread_event_and_openapi_wave88() {
+    use crate::api::bots::BotSendMessageReq;
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::telegram::bot_ops::{BotActivityEvent, apply_bot_reply_parameters};
+
+    // 1. apply_bot_reply_parameters 仅对正整数消息 ID 注入 Bot API reply_parameters + allow_sending_without_reply
+    let mut b_pos = serde_json::json!({ "chat_id": -100123, "text": "hello" });
+    apply_bot_reply_parameters(&mut b_pos, Some(7788));
+    assert_eq!(b_pos["reply_parameters"]["message_id"], 7788);
+    assert_eq!(b_pos["reply_parameters"]["allow_sending_without_reply"], true);
+
+    let mut b_zero = serde_json::json!({ "chat_id": -100123, "text": "hello" });
+    apply_bot_reply_parameters(&mut b_zero, Some(0));
+    assert!(b_zero.get("reply_parameters").is_none());
+
+    let mut b_neg = serde_json::json!({ "chat_id": -100123, "text": "hello" });
+    apply_bot_reply_parameters(&mut b_neg, Some(-5));
+    assert!(b_neg.get("reply_parameters").is_none());
+
+    let mut b_none = serde_json::json!({ "chat_id": -100123, "text": "hello" });
+    apply_bot_reply_parameters(&mut b_none, None);
+    assert!(b_none.get("reply_parameters").is_none());
+
+    // 2. BotSendMessageReq 向后兼容反序列化 reply_to_message_id
+    let legacy: BotSendMessageReq = serde_json::from_value(serde_json::json!({
+        "chat_id": "12345",
+        "text": "hi"
+    }))
+    .unwrap();
+    assert_eq!(legacy.reply_to_message_id, None);
+
+    let quoted: BotSendMessageReq = serde_json::from_value(serde_json::json!({
+        "chat_id": "-100999#42",
+        "text": "ack",
+        "reply_to_message_id": 555
+    }))
+    .unwrap();
+    assert_eq!(quoted.reply_to_message_id, Some(555));
+
+    // 3. BotActivityEvent 携带 thread_id 与 message_id 序列化供前端精准话题回发与引用回复
+    let ev = BotActivityEvent {
+        id: "ev_topic".into(),
+        bot_id: "b1".into(),
+        direction: "in".into(),
+        kind: "message".into(),
+        chat_id: -100999,
+        message_id: 555,
+        thread_id: 42,
+        ..Default::default()
+    };
+    let ev_json = serde_json::to_value(&ev).unwrap();
+    assert_eq!(ev_json["message_id"], 555);
+    assert_eq!(ev_json["thread_id"], 42);
+
+    // 4. OpenAPI /bots/{id}/send 同步体现 reply_to_message_id 与 #thread_id
+    let spec = build_openapi_spec();
+    let send_sum = spec["paths"]["/bots/{id}/send"]["post"]["summary"]
+        .as_str()
+        .unwrap_or("");
+    assert!(send_sum.contains("reply_to_message_id") && send_sum.contains("#thread_id"));
+}
+
+#[test]
+fn test_round362_bot_batch_webhook_and_manual_join_request_review_wave89() {
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::telegram::bot_ops::{
+        BotActivityEvent, build_self_hosted_bot_webhook_url, generate_bot_webhook_secret,
+        validate_bot_chat_action_params_ext,
+    };
+
+    // 1. build_self_hosted_bot_webhook_url 强制 HTTPS + 防 SSRF 并规范拼接路径
+    let ok_url = build_self_hosted_bot_webhook_url("https://panel.example.com/", "bot_abc-123")
+        .expect("valid https webhook");
+    assert_eq!(
+        ok_url,
+        "https://panel.example.com/api/webhooks/telegram-bot/bot_abc-123"
+    );
+    assert!(build_self_hosted_bot_webhook_url("http://panel.example.com", "bot_1").is_err());
+    assert!(build_self_hosted_bot_webhook_url("https://127.0.0.1", "bot_1").is_err());
+    assert!(build_self_hosted_bot_webhook_url("https://169.254.169.254", "bot_1").is_err());
+    assert!(build_self_hosted_bot_webhook_url("https://panel.example.com", "../evil").is_err());
+
+    // 2. generate_bot_webhook_secret 生成 48 位高熵且符合 Telegram 字符集的随机密钥
+    let s1 = generate_bot_webhook_secret();
+    let s2 = generate_bot_webhook_secret();
+    assert_eq!(s1.len(), 48);
+    assert_eq!(s2.len(), 48);
+    assert_ne!(s1, s2);
+    assert!(s1.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+
+    // 3. approve_join_request / decline_join_request 严格校验负数群 ID + 正数用户 ID
+    assert_eq!(
+        validate_bot_chat_action_params_ext(-100123456, "approve_join_request", None, None, false, Some(9988)).unwrap(),
+        "approve_join_request"
+    );
+    assert_eq!(
+        validate_bot_chat_action_params_ext(-100123456, "DECLINE_JOIN_REQUEST", None, None, false, Some(9988)).unwrap(),
+        "decline_join_request"
+    );
+    assert!(validate_bot_chat_action_params_ext(12345, "approve_join_request", None, None, false, Some(9988)).is_err());
+    assert!(validate_bot_chat_action_params_ext(-100123456, "approve_join_request", None, None, false, None).is_err());
+
+    // 4. BotActivityEvent 携带 group_chat_id 供前端人工审批按钮直接消费
+    let ev = BotActivityEvent {
+        id: "jr_1".into(),
+        bot_id: "b1".into(),
+        direction: "in".into(),
+        kind: "join_request".into(),
+        chat_id: 9988,
+        group_chat_id: -100123456,
+        sender_user_id: 9988,
+        ..Default::default()
+    };
+    let ev_val = serde_json::to_value(&ev).unwrap();
+    assert_eq!(ev_val["group_chat_id"], -100123456);
+
+    // 5. OpenAPI 同步收录 /bots/batch-webhook 与人工审批动作
+    let spec = build_openapi_spec();
+    assert!(spec["paths"]["/bots/batch-webhook"]["post"]["summary"].is_string());
+    let chat_act_sum = spec["paths"]["/bots/{id}/chat-action"]["post"]["summary"]
+        .as_str()
+        .unwrap_or("");
+    assert!(chat_act_sum.contains("approve_join_request") && chat_act_sum.contains("decline_join_request"));
+}
+
+#[test]
+fn test_round363_account_stars_balance_and_paid_dm_privacy_wave90() {
+    use crate::api::accounts::security_groups::UpdateAccountPrivacyReq;
+    use crate::telegram::account_ops::{
+        extract_stars_status_summary, validate_noncontact_paid_stars,
+    };
+    use grammers_tl_types as tl;
+
+    // 1. validate_noncontact_paid_stars 精确校验 0（免费）/ 1..=10000 边界
+    assert_eq!(validate_noncontact_paid_stars(0).unwrap(), None);
+    assert_eq!(validate_noncontact_paid_stars(1).unwrap(), Some(1));
+    assert_eq!(validate_noncontact_paid_stars(500).unwrap(), Some(500));
+    assert_eq!(validate_noncontact_paid_stars(10_000).unwrap(), Some(10_000));
+    assert!(validate_noncontact_paid_stars(-1).is_err());
+    assert!(validate_noncontact_paid_stars(10_001).is_err());
+
+    // 2. extract_stars_status_summary 提取余额与有效订阅数（过滤已取消订阅）
+    let st = tl::enums::payments::StarsStatus::Status(tl::types::payments::StarsStatus {
+        balance: tl::enums::StarsAmount::Amount(tl::types::StarsAmount {
+            amount: 1280,
+            nanos: 0,
+        }),
+        subscriptions: Some(vec![
+            tl::enums::StarsSubscription::Subscription(tl::types::StarsSubscription {
+                canceled: false,
+                can_refulfill: false,
+                missing_balance: false,
+                bot_canceled: false,
+                id: "s1".into(),
+                peer: tl::enums::Peer::Channel(tl::types::PeerChannel { channel_id: 100 }),
+                until_date: 1900000000,
+                pricing: tl::enums::StarsSubscriptionPricing::Pricing(
+                    tl::types::StarsSubscriptionPricing {
+                        period: 2592000,
+                        amount: 50,
+                    },
+                ),
+                chat_invite_hash: None,
+                title: Some("VIP".into()),
+                photo: None,
+                invoice_slug: None,
+            }),
+            tl::enums::StarsSubscription::Subscription(tl::types::StarsSubscription {
+                canceled: true,
+                can_refulfill: false,
+                missing_balance: false,
+                bot_canceled: false,
+                id: "s2".into(),
+                peer: tl::enums::Peer::Channel(tl::types::PeerChannel { channel_id: 200 }),
+                until_date: 1800000000,
+                pricing: tl::enums::StarsSubscriptionPricing::Pricing(
+                    tl::types::StarsSubscriptionPricing {
+                        period: 2592000,
+                        amount: 100,
+                    },
+                ),
+                chat_invite_hash: None,
+                title: Some("Expired".into()),
+                photo: None,
+                invoice_slug: None,
+            }),
+        ]),
+        subscriptions_next_offset: None,
+        subscriptions_missing_balance: None,
+        history: None,
+        next_offset: None,
+        chats: vec![],
+        users: vec![],
+    });
+    let (bal, active_subs) = extract_stars_status_summary(&st);
+    assert_eq!(bal, 1280);
+    assert_eq!(active_subs, 1);
+
+    // 3. UpdateAccountPrivacyReq 兼容反序列化 noncontact_peers_paid_stars
+    let req: UpdateAccountPrivacyReq = serde_json::from_value(serde_json::json!({
+        "noncontact_peers_paid_stars": 50
+    }))
+    .unwrap();
+    assert_eq!(req.noncontact_peers_paid_stars, Some(50));
+}
+
+#[test]
+fn test_round364_group_boosts_telemetry_and_bot_token_rotation_guard_wave91() {
+    use crate::telegram::bot_ops::validate_bot_token_rotation_identity;
+    use crate::telegram::group_ops::{GroupFullTelemetry, apply_boosts_status_to_telemetry};
+    use grammers_tl_types as tl;
+
+    // 1. apply_boosts_status_to_telemetry 精准提取助力等级、进度、Premium 观众占比与官方助力直链
+    let mut tel = GroupFullTelemetry::default();
+    let bs = tl::enums::premium::BoostsStatus::Status(tl::types::premium::BoostsStatus {
+        my_boost: false,
+        level: 4,
+        current_level_boosts: 12,
+        boosts: 15,
+        gift_boosts: Some(3),
+        next_level_boosts: Some(20),
+        premium_audience: Some(tl::enums::StatsPercentValue::Value(
+            tl::types::StatsPercentValue {
+                part: 37.0,
+                total: 200.0,
+            },
+        )),
+        boost_url: " https://t.me/boost/my_vip_channel ".into(),
+        prepaid_giveaways: None,
+        my_boost_slots: None,
+    });
+    apply_boosts_status_to_telemetry(&mut tel, &bs);
+    assert_eq!(tel.boost_level, Some(4));
+    assert_eq!(tel.boosts_total, Some(15));
+    assert_eq!(tel.next_level_boosts, Some(20));
+    assert_eq!(tel.premium_audience_pct, Some(18.5));
+    assert_eq!(tel.boost_url.as_deref(), Some("https://t.me/boost/my_vip_channel"));
+
+    // 零分母或空链接安全跳过不产生 NaN
+    let mut tel_zero = GroupFullTelemetry::default();
+    let bs_zero = tl::enums::premium::BoostsStatus::Status(tl::types::premium::BoostsStatus {
+        my_boost: false,
+        level: 0,
+        current_level_boosts: 0,
+        boosts: 0,
+        gift_boosts: None,
+        next_level_boosts: Some(4),
+        premium_audience: Some(tl::enums::StatsPercentValue::Value(
+            tl::types::StatsPercentValue {
+                part: 0.0,
+                total: 0.0,
+            },
+        )),
+        boost_url: "   ".into(),
+        prepaid_giveaways: None,
+        my_boost_slots: None,
+    });
+    apply_boosts_status_to_telemetry(&mut tel_zero, &bs_zero);
+    assert_eq!(tel_zero.boost_level, Some(0));
+    assert_eq!(tel_zero.premium_audience_pct, None);
+    assert_eq!(tel_zero.boost_url, None);
+
+    // 2. validate_bot_token_rotation_identity 放行同 Bot / 历史未同步 ID，严格阻断跨 Bot 误贴
+    assert!(validate_bot_token_rotation_identity(123456, 123456, "sales_bot", "sales_bot").is_ok());
+    assert!(validate_bot_token_rotation_identity(0, 123456, "", "sales_bot").is_ok());
+    let mismatch = validate_bot_token_rotation_identity(123456, 999888, "sales_bot", "other_bot")
+        .unwrap_err()
+        .to_string();
+    assert!(mismatch.contains("sales_bot") && mismatch.contains("other_bot"));
+}
+
+#[test]
+fn test_round365_matrix_bot_broadcast_dedup_and_failover_wave92() {
+    use crate::api::bots::MatrixBotBroadcastReq;
+    use crate::scheduler::BotBroadcastSchedulePayload;
+    use crate::telegram::bot_ops::should_skip_matrix_broadcast_duplicate;
+    use std::collections::HashSet;
+
+    // 1. 跨 Bot 全局去重仅在 dedup_across_bots == true 且该 chat_id 已被前置 Bot 成功送达时跳过
+    let mut delivered = HashSet::new();
+    assert!(!should_skip_matrix_broadcast_duplicate(true, &delivered, 10001));
+    // 假设 Bot A 向 10001 发送失败（如 403 拉黑），不写入 delivered -> Bot B 不跳过（自动补发！）
+    assert!(!should_skip_matrix_broadcast_duplicate(true, &delivered, 10001));
+    // Bot B 成功送达 10001 后写入 delivered -> Bot C 自动跳过防重复轰炸
+    delivered.insert(10001);
+    assert!(should_skip_matrix_broadcast_duplicate(true, &delivered, 10001));
+    // 未开启去重时永不跳过
+    assert!(!should_skip_matrix_broadcast_duplicate(false, &delivered, 10001));
+    // 无效 chat_id 0 不误判
+    delivered.insert(0);
+    assert!(!should_skip_matrix_broadcast_duplicate(true, &delivered, 0));
+
+    // 2. MatrixBotBroadcastReq & BotBroadcastSchedulePayload 向后兼容反序列化 dedup_across_bots
+    let legacy_req: MatrixBotBroadcastReq = serde_json::from_value(serde_json::json!({
+        "bot_ids": ["b1", "b2"],
+        "text": "hello"
+    }))
+    .unwrap();
+    assert!(!legacy_req.dedup_across_bots);
+
+    let dedup_req: MatrixBotBroadcastReq = serde_json::from_value(serde_json::json!({
+        "bot_ids": ["b1", "b2"],
+        "text": "hello",
+        "dedup_across_bots": true
+    }))
+    .unwrap();
+    assert!(dedup_req.dedup_across_bots);
+
+    let sched_pl: BotBroadcastSchedulePayload = serde_json::from_value(serde_json::json!({
+        "bot_ids": ["b1", "b2"],
+        "text": "daily promo",
+        "dedup_across_bots": true
+    }))
+    .unwrap();
+    assert!(sched_pl.dedup_across_bots);
+}
+
+#[test]
+fn test_round366_bot_rule_quote_trigger_and_auto_delete_wave93() {
+    use crate::models::BotAutoReplyRule;
+    use crate::storage::Storage;
+    use crate::telegram::bot_ops::{
+        resolve_rule_reply_to_message_id, validate_bot_auto_replies,
+    };
+
+    // 1. resolve_rule_reply_to_message_id 仅在开启且非回调且消息 ID > 0 时返回引用 ID
+    assert_eq!(resolve_rule_reply_to_message_id(true, false, 4567), Some(4567));
+    assert_eq!(resolve_rule_reply_to_message_id(true, true, 4567), None);
+    assert_eq!(resolve_rule_reply_to_message_id(false, false, 4567), None);
+    assert_eq!(resolve_rule_reply_to_message_id(true, false, 0), None);
+    assert_eq!(resolve_rule_reply_to_message_id(true, false, -9), None);
+
+    // 2. validate_bot_auto_replies 保留 reply_to_trigger 并将 auto_delete_after_mins 钳位至 0..=60
+    let validated = validate_bot_auto_replies(&[BotAutoReplyRule {
+        id: "r_grp".into(),
+        match_type: "contains".into(),
+        pattern: "价格".into(),
+        reply_text: "详见官网价目表".into(),
+        parse_mode: "html".into(),
+        reply_to_trigger: true,
+        auto_delete_after_mins: 999,
+        enabled: true,
+        ..Default::default()
+    }])
+    .unwrap();
+    assert!(validated[0].reply_to_trigger);
+    assert_eq!(validated[0].auto_delete_after_mins, 60);
+
+    // 3. 向后兼容反序列化（历史规则默认不引用、不自毁）+ 备份恢复清洗钳位
+    let legacy: BotAutoReplyRule = serde_json::from_value(serde_json::json!({
+        "id": "r_old",
+        "match_type": "exact",
+        "pattern": "hi",
+        "reply_text": "hello"
+    }))
+    .unwrap();
+    assert!(!legacy.reply_to_trigger);
+    assert_eq!(legacy.auto_delete_after_mins, 0);
+
+    let restored_bot = crate::models::ManagedBotRecord {
+        id: "b_r93".into(),
+        token: "123456:AAWave93TestBotToken0123456789012345".into(),
+        auto_replies: vec![BotAutoReplyRule {
+            id: "r_bak".into(),
+            match_type: "contains".into(),
+            pattern: "帮助".into(),
+            reply_text: "请看置顶".into(),
+            reply_to_trigger: true,
+            auto_delete_after_mins: 180,
+            enabled: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let clean_bot = Storage::sanitize_restored_managed_bot(restored_bot).unwrap();
+    assert!(clean_bot.auto_replies[0].reply_to_trigger);
+    assert_eq!(clean_bot.auto_replies[0].auto_delete_after_mins, 60);
+}
+
+#[test]
+fn test_round367_bot_photo_document_protect_spoiler_and_autodelete_wave94() {
+    use crate::api::bots::{BotBroadcastReq, BotSendMessageReq};
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::telegram::bot_ops::{
+        apply_bot_photo_spoiler, build_multipart_send_photo_body_ext,
+    };
+
+    // 1. build_multipart_send_photo_body_ext 正确写入 protect_content 与 has_spoiler 字段
+    let body_on = build_multipart_send_photo_body_ext(
+        "BOUNDARY123",
+        "-100123456#9",
+        "秘密海报",
+        "html",
+        &[],
+        true,
+        true,
+        true,
+        "poster.jpg",
+        "image/jpeg",
+        b"\xff\xd8\xff\xe0",
+    );
+    let body_on_s = String::from_utf8_lossy(&body_on);
+    assert!(body_on_s.contains("name=\"protect_content\"\r\n\r\ntrue"));
+    assert!(body_on_s.contains("name=\"has_spoiler\"\r\n\r\ntrue"));
+    assert!(body_on_s.contains("name=\"message_thread_id\"\r\n\r\n9"));
+
+    let body_off = build_multipart_send_photo_body_ext(
+        "BOUNDARY123",
+        "12345",
+        "普通图",
+        "plain",
+        &[],
+        false,
+        false,
+        false,
+        "pic.png",
+        "image/png",
+        b"\x89PNG",
+    );
+    let body_off_s = String::from_utf8_lossy(&body_off);
+    assert!(!body_off_s.contains("name=\"protect_content\""));
+    assert!(!body_off_s.contains("name=\"has_spoiler\""));
+
+    // 2. apply_bot_photo_spoiler 仅在有图片且开启剧透时写入 has_spoiler
+    let mut b_photo = serde_json::json!({ "chat_id": 1, "photo": "https://img.example.com/a.jpg" });
+    apply_bot_photo_spoiler(&mut b_photo, true, true);
+    assert_eq!(b_photo["has_spoiler"], true);
+
+    let mut b_text = serde_json::json!({ "chat_id": 1, "text": "only text" });
+    apply_bot_photo_spoiler(&mut b_text, false, true);
+    assert!(b_text.get("has_spoiler").is_none());
+
+    // 3. BotSendMessageReq & BotBroadcastReq 向后兼容反序列化 has_spoiler
+    let legacy_send: BotSendMessageReq = serde_json::from_value(serde_json::json!({
+        "chat_id": "123",
+        "text": "hi"
+    }))
+    .unwrap();
+    assert!(!legacy_send.has_spoiler);
+    let spoiler_bc: BotBroadcastReq = serde_json::from_value(serde_json::json!({
+        "text": "promo",
+        "photo_url": "https://example.com/p.jpg",
+        "has_spoiler": true
+    }))
+    .unwrap();
+    assert!(spoiler_bc.has_spoiler);
+
+    // 4. OpenAPI 同步体现 send-photo 与 send-document 的防转发/置顶/剧透/自毁能力
+    let spec = build_openapi_spec();
+    let photo_sum = spec["paths"]["/bots/{id}/send-photo"]["post"]["summary"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        photo_sum.contains("protect_content")
+            && photo_sum.contains("has_spoiler")
+            && photo_sum.contains("auto_delete_after_mins")
+    );
+    let doc_sum = spec["paths"]["/bots/{id}/send-document"]["post"]["summary"]
+        .as_str()
+        .unwrap_or("");
+    assert!(doc_sum.contains("auto_delete_after_mins"));
+}
+
+#[test]
+fn test_round368_bot_groups_batch_audit_wave95() {
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::models::BotSubscriberRecord;
+    use crate::telegram::bot_ops::{
+        BotChatRightsSnapshot, classify_bot_group_audit_status,
+        select_bot_group_subscribers_for_audit,
+    };
+
+    // 1. select_bot_group_subscribers_for_audit 仅选活跃负数群/频道并严格遵守上限
+    let subs = vec![
+        BotSubscriberRecord {
+            bot_id: "b1".into(),
+            chat_id: 1001,
+            chat_type: "private".into(),
+            ..Default::default()
+        },
+        BotSubscriberRecord {
+            bot_id: "b1".into(),
+            chat_id: -1001,
+            chat_type: "supergroup".into(),
+            blocked: true,
+            ..Default::default()
+        },
+        BotSubscriberRecord {
+            bot_id: "b1".into(),
+            chat_id: -1002,
+            chat_type: "supergroup".into(),
+            blocked: false,
+            ..Default::default()
+        },
+        BotSubscriberRecord {
+            bot_id: "b1".into(),
+            chat_id: -1003,
+            chat_type: "channel".into(),
+            blocked: false,
+            ..Default::default()
+        },
+        BotSubscriberRecord {
+            bot_id: "b1".into(),
+            chat_id: -1004,
+            chat_type: "group".into(),
+            blocked: false,
+            ..Default::default()
+        },
+    ];
+    let picked = select_bot_group_subscribers_for_audit(subs, 2);
+    assert_eq!(picked.len(), 2);
+    assert_eq!(picked[0].chat_id, -1002);
+    assert_eq!(picked[1].chat_id, -1003);
+
+    // 2. classify_bot_group_audit_status 精准识别 403 / left / kicked / 管理员 / 普通成员 / 探测失败
+    assert_eq!(classify_bot_group_audit_status(None, Some(403)), ("已移出/无权限", true));
+    let kicked = BotChatRightsSnapshot {
+        status: "kicked".into(),
+        ..Default::default()
+    };
+    assert_eq!(classify_bot_group_audit_status(Some(&kicked), None), ("已移出/退群", true));
+    let admin = BotChatRightsSnapshot {
+        status: "administrator".into(),
+        is_admin: true,
+        can_delete_messages: true,
+        ..Default::default()
+    };
+    assert_eq!(classify_bot_group_audit_status(Some(&admin), None), ("管理员正常", false));
+    let member = BotChatRightsSnapshot {
+        status: "member".into(),
+        is_admin: false,
+        ..Default::default()
+    };
+    assert_eq!(classify_bot_group_audit_status(Some(&member), None), ("普通成员(非管理)", false));
+    assert_eq!(classify_bot_group_audit_status(None, Some(502)), ("探测失败", false));
+
+    // 3. OpenAPI 同步收录 /bots/{id}/groups/audit
+    let spec = build_openapi_spec();
+    let audit_sum = spec["paths"]["/bots/{id}/groups/audit"]["post"]["summary"]
+        .as_str()
+        .unwrap_or("");
+    assert!(audit_sum.contains("getChatMemberCount") && audit_sum.contains("getChatMember"));
+}
+
+#[test]
+fn test_round369_relay_bot_pin_autodelete_and_message_id_wave96() {
+    use crate::api::growth::{CreateRelayReq, SaveRelayPresetReq};
+    use crate::models::RelayPreset;
+    use crate::tasks::workers::ChannelRelayTaskConfig;
+
+    // 1. ChannelRelayTaskConfig / RelayPreset / 请求结构向后兼容默认反序列化
+    let legacy_cfg: ChannelRelayTaskConfig = serde_json::from_value(serde_json::json!({
+        "sources": [],
+        "targets": []
+    }))
+    .unwrap();
+    assert!(!legacy_cfg.publish_bot_pin_after_send);
+    assert_eq!(legacy_cfg.publish_bot_auto_delete_after_mins, 0);
+
+    let enhanced_cfg: ChannelRelayTaskConfig = serde_json::from_value(serde_json::json!({
+        "sources": [],
+        "targets": [],
+        "publish_bot_id": "b1",
+        "publish_bot_pin_after_send": true,
+        "publish_bot_auto_delete_after_mins": 60
+    }))
+    .unwrap();
+    assert!(enhanced_cfg.publish_bot_pin_after_send);
+    assert_eq!(enhanced_cfg.publish_bot_auto_delete_after_mins, 60);
+
+    let preset: RelayPreset = serde_json::from_value(serde_json::json!({
+        "id": "rp_96",
+        "name": "限时快讯搬运",
+        "publish_bot_pin_after_send": true,
+        "publish_bot_auto_delete_after_mins": 30,
+        "created_at": "2026-12-25 00:00:00",
+        "updated_at": "2026-12-25 00:00:00"
+    }))
+    .unwrap();
+    assert!(preset.publish_bot_pin_after_send);
+    assert_eq!(preset.publish_bot_auto_delete_after_mins, 30);
+
+    let save_req: SaveRelayPresetReq = serde_json::from_value(serde_json::json!({
+        "name": "P96",
+        "publish_bot_pin_after_send": true,
+        "publish_bot_auto_delete_after_mins": 120
+    }))
+    .unwrap();
+    assert!(save_req.publish_bot_pin_after_send);
+    assert_eq!(save_req.publish_bot_auto_delete_after_mins, 120);
+
+    let create_req: CreateRelayReq = serde_json::from_value(serde_json::json!({
+        "sources": [],
+        "targets": [],
+        "publish_bot_pin_after_send": true,
+        "publish_bot_auto_delete_after_mins": 45
+    }))
+    .unwrap();
+    assert!(create_req.publish_bot_pin_after_send);
+    assert_eq!(create_req.publish_bot_auto_delete_after_mins, 45);
+}
+
+#[test]
+fn test_round370_group_stars_subscription_invite_and_bot_log_preset_wave97() {
+    use crate::api::groups::{validate_group_invite_subscription_stars, ExportGroupInviteReq};
+    use crate::api::system::logs_backup::{validate_log_filter, LogsQuery};
+    use crate::models::LogEntry;
+    use crate::storage::LogFilter;
+    use crate::telegram::group_ops::extract_exported_invites_from_tl;
+    use grammers_tl_types as tl;
+
+    // 1) Stars 包月订阅邀请定价校验（0/None -> 免费；1~10000 -> 30 天 2592000s；审批/人数上限互斥；越界拒绝）
+    assert!(validate_group_invite_subscription_stars(None, false, None)
+        .unwrap()
+        .is_none());
+    assert!(validate_group_invite_subscription_stars(Some(0), true, Some(10))
+        .unwrap()
+        .is_none());
+    match validate_group_invite_subscription_stars(Some(250), false, None)
+        .unwrap()
+        .unwrap()
+    {
+        tl::enums::StarsSubscriptionPricing::Pricing(p) => {
+            assert_eq!(p.period, 2_592_000);
+            assert_eq!(p.amount, 250);
+        }
+    }
+    assert!(validate_group_invite_subscription_stars(Some(-1), false, None).is_err());
+    assert!(validate_group_invite_subscription_stars(Some(10_001), false, None).is_err());
+    assert!(validate_group_invite_subscription_stars(Some(100), true, None).is_err());
+    assert!(validate_group_invite_subscription_stars(Some(100), false, Some(50)).is_err());
+
+    let req: ExportGroupInviteReq = serde_json::from_value(serde_json::json!({
+        "title": "VIP 包月",
+        "subscription_stars": 500
+    }))
+    .unwrap();
+    assert_eq!(req.subscription_stars, Some(500));
+
+    // 2) TL 解析 `ChatInviteExported.subscription_pricing`
+    let tl_resp = tl::enums::messages::ExportedChatInvites::Invites(
+        tl::types::messages::ExportedChatInvites {
+            count: 2,
+            invites: vec![
+                tl::enums::ExportedChatInvite::ChatInviteExported(tl::types::ChatInviteExported {
+                    revoked: false,
+                    permanent: false,
+                    request_needed: false,
+                    link: "https://t.me/+paid_sub".to_string(),
+                    admin_id: 1001,
+                    date: 1_700_000_000,
+                    start_date: None,
+                    expire_date: None,
+                    usage_limit: None,
+                    usage: Some(12),
+                    requested: None,
+                    subscription_expired: None,
+                    title: Some("VIP 频道包月".to_string()),
+                    subscription_pricing: Some(tl::enums::StarsSubscriptionPricing::Pricing(
+                        tl::types::StarsSubscriptionPricing {
+                            period: 2_592_000,
+                            amount: 500,
+                        },
+                    )),
+                }),
+                tl::enums::ExportedChatInvite::ChatInviteExported(tl::types::ChatInviteExported {
+                    revoked: false,
+                    permanent: true,
+                    request_needed: false,
+                    link: "https://t.me/+free_main".to_string(),
+                    admin_id: 1001,
+                    date: 1_700_000_000,
+                    start_date: None,
+                    expire_date: None,
+                    usage_limit: None,
+                    usage: Some(50),
+                    requested: None,
+                    subscription_expired: None,
+                    title: None,
+                    subscription_pricing: None,
+                }),
+            ],
+            users: vec![],
+        },
+    );
+    let parsed = extract_exported_invites_from_tl(tl_resp);
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].subscription_stars, Some(500));
+    assert_eq!(parsed[0].subscription_period, Some(2_592_000));
+    assert_eq!(parsed[1].subscription_stars, None);
+    assert_eq!(parsed[1].subscription_period, None);
+
+    // 3) 审计日志 `preset=bot`（服务端过滤器校验 + 匹配 Bot/Webhook 操作，并纳入管理审计关键词）
+    let q = LogsQuery {
+        limit: Some(100),
+        phone: None,
+        state: None,
+        operator: None,
+        preset: Some("BOT".to_string()),
+        date_from: None,
+        date_to: None,
+        q: None,
+    };
+    let filter = validate_log_filter(&q).unwrap();
+    assert_eq!(filter.preset.as_deref(), Some("bot"));
+
+    let bot_log = LogEntry {
+        id: "l1".to_string(),
+        time: "2026-12-25 15:00:00".to_string(),
+        phone: "-".to_string(),
+        op: "定时 Bot 广播".to_string(),
+        state: "成功".to_string(),
+        note: "3 Bot".to_string(),
+        operator: String::new(),
+    };
+    let webhook_log = LogEntry {
+        id: "l2".to_string(),
+        time: "2026-12-25 15:01:00".to_string(),
+        phone: "-".to_string(),
+        op: "设置 Bot Webhook".to_string(),
+        state: "成功".to_string(),
+        note: "https://example.com".to_string(),
+        operator: "admin".to_string(),
+    };
+    let normal_log = LogEntry {
+        id: "l3".to_string(),
+        time: "2026-12-25 15:02:00".to_string(),
+        phone: "+15550001".to_string(),
+        op: "账号养号".to_string(),
+        state: "成功".to_string(),
+        note: "ok".to_string(),
+        operator: String::new(),
+    };
+    assert!(filter.matches(&bot_log));
+    assert!(filter.matches(&webhook_log));
+    assert!(!filter.matches(&normal_log));
+
+    let audit_filter = LogFilter {
+        preset: Some("audit".to_string()),
+        ..Default::default()
+    };
+    assert!(audit_filter.matches(&bot_log));
+    assert!(!audit_filter.matches(&normal_log));
+}
+
+#[test]
+fn test_round371_bot_media_caption_edit_fallback_and_album_spoiler_wave98() {
+    use crate::api::bots::BotSendMediaGroupReq;
+    use crate::models::BotInlineButton;
+    use crate::telegram::bot_ops::{
+        build_bot_edit_caption_payload, build_multipart_send_media_group_body,
+        is_bot_edit_text_media_fallback_error, BotAlbumPhotoPart,
+    };
+
+    // 1) editMessageText 针对媒体消息报错自动判定回退 editMessageCaption
+    assert!(is_bot_edit_text_media_fallback_error(
+        "Bad Request: there is no text in the message to edit"
+    ));
+    assert!(is_bot_edit_text_media_fallback_error(
+        "Bad Request: MESSAGE HAS NO TEXT"
+    ));
+    assert!(!is_bot_edit_text_media_fallback_error(
+        "Bad Request: message to edit not found"
+    ));
+    assert!(!is_bot_edit_text_media_fallback_error(
+        "Bad Request: message is not modified"
+    ));
+
+    let buttons = vec![vec![BotInlineButton {
+        text: "查看详情".to_string(),
+        url: "https://example.com".to_string(),
+        callback_data: String::new(),
+    }]];
+    let cap_payload = build_bot_edit_caption_payload(
+        serde_json::json!(-1001234567890_i64),
+        777,
+        "  <b>最新图文配文</b>  ",
+        "html",
+        Some(&buttons),
+    );
+    assert_eq!(cap_payload["chat_id"], -1001234567890_i64);
+    assert_eq!(cap_payload["message_id"], 777);
+    assert_eq!(cap_payload["caption"], "<b>最新图文配文</b>");
+    assert_eq!(cap_payload["parse_mode"], "HTML");
+    assert!(cap_payload.get("disable_web_page_preview").is_none());
+    assert!(cap_payload.get("reply_markup").is_some());
+
+    // 2) 多图相册 has_spoiler 剧透模糊遮罩透传（JSON 请求 + multipart 本地直传）
+    let req: BotSendMediaGroupReq = serde_json::from_value(serde_json::json!({
+        "photo_urls": ["https://example.com/1.jpg", "https://example.com/2.jpg"],
+        "has_spoiler": true
+    }))
+    .unwrap();
+    assert!(req.has_spoiler);
+
+    let parts = vec![
+        BotAlbumPhotoPart {
+            filename: "a.jpg",
+            content_type: "image/jpeg",
+            bytes: b"IMG_A",
+        },
+        BotAlbumPhotoPart {
+            filename: "b.jpg",
+            content_type: "image/jpeg",
+            bytes: b"IMG_B",
+        },
+    ];
+    let body_spoiler = build_multipart_send_media_group_body(
+        "B98",
+        "-100555",
+        &parts,
+        "剧透相册",
+        "html",
+        false,
+        false,
+        true,
+    );
+    let body_str = String::from_utf8_lossy(&body_spoiler);
+    assert_eq!(body_str.matches("\"has_spoiler\":true").count(), 2);
+
+    let body_plain = build_multipart_send_media_group_body(
+        "B98",
+        "-100555",
+        &parts,
+        "普通相册",
+        "plain",
+        false,
+        false,
+        false,
+    );
+    assert!(!String::from_utf8_lossy(&body_plain).contains("has_spoiler"));
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+

@@ -59,7 +59,18 @@ export interface JoinedGroupInfo {
   archived: boolean
   is_creator: boolean
   is_broadcast: boolean
+  is_forum?: boolean
   can_post: boolean
+}
+
+export interface ForumTopicInfo {
+  id: number
+  title: string
+  closed: boolean
+  pinned: boolean
+  hidden: boolean
+  icon_color: number
+  unread_count: number
 }
 
 export interface GroupCoverageAccount {
@@ -81,6 +92,7 @@ export interface GroupDirectoryEntry {
   group_type: string
   participants_count: number | null
   is_broadcast: boolean
+  is_forum?: boolean
   can_post_any: boolean
   covered_accounts: GroupCoverageAccount[]
   sent_ok: number
@@ -101,8 +113,18 @@ export interface BroadcastTarget {
   topic_id?: number | null
 }
 
+export interface BroadcastPollConfig {
+  question: string
+  options: string[]
+  public_voters?: boolean
+  multiple_choice?: boolean
+  quiz?: boolean
+  correct_option?: number | null
+  solution?: string
+}
+
 export interface BroadcastContent {
-  kind: 'text' | 'photo' | 'document' | 'forward'
+  kind: 'text' | 'photo' | 'document' | 'forward' | 'poll'
   text: string
   image_path?: string | null
   image_paths?: string[]
@@ -113,6 +135,9 @@ export interface BroadcastContent {
   drop_author?: boolean
   no_webpage?: boolean
   silent?: boolean
+  send_as_album?: boolean
+  spoiler?: boolean
+  poll?: BroadcastPollConfig | null
 }
 
 export type TaskKind =
@@ -268,6 +293,8 @@ export interface ScheduledJob {
     | 'proxy_check'
     | 'lead_followup'
     | 'sync_groups'
+    | 'bot_broadcast'
+    | 'bot_sync'
   schedule_kind: 'once' | 'daily'
   run_at: string
   daily_time: string
@@ -317,11 +344,207 @@ export interface ActiveDeviceInfo {
   date_active: string
 }
 
+export interface WebAuthorizationInfo {
+  hash: string
+  bot_id: number
+  bot_name: string
+  bot_username: string
+  domain: string
+  browser: string
+  platform: string
+  ip: string
+  region: string
+  date_created: string
+  date_active: string
+}
+
 export interface TwoFaStatus {
   has_password: boolean
   has_recovery: boolean
   hint: string
   email_unconfirmed_pattern: string
+  pending_reset_date?: number | null
+  pending_reset_at?: string
+  login_email_pattern?: string
+  has_secure_values?: boolean
+}
+
+export interface BlockedPeerItem {
+  peer_id: number
+  access_hash: string | null
+  peer_kind: 'user' | 'channel' | 'chat' | string
+  name: string
+  username: string
+  phone: string
+  is_bot: boolean
+  blocked_at: string
+  blocked_ts: number
+}
+
+export interface GroupFullTelemetry {
+  about: string
+  participants_count: number | null
+  online_count: number | null
+  admins_count: number | null
+  banned_count: number | null
+  kicked_count: number | null
+  slowmode_seconds: number | null
+  requests_pending: number | null
+  linked_chat_id: number | null
+  antispam: boolean
+  participants_hidden: boolean
+  noforwards: boolean
+  hidden_prehistory: boolean
+  forum?: boolean
+  signatures?: boolean
+  join_to_send?: boolean
+  join_request?: boolean
+  boosts_applied: number | null
+  send_paid_messages_stars: number | null
+  exported_invite_link: string | null
+  boost_level?: number | null
+  boosts_total?: number | null
+  next_level_boosts?: number | null
+  premium_audience_pct?: number | null
+  boost_url?: string | null
+}
+
+export interface GroupStatMetricItem {
+  key: string
+  label: string
+  current: number
+  previous: number
+  delta: number
+  delta_pct: number | null
+}
+
+export interface GroupStatPostItem {
+  msg_id: number
+  views: number
+  forwards: number
+  reactions: number
+}
+
+export interface GroupStatTopPosterItem {
+  user_id: number
+  name: string
+  username: string
+  messages: number
+  avg_chars: number
+}
+
+export interface GroupNativeStats {
+  kind: 'broadcast' | 'megagroup' | string
+  period_start: string
+  period_end: string
+  metrics: GroupStatMetricItem[]
+  enabled_notifications_pct: number | null
+  recent_posts: GroupStatPostItem[]
+  top_posters: GroupStatTopPosterItem[]
+}
+
+export interface SupergroupMemberRow {
+  user_id: number
+  access_hash: string | null
+  name: string
+  username: string
+  phone: string
+  role: 'creator' | 'admin' | 'kicked' | 'banned' | string
+  rank: string
+  until_date: number | null
+  until_label: string
+  is_bot: boolean
+}
+
+export interface JoinRequestItem {
+  user_id: number
+  access_hash: string | null
+  name: string
+  username: string
+  about: string
+  is_premium: boolean
+  is_scam: boolean
+  is_fake: boolean
+  via_chatlist: boolean
+  requested_at: string
+  requested_ts: number
+}
+
+export interface AdminLogEventItem {
+  id: string
+  date: string
+  date_ts: number
+  actor_id: number
+  actor_name: string
+  actor_username: string
+  action_kind: string
+  summary: string
+}
+
+export interface AccountPrivacySnapshot {
+  phone_number: string
+  chat_invite: string
+  last_seen: string
+  forwards: string
+  profile_photo: string
+  archive_and_mute_new_noncontact_peers?: boolean
+  hide_read_marks?: boolean
+  new_noncontact_peers_require_premium?: boolean
+  default_history_ttl_days?: number
+  account_ttl_days?: number
+  sensitive_enabled?: boolean
+  sensitive_can_change?: boolean
+  contact_signup_silent?: boolean
+  noncontact_peers_paid_stars?: number
+}
+
+export interface DialogMediaCounts {
+  photo_video: number
+  document: number
+  url: number
+  voice: number
+  poll: number
+  pinned: number
+}
+
+export interface AccountContactItem {
+  user_id: number
+  access_hash: string | null
+  name: string
+  username: string
+  phone: string
+  is_mutual: boolean
+  is_premium: boolean
+  is_bot: boolean
+  last_seen_label: string
+}
+
+export interface AccountBirthdayInfo {
+  day: number
+  month: number
+  year?: number | null
+}
+
+export interface AccountLiveProfile {
+  user_id: number
+  first_name: string
+  last_name: string
+  username: string
+  phone: string
+  about: string
+  is_premium: boolean
+  is_verified: boolean
+  is_scam: boolean
+  is_fake: boolean
+  read_dates_private: boolean
+  contact_require_premium: boolean
+  ttl_period_days: number | null
+  personal_channel_id: number | null
+  personal_channel_title: string
+  personal_channel_username: string
+  birthday?: AccountBirthdayInfo | null
+  stars_balance?: number | null
+  stars_active_subscriptions?: number | null
 }
 
 export interface StorageUsageStats {
@@ -331,6 +554,26 @@ export interface StorageUsageStats {
   uploads_bytes: number
   db_bytes: number
   total_bytes: number
+}
+
+export interface DiagnosticCheckItem {
+  key: string
+  title: string
+  level: 'ok' | 'warn' | 'error' | string
+  summary: string
+  suggestion: string
+  action_tab: string
+  action_label: string
+}
+
+export interface SystemDiagnosticsReport {
+  score: number
+  overall: 'healthy' | 'degraded' | 'critical' | string
+  ok_count: number
+  warn_count: number
+  error_count: number
+  checked_at: string
+  checks: DiagnosticCheckItem[]
 }
 
 export interface SystemMetricsSnapshot {
@@ -362,6 +605,10 @@ export interface SystemMetricsSnapshot {
   auto_reply_group_hits_total?: number
   warmup_warmed_accounts?: number
   warmup_runs_total?: number
+  bots_total?: number
+  bots_online?: number
+  bots_polling?: number
+  bot_subscribers_total?: number
   webhook_recent_ok: number
   webhook_recent_failed: number
 }
@@ -442,6 +689,7 @@ export interface BackupRestoreReport {
   relay_presets?: number
   group_annotations?: number
   pending_auto_deletes?: number
+  managed_bots?: number
 }
 
 export interface DbCompactReport {
@@ -477,6 +725,40 @@ export interface BackupInspectReport {
   dialog_notes: number
   proxy_pool: number
   pending_auto_deletes: number
+  managed_bots?: number
+}
+
+export interface DialogFolderInfo {
+  id: number
+  title: string
+  emoticon: string
+  is_chatlist: boolean
+  contacts: boolean
+  non_contacts: boolean
+  groups: boolean
+  broadcasts: boolean
+  bots: boolean
+  exclude_muted: boolean
+  exclude_read: boolean
+  exclude_archived: boolean
+  include_peer_ids: number[]
+  exclude_peer_ids: number[]
+  pinned_peer_ids: number[]
+}
+
+export interface GlobalSearchHit {
+  msg_id: number
+  dialog_id: number
+  access_hash: string | null
+  dialog_type: 'private' | 'group' | 'channel' | 'bot'
+  peer_kind: 'user' | 'chat' | 'channel'
+  dialog_title: string
+  dialog_username: string
+  sender_name: string
+  outgoing: boolean
+  text: string
+  date: string
+  date_ts: number
 }
 
 export interface DialogSummary {
@@ -506,6 +788,25 @@ export interface ChatMessageReaction {
   chosen: boolean
 }
 
+export interface MessagePollOption {
+  option_b64: string
+  text: string
+  voters: number
+  chosen: boolean
+  correct: boolean
+}
+
+export interface MessagePollInfo {
+  question: string
+  closed: boolean
+  quiz: boolean
+  multiple_choice: boolean
+  public_voters: boolean
+  total_voters: number
+  solution: string
+  options: MessagePollOption[]
+}
+
 export interface ChatMessageItem {
   id: number
   date_ts: number
@@ -528,6 +829,31 @@ export interface ChatMessageItem {
   views: number | null
   pinned?: boolean
   reactions?: ChatMessageReaction[]
+  poll?: MessagePollInfo | null
+  replies_count?: number
+  has_comments?: boolean
+}
+
+export interface PostCommentItem {
+  id: number
+  date_ts: number
+  date: string
+  outgoing: boolean
+  sender_id: number | null
+  sender_name: string
+  sender_username: string
+  text: string
+  media_label: string
+  reply_to_id: number | null
+}
+
+export interface PostCommentsThread {
+  discussion_dialog_id: number
+  discussion_access_hash: string | null
+  discussion_title: string
+  root_msg_id: number
+  total_count: number
+  comments: PostCommentItem[]
 }
 
 export interface MessagesPage {
@@ -535,6 +861,14 @@ export interface MessagesPage {
   oldest_id: number | null
   newest_id: number | null
   has_more: boolean
+}
+
+export interface ScheduledMessageItem {
+  id: number
+  date_ts: number
+  date: string
+  text: string
+  media_label: string
 }
 
 export type UserRole = 'admin' | 'operator' | 'support'
@@ -577,6 +911,9 @@ export interface AutoReplyRule {
   auto_lead_tag?: string
   auto_lead_status?: '' | 'contacted' | 'replied' | 'converted'
   auto_assign_to?: string
+  scene?: 'all' | 'dm' | 'group'
+  account_tags?: string[]
+  kb_categories?: string[]
   hit_count?: number
   ai_hit_count?: number
   group_hit_count?: number
@@ -595,6 +932,7 @@ export interface LinkPrecheckItem {
   participants_count: number | null
   request_needed: boolean
   is_broadcast: boolean
+  is_forum?: boolean
   note: string
 }
 
@@ -779,6 +1117,7 @@ export interface ApiKeyRecord {
 export interface TextReplacementRule {
   find: string
   replace: string
+  is_regex?: boolean
 }
 
 export interface RelayPreset {
@@ -793,6 +1132,7 @@ export interface RelayPreset {
   exclude_keywords: string[]
   replacements: TextReplacementRule[]
   strip_links: boolean
+  prepend_header?: string
   append_footer: string
   drop_author: boolean
   ai_rewrite: boolean
@@ -805,6 +1145,15 @@ export interface RelayPreset {
   backfill_count?: number
   skip_forwarded?: boolean
   skip_media_only?: boolean
+  require_media?: boolean
+  dedup_window_mins?: number
+  min_text_len?: number
+  publish_bot_id?: string
+  publish_bot_targets?: string[]
+  publish_bot_buttons?: BotInlineButton[][]
+  publish_bot_protect_content?: boolean
+  publish_bot_pin_after_send?: boolean
+  publish_bot_auto_delete_after_mins?: number
   created_at: string
   updated_at: string
 }
@@ -914,6 +1263,13 @@ export interface DashboardData {
     group_hit_count: number
     last_hit_at: string
   }[]
+  bots_summary?: {
+    total: number
+    online: number
+    polling: number
+    webhook_hosted?: number
+    subscribers: number
+  } | null
   warmup_summary?: {
     warmed_accounts: number
     total_accounts: number
@@ -932,4 +1288,438 @@ export interface DashboardData {
   has_local_sqlite?: boolean
   is_default_password: boolean
 }
+
+export interface BotCommandItem {
+  command: string
+  description: string
+}
+
+export interface BotInlineButton {
+  text: string
+  url: string
+  callback_data: string
+}
+
+export type BotAutoReplyMatchType =
+  | 'command'
+  | 'callback'
+  | 'contains'
+  | 'exact'
+  | 'regex'
+  | 'fallback'
+
+export interface BotAutoReplyRule {
+  id: string
+  match_type: BotAutoReplyMatchType
+  pattern: string
+  reply_text: string
+  photo_url?: string
+  auto_tag?: string
+  react_emoji?: string
+  parse_mode: 'html' | 'markdown' | 'plain'
+  inline_buttons: BotInlineButton[][]
+  reply_keyboard?: string[][]
+  chat_scope?: 'all' | 'private' | 'group' | string
+  cooldown_secs?: number
+  reply_to_trigger?: boolean
+  auto_delete_after_mins?: number
+  enabled: boolean
+  hit_count: number
+}
+
+export type BotCommandScope =
+  | 'default'
+  | 'all_private_chats'
+  | 'all_group_chats'
+  | 'all_chat_administrators'
+
+export interface BotInlineArticle {
+  id: string
+  title: string
+  description: string
+  keywords: string
+  message_text: string
+  parse_mode: 'html' | 'markdown' | 'plain'
+  thumb_url: string
+  inline_buttons: BotInlineButton[][]
+  enabled: boolean
+}
+
+export interface BotInlineQueryPreviewItem {
+  id: string
+  title: string
+  description: string
+  rendered_text: string
+  parse_mode: string
+  thumb_url: string
+  inline_buttons: BotInlineButton[][]
+  score: number
+}
+
+export interface ManagedBotView {
+  id: string
+  token_masked: string
+  has_token: boolean
+  bot_user_id: number
+  username: string
+  name: string
+  short_description: string
+  description: string
+  can_join_groups: boolean
+  can_read_all_group_messages: boolean
+  supports_inline_queries: boolean
+  webhook_url: string
+  has_webhook_secret?: boolean
+  webhook_pending_count: number
+  webhook_last_error: string
+  polling_enabled: boolean
+  polling_running: boolean
+  last_update_id: number
+  commands: BotCommandItem[]
+  auto_replies: BotAutoReplyRule[]
+  ai_fallback_enabled: boolean
+  ai_prompt: string
+  kb_categories: string[]
+  auto_approve_join_requests: boolean
+  join_request_welcome_text: string
+  join_request_welcome_photo_url?: string
+  join_request_welcome_buttons: BotInlineButton[][]
+  join_request_auto_crm: boolean
+  group_welcome_enabled: boolean
+  group_welcome_text: string
+  group_welcome_photo_url?: string
+  group_welcome_buttons: BotInlineButton[][]
+  group_welcome_auto_delete_mins?: number
+  group_delete_service_messages?: boolean
+  inline_articles: BotInlineArticle[]
+  group_antispam_enabled: boolean
+  group_antispam_block_links: boolean
+  group_antispam_whitelist_domains?: string[]
+  group_antispam_block_forwards: boolean
+  group_antispam_keywords: string[]
+  group_antispam_action: 'delete' | 'delete_mute_1h' | 'delete_mute_24h' | 'delete_ban' | string
+  group_antispam_warn_text: string
+  group_antispam_warn_auto_delete_mins?: number
+  group_antiflood_max_msgs?: number
+  group_captcha_enabled?: boolean
+  group_captcha_timeout_mins?: number
+  group_captcha_prompt?: string
+  force_sub_enabled: boolean
+  force_sub_chat_id: string
+  force_sub_invite_url: string
+  force_sub_prompt: string
+  stars_fulfillment_text?: string
+  stars_fulfillment_buttons?: BotInlineButton[][]
+  stars_auto_crm?: boolean
+  admin_forward_chat_id?: string
+  admin_forward_mode?: 'off' | 'unmatched' | 'all' | string
+  persistent_keyboard?: string[][]
+  persistent_keyboard_placeholder?: string
+  status: string
+  last_error: string
+  tags: string[]
+  remark: string
+  total_sent: number
+  total_received: number
+  subscriber_count: number
+  active_subscriber_count: number
+  created_at: string
+  updated_at: string
+}
+
+export interface BotSubscriberRecord {
+  bot_id: string
+  chat_id: number
+  chat_type: 'private' | 'group' | 'supergroup' | 'channel' | string
+  title: string
+  username: string
+  last_text: string
+  start_param?: string
+  tags?: string[]
+  note?: string
+  blocked: boolean
+  first_seen_at: string
+  last_seen_at: string
+}
+
+export interface BotCampaignStat {
+  campaign: string
+  total: number
+  active: number
+  blocked: number
+  retention_pct: number
+  last_seen_at: string
+}
+
+export interface BotMenuButtonConfig {
+  kind: 'default' | 'commands' | 'web_app' | string
+  text: string
+  web_app_url: string
+}
+
+export interface BotDefaultAdminRights {
+  for_channels: boolean
+  is_anonymous: boolean
+  can_manage_chat: boolean
+  can_delete_messages: boolean
+  can_manage_video_chats: boolean
+  can_restrict_members: boolean
+  can_promote_members: boolean
+  can_change_info: boolean
+  can_invite_users: boolean
+  can_post_messages: boolean
+  can_edit_messages: boolean
+  can_pin_messages: boolean
+  can_manage_topics: boolean
+}
+
+export interface BotAntispamEvalOutcome {
+  triggered: boolean
+  reason: string
+  action: string
+  action_label: string
+  rendered_warning: string
+}
+
+export interface BotActivityEvent {
+  id: string
+  bot_id: string
+  direction: 'in' | 'out' | string
+  kind: 'message' | 'callback' | 'reply' | 'ai_reply' | 'manual' | 'join_request' | 'inline_query' | 'relay' | 'antispam' | 'force_sub' | 'payment' | string
+  chat_id: number
+  message_id?: number
+  thread_id?: number
+  group_chat_id?: number
+  sender_user_id?: number
+  chat_type: string
+  sender_name: string
+  username: string
+  text: string
+  note: string
+  created_at: string
+}
+
+export interface BotStarTransactionItem {
+  id: string
+  direction: 'in' | 'out' | string
+  amount: number
+  date_ts: number
+  date: string
+  user_id?: number
+  peer_label: string
+  username: string
+  invoice_payload: string
+}
+
+export interface BotStarsLedgerSummary {
+  net_stars: number
+  total_received_stars: number
+  total_outgoing_stars: number
+  transaction_count: number
+  transactions: BotStarTransactionItem[]
+}
+
+export interface BotWebhookProbeResult {
+  url: string
+  reachable: boolean
+  status_code: number
+  latency_ms: number
+  secret_sent: boolean
+  self_hosted_probe: boolean
+  secret_verified: boolean
+  response_preview: string
+  message: string
+}
+
+export interface BotDailyGrowthPoint {
+  date: string
+  new_subscribers: number
+  new_private: number
+  new_groups: number
+}
+
+export interface BotRulePerformanceItem {
+  id: string
+  match_type: string
+  pattern: string
+  auto_tag: string
+  enabled: boolean
+  hit_count: number
+  share_pct: number
+}
+
+export interface BotTagDistributionItem {
+  tag: string
+  total: number
+  active: number
+  share_pct: number
+}
+
+export interface BotMatrixRankItem {
+  bot_id: string
+  name: string
+  username: string
+  status: string
+  mode: 'polling' | 'webhook' | 'idle' | string
+  tags: string[]
+  total_subscribers: number
+  active_subscribers: number
+  blocked_subscribers: number
+  retention_pct: number
+  new_7d: number
+  total_received: number
+  total_sent: number
+  total_rule_hits: number
+  warning: string
+}
+
+export interface BotMatrixAnalyticsReport {
+  total_bots: number
+  active_bots: number
+  total_subscribers: number
+  active_subscribers: number
+  blocked_subscribers: number
+  avg_retention_pct: number
+  new_7d_total: number
+  total_received: number
+  total_sent: number
+  total_rule_hits: number
+  high_churn_bots: number
+  ranking: BotMatrixRankItem[]
+}
+
+export interface BotChatRightsSnapshot {
+  status: string
+  is_admin: boolean
+  can_delete_messages: boolean
+  can_restrict_members: boolean
+  can_pin_messages: boolean
+  can_invite_users: boolean
+  can_post_messages: boolean
+  can_manage_chat: boolean
+}
+
+export interface BotAnalyticsSummary {
+  bot_id: string
+  total_subscribers: number
+  active_subscribers: number
+  blocked_subscribers: number
+  retention_pct: number
+  private_active: number
+  group_active: number
+  channel_active: number
+  tagged_subscribers: number
+  total_received: number
+  total_sent: number
+  total_rule_hits: number
+  daily_growth_14d: BotDailyGrowthPoint[]
+  top_rules: BotRulePerformanceItem[]
+  top_tags: BotTagDistributionItem[]
+  top_campaigns: BotCampaignStat[]
+}
+
+export interface GlobalBotActivityEvent extends BotActivityEvent {
+  bot_name: string
+  bot_username: string
+  bot_label: string
+}
+
+export interface PendingBotAutoDeleteItem {
+  bot_id: string
+  chat_target: string
+  message_id: number
+  delete_at_ts: number
+  delete_at: string
+  remaining_secs: number
+  retry_count: number
+}
+
+export interface MatrixBroadcastBotReport {
+  bot_id: string
+  bot_label: string
+  total: number
+  sent: number
+  failed: number
+  blocked_newly: number
+  dedup_skipped?: number
+  errors: string[]
+}
+
+export interface BotChatAdminItem {
+  user_id: number
+  name: string
+  username: string
+  is_bot: boolean
+  status: 'creator' | 'administrator' | string
+  custom_title: string
+  is_anonymous: boolean
+  can_promote_members: boolean
+  can_delete_messages: boolean
+  can_restrict_members: boolean
+  can_change_info: boolean
+  can_invite_users: boolean
+  can_post_messages: boolean
+  can_pin_messages: boolean
+}
+
+export interface BotChatActionOutcome {
+  action:
+    | 'member_count'
+    | 'create_invite'
+    | 'create_subscription_invite'
+    | 'revoke_invite'
+    | 'delete_photo'
+    | 'create_forum_topic'
+    | 'close_forum_topic'
+    | 'reopen_forum_topic'
+    | 'delete_forum_topic'
+    | 'leave'
+    | 'refresh'
+    | 'check_rights'
+    | string
+  chat_id: number
+  member_count?: number | null
+  invite_link?: string | null
+  subscription_price?: number | null
+  subscription_period?: number | null
+  forum_topic_id?: number | null
+  forum_target?: string | null
+  left?: boolean | null
+  subscriber?: BotSubscriberRecord | null
+  rights?: BotChatRightsSnapshot | null
+  admins?: BotChatAdminItem[] | null
+  message: string
+}
+
+export interface BotRuleTestOutcome {
+  matched: boolean
+  rule_index?: number | null
+  rule_id?: string | null
+  match_type?: string | null
+  pattern?: string | null
+  parse_mode?: string | null
+  photo_url?: string
+  rendered_reply: string
+  inline_buttons: BotInlineButton[][]
+  would_trigger_ai_fallback: boolean
+  note: string
+}
+
+export interface MatrixBotSubscriberHit extends BotSubscriberRecord {
+  bot_name: string
+  bot_username: string
+  bot_label: string
+}
+
+export interface MatrixBotSubscriberSearchResponse {
+  ok: boolean
+  total_matched: number
+  active_matched: number
+  blocked_matched: number
+  unique_chats: number
+  bots_matched: number
+  returned: number
+  items: MatrixBotSubscriberHit[]
+}
+
 

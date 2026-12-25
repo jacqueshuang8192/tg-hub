@@ -13,6 +13,7 @@
 //! - [`history_ops`]：聊天连接复用池、历史消息拉取/搜索/导出、原子缓存流式媒体代理与在线回复
 
 pub mod account_ops;
+pub mod bot_ops;
 pub mod broadcast_ops;
 pub mod client;
 pub mod direct_ops;

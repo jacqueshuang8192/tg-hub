@@ -3,10 +3,11 @@
  * 批量加群视图：支持公开链接、私有邀请码、共享文件夹与主号群组同步，自动暂存草稿至 sessionStorage。
  */
 import { computed, onMounted, ref, watch } from 'vue'
-import { CalendarClock, Copy, FolderSync, RotateCcw, SearchCheck, Sparkles, Trash2, Upload, UserPlus, Users } from 'lucide-vue-next'
+import { CalendarClock, Copy, FolderSync, RotateCcw, Search, SearchCheck, Sparkles, Trash2, Upload, UserPlus, Users, X } from 'lucide-vue-next'
 import {
   accountLabel,
   api,
+  buildStandbyTagOptions,
   canResumeTask,
   canRetryFailedTask,
   isAccountUnavailable,
@@ -51,7 +52,22 @@ const inviteTargetsText = ref(store.inviteGroupDraftTargets || '')
 const inviteInterval = ref(20)
 const inviteIntervalMax = ref<number | string>(40)
 const inviteDailyLimit = ref(15)
+const inviteStandbyTag = ref('')
 const creatingInvite = ref(false)
+
+const inviteStandbyTagOptions = computed(() =>
+  buildStandbyTagOptions(store.accounts, store.role, store.allowedTags, '热备池：不启用'),
+)
+watch(
+  inviteStandbyTagOptions,
+  (opts) => {
+    if (store.accounts.length === 0 && !store.authenticated) return
+    if (inviteStandbyTag.value && !opts.some((o) => o.value === inviteStandbyTag.value)) {
+      inviteStandbyTag.value = ''
+    }
+  },
+  { immediate: true },
+)
 
 if (store.inviteGroupDraftTargets) {
   store.inviteGroupDraftTargets = ''
@@ -230,6 +246,7 @@ async function createInviteTask() {
       interval: baseIv,
       interval_max: maxVal !== null && maxVal > 0 ? Math.floor(maxVal) : null,
       daily_limit_per_account: safeDailyLimit,
+      standby_tag: inviteStandbyTag.value,
     })
     inviteTaskName.value = ''
     toast('批量拉人进群任务已启动', 'success')
@@ -243,6 +260,24 @@ async function createInviteTask() {
 
 const selectedIds = ref<Set<string>>(
   new Set(Array.isArray(initDraft.selectedIds) ? initDraft.selectedIds : []),
+)
+
+function consumePreselectedJoinAccounts() {
+  const handoff = store.preselectedAccounts
+  if (!handoff || handoff.target !== 'join') return
+  store.preselectedAccounts = null
+  const valid = new Set(store.accounts.map((a) => a.id))
+  const picked = handoff.ids.filter((id) => valid.has(id))
+  if (picked.length > 0) {
+    selectedIds.value = new Set(picked)
+    activeTab.value = 'join'
+    toast(`已从账号管理带入 ${picked.length} 个账号`, 'success')
+  }
+}
+consumePreselectedJoinAccounts()
+watch(
+  () => store.preselectedAccounts,
+  () => consumePreselectedJoinAccounts(),
 )
 const taskName = ref<string>(typeof initDraft.taskName === 'string' ? initDraft.taskName : '')
 const linksText = ref<string>(
@@ -318,6 +353,116 @@ const creating = ref(false)
 // 批量链接预检验活状态
 const precheckProbeAccountId = ref('')
 const prechecking = ref(false)
+// Telegram 全网公开群/频道关键词发现
+const showDiscoverPanel = ref(false)
+const discoverQuery = ref('')
+const discoverBusy = ref(false)
+const discoverItems = ref<
+  {
+    id: number
+    title: string
+    username: string
+    link: string
+    entity_type: string
+    participants_count: number | null
+    is_broadcast: boolean
+    is_forum: boolean
+    already_joined: boolean
+    verified: boolean
+  }[]
+>([])
+const discoverChecked = ref<Set<string>>(new Set())
+const discoverSkipChannels = ref(false)
+
+const filteredDiscoverItems = computed(() =>
+  discoverSkipChannels.value
+    ? discoverItems.value.filter((i) => !i.is_broadcast)
+    : discoverItems.value,
+)
+
+async function runDiscoverPublicGroups() {
+  if (discoverBusy.value) return
+  const q = discoverQuery.value.trim()
+  if (q.length < 2) return toast('请输入至少 2 个字的行业或主题关键词', 'info')
+  const probeAcc =
+    healthyAccounts.value.find((a) => selectedIds.value.has(a.id)) || healthyAccounts.value[0]
+  if (!probeAcc) return toast('请先导入或修复至少一个可用健康账号作为探测号', 'error')
+  discoverBusy.value = true
+  try {
+    const res = await api.searchPublicGroups(probeAcc.id, q, 30)
+    discoverItems.value = res.items || []
+    discoverChecked.value = new Set(
+      discoverItems.value.filter((i) => !i.already_joined).map((i) => i.link),
+    )
+    if (discoverItems.value.length === 0) {
+      toast(`未检索到与「${q}」相关的公开群组或频道，请换个英文/行业词重试`, 'info')
+    } else {
+      toast(`已通过 ${res.account_label} 发现 ${discoverItems.value.length} 个公开群/频道`, 'success')
+    }
+  } catch (e: any) {
+    toast(e.message || '全网公开群检索失败', 'error')
+  } finally {
+    discoverBusy.value = false
+  }
+}
+
+async function runDiscoverSimilarChannels() {
+  if (discoverBusy.value) return
+  const probeAcc =
+    healthyAccounts.value.find((a) => selectedIds.value.has(a.id)) || healthyAccounts.value[0]
+  if (!probeAcc) return toast('请先导入或修复至少一个可用健康账号作为探测号', 'error')
+  const seed = discoverQuery.value.trim()
+  discoverBusy.value = true
+  try {
+    const res = await api.getChannelRecommendations(
+      probeAcc.id,
+      seed ? { username: seed } : undefined,
+    )
+    discoverItems.value = res.items || []
+    discoverChecked.value = new Set(
+      discoverItems.value.filter((i) => !i.already_joined).map((i) => i.link),
+    )
+    if (discoverItems.value.length === 0) {
+      toast(
+        seed
+          ? `暂未获取到与「${seed}」相似的推荐频道，请确认其为公开广播频道 @username`
+          : '该探测号暂无个性化推荐频道，可输入任意公开频道 @username 进行相似裂变',
+        'info',
+      )
+    } else {
+      toast(
+        `已通过 Telegram 官方相似图谱发现 ${discoverItems.value.length} 个同类频道`,
+        'success',
+      )
+    }
+  } catch (e: any) {
+    toast(e.message || '获取相似频道推荐失败', 'error')
+  } finally {
+    discoverBusy.value = false
+  }
+}
+
+function toggleDiscoverLink(link: string) {
+  const next = new Set(discoverChecked.value)
+  if (next.has(link)) next.delete(link)
+  else next.add(link)
+  discoverChecked.value = next
+}
+
+function appendDiscoveredLinksToInput() {
+  const picked = filteredDiscoverItems.value
+    .filter((i) => discoverChecked.value.has(i.link))
+    .map((i) => i.link)
+  if (picked.length === 0) return toast('请先勾选至少一个要带入的公开群/频道', 'info')
+  const existing = linksText.value
+    .split('\n')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const merged = Array.from(new Set([...existing, ...picked]))
+  linksText.value = merged.join('\n')
+  markLinksMutated()
+  toast(`已将 ${picked.length} 条公开群/频道链接带入下方待加列表`, 'success')
+}
 const precheckResult = ref<LinkPrecheckResponse | null>(null)
 let linksVersion = 0
 let precheckSeq = 0
@@ -979,6 +1124,16 @@ async function del(id: string) {
               <FolderSync class="h-3.5 w-3.5" />
               从主号同步群组
             </button>
+            <button
+              class="btn btn-sm"
+              :class="showDiscoverPanel ? 'btn-primary' : ''"
+              :disabled="healthyAccounts.length === 0"
+              title="按行业关键词在 Telegram 全网搜索发现公开群组与频道，勾选后一键带入待加列表"
+              @click="showDiscoverPanel = !showDiscoverPanel"
+            >
+              <Search class="h-3.5 w-3.5" />
+              全网发现公开群
+            </button>
             <button class="btn btn-sm" :disabled="organizing" @click="organizeLinks">
               <Sparkles class="h-3.5 w-3.5" />
               {{ organizing ? '整理中…' : '整理去重' }}
@@ -994,6 +1149,88 @@ async function del(id: string) {
             </button>
           </div>
         </div>
+        <!-- Telegram 全网公开群组/频道关键词发现面板 -->
+        <div
+          v-if="showDiscoverPanel"
+          class="space-y-2.5 rounded-[8px] border border-[var(--accent)]/25 bg-[var(--accent-soft)]/40 p-3.5 text-xs"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="font-semibold text-[var(--ink)]">Telegram 全网公开群组 / 频道关键词发现</span>
+            <button type="button" class="btn btn-ghost btn-xs" @click="showDiscoverPanel = false">
+              <X class="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <input
+              v-model="discoverQuery"
+              maxlength="64"
+              class="input min-w-[200px] flex-1 !bg-[var(--surface)] !py-1.5 text-xs"
+              placeholder="输入行业关键词（如：web3、crypto、跨境电商、usdt、amazon）…"
+              @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); runDiscoverPublicGroups() } }"
+            />
+            <label class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--ink-secondary)]">
+              <input v-model="discoverSkipChannels" type="checkbox" />
+              <span>仅看群聊</span>
+            </label>
+            <button
+              type="button"
+              class="btn btn-primary btn-xs"
+              :disabled="discoverBusy || discoverQuery.trim().length < 2"
+              @click="runDiscoverPublicGroups"
+            >
+              <Search class="h-3 w-3" />
+              {{ discoverBusy ? '检索中…' : '全网搜索' }}
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs"
+              :disabled="discoverBusy"
+              title="填入任意公开频道 @username 裂变同类受众频道，或留空拉取探测号个性化推荐频道 (channels.getChannelRecommendations)"
+              @click="runDiscoverSimilarChannels"
+            >
+              相似频道裂变
+            </button>
+          </div>
+          <template v-if="filteredDiscoverItems.length > 0">
+            <div class="max-h-52 space-y-1 overflow-y-auto pr-0.5">
+              <label
+                v-for="item in filteredDiscoverItems"
+                :key="item.link"
+                class="flex cursor-pointer items-center justify-between gap-2 rounded-[5px] border border-[var(--line-subtle)] bg-[var(--surface)] px-2.5 py-1.5 hover:bg-[var(--surface-hover)]"
+              >
+                <div class="flex min-w-0 items-center gap-2">
+                  <input
+                    type="checkbox"
+                    :checked="discoverChecked.has(item.link)"
+                    @change="toggleDiscoverLink(item.link)"
+                  />
+                  <div class="min-w-0">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <span class="truncate font-medium text-[var(--ink)]">{{ item.title }}</span>
+                      <span class="badge badge-gray !py-0 !text-[10px]">{{ item.entity_type }}</span>
+                      <span v-if="item.is_forum" class="badge badge-blue !py-0 !text-[10px]">话题群</span>
+                      <span v-if="item.already_joined" class="badge badge-green !py-0 !text-[10px]">探测号已加</span>
+                    </div>
+                    <div class="mono text-[11px] text-[var(--muted)]">@{{ item.username }}</div>
+                  </div>
+                </div>
+                <span class="shrink-0 tabular-nums text-[11px] text-[var(--muted)]">
+                  {{ item.participants_count != null ? `${item.participants_count.toLocaleString()} 人` : '-' }}
+                </span>
+              </label>
+            </div>
+            <div class="flex items-center justify-between gap-2 pt-0.5">
+              <span class="text-[11px] text-[var(--muted)]">
+                共发现 {{ filteredDiscoverItems.length }} 个 · 已勾选 {{ filteredDiscoverItems.filter((i) => discoverChecked.has(i.link)).length }} 个
+              </span>
+              <button type="button" class="btn btn-primary btn-xs" @click="appendDiscoveredLinksToInput">
+                <UserPlus class="h-3 w-3" />
+                带入下方待加列表
+              </button>
+            </div>
+          </template>
+        </div>
+
         <input v-model="taskName" class="input" placeholder="任务名称（可选，留空自动生成）" />
         <textarea
           v-model="linksText"
@@ -1173,7 +1410,10 @@ async function del(id: string) {
                   {{ precheckStatusText(it.status) }}
                 </span>
               </td>
-              <td class="text-xs text-[var(--ink-secondary)]">{{ it.entity_type }}</td>
+              <td class="text-xs text-[var(--ink-secondary)]">
+                <span>{{ it.entity_type }}</span>
+                <span v-if="it.is_forum" class="badge badge-blue ml-1 !text-[10px]">话题群</span>
+              </td>
               <td class="max-w-[200px] truncate text-xs font-medium text-[var(--ink)]" :title="it.title">
                 {{ it.title || '-' }}
               </td>
@@ -1364,6 +1604,15 @@ async function del(id: string) {
                 <input v-model.number="inviteDailyLimit" type="number" min="0" max="500" class="input tabular-nums !w-16" />
                 人
               </label>
+              <AppSelect
+                v-if="inviteStandbyTagOptions.length > 1"
+                v-model="inviteStandbyTag"
+                :options="inviteStandbyTagOptions"
+                size="xs"
+                fit
+                :menu-min-width="170"
+                title="当拉人操作号触发 PEER_FLOOD / 掉线退役时，自动从指定热备标签池拉起健康号顶替入池"
+              />
             </div>
             <button
               type="button"

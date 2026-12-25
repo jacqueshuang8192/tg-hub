@@ -480,6 +480,244 @@ pub fn clear_pending_auto_deletes(storage: &Storage) -> crate::error::AppResult<
     Ok(removed)
 }
 
+/// 持久化 Bot 定时自毁撤回队列条目（跨容器重启零丢失，支持 1 分钟–24 小时自动调用 `deleteMessage` 清理过期活动帖）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingBotAutoDelete {
+    pub bot_id: String,
+    pub chat_target: String,
+    pub message_id: i64,
+    pub delete_at_ts: i64,
+    #[serde(default)]
+    pub retry_count: u8,
+}
+
+pub(crate) const PENDING_BOT_AUTO_DELETES_META_KEY: &str = "pending_bot_auto_deletes_json";
+
+pub(crate) fn pending_bot_auto_delete_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// 将一条 Bot 发送的待定时自毁消息原子持久化入队（按 `(bot_id, chat_target, message_id)` 去重，队列上限 2000 条）。
+pub fn enqueue_pending_bot_auto_delete(storage: &Storage, entry: PendingBotAutoDelete) {
+    if entry.bot_id.trim().is_empty()
+        || entry.chat_target.trim().is_empty()
+        || entry.message_id <= 0
+    {
+        return;
+    }
+    let _guard = pending_bot_auto_delete_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut list: Vec<PendingBotAutoDelete> = match storage.get_meta_value(PENDING_BOT_AUTO_DELETES_META_KEY) {
+        Ok(Some(raw)) if !raw.trim().is_empty() => serde_json::from_str(&raw).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    if let Some(pos) = list.iter().position(|x| {
+        x.bot_id == entry.bot_id
+            && x.chat_target == entry.chat_target
+            && x.message_id == entry.message_id
+    }) {
+        list[pos] = entry;
+    } else {
+        list.push(entry);
+    }
+    list.sort_by_key(|x| x.delete_at_ts);
+    if list.len() > 2000 {
+        let drop_n = list.len() - 2000;
+        list.drain(0..drop_n);
+    }
+    if let Ok(raw) = serde_json::to_string(&list) {
+        let _ = storage.set_meta_value(PENDING_BOT_AUTO_DELETES_META_KEY, &raw);
+    }
+}
+
+/// 原子弹出已到期的 Bot 待自毁消息（最多 `limit` 条）。
+pub fn pop_due_bot_auto_deletes(
+    storage: &Storage,
+    now_ts: i64,
+    limit: usize,
+) -> Vec<PendingBotAutoDelete> {
+    let _guard = pending_bot_auto_delete_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let list: Vec<PendingBotAutoDelete> = match storage.get_meta_value(PENDING_BOT_AUTO_DELETES_META_KEY) {
+        Ok(Some(raw)) if !raw.trim().is_empty() => serde_json::from_str(&raw).unwrap_or_default(),
+        _ => return Vec::new(),
+    };
+    if list.is_empty() {
+        return Vec::new();
+    }
+    let mut due = Vec::new();
+    let mut remain = Vec::with_capacity(list.len());
+    for item in list {
+        if item.delete_at_ts <= now_ts && due.len() < limit {
+            due.push(item);
+        } else {
+            remain.push(item);
+        }
+    }
+    if !due.is_empty() {
+        if let Ok(raw) = serde_json::to_string(&remain) {
+            let _ = storage.set_meta_value(PENDING_BOT_AUTO_DELETES_META_KEY, &raw);
+        }
+    }
+    due
+}
+
+/// 删除托管 Bot 时级联清理其待定时自毁队列，防止孤儿条目堆积。
+pub fn prune_pending_bot_auto_deletes_for_bot(storage: &Storage, bot_id: &str) -> usize {
+    let _guard = pending_bot_auto_delete_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut list: Vec<PendingBotAutoDelete> = match storage.get_meta_value(PENDING_BOT_AUTO_DELETES_META_KEY) {
+        Ok(Some(raw)) if !raw.trim().is_empty() => serde_json::from_str(&raw).unwrap_or_default(),
+        _ => return 0,
+    };
+    let before = list.len();
+    list.retain(|x| x.bot_id != bot_id);
+    let removed = before.saturating_sub(list.len());
+    if removed > 0 {
+        if let Ok(raw) = serde_json::to_string(&list) {
+            let _ = storage.set_meta_value(PENDING_BOT_AUTO_DELETES_META_KEY, &raw);
+        }
+    }
+    removed
+}
+
+/// 读取全部托管 Bot 当前排队等待执行的持久化定时自毁撤回列表（按到期时间升序）。
+pub fn list_pending_bot_auto_deletes(storage: &Storage) -> Vec<PendingBotAutoDelete> {
+    let _guard = pending_bot_auto_delete_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut list: Vec<PendingBotAutoDelete> =
+        match storage.get_meta_value(PENDING_BOT_AUTO_DELETES_META_KEY) {
+            Ok(Some(raw)) if !raw.trim().is_empty() => {
+                serde_json::from_str(&raw).unwrap_or_default()
+            }
+            _ => return Vec::new(),
+        };
+    list.sort_by_key(|x| x.delete_at_ts);
+    list
+}
+
+/// 读取指定 Bot 当前排队等待执行的持久化定时自毁撤回列表（按到期时间升序）。
+pub fn list_pending_bot_auto_deletes_for_bot(
+    storage: &Storage,
+    bot_id: &str,
+) -> Vec<PendingBotAutoDelete> {
+    let mut list = list_pending_bot_auto_deletes(storage);
+    list.retain(|x| x.bot_id == bot_id);
+    list
+}
+
+/// 取消指定 Bot 的单条或全部待定时自毁任务（提供 `chat_target` + `message_id` 时仅取消单条，否则清空该 Bot 队列）。
+pub fn cancel_pending_bot_auto_delete(
+    storage: &Storage,
+    bot_id: &str,
+    chat_target: Option<&str>,
+    message_id: Option<i64>,
+) -> usize {
+    let _guard = pending_bot_auto_delete_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut list: Vec<PendingBotAutoDelete> =
+        match storage.get_meta_value(PENDING_BOT_AUTO_DELETES_META_KEY) {
+            Ok(Some(raw)) if !raw.trim().is_empty() => {
+                serde_json::from_str(&raw).unwrap_or_default()
+            }
+            _ => return 0,
+        };
+    let before = list.len();
+    let target_trim = chat_target.map(str::trim).filter(|s| !s.is_empty());
+    let mid_filter = message_id.filter(|&m| m > 0);
+    list.retain(|x| {
+        if x.bot_id != bot_id {
+            return true;
+        }
+        match (target_trim, mid_filter) {
+            (Some(ct), Some(mid)) => !(x.chat_target == ct && x.message_id == mid),
+            (None, Some(mid)) => x.message_id != mid,
+            (Some(ct), None) => x.chat_target != ct,
+            (None, None) => false,
+        }
+    });
+    let removed = before.saturating_sub(list.len());
+    if removed > 0 {
+        if let Ok(raw) = serde_json::to_string(&list) {
+            let _ = storage.set_meta_value(PENDING_BOT_AUTO_DELETES_META_KEY, &raw);
+        }
+    }
+    removed
+}
+
+/// 合并并去重 Bot 待定时自毁队列（供 ZIP 备份恢复与 SQLite→MySQL 迁移共用，过滤非法条目并保留上限 2000 条）。
+pub fn merge_pending_bot_auto_deletes_list(
+    mut cur: Vec<PendingBotAutoDelete>,
+    incoming: &[PendingBotAutoDelete],
+) -> (Vec<PendingBotAutoDelete>, usize) {
+    let mut valid_count = 0usize;
+    for entry in incoming {
+        let bid = entry.bot_id.trim();
+        let ct = entry.chat_target.trim();
+        if bid.is_empty() || ct.is_empty() || entry.message_id <= 0 {
+            continue;
+        }
+        valid_count += 1;
+        let normalized = PendingBotAutoDelete {
+            bot_id: bid.to_string(),
+            chat_target: ct.to_string(),
+            message_id: entry.message_id,
+            delete_at_ts: entry.delete_at_ts,
+            retry_count: entry.retry_count.min(3),
+        };
+        if let Some(pos) = cur.iter().position(|x| {
+            x.bot_id == normalized.bot_id
+                && x.chat_target == normalized.chat_target
+                && x.message_id == normalized.message_id
+        }) {
+            if normalized.delete_at_ts < cur[pos].delete_at_ts {
+                cur[pos] = normalized;
+            }
+        } else {
+            cur.push(normalized);
+        }
+    }
+    cur.sort_by_key(|x| x.delete_at_ts);
+    if cur.len() > 2000 {
+        let drop_n = cur.len() - 2000;
+        cur.drain(0..drop_n);
+    }
+    (cur, valid_count)
+}
+
+/// 将导入的 Bot 待定时自毁队列原子合并进持久化存储。
+pub fn merge_pending_bot_auto_deletes(
+    storage: &Storage,
+    incoming: &[PendingBotAutoDelete],
+) -> usize {
+    if incoming.is_empty() {
+        return 0;
+    }
+    let _guard = pending_bot_auto_delete_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let cur: Vec<PendingBotAutoDelete> =
+        match storage.get_meta_value(PENDING_BOT_AUTO_DELETES_META_KEY) {
+            Ok(Some(raw)) if !raw.trim().is_empty() => {
+                serde_json::from_str(&raw).unwrap_or_default()
+            }
+            _ => Vec::new(),
+        };
+    let (merged, valid_count) = merge_pending_bot_auto_deletes_list(cur, incoming);
+    if valid_count > 0 {
+        if let Ok(raw) = serde_json::to_string(&merged) {
+            let _ = storage.set_meta_value(PENDING_BOT_AUTO_DELETES_META_KEY, &raw);
+        }
+    }
+    valid_count
+}
+
 /// RAII 并发重入原子标志守卫：离开作用域（含取消或异常 panic）时自动复位为 `false`。
 struct AtomicFlagGuard(Arc<AtomicBool>);
 
@@ -858,6 +1096,94 @@ pub fn spawn_scheduler(
 
             if cancel.is_cancelled() || tasks.is_shutting_down() {
                 break;
+            }
+
+            // 1.6 消费持久化队列中已到期的 Bot 定时自毁撤回（跨容器重启零丢失）
+            {
+                let st_bpop = Arc::clone(&storage);
+                let now_ts = chrono::Utc::now().timestamp();
+                let due_bot_dels = tokio::task::spawn_blocking(move || {
+                    pop_due_bot_auto_deletes(&st_bpop, now_ts, 32)
+                })
+                .await
+                .unwrap_or_default();
+                if !due_bot_dels.is_empty() {
+                    let st_bdel = Arc::clone(&storage);
+                    let tasks_bdel = Arc::clone(&tasks);
+                    let cancel_bdel = cancel.clone();
+                    tokio::spawn(async move {
+                        let st_sets = Arc::clone(&st_bdel);
+                        let settings = tokio::task::spawn_blocking(move || {
+                            st_sets.get_settings().unwrap_or_default()
+                        })
+                        .await
+                        .unwrap_or_default();
+                        for item in due_bot_dels {
+                            if cancel_bdel.is_cancelled() {
+                                enqueue_pending_bot_auto_delete(&st_bdel, item);
+                                continue;
+                            }
+                            let st_lookup = Arc::clone(&st_bdel);
+                            let bid = item.bot_id.clone();
+                            let bot_opt = tokio::task::spawn_blocking(move || {
+                                st_lookup.get_managed_bot(&bid).ok().flatten()
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            let Some(bot) = bot_opt else {
+                                continue;
+                            };
+                            match crate::telegram::bot_ops::perform_bot_message_action(
+                                &settings,
+                                &bot.token,
+                                &item.chat_target,
+                                item.message_id,
+                                "delete",
+                                None,
+                                "plain",
+                                None,
+                                false,
+                            )
+                            .await
+                            {
+                                Ok(_) => {
+                                    crate::telegram::bot_ops::BotRunnerManager::global()
+                                        .patch_event_by_message_id(
+                                            &bot.id,
+                                            item.message_id,
+                                            None,
+                                            true,
+                                        );
+                                    tasks_bdel.append_log(
+                                        "-",
+                                        "Bot 定时自毁撤回",
+                                        "成功",
+                                        &format!(
+                                            "{} -> {} 自动撤回消息 #{}",
+                                            bot.display_label(),
+                                            item.chat_target,
+                                            item.message_id
+                                        ),
+                                    );
+                                }
+                                Err(err) => {
+                                    let msg = err.to_string();
+                                    let is_perm = msg.contains("message to delete not found")
+                                        || msg.contains("message can't be deleted")
+                                        || msg.contains("403")
+                                        || msg.contains("401");
+                                    if !is_perm && item.retry_count < 3 {
+                                        let mut retry = item.clone();
+                                        retry.retry_count = retry.retry_count.saturating_add(1);
+                                        retry.delete_at_ts = chrono::Utc::now().timestamp() + 60;
+                                        enqueue_pending_bot_auto_delete(&st_bdel, retry);
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
             }
 
             // 2. Check due scheduled jobs (offloaded to blocking pool so MySQL/SQLite scans never stall Tokio)
@@ -1625,6 +1951,165 @@ pub(crate) fn is_scheduled_job_running(
     false
 }
 
+fn default_bot_sync_alert() -> bool {
+    true
+}
+
+/// 定时多 Bot 矩阵在线健康巡检计划载荷（`job_type == "bot_sync"`）：
+/// 定期执行 `getMe` / `getWebhookInfo` 同步、记录异常与堆积告警，并可选自动清理 403 拉黑/已移出失效订阅者。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BotSyncSchedulePayload {
+    /// 可选：指定参与巡检的 Bot ID 列表（最多 50 个；与 `bot_tags` 均为空时巡检全部托管 Bot）
+    #[serde(default)]
+    pub bot_ids: Vec<String>,
+    /// 可选：按 Bot 分组标签动态匹配参与巡检的托管 Bot（最多 20 个）
+    #[serde(default)]
+    pub bot_tags: Vec<String>,
+    /// 发现 Token 异常、Webhook 报错或堆积 >20 条时主动触发系统告警与 `bot_health_alert` Webhook（默认开启）
+    #[serde(default = "default_bot_sync_alert")]
+    pub alert_on_error: bool,
+    /// 可选：巡检时顺便清理每个 Bot 下已拉黑/移出的失效订阅者记录（默认关闭）
+    #[serde(default)]
+    pub prune_blocked_subscribers: bool,
+}
+
+impl Default for BotSyncSchedulePayload {
+    fn default() -> Self {
+        Self {
+            bot_ids: Vec::new(),
+            bot_tags: Vec::new(),
+            alert_on_error: true,
+            prune_blocked_subscribers: false,
+        }
+    }
+}
+
+/// 根据 `BotSyncSchedulePayload` 的 `bot_ids` 与 `bot_tags` 筛选待巡检的托管 Bot 列表。
+pub(crate) fn select_bots_for_sync_schedule(
+    all_bots: Vec<crate::models::ManagedBotRecord>,
+    pl: &BotSyncSchedulePayload,
+) -> Vec<crate::models::ManagedBotRecord> {
+    let want_ids: std::collections::HashSet<String> = pl
+        .bot_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let want_tags: std::collections::HashSet<String> = pl
+        .bot_tags
+        .iter()
+        .map(|t| t.trim().trim_start_matches('#').trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if want_ids.is_empty() && want_tags.is_empty() {
+        return all_bots;
+    }
+    all_bots
+        .into_iter()
+        .filter(|b| {
+            want_ids.contains(&b.id)
+                || b.tags
+                    .iter()
+                    .any(|t| want_tags.contains(&t.trim().to_ascii_lowercase()))
+        })
+        .collect()
+}
+
+/// 定时多 Bot 矩阵广播计划载荷（`job_type == "bot_broadcast"`）。
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct BotBroadcastSchedulePayload {
+    /// 指定参与定时广播的 Bot ID 列表（最多 50 个）
+    #[serde(default)]
+    pub bot_ids: Vec<String>,
+    /// 按 Bot 分组标签动态匹配参与广播的托管 Bot（最多 20 个）
+    #[serde(default)]
+    pub bot_tags: Vec<String>,
+    /// 广播目标范围：`"all"` | `"private"` | `"groups"`
+    #[serde(default)]
+    pub scope: String,
+    /// 可选：按 Deep-Link 首触推广渠道参数精准筛选（`"__direct__"` 仅推自然无深链用户）
+    #[serde(default)]
+    pub campaign_filter: Option<String>,
+    /// 可选：按订阅者分群业务标签精准筛选（如 `VIP询盘` / `Stars付费`）
+    #[serde(default)]
+    pub tag_filter: Option<String>,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub parse_mode: String,
+    #[serde(default)]
+    pub photo_url: Option<String>,
+    #[serde(default)]
+    pub inline_buttons: Vec<Vec<crate::models::BotInlineButton>>,
+    /// 可选：底部常驻快捷键盘控制（`none` / `persistent` / `remove`，与内联按钮互斥，自动跳过频道目标）
+    #[serde(default)]
+    pub keyboard_mode: String,
+    #[serde(default)]
+    pub disable_web_page_preview: bool,
+    #[serde(default)]
+    pub disable_notification: bool,
+    #[serde(default)]
+    pub protect_content: bool,
+    #[serde(default)]
+    pub pin_after_send: bool,
+    /// 可选：发后持久化定时自动撤回（分钟，1–1440）
+    #[serde(default)]
+    pub auto_delete_after_mins: Option<u64>,
+    #[serde(default)]
+    pub delay_ms: Option<u64>,
+    #[serde(default)]
+    pub max_targets_per_bot: Option<usize>,
+    /// 跨 Bot 全局受众去重（同一用户/群聊被前置 Bot 成功触达后后续 Bot 自动跳过，失败则自动补发）
+    #[serde(default)]
+    pub dedup_across_bots: bool,
+}
+
+/// 按显式 `bot_ids` 与动态 `bot_tags` 解析本次定时 Bot 广播的目标 Bot 列表（两者均空时返回全部有 Token 的托管 Bot）。
+pub fn resolve_scheduled_bots(
+    all_bots: &[crate::models::ManagedBotRecord],
+    bot_ids: &[String],
+    bot_tags: &[String],
+) -> Vec<crate::models::ManagedBotRecord> {
+    let clean_ids: Vec<&str> = bot_ids
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let wanted_tags: HashSet<String> = bot_tags
+        .iter()
+        .map(|t| t.trim().trim_start_matches('#').trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if clean_ids.is_empty() && wanted_tags.is_empty() {
+        return all_bots
+            .iter()
+            .filter(|b| !b.token.trim().is_empty())
+            .cloned()
+            .collect();
+    }
+    let id_set: HashSet<&str> = clean_ids.into_iter().collect();
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for b in all_bots {
+        if b.token.trim().is_empty() {
+            continue;
+        }
+        let id_match = id_set.contains(b.id.as_str());
+        let tag_match = !wanted_tags.is_empty()
+            && b.tags.iter().any(|t| {
+                wanted_tags.contains(&t.trim().trim_start_matches('#').trim().to_ascii_lowercase())
+            });
+        if (id_match || tag_match) && seen.insert(b.id.clone()) {
+            out.push(b.clone());
+            if out.len() >= 50 {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// 定时 CRM 沉默线索自动追单计划载荷（`job_type == "lead_followup"`）。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LeadFollowupSchedulePayload {
@@ -1653,6 +2138,9 @@ pub struct LeadFollowupSchedulePayload {
     pub content: crate::models::BroadcastContent,
     #[serde(default)]
     pub alt_texts: Vec<String>,
+    /// 多步递进追单话术（Drip 序列：第 1/2/3/... 次追单按线索已追次数自动切换不同话术，留空则回退主文案）
+    #[serde(default)]
+    pub followup_step_texts: Vec<String>,
     #[serde(default = "default_fu_interval")]
     pub interval: u64,
     #[serde(default)]
@@ -2210,6 +2698,12 @@ pub(crate) fn execute_scheduled_job(
                                 capture_only: false,
                                 simulate_typing: pl.simulate_typing,
                                 followup_mode: true,
+                                followup_step_texts: pl
+                                    .followup_step_texts
+                                    .into_iter()
+                                    .take(10)
+                                    .map(|s| s.trim().to_string())
+                                    .collect(),
                                 standby_tag: pl
                                     .standby_tag
                                     .trim()
@@ -2237,6 +2731,408 @@ pub(crate) fn execute_scheduled_job(
                 }
                 Err(e) => Err(crate::error::AppError::bad_request(format!(
                     "定时沉默追单配置无效: {e}"
+                ))),
+            }
+        }
+        "bot_broadcast" => {
+            match serde_json::from_value::<BotBroadcastSchedulePayload>(job.payload.clone()) {
+                Ok(pl) => {
+                    let all_bots = storage.list_managed_bots().unwrap_or_default();
+                    let matched_bots = resolve_scheduled_bots(&all_bots, &pl.bot_ids, &pl.bot_tags);
+                    if matched_bots.is_empty() {
+                        Err(crate::error::AppError::bad_request(
+                            "定时 Bot 广播未匹配到任何可用的托管 Bot",
+                        ))
+                    } else {
+                        let clean_buttons = crate::telegram::bot_ops::validate_inline_buttons(
+                            &pl.inline_buttons,
+                        )
+                        .and_then(|btns| {
+                            let kb_mode =
+                                crate::telegram::bot_ops::validate_bot_keyboard_mode_for_batch(
+                                    &pl.keyboard_mode,
+                                    &btns,
+                                )?;
+                            Ok((btns, kb_mode))
+                        });
+                        match clean_buttons {
+                            Err(e) => Err(e),
+                            Ok((buttons, kb_mode_norm)) => {
+                                let bot_cnt = matched_bots.len();
+                                let job_name = job.name.clone();
+                                let st_bg = Arc::clone(storage);
+                                let tasks_bg = Arc::clone(tasks);
+                                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                                    handle.spawn(async move {
+                                        let settings = st_bg.get_settings().unwrap_or_default();
+                                        let scope = pl.scope.trim().to_ascii_lowercase();
+                                        let delay = Duration::from_millis(
+                                            pl.delay_ms.unwrap_or(80).clamp(50, 5000),
+                                        );
+                                        let cap_per_bot = pl
+                                            .max_targets_per_bot
+                                            .unwrap_or(200)
+                                            .clamp(
+                                                1,
+                                                crate::storage::Storage::MAX_BOT_SUBSCRIBERS_PER_BOT,
+                                            );
+                                        let mut total_targets = 0usize;
+                                        let mut total_sent = 0usize;
+                                        let mut total_failed = 0usize;
+                                        let mut total_blocked = 0usize;
+                                        let mut total_dedup_skipped = 0usize;
+                                        let mut globally_delivered: HashSet<i64> = HashSet::new();
+
+                                        for bot in matched_bots {
+                                            if tasks_bg.is_shutting_down() {
+                                                break;
+                                            }
+                                            let targets: Vec<crate::models::BotSubscriberRecord> =
+                                                crate::telegram::bot_ops::filter_bot_broadcast_targets_with_tag(
+                                                    st_bg
+                                                        .list_bot_subscribers(&bot.id)
+                                                        .unwrap_or_default(),
+                                                    &scope,
+                                                    pl.campaign_filter.as_deref(),
+                                                    pl.tag_filter.as_deref(),
+                                                    None,
+                                                )
+                                                .into_iter()
+                                                .take(cap_per_bot)
+                                                .collect();
+                                            let auto_del_mins =
+                                                pl.auto_delete_after_mins.unwrap_or(0).min(1440);
+                                            let mut bot_sent = 0usize;
+                                            let mut bot_failed = 0usize;
+                                            let mut bot_attempted = 0usize;
+                                            for sub in targets {
+                                                if tasks_bg.is_shutting_down() {
+                                                    break;
+                                                }
+                                                total_targets += 1;
+                                                if crate::telegram::bot_ops::should_skip_matrix_broadcast_duplicate(
+                                                    pl.dedup_across_bots,
+                                                    &globally_delivered,
+                                                    sub.chat_id,
+                                                ) {
+                                                    total_dedup_skipped += 1;
+                                                    continue;
+                                                }
+                                                if bot_attempted > 0 {
+                                                    tokio::time::sleep(delay).await;
+                                                }
+                                                bot_attempted += 1;
+                                                let rendered = crate::telegram::bot_ops::render_bot_reply_template(
+                                                    &pl.text,
+                                                    &sub.title,
+                                                    &sub.username,
+                                                    sub.chat_id,
+                                                    &bot.name,
+                                                );
+                                                let per_target_markup = crate::telegram::bot_ops::resolve_multi_bot_target_reply_markup(
+                                                    &buttons,
+                                                    &kb_mode_norm,
+                                                    &bot,
+                                                    &sub.chat_type,
+                                                );
+                                                match crate::telegram::bot_ops::send_bot_message_with_markup(
+                                                    &settings,
+                                                    &bot.token,
+                                                    &sub.chat_id.to_string(),
+                                                    &rendered,
+                                                    &pl.parse_mode,
+                                                    pl.photo_url.as_deref(),
+                                                    per_target_markup,
+                                                    pl.disable_web_page_preview,
+                                                    pl.disable_notification,
+                                                    pl.protect_content,
+                                                )
+                                                .await
+                                                {
+                                                    Ok(mid) => {
+                                                        bot_sent += 1;
+                                                        total_sent += 1;
+                                                        if pl.dedup_across_bots && sub.chat_id != 0 {
+                                                            globally_delivered.insert(sub.chat_id);
+                                                        }
+                                                        if auto_del_mins > 0 && mid > 0 {
+                                                            enqueue_pending_bot_auto_delete(
+                                                                &st_bg,
+                                                                PendingBotAutoDelete {
+                                                                    bot_id: bot.id.clone(),
+                                                                    chat_target: sub
+                                                                        .chat_id
+                                                                        .to_string(),
+                                                                    message_id: mid,
+                                                                    delete_at_ts: chrono::Utc::now()
+                                                                        .timestamp()
+                                                                        + (auto_del_mins as i64)
+                                                                            * 60,
+                                                                    retry_count: 0,
+                                                                },
+                                                            );
+                                                        }
+                                                        if pl.pin_after_send
+                                                            && sub.chat_type != "private"
+                                                            && mid > 0
+                                                        {
+                                                            let _ = crate::telegram::bot_ops::pin_bot_chat_message(
+                                                                &settings,
+                                                                &bot.token,
+                                                                &sub.chat_id.to_string(),
+                                                                mid,
+                                                            )
+                                                            .await;
+                                                        }
+                                                    }
+                                                    Err(err) => {
+                                                        bot_failed += 1;
+                                                        total_failed += 1;
+                                                        if err.code == 403 {
+                                                            total_blocked += 1;
+                                                            let _ = st_bg
+                                                                .mark_bot_subscriber_blocked(
+                                                                    &bot.id,
+                                                                    sub.chat_id,
+                                                                    true,
+                                                                );
+                                                        } else if err.code == 429 {
+                                                            let wait =
+                                                                err.retry_after.unwrap_or(3).min(15);
+                                                            tokio::time::sleep(
+                                                                Duration::from_secs(wait),
+                                                            )
+                                                            .await;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if bot_sent > 0 {
+                                                let _ = st_bg.update_managed_bot_in_place(
+                                                    &bot.id,
+                                                    |b| {
+                                                        b.total_sent = b
+                                                            .total_sent
+                                                            .saturating_add(bot_sent as u64);
+                                                        b.updated_at = now_str();
+                                                    },
+                                                );
+                                                crate::telegram::bot_ops::BotRunnerManager::global()
+                                                    .record_event(
+                                                        crate::telegram::bot_ops::BotActivityEvent {
+                                                            id: uuid::Uuid::new_v4().to_string(),
+                                                            bot_id: bot.id.clone(),
+                                                            direction: "out".to_string(),
+                                                            kind: "manual".to_string(),
+                                                            chat_id: 0,
+                                                            message_id: 0,
+                                                            thread_id: 0,
+                                                            group_chat_id: 0,
+                                                            sender_user_id: 0,
+                                                            chat_type: "broadcast".to_string(),
+                                                            sender_name: format!("[定时] {job_name}"),
+                                                            username: String::new(),
+                                                            text: pl.text.chars().take(400).collect(),
+                                                            note: format!(
+                                                                "定时广播完成：成功 {bot_sent} / 失败 {bot_failed}"
+                                                            ),
+                                                            created_at: now_str(),
+                                                        },
+                                                    );
+                                            }
+                                        }
+
+                                        tasks_bg.append_log(
+                                            "-",
+                                            "定时 Bot 广播",
+                                            if total_sent > 0 || total_targets == 0 {
+                                                "成功"
+                                            } else {
+                                                "失败"
+                                            },
+                                            &format!(
+                                                "「{job_name}」· {bot_cnt} 个 Bot · 目标 {total_targets} / 成功 {total_sent} / 失败 {total_failed}（新标拉黑 {total_blocked}{}）",
+                                                if total_dedup_skipped > 0 {
+                                                    format!("，跨 Bot 去重跳过 {total_dedup_skipped}")
+                                                } else {
+                                                    String::new()
+                                                }
+                                            ),
+                                        );
+                                    });
+                                }
+                                Ok(format!("已启动定时 Bot 广播（{bot_cnt} 个 Bot）"))
+                            }
+                        }
+                    }
+                }
+                Err(e) => Err(crate::error::AppError::bad_request(format!(
+                    "定时 Bot 广播配置无效: {e}"
+                ))),
+            }
+        }
+        "bot_sync" => {
+            match serde_json::from_value::<BotSyncSchedulePayload>(job.payload.clone()) {
+                Ok(pl) => {
+                    let all_bots = storage.list_managed_bots().unwrap_or_default();
+                    let matched_bots = select_bots_for_sync_schedule(all_bots, &pl);
+                    if matched_bots.is_empty() {
+                        Err(crate::error::AppError::bad_request(
+                            "定时 Bot 巡检未匹配到任何托管 Bot，请检查配置或先添加 Bot",
+                        ))
+                    } else {
+                        let bot_cnt = matched_bots.len();
+                        let job_name = job.name.clone();
+                        let st_bg = Arc::clone(storage);
+                        let tasks_bg = Arc::clone(tasks);
+                        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                            handle.spawn(async move {
+                                let settings = st_bg.get_settings().unwrap_or_default();
+                                let mut ok_count = 0usize;
+                                let mut error_items: Vec<String> = Vec::new();
+                                let mut warn_items: Vec<String> = Vec::new();
+                                let mut total_pruned = 0usize;
+
+                                for (idx, bot) in matched_bots.into_iter().enumerate() {
+                                    if tasks_bg.is_shutting_down() {
+                                        break;
+                                    }
+                                    if idx > 0 {
+                                        tokio::time::sleep(Duration::from_millis(250)).await;
+                                    }
+                                    let label = bot.display_label();
+                                    match crate::telegram::bot_ops::fetch_bot_full_snapshot(
+                                        &settings,
+                                        &bot.token,
+                                    )
+                                    .await
+                                    {
+                                        Ok(snap) => {
+                                            ok_count += 1;
+                                            let pending = snap.webhook_pending_count;
+                                            let wh_err = snap.webhook_last_error.clone();
+                                            let _ = st_bg.update_managed_bot_in_place(&bot.id, |x| {
+                                                x.bot_user_id = snap.bot_user_id;
+                                                x.username = snap.username;
+                                                x.name = snap.name;
+                                                x.short_description = snap.short_description;
+                                                x.description = snap.description;
+                                                x.can_join_groups = snap.can_join_groups;
+                                                x.can_read_all_group_messages =
+                                                    snap.can_read_all_group_messages;
+                                                x.supports_inline_queries =
+                                                    snap.supports_inline_queries;
+                                                x.webhook_url = snap.webhook_url;
+                                                x.webhook_pending_count = snap.webhook_pending_count;
+                                                x.webhook_last_error = snap.webhook_last_error;
+                                                x.commands = snap.commands;
+                                                x.status = "正常".to_string();
+                                                x.last_error.clear();
+                                                x.updated_at = now_str();
+                                            });
+                                            if pending > 20 || !wh_err.trim().is_empty() {
+                                                warn_items.push(format!(
+                                                    "{label}（待处理 {pending}{}{})",
+                                                    if wh_err.trim().is_empty() { "" } else { " / " },
+                                                    wh_err.trim()
+                                                ));
+                                            }
+                                        }
+                                        Err(e) => {
+                                            let msg = e.to_string();
+                                            let _ = st_bg.update_managed_bot_in_place(&bot.id, |x| {
+                                                x.status = "Token异常".to_string();
+                                                x.last_error = msg.clone();
+                                                x.updated_at = now_str();
+                                            });
+                                            error_items.push(format!("{label}: {msg}"));
+                                        }
+                                    }
+                                    if pl.prune_blocked_subscribers {
+                                        if let Ok((pruned, _)) =
+                                            st_bg.prune_blocked_bot_subscribers(&bot.id, "all")
+                                        {
+                                            total_pruned += pruned;
+                                        }
+                                    }
+                                }
+
+                                let prune_note = if pl.prune_blocked_subscribers {
+                                    format!(" · 清理失效订阅者 {total_pruned}")
+                                } else {
+                                    String::new()
+                                };
+                                tasks_bg.append_log(
+                                    "-",
+                                    "定时 Bot 矩阵巡检",
+                                    if error_items.is_empty() { "成功" } else { "失败" },
+                                    &format!(
+                                        "「{job_name}」· 巡检 {bot_cnt} 个 Bot · 在线 {ok_count} / Token异常 {} / Webhook预警 {}{prune_note}",
+                                        error_items.len(),
+                                        warn_items.len(),
+                                    ),
+                                );
+
+                                if pl.alert_on_error
+                                    && (!error_items.is_empty() || !warn_items.is_empty())
+                                {
+                                    let title = format!(
+                                        "🤖 Bot 矩阵巡检异常告警（{} 异常 / {} Webhook预警）",
+                                        error_items.len(),
+                                        warn_items.len()
+                                    );
+                                    let mut lines = vec![format!(
+                                        "计划「{job_name}」巡检 {bot_cnt} 个 Bot，在线 {ok_count}。"
+                                    )];
+                                    if !error_items.is_empty() {
+                                        lines.push(format!(
+                                            "Token 异常：\n- {}",
+                                            error_items
+                                                .iter()
+                                                .take(10)
+                                                .cloned()
+                                                .collect::<Vec<_>>()
+                                                .join("\n- ")
+                                        ));
+                                    }
+                                    if !warn_items.is_empty() {
+                                        lines.push(format!(
+                                            "Webhook 预警：\n- {}",
+                                            warn_items
+                                                .iter()
+                                                .take(10)
+                                                .cloned()
+                                                .collect::<Vec<_>>()
+                                                .join("\n- ")
+                                        ));
+                                    }
+                                    let body = lines.join("\n");
+                                    crate::notify::emit_alert_async(
+                                        Arc::clone(&st_bg),
+                                        "account_error",
+                                        title,
+                                        body,
+                                    );
+                                    crate::notify::emit_business_event_async(
+                                        Arc::clone(&st_bg),
+                                        "bot_health_alert",
+                                        serde_json::json!({
+                                            "job_name": job_name,
+                                            "checked": bot_cnt,
+                                            "online": ok_count,
+                                            "token_errors": error_items,
+                                            "webhook_warnings": warn_items,
+                                            "pruned_blocked_subscribers": total_pruned,
+                                        }),
+                                    );
+                                }
+                            });
+                        }
+                        Ok(format!("已启动定时 Bot 矩阵巡检（{bot_cnt} 个 Bot）"))
+                    }
+                }
+                Err(e) => Err(crate::error::AppError::bad_request(format!(
+                    "定时 Bot 巡检配置无效: {e}"
                 ))),
             }
         }

@@ -23,7 +23,7 @@ pub struct LogsQuery {
     pub phone: Option<String>,
     pub state: Option<String>,
     pub operator: Option<String>,
-    /// 可选快捷视图预设：`"errors"`（仅异常/失败）或 `"audit"`（管理审计）
+    /// 可选快捷视图预设：`"errors"`（仅异常/失败）、`"audit"`（管理审计）或 `"bot"`（Bot 矩阵流水）
     pub preset: Option<String>,
     pub date_from: Option<String>,
     pub date_to: Option<String>,
@@ -34,6 +34,7 @@ fn normalize_log_preset(raw: Option<&str>) -> Option<String> {
     match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         Some("errors") => Some("errors".to_string()),
         Some("audit") => Some("audit".to_string()),
+        Some("bot") => Some("bot".to_string()),
         _ => None,
     }
 }
@@ -186,6 +187,7 @@ pub async fn export_logs(
     let preset_note = match preset_slug.as_deref() {
         Some("errors") => "（仅异常）",
         Some("audit") => "（管理审计）",
+        Some("bot") => "（Bot 矩阵）",
         _ => "",
     };
     let filename = match preset_slug.as_deref() {
@@ -251,6 +253,7 @@ pub async fn export_logs_csv(
     let preset_note = match preset_slug.as_deref() {
         Some("errors") => "（仅异常）",
         Some("audit") => "（管理审计）",
+        Some("bot") => "（Bot 矩阵）",
         _ => "",
     };
     let filename = match preset_slug.as_deref() {
@@ -1111,7 +1114,7 @@ pub struct MetricsQuery {
     pub format: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct SystemMetricsSnapshot {
     pub version: String,
     pub uptime_seconds: u64,
@@ -1147,6 +1150,13 @@ pub struct SystemMetricsSnapshot {
     pub auto_reply_group_hits_total: u64,
     pub warmup_warmed_accounts: usize,
     pub warmup_runs_total: u64,
+    pub bots_total: usize,
+    pub bots_online: usize,
+    pub bots_polling: usize,
+    pub bots_webhook_hosted: usize,
+    pub bots_high_churn: usize,
+    pub bot_subscribers_total: usize,
+    pub pending_bot_auto_deletes: usize,
 }
 
 /// 将运行时监控快照格式化为标准 Prometheus / OpenMetrics 文本格式（0 第三方依赖）。
@@ -1217,7 +1227,22 @@ pub(crate) fn format_prometheus_metrics(m: &SystemMetricsSnapshot) -> String {
          tghub_warmup_accounts_warmed {}\n\
          # HELP tghub_warmup_runs_total Cumulative successful warmup runs across managed accounts.\n\
          # TYPE tghub_warmup_runs_total counter\n\
-         tghub_warmup_runs_total {}\n",
+         tghub_warmup_runs_total {}\n\
+         # HELP tghub_bots_total Managed Telegram Bots by status.\n\
+         # TYPE tghub_bots_total gauge\n\
+         tghub_bots_total{{state=\"all\"}} {}\n\
+         tghub_bots_total{{state=\"online\"}} {}\n\
+         tghub_bots_total{{state=\"polling\"}} {}\n\
+         tghub_bots_total{{state=\"webhook\"}} {}\n\
+         # HELP tghub_bots_high_churn Managed Telegram Bots with high block/churn warning.\n\
+         # TYPE tghub_bots_high_churn gauge\n\
+         tghub_bots_high_churn {}\n\
+         # HELP tghub_bot_subscribers_total Total discovered and registered Bot subscriber chats.\n\
+         # TYPE tghub_bot_subscribers_total gauge\n\
+         tghub_bot_subscribers_total {}\n\
+         # HELP tghub_pending_bot_auto_deletes Queued durable Bot self-destruct message deletions.\n\
+         # TYPE tghub_pending_bot_auto_deletes gauge\n\
+         tghub_pending_bot_auto_deletes {}\n",
         m.uptime_seconds,
         m.accounts_total,
         m.accounts_valid,
@@ -1250,6 +1275,13 @@ pub(crate) fn format_prometheus_metrics(m: &SystemMetricsSnapshot) -> String {
         m.auto_reply_group_hits_total,
         m.warmup_warmed_accounts,
         m.warmup_runs_total,
+        m.bots_total,
+        m.bots_online,
+        m.bots_polling,
+        m.bots_webhook_hosted,
+        m.bots_high_churn,
+        m.bot_subscribers_total,
+        m.pending_bot_auto_deletes,
     )
 }
 
@@ -1342,6 +1374,24 @@ pub async fn system_metrics(
             .iter()
             .map(|a| wu_map.get(&a.id).copied().unwrap_or(0) as u64)
             .sum();
+        let managed_bots = storage.list_managed_bots().unwrap_or_default();
+        let bots_total = managed_bots.len();
+        let bots_online = managed_bots.iter().filter(|b| b.status == "正常").count();
+        let bots_polling = crate::telegram::bot_ops::BotRunnerManager::global().active_count();
+        let bots_webhook_hosted = managed_bots
+            .iter()
+            .filter(|b| !b.webhook_url.trim().is_empty())
+            .count();
+        let all_bot_subs = storage.list_all_bot_subscribers().unwrap_or_default();
+        let bot_subscribers_total = all_bot_subs.len();
+        let bots_high_churn = crate::telegram::bot_ops::compute_bot_matrix_analytics(
+            &managed_bots,
+            &all_bot_subs,
+            &std::collections::HashSet::new(),
+        )
+        .high_churn_bots;
+        let pending_bot_auto_deletes =
+            crate::scheduler::list_pending_bot_auto_deletes(&storage).len();
 
         Ok(SystemMetricsSnapshot {
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -1382,6 +1432,13 @@ pub async fn system_metrics(
             auto_reply_group_hits_total,
             warmup_warmed_accounts,
             warmup_runs_total,
+            bots_total,
+            bots_online,
+            bots_polling,
+            bots_webhook_hosted,
+            bots_high_churn,
+            bot_subscribers_total,
+            pending_bot_auto_deletes,
         })
     })
     .await

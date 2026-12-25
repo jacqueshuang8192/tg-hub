@@ -215,6 +215,7 @@ function formatInspectSummary(r: BackupInspectReport): string {
     r.panel_users > 0 ? `子账号 ${r.panel_users}` : '',
     r.api_keys > 0 ? `API Key ${r.api_keys}` : '',
     r.pending_auto_deletes > 0 ? `待自毁 ${r.pending_auto_deletes}` : '',
+    (r.managed_bots || 0) > 0 ? `托管 Bot ${r.managed_bots}` : '',
   ].filter(Boolean)
   const ts = r.exported_at ? ` · 导出于 ${r.exported_at}` : ''
   const detail = parts.length > 0 ? parts.join('、') : '仅基础空库结构'

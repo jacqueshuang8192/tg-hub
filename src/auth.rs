@@ -822,11 +822,23 @@ pub fn role_allows_route(role: &str, method: &str, raw_path: &str) -> bool {
         || path == "/notifications/event-webhook-test"
         || path.starts_with("/notifications/event-webhook-logs")
         || path == "/settings/translate-test"
+        || (path.starts_with("/bots/") && path.ends_with("/set-alert-bot"))
         || path
             .strip_prefix("/accounts/")
             .and_then(|rest| rest.split_once('/'))
             .is_some_and(|(id, tail)| {
-                !id.is_empty() && matches!(tail, "2fa" | "devices" | "devices/kick")
+                !id.is_empty()
+                    && matches!(
+                        tail,
+                        "2fa"
+                            | "2fa/decline-reset"
+                            | "devices"
+                            | "devices/kick"
+                            | "devices/ttl"
+                            | "web-sessions"
+                            | "web-sessions/kick"
+                            | "privacy"
+                    )
             })
     {
         return false;
@@ -878,6 +890,11 @@ pub fn role_allows_route(role: &str, method: &str, raw_path: &str) -> bool {
                 || tail == "messages"
                 || tail.starts_with("messages/"))
         {
+            if method != "GET"
+                && (tail == "dialogs/folders" || tail.starts_with("dialogs/folders/"))
+            {
+                return false;
+            }
             return true;
         }
     }

@@ -357,6 +357,35 @@ pub async fn manage_kb_category(
                 count += 1;
             }
         }
+        // 同步联动自动回复规则中绑定的知识库分类白名单，防止改名或清空分类后规则检索断链
+        for mut rule in storage.list_auto_reply_rules()? {
+            if rule.kb_categories.is_empty() {
+                continue;
+            }
+            let mut matched = false;
+            let mut next_cats: Vec<String> = Vec::with_capacity(rule.kb_categories.len());
+            for c in &rule.kb_categories {
+                let ct = c.trim();
+                if ct.is_empty() {
+                    continue;
+                }
+                if ct.eq_ignore_ascii_case(&from_b) {
+                    matched = true;
+                    if !to_b.is_empty()
+                        && !next_cats.iter().any(|x| x.eq_ignore_ascii_case(&to_b))
+                    {
+                        next_cats.push(to_b.clone());
+                    }
+                } else if !next_cats.iter().any(|x| x.eq_ignore_ascii_case(ct)) {
+                    next_cats.push(ct.to_string());
+                }
+            }
+            if matched && next_cats != rule.kb_categories {
+                rule.kb_categories = next_cats;
+                rule.updated_at = now.clone();
+                storage.upsert_auto_reply_rule(&rule)?;
+            }
+        }
         Ok(count)
     })
     .await
@@ -630,6 +659,54 @@ pub async fn import_kb(
         &principal.username,
     );
     Ok(Json(json!({ "imported": count, "entries": entries })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AiExtractKbReq {
+    pub raw_text: String,
+    #[serde(default)]
+    pub default_category: String,
+    #[serde(default)]
+    pub max_count: Option<usize>,
+}
+
+/// 使用大模型从原始产品介绍/报价表/SOP 文档中自动拆解结构化 FAQ 草案（可预览确认后再批量导入知识库）。
+pub async fn ai_extract_kb(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<AiExtractKbReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    ensure_unscoped_kb_mutation(&principal)?;
+    let clean = req.raw_text.trim();
+    if clean.chars().count() < 15 {
+        return Err(AppError::bad_request("请粘贴至少 15 个字符的产品文档、报价说明或业务资料"));
+    }
+    if clean.chars().count() > 16_000 {
+        return Err(AppError::bad_request("单次 AI 拆解原文不能超过 16000 字符，请分段拆解"));
+    }
+    let max_count = req.max_count.unwrap_or(8);
+    if !(1..=20).contains(&max_count) {
+        return Err(AppError::bad_request("单次拆解条目上限需在 1 ~ 20 之间"));
+    }
+    let settings = state.storage.get_settings()?;
+    let items = crate::notify::extract_kb_entries_with_ai(
+        &settings,
+        clean,
+        &req.default_category,
+        max_count,
+    )
+    .await?;
+    state.tasks.append_audit_log(
+        "-",
+        "AI 拆解知识库文档",
+        "成功",
+        &format!("从原文提炼出 {} 条候选 FAQ 知识条目", items.len()),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "count": items.len(),
+        "items": items,
+    })))
 }
 
 #[derive(Debug, Deserialize)]

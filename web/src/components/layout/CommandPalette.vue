@@ -7,7 +7,7 @@
  */
 import { computed, nextTick, ref, watch } from 'vue'
 import { Search, X } from 'lucide-vue-next'
-import { taskKindName } from '../../api/client'
+import { api, taskKindName } from '../../api/client'
 import { store, toggleTheme } from '../../stores/app'
 
 export interface PaletteNavItem {
@@ -59,6 +59,16 @@ watch(
       }
       query.value = ''
       activeIdx.value = 0
+      if (store.role !== 'support' && store.managedBots.length === 0) {
+        api
+          .listBots()
+          .then((res) => {
+            if (store.authenticated && res?.bots) {
+              store.managedBots = res.bots
+            }
+          })
+          .catch(() => {})
+      }
       nextTick(() => {
         if (!store.confirmDialog) inputRef.value?.focus()
       })
@@ -150,8 +160,8 @@ const items = computed<PaletteEntry[]>(() => {
       {
         id: 'sub:proxy_pool',
         group: '子模块直达',
-        title: '持久化代理资产池（测速 / 均衡分配 / 坏代理替换）',
-        desc: '直达账号页并打开代理资产池，批量测速、按密度均衡绑号与一键迁移失效代理',
+        title: '持久化代理资产池（测速 / 出口 IP 撞 IP 排查 / 故障迁移）',
+        desc: '直达账号页并打开代理资产池，批量测速、探测真实公网出口 IP 排查撞 IP、按密度均衡绑号与一键迁移失效代理',
         run: () => {
           store.accountsPresetFilter = { openProxyPool: true }
           emit('select-tab', 'accounts')
@@ -184,12 +194,93 @@ const items = computed<PaletteEntry[]>(() => {
       {
         id: 'sub:engage',
         group: '子模块直达',
-        title: '定向帖子氛围组（浏览 / 点赞 / 投票 / 评论）',
-        desc: '直达「自动养号 → 定向帖子氛围组」对指定频道帖协同增温互动',
+        title: '定向帖子氛围组（支持最多 20 帖批量队列 / 浏览 / 点赞 / 投票 / 评论）',
+        desc: '直达「自动养号 → 定向帖子氛围组」对多条频道帖连续协同增温互动',
         run: () => {
           store.warmupOpenTab = 'engage'
           emit('select-tab', 'warmup')
         },
+      },
+      {
+        id: 'sub:crm_pool',
+        group: '子模块直达',
+        title: 'CRM 线索池与沉默客户多步递进追单（Drip）',
+        desc: '查看漏斗转化、来源群 ROI、话术 A/B 榜、批量备注与创建多步沉默自动追单计划',
+        run: () => {
+          store.leadsPresetFilter = { tab: 'pool' }
+          emit('select-tab', 'leads')
+        },
+      },
+      {
+        id: 'sub:forum_groups',
+        group: '子模块直达',
+        title: '话题超级群（Forum Topics）与群治理控制台',
+        desc: '直达群组资产库筛选全部话题群，支持子话题/邀请链接归因/待审名单/48h审计日志/内容保护与共享文件夹打包',
+        run: () => {
+          store.groupDirPresetFilter = { scope: 'forum' }
+          emit('select-tab', 'group_directory')
+        },
+      },
+      {
+        id: 'sub:public_group_search',
+        group: '子模块直达',
+        title: 'Telegram 全网公开群组与频道关键词发现',
+        desc: '直达批量加群页调用 contacts.search 按关键词全网发现公开大群并一键勾选加群',
+        run: () => {
+          store.joinOpenTab = 'join'
+          emit('select-tab', 'join')
+        },
+      },
+      {
+        id: 'sub:smart_leave',
+        group: '子模块直达',
+        title: '批量退群与智能废群清理（只读 / 小群 / 低成功率）',
+        desc: '一键从资产库筛选只读禁言群、50 人以下小群或低群发成功率废群并批量退出（自动跳过群主）',
+        run: () => emit('select-tab', 'leave'),
+      },
+      {
+        id: 'sub:bots_matrix',
+        group: '子模块直达',
+        title: 'Telegram 多 Bot 矩阵管理与 7×24 自动托管',
+        desc: '统一管理多个 Telegram Bot：在线改名/简介/命令菜单、Webhook、内联按钮自动回复、AI 知识库客服与全量订阅者广播',
+        run: () => emit('select-tab', 'bots'),
+      },
+      {
+        id: 'sub:bots_global_events',
+        group: '子模块直达',
+        title: '全矩阵多 Bot 聚合实时监控大屏',
+        desc: '跨全部授权 Bot 实时查看用户来信、入群申请人工审批、防广告拦截与一键快捷回复',
+        run: () => {
+          store.botsPresetAction = { openGlobalFeed: true }
+          emit('select-tab', 'bots')
+        },
+      },
+      {
+        id: 'sub:bots_matrix_analytics',
+        group: '子模块直达',
+        title: '全矩阵多 Bot 运营增长漏斗与横向对比排行',
+        desc: '对比全部托管 Bot 的近 14 天新增趋势、活跃留存率、流失预警与一键 CSV 报表导出',
+        run: () => {
+          store.botsPresetAction = { openMatrixAnalytics: true }
+          emit('select-tab', 'bots')
+        },
+      },
+      {
+        id: 'sub:bots_sub_search',
+        group: '子模块直达',
+        title: '跨全矩阵 Bot 受众与群组全局反查',
+        desc: '按 @用户名 / Chat ID / 标签 / 渠道跨全部 Bot 秒搜订阅者、查看去重独立受众并导出 CSV',
+        run: () => {
+          store.botsPresetAction = { openSubSearch: true }
+          emit('select-tab', 'bots')
+        },
+      },
+      {
+        id: 'sub:ai_personas',
+        group: '子模块直达',
+        title: 'AI 批量生成拟真人设池（批量修改资料）',
+        desc: '使用大模型一键生成差异化姓名库与 ≤70 字简介库，支持 JSON 导入导出复用',
+        run: () => emit('select-tab', 'profile'),
       },
     )
   }
@@ -207,13 +298,36 @@ const items = computed<PaletteEntry[]>(() => {
     list.push({
       id: 'sub:apikeys',
       group: '子模块直达',
-      title: '开放 API Key 与出站 JSON Webhook 集成',
-      desc: '签发 tghub_ 自动化令牌、查看 HMAC-SHA256 验签文档与 Webhook 投递流水',
+      title: '开放 API Key、OpenAPI 3.0 规范与出站 Webhook 集成',
+      desc: '签发 tghub_ 自动化令牌、一键下载 OpenAPI 3.0.3 JSON、查看 HMAC-SHA256 验签文档与投递流水',
       run: () => {
         store.settingsOpenTab = 'security'
         emit('select-tab', 'settings')
       },
     })
+  }
+
+  if (store.role !== 'support') {
+    for (const bot of store.managedBots) {
+      const handle = bot.username ? `@${bot.username}` : ''
+      const tagsPart =
+        bot.tags && bot.tags.length > 0 ? ` · ${bot.tags.map((t) => `#${t}`).join(' ')}` : ''
+      const modeLabel = bot.polling_running
+        ? '长轮询运行中'
+        : bot.webhook_url
+          ? 'Webhook'
+          : '待机'
+      list.push({
+        id: `bot:${bot.id}`,
+        group: '直达托管 Bot',
+        title: handle ? `${bot.name} (${handle})` : bot.name,
+        desc: `${bot.status} · ${modeLabel} · ${bot.subscriber_count || 0} 订阅者${tagsPart}`,
+        run: () => {
+          store.botsPresetAction = { botId: bot.id }
+          emit('select-tab', 'bots')
+        },
+      })
+    }
   }
 
   for (const acc of store.accounts) {

@@ -14,16 +14,18 @@ use serde::Deserialize;
 use crate::api::AppState;
 use crate::auth::AuthPrincipal;
 use crate::error::{AppError, AppResult};
-use crate::models::{BroadcastTarget, RelayPreset, TaskKind, TaskRecord};
+use crate::models::{BotInlineButton, BroadcastTarget, RelayPreset, TaskKind, TaskRecord};
 use crate::tasks::workers::{
     ChannelRelayTaskConfig, CleanDialogsTaskConfig, InviteGroupTaskConfig, PostEngageTaskConfig,
-    SpamAppealTaskConfig, TextReplacementRule, append_rendered_relay_footer,
-    apply_relay_body_pipeline, extract_clean_username, fit_relay_text_to_telegram_limit,
-    render_relay_footer, should_skip_relay_content,
+    SpamAppealTaskConfig, TextReplacementRule, apply_relay_body_pipeline, combine_relay_affixes,
+    extract_clean_username, find_bot_relay_self_loop, fit_relay_text_with_affixes,
+    normalize_bot_relay_targets, render_relay_footer, should_skip_relay_content_ext,
+    validate_relay_replacements,
 };
+use crate::telegram::bot_ops::validate_inline_buttons;
 use crate::telegram::parser::parse_message_link;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct SaveRelayPresetReq {
     pub id: Option<String>,
     pub name: String,
@@ -45,6 +47,8 @@ pub struct SaveRelayPresetReq {
     pub replacements: Vec<TextReplacementRule>,
     #[serde(default)]
     pub strip_links: bool,
+    #[serde(default)]
+    pub prepend_header: String,
     #[serde(default)]
     pub append_footer: String,
     #[serde(default = "default_true_req")]
@@ -69,6 +73,24 @@ pub struct SaveRelayPresetReq {
     pub skip_forwarded: bool,
     #[serde(default)]
     pub skip_media_only: bool,
+    #[serde(default)]
+    pub require_media: bool,
+    #[serde(default)]
+    pub dedup_window_mins: u64,
+    #[serde(default)]
+    pub min_text_len: usize,
+    #[serde(default)]
+    pub publish_bot_id: String,
+    #[serde(default)]
+    pub publish_bot_targets: Vec<String>,
+    #[serde(default)]
+    pub publish_bot_buttons: Vec<Vec<BotInlineButton>>,
+    #[serde(default)]
+    pub publish_bot_protect_content: bool,
+    #[serde(default)]
+    pub publish_bot_pin_after_send: bool,
+    #[serde(default)]
+    pub publish_bot_auto_delete_after_mins: u64,
 }
 
 fn clean_bounded_keywords(raw: Vec<String>, max_items: usize, max_chars: usize) -> Vec<String> {
@@ -96,6 +118,7 @@ fn clean_bounded_replacements(
         .map(|r| TextReplacementRule {
             find: r.find.chars().take(200).collect(),
             replace: r.replace.chars().take(200).collect(),
+            is_regex: r.is_regex,
         })
         .collect()
 }
@@ -167,6 +190,36 @@ pub(crate) fn relay_preset_allowed_for_principal(
     refs.into_iter().all(|id| allowed_ids.contains(id))
 }
 
+fn relay_preset_allowed_with_storage(
+    preset: &RelayPreset,
+    principal: &AuthPrincipal,
+    allowed_ids: &HashSet<String>,
+    storage: &crate::storage::Storage,
+) -> bool {
+    if !principal.is_account_scoped() {
+        return true;
+    }
+    let bot_id = preset.publish_bot_id.trim();
+    if !bot_id.is_empty() {
+        match storage.get_managed_bot(bot_id) {
+            Ok(Some(bot)) => {
+                if !crate::api::bots::principal_allows_bot(principal, &bot) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    if preset.sources.is_empty()
+        && preset.targets.is_empty()
+        && preset.standby_tag.trim().is_empty()
+        && !bot_id.is_empty()
+    {
+        return true;
+    }
+    relay_preset_allowed_for_principal(preset, principal, allowed_ids)
+}
+
 /// 列出可复用频道搬运方案预设（遵守账号标签分组隔离）。
 pub async fn list_relay_presets(
     State(state): State<AppState>,
@@ -185,7 +238,9 @@ pub async fn list_relay_presets(
         .collect();
     Ok(Json(
         list.into_iter()
-            .filter(|p| relay_preset_allowed_for_principal(p, &principal, &allowed_ids))
+            .filter(|p| {
+                relay_preset_allowed_with_storage(p, &principal, &allowed_ids, &state.storage)
+            })
             .collect(),
     ))
 }
@@ -245,7 +300,7 @@ pub async fn save_relay_preset(
                 .filter(|a| principal.allows_account(a))
                 .map(|a| a.id)
                 .collect();
-            if !relay_preset_allowed_for_principal(prev, &principal, &allowed_ids) {
+            if !relay_preset_allowed_with_storage(prev, &principal, &allowed_ids, &state.storage) {
                 return Err(AppError::forbidden("无权覆盖其他分组的频道搬运预设方案"));
             }
         }
@@ -313,14 +368,38 @@ pub async fn save_relay_preset(
         })
         .take(50)
         .collect();
+    let publish_bot_id = req.publish_bot_id.trim().to_string();
+    let publish_bot_targets = normalize_bot_relay_targets(&req.publish_bot_targets);
+    let publish_bot_buttons = validate_inline_buttons(&req.publish_bot_buttons)?;
+    if !publish_bot_id.is_empty() {
+        let bot = state
+            .storage
+            .get_managed_bot(&publish_bot_id)?
+            .ok_or_else(|| AppError::bad_request("选择的协同发布 Bot 不存在"))?;
+        if !crate::api::bots::principal_allows_bot(&principal, &bot) {
+            return Err(AppError::forbidden(
+                "当前角色受账号分组隔离约束，无权绑定未授权分组下的托管 Bot",
+            ));
+        }
+    }
     if principal.is_account_scoped()
         && clean_sources.is_empty()
         && clean_targets.is_empty()
         && standby_tag.is_empty()
+        && publish_bot_id.is_empty()
     {
         return Err(AppError::bad_request(
-            "当前角色受账号分组隔离约束，保存搬运预设至少需绑定 1 个源/目标频道或授权热备标签",
+            "当前角色受账号分组隔离约束，保存搬运预设至少需绑定 1 个源/目标频道、授权 Bot 或授权热备标签",
         ));
+    }
+    if !clean_sources.is_empty() && !publish_bot_targets.is_empty() {
+        let bot_loops = find_bot_relay_self_loop(&clean_sources, &publish_bot_targets);
+        if !bot_loops.is_empty() {
+            return Err(AppError::bad_request(format!(
+                "Bot 协同发布目标（{}）与监听源频道重叠，为防止 7×24 死循环自转发已拦截",
+                bot_loops.join("、")
+            )));
+        }
     }
     if !clean_sources.is_empty() && !clean_targets.is_empty() {
         let self_overlaps = find_self_relay_overlap(&clean_sources, &clean_targets);
@@ -343,6 +422,8 @@ pub async fn save_relay_preset(
         }
     }
     let send_interval = req.send_interval.min(3600);
+    let clean_replacements = clean_bounded_replacements(req.replacements, 40);
+    validate_relay_replacements(&clean_replacements)?;
     let preset = RelayPreset {
         id: preset_id,
         name: name.chars().take(80).collect(),
@@ -356,8 +437,9 @@ pub async fn save_relay_preset(
             .map(|m| m.clamp(send_interval, 3600)),
         include_keywords: clean_bounded_keywords(req.include_keywords, 50, 120),
         exclude_keywords: clean_bounded_keywords(req.exclude_keywords, 50, 120),
-        replacements: clean_bounded_replacements(req.replacements, 40),
+        replacements: clean_replacements,
         strip_links: req.strip_links,
+        prepend_header: req.prepend_header.trim().chars().take(500).collect(),
         append_footer: req.append_footer.trim().chars().take(1000).collect(),
         drop_author: req.drop_author,
         ai_rewrite: req.ai_rewrite,
@@ -370,6 +452,15 @@ pub async fn save_relay_preset(
         backfill_count: req.backfill_count.min(30),
         skip_forwarded: req.skip_forwarded,
         skip_media_only: req.skip_media_only,
+        require_media: req.require_media,
+        dedup_window_mins: req.dedup_window_mins.min(10080),
+        min_text_len: req.min_text_len.min(2000),
+        publish_bot_id,
+        publish_bot_targets,
+        publish_bot_buttons,
+        publish_bot_protect_content: req.publish_bot_protect_content,
+        publish_bot_pin_after_send: req.publish_bot_pin_after_send,
+        publish_bot_auto_delete_after_mins: req.publish_bot_auto_delete_after_mins.min(1440),
         created_at,
         updated_at: now,
     };
@@ -404,7 +495,7 @@ pub async fn delete_relay_preset(
             .map(|a| a.id)
             .collect();
         if let Some(ref prev) = existing {
-            if !relay_preset_allowed_for_principal(prev, &principal, &allowed_ids) {
+            if !relay_preset_allowed_with_storage(prev, &principal, &allowed_ids, &state.storage) {
                 return Err(AppError::forbidden("无权删除其他分组的频道搬运预设方案"));
             }
         }
@@ -426,10 +517,11 @@ pub async fn delete_relay_preset(
 
 // ---------- 1. 7x24 Channel / Group Auto-Relay ----------
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct CreateRelayReq {
     pub name: Option<String>,
     pub sources: Vec<BroadcastTarget>,
+    #[serde(default)]
     pub targets: Vec<BroadcastTarget>,
     #[serde(default = "default_poll_15")]
     pub poll_interval_secs: u64,
@@ -445,6 +537,8 @@ pub struct CreateRelayReq {
     pub replacements: Vec<TextReplacementRule>,
     #[serde(default)]
     pub strip_links: bool,
+    #[serde(default)]
+    pub prepend_header: String,
     #[serde(default)]
     pub append_footer: String,
     #[serde(default = "default_true_req")]
@@ -469,6 +563,24 @@ pub struct CreateRelayReq {
     pub skip_forwarded: bool,
     #[serde(default)]
     pub skip_media_only: bool,
+    #[serde(default)]
+    pub require_media: bool,
+    #[serde(default)]
+    pub dedup_window_mins: u64,
+    #[serde(default)]
+    pub min_text_len: usize,
+    #[serde(default)]
+    pub publish_bot_id: String,
+    #[serde(default)]
+    pub publish_bot_targets: Vec<String>,
+    #[serde(default)]
+    pub publish_bot_buttons: Vec<Vec<BotInlineButton>>,
+    #[serde(default)]
+    pub publish_bot_protect_content: bool,
+    #[serde(default)]
+    pub publish_bot_pin_after_send: bool,
+    #[serde(default)]
+    pub publish_bot_auto_delete_after_mins: u64,
 }
 
 fn default_poll_15() -> u64 {
@@ -513,11 +625,37 @@ pub async fn create_relay_task(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<CreateRelayReq>,
 ) -> AppResult<Json<TaskRecord>> {
+    let publish_bot_id = req.publish_bot_id.trim().to_string();
+    let publish_bot_targets = if publish_bot_id.is_empty() {
+        Vec::new()
+    } else {
+        normalize_bot_relay_targets(&req.publish_bot_targets)
+    };
+    let publish_bot_buttons = validate_inline_buttons(&req.publish_bot_buttons)?;
+    let has_bot_publish = !publish_bot_id.is_empty() && !publish_bot_targets.is_empty();
+    if !publish_bot_id.is_empty() {
+        let bot = state
+            .storage
+            .get_managed_bot(&publish_bot_id)?
+            .ok_or_else(|| AppError::bad_request("选择的协同发布 Bot 不存在"))?;
+        if !crate::api::bots::principal_allows_bot(&principal, &bot) {
+            return Err(AppError::forbidden(
+                "当前账号受分组标签隔离约束，无权使用该托管 Bot 发布",
+            ));
+        }
+        if publish_bot_targets.is_empty() {
+            return Err(AppError::bad_request(
+                "已启用托管 Bot 协同发布，请至少填写 1 个有效的目标频道/群组（@channel 或 -100...）",
+            ));
+        }
+    }
     if req.sources.is_empty() {
         return Err(AppError::bad_request("请至少选择一个监听源频道 / 群组"));
     }
-    if req.targets.is_empty() {
-        return Err(AppError::bad_request("请至少选择一个搬运发布的目标频道 / 群组"));
+    if req.targets.is_empty() && !has_bot_publish {
+        return Err(AppError::bad_request(
+            "请至少选择一个个人号发布目标，或启用「托管 Bot 协同发布」并填写目标频道",
+        ));
     }
     if req.sources.len() > 500 || req.targets.len() > 500 {
         return Err(AppError::bad_request("频道搬运的源或目标列表单次最多提交 500 项"));
@@ -586,8 +724,19 @@ pub async fn create_relay_task(
     if sources.is_empty() {
         return Err(AppError::bad_request("请至少选择一个监听源频道 / 群组"));
     }
-    if targets.is_empty() {
-        return Err(AppError::bad_request("请至少选择一个搬运发布的目标频道 / 群组"));
+    if targets.is_empty() && !has_bot_publish {
+        return Err(AppError::bad_request(
+            "请至少选择一个搬运发布的目标频道 / 群组（或启用托管 Bot 协同发布）",
+        ));
+    }
+    if !publish_bot_targets.is_empty() {
+        let bot_loops = find_bot_relay_self_loop(&sources, &publish_bot_targets);
+        if !bot_loops.is_empty() {
+            return Err(AppError::bad_request(format!(
+                "Bot 协同发布目标（{}）与监听源频道重叠，为防止 7×24 死循环自转发已拦截",
+                bot_loops.join("、")
+            )));
+        }
     }
     let self_overlaps = find_self_relay_overlap(&sources, &targets);
     if !self_overlaps.is_empty() {
@@ -639,7 +788,9 @@ pub async fn create_relay_task(
         )));
     }
     let src_cnt = sources.len();
-    let tgt_cnt = targets.len();
+    let tgt_cnt = targets.len() + publish_bot_targets.len();
+    let clean_replacements = clean_bounded_replacements(req.replacements, 40);
+    validate_relay_replacements(&clean_replacements)?;
     let cfg = ChannelRelayTaskConfig {
         sources,
         targets,
@@ -648,8 +799,9 @@ pub async fn create_relay_task(
         send_interval_max,
         include_keywords: clean_bounded_keywords(req.include_keywords, 50, 120),
         exclude_keywords: clean_bounded_keywords(req.exclude_keywords, 50, 120),
-        replacements: clean_bounded_replacements(req.replacements, 40),
+        replacements: clean_replacements,
         strip_links: req.strip_links,
+        prepend_header: req.prepend_header.trim().chars().take(500).collect(),
         append_footer: req.append_footer.trim().chars().take(1000).collect(),
         drop_author: req.drop_author,
         ai_rewrite: req.ai_rewrite,
@@ -662,6 +814,15 @@ pub async fn create_relay_task(
         backfill_count: req.backfill_count.min(30),
         skip_forwarded: req.skip_forwarded,
         skip_media_only: req.skip_media_only,
+        require_media: req.require_media,
+        dedup_window_mins: req.dedup_window_mins.min(10080),
+        min_text_len: req.min_text_len.min(2000),
+        publish_bot_id,
+        publish_bot_targets,
+        publish_bot_buttons,
+        publish_bot_protect_content: req.publish_bot_protect_content,
+        publish_bot_pin_after_send: req.publish_bot_pin_after_send,
+        publish_bot_auto_delete_after_mins: req.publish_bot_auto_delete_after_mins.min(1440),
     };
     let name = req
         .name
@@ -701,6 +862,8 @@ pub struct PreviewRelayReq {
     #[serde(default)]
     pub strip_links: bool,
     #[serde(default)]
+    pub prepend_header: String,
+    #[serde(default)]
     pub append_footer: String,
     #[serde(default)]
     pub ai_rewrite: bool,
@@ -710,6 +873,10 @@ pub struct PreviewRelayReq {
     pub skip_forwarded: bool,
     #[serde(default)]
     pub skip_media_only: bool,
+    #[serde(default)]
+    pub require_media: bool,
+    #[serde(default)]
+    pub min_text_len: usize,
     #[serde(default)]
     pub sample_is_forwarded: bool,
     #[serde(default)]
@@ -737,15 +904,19 @@ pub async fn preview_relay_pipeline(
     let clean_include = clean_bounded_keywords(req.include_keywords, 50, 120);
     let clean_exclude = clean_bounded_keywords(req.exclude_keywords, 50, 120);
     let clean_replacements = clean_bounded_replacements(req.replacements, 40);
+    validate_relay_replacements(&clean_replacements)?;
+    let clean_header: String = req.prepend_header.trim().chars().take(500).collect();
     let clean_footer: String = req.append_footer.trim().chars().take(1000).collect();
     let clean_ai_prompt: String = req.ai_prompt.trim().chars().take(1200).collect();
+    let min_text_len = req.min_text_len.min(2000);
     let max_utf16_len = if req.sample_has_media { 1024 } else { 4096 };
-    if let Some(skip_reason) = should_skip_relay_content(
+    if let Some(skip_reason) = should_skip_relay_content_ext(
         sample,
         req.sample_has_media,
         req.sample_is_forwarded,
         req.skip_forwarded,
         req.skip_media_only,
+        req.require_media,
     ) {
         return Ok(Json(serde_json::json!({
             "passed": false,
@@ -784,6 +955,23 @@ pub async fn preview_relay_pipeline(
         })));
     };
 
+    if min_text_len > 0 && body_text.trim().chars().count() < min_text_len {
+        return Ok(Json(serde_json::json!({
+            "passed": false,
+            "modified": modified,
+            "output_text": "",
+            "utf16_len": 0,
+            "max_utf16_len": max_utf16_len,
+            "truncated": false,
+            "ai_used": false,
+            "ai_error": serde_json::Value::Null,
+            "reason": format!(
+                "清洗后正文仅 {} 字，低于最短字数门槛（{min_text_len} 字），该帖将被自动跳过",
+                body_text.trim().chars().count()
+            ),
+        })));
+    }
+
     let mut ai_used = false;
     let mut ai_error: Option<String> = None;
     if req.ai_rewrite && !body_text.trim().is_empty() {
@@ -802,15 +990,17 @@ pub async fn preview_relay_pipeline(
         }
     }
 
+    let rendered_header = render_relay_footer(&clean_header, &src_title);
     let rendered_footer = render_relay_footer(&clean_footer, &src_title);
-    let (raw_combined, footer_modified) = append_rendered_relay_footer(&body_text, &rendered_footer);
-    if footer_modified {
+    let (raw_combined, affix_modified) =
+        combine_relay_affixes(&rendered_header, &body_text, &rendered_footer);
+    if affix_modified {
         modified = true;
     }
     let truncated = raw_combined.trim().encode_utf16().count() > max_utf16_len;
     let output_text = if truncated {
         modified = true;
-        fit_relay_text_to_telegram_limit(&body_text, &rendered_footer, max_utf16_len)
+        fit_relay_text_with_affixes(&rendered_header, &body_text, &rendered_footer, max_utf16_len)
     } else {
         raw_combined
     };
@@ -854,6 +1044,8 @@ pub struct StartInviteReq {
     pub interval_max: Option<u64>,
     #[serde(default = "default_inv_limit_20")]
     pub daily_limit_per_account: usize,
+    #[serde(default)]
+    pub standby_tag: String,
 }
 
 fn default_inv_20() -> u64 {
@@ -913,6 +1105,19 @@ pub async fn start_invite_task(
         .interval_max
         .filter(|&m| m > 0)
         .map(|m| m.clamp(interval, 3600));
+    let standby_tag: String = req
+        .standby_tag
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .chars()
+        .take(40)
+        .collect();
+    if !standby_tag.is_empty() && !principal.allows_tag(&standby_tag) {
+        return Err(AppError::forbidden(format!(
+            "当前账号无权绑定未授权的热备标签池「#{standby_tag}」"
+        )));
+    }
     let total = targets.len();
     let acc_cnt = account_ids.len();
     let cfg = InviteGroupTaskConfig {
@@ -922,6 +1127,7 @@ pub async fn start_invite_task(
         interval,
         interval_max,
         daily_limit_per_account: req.daily_limit_per_account.min(1000),
+        standby_tag,
     };
     let name = req
         .name
@@ -953,7 +1159,10 @@ pub async fn start_invite_task(
 pub struct StartEngageReq {
     pub name: Option<String>,
     pub account_ids: Vec<String>,
+    #[serde(default)]
     pub post_link: String,
+    #[serde(default)]
+    pub post_links: Vec<String>,
     #[serde(default = "default_true_req")]
     pub increment_view: bool,
     #[serde(default = "default_true_req")]
@@ -993,17 +1202,39 @@ pub async fn start_engage_task(
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请至少选择一个参与互动的账号"));
     }
-    let post_link = req.post_link.trim().to_string();
-    let parsed_post = parse_message_link(&post_link)?;
-    if let crate::telegram::parser::MessageSource::ChannelId { bare_channel_id, .. } = parsed_post {
-        if bare_channel_id
-            .checked_add(1_000_000_000_000i64)
-            .and_then(|v| v.checked_neg())
-            .is_none()
-        {
-            return Err(AppError::bad_request("帖子链接中的私有频道 ID 超出有效范围"));
+    let mut seen_links = HashSet::new();
+    let mut post_links: Vec<String> = Vec::new();
+    for raw in &req.post_links {
+        let t = raw.trim();
+        if !t.is_empty() && seen_links.insert(t.to_ascii_lowercase()) {
+            post_links.push(t.to_string());
         }
     }
+    if post_links.is_empty() {
+        let single = req.post_link.trim();
+        if !single.is_empty() {
+            post_links.push(single.to_string());
+        }
+    }
+    if post_links.is_empty() {
+        return Err(AppError::bad_request("请至少填写一条有效的频道帖子链接"));
+    }
+    if post_links.len() > 20 {
+        return Err(AppError::bad_request("单次批量帖子氛围互动最多支持 20 条帖子链接"));
+    }
+    for link in &post_links {
+        let parsed_post = parse_message_link(link)?;
+        if let crate::telegram::parser::MessageSource::ChannelId { bare_channel_id, .. } = parsed_post {
+            if bare_channel_id
+                .checked_add(1_000_000_000_000i64)
+                .and_then(|v| v.checked_neg())
+                .is_none()
+            {
+                return Err(AppError::bad_request("帖子链接中的私有频道 ID 超出有效范围"));
+            }
+        }
+    }
+    let post_link = post_links[0].clone();
     if req.reaction_emojis.len() > 200 {
         return Err(AppError::bad_request("表情反应列表单次最多提交 200 项"));
     }
@@ -1061,10 +1292,13 @@ pub async fn start_engage_task(
         .interval_max
         .filter(|&m| m > 0)
         .map(|m| m.clamp(interval, 3600));
-    let total = account_ids.len();
+    let acc_count = account_ids.len();
+    let post_count = post_links.len();
+    let total = acc_count.saturating_mul(post_count);
     let cfg = PostEngageTaskConfig {
         account_ids,
         post_link: post_link.clone(),
+        post_links,
         increment_view: req.increment_view,
         send_reaction: req.send_reaction,
         reaction_emojis: emojis,
@@ -1081,7 +1315,13 @@ pub async fn start_engage_task(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(80).collect::<String>())
-        .unwrap_or_else(|| format!("帖子氛围互动 ({total}号)"));
+        .unwrap_or_else(|| {
+            if post_count > 1 {
+                format!("批量帖子氛围互动 ({acc_count}号×{post_count}帖)")
+            } else {
+                format!("帖子氛围互动 ({acc_count}号)")
+            }
+        });
     let task = state.tasks.start_task(
         name.clone(),
         TaskKind::PostEngage,
@@ -1093,7 +1333,11 @@ pub async fn start_engage_task(
         "-",
         "创建定向帖子互动",
         "成功",
-        &format!("{name} · {post_link}"),
+        &if post_count > 1 {
+            format!("{name} · 共 {post_count} 帖（首帖 {post_link}）")
+        } else {
+            format!("{name} · {post_link}")
+        },
         &principal.username,
     );
     Ok(Json(task))

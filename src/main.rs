@@ -112,6 +112,8 @@ async fn main() -> anyhow::Result<()> {
         shutdown_cancel.clone(),
     );
     tasks.spawn_boot_auto_resume(shutdown_cancel.clone());
+    crate::telegram::bot_ops::BotRunnerManager::global()
+        .start_enabled_bots_on_boot(Arc::clone(&storage), shutdown_cancel.clone());
 
     let serve_tasks = Arc::clone(&tasks);
     let serve_cancel = shutdown_cancel.clone();
@@ -157,6 +159,7 @@ async fn main() -> anyhow::Result<()> {
         phone_logins.clear_all(),
     )
     .await;
+    crate::telegram::bot_ops::BotRunnerManager::global().stop_all();
     let remaining = tasks
         .wait_all_stopped(std::time::Duration::from_secs(4))
         .await;

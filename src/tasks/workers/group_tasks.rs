@@ -815,8 +815,36 @@ fn prune_left_groups_cache(mgr: &TaskManager, account_id: &str, left_ids: &HashS
 
 // ---------- 7. Mute & Archive ----------
 
-/// 执行一键静音并归档任务：对账号下非白名单对话批量开启免打扰并移入归档文件夹。
-pub(super) async fn run_mute_archive(mgr: &TaskManager, task: &mut TaskRecord, cancel: &CancellationToken) {
+/// 解析静音归档任务的有效账号列表（优先使用 `account_ids`，兼容单账号旧字段 `account_id`，保序去重）。
+pub(crate) fn resolve_mute_archive_target_ids(cfg: &MuteArchiveTaskConfig) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    if !cfg.account_ids.is_empty() {
+        for id in &cfg.account_ids {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    if out.is_empty() {
+        let trimmed = cfg.account_id.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+/// 执行一键静音并归档任务：
+/// - 单账号模式：按群组/频道逐条记录 `ma:{gid}` 明细；
+/// - 多账号批量模式：按受控并发（1..=3）逐号静音归档非白名单对话，支持断点续跑（跳过已完成的 `acc:{aid}`）。
+pub(super) async fn run_mute_archive(
+    mgr: &Arc<TaskManager>,
+    task: &mut TaskRecord,
+    skip_keys: &HashSet<String>,
+    cancel: &CancellationToken,
+) {
     let cfg: MuteArchiveTaskConfig = match serde_json::from_value(task.config.clone()) {
         Ok(c) => c,
         Err(e) => {
@@ -824,69 +852,222 @@ pub(super) async fn run_mute_archive(mgr: &TaskManager, task: &mut TaskRecord, c
             return;
         }
     };
-    let settings = mgr.storage.get_settings().unwrap_or_default();
-    let Some(acc) = mgr.storage.get_account(&cfg.account_id).ok().flatten() else {
-        mgr.finish_worker(task, "异常结束", "账号不存在");
+    let target_ids = resolve_mute_archive_target_ids(&cfg);
+    if target_ids.is_empty() {
+        mgr.finish_worker(task, "异常结束", "未指定待静音归档账号");
         return;
-    };
-    let label = acc.display_label();
-    let mut seq = mgr
-        .storage
-        .list_task_items(&task.id)
-        .ok()
-        .and_then(|v| v.iter().map(|i| i.seq).max())
-        .unwrap_or(0);
+    }
+    let settings = mgr.storage.get_settings().unwrap_or_default();
 
-    let res = mute_and_archive_account(
-        &acc,
-        &cfg.exclusions,
-        &settings,
-        &mgr.history_pool,
-        &mgr.limiter,
-        cancel,
-        |gid, title, state, note| {
-            seq += 1;
-            if state == "失败" {
-                mgr.record_account_runtime_issue_from_note(&acc.id, note);
+    // 单账号路径保持与既有 per-dialog 行为完全一致
+    if target_ids.len() == 1 && cfg.account_ids.len() <= 1 {
+        let Some(acc) = mgr.storage.get_account(&target_ids[0]).ok().flatten() else {
+            mgr.finish_worker(task, "异常结束", "账号不存在");
+            return;
+        };
+        let label = acc.display_label();
+        let mut seq = mgr
+            .storage
+            .list_task_items(&task.id)
+            .ok()
+            .and_then(|v| v.iter().map(|i| i.seq).max())
+            .unwrap_or(0);
+
+        let res = mute_and_archive_account(
+            &acc,
+            &cfg.exclusions,
+            &settings,
+            &mgr.history_pool,
+            &mgr.limiter,
+            cancel,
+            |gid, title, state, note| {
+                seq += 1;
+                if state == "失败" {
+                    mgr.record_account_runtime_issue_from_note(&acc.id, note);
+                }
+                mgr.record_item(&task.id, format!("ma:{gid}"), seq, &label, title, state, note);
+                mgr.append_log(&acc.phone, "静音归档", state, &format!("{title}：{note}"));
+                task.total = seq as usize;
+                mgr.recount_task_from_items(task);
+                task.summary = format!("已处理 {} 个群组/频道", seq);
+                mgr.save_task_snapshot(task);
+            },
+        )
+        .await;
+
+        match res {
+            Ok(note) => {
+                let st = if cancel.is_cancelled() {
+                    "已停止"
+                } else if task.failed > 0 {
+                    "完成（有失败）"
+                } else {
+                    "已完成"
+                };
+                mgr.finish_worker(task, st, &note);
             }
-            mgr.record_item(&task.id, format!("ma:{gid}"), seq, &label, title, state, note);
-            mgr.append_log(&acc.phone, "静音归档", state, &format!("{title}：{note}"));
-            task.total = seq as usize;
-            mgr.recount_task_from_items(task);
-            task.summary = format!("已处理 {} 个群组/频道", seq);
-            mgr.save_task_snapshot(task);
-        },
-    )
-    .await;
-
-    match res {
-        Ok(note) => {
-            let st = if cancel.is_cancelled() {
-                "已停止"
-            } else if task.failed > 0 {
-                "完成（有失败）"
-            } else {
-                "已完成"
-            };
-            mgr.finish_worker(task, st, &note);
+            Err(e) => {
+                if cancel.is_cancelled() {
+                    mgr.finish_worker(task, "已停止", "静音归档已手动停止");
+                    return;
+                }
+                let msg = e.to_string();
+                mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
+                if matches!(
+                    classify_runtime_issue_from_note(&msg),
+                    Some(AccountRuntimeIssue::AuthInvalid | AccountRuntimeIssue::Frozen)
+                ) {
+                    mgr.invalidate_account_session(&acc.id).await;
+                }
+                let st = super::broadcast_tasks::classify_broadcast_stop_status(&msg);
+                mgr.finish_worker(task, st, &msg);
+            }
         }
-        Err(e) => {
-            if cancel.is_cancelled() {
-                mgr.finish_worker(task, "已停止", "静音归档已手动停止");
+        return;
+    }
+
+    // 多账号批量静音归档（按账号粒度断点续跑 + 有界并发）
+    task.total = target_ids.len();
+    mgr.save_task_snapshot(task);
+
+    let concurrency = cfg.concurrency.clamp(1, 3).min(target_ids.len().max(1));
+    let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
+    let task_lock = Arc::new(StdMutex::new(task.clone()));
+    let settings_arc = Arc::new(settings);
+    let exclusions_arc = Arc::new(cfg.exclusions.clone());
+    let mut handles = Vec::with_capacity(target_ids.len());
+
+    for (idx, aid) in target_ids.iter().enumerate() {
+        let key = format!("acc:{aid}");
+        if skip_keys.contains(&key) {
+            continue;
+        }
+        let seq = (idx + 1) as i64;
+        let aid = aid.clone();
+        let mgr_c = Arc::clone(mgr);
+        let cancel_c = cancel.clone();
+        let sem_c = Arc::clone(&sem);
+        let task_lock_c = Arc::clone(&task_lock);
+        let settings_c = Arc::clone(&settings_arc);
+        let exclusions_c = Arc::clone(&exclusions_arc);
+        let task_id = task.id.clone();
+
+        handles.push(tokio::spawn(async move {
+            let _permit = tokio::select! {
+                biased;
+                _ = cancel_c.cancelled() => return,
+                p = sem_c.acquire_owned() => match p {
+                    Ok(v) => v,
+                    Err(_) => return,
+                }
+            };
+            if cancel_c.is_cancelled() {
                 return;
             }
-            let msg = e.to_string();
-            mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
-            if matches!(
-                classify_runtime_issue_from_note(&msg),
-                Some(AccountRuntimeIssue::AuthInvalid | AccountRuntimeIssue::Frozen)
-            ) {
-                mgr.invalidate_account_session(&acc.id).await;
+            let Some(acc) = mgr_c.storage.get_account(&aid).ok().flatten() else {
+                mgr_c.record_item(&task_id, &key, seq, &aid, "-", "跳过", "账号不存在");
+                let mut t = lock_or_recover(&task_lock_c);
+                mgr_c.recount_task_from_items(&mut t);
+                mgr_c.save_task_snapshot(&mut t);
+                return;
+            };
+            let label = acc.display_label();
+            mgr_c.record_item(&task_id, &key, seq, &label, "全部非白名单会话", "执行中", "正在扫描并静音归档…");
+            let mut processed_dialogs = 0usize;
+            let mut failed_dialogs = 0usize;
+            let res = mute_and_archive_account(
+                &acc,
+                &exclusions_c,
+                &settings_c,
+                &mgr_c.history_pool,
+                &mgr_c.limiter,
+                &cancel_c,
+                |_gid, _title, st, _note| {
+                    processed_dialogs += 1;
+                    if st == "失败" {
+                        failed_dialogs += 1;
+                    }
+                },
+            )
+            .await;
+
+            match res {
+                Ok(note) => {
+                    if cancel_c.is_cancelled() {
+                        mgr_c.record_item(
+                            &task_id,
+                            &key,
+                            seq,
+                            &label,
+                            "全部非白名单会话",
+                            "未完成",
+                            "任务已停止（可续跑补齐）",
+                        );
+                    } else if failed_dialogs > 0 {
+                        let full = format!("{note}（处理 {processed_dialogs} 个，失败 {failed_dialogs} 个）");
+                        mgr_c.record_item(&task_id, &key, seq, &label, "全部非白名单会话", "失败", &full);
+                        mgr_c.append_log(&acc.phone, "批量静音归档", "失败", &full);
+                    } else {
+                        mgr_c.record_item(&task_id, &key, seq, &label, "全部非白名单会话", "已静音并归档", &note);
+                        mgr_c.append_log(&acc.phone, "批量静音归档", "成功", &note);
+                    }
+                }
+                Err(e) => {
+                    if cancel_c.is_cancelled() {
+                        mgr_c.record_item(
+                            &task_id,
+                            &key,
+                            seq,
+                            &label,
+                            "全部非白名单会话",
+                            "未完成",
+                            "任务已停止（可续跑补齐）",
+                        );
+                    } else {
+                        let msg = e.to_string();
+                        mgr_c.record_account_runtime_issue_from_note(&acc.id, &msg);
+                        if matches!(
+                            classify_runtime_issue_from_note(&msg),
+                            Some(AccountRuntimeIssue::AuthInvalid | AccountRuntimeIssue::Frozen)
+                        ) {
+                            mgr_c.invalidate_account_session(&acc.id).await;
+                        }
+                        mgr_c.record_item(&task_id, &key, seq, &label, "全部非白名单会话", "失败", &msg);
+                        mgr_c.append_log(&acc.phone, "批量静音归档", "失败", &msg);
+                    }
+                }
             }
-            let st = super::broadcast_tasks::classify_broadcast_stop_status(&msg);
-            mgr.finish_worker(task, st, &msg);
-        }
+            let mut t = lock_or_recover(&task_lock_c);
+            mgr_c.recount_task_from_items(&mut t);
+            t.summary = format!(
+                "已处理 {}/{} 个账号（成功 {} · 失败 {}）",
+                t.succeeded + t.failed + t.skipped,
+                t.total,
+                t.succeeded,
+                t.failed
+            );
+            mgr_c.save_task_snapshot(&mut t);
+        }));
     }
+
+    for h in handles {
+        let _ = h.await;
+    }
+    let mut final_task = lock_or_recover(&task_lock).clone();
+    mgr.recount_task_from_items(&mut final_task);
+    let st = if cancel.is_cancelled() {
+        "已停止"
+    } else if final_task.failed > 0 {
+        "完成（有失败）"
+    } else {
+        "已完成"
+    };
+    let summary = format!(
+        "批量静音归档结束：成功 {} · 失败 {} · 跳过 {}",
+        final_task.succeeded, final_task.failed, final_task.skipped
+    );
+    mgr.finish_worker(&mut final_task, st, &summary);
+    *task = final_task;
 }
 
 // ---------- 8. Batch Sync Joined Groups Cache ----------

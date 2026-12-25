@@ -3,7 +3,7 @@
  * 通用话术模板与 Spintax 随机预览工具栏：支持一键插入模板、保存新模板及实时生成随机展开示例。
  */
 import { computed, nextTick, ref, watch } from 'vue'
-import { BookmarkPlus, BookOpen, Copy, Download, Pencil, Search, Shuffle, Sparkles, Trash2, Upload, X } from 'lucide-vue-next'
+import { BookmarkPlus, BookOpen, Copy, Download, Languages, Pencil, Search, Shuffle, Sparkles, Trash2, Upload, X } from 'lucide-vue-next'
 import { api, type MessageTemplate } from '../api/client'
 import { useEscapeKey } from '../composables/useEscapeKey'
 import { askConfirm, refreshTemplates, store, toast } from '../stores/app'
@@ -12,6 +12,7 @@ import AppSelect from './AppSelect.vue'
 const props = defineProps<{
   modelValue: string
   category: 'broadcast' | 'direct'
+  parseMode?: 'plain' | 'markdown' | 'html'
 }>()
 
 const emit = defineEmits<{
@@ -351,6 +352,120 @@ function insertExample() {
   const snippet = '{你好|您好|Hi}，'
   emit('update:modelValue', props.modelValue ? `${props.modelValue}${snippet}` : `${snippet}欢迎了解详情 #{{rand4}}`)
 }
+
+const variableChips = computed<{ token: string; label: string }[]>(() =>
+  props.category === 'broadcast'
+    ? [
+        { token: '{{group_title}}', label: '群名' },
+        { token: '{{date}}', label: '日期' },
+        { token: '{{time}}', label: '时间' },
+        { token: '{{rand4}}', label: '随机4码' },
+      ]
+    : [
+        { token: '{{name}}', label: '对方昵称' },
+        { token: '{{username}}', label: '@用户名' },
+        { token: '{{date}}', label: '日期' },
+        { token: '{{time}}', label: '时间' },
+        { token: '{{rand4}}', label: '随机4码' },
+      ],
+)
+
+function insertVariableToken(token: string) {
+  emit('update:modelValue', `${props.modelValue || ''}${token}`)
+}
+
+const formatSnippets = computed<{ label: string; snippet: string; title: string }[]>(() => {
+  if (props.parseMode === 'html') {
+    return [
+      { label: 'B', snippet: '<b>加粗文字</b>', title: 'HTML 加粗 <b>' },
+      { label: 'I', snippet: '<i>斜体文字</i>', title: 'HTML 斜体 <i>' },
+      { label: 'U', snippet: '<u>下划线</u>', title: 'HTML 下划线 <u>' },
+      { label: 'S', snippet: '<s>删除线</s>', title: 'HTML 删除线 <s>' },
+      { label: '</>', snippet: '<code>等宽代码</code>', title: 'HTML 行内代码 <code>' },
+      { label: '剧透', snippet: '<tg-spoiler>隐藏内容</tg-spoiler>', title: 'Telegram 剧透遮罩 <tg-spoiler>' },
+      { label: '链接', snippet: '<a href="https://t.me/">点击查看</a>', title: 'HTML 超链接 <a>' },
+    ]
+  }
+  if (props.parseMode === 'markdown') {
+    return [
+      { label: 'B', snippet: '**加粗文字**', title: 'Markdown 加粗' },
+      { label: 'I', snippet: '__斜体文字__', title: 'Markdown 斜体' },
+      { label: 'S', snippet: '~~删除线~~', title: 'Markdown 删除线' },
+      { label: '</>', snippet: '`等宽代码`', title: 'Markdown 行内代码' },
+      { label: '剧透', snippet: '||隐藏内容||', title: 'Telegram 剧透遮罩' },
+      { label: '链接', snippet: '[点击查看](https://t.me/)', title: 'Markdown 超链接' },
+    ]
+  }
+  return []
+})
+
+function insertFormatSnippet(snippet: string) {
+  const cur = props.modelValue || ''
+  emit('update:modelValue', cur ? `${cur} ${snippet}` : snippet)
+}
+
+// 一键跨境营销文案翻译（复用已配置的翻译/大模型引擎）
+const translateMenuOpen = ref(false)
+const translating = ref(false)
+const CAMPAIGN_LANGS: { code: string; label: string }[] = [
+  { code: 'English', label: 'English (英文)' },
+  { code: 'Russian', label: 'Русский (俄文)' },
+  { code: 'Spanish', label: 'Español (西语)' },
+  { code: 'Vietnamese', label: 'Tiếng Việt (越语)' },
+  { code: 'Indonesian', label: 'Bahasa Indonesia (印尼)' },
+  { code: 'Portuguese', label: 'Português (葡语)' },
+  { code: 'Japanese', label: '日本語 (日语)' },
+  { code: 'Korean', label: '한국어 (韩语)' },
+  { code: 'Traditional Chinese', label: '繁體中文' },
+  { code: 'Arabic', label: 'العربية (阿语)' },
+  { code: 'Simplified Chinese', label: '简体中文' },
+]
+
+async function translateCampaignCopy(targetLang: string, label: string) {
+  translateMenuOpen.value = false
+  if (translating.value) return
+  const src = (props.modelValue || '').trim()
+  if (!src) return toast('请先输入需要翻译的文案内容', 'info')
+  translating.value = true
+  try {
+    const res = await api.translateInboxText(src, targetLang)
+    if (res.translated?.trim()) {
+      emit('update:modelValue', res.translated.trim())
+      toast(`已将当前文案翻译为 ${label}`, 'success')
+    }
+  } catch (e: any) {
+    toast(e?.message || '翻译文案失败', 'error')
+  } finally {
+    translating.value = false
+  }
+}
+
+/** 实时检测单花括号 Spintax 是否存在未闭合或多余的 `{` / `}`（自动跳过 `{{var}}` 模板变量），防错发乱码。 */
+const spintaxBraceWarning = computed<string>(() => {
+  const src = props.modelValue || ''
+  if (!src.includes('{') && !src.includes('}')) return ''
+  const strippedVars = src.replace(/\{\{[a-zA-Z0-9_]+\}\}/g, '')
+  let depth = 0
+  let extraClose = 0
+  for (const ch of strippedVars) {
+    if (ch === '{') {
+      depth += 1
+    } else if (ch === '}') {
+      if (depth > 0) depth -= 1
+      else extraClose += 1
+    }
+  }
+  if (depth > 0 && extraClose > 0) {
+    return `Spintax 花括号不配对：存在 ${depth} 个未闭合 "{" 与 ${extraClose} 个多余 "}"，发送时将按原字符发出`
+  }
+  if (depth > 0) {
+    return `Spintax 语法提醒：有 ${depth} 个 "{" 尚未闭合，建议补齐 "}" 后再批量发送`
+  }
+  if (extraClose > 0) {
+    return `Spintax 语法提醒：存在 ${extraClose} 个多余的 "}"，请检查括号配对`
+  }
+  return ''
+})
 </script>
 
 <template>
@@ -402,7 +517,76 @@ function insertExample() {
           <Shuffle class="h-3 w-3" />
           {{ previewing ? '生成中…' : '预览随机效果' }}
         </button>
+        <div v-if="store.settings?.translate_enabled" class="relative">
+          <button
+            type="button"
+            class="btn btn-xs"
+            :disabled="translating || !props.modelValue.trim()"
+            title="一键将当前营销文案翻译为目标出海市场语言"
+            @click.stop="translateMenuOpen = !translateMenuOpen"
+          >
+            <Languages class="h-3 w-3 text-[var(--accent)]" />
+            {{ translating ? '翻译中…' : '译为外语' }}
+          </button>
+          <div
+            v-if="translateMenuOpen"
+            class="fixed inset-0 z-20"
+            @click="translateMenuOpen = false"
+          ></div>
+          <div
+            v-if="translateMenuOpen"
+            class="absolute right-0 z-30 mt-1 max-h-60 w-44 overflow-y-auto rounded-[8px] border border-[var(--line)] bg-[var(--surface)] p-1 text-xs shadow-lg"
+          >
+            <button
+              v-for="lang in CAMPAIGN_LANGS"
+              :key="lang.code"
+              type="button"
+              class="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+              @click="translateCampaignCopy(lang.code, lang.label)"
+            >
+              <span>{{ lang.label }}</span>
+            </button>
+          </div>
+        </div>
       </div>
+    </div>
+
+    <!-- 快捷动态变量插入芯片 & 富文本格式工具栏 -->
+    <div class="flex flex-wrap items-center gap-1 text-[11px]">
+      <span class="text-[var(--muted)]">插入变量：</span>
+      <button
+        v-for="v in variableChips"
+        :key="v.token"
+        type="button"
+        class="cursor-pointer rounded-[4px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-1.5 py-0.5 text-[11px] text-[var(--ink-secondary)] transition hover:border-[var(--accent)] hover:text-[var(--accent)]"
+        :title="`点击插入变量 ${v.token}`"
+        @click="insertVariableToken(v.token)"
+      >
+        <code class="mono">{{ v.token }}</code>
+        <span class="ml-1 text-[10px] text-[var(--muted)]">{{ v.label }}</span>
+      </button>
+      <template v-if="formatSnippets.length > 0">
+        <span class="mx-1 h-3.5 w-px bg-[var(--line)]"></span>
+        <span class="text-[var(--muted)]">{{ props.parseMode === 'html' ? 'HTML：' : 'MD：' }}</span>
+        <button
+          v-for="f in formatSnippets"
+          :key="f.label"
+          type="button"
+          class="cursor-pointer rounded-[4px] border border-[var(--line-subtle)] bg-[var(--surface)] px-1.5 py-0.5 text-[11px] font-semibold text-[var(--ink-secondary)] transition hover:border-[var(--accent)] hover:text-[var(--accent)]"
+          :title="f.title"
+          @click="insertFormatSnippet(f.snippet)"
+        >
+          {{ f.label }}
+        </button>
+      </template>
+    </div>
+
+    <!-- 实时 Spintax 花括号配对体检告警 -->
+    <div
+      v-if="spintaxBraceWarning"
+      class="rounded-[5px] border border-amber-300/80 bg-amber-50/80 px-2.5 py-1.5 text-[11.5px] font-medium text-amber-800 dark:border-amber-500/35 dark:bg-amber-500/10 dark:text-amber-200"
+    >
+      ⚠ {{ spintaxBraceWarning }}
     </div>
 
     <div

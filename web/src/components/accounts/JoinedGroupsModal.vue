@@ -6,7 +6,7 @@
  * - 静音归档严格对齐 RBAC：所有操作角色均可执行「仅本次执行」，仅超级管理员可执行「保存为全局默认并执行」。
  */
 import { computed, ref, watch } from 'vue'
-import { Copy, Search, X } from 'lucide-vue-next'
+import { Copy, Download, Search, X } from 'lucide-vue-next'
 import { accountLabel, api, type AccountRecord, type JoinedGroupInfo } from '../../api/client'
 import { store, toast } from '../../stores/app'
 import { useEscapeKey } from '../../composables/useEscapeKey'
@@ -38,6 +38,7 @@ const joinedLoading = ref(false)
 const joinedSearch = ref('')
 const onlyPostable = ref(false)
 const hideArchived = ref(false)
+const onlyForum = ref(false)
 const showExclEditor = ref(false)
 const exclText = ref('')
 const runningArchive = ref(false)
@@ -53,6 +54,7 @@ watch(
     joinedSearch.value = ''
     onlyPostable.value = false
     hideArchived.value = false
+    onlyForum.value = false
     showExclEditor.value = false
     joinedLoading.value = false
     runningArchive.value = false
@@ -101,6 +103,7 @@ const filteredJoined = computed(() => {
   return list.filter((g) => {
     if (onlyPostable.value && !g.can_post) return false
     if (hideArchived.value && g.archived) return false
+    if (onlyForum.value && !g.is_forum) return false
     if (!q) return true
     return (
       g.title.toLowerCase().includes(q) ||
@@ -111,13 +114,54 @@ const filteredJoined = computed(() => {
 })
 
 const hasJoinedFilter = computed(
-  () => Boolean(joinedSearch.value.trim()) || onlyPostable.value || hideArchived.value,
+  () => Boolean(joinedSearch.value.trim()) || onlyPostable.value || hideArchived.value || onlyForum.value,
 )
 
 function resetJoinedFilters() {
   joinedSearch.value = ''
   onlyPostable.value = false
   hideArchived.value = false
+  onlyForum.value = false
+}
+
+function exportJoinedGroupsCsv() {
+  const rows = filteredJoined.value
+  if (rows.length === 0) return toast('当前筛选下没有可导出的群组/频道', 'info')
+  const esc = (raw: unknown) => {
+    let s = String(raw ?? '')
+    const ts = s.trimStart()
+    if (ts && ['=', '+', '-', '@', '\t', '\r'].includes(ts[0])) s = `'${s}`
+    return `"${s.replace(/"/g, '""')}"`
+  }
+  const lines = [
+    ['group_id', 'title', 'type', 'role', 'is_forum', 'can_post', 'archived', 'members', 'username', 'link'].join(','),
+    ...rows.map((g) =>
+      [
+        g.id,
+        g.title,
+        g.group_type,
+        g.role,
+        g.is_forum ? 'yes' : 'no',
+        g.can_post ? 'yes' : 'no',
+        g.archived ? 'yes' : 'no',
+        g.participants_count ?? '',
+        g.username ? `@${g.username}` : '',
+        g.link || '',
+      ]
+        .map(esc)
+        .join(','),
+    ),
+  ]
+  const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `tg-joined-groups-${props.account?.phone || 'account'}-${rows.length}.csv`
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+  URL.revokeObjectURL(url)
+  toast(`已导出 ${rows.length} 个已加群/频道 CSV`, 'success')
 }
 
 async function copyGroupValue(value: string, label: string) {
@@ -263,11 +307,25 @@ async function runMuteArchive(saveExcl: boolean) {
             <input type="checkbox" v-model="hideArchived" />
             <span>排除已归档</span>
           </label>
+          <label class="flex cursor-pointer items-center gap-1.5 text-xs text-[var(--ink-secondary)]">
+            <input type="checkbox" v-model="onlyForum" />
+            <span>仅话题群</span>
+          </label>
           <button v-if="hasJoinedFilter" type="button" class="btn btn-ghost btn-xs" @click="resetJoinedFilters">
             重置
           </button>
         </div>
-        <div class="flex items-center gap-2.5">
+        <div class="flex items-center gap-2">
+          <button
+            v-if="filteredJoined.length > 0"
+            type="button"
+            class="btn btn-xs"
+            title="导出当前筛选范围内的已加群/频道 CSV"
+            @click="exportJoinedGroupsCsv"
+          >
+            <Download class="h-3 w-3" />
+            导出 CSV
+          </button>
           <button
             v-if="publicLinks.length > 0"
             type="button"
@@ -304,6 +362,7 @@ async function runMuteArchive(saveExcl: boolean) {
             <tr v-for="g in filteredJoined" :key="g.id">
               <td class="font-medium text-[var(--ink)]">
                 {{ g.title }}
+                <span v-if="g.is_forum" class="badge badge-blue ml-1.5">话题群</span>
                 <span v-if="!g.can_post" class="badge badge-amber ml-1.5">只读</span>
               </td>
               <td><span class="badge" :class="g.is_broadcast ? 'badge-blue' : 'badge-gray'">{{ g.group_type }}</span></td>

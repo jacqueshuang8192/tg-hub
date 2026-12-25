@@ -1115,7 +1115,25 @@ pub fn select_relevant_kb_entries(
     query: &str,
     max_items: usize,
 ) -> Vec<crate::models::KnowledgeBaseEntry> {
+    select_relevant_kb_entries_for_categories(entries, query, &[], max_items)
+}
+
+/// 按规则指定的知识库分类白名单筛选并检索最相关的 FAQ 条目：
+/// - `categories` 为空时检索全量启用知识库；
+/// - `categories` 非空时，仅检索分类命中白名单的条目，以及未设置分类的全局 `always_include` 红线/背景条目，
+///   防止多品牌/多产品线并发挂机时跨业务串库报价。
+pub fn select_relevant_kb_entries_for_categories(
+    entries: &[crate::models::KnowledgeBaseEntry],
+    query: &str,
+    categories: &[String],
+    max_items: usize,
+) -> Vec<crate::models::KnowledgeBaseEntry> {
     let cap = max_items.clamp(1, 12);
+    let wanted_cats: Vec<String> = categories
+        .iter()
+        .map(|c| c.trim().to_lowercase())
+        .filter(|c| !c.is_empty())
+        .collect();
     let q_low = query.trim().to_lowercase();
     let q_tokens: Vec<&str> = q_low
         .split(|c: char| !c.is_alphanumeric() && !('\u{4e00}'..='\u{9fff}').contains(&c))
@@ -1130,6 +1148,17 @@ pub fn select_relevant_kb_entries(
     for e in entries {
         if !e.enabled || e.content.trim().is_empty() {
             continue;
+        }
+        if !wanted_cats.is_empty() {
+            let e_cat = e.category.trim().to_lowercase();
+            let cat_ok = if e_cat.is_empty() {
+                e.always_include
+            } else {
+                wanted_cats.iter().any(|c| c == &e_cat)
+            };
+            if !cat_ok {
+                continue;
+            }
         }
         if e.always_include {
             always.push(e.clone());
@@ -1800,6 +1829,46 @@ pub fn build_daily_digest_report(storage: &Storage) -> AppResult<(String, String
         ));
     }
 
+    // 多 Bot 矩阵运行概况、活跃订阅规模与今日新增增长
+    let managed_bots = storage.list_managed_bots().unwrap_or_default();
+    if !managed_bots.is_empty() {
+        let total_bots = managed_bots.len();
+        let online_bots = managed_bots.iter().filter(|b| b.status == "正常").count();
+        let err_bots = managed_bots.iter().filter(|b| b.status == "Token异常").count();
+        let polling_bots = managed_bots.iter().filter(|b| b.polling_enabled).count();
+        let webhook_bots = managed_bots
+            .iter()
+            .filter(|b| !b.webhook_url.trim().is_empty())
+            .count();
+        let mut total_subs = 0usize;
+        let mut active_subs = 0usize;
+        let mut today_new_subs = 0usize;
+        let mut top_bot_label = String::new();
+        let mut top_bot_active = 0usize;
+        for b in &managed_bots {
+            let subs = storage.list_bot_subscribers(&b.id).unwrap_or_default();
+            let act = subs.iter().filter(|s| !s.blocked).count();
+            let new_today = subs
+                .iter()
+                .filter(|s| s.first_seen_at.starts_with(&today_str))
+                .count();
+            total_subs += subs.len();
+            active_subs += act;
+            today_new_subs += new_today;
+            if act > top_bot_active {
+                top_bot_active = act;
+                top_bot_label = b.display_label();
+            }
+        }
+        let mut bot_line = format!(
+            "11. 多 Bot 矩阵：共 {total_bots} 个（正常 {online_bots} / 异常 {err_bots} · 长轮询 {polling_bots} / Webhook {webhook_bots}），订阅 {active_subs}/{total_subs} 活跃，今日新增 +{today_new_subs}"
+        );
+        if !top_bot_label.is_empty() {
+            bot_line.push_str(&format!("，主力 Bot「{top_bot_label}」({top_bot_active} 活跃)"));
+        }
+        lines.push(bot_line);
+    }
+
     let title = format!("每日运营战报 ({today_str})");
     Ok((title, lines.join("\n")))
 }
@@ -1871,6 +1940,482 @@ pub async fn rewrite_relay_text_with_ai(
     let out = extract_openai_message_text(&val)
         .ok_or_else(|| AppError::bad_request("AI 洗稿未返回正文"))?;
     Ok(out.chars().take(3800).collect())
+}
+
+/// AI 批量生成的 Telegram 账号拟真人设条目（姓名 + <=70 字符简介）。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct AiPersonaItem {
+    pub first_name: String,
+    pub last_name: String,
+    pub about: String,
+}
+
+fn sanitize_single_line_field(raw: &str, max_chars: usize) -> String {
+    let collapsed: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    collapsed
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+/// 解析大模型输出的拟真人设池（支持 JSON 数组、对象包裹数组、Markdown 代码围栏及 `First | Last | Bio` 降级格式），
+/// 自动去重并按 Telegram 规范截断 `first_name`/`last_name`（<=64）和 `about`（<=70）。
+pub fn parse_ai_personas_response(raw: &str, max_count: usize) -> Vec<AiPersonaItem> {
+    let cap = max_count.clamp(1, 30);
+    let cleaned_think = strip_reasoning_think_blocks(raw);
+    let trimmed = cleaned_think.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let stripped = strip_markdown_code_fence(trimmed);
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    let push_item = |first: &str,
+                     last: &str,
+                     about: &str,
+                     out: &mut Vec<AiPersonaItem>,
+                     seen: &mut std::collections::HashSet<String>| {
+        if out.len() >= cap {
+            return;
+        }
+        let mut fn_clean = sanitize_single_line_field(first, 64);
+        let mut ln_clean = sanitize_single_line_field(last, 64);
+        if fn_clean.is_empty() && !ln_clean.is_empty() {
+            fn_clean = ln_clean;
+            ln_clean = String::new();
+        }
+        if fn_clean.is_empty() {
+            return;
+        }
+        let about_clean = sanitize_single_line_field(about, 70);
+        let key = format!(
+            "{}\u{1f}{}",
+            fn_clean.to_lowercase(),
+            ln_clean.to_lowercase()
+        );
+        if seen.insert(key) {
+            out.push(AiPersonaItem {
+                first_name: fn_clean,
+                last_name: ln_clean,
+                about: about_clean,
+            });
+        }
+    };
+
+    let collect_arr = |arr: &[serde_json::Value],
+                       out: &mut Vec<AiPersonaItem>,
+                       seen: &mut std::collections::HashSet<String>| {
+        for item in arr {
+            if out.len() >= cap {
+                break;
+            }
+            if let Some(obj) = item.as_object() {
+                let first_opt = obj
+                    .get("first_name")
+                    .or_else(|| obj.get("firstName"))
+                    .or_else(|| obj.get("first"))
+                    .and_then(|v| v.as_str());
+                let last_opt = obj
+                    .get("last_name")
+                    .or_else(|| obj.get("lastName"))
+                    .or_else(|| obj.get("last"))
+                    .and_then(|v| v.as_str());
+                let about_str = obj
+                    .get("about")
+                    .or_else(|| obj.get("bio"))
+                    .or_else(|| obj.get("intro"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if let Some(f) = first_opt {
+                    push_item(f, last_opt.unwrap_or(""), about_str, out, seen);
+                } else if let Some(full) = obj.get("name").and_then(|v| v.as_str()) {
+                    let parts: Vec<&str> = full.split_whitespace().collect();
+                    if parts.len() >= 2 {
+                        push_item(parts[0], &parts[1..].join(" "), about_str, out, seen);
+                    } else if let Some(only) = parts.first() {
+                        push_item(only, "", about_str, out, seen);
+                    }
+                }
+            }
+        }
+    };
+
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(stripped) {
+        if let Some(arr) = val.as_array() {
+            collect_arr(arr, &mut out, &mut seen);
+        } else if let Some(obj) = val.as_object() {
+            for v in obj.values() {
+                if let Some(arr) = v.as_array() {
+                    collect_arr(arr, &mut out, &mut seen);
+                    if !out.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    let mut scan_offset = 0usize;
+    for _ in 0..16 {
+        let Some((arr_slice, next_offset)) = extract_balanced_json_array_from(stripped, scan_offset)
+        else {
+            break;
+        };
+        scan_offset = next_offset;
+        if let Ok(serde_json::Value::Array(arr)) = serde_json::from_str::<serde_json::Value>(arr_slice)
+        {
+            collect_arr(&arr, &mut out, &mut seen);
+            if !out.is_empty() {
+                return out;
+            }
+        }
+    }
+
+    // 兜底：兼容 `First | Last | Bio` 或 `Full Name | Bio` 逐行文本
+    for raw_line in stripped.lines() {
+        if out.len() >= cap {
+            break;
+        }
+        let line = strip_list_item_prefix(raw_line);
+        if !line.contains('|') {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('|').map(str::trim).collect();
+        if parts.len() >= 3 {
+            push_item(parts[0], parts[1], parts[2], &mut out, &mut seen);
+        } else if parts.len() == 2 {
+            let names: Vec<&str> = parts[0].split_whitespace().collect();
+            if names.len() >= 2 {
+                push_item(names[0], &names[1..].join(" "), parts[1], &mut out, &mut seen);
+            } else if let Some(only) = names.first() {
+                push_item(only, "", parts[1], &mut out, &mut seen);
+            }
+        }
+    }
+    out
+}
+
+/// 借助系统设置的 OpenAI 兼容大模型批量生成差异化 Telegram 账号拟真人设池（姓名 + <=70 字符简介）。
+pub async fn generate_ai_personas(
+    settings: &AppSettings,
+    style: &str,
+    language: &str,
+    count: usize,
+    instruction: &str,
+) -> AppResult<Vec<AiPersonaItem>> {
+    if !settings.translate_enabled {
+        return Err(AppError::bad_request(
+            "请先在「系统设置 → 翻译与 AI 引擎」中启用并配置 OpenAI 兼容大模型",
+        ));
+    }
+    if settings.translate_provider.trim().eq_ignore_ascii_case("deepl") {
+        return Err(AppError::bad_request(
+            "AI 人设生成需使用 OpenAI 兼容协议，暂不支持 DeepL",
+        ));
+    }
+    let api_url = settings.translate_api_url.trim();
+    if api_url.is_empty() {
+        return Err(AppError::bad_request("未配置 OpenAI 兼容 API 地址"));
+    }
+    validate_webhook_url(api_url)?;
+    let api_key = settings.translate_api_key.trim();
+    if api_key.chars().any(|c| c.is_control()) {
+        return Err(AppError::bad_request("翻译 / AI API Key 不能包含换行或控制字符"));
+    }
+    validate_webhook_resolved_ips(api_url).await?;
+
+    let cap = count.clamp(1, 30);
+    let model = if settings.translate_model.trim().is_empty() {
+        "gpt-4o-mini"
+    } else {
+        settings.translate_model.trim()
+    };
+    let clean_style: String = style.trim().chars().take(80).collect();
+    let clean_lang: String = language.trim().chars().take(40).collect();
+    let clean_inst: String = instruction.trim().chars().take(600).collect();
+    let sys_prompt = format!(
+        "你是 Telegram 运营矩阵人设策划助手。请生成 {cap} 个互不重复、自然真实、不像机器人的 Telegram 账号资料。\n\
+        严格只输出 JSON 数组，每个元素包含 3 个字符串字段：\"first_name\"、\"last_name\"（中文或单名可留空字符串）、\"about\"。\n\
+        硬性约束：\n\
+        1. 每个 \"about\" 必须严格不超过 65 个字符（Telegram 简介上限 70 字符），禁止堆砌广告/外链/敏感词；\n\
+        2. 风格与语气多样自然，避免流水线雷同模板；\n\
+        3. 不要输出任何 Markdown 解释文字，仅返回合法 JSON 数组。"
+    );
+    let mut user_lines = vec![format!("生成数量：{cap}")];
+    if !clean_style.is_empty() {
+        user_lines.push(format!("目标人设/行业风格：{clean_style}"));
+    }
+    if !clean_lang.is_empty() {
+        user_lines.push(format!("主要语言与地区风格：{clean_lang}"));
+    }
+    if !clean_inst.is_empty() {
+        user_lines.push(format!("补充要求：{clean_inst}"));
+    }
+    let payload = json!({
+        "model": model,
+        "temperature": 0.85,
+        "max_tokens": (cap * 75).clamp(500, 2600),
+        "messages": [
+            { "role": "system", "content": sys_prompt },
+            { "role": "user", "content": user_lines.join("\n") }
+        ]
+    });
+    let client = build_http_client_for_url(settings, api_url)?;
+    let mut req = client.post(api_url).json(&payload);
+    if !api_key.is_empty() {
+        req = req.bearer_auth(api_key);
+    }
+    let resp = tokio::time::timeout(Duration::from_secs(28), req.send())
+        .await
+        .map_err(|_| AppError::bad_request("AI 人设生成超时 (28s)"))?
+        .map_err(|e| AppError::bad_request(format!("AI 人设生成请求失败: {}", e.without_url())))?;
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let snippet = read_bounded_error_snippet(resp, 120).await;
+        return Err(AppError::bad_request(format!(
+            "AI 人设生成 HTTP {code}: {snippet}"
+        )));
+    }
+    let val = read_bounded_json(resp, "AI 人设生成响应", 15).await?;
+    let out = extract_openai_message_text(&val)
+        .ok_or_else(|| AppError::bad_request("AI 人设生成未返回内容"))?;
+    let personas = parse_ai_personas_response(&out, cap);
+    if personas.is_empty() {
+        return Err(AppError::bad_request(
+            "AI 返回结果未能解析出有效人设条目，请重试或精简提示词",
+        ));
+    }
+    Ok(personas)
+}
+
+/// AI 从原始产品文档/报价单/SOP 自动拆解出的结构化知识库 FAQ 条目。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct AiExtractedKbItem {
+    pub title: String,
+    pub category: String,
+    pub keywords: Vec<String>,
+    pub content: String,
+}
+
+/// 解析大模型输出的 FAQ JSON 数组（兼容 `<think>` 块、Markdown 代码围栏、对象包裹与字段别名），按标题去重并严格限长。
+pub fn parse_ai_kb_extract_response(
+    raw: &str,
+    default_category: &str,
+    max_count: usize,
+) -> Vec<AiExtractedKbItem> {
+    let cap = max_count.clamp(1, 20);
+    let cleaned_think = strip_reasoning_think_blocks(raw);
+    let trimmed = cleaned_think.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let stripped = strip_markdown_code_fence(trimmed);
+    let fallback_cat = sanitize_single_line_field(default_category, 40);
+    let mut out = Vec::new();
+    let mut seen_titles = std::collections::HashSet::new();
+
+    let collect_arr = |arr: &[serde_json::Value],
+                       out: &mut Vec<AiExtractedKbItem>,
+                       seen: &mut std::collections::HashSet<String>| {
+        for item in arr {
+            if out.len() >= cap {
+                break;
+            }
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let title_raw = obj
+                .get("title")
+                .or_else(|| obj.get("question"))
+                .or_else(|| obj.get("q"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let content_raw = obj
+                .get("content")
+                .or_else(|| obj.get("answer"))
+                .or_else(|| obj.get("a"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let title = sanitize_single_line_field(title_raw, 120);
+            let content: String = content_raw.trim().chars().take(2000).collect();
+            if title.is_empty() || content.is_empty() {
+                continue;
+            }
+            if !seen.insert(title.to_lowercase()) {
+                continue;
+            }
+            let cat_raw = obj
+                .get("category")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let mut category = sanitize_single_line_field(cat_raw, 40);
+            if category.is_empty() {
+                category = fallback_cat.clone();
+            }
+            let mut keywords = Vec::new();
+            let mut kw_seen = std::collections::HashSet::new();
+            if let Some(kw_arr) = obj.get("keywords").and_then(|v| v.as_array()) {
+                for kw_v in kw_arr {
+                    if let Some(s) = kw_v.as_str() {
+                        let clean_kw = sanitize_single_line_field(s, 40);
+                        if !clean_kw.is_empty() && kw_seen.insert(clean_kw.to_lowercase()) {
+                            keywords.push(clean_kw);
+                            if keywords.len() >= 10 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else if let Some(kw_str) = obj.get("keywords").and_then(|v| v.as_str()) {
+                for part in kw_str.split([',', '，', ';', '；', '\n']) {
+                    let clean_kw = sanitize_single_line_field(part, 40);
+                    if !clean_kw.is_empty() && kw_seen.insert(clean_kw.to_lowercase()) {
+                        keywords.push(clean_kw);
+                        if keywords.len() >= 10 {
+                            break;
+                        }
+                    }
+                }
+            }
+            out.push(AiExtractedKbItem {
+                title,
+                category,
+                keywords,
+                content,
+            });
+        }
+    };
+
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(stripped) {
+        if let Some(arr) = val.as_array() {
+            collect_arr(arr, &mut out, &mut seen_titles);
+        } else if let Some(obj) = val.as_object() {
+            for v in obj.values() {
+                if let Some(arr) = v.as_array() {
+                    collect_arr(arr, &mut out, &mut seen_titles);
+                    if !out.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    let mut scan_offset = 0usize;
+    for _ in 0..16 {
+        let Some((arr_slice, next_offset)) = extract_balanced_json_array_from(stripped, scan_offset)
+        else {
+            break;
+        };
+        scan_offset = next_offset;
+        if let Ok(serde_json::Value::Array(arr)) = serde_json::from_str::<serde_json::Value>(arr_slice)
+        {
+            collect_arr(&arr, &mut out, &mut seen_titles);
+            if !out.is_empty() {
+                return out;
+            }
+        }
+    }
+    out
+}
+
+/// 借助系统设置的 OpenAI 兼容大模型，将原始产品说明/报价表/SOP 文本自动拆解为结构化企业知识库 FAQ 条目。
+pub async fn extract_kb_entries_with_ai(
+    settings: &AppSettings,
+    raw_doc: &str,
+    default_category: &str,
+    max_count: usize,
+) -> AppResult<Vec<AiExtractedKbItem>> {
+    if !settings.translate_enabled {
+        return Err(AppError::bad_request(
+            "请先在「系统设置 → 翻译与 AI 引擎」中启用并配置 OpenAI 兼容大模型",
+        ));
+    }
+    if settings.translate_provider.trim().eq_ignore_ascii_case("deepl") {
+        return Err(AppError::bad_request(
+            "AI 文档拆解 FAQ 需使用 OpenAI 兼容协议，暂不支持 DeepL",
+        ));
+    }
+    let api_url = settings.translate_api_url.trim();
+    if api_url.is_empty() {
+        return Err(AppError::bad_request("未配置 OpenAI 兼容 API 地址"));
+    }
+    validate_webhook_url(api_url)?;
+    let api_key = settings.translate_api_key.trim();
+    if api_key.chars().any(|c| c.is_control()) {
+        return Err(AppError::bad_request("翻译 / AI API Key 不能包含换行或控制字符"));
+    }
+    validate_webhook_resolved_ips(api_url).await?;
+
+    let cap = max_count.clamp(1, 20);
+    let model = if settings.translate_model.trim().is_empty() {
+        "gpt-4o-mini"
+    } else {
+        settings.translate_model.trim()
+    };
+    let doc_slice: String = raw_doc.trim().chars().take(12_000).collect();
+    let cat_hint = if default_category.trim().is_empty() {
+        "自动归纳简洁分类名（如：报价、售后、产品、发货）".to_string()
+    } else {
+        format!("默认分类优先使用「{}」", default_category.trim())
+    };
+    let sys_prompt = format!(
+        "你是企业客服知识库构建专家。请从用户提供的原始产品说明、价格表或业务文档中，提炼最多 {cap} 条高质量、可直接用于客服自动答疑的 FAQ 知识条目。\n\
+        严格只输出 JSON 数组，每个元素包含 4 个字段：\n\
+        - \"title\": 清晰简洁的问题/主题标题（<= 60 字）\n\
+        - \"category\": 业务分类（{cat_hint}）\n\
+        - \"keywords\": 字符串数组，3–6 个客户常问触发词/同义词\n\
+        - \"content\": 准确、口吻专业且可直接给客服引用的标准解答正文（保留关键价格/规则/数字，不要编造文档中不存在的承诺）\n\
+        不要输出多余解释，仅返回合法 JSON 数组。"
+    );
+    let payload = json!({
+        "model": model,
+        "temperature": 0.3,
+        "max_tokens": (cap * 220).clamp(800, 3800),
+        "messages": [
+            { "role": "system", "content": sys_prompt },
+            { "role": "user", "content": doc_slice }
+        ]
+    });
+    let client = build_http_client_for_url(settings, api_url)?;
+    let mut req = client.post(api_url).json(&payload);
+    if !api_key.is_empty() {
+        req = req.bearer_auth(api_key);
+    }
+    let resp = tokio::time::timeout(Duration::from_secs(32), req.send())
+        .await
+        .map_err(|_| AppError::bad_request("AI 文档拆解 FAQ 超时 (32s)"))?
+        .map_err(|e| AppError::bad_request(format!("AI 文档拆解请求失败: {}", e.without_url())))?;
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let snippet = read_bounded_error_snippet(resp, 120).await;
+        return Err(AppError::bad_request(format!(
+            "AI 文档拆解 HTTP {code}: {snippet}"
+        )));
+    }
+    let val = read_bounded_json(resp, "AI 文档拆解响应", 15).await?;
+    let out = extract_openai_message_text(&val)
+        .ok_or_else(|| AppError::bad_request("AI 文档拆解未返回内容"))?;
+    let items = parse_ai_kb_extract_response(&out, default_category, cap);
+    if items.is_empty() {
+        return Err(AppError::bad_request(
+            "AI 返回结果未能解析出有效 FAQ 条目，请精简原文后重试",
+        ));
+    }
+    Ok(items)
 }
 
 /// 出站结构化 JSON 业务事件 Webhook 投递记录（保留最近 50 条供控制台联调排错与一键重放）。

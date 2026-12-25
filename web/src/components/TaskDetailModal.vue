@@ -18,6 +18,7 @@ import {
   Search,
   SlidersHorizontal,
   Square,
+  SquarePen,
   X,
 } from 'lucide-vue-next'
 import {
@@ -33,6 +34,8 @@ import {
 import { useEscapeKey } from '../composables/useEscapeKey'
 import { onTaskItemEvent, store, toast } from '../stores/app'
 import AppSelect from './AppSelect.vue'
+
+const emit = defineEmits<{ (e: 'navigate', tab: string): void }>()
 
 const items = ref<TaskItemRecord[]>([])
 const loading = ref(false)
@@ -215,6 +218,38 @@ const configSummaryChips = computed<{ label: string; value: string; tone?: 'acce
   if (Array.isArray(c.custom_targets) && c.custom_targets.length > 0) {
     chips.push({ label: '指定名单', value: `${c.custom_targets.length} 人` })
   }
+  if (Array.isArray(c.post_links) && c.post_links.length > 1) {
+    chips.push({ label: '多帖队列', value: `${c.post_links.length} 帖`, tone: 'accent' })
+  }
+  if (typeof c.dedup_window_mins === 'number' && c.dedup_window_mins > 0) {
+    const label =
+      c.dedup_window_mins >= 60 && c.dedup_window_mins % 60 === 0
+        ? `${c.dedup_window_mins / 60} 小时`
+        : `${c.dedup_window_mins} 分钟`
+    chips.push({ label: '跨源去重', value: label, tone: 'accent' })
+  }
+  if (typeof c.min_text_len === 'number' && c.min_text_len > 0) {
+    chips.push({ label: '最短正文', value: `≥${c.min_text_len} 字` })
+  }
+  if (c.require_media) {
+    chips.push({ label: '内容过滤', value: '仅搬运含媒体帖' })
+  }
+  if (c.content?.kind === 'poll' && c.content?.poll) {
+    const optCnt = Array.isArray(c.content.poll.options) ? c.content.poll.options.length : 0
+    chips.push({
+      label: c.content.poll.quiz ? '知识问答 (Quiz)' : '原生投票',
+      value: `${optCnt} 选项`,
+      tone: 'accent',
+    })
+  }
+  if (Array.isArray(c.followup_step_texts)) {
+    const stepCnt = c.followup_step_texts.filter(
+      (s: unknown) => typeof s === 'string' && s.trim().length > 0,
+    ).length
+    if (stepCnt > 0) {
+      chips.push({ label: '递进追单', value: `${stepCnt} 阶话术`, tone: 'amber' })
+    }
+  }
   if (typeof c.interval === 'number') {
     const maxIv = typeof c.interval_max === 'number' && c.interval_max > c.interval ? `–${c.interval_max}` : ''
     chips.push({ label: '间隔', value: `${c.interval}${maxIv} 秒` })
@@ -265,6 +300,9 @@ const configSummaryChips = computed<{ label: string; value: string; tone?: 'acce
   if (c.followup_mode) flags.push('沉默追单')
   if (c.simulate_typing) flags.push('模拟输入')
   if (c.ai_rewrite) flags.push('AI洗稿')
+  if (typeof c.prepend_header === 'string' && c.prepend_header.trim()) flags.push('头部前缀')
+  if (c.content?.send_as_album) flags.push('相册组')
+  if (c.content?.spoiler) flags.push('剧透遮罩')
   if (c.enable_p2p_chat) flags.push('P2P互聊')
   if (c.set_twofa) flags.push('2FA加固')
   if (c.kick_other_devices) flags.push('踢旧设备')
@@ -570,6 +608,33 @@ async function resume() {
   }
 }
 
+const EDITABLE_COMPOSER_TAB: Partial<Record<string, string>> = {
+  broadcast: 'broadcast',
+  channel_relay: 'channel_relay',
+  direct_batch: 'direct_batch',
+  direct_watch: 'direct_watch',
+  direct_keyword: 'direct_keyword',
+  direct_list: 'direct_list',
+}
+
+const canLoadToComposer = computed(() => {
+  if (!task.value || store.role === 'support' || !hasConfigData.value) return false
+  return Boolean(EDITABLE_COMPOSER_TAB[task.value.kind])
+})
+
+function loadTaskToComposer() {
+  if (!task.value) return
+  const targetTab = EDITABLE_COMPOSER_TAB[task.value.kind]
+  if (!targetTab) return
+  store.taskEditLoad = {
+    kind: task.value.kind,
+    name: task.value.name,
+    config: JSON.parse(JSON.stringify(sanitizedConfig.value)),
+  }
+  store.detailTaskId = null
+  emit('navigate', targetTab)
+}
+
 async function cloneCurrent() {
   if (!task.value || actionBusy.value) return
   actionBusy.value = true
@@ -670,6 +735,17 @@ async function retryFailedCurrent() {
           >
             <RotateCcw class="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
             仅重跑失败
+          </button>
+          <button
+            v-if="canLoadToComposer"
+            type="button"
+            class="btn btn-sm"
+            :disabled="actionBusy"
+            title="将此任务的参数载入对应表单页面，微调文案/目标/间隔后重新发起"
+            @click="loadTaskToComposer"
+          >
+            <SquarePen class="h-3.5 w-3.5 text-[var(--accent)]" />
+            编辑重发
           </button>
           <button
             v-if="canMutateTask && store.role !== 'support'"

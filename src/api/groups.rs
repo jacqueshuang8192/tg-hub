@@ -514,6 +514,9 @@ pub async fn list_group_directory(
                         if g.can_post {
                             e.can_post_any = true;
                         }
+                        if g.is_forum {
+                            e.is_forum = true;
+                        }
                         if e.participants_count.unwrap_or(0) < g.participants_count.unwrap_or(0) {
                             e.participants_count = g.participants_count;
                         }
@@ -545,6 +548,7 @@ pub async fn list_group_directory(
                             group_type: g.group_type.clone(),
                             participants_count: g.participants_count,
                             is_broadcast: g.is_broadcast,
+                            is_forum: g.is_forum,
                             can_post_any: g.can_post,
                             covered_accounts: vec![cov],
                             sent_ok: ok_n,
@@ -962,5 +966,3247 @@ pub async fn manage_group_tag(
         "from_tag": from_clean,
         "to_tag": to_clean,
         "updated_groups": updated_groups,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ForumTopicsQuery {
+    pub access_hash: Option<String>,
+    pub q: Option<String>,
+    pub limit: Option<i32>,
+}
+
+/// 实时拉取指定账号已加入的话题超级群（Forum Supergroup）子话题列表，供群发/频道搬运可视化选择 `topic_id`。
+pub async fn list_forum_topics(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((account_id, group_id)): Path<(String, i64)>,
+    Query(q): Query<ForumTopicsQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    if group_id == 0 {
+        return Err(AppError::bad_request("缺少有效的群组 ID"));
+    }
+    let acc = state
+        .storage
+        .get_account(account_id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request(
+            "该账号已登录失效或疑似冻结，无法读取群组子话题",
+        ));
+    }
+
+    let settings = state.storage.get_settings()?;
+    let mut resolved_ah = crate::telegram::history_ops::parse_access_hash_str(&q.access_hash);
+    if resolved_ah.is_none() {
+        if let Ok(Some((_, _, _, groups))) = state.storage.get_joined_groups_cache(&acc.id) {
+            resolved_ah = groups
+                .into_iter()
+                .find(|g| g.id == group_id)
+                .and_then(|g| g.access_hash);
+        }
+    }
+
+    let lease = match state
+        .history_pool
+        .acquire_task_session(&acc, &settings)
+        .await
+    {
+        Ok(l) => l,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
+
+    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
+        Some(p) => p,
+        None => {
+            let dmap = crate::telegram::group_ops::load_dialog_map(
+                lease.client(),
+                &state.shutdown_cancel,
+            )
+            .await
+            .map_err(|e| {
+                state
+                    .tasks
+                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+                e
+            })?;
+            dmap.get(&group_id)
+                .map(|(_, p)| *p)
+                .ok_or_else(|| AppError::not_found("该账号未加入目标群组或缺少访问哈希，请先刷新群组缓存"))?
+        }
+    };
+
+    let limit = q.limit.unwrap_or(100).clamp(1, 100);
+    let (is_forum, topics) = match crate::telegram::group_ops::fetch_forum_topics(
+        lease.client(),
+        peer_ref,
+        q.q.as_deref(),
+        limit,
+        &state.shutdown_cancel,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            let msg = e.to_string();
+            if matches!(
+                crate::tasks::classify_runtime_issue_from_note(&msg),
+                Some(
+                    crate::tasks::AccountRuntimeIssue::AuthInvalid
+                        | crate::tasks::AccountRuntimeIssue::Frozen
+                )
+            ) {
+                lease.invalidate().await;
+            }
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &msg);
+            return Err(e);
+        }
+    };
+
+    Ok(Json(json!({
+        "account_id": acc.id,
+        "group_id": group_id,
+        "is_forum": is_forum,
+        "topics": topics,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExportGroupInviteReq {
+    #[serde(default)]
+    pub access_hash: Option<String>,
+    #[serde(default)]
+    pub title: String,
+    /// 过期小时数（0 或 None 表示永不过期，上限 8760 小时 = 1 年）
+    #[serde(default)]
+    pub expire_hours: Option<u32>,
+    /// 最大使用人数（0 或 None 表示不限人数，上限 99999）
+    #[serde(default)]
+    pub usage_limit: Option<i32>,
+    /// 是否需要管理员审批入群（Telegram 限制开启审批时不可同时设置人数上限）
+    #[serde(default)]
+    pub request_needed: bool,
+    /// Telegram Stars 包月订阅收费金额（0 或 None 为免费；1~10000 仅频道支持，周期固定 30 天 = 2592000 秒，不可与审批/人数上限同开）
+    #[serde(default)]
+    pub subscription_stars: Option<i64>,
+}
+
+/// 校验并构造频道 Telegram Stars 包月订阅邀请定价（30 天 = 2592000 秒，1 ~ 10000 Stars）。
+pub(crate) fn validate_group_invite_subscription_stars(
+    stars: Option<i64>,
+    request_needed: bool,
+    usage_limit: Option<i32>,
+) -> AppResult<Option<grammers_tl_types::enums::StarsSubscriptionPricing>> {
+    let Some(amount) = stars.filter(|&v| v != 0) else {
+        return Ok(None);
+    };
+    if !(1..=10_000).contains(&amount) {
+        return Err(AppError::bad_request(
+            "Telegram Stars 包月订阅定价需在 1 ~ 10000 Stars 之间",
+        ));
+    }
+    if request_needed {
+        return Err(AppError::bad_request(
+            "Telegram 规则限制：频道 Stars 付费订阅邀请链接不可同时开启「需管理员审批」",
+        ));
+    }
+    if usage_limit.filter(|&n| n > 0).is_some() {
+        return Err(AppError::bad_request(
+            "Telegram 规则限制：频道 Stars 付费订阅邀请链接不可同时指定人数上限",
+        ));
+    }
+    Ok(Some(
+        grammers_tl_types::enums::StarsSubscriptionPricing::Pricing(
+            grammers_tl_types::types::StarsSubscriptionPricing {
+                period: 2_592_000,
+                amount,
+            },
+        ),
+    ))
+}
+
+/// 校验并转换邀请链接过期时间与使用上限参数。
+pub(crate) fn validate_group_invite_params(
+    title: &str,
+    expire_hours: Option<u32>,
+    usage_limit: Option<i32>,
+    request_needed: bool,
+    now_ts: i64,
+) -> AppResult<(Option<i32>, Option<i32>)> {
+    if title.trim().chars().count() > 32 {
+        return Err(AppError::bad_request("邀请链接备注名称不能超过 32 字符"));
+    }
+    let expire_date = match expire_hours.filter(|&h| h > 0) {
+        Some(h) if h > 8_760 => {
+            return Err(AppError::bad_request("邀请链接有效期不能超过 8760 小时（365 天）"));
+        }
+        Some(h) => {
+            let ts = now_ts.saturating_add(i64::from(h) * 3600);
+            Some(i32::try_from(ts).unwrap_or(i32::MAX))
+        }
+        None => None,
+    };
+    let clean_limit = match usage_limit.filter(|&n| n != 0) {
+        Some(n) if !(1..=99_999).contains(&n) => {
+            return Err(AppError::bad_request("邀请链接人数上限需在 1 ~ 99999 之间"));
+        }
+        Some(n) => Some(n),
+        None => None,
+    };
+    if request_needed && clean_limit.is_some() {
+        return Err(AppError::bad_request(
+            "Telegram 规则限制：开启「需管理员审批」时不能同时指定人数上限",
+        ));
+    }
+    Ok((expire_date, clean_limit))
+}
+
+/// 为指定群组/频道生成新的 Telegram 私有邀请链接（`messages.exportChatInvite`），并写入审计日志。
+pub async fn export_group_invite_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((account_id, group_id)): Path<(String, i64)>,
+    Json(req): Json<ExportGroupInviteReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if group_id == 0 {
+        return Err(AppError::bad_request("缺少有效的群组 ID"));
+    }
+    let now_ts = chrono::Utc::now().timestamp();
+    let (expire_date, usage_limit) = validate_group_invite_params(
+        &req.title,
+        req.expire_hours,
+        req.usage_limit,
+        req.request_needed,
+        now_ts,
+    )?;
+    let subscription_pricing = validate_group_invite_subscription_stars(
+        req.subscription_stars,
+        req.request_needed,
+        usage_limit,
+    )?;
+    let acc = state
+        .storage
+        .get_account(account_id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request(
+            "该账号已登录失效或疑似冻结，无法生成群组邀请链接",
+        ));
+    }
+
+    let settings = state.storage.get_settings()?;
+    let mut resolved_ah = crate::telegram::history_ops::parse_access_hash_str(&req.access_hash);
+    if resolved_ah.is_none() {
+        if let Ok(Some((_, _, _, groups))) = state.storage.get_joined_groups_cache(&acc.id) {
+            resolved_ah = groups
+                .into_iter()
+                .find(|g| g.id == group_id)
+                .and_then(|g| g.access_hash);
+        }
+    }
+
+    let lease = match state
+        .history_pool
+        .acquire_task_session(&acc, &settings)
+        .await
+    {
+        Ok(l) => l,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
+
+    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
+        Some(p) => p,
+        None => {
+            let dmap = crate::telegram::group_ops::load_dialog_map(
+                lease.client(),
+                &state.shutdown_cancel,
+            )
+            .await
+            .map_err(|e| {
+                state
+                    .tasks
+                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+                e
+            })?;
+            dmap.get(&group_id)
+                .map(|(_, p)| *p)
+                .ok_or_else(|| AppError::not_found("该账号未加入目标群组或缺少访问哈希，请先刷新群组缓存"))?
+        }
+    };
+
+    let invite = match crate::telegram::group_ops::export_group_invite_link(
+        lease.client(),
+        peer_ref,
+        Some(&req.title),
+        expire_date,
+        usage_limit,
+        req.request_needed,
+        subscription_pricing,
+        &state.shutdown_cancel,
+    )
+    .await
+    {
+        Ok(inv) => inv,
+        Err(e) => {
+            let msg = e.to_string();
+            if matches!(
+                crate::tasks::classify_runtime_issue_from_note(&msg),
+                Some(
+                    crate::tasks::AccountRuntimeIssue::AuthInvalid
+                        | crate::tasks::AccountRuntimeIssue::Frozen
+                )
+            ) {
+                lease.invalidate().await;
+            }
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &msg);
+            return Err(e);
+        }
+    };
+
+    let price_note = invite
+        .subscription_stars
+        .map(|s| format!(" · ⭐ {s} Stars/月"))
+        .unwrap_or_default();
+    state.tasks.append_audit_log(
+        &acc.phone,
+        "生成群组邀请链接",
+        "成功",
+        &format!("群组 {group_id} · {}{price_note}", invite.link),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "account_id": acc.id,
+        "group_id": group_id,
+        "invite": invite,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateGroupReq {
+    /// `"supergroup"` | `"forum"` | `"channel"`
+    #[serde(default = "default_create_group_kind")]
+    pub kind: String,
+    pub title: String,
+    #[serde(default)]
+    pub about: String,
+    #[serde(default)]
+    pub username: String,
+}
+
+fn default_create_group_kind() -> String {
+    "supergroup".to_string()
+}
+
+/// 校验原生建群/建频道参数（类型、标题 1–128 字、简介 ≤255 字、可选公开 `@username` 规范）。
+pub(crate) fn validate_create_group_params(
+    kind: &str,
+    title: &str,
+    about: &str,
+    username: &str,
+) -> AppResult<(String, String, String, Option<String>)> {
+    let norm_kind = kind.trim().to_ascii_lowercase();
+    if !matches!(norm_kind.as_str(), "supergroup" | "forum" | "channel") {
+        return Err(AppError::bad_request(
+            "不支持的创建类型，仅支持 supergroup（超级群）/ forum（话题群）/ channel（广播频道）",
+        ));
+    }
+    let clean_title = title.trim();
+    if clean_title.is_empty() {
+        return Err(AppError::bad_request("请填写群组或频道名称"));
+    }
+    if clean_title.chars().count() > 128 {
+        return Err(AppError::bad_request("群组或频道名称不能超过 128 字符"));
+    }
+    let clean_about = about.trim();
+    if clean_about.chars().count() > 255 {
+        return Err(AppError::bad_request("群组或频道简介不能超过 255 字符"));
+    }
+    let raw_uname = username.trim().trim_start_matches('@').trim();
+    let clean_uname = if raw_uname.is_empty() {
+        None
+    } else {
+        if !crate::api::profile::is_valid_telegram_username(raw_uname) {
+            return Err(AppError::bad_request(
+                "公开用户名格式无效：需为 5–32 位字母/数字/下划线，以字母开头、不能以下划线结尾且不含连续 __",
+            ));
+        }
+        Some(raw_uname.to_string())
+    };
+    Ok((
+        norm_kind,
+        clean_title.to_string(),
+        clean_about.to_string(),
+        clean_uname,
+    ))
+}
+
+/// 使用指定账号原生创建 Telegram 超级群组、话题群或广播频道，创建后即时写入该号已加群缓存以便立即在资产库/群发中使用。
+pub async fn create_group_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(account_id): Path<String>,
+    Json(req): Json<CreateGroupReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let (norm_kind, clean_title, clean_about, clean_uname) =
+        validate_create_group_params(&req.kind, &req.title, &req.about, &req.username)?;
+    let acc = state
+        .storage
+        .get_account(account_id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request(
+            "该账号已登录失效或疑似冻结，无法创建群组或频道",
+        ));
+    }
+
+    let settings = state.storage.get_settings()?;
+    let lease = match state
+        .history_pool
+        .acquire_task_session(&acc, &settings)
+        .await
+    {
+        Ok(l) => l,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
+
+    let (group, username_warning) = match crate::telegram::group_ops::create_telegram_group_or_channel(
+        lease.client(),
+        &norm_kind,
+        &clean_title,
+        &clean_about,
+        clean_uname.as_deref(),
+        &state.shutdown_cancel,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = e.to_string();
+            if matches!(
+                crate::tasks::classify_runtime_issue_from_note(&msg),
+                Some(
+                    crate::tasks::AccountRuntimeIssue::AuthInvalid
+                        | crate::tasks::AccountRuntimeIssue::Frozen
+                )
+            ) {
+                lease.invalidate().await;
+            }
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &msg);
+            return Err(e);
+        }
+    };
+
+    // 立即增量写入该账号的已加群缓存，确保新建群组/频道立即可在资产库与群发选择器中命中
+    if let Ok(existing_opt) = state.storage.get_joined_groups_cache(&acc.id) {
+        let mut merged = existing_opt.map(|(_, _, _, list)| list).unwrap_or_default();
+        merged.retain(|g| g.id != group.id);
+        merged.insert(0, group.clone());
+        let _ = state
+            .storage
+            .save_joined_groups(&acc.id, true, "已含新建群组", &merged);
+    }
+
+    state.tasks.append_audit_log(
+        &acc.phone,
+        "新建群组/频道",
+        "成功",
+        &format!(
+            "[{}] {} (ID {}){}",
+            norm_kind,
+            group.title,
+            group.id,
+            if group.username.is_empty() {
+                String::new()
+            } else {
+                format!(" @{}", group.username)
+            }
+        ),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "account_id": acc.id,
+        "group": group,
+        "username_warning": username_warning,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateForumTopicReq {
+    #[serde(default)]
+    pub access_hash: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub icon_color: Option<i32>,
+}
+
+/// 在已开启话题功能的话题超级群中原生新建一个子话题（`messages.createForumTopic`）。
+pub async fn create_forum_topic_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((account_id, group_id)): Path<(String, i64)>,
+    Json(req): Json<CreateForumTopicReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if group_id == 0 {
+        return Err(AppError::bad_request("缺少有效的群组 ID"));
+    }
+    let clean_title = req.title.trim();
+    if clean_title.is_empty() {
+        return Err(AppError::bad_request("请填写新建子话题名称"));
+    }
+    if clean_title.chars().count() > 128 {
+        return Err(AppError::bad_request("子话题名称不能超过 128 字符"));
+    }
+    let acc = state
+        .storage
+        .get_account(account_id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request(
+            "该账号已登录失效或疑似冻结，无法创建子话题",
+        ));
+    }
+
+    let settings = state.storage.get_settings()?;
+    let mut resolved_ah = crate::telegram::history_ops::parse_access_hash_str(&req.access_hash);
+    if resolved_ah.is_none() {
+        if let Ok(Some((_, _, _, groups))) = state.storage.get_joined_groups_cache(&acc.id) {
+            resolved_ah = groups
+                .into_iter()
+                .find(|g| g.id == group_id)
+                .and_then(|g| g.access_hash);
+        }
+    }
+
+    let lease = match state
+        .history_pool
+        .acquire_task_session(&acc, &settings)
+        .await
+    {
+        Ok(l) => l,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
+
+    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
+        Some(p) => p,
+        None => {
+            let dmap = crate::telegram::group_ops::load_dialog_map(
+                lease.client(),
+                &state.shutdown_cancel,
+            )
+            .await
+            .map_err(|e| {
+                state
+                    .tasks
+                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+                e
+            })?;
+            dmap.get(&group_id)
+                .map(|(_, p)| *p)
+                .ok_or_else(|| AppError::not_found("该账号未加入目标群组或缺少访问哈希，请先刷新群组缓存"))?
+        }
+    };
+
+    let topic = match crate::telegram::group_ops::create_forum_topic(
+        lease.client(),
+        peer_ref,
+        clean_title,
+        req.icon_color,
+        &state.shutdown_cancel,
+    )
+    .await
+    {
+        Ok(t) => t,
+        Err(e) => {
+            let msg = e.to_string();
+            if matches!(
+                crate::tasks::classify_runtime_issue_from_note(&msg),
+                Some(
+                    crate::tasks::AccountRuntimeIssue::AuthInvalid
+                        | crate::tasks::AccountRuntimeIssue::Frozen
+                )
+            ) {
+                lease.invalidate().await;
+            }
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &msg);
+            return Err(e);
+        }
+    };
+
+    state.tasks.append_audit_log(
+        &acc.phone,
+        "新建话题群子话题",
+        "成功",
+        &format!("群组 {group_id} · #{} {}", topic.id, topic.title),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "account_id": acc.id,
+        "group_id": group_id,
+        "topic": topic,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EditForumTopicReq {
+    #[serde(default)]
+    pub access_hash: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub closed: Option<bool>,
+}
+
+/// 编辑话题超级群子话题（重命名或关闭/重新开放）。
+pub async fn edit_forum_topic_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((account_id, group_id, topic_id)): Path<(String, i64, i32)>,
+    Json(req): Json<EditForumTopicReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if group_id == 0 || topic_id <= 0 {
+        return Err(AppError::bad_request("缺少有效的群组 ID 或子话题 ID"));
+    }
+    let clean_title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(t) = clean_title {
+        if t.chars().count() > 128 {
+            return Err(AppError::bad_request("子话题名称不能超过 128 字符"));
+        }
+    }
+    if clean_title.is_none() && req.closed.is_none() {
+        return Err(AppError::bad_request("请至少指定新的子话题名称或关闭/重开状态"));
+    }
+    let acc = state
+        .storage
+        .get_account(account_id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法编辑子话题"));
+    }
+
+    let settings = state.storage.get_settings()?;
+    let mut resolved_ah = crate::telegram::history_ops::parse_access_hash_str(&req.access_hash);
+    if resolved_ah.is_none() {
+        if let Ok(Some((_, _, _, groups))) = state.storage.get_joined_groups_cache(&acc.id) {
+            resolved_ah = groups
+                .into_iter()
+                .find(|g| g.id == group_id)
+                .and_then(|g| g.access_hash);
+        }
+    }
+
+    let lease = match state
+        .history_pool
+        .acquire_task_session(&acc, &settings)
+        .await
+    {
+        Ok(l) => l,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
+    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
+        Some(p) => p,
+        None => {
+            let dmap = crate::telegram::group_ops::load_dialog_map(
+                lease.client(),
+                &state.shutdown_cancel,
+            )
+            .await
+            .map_err(|e| {
+                state
+                    .tasks
+                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+                e
+            })?;
+            dmap.get(&group_id)
+                .map(|(_, p)| *p)
+                .ok_or_else(|| AppError::not_found("该账号未加入目标群组或缺少访问哈希，请先刷新群组缓存"))?
+        }
+    };
+
+    if let Err(e) = crate::telegram::group_ops::edit_forum_topic(
+        lease.client(),
+        peer_ref,
+        topic_id,
+        clean_title,
+        req.closed,
+        &state.shutdown_cancel,
+    )
+    .await
+    {
+        let msg = e.to_string();
+        if matches!(
+            crate::tasks::classify_runtime_issue_from_note(&msg),
+            Some(
+                crate::tasks::AccountRuntimeIssue::AuthInvalid
+                    | crate::tasks::AccountRuntimeIssue::Frozen
+            )
+        ) {
+            lease.invalidate().await;
+        }
+        state
+            .tasks
+            .record_account_runtime_issue_from_note(&acc.id, &msg);
+        return Err(e);
+    }
+
+    state.tasks.append_audit_log(
+        &acc.phone,
+        "更新话题群子话题",
+        "成功",
+        &format!(
+            "群组 {group_id} · 话题 #{topic_id}{}{}",
+            clean_title.map(|t| format!(" 改名={t}")).unwrap_or_default(),
+            req.closed
+                .map(|c| if c { " 状态=已关闭" } else { " 状态=已重开" })
+                .unwrap_or_default()
+        ),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "topic_id": topic_id,
+        "title": clean_title,
+        "closed": req.closed,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EditGroupInfoReq {
+    #[serde(default)]
+    pub access_hash: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub about: Option<String>,
+    /// 超级群慢速模式（Telegram 官方仅支持 0 / 10 / 30 / 60 / 300 / 900 / 3600 秒）
+    #[serde(default)]
+    pub slowmode_seconds: Option<i32>,
+    /// 可选公开 `@username`（空字符串表示取消公开链接转为私有群/频道）
+    #[serde(default)]
+    pub username: Option<String>,
+}
+
+/// 校验群组/频道公开 `@username` 变更参数（`None` 不修改，`Some("")` 转为私有，否则需 5–32 位字母数字下划线且字母开头）。
+pub(crate) fn validate_optional_group_username(raw: Option<&str>) -> AppResult<Option<String>> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    let clean = val.trim().trim_start_matches('@').trim();
+    if clean.is_empty() {
+        return Ok(Some(String::new()));
+    }
+    let valid = clean.len() >= 5
+        && clean.len() <= 32
+        && clean.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !clean.ends_with('_')
+        && !clean.contains("__");
+    if !valid {
+        return Err(AppError::bad_request(
+            "公开用户名需为 5–32 位字母/数字/下划线，以字母开头且不能含连续或结尾下划线（留空可转为私有）",
+        ));
+    }
+    Ok(Some(clean.to_string()))
+}
+
+/// 校验修改群组/频道资料及慢速模式参数。
+pub(crate) fn validate_edit_group_info_params(
+    title: Option<&str>,
+    about: Option<&str>,
+    slowmode_seconds: Option<i32>,
+) -> AppResult<(Option<String>, Option<String>, Option<i32>)> {
+    let clean_title = match title {
+        Some(t) => {
+            let trimmed = t.trim();
+            if trimmed.is_empty() {
+                return Err(AppError::bad_request("群组/频道名称不能为空"));
+            }
+            if trimmed.chars().count() > 128 {
+                return Err(AppError::bad_request("群组/频道名称不能超过 128 字符"));
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+    let clean_about = match about {
+        Some(a) => {
+            let trimmed = a.trim();
+            if trimmed.chars().count() > 255 {
+                return Err(AppError::bad_request("群组/频道简介不能超过 255 字符"));
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+    if let Some(secs) = slowmode_seconds {
+        if !matches!(secs, 0 | 10 | 30 | 60 | 300 | 900 | 3600) {
+            return Err(AppError::bad_request(
+                "Telegram 慢速模式仅支持 0（关闭）/ 10 / 30 / 60 / 300 / 900 / 3600 秒",
+            ));
+        }
+    }
+    if clean_title.is_none() && clean_about.is_none() && slowmode_seconds.is_none() {
+        return Err(AppError::bad_request("请至少修改名称、简介或慢速模式中的一项"));
+    }
+    Ok((clean_title, clean_about, slowmode_seconds))
+}
+
+/// 原生修改指定群组/频道的名称、简介或慢速模式，并同步刷新本地群组缓存名称。
+pub async fn edit_group_info_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((account_id, group_id)): Path<(String, i64)>,
+    Json(req): Json<EditGroupInfoReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if group_id == 0 {
+        return Err(AppError::bad_request("缺少有效的群组 ID"));
+    }
+    let clean_username = validate_optional_group_username(req.username.as_deref())?;
+    let (clean_title, clean_about, slowmode_seconds) =
+        if req.title.is_none() && req.about.is_none() && req.slowmode_seconds.is_none() {
+            if clean_username.is_none() {
+                return Err(AppError::bad_request("请至少修改名称、简介、公开用户名或慢速模式中的一项"));
+            }
+            (None, None, None)
+        } else {
+            validate_edit_group_info_params(
+                req.title.as_deref(),
+                req.about.as_deref(),
+                req.slowmode_seconds,
+            )?
+        };
+    let acc = state
+        .storage
+        .get_account(account_id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法修改群组资料"));
+    }
+
+    let settings = state.storage.get_settings()?;
+    let mut resolved_ah = crate::telegram::history_ops::parse_access_hash_str(&req.access_hash);
+    if resolved_ah.is_none() {
+        if let Ok(Some((_, _, _, groups))) = state.storage.get_joined_groups_cache(&acc.id) {
+            resolved_ah = groups
+                .into_iter()
+                .find(|g| g.id == group_id)
+                .and_then(|g| g.access_hash);
+        }
+    }
+
+    let lease = match state
+        .history_pool
+        .acquire_task_session(&acc, &settings)
+        .await
+    {
+        Ok(l) => l,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
+    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
+        Some(p) => p,
+        None => {
+            let dmap = crate::telegram::group_ops::load_dialog_map(
+                lease.client(),
+                &state.shutdown_cancel,
+            )
+            .await
+            .map_err(|e| {
+                state
+                    .tasks
+                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+                e
+            })?;
+            dmap.get(&group_id)
+                .map(|(_, p)| *p)
+                .ok_or_else(|| AppError::not_found("该账号未加入目标群组或缺少访问哈希，请先刷新群组缓存"))?
+        }
+    };
+
+    let updated_parts = match crate::telegram::group_ops::edit_telegram_group_info(
+        lease.client(),
+        peer_ref,
+        clean_title.as_deref(),
+        clean_about.as_deref(),
+        slowmode_seconds,
+        clean_username.as_deref(),
+        &state.shutdown_cancel,
+    )
+    .await
+    {
+        Ok(parts) => parts,
+        Err(e) => {
+            let msg = e.to_string();
+            if matches!(
+                crate::tasks::classify_runtime_issue_from_note(&msg),
+                Some(
+                    crate::tasks::AccountRuntimeIssue::AuthInvalid
+                        | crate::tasks::AccountRuntimeIssue::Frozen
+                )
+            ) {
+                lease.invalidate().await;
+            }
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &msg);
+            return Err(e);
+        }
+    };
+
+    // 若成功改名或修改公开用户名，立即同步更新本地该群缓存
+    if clean_title.is_some() || clean_username.is_some() {
+        if let Ok(Some((_, complete, note, mut groups))) =
+            state.storage.get_joined_groups_cache(&acc.id)
+        {
+            let mut changed = false;
+            for g in &mut groups {
+                if g.id == group_id {
+                    if let Some(ref nt) = clean_title {
+                        g.title = nt.clone();
+                        changed = true;
+                    }
+                    if let Some(ref nu) = clean_username {
+                        g.username = nu.clone();
+                        g.link = if nu.is_empty() {
+                            String::new()
+                        } else {
+                            format!("https://t.me/{nu}")
+                        };
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                let _ = state
+                    .storage
+                    .save_joined_groups(&acc.id, complete, &note, &groups);
+            }
+        }
+    }
+
+    state.tasks.append_audit_log(
+        &acc.phone,
+        "修改群组/频道资料",
+        "成功",
+        &format!("群组 {group_id} · 已更新：{}", updated_parts.join("、")),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "group_id": group_id,
+        "updated": updated_parts,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListGroupInvitesQuery {
+    pub access_hash: Option<String>,
+    #[serde(default)]
+    pub revoked: bool,
+    pub limit: Option<i32>,
+}
+
+/// 列出当前账号在指定群组/频道下创建的私有邀请链接及其进群人数、待审批申请数（渠道归因）。
+pub async fn list_group_invites_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((account_id, group_id)): Path<(String, i64)>,
+    Query(q): Query<ListGroupInvitesQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    if group_id == 0 {
+        return Err(AppError::bad_request("缺少有效的群组 ID"));
+    }
+    let acc = state
+        .storage
+        .get_account(account_id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法读取邀请链接列表"));
+    }
+    let settings = state.storage.get_settings()?;
+    let mut resolved_ah = crate::telegram::history_ops::parse_access_hash_str(&q.access_hash);
+    if resolved_ah.is_none() {
+        if let Ok(Some((_, _, _, groups))) = state.storage.get_joined_groups_cache(&acc.id) {
+            resolved_ah = groups
+                .into_iter()
+                .find(|g| g.id == group_id)
+                .and_then(|g| g.access_hash);
+        }
+    }
+    let lease = match state.history_pool.acquire_task_session(&acc, &settings).await {
+        Ok(l) => l,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
+    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
+        Some(p) => p,
+        None => {
+            let dmap = crate::telegram::group_ops::load_dialog_map(
+                lease.client(),
+                &state.shutdown_cancel,
+            )
+            .await
+            .map_err(|e| {
+                state
+                    .tasks
+                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+                e
+            })?;
+            dmap.get(&group_id)
+                .map(|(_, p)| *p)
+                .ok_or_else(|| AppError::not_found("该账号未加入目标群组或缺少访问哈希，请先刷新群组缓存"))?
+        }
+    };
+    let invites = match crate::telegram::group_ops::list_exported_group_invites(
+        lease.client(),
+        peer_ref,
+        q.revoked,
+        q.limit.unwrap_or(30),
+        &state.shutdown_cancel,
+    )
+    .await
+    {
+        Ok(list) => list,
+        Err(e) => {
+            let msg = e.to_string();
+            if matches!(
+                crate::tasks::classify_runtime_issue_from_note(&msg),
+                Some(
+                    crate::tasks::AccountRuntimeIssue::AuthInvalid
+                        | crate::tasks::AccountRuntimeIssue::Frozen
+                )
+            ) {
+                lease.invalidate().await;
+            }
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &msg);
+            return Err(e);
+        }
+    };
+    Ok(Json(json!({
+        "account_id": acc.id,
+        "group_id": group_id,
+        "invites": invites,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RevokeGroupInviteReq {
+    #[serde(default)]
+    pub access_hash: Option<String>,
+    pub link: String,
+}
+
+/// 校验待撤销或待审批筛选的 Telegram 邀请链接格式。
+pub(crate) fn validate_invite_link_arg(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 200 {
+        return Err(AppError::bad_request("请提供有效的 Telegram 邀请链接"));
+    }
+    if !(trimmed.starts_with("https://t.me/")
+        || trimmed.starts_with("http://t.me/")
+        || trimmed.starts_with("t.me/"))
+    {
+        return Err(AppError::bad_request("邀请链接必须以 t.me/ 开头"));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// 一键撤销作废指定的群组/频道私有邀请链接。
+pub async fn revoke_group_invite_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((account_id, group_id)): Path<(String, i64)>,
+    Json(req): Json<RevokeGroupInviteReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if group_id == 0 {
+        return Err(AppError::bad_request("缺少有效的群组 ID"));
+    }
+    let clean_link = validate_invite_link_arg(&req.link)?;
+    let acc = state
+        .storage
+        .get_account(account_id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法撤销邀请链接"));
+    }
+    let settings = state.storage.get_settings()?;
+    let mut resolved_ah = crate::telegram::history_ops::parse_access_hash_str(&req.access_hash);
+    if resolved_ah.is_none() {
+        if let Ok(Some((_, _, _, groups))) = state.storage.get_joined_groups_cache(&acc.id) {
+            resolved_ah = groups
+                .into_iter()
+                .find(|g| g.id == group_id)
+                .and_then(|g| g.access_hash);
+        }
+    }
+    let lease = match state.history_pool.acquire_task_session(&acc, &settings).await {
+        Ok(l) => l,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
+    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
+        Some(p) => p,
+        None => {
+            let dmap = crate::telegram::group_ops::load_dialog_map(
+                lease.client(),
+                &state.shutdown_cancel,
+            )
+            .await
+            .map_err(|e| {
+                state
+                    .tasks
+                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+                e
+            })?;
+            dmap.get(&group_id)
+                .map(|(_, p)| *p)
+                .ok_or_else(|| AppError::not_found("该账号未加入目标群组或缺少访问哈希，请先刷新群组缓存"))?
+        }
+    };
+    if let Err(e) = crate::telegram::group_ops::revoke_exported_group_invite(
+        lease.client(),
+        peer_ref,
+        &clean_link,
+        &state.shutdown_cancel,
+    )
+    .await
+    {
+        let msg = e.to_string();
+        if matches!(
+            crate::tasks::classify_runtime_issue_from_note(&msg),
+            Some(
+                crate::tasks::AccountRuntimeIssue::AuthInvalid
+                    | crate::tasks::AccountRuntimeIssue::Frozen
+            )
+        ) {
+            lease.invalidate().await;
+        }
+        state
+            .tasks
+            .record_account_runtime_issue_from_note(&acc.id, &msg);
+        return Err(e);
+    }
+    state.tasks.append_audit_log(
+        &acc.phone,
+        "撤销群组邀请链接",
+        "成功",
+        &format!("群组 {group_id} · {clean_link}"),
+        &principal.username,
+    );
+    Ok(Json(json!({ "ok": true, "revoked_link": clean_link })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ResolveJoinRequestsReq {
+    #[serde(default)]
+    pub access_hash: Option<String>,
+    pub approved: bool,
+    #[serde(default)]
+    pub link: Option<String>,
+}
+
+/// 一键批量通过或拒绝指定群组/频道的全部待审批入群申请（可按邀请链接精准限定范围）。
+pub async fn resolve_join_requests_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((account_id, group_id)): Path<(String, i64)>,
+    Json(req): Json<ResolveJoinRequestsReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if group_id == 0 {
+        return Err(AppError::bad_request("缺少有效的群组 ID"));
+    }
+    let clean_link = match req.link.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(l) => Some(validate_invite_link_arg(l)?),
+        None => None,
+    };
+    let acc = state
+        .storage
+        .get_account(account_id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法审批入群申请"));
+    }
+    let settings = state.storage.get_settings()?;
+    let mut resolved_ah = crate::telegram::history_ops::parse_access_hash_str(&req.access_hash);
+    if resolved_ah.is_none() {
+        if let Ok(Some((_, _, _, groups))) = state.storage.get_joined_groups_cache(&acc.id) {
+            resolved_ah = groups
+                .into_iter()
+                .find(|g| g.id == group_id)
+                .and_then(|g| g.access_hash);
+        }
+    }
+    let lease = match state.history_pool.acquire_task_session(&acc, &settings).await {
+        Ok(l) => l,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
+    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
+        Some(p) => p,
+        None => {
+            let dmap = crate::telegram::group_ops::load_dialog_map(
+                lease.client(),
+                &state.shutdown_cancel,
+            )
+            .await
+            .map_err(|e| {
+                state
+                    .tasks
+                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+                e
+            })?;
+            dmap.get(&group_id)
+                .map(|(_, p)| *p)
+                .ok_or_else(|| AppError::not_found("该账号未加入目标群组或缺少访问哈希，请先刷新群组缓存"))?
+        }
+    };
+    if let Err(e) = crate::telegram::group_ops::resolve_all_group_join_requests(
+        lease.client(),
+        peer_ref,
+        req.approved,
+        clean_link.as_deref(),
+        &state.shutdown_cancel,
+    )
+    .await
+    {
+        let msg = e.to_string();
+        if matches!(
+            crate::tasks::classify_runtime_issue_from_note(&msg),
+            Some(
+                crate::tasks::AccountRuntimeIssue::AuthInvalid
+                    | crate::tasks::AccountRuntimeIssue::Frozen
+            )
+        ) {
+            lease.invalidate().await;
+        }
+        state
+            .tasks
+            .record_account_runtime_issue_from_note(&acc.id, &msg);
+        return Err(e);
+    }
+    let act_label = if req.approved {
+        "批量通过入群申请"
+    } else {
+        "批量拒绝入群申请"
+    };
+    state.tasks.append_audit_log(
+        &acc.phone,
+        act_label,
+        "成功",
+        &format!(
+            "群组 {group_id}{}",
+            clean_link
+                .as_deref()
+                .map(|l| format!(" · 限定链接 {l}"))
+                .unwrap_or_else(|| " · 全部待审申请".to_string())
+        ),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "approved": req.approved,
+        "group_id": group_id,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SearchPublicGroupsQuery {
+    pub q: String,
+    pub limit: Option<i32>,
+}
+
+/// 使用指定探测账号在 Telegram 全网按关键词发现公开群组与广播频道（`contacts.search`）。
+pub async fn search_public_groups_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(account_id): Path<String>,
+    Query(q): Query<SearchPublicGroupsQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    let clean_q = q.q.trim();
+    if clean_q.chars().count() < 2 {
+        return Err(AppError::bad_request("搜索关键词至少需要 2 个字符"));
+    }
+    if clean_q.chars().count() > 64 {
+        return Err(AppError::bad_request("搜索关键词不能超过 64 字符"));
+    }
+    let acc = state
+        .storage
+        .get_account(account_id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法执行公开群搜索"));
+    }
+    let settings = state.storage.get_settings()?;
+    let lease = match state.history_pool.acquire_task_session(&acc, &settings).await {
+        Ok(l) => l,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
+    let items = match crate::telegram::group_ops::search_public_groups(
+        lease.client(),
+        clean_q,
+        q.limit.unwrap_or(30),
+        &state.shutdown_cancel,
+    )
+    .await
+    {
+        Ok(list) => list,
+        Err(e) => {
+            let msg = e.to_string();
+            if matches!(
+                crate::tasks::classify_runtime_issue_from_note(&msg),
+                Some(
+                    crate::tasks::AccountRuntimeIssue::AuthInvalid
+                        | crate::tasks::AccountRuntimeIssue::Frozen
+                )
+            ) {
+                lease.invalidate().await;
+            }
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &msg);
+            return Err(e);
+        }
+    };
+    Ok(Json(json!({
+        "account_id": acc.id,
+        "account_label": acc.display_label(),
+        "query": clean_q,
+        "count": items.len(),
+        "items": items,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ChannelRecommendationsQuery {
+    #[serde(default)]
+    pub group_id: Option<i64>,
+    #[serde(default)]
+    pub access_hash: Option<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+}
+
+/// 基于官方 `channels.getChannelRecommendations` 发现相似频道（支持按指定频道裂变或留空拉取账号个性化推荐）。
+pub async fn get_channel_recommendations_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(account_id): Path<String>,
+    Query(q): Query<ChannelRecommendationsQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    let acc = state
+        .storage
+        .get_account(account_id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request(
+            "该账号已登录失效或疑似冻结，无法执行相似频道发现",
+        ));
+    }
+    let settings = state.storage.get_settings()?;
+    let mut seed_peer = None;
+    if let Some(gid) = q.group_id.filter(|&v| v != 0) {
+        let mut resolved_ah = crate::telegram::history_ops::parse_access_hash_str(&q.access_hash);
+        if resolved_ah.is_none() {
+            if let Ok(Some((_, _, _, groups))) = state.storage.get_joined_groups_cache(&acc.id) {
+                resolved_ah = groups
+                    .into_iter()
+                    .find(|g| g.id == gid)
+                    .and_then(|g| g.access_hash);
+            }
+        }
+        seed_peer = crate::telegram::group_ops::peer_ref_from_parts(gid, resolved_ah);
+    }
+    let lease = match state.history_pool.acquire_task_session(&acc, &settings).await {
+        Ok(l) => l,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
+    let items = match crate::telegram::group_ops::fetch_channel_recommendations(
+        lease.client(),
+        seed_peer,
+        q.username.as_deref(),
+        &state.shutdown_cancel,
+    )
+    .await
+    {
+        Ok(list) => list,
+        Err(e) => {
+            let msg = e.to_string();
+            if matches!(
+                crate::tasks::classify_runtime_issue_from_note(&msg),
+                Some(
+                    crate::tasks::AccountRuntimeIssue::AuthInvalid
+                        | crate::tasks::AccountRuntimeIssue::Frozen
+                )
+            ) {
+                lease.invalidate().await;
+            }
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &msg);
+            return Err(e);
+        }
+    };
+    Ok(Json(json!({
+        "account_id": acc.id,
+        "account_label": acc.display_label(),
+        "count": items.len(),
+        "items": items,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ModerateMemberReq {
+    #[serde(default)]
+    pub access_hash: Option<String>,
+    pub user_id: i64,
+    #[serde(default)]
+    pub user_access_hash: Option<String>,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub msg_id: Option<i32>,
+    /// `"ban"` | `"mute_24h"` | `"mute_forever"` | `"unban"`
+    pub action: String,
+}
+
+/// 超级群内对广告/垃圾发言者一键禁言、踢出封禁或解封（`channels.editBanned`），支持管理员与客服协同维护自有群聊。
+pub async fn moderate_group_member_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((account_id, group_id)): Path<(String, i64)>,
+    Json(req): Json<ModerateMemberReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if group_id >= 0 || req.user_id <= 0 {
+        return Err(AppError::bad_request("缺少有效的超级群 ID 或成员用户 ID"));
+    }
+    if req.user_id == 777000 {
+        return Err(AppError::bad_request("禁止对 Telegram 777000 官方账号执行群管封禁"));
+    }
+    let action = req.action.trim().to_ascii_lowercase();
+    if !matches!(action.as_str(), "ban" | "mute_24h" | "mute_forever" | "unban") {
+        return Err(AppError::bad_request(
+            "不支持的群管处罚动作，仅支持 ban / mute_24h / mute_forever / unban",
+        ));
+    }
+    let acc = state
+        .storage
+        .get_account(account_id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法执行群管操作"));
+    }
+    let settings = state.storage.get_settings()?;
+    let mut resolved_ah = crate::telegram::history_ops::parse_access_hash_str(&req.access_hash);
+    if resolved_ah.is_none() {
+        if let Ok(Some((_, _, _, groups))) = state.storage.get_joined_groups_cache(&acc.id) {
+            resolved_ah = groups
+                .into_iter()
+                .find(|g| g.id == group_id)
+                .and_then(|g| g.access_hash);
+        }
+    }
+    let lease = match state.history_pool.acquire_task_session(&acc, &settings).await {
+        Ok(l) => l,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
+    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
+        Some(p) => p,
+        None => {
+            let dmap = crate::telegram::group_ops::load_dialog_map(
+                lease.client(),
+                &state.shutdown_cancel,
+            )
+            .await
+            .map_err(|e| {
+                state
+                    .tasks
+                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+                e
+            })?;
+            dmap.get(&group_id)
+                .map(|(_, p)| *p)
+                .ok_or_else(|| AppError::not_found("该账号未加入目标超级群或缺少访问哈希"))?
+        }
+    };
+    let user_ah = crate::telegram::history_ops::parse_access_hash_str(&req.user_access_hash);
+    let label = match crate::telegram::group_ops::moderate_supergroup_member(
+        lease.client(),
+        peer_ref,
+        req.user_id,
+        user_ah,
+        Some(&req.username),
+        req.msg_id,
+        &action,
+        &state.shutdown_cancel,
+    )
+    .await
+    {
+        Ok(lbl) => lbl,
+        Err(e) => {
+            let msg = e.to_string();
+            if matches!(
+                crate::tasks::classify_runtime_issue_from_note(&msg),
+                Some(
+                    crate::tasks::AccountRuntimeIssue::AuthInvalid
+                        | crate::tasks::AccountRuntimeIssue::Frozen
+                )
+            ) {
+                lease.invalidate().await;
+            }
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &msg);
+            return Err(e);
+        }
+    };
+    state.tasks.append_audit_log(
+        &acc.phone,
+        label,
+        "成功",
+        &format!("群组 {group_id} · 用户 {}", req.user_id),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "action": action,
+        "label": label,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GetGroupFullInfoQuery {
+    #[serde(default)]
+    pub access_hash: Option<String>,
+}
+
+/// 读取指定群组/频道的 Telegram 实时深度遥测详情（简介、在线人数、管理员数、慢速模式、待审入群数、是否隐藏成员列表等）。
+pub async fn get_group_full_info_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((account_id, group_id)): Path<(String, i64)>,
+    Query(q): Query<GetGroupFullInfoQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    if group_id == 0 {
+        return Err(AppError::bad_request("缺少有效的群组 ID"));
+    }
+    let acc = state
+        .storage
+        .get_account(account_id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法读取群组实时详情"));
+    }
+    let settings = state.storage.get_settings()?;
+    let mut resolved_ah = crate::telegram::history_ops::parse_access_hash_str(&q.access_hash);
+    if resolved_ah.is_none() {
+        if let Ok(Some((_, _, _, groups))) = state.storage.get_joined_groups_cache(&acc.id) {
+            resolved_ah = groups
+                .into_iter()
+                .find(|g| g.id == group_id)
+                .and_then(|g| g.access_hash);
+        }
+    }
+    let lease = match state.history_pool.acquire_task_session(&acc, &settings).await {
+        Ok(l) => l,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
+    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
+        Some(p) => p,
+        None => {
+            let dmap = crate::telegram::group_ops::load_dialog_map(
+                lease.client(),
+                &state.shutdown_cancel,
+            )
+            .await
+            .map_err(|e| {
+                state
+                    .tasks
+                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+                e
+            })?;
+            dmap.get(&group_id)
+                .map(|(_, p)| *p)
+                .ok_or_else(|| AppError::not_found("该账号未加入目标群组或缺少访问哈希，请先刷新群组缓存"))?
+        }
+    };
+    let telemetry = match crate::telegram::group_ops::fetch_group_full_info(
+        lease.client(),
+        peer_ref,
+        &state.shutdown_cancel,
+    )
+    .await
+    {
+        Ok(t) => t,
+        Err(e) => {
+            let msg = e.to_string();
+            if matches!(
+                crate::tasks::classify_runtime_issue_from_note(&msg),
+                Some(
+                    crate::tasks::AccountRuntimeIssue::AuthInvalid
+                        | crate::tasks::AccountRuntimeIssue::Frozen
+                )
+            ) {
+                lease.invalidate().await;
+            }
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &msg);
+            return Err(e);
+        }
+    };
+    Ok(Json(json!({
+        "account_id": acc.id,
+        "account_label": acc.display_label(),
+        "group_id": group_id,
+        "telemetry": telemetry,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct GetGroupStatsQuery {
+    #[serde(default)]
+    pub access_hash: Option<String>,
+    #[serde(default)]
+    pub is_broadcast: Option<bool>,
+}
+
+/// 读取频道或超级群的 Telegram 官方周期数据分析（`GET /api/accounts/{id}/groups/{group_id}/stats`）。
+pub async fn get_group_stats_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((account_id, group_id)): Path<(String, i64)>,
+    Query(q): Query<GetGroupStatsQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    if group_id == 0 {
+        return Err(AppError::bad_request("缺少有效的群组 ID"));
+    }
+    let acc = state
+        .storage
+        .get_account(account_id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法读取官方数据分析"));
+    }
+    let settings = state.storage.get_settings()?;
+    let mut resolved_ah = crate::telegram::history_ops::parse_access_hash_str(&q.access_hash);
+    let mut is_broadcast = q.is_broadcast.unwrap_or(false);
+    if let Ok(Some((_, _, _, groups))) = state.storage.get_joined_groups_cache(&acc.id) {
+        if let Some(g) = groups.into_iter().find(|g| g.id == group_id) {
+            if resolved_ah.is_none() {
+                resolved_ah = g.access_hash;
+            }
+            if q.is_broadcast.is_none() {
+                is_broadcast = g.group_type == "频道";
+            }
+        }
+    }
+    let lease = match state.history_pool.acquire_task_session(&acc, &settings).await {
+        Ok(l) => l,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
+    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
+        Some(p) => p,
+        None => {
+            let dmap = crate::telegram::group_ops::load_dialog_map(
+                lease.client(),
+                &state.shutdown_cancel,
+            )
+            .await
+            .map_err(|e| {
+                state
+                    .tasks
+                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+                e
+            })?;
+            dmap.get(&group_id)
+                .map(|(_, p)| *p)
+                .ok_or_else(|| {
+                    AppError::not_found("该账号未加入目标群组或缺少访问哈希，请先刷新群组缓存")
+                })?
+        }
+    };
+    let stats = match crate::telegram::group_ops::fetch_group_native_stats(
+        lease.client(),
+        peer_ref,
+        is_broadcast,
+        &state.shutdown_cancel,
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(e) => {
+            let msg = e.to_string();
+            if matches!(
+                crate::tasks::classify_runtime_issue_from_note(&msg),
+                Some(
+                    crate::tasks::AccountRuntimeIssue::AuthInvalid
+                        | crate::tasks::AccountRuntimeIssue::Frozen
+                )
+            ) {
+                lease.invalidate().await;
+            }
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &msg);
+            return Err(e);
+        }
+    };
+    Ok(Json(json!({
+        "account_id": acc.id,
+        "account_label": acc.display_label(),
+        "group_id": group_id,
+        "stats": stats,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListGroupMembersQuery {
+    #[serde(default)]
+    pub access_hash: Option<String>,
+    /// `"admins"` | `"kicked"` | `"banned"`
+    #[serde(default = "default_member_list_kind")]
+    pub kind: String,
+    pub limit: Option<i32>,
+}
+
+fn default_member_list_kind() -> String {
+    "kicked".to_string()
+}
+
+/// 读取超级群/频道的管理员、永久封禁或禁言受限成员名单（配合 `moderate` 实现 1 键解封/解禁）。
+pub async fn list_group_members_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((account_id, group_id)): Path<(String, i64)>,
+    Query(q): Query<ListGroupMembersQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    if group_id >= 0 {
+        return Err(AppError::bad_request("仅超级群组或频道支持查看管理/封禁/禁言名单"));
+    }
+    let kind = q.kind.trim().to_ascii_lowercase();
+    if !matches!(kind.as_str(), "admins" | "kicked" | "banned") {
+        return Err(AppError::bad_request(
+            "不支持的成员名单类型，仅支持 admins / kicked / banned",
+        ));
+    }
+    let acc = state
+        .storage
+        .get_account(account_id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法读取群成员名单"));
+    }
+    let settings = state.storage.get_settings()?;
+    let mut resolved_ah = crate::telegram::history_ops::parse_access_hash_str(&q.access_hash);
+    if resolved_ah.is_none() {
+        if let Ok(Some((_, _, _, groups))) = state.storage.get_joined_groups_cache(&acc.id) {
+            resolved_ah = groups
+                .into_iter()
+                .find(|g| g.id == group_id)
+                .and_then(|g| g.access_hash);
+        }
+    }
+    let lease = match state.history_pool.acquire_task_session(&acc, &settings).await {
+        Ok(l) => l,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
+    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
+        Some(p) => p,
+        None => {
+            let dmap = crate::telegram::group_ops::load_dialog_map(
+                lease.client(),
+                &state.shutdown_cancel,
+            )
+            .await
+            .map_err(|e| {
+                state
+                    .tasks
+                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+                e
+            })?;
+            dmap.get(&group_id)
+                .map(|(_, p)| *p)
+                .ok_or_else(|| AppError::not_found("该账号未加入目标超级群或缺少访问哈希"))?
+        }
+    };
+    let (total, members) = match crate::telegram::group_ops::list_supergroup_members(
+        lease.client(),
+        peer_ref,
+        &kind,
+        q.limit.unwrap_or(50),
+        &state.shutdown_cancel,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = e.to_string();
+            if matches!(
+                crate::tasks::classify_runtime_issue_from_note(&msg),
+                Some(
+                    crate::tasks::AccountRuntimeIssue::AuthInvalid
+                        | crate::tasks::AccountRuntimeIssue::Frozen
+                )
+            ) {
+                lease.invalidate().await;
+            }
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &msg);
+            return Err(e);
+        }
+    };
+    Ok(Json(json!({
+        "account_id": acc.id,
+        "group_id": group_id,
+        "kind": kind,
+        "total": total,
+        "members": members,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetGroupPermissionsReq {
+    #[serde(default)]
+    pub access_hash: Option<String>,
+    /// `"lockdown"` | `"text_only"` | `"open"`
+    pub preset: String,
+}
+
+/// 一键调整群组全员默认发言权限（全群禁言 / 仅限纯文字 / 恢复自由发言，`messages.editChatDefaultBannedRights`）。
+pub async fn set_group_permissions_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((account_id, group_id)): Path<(String, i64)>,
+    Json(req): Json<SetGroupPermissionsReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if group_id >= 0 {
+        return Err(AppError::bad_request("缺少有效的群组 ID"));
+    }
+    let preset = req.preset.trim().to_ascii_lowercase();
+    if !matches!(preset.as_str(), "lockdown" | "text_only" | "open") {
+        return Err(AppError::bad_request(
+            "不支持的群权限预设，仅支持 lockdown / text_only / open",
+        ));
+    }
+    let acc = state
+        .storage
+        .get_account(account_id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法修改群权限"));
+    }
+    let settings = state.storage.get_settings()?;
+    let mut resolved_ah = crate::telegram::history_ops::parse_access_hash_str(&req.access_hash);
+    if resolved_ah.is_none() {
+        if let Ok(Some((_, _, _, groups))) = state.storage.get_joined_groups_cache(&acc.id) {
+            resolved_ah = groups
+                .into_iter()
+                .find(|g| g.id == group_id)
+                .and_then(|g| g.access_hash);
+        }
+    }
+    let lease = match state.history_pool.acquire_task_session(&acc, &settings).await {
+        Ok(l) => l,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
+    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
+        Some(p) => p,
+        None => {
+            let dmap = crate::telegram::group_ops::load_dialog_map(
+                lease.client(),
+                &state.shutdown_cancel,
+            )
+            .await
+            .map_err(|e| {
+                state
+                    .tasks
+                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+                e
+            })?;
+            dmap.get(&group_id)
+                .map(|(_, p)| *p)
+                .ok_or_else(|| AppError::not_found("该账号未加入目标群组或缺少访问哈希"))?
+        }
+    };
+    let label = match crate::telegram::group_ops::set_group_default_permissions(
+        lease.client(),
+        peer_ref,
+        &preset,
+        &state.shutdown_cancel,
+    )
+    .await
+    {
+        Ok(lbl) => lbl,
+        Err(e) => {
+            let msg = e.to_string();
+            if matches!(
+                crate::tasks::classify_runtime_issue_from_note(&msg),
+                Some(
+                    crate::tasks::AccountRuntimeIssue::AuthInvalid
+                        | crate::tasks::AccountRuntimeIssue::Frozen
+                )
+            ) {
+                lease.invalidate().await;
+            }
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &msg);
+            return Err(e);
+        }
+    };
+    state.tasks.append_audit_log(
+        &acc.phone,
+        "修改群全员权限",
+        "成功",
+        &format!("群组 {group_id} · {label}"),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "preset": preset,
+        "label": label,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EditGroupAdminReq {
+    #[serde(default)]
+    pub access_hash: Option<String>,
+    #[serde(default)]
+    pub user_id: Option<i64>,
+    #[serde(default)]
+    pub user_access_hash: Option<String>,
+    #[serde(default)]
+    pub username: String,
+    /// `"poster"` | `"moderator"` | `"full"` | `"demote"`
+    pub role: String,
+    #[serde(default)]
+    pub rank: String,
+}
+
+/// 在超级群/频道内提拔矩阵账号或成员为管理员，或一键撤销其管理员权限（`channels.editAdmin`）。
+pub async fn edit_group_admin_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((account_id, group_id)): Path<(String, i64)>,
+    Json(req): Json<EditGroupAdminReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if group_id >= 0 {
+        return Err(AppError::bad_request("仅超级群组或频道支持管理管理员权限"));
+    }
+    let role = req.role.trim().to_ascii_lowercase();
+    if !matches!(role.as_str(), "poster" | "moderator" | "full" | "demote") {
+        return Err(AppError::bad_request(
+            "不支持的管理员权限预设，仅支持 poster / moderator / full / demote",
+        ));
+    }
+    if req.user_id.unwrap_or(0) <= 0 && req.username.trim().trim_start_matches('@').is_empty() {
+        return Err(AppError::bad_request("请填写目标成员的 @用户名 或提供有效的用户 ID"));
+    }
+    let acc = state
+        .storage
+        .get_account(account_id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法修改管理员权限"));
+    }
+    let settings = state.storage.get_settings()?;
+    let mut resolved_ah = crate::telegram::history_ops::parse_access_hash_str(&req.access_hash);
+    if resolved_ah.is_none() {
+        if let Ok(Some((_, _, _, groups))) = state.storage.get_joined_groups_cache(&acc.id) {
+            resolved_ah = groups
+                .into_iter()
+                .find(|g| g.id == group_id)
+                .and_then(|g| g.access_hash);
+        }
+    }
+    let lease = match state.history_pool.acquire_task_session(&acc, &settings).await {
+        Ok(l) => l,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
+    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
+        Some(p) => p,
+        None => {
+            let dmap = crate::telegram::group_ops::load_dialog_map(
+                lease.client(),
+                &state.shutdown_cancel,
+            )
+            .await
+            .map_err(|e| {
+                state
+                    .tasks
+                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+                e
+            })?;
+            dmap.get(&group_id)
+                .map(|(_, p)| *p)
+                .ok_or_else(|| AppError::not_found("该账号未加入目标超级群或缺少访问哈希"))?
+        }
+    };
+    let user_ah = crate::telegram::history_ops::parse_access_hash_str(&req.user_access_hash);
+    let label = match crate::telegram::group_ops::edit_supergroup_admin(
+        lease.client(),
+        peer_ref,
+        req.user_id,
+        user_ah,
+        Some(&req.username),
+        &role,
+        Some(&req.rank),
+        &state.shutdown_cancel,
+    )
+    .await
+    {
+        Ok(lbl) => lbl,
+        Err(e) => {
+            let msg = e.to_string();
+            if matches!(
+                crate::tasks::classify_runtime_issue_from_note(&msg),
+                Some(
+                    crate::tasks::AccountRuntimeIssue::AuthInvalid
+                        | crate::tasks::AccountRuntimeIssue::Frozen
+                )
+            ) {
+                lease.invalidate().await;
+            }
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &msg);
+            return Err(e);
+        }
+    };
+    let target_desc = if !req.username.trim().is_empty() {
+        format!("@{}", req.username.trim().trim_start_matches('@'))
+    } else {
+        format!("ID {}", req.user_id.unwrap_or(0))
+    };
+    state.tasks.append_audit_log(
+        &acc.phone,
+        "群管理员任免",
+        "成功",
+        &format!("群组 {group_id} · {target_desc} → {label}"),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "role": role,
+        "label": label,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateGroupPhotoQuery {
+    #[serde(default)]
+    pub access_hash: Option<String>,
+    #[serde(default)]
+    pub remove: bool,
+}
+
+/// 上传并更新（或清除 `?remove=true`）群组/超级群/频道的 Telegram 头像照片（自动居中裁切为正方形 JPEG）。
+pub async fn update_group_photo_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((account_id, group_id)): Path<(String, i64)>,
+    Query(q): Query<UpdateGroupPhotoQuery>,
+    multipart: Option<axum::extract::Multipart>,
+) -> AppResult<Json<serde_json::Value>> {
+    if group_id == 0 {
+        return Err(AppError::bad_request("缺少有效的群组 ID"));
+    }
+    let acc = state
+        .storage
+        .get_account(account_id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法修改群头像"));
+    }
+
+    let mut jpeg_opt: Option<Vec<u8>> = None;
+    let mut form_ah = q.access_hash.clone();
+    if !q.remove {
+        let mut mp = multipart.ok_or_else(|| AppError::bad_request("请上传 PNG / JPG / WebP 群头像图片"))?;
+        let mut raw_img: Option<Vec<u8>> = None;
+        while let Some(field) = mp
+            .next_field()
+            .await
+            .map_err(|e| AppError::bad_request(format!("上传解析失败: {e}")))?
+        {
+            if field.name() == Some("access_hash") && field.file_name().is_none() {
+                if let Ok(txt) = field.text().await {
+                    if !txt.trim().is_empty() {
+                        form_ah = Some(txt);
+                    }
+                }
+                continue;
+            }
+            if field.file_name().is_none() {
+                continue;
+            }
+            let bytes = field
+                .bytes()
+                .await
+                .map_err(|e| AppError::bad_request(format!("读取群头像文件失败: {e}")))?;
+            if bytes.is_empty() {
+                continue;
+            }
+            if bytes.len() > 20 * 1024 * 1024 {
+                return Err(AppError::bad_request("群头像图片大小不能超过 20 MB"));
+            }
+            raw_img = Some(bytes.to_vec());
+            break;
+        }
+        let raw = raw_img.ok_or_else(|| AppError::bad_request("请上传 PNG / JPG / WebP 群头像图片"))?;
+        let jpeg = tokio::task::spawn_blocking(move || {
+            crate::telegram::account_ops::process_avatar_square_jpeg(&raw)
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("群头像裁切线程异常: {e}")))??;
+        jpeg_opt = Some(jpeg);
+    }
+
+    let settings = state.storage.get_settings()?;
+    let mut resolved_ah = crate::telegram::history_ops::parse_access_hash_str(&form_ah);
+    if resolved_ah.is_none() {
+        if let Ok(Some((_, _, _, groups))) = state.storage.get_joined_groups_cache(&acc.id) {
+            resolved_ah = groups
+                .into_iter()
+                .find(|g| g.id == group_id)
+                .and_then(|g| g.access_hash);
+        }
+    }
+    let lease = match state.history_pool.acquire_task_session(&acc, &settings).await {
+        Ok(l) => l,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
+    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
+        Some(p) => p,
+        None => {
+            let dmap = crate::telegram::group_ops::load_dialog_map(
+                lease.client(),
+                &state.shutdown_cancel,
+            )
+            .await
+            .map_err(|e| {
+                state
+                    .tasks
+                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+                e
+            })?;
+            dmap.get(&group_id)
+                .map(|(_, p)| *p)
+                .ok_or_else(|| AppError::not_found("该账号未加入目标群组或缺少访问哈希，请先刷新群组缓存"))?
+        }
+    };
+    let label = match crate::telegram::group_ops::update_group_photo(
+        lease.client(),
+        peer_ref,
+        jpeg_opt.as_deref(),
+        &state.shutdown_cancel,
+    )
+    .await
+    {
+        Ok(lbl) => lbl,
+        Err(e) => {
+            let msg = e.to_string();
+            if matches!(
+                crate::tasks::classify_runtime_issue_from_note(&msg),
+                Some(
+                    crate::tasks::AccountRuntimeIssue::AuthInvalid
+                        | crate::tasks::AccountRuntimeIssue::Frozen
+                )
+            ) {
+                lease.invalidate().await;
+            }
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &msg);
+            return Err(e);
+        }
+    };
+    state.tasks.append_audit_log(
+        &acc.phone,
+        label,
+        "成功",
+        &format!("群组 {group_id}"),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "label": label,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListJoinRequestsQuery {
+    #[serde(default)]
+    pub access_hash: Option<String>,
+    #[serde(default)]
+    pub link: Option<String>,
+    pub limit: Option<i32>,
+}
+
+/// 读取群组/频道逐条待审批入群申请名单（`GET /api/accounts/{id}/groups/{group_id}/join-requests`）。
+pub async fn list_join_requests_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((account_id, group_id)): Path<(String, i64)>,
+    Query(q): Query<ListJoinRequestsQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    if group_id == 0 {
+        return Err(AppError::bad_request("缺少有效的群组 ID"));
+    }
+    let clean_link = match q.link.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(l) => Some(validate_invite_link_arg(l)?),
+        None => None,
+    };
+    let acc = state
+        .storage
+        .get_account(account_id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法读取待审入群名单"));
+    }
+    let settings = state.storage.get_settings()?;
+    let mut resolved_ah = crate::telegram::history_ops::parse_access_hash_str(&q.access_hash);
+    if resolved_ah.is_none() {
+        if let Ok(Some((_, _, _, groups))) = state.storage.get_joined_groups_cache(&acc.id) {
+            resolved_ah = groups
+                .into_iter()
+                .find(|g| g.id == group_id)
+                .and_then(|g| g.access_hash);
+        }
+    }
+    let lease = match state.history_pool.acquire_task_session(&acc, &settings).await {
+        Ok(l) => l,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
+    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
+        Some(p) => p,
+        None => {
+            let dmap = crate::telegram::group_ops::load_dialog_map(
+                lease.client(),
+                &state.shutdown_cancel,
+            )
+            .await
+            .map_err(|e| {
+                state
+                    .tasks
+                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+                e
+            })?;
+            dmap.get(&group_id)
+                .map(|(_, p)| *p)
+                .ok_or_else(|| AppError::not_found("该账号未加入目标群组或缺少访问哈希"))?
+        }
+    };
+    let (total, requests) = match crate::telegram::group_ops::list_group_join_requests(
+        lease.client(),
+        peer_ref,
+        clean_link.as_deref(),
+        q.limit.unwrap_or(50),
+        &state.shutdown_cancel,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = e.to_string();
+            if matches!(
+                crate::tasks::classify_runtime_issue_from_note(&msg),
+                Some(
+                    crate::tasks::AccountRuntimeIssue::AuthInvalid
+                        | crate::tasks::AccountRuntimeIssue::Frozen
+                )
+            ) {
+                lease.invalidate().await;
+            }
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &msg);
+            return Err(e);
+        }
+    };
+    Ok(Json(json!({
+        "account_id": acc.id,
+        "group_id": group_id,
+        "total": total,
+        "requests": requests,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ResolveOneJoinRequestReq {
+    #[serde(default)]
+    pub access_hash: Option<String>,
+    pub user_id: i64,
+    #[serde(default)]
+    pub user_access_hash: Option<String>,
+    pub approved: bool,
+}
+
+/// 针对单条入群申请精准通过或拒绝（`POST /api/accounts/{id}/groups/{group_id}/join-requests/one`）。
+pub async fn resolve_one_join_request_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((account_id, group_id)): Path<(String, i64)>,
+    Json(req): Json<ResolveOneJoinRequestReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if group_id == 0 || req.user_id <= 0 {
+        return Err(AppError::bad_request("缺少有效的群组 ID 或申请用户 ID"));
+    }
+    let acc = state
+        .storage
+        .get_account(account_id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法审批入群申请"));
+    }
+    let settings = state.storage.get_settings()?;
+    let mut resolved_ah = crate::telegram::history_ops::parse_access_hash_str(&req.access_hash);
+    if resolved_ah.is_none() {
+        if let Ok(Some((_, _, _, groups))) = state.storage.get_joined_groups_cache(&acc.id) {
+            resolved_ah = groups
+                .into_iter()
+                .find(|g| g.id == group_id)
+                .and_then(|g| g.access_hash);
+        }
+    }
+    let lease = match state.history_pool.acquire_task_session(&acc, &settings).await {
+        Ok(l) => l,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
+    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
+        Some(p) => p,
+        None => {
+            let dmap = crate::telegram::group_ops::load_dialog_map(
+                lease.client(),
+                &state.shutdown_cancel,
+            )
+            .await
+            .map_err(|e| {
+                state
+                    .tasks
+                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+                e
+            })?;
+            dmap.get(&group_id)
+                .map(|(_, p)| *p)
+                .ok_or_else(|| AppError::not_found("该账号未加入目标群组或缺少访问哈希"))?
+        }
+    };
+    let user_ah = crate::telegram::history_ops::parse_access_hash_str(&req.user_access_hash);
+    if let Err(e) = crate::telegram::group_ops::resolve_one_group_join_request(
+        lease.client(),
+        peer_ref,
+        req.user_id,
+        user_ah,
+        req.approved,
+        &state.shutdown_cancel,
+    )
+    .await
+    {
+        let msg = e.to_string();
+        if matches!(
+            crate::tasks::classify_runtime_issue_from_note(&msg),
+            Some(
+                crate::tasks::AccountRuntimeIssue::AuthInvalid
+                    | crate::tasks::AccountRuntimeIssue::Frozen
+            )
+        ) {
+            lease.invalidate().await;
+        }
+        state
+            .tasks
+            .record_account_runtime_issue_from_note(&acc.id, &msg);
+        return Err(e);
+    }
+    let act_lbl = if req.approved {
+        "单条通过入群申请"
+    } else {
+        "单条拒绝入群申请"
+    };
+    state.tasks.append_audit_log(
+        &acc.phone,
+        act_lbl,
+        "成功",
+        &format!("群组 {group_id} · 用户 {}", req.user_id),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "approved": req.approved,
+        "user_id": req.user_id,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListAdminLogQuery {
+    #[serde(default)]
+    pub access_hash: Option<String>,
+    #[serde(default)]
+    pub q: String,
+    pub limit: Option<i32>,
+}
+
+/// 读取超级群/频道最近 48 小时的 Telegram 原生管理员操作日志（`GET /api/accounts/{id}/groups/{group_id}/admin-log`）。
+pub async fn list_group_admin_log_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((account_id, group_id)): Path<(String, i64)>,
+    Query(q): Query<ListAdminLogQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    if group_id >= 0 {
+        return Err(AppError::bad_request("仅超级群组或频道支持查看 48 小时管理审计日志"));
+    }
+    let acc = state
+        .storage
+        .get_account(account_id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法读取管理日志"));
+    }
+    let settings = state.storage.get_settings()?;
+    let mut resolved_ah = crate::telegram::history_ops::parse_access_hash_str(&q.access_hash);
+    if resolved_ah.is_none() {
+        if let Ok(Some((_, _, _, groups))) = state.storage.get_joined_groups_cache(&acc.id) {
+            resolved_ah = groups
+                .into_iter()
+                .find(|g| g.id == group_id)
+                .and_then(|g| g.access_hash);
+        }
+    }
+    let lease = match state.history_pool.acquire_task_session(&acc, &settings).await {
+        Ok(l) => l,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
+    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
+        Some(p) => p,
+        None => {
+            let dmap = crate::telegram::group_ops::load_dialog_map(
+                lease.client(),
+                &state.shutdown_cancel,
+            )
+            .await
+            .map_err(|e| {
+                state
+                    .tasks
+                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+                e
+            })?;
+            dmap.get(&group_id)
+                .map(|(_, p)| *p)
+                .ok_or_else(|| AppError::not_found("该账号未加入目标超级群或缺少访问哈希"))?
+        }
+    };
+    let events = match crate::telegram::group_ops::fetch_group_admin_log(
+        lease.client(),
+        peer_ref,
+        Some(&q.q),
+        q.limit.unwrap_or(40),
+        &state.shutdown_cancel,
+    )
+    .await
+    {
+        Ok(list) => list,
+        Err(e) => {
+            let msg = e.to_string();
+            if matches!(
+                crate::tasks::classify_runtime_issue_from_note(&msg),
+                Some(
+                    crate::tasks::AccountRuntimeIssue::AuthInvalid
+                        | crate::tasks::AccountRuntimeIssue::Frozen
+                )
+            ) {
+                lease.invalidate().await;
+            }
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &msg);
+            return Err(e);
+        }
+    };
+    Ok(Json(json!({
+        "account_id": acc.id,
+        "group_id": group_id,
+        "count": events.len(),
+        "events": events,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ToggleGroupSecurityReq {
+    #[serde(default)]
+    pub access_hash: Option<String>,
+    /// `"noforwards"` | `"participants_hidden"` | `"antispam"` | `"hidden_prehistory"`
+    pub setting: String,
+    pub enabled: bool,
+}
+
+/// 在线切换群组/频道原生安全与防采集保护开关（防转发保存、隐藏成员列表、官方激进反垃圾、新成员历史可见性）。
+pub async fn toggle_group_security_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((account_id, group_id)): Path<(String, i64)>,
+    Json(req): Json<ToggleGroupSecurityReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if group_id == 0 {
+        return Err(AppError::bad_request("缺少有效的群组 ID"));
+    }
+    let setting = req.setting.trim().to_ascii_lowercase();
+    let _ = crate::telegram::group_ops::group_security_toggle_label(&setting, req.enabled)?;
+    let acc = state
+        .storage
+        .get_account(account_id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法修改群保护设置"));
+    }
+    let settings = state.storage.get_settings()?;
+    let mut resolved_ah = crate::telegram::history_ops::parse_access_hash_str(&req.access_hash);
+    if resolved_ah.is_none() {
+        if let Ok(Some((_, _, _, groups))) = state.storage.get_joined_groups_cache(&acc.id) {
+            resolved_ah = groups
+                .into_iter()
+                .find(|g| g.id == group_id)
+                .and_then(|g| g.access_hash);
+        }
+    }
+    let lease = match state.history_pool.acquire_task_session(&acc, &settings).await {
+        Ok(l) => l,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
+    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
+        Some(p) => p,
+        None => {
+            let dmap = crate::telegram::group_ops::load_dialog_map(
+                lease.client(),
+                &state.shutdown_cancel,
+            )
+            .await
+            .map_err(|e| {
+                state
+                    .tasks
+                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+                e
+            })?;
+            dmap.get(&group_id)
+                .map(|(_, p)| *p)
+                .ok_or_else(|| AppError::not_found("该账号未加入目标群组或缺少访问哈希"))?
+        }
+    };
+    let label = match crate::telegram::group_ops::toggle_group_security_setting(
+        lease.client(),
+        peer_ref,
+        &setting,
+        req.enabled,
+        &state.shutdown_cancel,
+    )
+    .await
+    {
+        Ok(lbl) => lbl,
+        Err(e) => {
+            let msg = e.to_string();
+            if matches!(
+                crate::tasks::classify_runtime_issue_from_note(&msg),
+                Some(
+                    crate::tasks::AccountRuntimeIssue::AuthInvalid
+                        | crate::tasks::AccountRuntimeIssue::Frozen
+                )
+            ) {
+                lease.invalidate().await;
+            }
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &msg);
+            return Err(e);
+        }
+    };
+    state.tasks.append_audit_log(
+        &acc.phone,
+        "修改群保护开关",
+        "成功",
+        &format!("群组 {group_id} · {label}"),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "setting": setting,
+        "enabled": req.enabled,
+        "label": label,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ShareFolderPeerItem {
+    pub group_id: i64,
+    #[serde(default)]
+    pub access_hash: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExportShareFolderReq {
+    pub title: String,
+    pub groups: Vec<ShareFolderPeerItem>,
+}
+
+/// 将指定账号已加入的若干公开/可分享群组与频道一键打包为 Telegram 官方共享文件夹链接（`t.me/addlist/...`）。
+pub async fn export_share_folder_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(account_id): Path<String>,
+    Json(req): Json<ExportShareFolderReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let clean_title = crate::telegram::group_ops::validate_share_folder_title(&req.title)?;
+    if req.groups.is_empty() || req.groups.len() > 100 {
+        return Err(AppError::bad_request("请勾选 1–100 个群组/频道用于打包共享文件夹"));
+    }
+    let acc = state
+        .storage
+        .get_account(account_id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法生成共享文件夹"));
+    }
+
+    let cached_map: std::collections::HashMap<i64, Option<i64>> = state
+        .storage
+        .get_joined_groups_cache(&acc.id)?
+        .map(|(_, _, _, gs)| gs.into_iter().map(|g| (g.id, g.access_hash)).collect())
+        .unwrap_or_default();
+
+    let settings = state.storage.get_settings()?;
+    let lease = match state.history_pool.acquire_task_session(&acc, &settings).await {
+        Ok(l) => l,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
+        }
+    };
+
+    let mut seen_gids = HashSet::new();
+    let mut peers = Vec::new();
+    let mut missing_gids = Vec::new();
+    for item in &req.groups {
+        if item.group_id == 0 || !seen_gids.insert(item.group_id) {
+            continue;
+        }
+        let ah = crate::telegram::history_ops::parse_access_hash_str(&item.access_hash)
+            .or_else(|| cached_map.get(&item.group_id).copied().flatten());
+        if let Some(pref) = crate::telegram::group_ops::peer_ref_from_parts(item.group_id, ah) {
+            peers.push(pref);
+        } else {
+            missing_gids.push(item.group_id);
+        }
+    }
+    if !missing_gids.is_empty() {
+        if let Ok(dmap) =
+            crate::telegram::group_ops::load_dialog_map(lease.client(), &state.shutdown_cancel)
+                .await
+        {
+            for gid in missing_gids {
+                if let Some((_, pref)) = dmap.get(&gid) {
+                    peers.push(*pref);
+                }
+            }
+        }
+    }
+    if peers.is_empty() {
+        return Err(AppError::bad_request(
+            "所选群组/频道均未找到该账号的有效访问哈希，请先同步已加群缓存",
+        ));
+    }
+
+    let folder = match crate::telegram::group_ops::create_and_export_shareable_folder(
+        lease.client(),
+        &clean_title,
+        peers,
+        &state.shutdown_cancel,
+    )
+    .await
+    {
+        Ok(f) => f,
+        Err(e) => {
+            let msg = e.to_string();
+            if matches!(
+                crate::tasks::classify_runtime_issue_from_note(&msg),
+                Some(
+                    crate::tasks::AccountRuntimeIssue::AuthInvalid
+                        | crate::tasks::AccountRuntimeIssue::Frozen
+                )
+            ) {
+                lease.invalidate().await;
+            }
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &msg);
+            return Err(e);
+        }
+    };
+
+    state.tasks.append_audit_log(
+        &acc.phone,
+        "导出共享文件夹",
+        "成功",
+        &format!(
+            "文件夹「{}」（{} 个群/频道）· {}",
+            folder.title, folder.peer_count, folder.url
+        ),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "account_id": acc.id,
+        "folder": folder,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetChannelDiscussionReq {
+    #[serde(default)]
+    pub access_hash: Option<String>,
+    /// 关联的评论讨论超级群 Bot API ID（`-100...`）；传 `null` 或 `0` 表示解绑。
+    #[serde(default)]
+    pub discussion_group_id: Option<i64>,
+    #[serde(default)]
+    pub discussion_access_hash: Option<String>,
+}
+
+/// 为广播频道绑定或解绑评论讨论超级群（`POST /api/accounts/{id}/groups/{group_id}/discussion`）。
+pub async fn set_channel_discussion_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((account_id, group_id)): Path<(String, i64)>,
+    Json(req): Json<SetChannelDiscussionReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if group_id == 0 {
+        return Err(AppError::bad_request("缺少有效的频道 ID"));
+    }
+    let acc = state
+        .storage
+        .get_account(account_id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法设置讨论群"));
+    }
+    let cached = state
+        .storage
+        .get_joined_groups_cache(&acc.id)?
+        .map(|(_, _, _, list)| list)
+        .unwrap_or_default();
+
+    let mut ch_ah =
+        crate::telegram::history_ops::parse_access_hash_str(&req.access_hash).or_else(|| {
+            cached
+                .iter()
+                .find(|g| g.id == group_id)
+                .and_then(|g| g.access_hash)
+        });
+    let disc_gid = req.discussion_group_id.filter(|&v| v != 0);
+    if disc_gid == Some(group_id) {
+        return Err(AppError::bad_request("不能将频道自身绑定为评论讨论群"));
+    }
+    let mut disc_ah = disc_gid.and_then(|dgid| {
+        crate::telegram::history_ops::parse_access_hash_str(&req.discussion_access_hash).or_else(
+            || {
+                cached
+                    .iter()
+                    .find(|g| g.id == dgid)
+                    .and_then(|g| g.access_hash)
+            },
+        )
+    });
+
+    let settings = state.storage.get_settings()?;
+    let lease = state
+        .history_pool
+        .acquire_task_session(&acc, &settings)
+        .await?;
+
+    let broadcast_ref = match crate::telegram::history_ops::build_peer_ref(group_id, ch_ah) {
+        Ok(p) => p,
+        Err(_) => {
+            let dmap =
+                crate::telegram::group_ops::load_dialog_map(lease.client(), &state.shutdown_cancel)
+                    .await?;
+            let (_, pref) = dmap
+                .get(&group_id)
+                .ok_or_else(|| AppError::bad_request("未找到该频道的访问哈希，请先刷新群组缓存"))?;
+            ch_ah = Some(pref.auth.hash());
+            *pref
+        }
+    };
+    let _ = ch_ah;
+
+    let discussion_ref = if let Some(dgid) = disc_gid {
+        let pref = match crate::telegram::history_ops::build_peer_ref(dgid, disc_ah) {
+            Ok(p) => p,
+            Err(_) => {
+                let dmap = crate::telegram::group_ops::load_dialog_map(
+                    lease.client(),
+                    &state.shutdown_cancel,
+                )
+                .await?;
+                let (_, found) = dmap.get(&dgid).ok_or_else(|| {
+                    AppError::bad_request("未找到目标讨论群的访问哈希，请确认该账号已加入目标超级群")
+                })?;
+                disc_ah = Some(found.auth.hash());
+                *found
+            }
+        };
+        let _ = disc_ah;
+        Some(pref)
+    } else {
+        None
+    };
+
+    let linked = match crate::telegram::group_ops::set_channel_discussion_group(
+        lease.client(),
+        broadcast_ref,
+        discussion_ref,
+        &state.shutdown_cancel,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(e) => {
+            let msg = e.to_string();
+            if matches!(
+                crate::tasks::classify_runtime_issue_from_note(&msg),
+                Some(
+                    crate::tasks::AccountRuntimeIssue::AuthInvalid
+                        | crate::tasks::AccountRuntimeIssue::Frozen
+                )
+            ) {
+                lease.invalidate().await;
+            }
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &msg);
+            return Err(e);
+        }
+    };
+
+    let msg = if linked {
+        format!(
+            "已将讨论群 {} 绑定至频道 {}",
+            disc_gid.unwrap_or(0),
+            group_id
+        )
+    } else {
+        format!("已解绑频道 {} 的评论讨论群", group_id)
+    };
+    state.tasks.append_audit_log(
+        &acc.phone,
+        if linked { "绑定频道讨论群" } else { "解绑频道讨论群" },
+        "成功",
+        &msg,
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "linked": linked,
+        "discussion_group_id": disc_gid,
+        "message": msg,
+    })))
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BatchGroupSecurityTarget {
+    pub account_id: String,
+    pub group_id: i64,
+    #[serde(default)]
+    pub access_hash: Option<String>,
+    #[serde(default)]
+    pub title: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchGroupSecurityReq {
+    pub targets: Vec<BatchGroupSecurityTarget>,
+    /// `"noforwards"` | `"participants_hidden"` | `"antispam"` | `"hidden_prehistory"` | `"forum"` | `"signatures"` | `"join_to_send"` | `"join_request"` | `"slowmode"`
+    pub setting: String,
+    #[serde(default)]
+    pub enabled: bool,
+    /// `setting == "slowmode"` 时的慢速间隔秒数（合法挡位：0 / 10 / 30 / 60 / 300 / 900 / 3600）
+    #[serde(default)]
+    pub slowmode_seconds: Option<i32>,
+}
+
+/// 校验多群一键批量安全加固参数并返回规范化的 `setting` 名称与操作标签。
+pub fn validate_batch_group_security_req(req: &BatchGroupSecurityReq) -> AppResult<(String, String)> {
+    if req.targets.is_empty() {
+        return Err(AppError::bad_request("请至少勾选一个要应用安全策略的群组或频道"));
+    }
+    if req.targets.len() > 30 {
+        return Err(AppError::bad_request("单次批量群安全加固最多选择 30 个群组"));
+    }
+    for t in &req.targets {
+        if t.account_id.trim().is_empty() || t.group_id == 0 {
+            return Err(AppError::bad_request("存在缺少操作账号或群组 ID 的目标条目"));
+        }
+    }
+    let setting = req.setting.trim().to_ascii_lowercase();
+    if setting == "slowmode" {
+        let secs = req.slowmode_seconds.unwrap_or(0);
+        if !matches!(secs, 0 | 10 | 30 | 60 | 300 | 900 | 3600) {
+            return Err(AppError::bad_request(
+                "慢速模式间隔仅支持 0 / 10 / 30 / 60 / 300 / 900 / 3600 秒",
+            ));
+        }
+        let lbl = if secs == 0 {
+            "关闭慢速模式".to_string()
+        } else {
+            format!("开启慢速模式 ({secs}s)")
+        };
+        Ok((setting, lbl))
+    } else {
+        let lbl = crate::telegram::group_ops::group_security_toggle_label(&setting, req.enabled)?;
+        Ok((setting, lbl.to_string()))
+    }
+}
+
+/// 多群一键批量安全加固（`POST /api/groups/directory/batch-security`）：
+/// 串行安全节流（600ms 间隔防 FloodWait）批量为选定群组开启/关闭防转发、隐藏成员、官方反垃圾、入群审批或慢速模式。
+pub async fn batch_group_security_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<BatchGroupSecurityReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let (setting, op_label) = validate_batch_group_security_req(&req)?;
+    let settings = state.storage.get_settings()?;
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    let mut results: Vec<serde_json::Value> = Vec::with_capacity(req.targets.len());
+
+    // 先校验全部涉及账号的租户权限（fail-closed）
+    let mut unique_acc_ids: Vec<String> = Vec::new();
+    let mut seen_acc = HashSet::new();
+    for t in &req.targets {
+        let aid = t.account_id.trim().to_string();
+        if seen_acc.insert(aid.clone()) {
+            let acc = state
+                .storage
+                .get_account(&aid)?
+                .ok_or_else(|| AppError::not_found("存在无效或已删除的操作账号"))?;
+            principal.ensure_account_access(&acc)?;
+            unique_acc_ids.push(aid);
+        }
+    }
+    let _ = unique_acc_ids;
+
+    for (idx, t) in req.targets.iter().enumerate() {
+        if state.shutdown_cancel.is_cancelled() {
+            break;
+        }
+        let title_display = if t.title.trim().is_empty() {
+            format!("Group {}", t.group_id)
+        } else {
+            t.title.trim().to_string()
+        };
+        let acc = match state.storage.get_account(t.account_id.trim())? {
+            Some(a) => a,
+            None => {
+                failed += 1;
+                results.push(json!({
+                    "group_id": t.group_id,
+                    "title": title_display,
+                    "ok": false,
+                    "message": "操作账号不存在",
+                }));
+                continue;
+            }
+        };
+        if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+            failed += 1;
+            results.push(json!({
+                "group_id": t.group_id,
+                "title": title_display,
+                "ok": false,
+                "message": format!("账号 {} 状态异常 ({})", acc.phone, acc.status),
+            }));
+            continue;
+        }
+        let mut resolved_ah = crate::telegram::history_ops::parse_access_hash_str(&t.access_hash);
+        if resolved_ah.is_none() {
+            if let Ok(Some((_, _, _, groups))) = state.storage.get_joined_groups_cache(&acc.id) {
+                resolved_ah = groups
+                    .into_iter()
+                    .find(|g| g.id == t.group_id)
+                    .and_then(|g| g.access_hash);
+            }
+        }
+        let lease = match state.history_pool.acquire_task_session(&acc, &settings).await {
+            Ok(l) => l,
+            Err(e) => {
+                failed += 1;
+                let msg = e.to_string();
+                state
+                    .tasks
+                    .record_account_runtime_issue_from_note(&acc.id, &msg);
+                results.push(json!({
+                    "group_id": t.group_id,
+                    "title": title_display,
+                    "ok": false,
+                    "message": msg,
+                }));
+                continue;
+            }
+        };
+        let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(t.group_id, resolved_ah) {
+            Some(p) => p,
+            None => match crate::telegram::group_ops::load_dialog_map(
+                lease.client(),
+                &state.shutdown_cancel,
+            )
+            .await
+            {
+                Ok(dmap) => match dmap.get(&t.group_id).map(|(_, p)| *p) {
+                    Some(p) => p,
+                    None => {
+                        failed += 1;
+                        results.push(json!({
+                            "group_id": t.group_id,
+                            "title": title_display,
+                            "ok": false,
+                            "message": "该账号未加入目标群组或缺少访问哈希",
+                        }));
+                        continue;
+                    }
+                },
+                Err(e) => {
+                    failed += 1;
+                    results.push(json!({
+                        "group_id": t.group_id,
+                        "title": title_display,
+                        "ok": false,
+                        "message": e.to_string(),
+                    }));
+                    continue;
+                }
+            },
+        };
+
+        let op_res: AppResult<String> = if setting == "slowmode" {
+            crate::telegram::group_ops::edit_telegram_group_info(
+                lease.client(),
+                peer_ref,
+                None,
+                None,
+                Some(req.slowmode_seconds.unwrap_or(0)),
+                None,
+                &state.shutdown_cancel,
+            )
+            .await
+            .map(|_| op_label.clone())
+        } else {
+            crate::telegram::group_ops::toggle_group_security_setting(
+                lease.client(),
+                peer_ref,
+                &setting,
+                req.enabled,
+                &state.shutdown_cancel,
+            )
+            .await
+            .map(|s| s.to_string())
+        };
+
+        match op_res {
+            Ok(lbl) => {
+                succeeded += 1;
+                results.push(json!({
+                    "group_id": t.group_id,
+                    "title": title_display,
+                    "ok": true,
+                    "message": lbl,
+                }));
+            }
+            Err(e) => {
+                failed += 1;
+                let msg = e.to_string();
+                if matches!(
+                    crate::tasks::classify_runtime_issue_from_note(&msg),
+                    Some(
+                        crate::tasks::AccountRuntimeIssue::AuthInvalid
+                            | crate::tasks::AccountRuntimeIssue::Frozen
+                    )
+                ) {
+                    lease.invalidate().await;
+                }
+                state
+                    .tasks
+                    .record_account_runtime_issue_from_note(&acc.id, &msg);
+                results.push(json!({
+                    "group_id": t.group_id,
+                    "title": title_display,
+                    "ok": false,
+                    "message": msg,
+                }));
+            }
+        }
+        if idx + 1 < req.targets.len() {
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        }
+    }
+
+    state.tasks.append_audit_log(
+        "-",
+        "多群批量安全加固",
+        if succeeded > 0 { "成功" } else { "失败" },
+        &format!("{op_label} · 总计 {} / 成功 {succeeded} / 失败 {failed}", req.targets.len()),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": succeeded > 0,
+        "setting": setting,
+        "label": op_label,
+        "total": req.targets.len(),
+        "succeeded": succeeded,
+        "failed": failed,
+        "results": results,
     })))
 }

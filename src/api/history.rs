@@ -13,11 +13,15 @@ use crate::api::AppState;
 use crate::auth::AuthPrincipal;
 use crate::error::{AppError, AppResult};
 use crate::telegram::history_ops::{
-    HistoryQuery, delete_dialog_message, edit_dialog_message, fetch_all_dialogs,
-    fetch_dialog_messages, fetch_message_media, format_messages_as_txt, lookup_cached_media_file,
-    mark_dialog_read, normalize_telegram_username_input, parse_access_hash_str,
-    pin_dialog_message, react_dialog_message, read_file_byte_range, resolve_peer_to_dialog,
-    sanitize_upload_filename, send_dialog_media, send_dialog_reply,
+    HistoryQuery, delete_dialog_message, delete_scheduled_message, edit_dialog_message,
+    fetch_account_otp_messages, fetch_all_dialogs, fetch_dialog_messages, fetch_message_media,
+    fetch_scheduled_messages,
+    format_messages_as_txt, is_valid_dialog_action, lookup_cached_media_file, mark_dialog_read,
+    normalize_mark_all_read_scope, normalize_telegram_username_input, parse_access_hash_str,
+    parse_valid_schedule_date, perform_dialog_action, pin_dialog_message, react_dialog_message,
+    read_file_byte_range, resolve_peer_to_dialog, sanitize_upload_filename,
+    select_unread_dialogs_for_scope, send_dialog_media, send_dialog_reply,
+    send_scheduled_message_now,
 };
 
 /// 持有并行后台子任务句柄并在 HTTP 请求取消或函数提前返回时自动中止全部未完成句柄，防止僵尸扫描堆积。
@@ -262,6 +266,8 @@ pub struct ListMessagesQuery {
     #[serde(default)]
     pub min_id: i32,
     pub q: Option<String>,
+    #[serde(default)]
+    pub media_filter: Option<String>,
     pub date_from: Option<i64>,
     pub date_to: Option<i64>,
 }
@@ -305,6 +311,7 @@ pub async fn list_messages(
         offset_id: q.offset_id,
         min_id: q.min_id,
         query: q.q,
+        media_filter: q.media_filter,
         date_from: q.date_from,
         date_to: q.date_to,
     };
@@ -359,6 +366,126 @@ pub async fn mark_read(
     Ok(Json(json!({ "ok": true })))
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct MarkAllDialogsReadReq {
+    /// 清理范围：`"all"`（默认）| `"private"` | `"group"` | `"channel"` | `"bot"`
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// 单批最多清理对话数（默认 100，限制 1..=100 防止触发 FloodWait）
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// 一键将该账号指定分类下的全部未读对话标为已读（默认上限 100 条、100ms 温和节流，清理频道/群组噪音红点）。
+pub async fn mark_all_dialogs_read(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(account_id): Path<String>,
+    Json(req): Json<MarkAllDialogsReadReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let scope = normalize_mark_all_read_scope(req.scope.as_deref())?;
+    let max_count = req.limit.unwrap_or(100).clamp(1, 100);
+    let acc = state
+        .storage
+        .get_account(&account_id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    let settings = state.storage.get_settings()?;
+    let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
+        Ok(m) => m,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
+    let (dialogs, refs, _complete) =
+        match fetch_all_dialogs(&managed.client, 300, &state.shutdown_cancel).await {
+            Ok(v) => v,
+            Err(e) => {
+                handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+                return Err(e);
+            }
+        };
+    state.history_pool.save_peer_refs(&acc.id, refs.clone()).await;
+
+    let total_unread_found = dialogs
+        .iter()
+        .filter(|d| d.unread_count > 0 && (scope == "all" || d.dialog_type == scope))
+        .count();
+    let target_ids = select_unread_dialogs_for_scope(&dialogs, scope, max_count);
+    let mut marked_ids: Vec<i64> = Vec::new();
+    let mut failed_count = 0usize;
+
+    for (idx, did) in target_ids.into_iter().enumerate() {
+        if state.shutdown_cancel.is_cancelled() {
+            break;
+        }
+        if idx > 0 {
+            tokio::select! {
+                biased;
+                _ = state.shutdown_cancel.cancelled() => break,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+            }
+        }
+        let Some(&pref) = refs.get(&did) else {
+            failed_count += 1;
+            continue;
+        };
+        match mark_dialog_read(&managed.client, pref).await {
+            Ok(()) => marked_ids.push(did),
+            Err(e) => {
+                failed_count += 1;
+                let msg = e.to_string();
+                handle_history_rpc_err(&state, &acc.id, &msg).await;
+                let lower = msg.to_ascii_lowercase();
+                if lower.contains("flood")
+                    || lower.contains("auth_key")
+                    || lower.contains("frozen")
+                    || lower.contains("deactivated")
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    let marked_count = marked_ids.len();
+    if marked_count > 0 {
+        state.tasks.append_audit_log(
+            &acc.phone,
+            "一键全部标为已读",
+            "成功",
+            &format!("范围: {scope}，已清理 {marked_count} 个未读对话（失败 {failed_count}）"),
+            &principal.username,
+        );
+    }
+    let scope_label = match scope {
+        "private" => "私聊",
+        "group" => "群聊",
+        "channel" => "频道",
+        "bot" => "机器人",
+        _ => "全部会话",
+    };
+    let message = if total_unread_found == 0 {
+        format!("当前「{scope_label}」没有未读对话")
+    } else if failed_count == 0 {
+        format!("已将「{scope_label}」中 {marked_count} 个未读对话标为已读")
+    } else {
+        format!(
+            "已将「{scope_label}」中 {marked_count} 个对话标为已读，另有 {failed_count} 个跳过/受限"
+        )
+    };
+    Ok(Json(json!({
+        "ok": true,
+        "scope": scope,
+        "total_unread_found": total_unread_found,
+        "marked_count": marked_count,
+        "failed_count": failed_count,
+        "marked_dialog_ids": marked_ids,
+        "message": message,
+    })))
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ResolveDialogReq {
     pub username: String,
@@ -370,8 +497,12 @@ pub async fn resolve_dialog(
     Path(account_id): Path<String>,
     Json(req): Json<ResolveDialogReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if normalize_telegram_username_input(&req.username).len() < 3 {
-        return Err(AppError::bad_request("请输入有效的 @用户名（至少 3 个字符）"));
+    let is_saved_alias = crate::telegram::history_ops::is_saved_messages_alias(&req.username);
+    let is_phone = crate::telegram::history_ops::normalize_telegram_phone_input(&req.username).is_some();
+    if !is_saved_alias && !is_phone && normalize_telegram_username_input(&req.username).len() < 3 {
+        return Err(AppError::bad_request(
+            "请输入有效的 @用户名（至少 3 字符）、国际手机号（如 +86138...）或 me（直达收藏夹）",
+        ));
     }
     let acc = state
         .storage
@@ -450,6 +581,397 @@ pub async fn delete_message(
     Ok(Json(json!({ "deleted": deleted })))
 }
 
+/// 查询指定对话当前挂在 Telegram 服务端的待发原生定时消息队列（`messages.getScheduledHistory`）。
+pub async fn list_scheduled_messages(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(account_id): Path<String>,
+    Query(q): Query<DeleteMsgQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    if q.dialog_id == 0 {
+        return Err(AppError::bad_request("缺少有效的对话 ID"));
+    }
+    let acc = state
+        .storage
+        .get_account(&account_id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    let settings = state.storage.get_settings()?;
+    let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
+        Ok(m) => m,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
+    let access_hash = parse_access_hash_str(&q.access_hash);
+    let peer_ref = state
+        .history_pool
+        .resolve_peer_ref(&acc.id, q.dialog_id, access_hash)
+        .await?;
+    let messages = match fetch_scheduled_messages(&managed.client, peer_ref).await {
+        Ok(list) => list,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
+    Ok(Json(json!({ "messages": messages })))
+}
+
+/// 取消并删除单条尚未发出的 Telegram 原生定时发送消息，并记录审计日志。
+pub async fn delete_scheduled_message_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((account_id, msg_id)): Path<(String, i32)>,
+    Query(q): Query<DeleteMsgQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    if q.dialog_id == 0 || msg_id <= 0 {
+        return Err(AppError::bad_request("缺少有效的对话 ID 或定时消息 ID"));
+    }
+    let acc = state
+        .storage
+        .get_account(&account_id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    let settings = state.storage.get_settings()?;
+    let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
+        Ok(m) => m,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
+    let access_hash = parse_access_hash_str(&q.access_hash);
+    let peer_ref = state
+        .history_pool
+        .resolve_peer_ref(&acc.id, q.dialog_id, access_hash)
+        .await?;
+    if let Err(e) = delete_scheduled_message(&managed.client, peer_ref, msg_id).await {
+        handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+        return Err(e);
+    }
+    state.tasks.append_audit_log(
+        &acc.phone,
+        "撤回定时消息",
+        "成功",
+        &format!("对话 {} · 定时消息 #{msg_id}", q.dialog_id),
+        &principal.username,
+    );
+    Ok(Json(json!({ "deleted": msg_id })))
+}
+
+/// 立即发出单条尚未到点的 Telegram 原生定时消息（`messages.sendScheduledMessages`），并记录审计日志。
+pub async fn send_scheduled_message_now_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((account_id, msg_id)): Path<(String, i32)>,
+    Query(q): Query<DeleteMsgQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    if q.dialog_id == 0 || msg_id <= 0 {
+        return Err(AppError::bad_request("缺少有效的对话 ID 或定时消息 ID"));
+    }
+    let acc = state
+        .storage
+        .get_account(&account_id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    let settings = state.storage.get_settings()?;
+    let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
+        Ok(m) => m,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
+    let access_hash = parse_access_hash_str(&q.access_hash);
+    let peer_ref = state
+        .history_pool
+        .resolve_peer_ref(&acc.id, q.dialog_id, access_hash)
+        .await?;
+    if let Err(e) = send_scheduled_message_now(&managed.client, peer_ref, msg_id).await {
+        handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+        return Err(e);
+    }
+    state.tasks.append_audit_log(
+        &acc.phone,
+        "立即发送定时消息",
+        "成功",
+        &format!("对话 {} · 定时消息 #{msg_id}", q.dialog_id),
+        &principal.username,
+    );
+    Ok(Json(json!({ "sent": msg_id })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AccountOtpQuery {
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// 账号管理一键读取 777000 官方登录验证码（仅 admin / operator 可访问且严格遵循账号标签隔离）。
+pub async fn get_account_otp_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(account_id): Path<String>,
+    Query(q): Query<AccountOtpQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    let acc = state
+        .storage
+        .get_account(&account_id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    let limit = q.limit.unwrap_or(5).clamp(1, 10);
+    let settings = state.storage.get_settings()?;
+    let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
+        Ok(m) => m,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
+    let cached_peer = state
+        .history_pool
+        .resolve_peer_ref(&acc.id, 777000, None)
+        .await
+        .ok();
+    let (discovered_peer, messages) = match fetch_account_otp_messages(
+        &managed.client,
+        cached_peer,
+        limit,
+        &state.shutdown_cancel,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
+    if let Some(pref) = discovered_peer {
+        let mut map = HashMap::with_capacity(1);
+        map.insert(777000i64, pref);
+        state.history_pool.save_peer_refs(&acc.id, map).await;
+    }
+    let latest_with_code = messages.iter().find(|m| m.code.is_some());
+    let latest_code = latest_with_code.and_then(|m| m.code.clone());
+    let latest_date = latest_with_code.map(|m| m.date.clone());
+    state.tasks.append_audit_log(
+        &acc.phone,
+        "读取 777000 验证码",
+        "成功",
+        &format!(
+            "读取 {} 条官方通知（{}）",
+            messages.len(),
+            if latest_code.is_some() {
+                "已提取最新验证码"
+            } else {
+                "未发现验证码"
+            }
+        ),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "account_id": acc.id,
+        "account_label": acc.display_label(),
+        "phone": acc.phone,
+        "latest_code": latest_code,
+        "latest_date": latest_date,
+        "messages": messages,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DialogActionReq {
+    pub dialog_id: i64,
+    #[serde(default)]
+    pub access_hash: Option<String>,
+    /// `"archive"` | `"unarchive"` | `"mute"` | `"unmute"` | `"block"` | `"unblock"`
+    pub action: String,
+    #[serde(default)]
+    pub dialog_title: String,
+}
+
+/// 对当前收件箱对话执行原生 Telegram 归档、静音或拉黑/解封操作，并记录审计日志。
+pub async fn dialog_action_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(account_id): Path<String>,
+    Json(req): Json<DialogActionReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if req.dialog_id == 0 {
+        return Err(AppError::bad_request("缺少有效的对话 ID"));
+    }
+    let action = req.action.trim().to_ascii_lowercase();
+    if !is_valid_dialog_action(&action) {
+        return Err(AppError::bad_request(
+            "不支持的对话动作，仅支持 archive / unarchive / mute / unmute / pin / unpin / mark_unread / mark_read / clear_mentions_reactions / block / unblock / ttl_off / ttl_1d / ttl_7d / ttl_30d",
+        ));
+    }
+    if (action == "block" || action.starts_with("ttl_")) && req.dialog_id == 777000 {
+        return Err(AppError::bad_request(
+            "禁止对 Telegram 777000 官方通知号执行拉黑或消息自毁操作",
+        ));
+    }
+    if matches!(action.as_str(), "block" | "unblock") && req.dialog_id < 0 {
+        return Err(AppError::bad_request("仅私聊个人/机器人支持 Telegram 原生拉黑或解封"));
+    }
+    let acc = state
+        .storage
+        .get_account(&account_id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    let settings = state.storage.get_settings()?;
+    let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
+        Ok(m) => m,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
+    let access_hash = parse_access_hash_str(&req.access_hash);
+    let peer_ref = state
+        .history_pool
+        .resolve_peer_ref(&acc.id, req.dialog_id, access_hash)
+        .await?;
+    let label = match perform_dialog_action(&managed.client, peer_ref, &action).await {
+        Ok(lbl) => lbl,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
+    let target_desc = if req.dialog_title.trim().is_empty() {
+        format!("对话 {}", req.dialog_id)
+    } else {
+        format!("{} ({})", req.dialog_title.trim().chars().take(60).collect::<String>(), req.dialog_id)
+    };
+    state.tasks.append_audit_log(
+        &acc.phone,
+        label,
+        "成功",
+        &target_desc,
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "action": action,
+        "label": label,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SendPollMsgReq {
+    pub dialog_id: i64,
+    #[serde(default)]
+    pub access_hash: Option<String>,
+    pub poll: crate::models::BroadcastPollConfig,
+    #[serde(default)]
+    pub is_broadcast: bool,
+    #[serde(default)]
+    pub silent: bool,
+    #[serde(default)]
+    pub schedule_date: Option<i64>,
+    #[serde(default)]
+    pub dialog_title: String,
+}
+
+/// 在群组/超级群/频道会话中直接发送一条 Telegram 原生投票或知识问答（支持可选定时发送）。
+pub async fn send_poll_message_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(account_id): Path<String>,
+    Json(req): Json<SendPollMsgReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if req.dialog_id >= 0 {
+        return Err(AppError::bad_request(
+            "Telegram 仅支持在群组、超级群或频道中发起原生投票（个人私聊不支持）",
+        ));
+    }
+    crate::telegram::parser::validate_poll_config(&req.poll)?;
+    let schedule_ts = parse_valid_schedule_date(req.schedule_date)?;
+    let acc = state
+        .storage
+        .get_account(&account_id)?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    let settings = state.storage.get_settings()?;
+    let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
+        Ok(m) => m,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
+    let access_hash = parse_access_hash_str(&req.access_hash);
+    let peer_ref = state
+        .history_pool
+        .resolve_peer_ref(&acc.id, req.dialog_id, access_hash)
+        .await?;
+    let clean_opts: Vec<String> = req
+        .poll
+        .options
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .take(10)
+        .collect();
+    let mid = match tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        crate::telegram::broadcast_ops::send_poll_message(
+            &managed.client,
+            peer_ref,
+            &req.poll,
+            req.poll.question.trim(),
+            &clean_opts,
+            req.is_broadcast,
+            None,
+            req.silent,
+            schedule_ts,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(id)) => id,
+        Ok(Err(e)) => {
+            let msg = crate::error::safe_invocation_error(&e);
+            handle_history_rpc_err(&state, &acc.id, &msg).await;
+            return Err(AppError::bad_request(msg));
+        }
+        Err(_) => return Err(AppError::bad_request("发送原生投票超时")),
+    };
+    let target_desc = if req.dialog_title.trim().is_empty() {
+        format!("对话 {}", req.dialog_id)
+    } else {
+        format!(
+            "{} ({})",
+            req.dialog_title.trim().chars().take(60).collect::<String>(),
+            req.dialog_id
+        )
+    };
+    state.tasks.append_audit_log(
+        &acc.phone,
+        if schedule_ts.is_some() {
+            "定时发送原生投票"
+        } else {
+            "发送原生投票"
+        },
+        "成功",
+        &format!(
+            "{target_desc} · {}（{} 选项）",
+            req.poll.question.trim().chars().take(40).collect::<String>(),
+            clean_opts.len()
+        ),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "msg_id": mid,
+        "scheduled": schedule_ts.is_some(),
+    })))
+}
+
 #[derive(Debug, Deserialize)]
 pub struct EditMsgReq {
     pub dialog_id: i64,
@@ -516,6 +1038,15 @@ pub struct SendReplyReq {
     pub reply_to_id: Option<i32>,
     #[serde(default)]
     pub dialog_title: String,
+    /// 可选 Telegram 原生定时发送时间戳（Unix 秒，须晚于当前时刻至少 60 秒且不超过 365 天）
+    #[serde(default)]
+    pub schedule_date: Option<i64>,
+    /// 可选：静默无声发送（对方不响提示音）
+    #[serde(default)]
+    pub silent: bool,
+    /// 可选：关闭消息内链接的网页预览卡片
+    #[serde(default)]
+    pub no_webpage: bool,
 }
 
 /// 在线回复文字消息，并记录具体操作人（便于多客服共用聚合收件箱时的审计追溯）。
@@ -529,6 +1060,8 @@ pub async fn send_message(
         return Err(AppError::bad_request("缺少有效的对话 ID"));
     }
     validate_telegram_utf16_text(&req.text, 4096, true, "消息内容")?;
+    let valid_sched = parse_valid_schedule_date(req.schedule_date)?;
+    let scheduled_ts = valid_sched.and_then(|_| req.schedule_date.filter(|&v| v > 0));
     let acc = state
         .storage
         .get_account(&account_id)?
@@ -549,7 +1082,17 @@ pub async fn send_message(
         .resolve_peer_ref(&acc.id, req.dialog_id, access_hash)
         .await?;
 
-    let msg = match send_dialog_reply(&managed.client, peer_ref, &req.text, req.reply_to_id).await {
+    let msg = match send_dialog_reply(
+        &managed.client,
+        peer_ref,
+        &req.text,
+        req.reply_to_id,
+        scheduled_ts,
+        req.silent,
+        req.no_webpage,
+    )
+    .await
+    {
         Ok(m) => m,
         Err(e) => {
             handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
@@ -570,9 +1113,14 @@ pub async fn send_message(
         req.dialog_title.trim().chars().take(80).collect()
     };
     let preview: String = req.text.trim().chars().take(60).collect();
+    let audit_action = if scheduled_ts.is_some() {
+        format!("定时回复 · {target_desc}")
+    } else {
+        format!("在线回复 · {target_desc}")
+    };
     state.tasks.append_audit_log(
         &acc.phone,
-        &format!("在线回复 · {target_desc}"),
+        &audit_action,
         "成功",
         &preview,
         &principal.username,
@@ -580,6 +1128,8 @@ pub async fn send_message(
 
     Ok(Json(json!({
         "message": msg,
+        "scheduled": scheduled_ts.is_some(),
+        "schedule_date": scheduled_ts,
         "auto_claimed": auto_claimed,
         "crm_advanced": crm_advanced,
     })))
@@ -926,7 +1476,10 @@ pub async fn send_media_message(
     let mut dialog_id: Option<i64> = None;
     let mut access_hash: Option<i64> = None;
     let mut reply_to_id: Option<i32> = None;
+    let mut schedule_date: Option<i64> = None;
     let mut as_file = false;
+    let mut silent = false;
+    let mut spoiler = false;
     let mut text = String::new();
     let mut dialog_title = String::new();
     let mut file_name = String::from("attachment.bin");
@@ -954,9 +1507,24 @@ pub async fn send_media_message(
                     reply_to_id = v.trim().parse::<i32>().ok();
                 }
             }
+            "schedule_date" => {
+                if let Ok(v) = field.text().await {
+                    schedule_date = v.trim().parse::<i64>().ok();
+                }
+            }
             "as_file" => {
                 if let Ok(v) = field.text().await {
                     as_file = matches!(v.trim(), "1" | "true" | "yes");
+                }
+            }
+            "silent" => {
+                if let Ok(v) = field.text().await {
+                    silent = matches!(v.trim(), "1" | "true" | "yes");
+                }
+            }
+            "spoiler" => {
+                if let Ok(v) = field.text().await {
+                    spoiler = matches!(v.trim(), "1" | "true" | "yes");
                 }
             }
             "text" => {
@@ -987,6 +1555,8 @@ pub async fn send_media_message(
         .filter(|&v| v != 0)
         .ok_or_else(|| AppError::bad_request("缺少有效的目标对话 ID"))?;
     validate_telegram_utf16_text(&text, 1024, false, "附件配文")?;
+    let valid_sched = parse_valid_schedule_date(schedule_date)?;
+    let scheduled_ts = valid_sched.and_then(|_| schedule_date.filter(|&v| v > 0));
     if file_bytes.is_empty() {
         return Err(AppError::bad_request("请选择要发送的图片或文件附件"));
     }
@@ -1013,6 +1583,9 @@ pub async fn send_media_message(
         &file_name,
         &file_bytes,
         as_file,
+        scheduled_ts,
+        silent,
+        spoiler,
     )
     .await
     {
@@ -1042,9 +1615,14 @@ pub async fn send_media_message(
         let preview: String = text.trim().chars().take(50).collect();
         format!("{tag} {preview}")
     };
+    let audit_action = if scheduled_ts.is_some() {
+        format!("定时发附件 · {target_desc}")
+    } else {
+        format!("在线发附件 · {target_desc}")
+    };
     state.tasks.append_audit_log(
         &acc.phone,
-        &format!("在线发附件 · {target_desc}"),
+        &audit_action,
         "成功",
         &note,
         &principal.username,
@@ -1052,6 +1630,8 @@ pub async fn send_media_message(
 
     Ok(Json(json!({
         "message": msg,
+        "scheduled": scheduled_ts.is_some(),
+        "schedule_date": scheduled_ts,
         "auto_claimed": auto_claimed,
         "crm_advanced": crm_advanced,
     })))
@@ -1061,7 +1641,10 @@ pub async fn send_media_message(
 pub struct ForwardMessageReq {
     pub from_dialog_id: i64,
     pub from_access_hash: Option<String>,
+    #[serde(default)]
     pub msg_id: i32,
+    #[serde(default)]
+    pub msg_ids: Vec<i32>,
     pub to_dialog_id: i64,
     pub to_access_hash: Option<String>,
     #[serde(default)]
@@ -1072,16 +1655,39 @@ pub struct ForwardMessageReq {
     pub to_title: String,
 }
 
-/// 将当前账号某会话中的单条消息直接转发至同一账号下的另一对话（群组 / 私聊 / 收藏夹）。
+/// 合并校验单条或批量转发消息 ID 列表（1–100 条正整数，去重并按升序排列以保持对话顺序）。
+pub(crate) fn collect_forward_msg_ids(msg_id: i32, msg_ids: &[i32]) -> AppResult<Vec<i32>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for &id in msg_ids {
+        if id > 0 && seen.insert(id) {
+            out.push(id);
+            if out.len() > 100 {
+                return Err(AppError::bad_request("单次批量转发最多支持 100 条消息"));
+            }
+        }
+    }
+    if out.is_empty() && msg_id > 0 {
+        out.push(msg_id);
+    }
+    if out.is_empty() {
+        return Err(AppError::bad_request("请至少选择一条有效的转发消息 ID"));
+    }
+    out.sort_unstable();
+    Ok(out)
+}
+
+/// 将当前账号某会话中的单条或多条（≤100 条）消息直接转发至同一账号下的另一对话（群组 / 私聊 / 收藏夹）。
 pub async fn forward_message(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
     Path(account_id): Path<String>,
     Json(req): Json<ForwardMessageReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if req.from_dialog_id == 0 || req.to_dialog_id == 0 || req.msg_id <= 0 {
-        return Err(AppError::bad_request("缺少有效的来源会话、消息 ID 或目标会话"));
+    if req.from_dialog_id == 0 || req.to_dialog_id == 0 {
+        return Err(AppError::bad_request("缺少有效的来源会话或目标会话"));
     }
+    let forward_ids = collect_forward_msg_ids(req.msg_id, &req.msg_ids)?;
     let acc = state
         .storage
         .get_account(&account_id)?
@@ -1113,7 +1719,7 @@ pub async fn forward_message(
             &managed.client,
             target_peer,
             source_peer,
-            &[req.msg_id],
+            &forward_ids,
             req.drop_author,
             None,
             req.silent,
@@ -1136,14 +1742,18 @@ pub async fn forward_message(
     } else {
         req.to_title.trim().chars().take(80).collect()
     };
+    let count_desc = if forward_ids.len() == 1 {
+        format!("#{}", forward_ids[0])
+    } else {
+        format!("共 {} 条", forward_ids.len())
+    };
     state.tasks.append_audit_log(
         &acc.phone,
         &format!("在线转发消息 · {to_desc}"),
         "成功",
         &format!(
-            "来源对话 {} #{} → {}{}",
+            "来源对话 {} {count_desc} → {}{}",
             req.from_dialog_id,
-            req.msg_id,
             to_desc,
             if req.drop_author { "（无痕）" } else { "" }
         ),
@@ -1317,6 +1927,8 @@ pub struct ExportMessagesQuery {
     pub format: String,
     pub limit: Option<usize>,
     pub q: Option<String>,
+    #[serde(default)]
+    pub media_filter: Option<String>,
     pub date_from: Option<i64>,
     pub date_to: Option<i64>,
     pub title: Option<String>,
@@ -1365,6 +1977,7 @@ pub async fn export_messages(
         offset_id: 0,
         min_id: 0,
         query: q.q,
+        media_filter: q.media_filter,
         date_from: q.date_from,
         date_to: q.date_to,
     };
@@ -2237,6 +2850,189 @@ pub async fn handover_inbox_dialogs(
 }
 
 #[derive(Debug, Deserialize)]
+pub struct InboxBatchActionItem {
+    pub account_id: String,
+    pub dialog_id: i64,
+    #[serde(default)]
+    pub access_hash: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InboxBatchActionReq {
+    /// "mark_read" | "claim" | "resolve"
+    pub action: String,
+    pub items: Vec<InboxBatchActionItem>,
+}
+
+/// 聚合收件箱批量快捷操作：支持批量标记 Telegram 已读（`mark_read`）、批量认领给我（`claim`）与批量标已解决（`resolve`）。
+pub async fn batch_inbox_action(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<InboxBatchActionReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let action = match req.action.trim().to_ascii_lowercase().as_str() {
+        "mark_read" => "mark_read",
+        "claim" => "claim",
+        "resolve" => "resolve",
+        _ => {
+            return Err(AppError::bad_request(
+                "不支持的批量操作类型，仅支持 mark_read、claim 或 resolve",
+            ));
+        }
+    };
+    if req.items.is_empty() {
+        return Err(AppError::bad_request("请至少勾选一条收件箱对话"));
+    }
+    if req.items.len() > 50 {
+        return Err(AppError::bad_request("单次批量处理收件箱对话上限为 50 条"));
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut validated: Vec<(crate::models::AccountRecord, i64, Option<i64>)> =
+        Vec::with_capacity(req.items.len());
+    for item in &req.items {
+        let aid = item.account_id.trim();
+        if aid.is_empty() || item.dialog_id == 0 || !seen.insert((aid.to_string(), item.dialog_id)) {
+            continue;
+        }
+        let acc = state
+            .storage
+            .get_account(aid)?
+            .ok_or_else(|| AppError::not_found("账号不存在"))?;
+        principal.ensure_account_access(&acc)?;
+        validated.push((acc, item.dialog_id, parse_access_hash_str(&item.access_hash)));
+    }
+    if validated.is_empty() {
+        return Err(AppError::bad_request("请至少传入一条有效的收件箱对话"));
+    }
+
+    if action == "claim" || action == "resolve" {
+        let existing_notes = state.storage.list_dialog_notes(None)?;
+        let note_map: HashMap<(String, i64), crate::models::DialogNoteRecord> = existing_notes
+            .into_iter()
+            .map(|n| ((n.account_id.clone(), n.dialog_id), n))
+            .collect();
+        let now = crate::storage::now_str();
+        let mut updated_notes = Vec::with_capacity(validated.len());
+        for (acc, did, _) in &validated {
+            let prev = note_map.get(&(acc.id.clone(), *did));
+            let next_assignee = if action == "claim" {
+                principal.username.clone()
+            } else {
+                prev.map(|p| p.assignee.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| principal.username.clone())
+            };
+            let rec = crate::models::DialogNoteRecord {
+                account_id: acc.id.clone(),
+                dialog_id: *did,
+                assignee: next_assignee,
+                note: prev.map(|p| p.note.clone()).unwrap_or_default(),
+                status: if action == "claim" {
+                    "following".to_string()
+                } else {
+                    "resolved".to_string()
+                },
+                follow_up_at: if action == "resolve" {
+                    String::new()
+                } else {
+                    prev.map(|p| p.follow_up_at.clone()).unwrap_or_default()
+                },
+                updated_at: now.clone(),
+            };
+            state.storage.upsert_dialog_note(&rec)?;
+            updated_notes.push(rec);
+        }
+        let label = if action == "claim" {
+            "批量认领收件箱对话"
+        } else {
+            "批量标已解决收件箱对话"
+        };
+        state.tasks.append_audit_log(
+            "-",
+            label,
+            "成功",
+            &format!("共处理 {} 条对话", updated_notes.len()),
+            &principal.username,
+        );
+        return Ok(Json(json!({
+            "action": action,
+            "succeeded": updated_notes.len(),
+            "failed": 0,
+            "succeeded_items": [],
+            "errors": [],
+            "updated_notes": updated_notes,
+        })));
+    }
+
+    let settings = std::sync::Arc::new(state.storage.get_settings()?);
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(5));
+    let mut handles = Vec::with_capacity(validated.len());
+    for (acc, did, hash) in validated {
+        let state_c = state.clone();
+        let settings_c = std::sync::Arc::clone(&settings);
+        let sem_c = std::sync::Arc::clone(&sem);
+        handles.push(tokio::spawn(async move {
+            let Ok(_permit) = sem_c.acquire().await else {
+                return (acc.id, did, Err("并发调度取消".to_string()));
+            };
+            let managed = match state_c.history_pool.get_or_connect(&acc, &settings_c).await {
+                Ok(m) => m,
+                Err(e) => {
+                    let msg = e.to_string();
+                    handle_history_rpc_err(&state_c, &acc.id, &msg).await;
+                    return (acc.id, did, Err(msg));
+                }
+            };
+            let peer_ref = match state_c.history_pool.resolve_peer_ref(&acc.id, did, hash).await {
+                Ok(p) => p,
+                Err(e) => return (acc.id, did, Err(e.to_string())),
+            };
+            match mark_dialog_read(&managed.client, peer_ref).await {
+                Ok(()) => (acc.id, did, Ok(())),
+                Err(e) => {
+                    let msg = e.to_string();
+                    handle_history_rpc_err(&state_c, &acc.id, &msg).await;
+                    (acc.id, did, Err(msg))
+                }
+            }
+        }));
+    }
+
+    let mut succeeded = 0usize;
+    let mut succeeded_items: Vec<serde_json::Value> = Vec::new();
+    let mut errors: Vec<serde_json::Value> = Vec::new();
+    for h in handles {
+        if let Ok((aid, did, res)) = h.await {
+            match res {
+                Ok(()) => {
+                    succeeded += 1;
+                    succeeded_items.push(json!({ "account_id": aid, "dialog_id": did }));
+                }
+                Err(err) => {
+                    errors.push(json!({ "account_id": aid, "dialog_id": did, "error": err }));
+                }
+            }
+        }
+    }
+    state.tasks.append_audit_log(
+        "-",
+        "批量标已读收件箱对话",
+        if errors.is_empty() { "成功" } else { "部分成功" },
+        &format!("成功 {} 条，失败 {} 条", succeeded, errors.len()),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "action": "mark_read",
+        "succeeded": succeeded,
+        "failed": errors.len(),
+        "succeeded_items": succeeded_items,
+        "errors": errors,
+        "updated_notes": [],
+    })))
+}
+
+#[derive(Debug, Deserialize)]
 pub struct DeleteInboxNoteQuery {
     pub account_id: String,
     pub dialog_id: i64,
@@ -2659,7 +3455,7 @@ pub async fn ai_draft_inbox_reply(
         ));
     }
 
-    // 解析业务知识库 Prompt：优先自定义提示词（上限 4000 字符），其次指定自动回复规则的 ai_prompt
+    // 解析业务知识库 Prompt 与可选分类过滤：优先自定义提示词（上限 4000 字符），其次指定自动回复规则的 ai_prompt 与 kb_categories
     let mut prompt: String = req
         .custom_prompt
         .as_deref()
@@ -2668,10 +3464,12 @@ pub async fn ai_draft_inbox_reply(
         .chars()
         .take(4000)
         .collect();
-    if prompt.is_empty() {
-        if let Some(rid) = req.rule_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if let Ok(rules) = state.storage.list_auto_reply_rules() {
-                if let Some(r) = rules.into_iter().find(|x| x.id == rid) {
+    let mut rule_kb_categories: Vec<String> = Vec::new();
+    if let Some(rid) = req.rule_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(rules) = state.storage.list_auto_reply_rules() {
+            if let Some(r) = rules.into_iter().find(|x| x.id == rid) {
+                rule_kb_categories = r.kb_categories;
+                if prompt.is_empty() {
                     if !r.ai_prompt.trim().is_empty() {
                         prompt = r.ai_prompt.chars().take(4000).collect();
                     } else if !r.reply_text.trim().is_empty() {
@@ -2715,6 +3513,7 @@ pub async fn ai_draft_inbox_reply(
                             offset_id: 0,
                             min_id: 0,
                             query: None,
+                            media_filter: None,
                             date_from: None,
                             date_to: None,
                         };
@@ -2761,7 +3560,12 @@ pub async fn ai_draft_inbox_reply(
     };
 
     let kb_all = state.storage.list_kb_entries().unwrap_or_default();
-    let kb_matched = crate::notify::select_relevant_kb_entries(&kb_all, &latest_incoming, 5);
+    let kb_matched = crate::notify::select_relevant_kb_entries_for_categories(
+        &kb_all,
+        &latest_incoming,
+        &rule_kb_categories,
+        5,
+    );
     let kb_context = crate::notify::format_kb_context(&kb_matched);
     let matched_kb_titles: Vec<String> = kb_matched.into_iter().map(|k| k.title).collect();
 
@@ -2845,6 +3649,7 @@ pub async fn summarize_inbox_dialog(
                             offset_id: 0,
                             min_id: 0,
                             query: None,
+                            media_filter: None,
                             date_from: None,
                             date_to: None,
                         };
@@ -2885,4 +3690,617 @@ pub async fn summarize_inbox_dialog(
     let result =
         crate::notify::summarize_inbox_conversation(&settings, customer_name, &history).await?;
     Ok(Json(result))
+}
+
+/// 读取指定账号在 Telegram 服务端配置的原生聊天文件夹分组（`GET /api/accounts/{id}/dialogs/folders`）。
+pub async fn list_dialog_folders_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(account_id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let acc = state
+        .storage
+        .get_account(account_id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法读取对话文件夹"));
+    }
+    let settings = state.storage.get_settings()?;
+    let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
+        Ok(m) => m,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
+    let folders = match crate::telegram::history_ops::fetch_account_dialog_folders(
+        &managed.client,
+        &state.shutdown_cancel,
+    )
+    .await
+    {
+        Ok(list) => list,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
+    Ok(Json(json!({
+        "account_id": acc.id,
+        "folders": folders,
+    })))
+}
+
+/// 在线创建或更新指定账号的 Telegram 原生聊天分组文件夹（`POST /api/accounts/{id}/dialogs/folders`）。
+pub async fn upsert_dialog_folder_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(account_id): Path<String>,
+    Json(req): Json<crate::telegram::history_ops::SaveDialogFolderConfig>,
+) -> AppResult<Json<serde_json::Value>> {
+    let clean_title = crate::telegram::history_ops::validate_dialog_folder_config(&req)?;
+    let acc = state
+        .storage
+        .get_account(account_id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request(
+            "该账号已登录失效或疑似冻结，无法编辑对话文件夹",
+        ));
+    }
+    let settings = state.storage.get_settings()?;
+    let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
+        Ok(m) => m,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
+    let filter_id = match crate::telegram::history_ops::upsert_account_dialog_folder(
+        &managed.client,
+        &req,
+        &state.shutdown_cancel,
+    )
+    .await
+    {
+        Ok(id) => id,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
+    let folders = crate::telegram::history_ops::fetch_account_dialog_folders(
+        &managed.client,
+        &state.shutdown_cancel,
+    )
+    .await
+    .unwrap_or_default();
+    state.tasks.append_audit_log(
+        &acc.phone,
+        "保存原生聊天文件夹",
+        "成功",
+        &format!("文件夹「{clean_title}」(#{filter_id})"),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "filter_id": filter_id,
+        "folders": folders,
+        "message": format!("已同步 Telegram 文件夹「{clean_title}」"),
+    })))
+}
+
+/// 删除指定账号的 Telegram 原生聊天分组文件夹（`DELETE /api/accounts/{id}/dialogs/folders/{filter_id}`）。
+pub async fn delete_dialog_folder_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((account_id, filter_id)): Path<(String, i32)>,
+) -> AppResult<Json<serde_json::Value>> {
+    if !(2..=255).contains(&filter_id) {
+        return Err(AppError::bad_request("文件夹 ID 无效（需在 2..=255 之间）"));
+    }
+    let acc = state
+        .storage
+        .get_account(account_id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request(
+            "该账号已登录失效或疑似冻结，无法删除对话文件夹",
+        ));
+    }
+    let settings = state.storage.get_settings()?;
+    let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
+        Ok(m) => m,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
+    if let Err(e) = crate::telegram::history_ops::delete_account_dialog_folder(
+        &managed.client,
+        filter_id,
+        &state.shutdown_cancel,
+    )
+    .await
+    {
+        handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+        return Err(e);
+    }
+    let folders = crate::telegram::history_ops::fetch_account_dialog_folders(
+        &managed.client,
+        &state.shutdown_cancel,
+    )
+    .await
+    .unwrap_or_default();
+    state.tasks.append_audit_log(
+        &acc.phone,
+        "删除原生聊天文件夹",
+        "成功",
+        &format!("已移除文件夹 #{filter_id}"),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "filter_id": filter_id,
+        "folders": folders,
+        "message": "已从 Telegram 移除该聊天文件夹",
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SearchGlobalMessagesQuery {
+    pub q: String,
+    /// `"all"` | `"private"` | `"group"` | `"channel"`
+    #[serde(default)]
+    pub scope: String,
+    pub limit: Option<i32>,
+}
+
+/// 在指定账号的全部私聊/群聊/频道中执行 Telegram 服务端全文检索（`GET /api/accounts/{id}/messages/search-global`）。
+pub async fn search_global_messages_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(account_id): Path<String>,
+    Query(q): Query<SearchGlobalMessagesQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    let clean_q = q.q.trim();
+    if clean_q.is_empty() {
+        return Err(AppError::bad_request("请输入全局消息检索关键词"));
+    }
+    if clean_q.chars().count() > 128 {
+        return Err(AppError::bad_request("全局检索关键词长度不能超过 128 字符"));
+    }
+    let acc = state
+        .storage
+        .get_account(account_id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法执行全局消息检索"));
+    }
+    let settings = state.storage.get_settings()?;
+    let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
+        Ok(m) => m,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
+    let hits = match crate::telegram::history_ops::search_account_messages_global(
+        &managed.client,
+        clean_q,
+        &q.scope,
+        q.limit.unwrap_or(40),
+        &state.shutdown_cancel,
+    )
+    .await
+    {
+        Ok(list) => list,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
+    Ok(Json(json!({
+        "account_id": acc.id,
+        "query": clean_q,
+        "count": hits.len(),
+        "hits": hits,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchDeleteMessagesReq {
+    pub dialog_id: i64,
+    #[serde(default)]
+    pub access_hash: Option<String>,
+    pub msg_ids: Vec<i32>,
+}
+
+/// 在当前对话内一次 RPC 批量删除多条消息（1–100 条，`POST /api/accounts/{id}/messages/batch-delete`）。
+pub async fn batch_delete_messages_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(account_id): Path<String>,
+    Json(req): Json<BatchDeleteMessagesReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if req.dialog_id == 0 {
+        return Err(AppError::bad_request("缺少有效的对话 ID"));
+    }
+    let clean_ids = crate::telegram::history_ops::sanitize_batch_delete_msg_ids(&req.msg_ids)?;
+    let acc = state
+        .storage
+        .get_account(account_id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法批量删除消息"));
+    }
+    let settings = state.storage.get_settings()?;
+    let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
+        Ok(m) => m,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
+    let ah = parse_access_hash_str(&req.access_hash);
+    let peer_ref = state
+        .history_pool
+        .resolve_peer_ref(&acc.id, req.dialog_id, ah)
+        .await?;
+    let deleted = match crate::telegram::history_ops::delete_dialog_messages_batch(
+        &managed.client,
+        peer_ref,
+        &clean_ids,
+        &state.shutdown_cancel,
+    )
+    .await
+    {
+        Ok(n) => n,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
+    state.tasks.append_audit_log(
+        &acc.phone,
+        "批量删除聊天消息",
+        "成功",
+        &format!("对话 {} · 删除 {deleted} 条", req.dialog_id),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "deleted": deleted,
+        "msg_ids": clean_ids,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UnpinAllMessagesReq {
+    pub dialog_id: i64,
+    #[serde(default)]
+    pub access_hash: Option<String>,
+}
+
+/// 一键取消指定对话中的全部置顶消息（`POST /api/accounts/{id}/messages/unpin-all`）。
+pub async fn unpin_all_messages_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(account_id): Path<String>,
+    Json(req): Json<UnpinAllMessagesReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if req.dialog_id == 0 {
+        return Err(AppError::bad_request("缺少有效的对话 ID"));
+    }
+    let acc = state
+        .storage
+        .get_account(account_id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法取消置顶"));
+    }
+    let settings = state.storage.get_settings()?;
+    let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
+        Ok(m) => m,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
+    let ah = parse_access_hash_str(&req.access_hash);
+    let peer_ref = state
+        .history_pool
+        .resolve_peer_ref(&acc.id, req.dialog_id, ah)
+        .await?;
+    if let Err(e) = crate::telegram::history_ops::unpin_all_dialog_messages(
+        &managed.client,
+        peer_ref,
+        &state.shutdown_cancel,
+    )
+    .await
+    {
+        handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+        return Err(e);
+    }
+    state.tasks.append_audit_log(
+        &acc.phone,
+        "清空对话全部置顶",
+        "成功",
+        &format!("对话 {}", req.dialog_id),
+        &principal.username,
+    );
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VotePollReq {
+    pub dialog_id: i64,
+    #[serde(default)]
+    pub access_hash: Option<String>,
+    pub msg_id: i32,
+    #[serde(default)]
+    pub options: Vec<String>,
+}
+
+/// 在会话内直接对 Telegram 原生投票/问答消息进行投票或撤销投票（`POST /api/accounts/{id}/messages/vote`）。
+pub async fn vote_poll_message_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(account_id): Path<String>,
+    Json(req): Json<VotePollReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if req.dialog_id == 0 || req.msg_id <= 0 {
+        return Err(AppError::bad_request("缺少有效的对话 ID 或消息 ID"));
+    }
+    // 预校验投票选项编码
+    let _ = crate::telegram::history_ops::decode_poll_vote_options(&req.options)?;
+    let acc = state
+        .storage
+        .get_account(account_id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法投票"));
+    }
+    let settings = state.storage.get_settings()?;
+    let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
+        Ok(m) => m,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
+    let ah = parse_access_hash_str(&req.access_hash);
+    let peer_ref = state
+        .history_pool
+        .resolve_peer_ref(&acc.id, req.dialog_id, ah)
+        .await?;
+    let poll = match crate::telegram::history_ops::vote_in_poll(
+        &managed.client,
+        peer_ref,
+        req.msg_id,
+        &req.options,
+        &state.shutdown_cancel,
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
+    let action_desc = if req.options.is_empty() {
+        format!("对话 {} 消息 #{}（撤销投票）", req.dialog_id, req.msg_id)
+    } else {
+        format!(
+            "对话 {} 消息 #{}（已选 {} 项）",
+            req.dialog_id,
+            req.msg_id,
+            req.options.len()
+        )
+    };
+    state.tasks.append_audit_log(
+        &acc.phone,
+        "会话投票互动",
+        "成功",
+        &action_desc,
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "poll": poll,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PostCommentsQuery {
+    pub dialog_id: i64,
+    pub msg_id: i32,
+    #[serde(default)]
+    pub access_hash: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// 读取频道某条帖子下的评论讨论区消息列表（`GET /api/accounts/{id}/messages/comments`）。
+pub async fn list_post_comments_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(account_id): Path<String>,
+    Query(q): Query<PostCommentsQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    if q.dialog_id == 0 || q.msg_id <= 0 {
+        return Err(AppError::bad_request("缺少有效的频道对话 ID 或帖子消息 ID"));
+    }
+    let acc = state
+        .storage
+        .get_account(account_id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法读取评论区"));
+    }
+    let settings = state.storage.get_settings()?;
+    let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
+        Ok(m) => m,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
+    let ah = parse_access_hash_str(&q.access_hash);
+    let peer_ref = state
+        .history_pool
+        .resolve_peer_ref(&acc.id, q.dialog_id, ah)
+        .await?;
+    let thread = match crate::telegram::history_ops::fetch_post_comments(
+        &managed.client,
+        peer_ref,
+        q.msg_id,
+        q.limit.unwrap_or(50),
+    )
+    .await
+    {
+        Ok(t) => t,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
+    Ok(Json(json!({
+        "ok": true,
+        "thread": thread,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SendPostCommentReq {
+    pub dialog_id: i64,
+    #[serde(default)]
+    pub access_hash: Option<String>,
+    pub msg_id: i32,
+    pub text: String,
+    #[serde(default)]
+    pub reply_to_comment_id: Option<i32>,
+}
+
+/// 在频道某条帖子的绑定讨论群中直接发表评论或回复指定评论（`POST /api/accounts/{id}/messages/comments`）。
+pub async fn send_post_comment_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(account_id): Path<String>,
+    Json(req): Json<SendPostCommentReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if req.dialog_id == 0 || req.msg_id <= 0 {
+        return Err(AppError::bad_request("缺少有效的频道对话 ID 或帖子消息 ID"));
+    }
+    if req.text.trim().is_empty() {
+        return Err(AppError::bad_request("请输入要发送的评论内容"));
+    }
+    let acc = state
+        .storage
+        .get_account(account_id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法发表评论"));
+    }
+    let settings = state.storage.get_settings()?;
+    let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
+        Ok(m) => m,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
+    let ah = parse_access_hash_str(&req.access_hash);
+    let peer_ref = state
+        .history_pool
+        .resolve_peer_ref(&acc.id, req.dialog_id, ah)
+        .await?;
+    let comment = match crate::telegram::history_ops::send_post_comment(
+        &managed.client,
+        peer_ref,
+        req.msg_id,
+        &req.text,
+        req.reply_to_comment_id,
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
+    state.tasks.append_audit_log(
+        &acc.phone,
+        "回复频道帖子评论",
+        "成功",
+        &format!("频道 {} 帖子 #{} -> 评论 #{}", req.dialog_id, req.msg_id, comment.id),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "comment": comment,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DialogMediaCountsQuery {
+    pub dialog_id: i64,
+    pub access_hash: Option<String>,
+}
+
+/// 拉取单个对话服务端 6 类共享媒体实时数量统计（`GET /api/accounts/{id}/messages/media-counts`，`messages.getSearchCounters`）。
+pub async fn get_dialog_media_counts_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(account_id): Path<String>,
+    Query(q): Query<DialogMediaCountsQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    if q.dialog_id == 0 {
+        return Err(AppError::bad_request("缺少有效的对话 ID"));
+    }
+    let acc = state
+        .storage
+        .get_account(account_id.trim())?
+        .ok_or_else(|| AppError::not_found("账号不存在"))?;
+    principal.ensure_account_access(&acc)?;
+    let settings = state.storage.get_settings()?;
+    let managed = match state.history_pool.get_or_connect(&acc, &settings).await {
+        Ok(m) => m,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
+    let ah = parse_access_hash_str(&q.access_hash);
+    let peer_ref = state
+        .history_pool
+        .resolve_peer_ref(&acc.id, q.dialog_id, ah)
+        .await?;
+    let counts = match crate::telegram::history_ops::get_dialog_media_counts(
+        &managed.client,
+        peer_ref,
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => {
+            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            return Err(e);
+        }
+    };
+    Ok(Json(json!({
+        "ok": true,
+        "counts": counts,
+    })))
 }

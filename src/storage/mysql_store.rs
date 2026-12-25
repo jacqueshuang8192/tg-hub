@@ -308,6 +308,9 @@ impl MysqlStore {
                 auto_lead_tag VARCHAR(64) NOT NULL DEFAULT '',
                 auto_lead_status VARCHAR(32) NOT NULL DEFAULT '',
                 auto_assign_to VARCHAR(64) NOT NULL DEFAULT '',
+                scene VARCHAR(16) NOT NULL DEFAULT 'all',
+                account_tags_json TEXT NULL,
+                kb_categories_json TEXT NULL,
                 created_at VARCHAR(32) NOT NULL,
                 updated_at VARCHAR(32) NOT NULL,
                 KEY idx_auto_reply_priority (priority)
@@ -450,6 +453,15 @@ impl MysqlStore {
         );
         let _ = conn.query_drop(
             "ALTER TABLE auto_reply_rules ADD COLUMN auto_assign_to VARCHAR(64) NOT NULL DEFAULT ''",
+        );
+        let _ = conn.query_drop(
+            "ALTER TABLE auto_reply_rules ADD COLUMN scene VARCHAR(16) NOT NULL DEFAULT 'all'",
+        );
+        let _ = conn.query_drop(
+            "ALTER TABLE auto_reply_rules ADD COLUMN account_tags_json TEXT NULL",
+        );
+        let _ = conn.query_drop(
+            "ALTER TABLE auto_reply_rules ADD COLUMN kb_categories_json TEXT NULL",
         );
         let _ = conn.query_drop(
             "ALTER TABLE account_daily_quotas ADD COLUMN group_invites BIGINT NOT NULL DEFAULT 0",
@@ -2254,7 +2266,8 @@ impl MysqlStore {
                     reply_text, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at,
                     COALESCE(parse_mode, 'plain'), COALESCE(ai_enabled, 0), COALESCE(ai_prompt, ''),
                     file_path, COALESCE(no_webpage, 0),
-                    COALESCE(auto_lead_tag, ''), COALESCE(auto_lead_status, ''), COALESCE(auto_assign_to, '')
+                    COALESCE(auto_lead_tag, ''), COALESCE(auto_lead_status, ''), COALESCE(auto_assign_to, ''),
+                    COALESCE(scene, 'all'), COALESCE(account_tags_json, '[]'), COALESCE(kb_categories_json, '[]')
              FROM auto_reply_rules ORDER BY priority ASC, updated_at DESC",
             map_auto_reply_rule_row,
         )?;
@@ -2264,6 +2277,10 @@ impl MysqlStore {
     pub fn upsert_auto_reply_rule(&self, rule: &AutoReplyRule) -> AppResult<()> {
         let kw_json = serde_json::to_string(&rule.keywords).unwrap_or_else(|_| "[]".into());
         let ex_json = serde_json::to_string(&rule.exclude_keywords).unwrap_or_else(|_| "[]".into());
+        let acc_tags_json =
+            serde_json::to_string(&rule.account_tags).unwrap_or_else(|_| "[]".into());
+        let kb_cats_json =
+            serde_json::to_string(&rule.kb_categories).unwrap_or_else(|_| "[]".into());
         let enabled = if rule.enabled { 1i64 } else { 0i64 };
         let notify = if rule.notify_on_hit { 1i64 } else { 0i64 };
         let ai_en = if rule.ai_enabled { 1i64 } else { 0i64 };
@@ -2272,6 +2289,11 @@ impl MysqlStore {
             rule.parse_mode.clone()
         } else {
             "plain".to_string()
+        };
+        let sc = match rule.scene.trim() {
+            "dm" => "dm".to_string(),
+            "group" => "group".to_string(),
+            _ => "all".to_string(),
         };
         let img_val: Value = match &rule.image_path {
             Some(s) => s.clone().into(),
@@ -2309,6 +2331,9 @@ impl MysqlStore {
             safe_lead_tag.clone().into(),
             safe_lead_status.clone().into(),
             safe_assign.clone().into(),
+            sc.clone().into(),
+            acc_tags_json.clone().into(),
+            kb_cats_json.clone().into(),
             safe_created.into(),
             safe_updated.clone().into(),
             // ON DUPLICATE KEY UPDATE:
@@ -2330,6 +2355,9 @@ impl MysqlStore {
             safe_lead_tag.into(),
             safe_lead_status.into(),
             safe_assign.into(),
+            sc.into(),
+            acc_tags_json.into(),
+            kb_cats_json.into(),
             safe_updated.into(),
         ];
         let mut conn = self.conn()?;
@@ -2337,12 +2365,14 @@ impl MysqlStore {
             "INSERT INTO auto_reply_rules(
                 id, name, enabled, priority, match_mode, keywords_json, exclude_keywords_json,
                 reply_text, parse_mode, image_path, file_path, no_webpage, notify_on_hit, cooldown_minutes,
-                ai_enabled, ai_prompt, auto_lead_tag, auto_lead_status, auto_assign_to, created_at, updated_at
-             ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ai_enabled, ai_prompt, auto_lead_tag, auto_lead_status, auto_assign_to,
+                scene, account_tags_json, kb_categories_json, created_at, updated_at
+             ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
              ON DUPLICATE KEY UPDATE
                 name=?, enabled=?, priority=?, match_mode=?, keywords_json=?, exclude_keywords_json=?,
                 reply_text=?, parse_mode=?, image_path=?, file_path=?, no_webpage=?, notify_on_hit=?, cooldown_minutes=?,
-                ai_enabled=?, ai_prompt=?, auto_lead_tag=?, auto_lead_status=?, auto_assign_to=?, updated_at=?",
+                ai_enabled=?, ai_prompt=?, auto_lead_tag=?, auto_lead_status=?, auto_assign_to=?,
+                scene=?, account_tags_json=?, kb_categories_json=?, updated_at=?",
             params,
         )?;
         Ok(())
@@ -2361,7 +2391,8 @@ impl MysqlStore {
                     reply_text, image_path, notify_on_hit, cooldown_minutes, created_at, updated_at,
                     COALESCE(parse_mode, 'plain'), COALESCE(ai_enabled, 0), COALESCE(ai_prompt, ''),
                     file_path, COALESCE(no_webpage, 0),
-                    COALESCE(auto_lead_tag, ''), COALESCE(auto_lead_status, ''), COALESCE(auto_assign_to, '')
+                    COALESCE(auto_lead_tag, ''), COALESCE(auto_lead_status, ''), COALESCE(auto_assign_to, ''),
+                    COALESCE(scene, 'all'), COALESCE(account_tags_json, '[]'), COALESCE(kb_categories_json, '[]')
              FROM auto_reply_rules WHERE id = ?",
             (id,),
         )?;
@@ -2628,13 +2659,21 @@ impl MysqlStore {
         Ok(exists.is_some())
     }
 
-    pub fn batch_update_leads_crm(
+    pub fn batch_update_leads_crm_with_note(
         &self,
         user_ids: &[i64],
         status: Option<&str>,
         tag: Option<&str>,
+        note: Option<&str>,
+        note_mode: &str,
     ) -> AppResult<usize> {
-        if user_ids.is_empty() || (status.is_none() && tag.is_none()) {
+        let norm_mode = if note_mode == "replace" { "replace" } else { "append" };
+        let clean_note: Option<String> = note.map(|n| truncate_chars(n.trim(), 500));
+        let apply_note = match clean_note.as_deref() {
+            Some(n) => norm_mode == "replace" || !n.is_empty(),
+            None => false,
+        };
+        if user_ids.is_empty() || (status.is_none() && tag.is_none() && !apply_note) {
             return Ok(0);
         }
         let mut seen = std::collections::HashSet::new();
@@ -2655,6 +2694,9 @@ impl MysqlStore {
         if clean_tag.is_some() {
             sets.push("tag = ?");
         }
+        if apply_note {
+            sets.push("note = ?");
+        }
         let sql = format!("UPDATE lead_pool SET {} WHERE user_id = ?", sets.join(", "));
         let mut conn = self.conn()?;
         let now = now_str();
@@ -2663,13 +2705,36 @@ impl MysqlStore {
             let mut tx = conn.start_transaction(TxOpts::default())?;
             let stmt = tx.prep(&sql)?;
             let exists_stmt = tx.prep("SELECT 1 FROM lead_pool WHERE user_id = ?")?;
+            let sel_note_stmt = if apply_note && norm_mode == "append" {
+                Some(tx.prep("SELECT note FROM lead_pool WHERE user_id = ?")?)
+            } else {
+                None
+            };
             for &uid in chunk {
+                let merged_note = if apply_note {
+                    let incoming = clean_note.as_deref().unwrap_or("");
+                    if let Some(ref q) = sel_note_stmt {
+                        let Some(existing) = tx.exec_first::<String, _, _>(q, (uid,))? else {
+                            continue;
+                        };
+                        Some(super::Storage::merge_crm_batch_note(
+                            &existing, incoming, "append",
+                        ))
+                    } else {
+                        Some(super::Storage::merge_crm_batch_note("", incoming, "replace"))
+                    }
+                } else {
+                    None
+                };
                 let mut params: Vec<Value> = vec![now.clone().into()];
                 if let Some(ref st) = clean_status {
                     params.push(st.clone().into());
                 }
                 if let Some(ref t) = clean_tag {
                     params.push(t.clone().into());
+                }
+                if let Some(ref n) = merged_note {
+                    params.push(n.clone().into());
                 }
                 params.push(uid.into());
                 tx.exec_drop(&stmt, params)?;
@@ -3438,6 +3503,15 @@ impl MysqlStore {
                         params.push(escape_like_pattern(kw).into());
                     }
                 }
+                "bot" => {
+                    let kw_clauses =
+                        vec!["LOWER(op) LIKE ? ESCAPE '!'"; super::LOG_BOT_OP_KEYWORDS.len()]
+                            .join(" OR ");
+                    sql.push_str(&format!(" AND ({kw_clauses})"));
+                    for kw in super::LOG_BOT_OP_KEYWORDS {
+                        params.push(escape_like_pattern(kw).into());
+                    }
+                }
                 _ => {}
             }
         }
@@ -3809,6 +3883,52 @@ impl MysqlStore {
                 report.relay_presets += added_presets;
             }
         }
+        if !snap.managed_bots.is_empty() {
+            let _guard = Storage::managed_bots_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut merged: Vec<crate::models::ManagedBotRecord> = self
+                .get_meta_value("managed_bots_json")?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            let mut added_bots = 0usize;
+            for b in snap
+                .managed_bots
+                .into_iter()
+                .filter_map(Storage::sanitize_restored_managed_bot)
+            {
+                if let Some(pos) = merged.iter().position(|x| x.id == b.id) {
+                    merged[pos] = b;
+                } else if merged.len() < 200 {
+                    merged.push(b);
+                } else {
+                    continue;
+                }
+                added_bots += 1;
+            }
+            if added_bots > 0 {
+                let raw = serde_json::to_string(&merged)
+                    .map_err(|e| AppError::internal(format!("序列化 Bot 列表失败: {e}")))?;
+                self.set_meta_value("managed_bots_json", &raw)?;
+                report.managed_bots += added_bots;
+            }
+        }
+        if !snap.bot_subscribers.is_empty() {
+            let _guard = Storage::bot_subscribers_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut merged: Vec<crate::models::BotSubscriberRecord> = self
+                .get_meta_value("bot_subscribers_json")?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            let added_subs =
+                Storage::merge_bot_subscribers_into_list(&mut merged, snap.bot_subscribers);
+            if added_subs > 0 {
+                let raw = serde_json::to_string(&merged)
+                    .map_err(|e| AppError::internal(format!("序列化 Bot 订阅者失败: {e}")))?;
+                self.set_meta_value("bot_subscribers_json", &raw)?;
+            }
+        }
         if !snap.group_annotations.is_empty() {
             let _guard = Storage::group_annotations_lock()
                 .lock()
@@ -3903,6 +4023,25 @@ impl MysqlStore {
                     .map_err(|e| AppError::internal(format!("序列化待撤回队列失败: {e}")))?;
                 self.set_meta_value(crate::scheduler::PENDING_AUTO_DELETES_META_KEY, &raw)?;
                 report.pending_auto_deletes += valid_count;
+            }
+        }
+        if !snap.pending_bot_auto_deletes.is_empty() {
+            let _guard = crate::scheduler::pending_bot_auto_delete_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let cur: Vec<crate::scheduler::PendingBotAutoDelete> = self
+                .get_meta_value(crate::scheduler::PENDING_BOT_AUTO_DELETES_META_KEY)?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            let (merged, valid_count) = crate::scheduler::merge_pending_bot_auto_deletes_list(
+                cur,
+                &snap.pending_bot_auto_deletes,
+            );
+            if valid_count > 0 {
+                let raw = serde_json::to_string(&merged)
+                    .map_err(|e| AppError::internal(format!("序列化 Bot 待撤回队列失败: {e}")))?;
+                self.set_meta_value(crate::scheduler::PENDING_BOT_AUTO_DELETES_META_KEY, &raw)?;
+                report.pending_bot_auto_deletes += valid_count;
             }
         }
 
@@ -4321,6 +4460,22 @@ fn map_auto_reply_rule_row(mut r: Row) -> AutoReplyRule {
         auto_lead_tag: col_str(&mut r, 18),
         auto_lead_status: col_str(&mut r, 19),
         auto_assign_to: col_str(&mut r, 20),
+        scene: {
+            let sc = col_str(&mut r, 21);
+            match sc.trim() {
+                "dm" => "dm".to_string(),
+                "group" => "group".to_string(),
+                _ => "all".to_string(),
+            }
+        },
+        account_tags: {
+            let raw = col_str(&mut r, 22);
+            serde_json::from_str(&raw).unwrap_or_default()
+        },
+        kb_categories: {
+            let raw = col_str(&mut r, 23);
+            serde_json::from_str(&raw).unwrap_or_default()
+        },
         created_at: col_str(&mut r, 11),
         updated_at: col_str(&mut r, 12),
     }

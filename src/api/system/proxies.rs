@@ -17,7 +17,9 @@ use crate::models::{
     format_proxy_endpoint_key,
 };
 use crate::storage::now_str;
-use crate::telegram::proxy::{parse_proxy_lines, test_proxy_connectivity, validate_proxy};
+use crate::telegram::proxy::{
+    parse_proxy_lines, probe_proxy_exit_ip, test_proxy_connectivity, validate_proxy,
+};
 
 pub(crate) fn account_proxy_endpoint_key(conn: &AccountConnection) -> Option<String> {
     if conn.mode == ConnectionMode::Proxy && !conn.addr.trim().is_empty() && conn.port > 0 {
@@ -1405,5 +1407,198 @@ pub async fn sync_proxies_from_accounts(
         "updated": updated,
         "skipped": skipped,
         "total": total,
+    })))
+}
+
+/// 聚合统计不同代理节点中探测到相同真实公网出口 IP 的碰撞组（按碰撞节点数降序排列）。
+pub(crate) fn compute_duplicate_exit_ip_groups(
+    results: &[(String, String, Option<String>)],
+) -> Vec<serde_json::Value> {
+    let mut by_ip: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    for (pid, ep, ip_opt) in results {
+        if let Some(ip) = ip_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            by_ip
+                .entry(ip.to_string())
+                .or_default()
+                .push((pid.clone(), ep.clone()));
+        }
+    }
+    let mut groups: Vec<(String, Vec<(String, String)>)> = by_ip
+        .into_iter()
+        .filter(|(_, list)| list.len() >= 2)
+        .collect();
+    groups.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+    groups
+        .into_iter()
+        .map(|(ip, list)| {
+            let proxy_ids: Vec<String> = list.iter().map(|(id, _)| id.clone()).collect();
+            let endpoints: Vec<String> = list.iter().map(|(_, ep)| ep.clone()).collect();
+            json!({
+                "exit_ip": ip,
+                "count": list.len(),
+                "proxy_ids": proxy_ids,
+                "endpoints": endpoints,
+            })
+        })
+        .collect()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProbeExitIpsReq {
+    #[serde(default)]
+    pub ids: Vec<String>,
+}
+
+/// 并发探测代理节点真实公网出口 IP 并自动检出“不同端口/地址实际共用同一上游出口 IP”的连坐风控碰撞组（单次上限 50 条）。
+pub async fn probe_proxy_exit_ips(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<ProbeExitIpsReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if principal.is_account_scoped() {
+        return Err(AppError::forbidden(
+            "账号标签隔离模式下无权探测全局共享代理池出口 IP",
+        ));
+    }
+    if req.ids.len() > 50 {
+        return Err(AppError::bad_request(
+            "单次出口 IP 探测最多勾选 50 条代理节点，请分批勾选排查",
+        ));
+    }
+    let id_filter: HashSet<String> = req
+        .ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !req.ids.is_empty() && id_filter.is_empty() {
+        return Err(AppError::bad_request("请提供有效的代理节点 ID"));
+    }
+
+    let storage = state.storage.clone();
+    let targets = tokio::task::spawn_blocking(move || -> AppResult<Vec<ProxyPoolEntry>> {
+        let all = storage.list_proxy_pool()?;
+        let filtered: Vec<ProxyPoolEntry> = if id_filter.is_empty() {
+            all.into_iter()
+                .filter(|p| p.status != "failed")
+                .take(50)
+                .collect()
+        } else {
+            all.into_iter()
+                .filter(|p| id_filter.contains(&p.id))
+                .take(50)
+                .collect()
+        };
+        Ok(filtered)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("读取代理资产池线程异常: {e}")))??;
+
+    if targets.is_empty() {
+        return Err(AppError::bad_request("暂无可探测的非失效代理节点"));
+    }
+
+    struct AbortProbeOnDrop(
+        Vec<tokio::task::JoinHandle<Option<(String, String, Result<(String, u64), String>)>>>,
+    );
+    impl Drop for AbortProbeOnDrop {
+        fn drop(&mut self) {
+            for h in &self.0 {
+                h.abort();
+            }
+        }
+    }
+
+    let sem = Arc::new(Semaphore::new(8));
+    let mut guard = AbortProbeOnDrop(Vec::with_capacity(targets.len()));
+    for p in targets {
+        let sem_c = Arc::clone(&sem);
+        let shutdown = state.shutdown_cancel.clone();
+        guard.0.push(tokio::spawn(async move {
+            let _permit = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return None,
+                v = sem_c.acquire_owned() => match v {
+                    Ok(p) => p,
+                    Err(_) => return None,
+                }
+            };
+            if shutdown.is_cancelled() {
+                return None;
+            }
+            let ep = p.endpoint_key();
+            let cfg = ProxyConfig {
+                proxy_type: p.proxy_type,
+                addr: p.addr,
+                port: p.port,
+                username: p.username,
+                password: p.password,
+            };
+            let res = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return None,
+                r = probe_proxy_exit_ip(&cfg) => r,
+            };
+            Some((p.id, ep, res))
+        }));
+    }
+
+    let mut rows = Vec::new();
+    let mut for_dup: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut succeeded = 0usize;
+    let mut failed = 0usize;
+    for h in guard.0.drain(..) {
+        if let Ok(Some((id, ep, outcome))) = h.await {
+            match outcome {
+                Ok((ip, ms)) => {
+                    succeeded += 1;
+                    for_dup.push((id.clone(), ep.clone(), Some(ip.clone())));
+                    rows.push(json!({
+                        "id": id,
+                        "endpoint": ep,
+                        "ok": true,
+                        "exit_ip": ip,
+                        "latency_ms": ms,
+                        "error": "",
+                    }));
+                }
+                Err(err) => {
+                    failed += 1;
+                    for_dup.push((id.clone(), ep.clone(), None));
+                    rows.push(json!({
+                        "id": id,
+                        "endpoint": ep,
+                        "ok": false,
+                        "exit_ip": null,
+                        "latency_ms": 0,
+                        "error": err,
+                    }));
+                }
+            }
+        }
+    }
+
+    let duplicate_groups = compute_duplicate_exit_ip_groups(&for_dup);
+    state.tasks.append_audit_log(
+        "-",
+        "代理出口 IP 与撞 IP 排查",
+        "成功",
+        &format!(
+            "探测 {} 条（成功 {} · 失败 {}），检出撞 IP 碰撞组 {} 组",
+            rows.len(),
+            succeeded,
+            failed,
+            duplicate_groups.len()
+        ),
+        &principal.username,
+    );
+
+    Ok(Json(json!({
+        "probed": rows.len(),
+        "succeeded": succeeded,
+        "failed": failed,
+        "results": rows,
+        "duplicate_groups": duplicate_groups,
+        "duplicate_ip_count": duplicate_groups.len(),
     })))
 }

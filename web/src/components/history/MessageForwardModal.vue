@@ -18,10 +18,17 @@ const props = defineProps<{
   accountLabel: string
   fromDialog: DialogSummary | null
   message: ChatMessageItem | null
+  batchMsgIds?: number[]
   cachedDialogs: DialogSummary[]
 }>()
 
-const emit = defineEmits<{ (e: 'close'): void }>()
+const emit = defineEmits<{ (e: 'close'): void; (e: 'forwarded'): void }>()
+
+const effectiveBatchIds = computed(() =>
+  (props.batchMsgIds || []).filter((id) => Number.isFinite(id) && id > 0),
+)
+const isBatchMode = computed(() => effectiveBatchIds.value.length > 0)
+const hasForwardTarget = computed(() => isBatchMode.value || Boolean(props.message))
 
 const search = ref('')
 const dropAuthor = ref(false)
@@ -32,7 +39,7 @@ const localDialogs = ref<DialogSummary[]>([])
 let loadDialogSeq = 0
 
 useEscapeKey(
-  () => props.open && Boolean(props.message) && forwardingId.value === null,
+  () => props.open && hasForwardTarget.value && forwardingId.value === null,
   () => emit('close'),
 )
 
@@ -92,6 +99,9 @@ const candidateDialogs = computed(() => {
 })
 
 const messagePreview = computed(() => {
+  if (isBatchMode.value) {
+    return `已选中 ${effectiveBatchIds.value.length} 条消息（将按对话原顺序一次性合并转发，支持无痕去来源）`
+  }
   if (!props.message) return ''
   const parts: string[] = []
   if (props.message.media_label) parts.push(props.message.media_label)
@@ -100,20 +110,28 @@ const messagePreview = computed(() => {
 })
 
 async function forwardTo(target: DialogSummary) {
-  if (forwardingId.value !== null || !props.fromDialog || !props.message) return
+  if (forwardingId.value !== null || !props.fromDialog || !hasForwardTarget.value) return
   forwardingId.value = target.dialog_id
   try {
     await api.forwardAccountMessage(props.accountId, {
       from_dialog_id: props.fromDialog.dialog_id,
       from_access_hash: props.fromDialog.access_hash,
-      msg_id: props.message.id,
+      ...(isBatchMode.value
+        ? { msg_ids: effectiveBatchIds.value }
+        : { msg_id: props.message!.id }),
       to_dialog_id: target.dialog_id,
       to_access_hash: target.access_hash,
       drop_author: dropAuthor.value,
       silent: silent.value,
       to_title: target.title,
     })
-    toast(`已将消息转发至「${target.title}」`, 'success')
+    toast(
+      isBatchMode.value
+        ? `已将 ${effectiveBatchIds.value.length} 条消息批量转发至「${target.title}」`
+        : `已将消息转发至「${target.title}」`,
+      'success',
+    )
+    emit('forwarded')
     emit('close')
   } catch (e: any) {
     toast(e.message || '转发消息失败', 'error')
@@ -124,16 +142,16 @@ async function forwardTo(target: DialogSummary) {
 </script>
 
 <template>
-  <div v-if="open && message" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="forwardingId === null && emit('close')">
+  <div v-if="open && hasForwardTarget" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="forwardingId === null && emit('close')">
     <div class="modal-panel flex max-h-[84vh] w-full max-w-lg flex-col overflow-hidden p-5">
       <div class="flex items-start justify-between gap-3">
         <div class="min-w-0">
           <h3 class="flex items-center gap-2 text-[15px] font-semibold text-[var(--ink)]">
             <Forward class="h-4 w-4 text-[var(--accent)]" />
-            <span>转发消息至其他对话</span>
+            <span>{{ isBatchMode ? `批量转发 ${effectiveBatchIds.length} 条消息` : '转发消息至其他对话' }}</span>
           </h3>
           <p class="mt-0.5 truncate text-xs text-[var(--muted)]">
-            账号 {{ accountLabel }} · 来源：{{ fromDialog?.title || '-' }} (#{{ message.id }})
+            账号 {{ accountLabel }} · 来源：{{ fromDialog?.title || '-' }}{{ isBatchMode ? `（共 ${effectiveBatchIds.length} 条）` : ` (#${message?.id})` }}
           </p>
         </div>
         <button type="button" class="btn btn-ghost btn-xs !px-1.5" :disabled="forwardingId !== null" @click="emit('close')">

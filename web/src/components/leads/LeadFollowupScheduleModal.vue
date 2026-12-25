@@ -40,9 +40,20 @@ const fuActiveStart = ref('')
 const fuActiveEnd = ref('')
 const fuParseMode = ref<'plain' | 'markdown' | 'html'>('plain')
 const fuText = ref('')
+const fuShowDripSteps = ref(false)
+const fuStepTexts = ref<string[]>(['', '', '', ''])
 const fuSimulateTyping = ref(true)
 const fuStandbyTag = ref('')
 const fuSaving = ref(false)
+
+const fuVisibleStepCount = computed(() =>
+  Math.min(4, Math.max(1, Number(fuMaxFollowups.value) + 1)),
+)
+const fuConfiguredStepCount = computed(() =>
+  fuStepTexts.value
+    .slice(0, fuVisibleStepCount.value)
+    .filter((s) => Boolean(s.trim())).length,
+)
 
 useEscapeKey(
   () => props.open && !fuSaving.value,
@@ -175,6 +186,13 @@ async function submitFollowupSchedule() {
           silent: false,
         },
         alt_texts: [],
+        followup_step_texts: (() => {
+          const slice = fuStepTexts.value
+            .slice(0, fuVisibleStepCount.value)
+            .map((s) => s.trim())
+          while (slice.length > 0 && !slice[slice.length - 1]) slice.pop()
+          return slice
+        })(),
         interval: intervalVal,
         interval_max: maxIntervalVal && maxIntervalVal > 0 ? maxIntervalVal : null,
         active_start: activeStart || null,
@@ -371,6 +389,47 @@ async function submitFollowupSchedule() {
           class="textarea text-xs"
           placeholder="{您好|Hi} {{name}}，上次发您的方案不知道有没有机会看？本周有专属优惠，有需要随时回复我~"
         ></textarea>
+      </div>
+
+      <!-- 多步递进追单话术（Drip 序列） -->
+      <div class="rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/65 p-3">
+        <button
+          type="button"
+          class="flex w-full items-center justify-between text-left text-xs font-medium text-[var(--ink)]"
+          @click="fuShowDripSteps = !fuShowDripSteps"
+        >
+          <span class="flex items-center gap-1.5">
+            <span>多步递进追单话术（Drip 序列，可选）</span>
+            <span v-if="fuConfiguredStepCount > 0" class="badge badge-blue tabular-nums">
+              已配 {{ fuConfiguredStepCount }} 阶
+            </span>
+          </span>
+          <span class="text-[11px] text-[var(--accent)]">
+            {{ fuShowDripSteps ? '收起' : `按已追次数定制第 1–${fuVisibleStepCount} 次不同话术` }}
+          </span>
+        </button>
+        <div v-if="fuShowDripSteps" class="mt-2.5 space-y-2">
+          <p class="text-[11px] text-[var(--muted)]">
+            根据客户当前 CRM 已追次数自动切换话术（0次→第1阶，1次→第2阶…），避免连发重复内容；留空阶段自动回退上方默认追单话术，且 CRM 漏斗会自动按「第N次追单」统计回复转化率。
+          </p>
+          <div v-for="idx in fuVisibleStepCount" :key="idx" class="space-y-1">
+            <label class="block text-[11px] font-medium text-[var(--ink-secondary)]">
+              第 {{ idx }} 次追单话术（客户已追 {{ idx - 1 }} 次时发送）
+            </label>
+            <textarea
+              v-model="fuStepTexts[idx - 1]"
+              rows="2"
+              class="textarea !bg-[var(--surface)] text-xs"
+              :placeholder="
+                idx === 1
+                  ? '第 1 次温和提醒：{{name}} 您好，上次方案方便看下吗？'
+                  : idx === 2
+                    ? '第 2 次价值补充：附上一份最新客户案例，有疑问随时沟通~'
+                    : '第 3 次限时收口：本周名额快满了，若暂不需要也没关系，祝商祺！'
+              "
+            ></textarea>
+          </div>
+        </div>
       </div>
 
       <div class="flex flex-wrap items-center justify-between gap-2 text-xs">

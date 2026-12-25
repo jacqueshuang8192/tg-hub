@@ -25,6 +25,7 @@ import {
   Shuffle,
   UserPlus,
   Users,
+  X,
 } from 'lucide-vue-next'
 import {
   api,
@@ -32,6 +33,7 @@ import {
   formatProxyEndpointKey,
   statusBadgeClass,
   taskKindName,
+  type SystemDiagnosticsReport,
 } from '../api/client'
 import {
   askConfirm,
@@ -53,6 +55,28 @@ const rebalancingProxies = ref(false)
 const showOverloadDetails = ref(false)
 const activeAnalyticsTab = ref<AnalyticsTabKey>('risk')
 
+// 全站 8 维一键运维健康体检弹窗
+const diagModalOpen = ref(false)
+const diagLoading = ref(false)
+const diagReport = ref<SystemDiagnosticsReport | null>(null)
+
+async function openDiagnosticsModal() {
+  diagModalOpen.value = true
+  diagLoading.value = true
+  try {
+    diagReport.value = await api.getSystemDiagnostics()
+  } catch (e: any) {
+    toast(e?.message || '运行系统体检失败', 'error')
+  } finally {
+    diagLoading.value = false
+  }
+}
+
+function jumpFromDiagnostic(tab: string) {
+  diagModalOpen.value = false
+  if (tab) emit('navigate', tab)
+}
+
 const isSupportRole = computed(() => store.role === 'support')
 const runningTasks = computed(() =>
   store.tasks.filter((t) => ['执行中', '正在停止'].includes(t.status)),
@@ -67,6 +91,7 @@ const proxyPoolSummary = computed(() => store.dashboard?.proxy_pool_summary || n
 const todayQuotas = computed(() => store.dashboard?.today_quotas || [])
 const proxyOverloads = computed(() => store.dashboard?.proxy_overloads || [])
 const topAutoReplyRules = computed(() => store.dashboard?.top_auto_reply_rules || [])
+const botsSummary = computed(() => store.dashboard?.bots_summary || null)
 
 const currentDays = computed(() => store.dashboard?.days || store.dashboardDays || 7)
 const maxDailyTotal = computed(() => Math.max(1, ...dailyStats.value.map((d) => d.total)))
@@ -109,6 +134,7 @@ const quickLinks = computed(() => {
     ]
   }
   return [
+    { key: 'bots', label: 'Bot 矩阵', icon: Bot },
     { key: 'warmup', label: '自动养号', icon: Flame },
     { key: 'join', label: '批量加群', icon: UserPlus },
     { key: 'channel_relay', label: '频道搬运', icon: Repeat },
@@ -288,6 +314,16 @@ async function rebalanceOverloadedProxies() {
         <span class="hidden text-[var(--line)] sm:inline">|</span>
         <span class="hidden text-[11.5px] text-[var(--muted)] tabular-nums sm:inline">
           话术 {{ store.templates.length }} · 定时 {{ store.dashboard?.schedules_active ?? 0 }}
+          <template v-if="botsSummary && botsSummary.total > 0">
+            ·
+            <button
+              type="button"
+              class="cursor-pointer font-medium text-[var(--accent)] hover:underline"
+              @click="emit('navigate', 'bots')"
+            >
+              Bot {{ botsSummary.polling + (botsSummary.webhook_hosted || 0) }}/{{ botsSummary.total }} 托管中 ({{ botsSummary.subscribers }} 订阅)
+            </button>
+          </template>
         </span>
       </div>
 
@@ -316,6 +352,10 @@ async function rebalanceOverloadedProxies() {
           </button>
         </template>
         <template v-else>
+          <button type="button" class="btn btn-sm" @click="openDiagnosticsModal">
+            <ShieldCheck class="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+            运行体检
+          </button>
           <button type="button" class="btn btn-primary btn-sm" @click="emit('navigate', 'accounts')">
             <UserPlus class="h-3.5 w-3.5" />
             接入账号
@@ -730,5 +770,136 @@ async function rebalanceOverloadedProxies() {
       :is-support-role="isSupportRole"
       @navigate="emit('navigate', $event)"
     />
+
+    <!-- 全站 8 维一键运维健康体检报告弹窗 -->
+    <div
+      v-if="diagModalOpen"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      @click.self="diagModalOpen = false"
+    >
+      <div class="modal-panel flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden">
+        <div class="flex items-start justify-between gap-3 border-b border-[var(--line-subtle)] px-5 py-4">
+          <div>
+            <h3 class="flex items-center gap-2 text-[15px] font-semibold text-[var(--ink)]">
+              <ShieldCheck class="h-4.5 w-4.5 text-[var(--accent)]" />
+              <span>系统 8 维运维健康体检中心</span>
+            </h3>
+            <p class="mt-0.5 text-xs text-[var(--muted)]">
+              实时巡检控制台安全、账号存活率、代理密度、多 Bot 矩阵、定时任务、AI 引擎、出站 Webhook 与自动备份
+            </p>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              class="btn btn-xs"
+              :disabled="diagLoading"
+              @click="openDiagnosticsModal"
+            >
+              {{ diagLoading ? '巡检中…' : '重新体检' }}
+            </button>
+            <button type="button" class="btn btn-ghost btn-xs" @click="diagModalOpen = false">
+              <X class="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        <div class="flex-1 space-y-3.5 overflow-y-auto px-5 py-4 text-xs">
+          <div v-if="diagLoading && !diagReport" class="py-12 text-center text-[var(--muted)]">
+            正在扫描系统全链路运行健康状态…
+          </div>
+          <template v-else-if="diagReport">
+            <div class="flex flex-wrap items-center justify-between gap-3 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-4 py-3">
+              <div class="flex items-center gap-3">
+                <div
+                  class="flex h-12 w-12 items-center justify-center rounded-full text-lg font-bold tabular-nums"
+                  :class="
+                    diagReport.overall === 'healthy'
+                      ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300'
+                      : diagReport.overall === 'degraded'
+                        ? 'bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300'
+                        : 'bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300'
+                  "
+                >
+                  {{ diagReport.score }}
+                </div>
+                <div>
+                  <div class="text-[13.5px] font-semibold text-[var(--ink)]">
+                    {{
+                      diagReport.overall === 'healthy'
+                        ? '系统整体运行健康'
+                        : diagReport.overall === 'degraded'
+                          ? '存在待优化预警项'
+                          : '发现高危运维风险，建议立即处理'
+                    }}
+                  </div>
+                  <div class="mt-0.5 text-[11px] tabular-nums text-[var(--muted)]">
+                    巡检时间：{{ diagReport.checked_at }} · 正常 {{ diagReport.ok_count }} / 预警 {{ diagReport.warn_count }} / 严重 {{ diagReport.error_count }}
+                  </div>
+                </div>
+              </div>
+              <span
+                class="badge"
+                :class="
+                  diagReport.overall === 'healthy'
+                    ? 'badge-green'
+                    : diagReport.overall === 'degraded'
+                      ? 'badge-amber'
+                      : 'badge-red'
+                "
+              >
+                健康分 {{ diagReport.score }} / 100
+              </span>
+            </div>
+
+            <div class="space-y-2">
+              <div
+                v-for="item in diagReport.checks"
+                :key="item.key"
+                class="flex flex-wrap items-start justify-between gap-3 rounded-[8px] border border-[var(--line-subtle)] p-3"
+                :class="
+                  item.level === 'error'
+                    ? 'bg-rose-50/60 dark:bg-rose-500/10'
+                    : item.level === 'warn'
+                      ? 'bg-amber-50/50 dark:bg-amber-500/10'
+                      : 'bg-[var(--surface)]'
+                "
+              >
+                <div class="min-w-0 flex-1 space-y-1">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <span
+                      class="badge !py-0 !text-[10px]"
+                      :class="
+                        item.level === 'ok'
+                          ? 'badge-green'
+                          : item.level === 'warn'
+                            ? 'badge-amber'
+                            : 'badge-red'
+                      "
+                    >
+                      {{ item.level === 'ok' ? '正常' : item.level === 'warn' ? '预警' : '高危' }}
+                    </span>
+                    <span class="font-semibold text-[var(--ink)]">{{ item.title }}</span>
+                  </div>
+                  <div class="text-[12px] text-[var(--ink-secondary)]">{{ item.summary }}</div>
+                  <div class="text-[11px] text-[var(--muted)]">建议：{{ item.suggestion }}</div>
+                </div>
+                <button
+                  v-if="item.action_tab"
+                  type="button"
+                  class="btn btn-xs shrink-0"
+                  :class="item.level === 'error' ? 'btn-danger' : item.level === 'warn' ? 'btn-primary' : ''"
+                  @click="jumpFromDiagnostic(item.action_tab)"
+                >
+                  {{ item.action_label || '前往处理' }}
+                  <ArrowUpRight class="h-3 w-3" />
+                </button>
+              </div>
+            </div>
+          </template>
+        </div>
+      </div>
+    </div>
   </div>
 </template>

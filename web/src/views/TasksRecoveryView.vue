@@ -3,7 +3,7 @@
  * 任务恢复与定时计划视图：管理断点续跑、克隆、仅重跑失败项、一键清理已结束任务以及定时调度（含立即试跑）。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { Activity, CalendarClock, Copy, Pause, Pencil, Play, Plus, RotateCcw, Search, Square, Trash2, X } from 'lucide-vue-next'
+import { Activity, CalendarClock, ChevronDown, ChevronUp, Copy, Download, History, Pause, Pencil, Play, Plus, RotateCcw, Search, Square, Trash2, X } from 'lucide-vue-next'
 import {
   api,
   canResumeTask,
@@ -70,19 +70,20 @@ function defaultLocalRunAt(offsetMinutes = 30): string {
 }
 
 const DEFAULT_SCHED_NAMES: Record<
-  'login_check' | 'restriction_check' | 'proxy_check' | 'sync_groups',
+  'login_check' | 'restriction_check' | 'proxy_check' | 'sync_groups' | 'bot_sync',
   string
 > = {
   login_check: '每日全号登录体检',
   restriction_check: '每日全号双向体检',
   proxy_check: '每日代理池巡检自愈',
   sync_groups: '每日全号同步群缓存',
+  bot_sync: '每日多 Bot 矩阵健康巡检',
 }
 
 // Create scheduled health-check modal
 const showNewSched = ref(false)
 const newSchedName = ref(DEFAULT_SCHED_NAMES.login_check)
-const newSchedJobType = ref<'login_check' | 'restriction_check' | 'proxy_check' | 'sync_groups'>('login_check')
+const newSchedJobType = ref<'login_check' | 'restriction_check' | 'proxy_check' | 'sync_groups' | 'bot_sync'>('login_check')
 const newSchedKind = ref<'daily' | 'once'>('daily')
 const newSchedDailyTime = ref('08:30')
 const newSchedRunAt = ref('')
@@ -91,6 +92,8 @@ const newSchedWeekdays = ref<number[]>([])
 const newSchedConcurrency = ref(3)
 const newSchedTags = ref<Set<string>>(new Set())
 const newSchedProxyAutoReplace = ref(true)
+const newSchedBotSyncAlert = ref(true)
+const newSchedBotSyncPrune = ref(false)
 const savingSched = ref(false)
 
 watch(newSchedJobType, (nextType, prevType) => {
@@ -118,6 +121,29 @@ const editSchedTags = ref<Set<string>>(new Set())
 const editSchedActiveStart = ref('')
 const editSchedActiveEnd = ref('')
 const editSchedEnabled = ref(true)
+const editSchedFuSilentHours = ref(48)
+const editSchedFuMaxFollowups = ref(1)
+const editSchedFuMaxLeads = ref(80)
+const editSchedFuTagFilter = ref('')
+const editSchedFuText = ref('')
+const editSchedFuStepTexts = ref<string[]>(['', '', '', ''])
+const editSchedStandbyTag = ref('')
+// Bot 定时广播专属在线编辑器状态
+const editSchedBotScope = ref<'all' | 'private' | 'groups'>('all')
+const editSchedBotCampaign = ref('')
+const editSchedBotTag = ref('')
+const editSchedBotParseMode = ref<'html' | 'markdown' | 'plain'>('html')
+const editSchedBotPhotoUrl = ref('')
+const editSchedBotText = ref('')
+const editSchedBotProtect = ref(false)
+const editSchedBotPin = ref(false)
+const editSchedBotDedup = ref(false)
+const editSchedBotAutoDelMins = ref(0)
+const editSchedBotDelayMs = ref(80)
+const editSchedBotMaxTargets = ref(200)
+const editSchedBotKeyboardMode = ref<'none' | 'persistent' | 'remove'>('none')
+const editSchedBotSyncAlert = ref(true)
+const editSchedBotSyncPrune = ref(false)
 const savingEditSched = ref(false)
 const scheduleMutating = computed(
   () =>
@@ -155,6 +181,38 @@ function openEditSchedule(job: ScheduledJob) {
   editSchedActiveStart.value = typeof job.payload?.active_start === 'string' ? job.payload.active_start.trim() : ''
   editSchedActiveEnd.value = typeof job.payload?.active_end === 'string' ? job.payload.active_end.trim() : ''
   editSchedEnabled.value = Boolean(job.enabled)
+  editSchedStandbyTag.value = typeof job.payload?.standby_tag === 'string' ? job.payload.standby_tag.trim() : ''
+  if (job.job_type === 'lead_followup') {
+    editSchedFuSilentHours.value = Math.max(1, Number(job.payload?.silent_hours || 48))
+    editSchedFuMaxFollowups.value = Math.max(0, Number(job.payload?.max_followups ?? 1))
+    editSchedFuMaxLeads.value = Math.max(1, Number(job.payload?.max_leads_per_run || 80))
+    editSchedFuTagFilter.value = typeof job.payload?.tag_filter === 'string' ? job.payload.tag_filter : ''
+    editSchedFuText.value = typeof job.payload?.content?.text === 'string' ? job.payload.content.text : ''
+    const rawSteps = Array.isArray(job.payload?.followup_step_texts) ? job.payload.followup_step_texts : []
+    editSchedFuStepTexts.value = [0, 1, 2, 3].map((i) => (typeof rawSteps[i] === 'string' ? rawSteps[i] : ''))
+  }
+  if (job.job_type === 'bot_broadcast') {
+    const sc = String(job.payload?.scope || 'all').toLowerCase()
+    editSchedBotScope.value = sc === 'private' || sc === 'groups' ? sc : 'all'
+    editSchedBotCampaign.value = typeof job.payload?.campaign_filter === 'string' ? job.payload.campaign_filter : ''
+    editSchedBotTag.value = typeof job.payload?.tag_filter === 'string' ? job.payload.tag_filter : ''
+    const pm = String(job.payload?.parse_mode || 'html').toLowerCase()
+    editSchedBotParseMode.value = pm === 'markdown' || pm === 'plain' ? pm : 'html'
+    editSchedBotPhotoUrl.value = typeof job.payload?.photo_url === 'string' ? job.payload.photo_url : ''
+    editSchedBotText.value = typeof job.payload?.text === 'string' ? job.payload.text : ''
+    editSchedBotProtect.value = Boolean(job.payload?.protect_content)
+    editSchedBotPin.value = Boolean(job.payload?.pin_after_send)
+    editSchedBotDedup.value = Boolean(job.payload?.dedup_across_bots)
+    editSchedBotAutoDelMins.value = Math.max(0, Math.min(1440, Number(job.payload?.auto_delete_after_mins || 0)))
+    editSchedBotDelayMs.value = Math.max(50, Math.min(5000, Number(job.payload?.delay_ms || 80)))
+    editSchedBotMaxTargets.value = Math.max(1, Math.min(5000, Number(job.payload?.max_targets_per_bot || 200)))
+    const kbm = String(job.payload?.keyboard_mode || 'none').toLowerCase()
+    editSchedBotKeyboardMode.value = kbm === 'persistent' || kbm === 'remove' ? kbm : 'none'
+  }
+  if (job.job_type === 'bot_sync') {
+    editSchedBotSyncAlert.value = job.payload?.alert_on_error !== false
+    editSchedBotSyncPrune.value = Boolean(job.payload?.prune_blocked_subscribers)
+  }
 }
 
 watch([editSchedKind, editSchedRunAt], () => {
@@ -241,6 +299,60 @@ async function saveEditedSchedule() {
     if (supportsActiveWindow(job.job_type)) {
       nextPayload.active_start = aStart || null
       nextPayload.active_end = aEnd || null
+      nextPayload.standby_tag = editSchedStandbyTag.value.trim().replace(/^#+/, '').trim()
+    }
+    if (job.job_type === 'lead_followup') {
+      const baseText = editSchedFuText.value.trim()
+      if (!baseText && (!job.payload?.content?.kind || job.payload.content.kind === 'text')) {
+        savingEditSched.value = false
+        return toast('请填写沉默追单默认唤醒话术', 'error')
+      }
+      nextPayload.silent_hours = Math.max(1, Math.min(2160, Math.floor(Number(editSchedFuSilentHours.value) || 48)))
+      nextPayload.max_followups = Math.max(0, Math.min(100, Math.floor(Number(editSchedFuMaxFollowups.value) || 0)))
+      nextPayload.max_leads_per_run = Math.max(1, Math.min(1000, Math.floor(Number(editSchedFuMaxLeads.value) || 80)))
+      nextPayload.tag_filter = editSchedFuTagFilter.value.trim().replace(/^#+/, '').trim()
+      nextPayload.content = {
+        ...(job.payload?.content || { kind: 'text', parse_mode: 'plain', link: '' }),
+        text: baseText,
+      }
+      const stepCount = Math.min(4, Math.max(1, nextPayload.max_followups + 1))
+      const steps = editSchedFuStepTexts.value.slice(0, stepCount).map((s) => s.trim())
+      while (steps.length > 0 && !steps[steps.length - 1]) steps.pop()
+      nextPayload.followup_step_texts = steps
+    }
+    if (job.job_type === 'bot_broadcast') {
+      const txt = editSchedBotText.value.trim()
+      const purl = editSchedBotPhotoUrl.value.trim()
+      if (!txt && !purl) {
+        savingEditSched.value = false
+        return toast('请填写定时 Bot 广播文案或配图 URL', 'error')
+      }
+      nextPayload.scope = editSchedBotScope.value
+      nextPayload.campaign_filter = editSchedBotCampaign.value.trim() || null
+      nextPayload.tag_filter = editSchedBotTag.value.trim() || null
+      nextPayload.parse_mode = editSchedBotParseMode.value
+      nextPayload.photo_url = purl || null
+      nextPayload.text = editSchedBotText.value
+      nextPayload.protect_content = editSchedBotProtect.value
+      nextPayload.pin_after_send = editSchedBotPin.value
+      nextPayload.dedup_across_bots = editSchedBotDedup.value
+      nextPayload.auto_delete_after_mins =
+        editSchedBotAutoDelMins.value > 0
+          ? Math.min(1440, Math.floor(Number(editSchedBotAutoDelMins.value)))
+          : null
+      nextPayload.delay_ms = Math.max(50, Math.min(5000, Math.floor(Number(editSchedBotDelayMs.value) || 80)))
+      nextPayload.max_targets_per_bot = Math.max(
+        1,
+        Math.min(5000, Math.floor(Number(editSchedBotMaxTargets.value) || 200)),
+      )
+      nextPayload.keyboard_mode = editSchedBotKeyboardMode.value !== 'none' ? editSchedBotKeyboardMode.value : ''
+      if (editSchedBotKeyboardMode.value !== 'none') {
+        nextPayload.inline_buttons = []
+      }
+    }
+    if (job.job_type === 'bot_sync') {
+      nextPayload.alert_on_error = editSchedBotSyncAlert.value
+      nextPayload.prune_blocked_subscribers = editSchedBotSyncPrune.value
     }
     const nextRunAt = editSchedKind.value === 'once' ? editSchedRunAt.value.replace('T', ' ') : ''
     const saved = await api.saveSchedule({
@@ -275,10 +387,11 @@ const isAccountScoped = computed(
   () => store.role !== 'admin' && store.allowedTags.length > 0,
 )
 const newSchedTypeOptions = computed(() => {
-  const base: { value: 'login_check' | 'restriction_check' | 'proxy_check' | 'sync_groups'; label: string }[] = [
+  const base: { value: 'login_check' | 'restriction_check' | 'proxy_check' | 'sync_groups' | 'bot_sync'; label: string }[] = [
     { value: 'login_check', label: '全号登录检测' },
     { value: 'restriction_check', label: '全号 @SpamBot 双向检测' },
     { value: 'sync_groups', label: '全号同步已加群缓存' },
+    { value: 'bot_sync', label: '多 Bot 矩阵在线体检 + Webhook 告警' },
   ]
   if (!isAccountScoped.value) {
     base.push({ value: 'proxy_check', label: '代理池巡检 + 自动切坏代理' })
@@ -303,6 +416,32 @@ const editSchedTagOptions = computed(() => {
   }
   return merged.map((tg) => ({ tag: tg, orphan: !knownSet.has(tg) }))
 })
+
+function exportVisibleSchedulesJson() {
+  const list = filteredSchedules.value
+  if (list.length === 0) return toast('当前没有可导出的定时计划', 'info')
+  const payload = list.map((j) => ({
+    name: j.name,
+    job_type: j.job_type,
+    schedule_kind: j.schedule_kind,
+    run_at: j.run_at,
+    daily_time: j.daily_time,
+    enabled: j.enabled,
+    payload: j.payload,
+  }))
+  const blob = new Blob([JSON.stringify(payload, null, 2) + '\n'], {
+    type: 'application/json;charset=utf-8',
+  })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `tg-hub-schedules-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}.json`
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+  toast(`已导出 ${payload.length} 条定时计划配置 JSON`, 'success')
+}
 
 function openNewSchedModal() {
   if (scheduleMutating.value) return
@@ -545,6 +684,8 @@ function resetTaskFilters() {
 
 function jobTypeLabel(t: ScheduledJob['job_type']) {
   if (t === 'broadcast') return '定时群发'
+  if (t === 'bot_broadcast') return 'Bot 定时广播'
+  if (t === 'bot_sync') return 'Bot 矩阵巡检'
   if (t === 'login_check') return '登录体检'
   if (t === 'warmup') return '自动养号'
   if (t === 'join_groups') return '定时加群'
@@ -570,6 +711,32 @@ const filteredSchedules = computed(() => {
     )
   })
 })
+
+const expandedScheduleHistoryId = ref<string | null>(null)
+const tasksByScheduleId = computed(() => {
+  const map = new Map<string, TaskRecord[]>()
+  for (const t of store.tasks) {
+    const sid = typeof t.config?._scheduled_job_id === 'string' ? t.config._scheduled_job_id : ''
+    if (!sid) continue
+    const arr = map.get(sid)
+    if (arr) arr.push(t)
+    else map.set(sid, [t])
+  }
+  for (const arr of map.values()) {
+    arr.sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''))
+  }
+  return map
+})
+
+function toggleScheduleHistory(schedId: string) {
+  expandedScheduleHistoryId.value = expandedScheduleHistoryId.value === schedId ? null : schedId
+}
+
+function scheduleDripStepCount(j: ScheduledJob): number {
+  const steps = j.payload?.followup_step_texts
+  if (!Array.isArray(steps)) return 0
+  return steps.filter((s: unknown) => typeof s === 'string' && s.trim().length > 0).length
+}
 
 const enabledVisibleSchedules = computed(() => filteredSchedules.value.filter((j) => j.enabled))
 const pausedVisibleSchedules = computed(() => filteredSchedules.value.filter((j) => !j.enabled))
@@ -730,14 +897,23 @@ async function createHealthSchedule() {
             jitter_minutes: jitter,
             weekdays,
           }
-        : {
-            account_ids: [],
-            account_tags: Array.from(newSchedTags.value),
-            interval: 3,
-            concurrency: newSchedConcurrency.value,
-            jitter_minutes: jitter,
-            weekdays,
-          }
+        : newSchedJobType.value === 'bot_sync'
+          ? {
+              bot_ids: [],
+              bot_tags: Array.from(newSchedTags.value),
+              alert_on_error: newSchedBotSyncAlert.value,
+              prune_blocked_subscribers: newSchedBotSyncPrune.value,
+              jitter_minutes: jitter,
+              weekdays,
+            }
+          : {
+              account_ids: [],
+              account_tags: Array.from(newSchedTags.value),
+              interval: 3,
+              concurrency: newSchedConcurrency.value,
+              jitter_minutes: jitter,
+              weekdays,
+            }
     await api.saveSchedule({
       name: newSchedName.value.trim(),
       job_type: newSchedJobType.value,
@@ -1069,6 +1245,15 @@ onBeforeUnmount(() => {
             <Play class="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
             全部启用 ({{ pausedVisibleSchedules.length }})
           </button>
+          <button
+            v-if="filteredSchedules.length > 0"
+            class="btn btn-xs"
+            title="将当前可见的定时计划配置导出为 JSON 备份"
+            @click="exportVisibleSchedulesJson"
+          >
+            <Download class="h-3 w-3" />
+            导出 JSON
+          </button>
           <button class="btn btn-primary btn-xs" :disabled="scheduleMutating" @click="openNewSchedModal">
             <Plus class="h-3.5 w-3.5" />
             新建定时体检
@@ -1128,6 +1313,8 @@ onBeforeUnmount(() => {
             :options="[
               { value: 'all', label: '全部计划类型' },
               { value: 'broadcast', label: '定时群发' },
+              { value: 'bot_broadcast', label: 'Bot 定时广播' },
+              { value: 'bot_sync', label: 'Bot 矩阵巡检' },
               { value: 'warmup', label: '自动养号' },
               { value: 'join_groups', label: '定时加群' },
               { value: 'lead_followup', label: 'CRM 沉默追单' },
@@ -1230,7 +1417,8 @@ onBeforeUnmount(() => {
                 </button>
               </td>
             </tr>
-            <tr v-for="j in filteredSchedules" :key="j.id">
+            <template v-for="j in filteredSchedules" :key="j.id">
+            <tr>
               <td v-if="store.role !== 'support'">
                 <input
                   type="checkbox"
@@ -1239,7 +1427,18 @@ onBeforeUnmount(() => {
                 />
               </td>
               <td class="font-medium text-[var(--ink)]">{{ j.name }}</td>
-              <td><span class="badge badge-blue">{{ jobTypeLabel(j.job_type) }}</span></td>
+              <td>
+                <div class="flex flex-wrap items-center gap-1">
+                  <span class="badge badge-blue">{{ jobTypeLabel(j.job_type) }}</span>
+                  <span
+                    v-if="j.job_type === 'lead_followup' && scheduleDripStepCount(j) > 0"
+                    class="badge badge-amber tabular-nums"
+                    title="已启用多步递进追单话术（Drip 序列）"
+                  >
+                    递进 ×{{ scheduleDripStepCount(j) }}
+                  </span>
+                </div>
+              </td>
               <td class="mono text-xs text-[var(--ink-secondary)]">
                 <div>{{ formatScheduleCycle(j) }}</div>
                 <div
@@ -1273,9 +1472,22 @@ onBeforeUnmount(() => {
                 </span>
               </td>
               <td class="text-xs text-[var(--muted)]">
-                <span v-if="j.last_run_at">{{ j.last_run_at }} · {{ j.last_status }}</span>
-                <span v-else-if="j.last_status">{{ j.last_status }}</span>
-                <span v-else>等待首次触发</span>
+                <div>
+                  <span v-if="j.last_run_at">{{ j.last_run_at }} · {{ j.last_status }}</span>
+                  <span v-else-if="j.last_status">{{ j.last_status }}</span>
+                  <span v-else>等待首次触发</span>
+                </div>
+                <button
+                  v-if="(tasksByScheduleId.get(j.id)?.length || 0) > 0"
+                  type="button"
+                  class="mt-1 inline-flex items-center gap-1 rounded bg-[var(--surface-alt)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)]"
+                  @click="toggleScheduleHistory(j.id)"
+                >
+                  <History class="h-3 w-3" />
+                  <span class="tabular-nums">执行历史 ({{ tasksByScheduleId.get(j.id)?.length }})</span>
+                  <ChevronUp v-if="expandedScheduleHistoryId === j.id" class="h-3 w-3" />
+                  <ChevronDown v-else class="h-3 w-3" />
+                </button>
               </td>
               <td class="text-right">
                 <div v-if="store.role !== 'support'" class="inline-flex gap-1.5">
@@ -1303,6 +1515,45 @@ onBeforeUnmount(() => {
                 </div>
               </td>
             </tr>
+            <tr
+              v-if="expandedScheduleHistoryId === j.id && (tasksByScheduleId.get(j.id)?.length || 0) > 0"
+              class="!bg-[var(--surface-alt)]/75"
+            >
+              <td :colspan="store.role !== 'support' ? 7 : 6" class="!px-6 !py-2.5">
+                <div class="space-y-1.5">
+                  <div class="flex items-center justify-between text-[11px] font-medium text-[var(--ink-secondary)]">
+                    <span>最近派生的定时执行任务（最多展示最近 8 次）</span>
+                    <span class="tabular-nums text-[var(--muted)]">共 {{ tasksByScheduleId.get(j.id)?.length }} 次记录</span>
+                  </div>
+                  <div class="divide-y divide-[var(--line-subtle)] rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface)]">
+                    <div
+                      v-for="rt in (tasksByScheduleId.get(j.id) || []).slice(0, 8)"
+                      :key="rt.id"
+                      class="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 text-xs"
+                    >
+                      <div class="flex min-w-0 flex-wrap items-center gap-2">
+                        <span class="mono text-[11px] text-[var(--muted)] tabular-nums">{{ rt.created_at }}</span>
+                        <span class="badge" :class="statusBadgeClass(rt.status)">{{ rt.status }}</span>
+                        <span class="truncate text-[var(--ink)]">{{ rt.name }}</span>
+                      </div>
+                      <div class="flex shrink-0 items-center gap-2.5 text-[11px] tabular-nums">
+                        <span class="text-emerald-600 dark:text-emerald-400">成功 {{ rt.succeeded }}</span>
+                        <span v-if="rt.failed > 0" class="text-rose-600 dark:text-rose-400">失败 {{ rt.failed }}</span>
+                        <span v-if="rt.skipped > 0" class="text-[var(--muted)]">跳过 {{ rt.skipped }}</span>
+                        <button
+                          type="button"
+                          class="btn btn-xs"
+                          @click="store.detailTaskId = rt.id"
+                        >
+                          查看明细
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </td>
+            </tr>
+            </template>
           </tbody>
         </table>
       </div>
@@ -1677,7 +1928,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div v-if="newSchedKind === 'daily'" class="space-y-2.5">
-          <div :class="newSchedJobType !== 'proxy_check' ? 'grid grid-cols-3 gap-2.5' : 'grid grid-cols-2 gap-3'">
+          <div :class="newSchedJobType !== 'proxy_check' && newSchedJobType !== 'bot_sync' ? 'grid grid-cols-3 gap-2.5' : 'grid grid-cols-2 gap-3'">
             <div>
               <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">每日时刻</label>
               <input v-model="newSchedDailyTime" type="time" class="input tabular-nums" />
@@ -1686,7 +1937,7 @@ onBeforeUnmount(() => {
               <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">抖动(±分)</label>
               <input v-model.number="newSchedJitter" type="number" min="0" max="180" class="input tabular-nums" />
             </div>
-            <div v-if="newSchedJobType !== 'proxy_check'">
+            <div v-if="newSchedJobType !== 'proxy_check' && newSchedJobType !== 'bot_sync'">
               <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">并发数</label>
               <AppSelect
                 v-model="newSchedConcurrency"
@@ -1714,12 +1965,12 @@ onBeforeUnmount(() => {
             </button>
           </div>
         </div>
-        <div v-else :class="newSchedJobType !== 'proxy_check' ? 'grid grid-cols-3 gap-2.5' : ''">
-          <div :class="newSchedJobType !== 'proxy_check' ? 'col-span-2' : ''">
+        <div v-else :class="newSchedJobType !== 'proxy_check' && newSchedJobType !== 'bot_sync' ? 'grid grid-cols-3 gap-2.5' : ''">
+          <div :class="newSchedJobType !== 'proxy_check' && newSchedJobType !== 'bot_sync' ? 'col-span-2' : ''">
             <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">单次执行时间</label>
             <input v-model="newSchedRunAt" type="datetime-local" class="input tabular-nums" />
           </div>
-          <div v-if="newSchedJobType !== 'proxy_check'">
+          <div v-if="newSchedJobType !== 'proxy_check' && newSchedJobType !== 'bot_sync'">
             <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">并发数</label>
             <AppSelect
               v-model="newSchedConcurrency"
@@ -1739,9 +1990,27 @@ onBeforeUnmount(() => {
             发现失效代理节点时，自动将受影响账号无缝切换至池内最轻负载健康代理
           </label>
         </div>
-        <div v-else-if="availableSchedTags.length > 0" class="space-y-1">
+        <div v-if="newSchedJobType === 'bot_sync'" class="space-y-2 rounded-[6px] bg-[var(--surface-alt)] px-3 py-2.5 text-xs">
+          <label class="flex cursor-pointer items-center gap-2 text-[var(--ink-secondary)]">
+            <input v-model="newSchedBotSyncAlert" type="checkbox" class="rounded" />
+            发现 Token 失效、Webhook 报错或堆积 >20 条时，立即推送告警与 <code class="mono">bot_health_alert</code> Webhook
+          </label>
+          <label class="flex cursor-pointer items-center gap-2 text-[var(--ink-secondary)]">
+            <input v-model="newSchedBotSyncPrune" type="checkbox" class="rounded" />
+            巡检时顺便清理各 Bot 下已拉黑/移出（403）的失效订阅者记录
+          </label>
+        </div>
+        <div v-if="newSchedJobType !== 'proxy_check' && availableSchedTags.length > 0" class="space-y-1">
           <label class="block text-xs font-medium text-[var(--ink-secondary)]">
-            {{ isAccountScoped ? '按授权分组标签动态筛选账号（至少选 1 个）' : '按分组标签动态筛选账号（不选=全部账号）' }}
+            {{
+              newSchedJobType === 'bot_sync'
+                ? isAccountScoped
+                  ? '按授权分组标签动态筛选 Bot（至少选 1 个）'
+                  : '按分组标签动态筛选 Bot（不选=巡检全部托管 Bot）'
+                : isAccountScoped
+                  ? '按授权分组标签动态筛选账号（至少选 1 个）'
+                  : '按分组标签动态筛选账号（不选=全部账号）'
+            }}
           </label>
           <div class="flex flex-wrap gap-1.5">
             <button
@@ -1773,14 +2042,33 @@ onBeforeUnmount(() => {
       aria-modal="true"
       @click.self="!savingEditSched && (editingSched = null)"
     >
-      <div class="modal-panel w-full max-w-md space-y-3.5 p-6">
+      <div class="modal-panel max-h-[90dvh] w-full max-w-lg space-y-3.5 overflow-y-auto p-6">
         <div class="flex items-center justify-between gap-2">
           <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">编辑定时计划</h3>
           <span class="badge badge-blue">{{ jobTypeLabel(editingSched.job_type) }}</span>
         </div>
         <p class="text-xs text-[var(--muted)]">
-          保留原业务参数（如目标群组、话术文案与链接）及今日已执行记录，可随时微调名称、触发时间、抖动与动态标签。
+          保留今日已执行记录，支持在线调整名称、触发排期、抖动、活跃窗口、动态标签及 CRM 追单话术序列。
         </p>
+        <!-- 定时群发内容只读速览卡 -->
+        <div
+          v-if="editingSched.job_type === 'broadcast'"
+          class="rounded-[7px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2 text-xs space-y-1"
+        >
+          <div class="flex flex-wrap items-center gap-1.5 font-medium text-[var(--ink)]">
+            <span>目标数：{{ Array.isArray(editingSched.payload?.targets) ? editingSched.payload.targets.length : 0 }} 群</span>
+            <span>·</span>
+            <span>模式：{{ editingSched.payload?.content?.kind || 'text' }}</span>
+            <span v-if="editingSched.payload?.content?.send_as_album" class="badge badge-blue !py-0 !text-[10px]">相册组</span>
+            <span v-if="editingSched.payload?.content?.spoiler" class="badge badge-amber !py-0 !text-[10px]">剧透遮罩</span>
+            <span v-if="editingSched.payload?.auto_delete_after_secs > 0" class="badge badge-amber !py-0 !text-[10px]">
+              自毁 {{ editingSched.payload.auto_delete_after_secs }}s
+            </span>
+          </div>
+          <p v-if="editingSched.payload?.content?.text" class="line-clamp-2 text-[11.5px] text-[var(--muted)]">
+            {{ editingSched.payload.content.text }}
+          </p>
+        </div>
         <div>
           <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">计划名称</label>
           <input v-model="editSchedName" class="input" />
@@ -1859,6 +2147,170 @@ onBeforeUnmount(() => {
               #{{ item.tag }}<span v-if="item.orphan" class="ml-0.5 opacity-75">(无账号)</span>
             </button>
           </div>
+        </div>
+        <div
+          v-if="supportsActiveWindow(editingSched.job_type) && availableSchedTags.length > 0"
+          class="flex items-center justify-between gap-2 text-xs"
+        >
+          <span class="font-medium text-[var(--ink-secondary)]">掉号热备替补标签池</span>
+          <AppSelect
+            v-model="editSchedStandbyTag"
+            :options="[
+              { value: '', label: '不启用热备接管' },
+              ...availableSchedTags.map((tg) => ({ value: tg, label: `#${tg}` })),
+            ]"
+            size="xs"
+            fit
+            align="right"
+            :menu-min-width="160"
+          />
+        </div>
+        <!-- CRM 沉默追单专属在线内容与多步 Drip 话术编辑器 -->
+        <div
+          v-if="editingSched.job_type === 'lead_followup'"
+          class="space-y-2.5 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/65 p-3 text-xs"
+        >
+          <div class="font-semibold text-[var(--ink)]">CRM 沉默追单筛选与多步递进话术（Drip）</div>
+          <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            <div>
+              <label class="mb-0.5 block text-[11px] text-[var(--muted)]">沉默小时</label>
+              <input v-model.number="editSchedFuSilentHours" type="number" min="1" max="2160" class="input !h-8 !bg-[var(--surface)] tabular-nums text-xs" />
+            </div>
+            <div>
+              <label class="mb-0.5 block text-[11px] text-[var(--muted)]">允许已追次数</label>
+              <input v-model.number="editSchedFuMaxFollowups" type="number" min="0" max="100" class="input !h-8 !bg-[var(--surface)] tabular-nums text-xs" />
+            </div>
+            <div>
+              <label class="mb-0.5 block text-[11px] text-[var(--muted)]">单次上限人数</label>
+              <input v-model.number="editSchedFuMaxLeads" type="number" min="1" max="1000" class="input !h-8 !bg-[var(--surface)] tabular-nums text-xs" />
+            </div>
+            <div>
+              <label class="mb-0.5 block text-[11px] text-[var(--muted)]">线索标签过滤</label>
+              <input v-model="editSchedFuTagFilter" maxlength="40" class="input !h-8 !bg-[var(--surface)] text-xs" placeholder="留空不限" />
+            </div>
+          </div>
+          <div>
+            <label class="mb-0.5 block text-[11px] text-[var(--muted)]">默认兜底追单话术</label>
+            <textarea v-model="editSchedFuText" rows="2" class="textarea !bg-[var(--surface)] text-xs"></textarea>
+          </div>
+          <div class="space-y-1.5">
+            <div class="text-[11px] font-medium text-[var(--ink-secondary)]">
+              按已追次数递进话术（留空自动回退默认话术）
+            </div>
+            <div v-for="idx in Math.min(4, Math.max(1, Number(editSchedFuMaxFollowups) + 1))" :key="idx">
+              <label class="mb-0.5 block text-[10.5px] text-[var(--muted)]">第 {{ idx }} 次追单话术（已追 {{ idx - 1 }} 次时发送）</label>
+              <textarea
+                v-model="editSchedFuStepTexts[idx - 1]"
+                rows="2"
+                class="textarea !bg-[var(--surface)] text-xs"
+                :placeholder="`留空则回退默认追单话术`"
+              ></textarea>
+            </div>
+          </div>
+        </div>
+        <!-- Bot 定时广播专属在线内容与参数编辑器 -->
+        <div
+          v-if="editingSched.job_type === 'bot_broadcast'"
+          class="space-y-2.5 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/65 p-3 text-xs"
+        >
+          <div class="font-semibold text-[var(--ink)]">Bot 定时广播文案、分群渠道与防护参数</div>
+          <div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
+            <div>
+              <label class="mb-0.5 block text-[11px] text-[var(--muted)]">目标范围</label>
+              <AppSelect
+                v-model="editSchedBotScope"
+                :options="[
+                  { value: 'all', label: '全部活跃' },
+                  { value: 'private', label: '仅私聊' },
+                  { value: 'groups', label: '仅群/频道' },
+                ]"
+                size="sm"
+              />
+            </div>
+            <div>
+              <label class="mb-0.5 block text-[11px] text-[var(--muted)]">深链渠道筛选</label>
+              <input v-model="editSchedBotCampaign" maxlength="64" class="input mono !h-8 !bg-[var(--surface)] text-xs" placeholder="留空全推 / __direct__" />
+            </div>
+            <div>
+              <label class="mb-0.5 block text-[11px] text-[var(--muted)]">标签分群筛选</label>
+              <input v-model="editSchedBotTag" maxlength="24" class="input !h-8 !bg-[var(--surface)] text-xs" placeholder="如 Stars付费 / VIP询盘" />
+            </div>
+            <div>
+              <label class="mb-0.5 block text-[11px] text-[var(--muted)]">间隔(ms)</label>
+              <input v-model.number="editSchedBotDelayMs" type="number" min="50" max="5000" class="input !h-8 !bg-[var(--surface)] tabular-nums text-xs" />
+            </div>
+            <div>
+              <label class="mb-0.5 block text-[11px] text-[var(--muted)]">发后自毁(分钟)</label>
+              <input v-model.number="editSchedBotAutoDelMins" type="number" min="0" max="1440" class="input !h-8 !bg-[var(--surface)] tabular-nums text-xs" placeholder="0=不自毁" />
+            </div>
+            <div>
+              <label class="mb-0.5 block text-[11px] text-[var(--muted)]">单 Bot 目标上限</label>
+              <input v-model.number="editSchedBotMaxTargets" type="number" min="1" max="5000" class="input !h-8 !bg-[var(--surface)] tabular-nums text-xs" />
+            </div>
+            <div class="col-span-2">
+              <label class="mb-0.5 block text-[11px] text-[var(--muted)]">底部常驻键盘控制（与内联按钮互斥）</label>
+              <AppSelect
+                v-model="editSchedBotKeyboardMode"
+                :options="[
+                  { value: 'none', label: '不变更键盘（保留内联 CTA 按钮）' },
+                  { value: 'persistent', label: '附带各 Bot 常驻菜单键盘（跳过频道）' },
+                  { value: 'remove', label: '移除用户旧底部键盘（跳过频道）' },
+                ]"
+                size="sm"
+              />
+            </div>
+          </div>
+          <div class="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            <div class="sm:col-span-2">
+              <label class="mb-0.5 block text-[11px] text-[var(--muted)]">可选配图 URL</label>
+              <input v-model="editSchedBotPhotoUrl" class="input mono !h-8 !bg-[var(--surface)] text-xs" placeholder="https://..." />
+            </div>
+            <div>
+              <label class="mb-0.5 block text-[11px] text-[var(--muted)]">排版格式</label>
+              <AppSelect
+                v-model="editSchedBotParseMode"
+                :options="[
+                  { value: 'html', label: 'HTML' },
+                  { value: 'markdown', label: 'Markdown' },
+                  { value: 'plain', label: '纯文本' },
+                ]"
+                size="sm"
+              />
+            </div>
+          </div>
+          <div>
+            <label class="mb-0.5 block text-[11px] text-[var(--muted)]">广播文案（支持 {first_name} / {username} / {bot_name}）</label>
+            <textarea v-model="editSchedBotText" rows="3" class="textarea !bg-[var(--surface)] text-xs"></textarea>
+          </div>
+          <div class="flex flex-wrap items-center gap-4 text-[11.5px] text-[var(--ink-secondary)]">
+            <label class="inline-flex cursor-pointer items-center gap-1.5">
+              <input v-model="editSchedBotProtect" type="checkbox" class="rounded" />
+              <span>禁止转发/保存</span>
+            </label>
+            <label class="inline-flex cursor-pointer items-center gap-1.5">
+              <input v-model="editSchedBotPin" type="checkbox" class="rounded" />
+              <span>群/频道发后自动置顶</span>
+            </label>
+            <label class="inline-flex cursor-pointer items-center gap-1.5">
+              <input v-model="editSchedBotDedup" type="checkbox" class="rounded" />
+              <span>跨 Bot 受众去重（403 自动补发）</span>
+            </label>
+          </div>
+        </div>
+        <!-- Bot 定时健康巡检专属参数编辑器 -->
+        <div
+          v-if="editingSched.job_type === 'bot_sync'"
+          class="space-y-2 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/65 p-3 text-xs"
+        >
+          <div class="font-semibold text-[var(--ink)]">多 Bot 矩阵定时在线体检策略</div>
+          <label class="flex cursor-pointer items-center gap-2 text-[var(--ink-secondary)]">
+            <input v-model="editSchedBotSyncAlert" type="checkbox" class="rounded" />
+            <span>Token 失效或 Webhook 报错/堆积时主动推送告警与 <code class="mono">bot_health_alert</code> 事件</span>
+          </label>
+          <label class="flex cursor-pointer items-center gap-2 text-[var(--ink-secondary)]">
+            <input v-model="editSchedBotSyncPrune" type="checkbox" class="rounded" />
+            <span>巡检时顺便清理各 Bot 下已拉黑/移出的失效订阅者记录</span>
+          </label>
         </div>
         <label class="flex cursor-pointer items-center gap-2 rounded-[6px] bg-[var(--surface-alt)] px-3 py-2 text-xs text-[var(--ink-secondary)]">
           <input v-model="editSchedEnabled" type="checkbox" class="rounded" />

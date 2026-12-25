@@ -63,6 +63,7 @@ import DashboardView from './views/DashboardView.vue'
 // 除首页外的所有业务视图按需懒加载，缩短首屏解析与渲染耗时
 const AccountsView = defineAsyncComponent(() => import('./views/AccountsView.vue'))
 const AutoReplyView = defineAsyncComponent(() => import('./views/AutoReplyView.vue'))
+const BotsView = defineAsyncComponent(() => import('./views/BotsView.vue'))
 const BroadcastView = defineAsyncComponent(() => import('./views/BroadcastView.vue'))
 const ChannelRelayView = defineAsyncComponent(() => import('./views/ChannelRelayView.vue'))
 const DirectView = defineAsyncComponent(() => import('./views/DirectView.vue'))
@@ -128,6 +129,13 @@ const allNavGroups: NavGroup[] = [
         label: '账号管理',
         subtitle: '协议号 / tdata / 扫码登录、标签分组、代理池与批量安全加固',
         icon: Users,
+        roles: ['admin', 'operator'],
+      },
+      {
+        key: 'bots',
+        label: 'Bot 矩阵管理',
+        subtitle: '多 Telegram Bot 托管、命令菜单、Webhook、7×24 自动回复与订阅者广播',
+        icon: Bot,
         roles: ['admin', 'operator'],
       },
       {
@@ -826,6 +834,7 @@ onBeforeUnmount(() => {
           <AccountsView
             v-else-if="activeTab === 'accounts'"
             key="accounts"
+            @navigate="selectTab"
             @open-history="
               (aid: string) => {
                 store.historyAccountId = aid
@@ -833,6 +842,7 @@ onBeforeUnmount(() => {
               }
             "
           />
+          <BotsView v-else-if="activeTab === 'bots'" key="bots" />
           <ProfileView v-else-if="activeTab === 'profile'" key="profile" />
           <WarmupView v-else-if="activeTab === 'warmup'" key="warmup" />
           <HistoryView v-else-if="activeTab === 'history'" key="history" @navigate="selectTab" />
@@ -858,7 +868,7 @@ onBeforeUnmount(() => {
       </main>
     </div>
 
-    <TaskDetailModal />
+    <TaskDetailModal @navigate="selectTab" />
     <ConfirmDialog />
     <CommandPalette
       :open="paletteOpen"

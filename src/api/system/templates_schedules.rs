@@ -351,6 +351,19 @@ pub(crate) fn schedule_allowed_for_principal(
             };
             (ids, tags)
         }
+        "bot_broadcast" => {
+            let Some(bot_ids) = strict_payload_string_array(payload.get("bot_ids"), false) else {
+                return false;
+            };
+            let Some(bot_tags) = strict_payload_string_array(payload.get("bot_tags"), true) else {
+                return false;
+            };
+            if bot_ids.is_empty() && bot_tags.is_empty() {
+                return false;
+            }
+            // bot_tags 全部校验授权标签；若包含显式 bot_ids，需在带 Storage 的外层校验中复核每条 Bot 归属标签
+            return bot_ids.is_empty() && bot_tags.iter().all(|tag| principal.allows_tag(tag));
+        }
         // proxy_check 及任何未知任务类型均禁止标签隔离主体访问
         _ => return false,
     };
@@ -393,6 +406,46 @@ pub(crate) fn schedule_allowed_for_principal(
         true
     };
     ids_ok && tags_ok && standby_ok && graduate_ok
+}
+
+/// 带持久化存储上下文的完整定时计划权限校验：额外支持 `bot_broadcast` 显式 `bot_ids` 的标签隔离归属校验。
+pub(crate) fn schedule_allowed_for_principal_with_storage(
+    storage: &crate::storage::Storage,
+    job_type: &str,
+    payload: &serde_json::Value,
+    principal: &AuthPrincipal,
+    allowed_account_ids: &std::collections::HashSet<String>,
+) -> bool {
+    if !principal.is_account_scoped() {
+        return true;
+    }
+    if !matches!(job_type, "bot_broadcast" | "bot_sync") {
+        return schedule_allowed_for_principal(job_type, payload, principal, allowed_account_ids);
+    }
+    let Some(bot_ids) = strict_payload_string_array(payload.get("bot_ids"), false) else {
+        return false;
+    };
+    let Some(bot_tags) = strict_payload_string_array(payload.get("bot_tags"), true) else {
+        return false;
+    };
+    if bot_ids.is_empty() && bot_tags.is_empty() {
+        return false;
+    }
+    if !bot_tags.iter().all(|tag| principal.allows_tag(tag)) {
+        return false;
+    }
+    if bot_ids.is_empty() {
+        return true;
+    }
+    let Ok(all_bots) = storage.list_managed_bots() else {
+        return false;
+    };
+    let allowed_bot_ids: std::collections::HashSet<&str> = all_bots
+        .iter()
+        .filter(|b| crate::api::bots::principal_allows_bot(principal, b))
+        .map(|b| b.id.as_str())
+        .collect();
+    bot_ids.iter().all(|id| allowed_bot_ids.contains(id.as_str()))
 }
 
 pub async fn list_presets(
@@ -910,7 +963,15 @@ pub async fn list_schedules(
         .filter(|j| {
             allowed_ids
                 .as_ref()
-                .map(|allow| schedule_allowed_for_principal(&j.job_type, &j.payload, &principal, allow))
+                .map(|allow| {
+                    schedule_allowed_for_principal_with_storage(
+                        &state.storage,
+                        &j.job_type,
+                        &j.payload,
+                        &principal,
+                        allow,
+                    )
+                })
                 .unwrap_or(true)
         })
         .map(|j| attach_next_run(j, now_dt))
@@ -1247,6 +1308,11 @@ pub(crate) fn validate_schedule_payload(
             if pl.daily_limit_per_account > 5000 {
                 return Err(AppError::bad_request("追单单号日上限不能超过 5000 条"));
             }
+            if pl.content.kind == "poll" {
+                return Err(AppError::bad_request(
+                    "沉默线索私信追单暂不支持原生投票，请选择文字/配图/附件/转发模式",
+                ));
+            }
             crate::telegram::parser::validate_broadcast_content(&pl.content, true)?;
             crate::config::validate_content_upload_paths(uploads_dir, &pl.content)?;
             let max_alt_units = if pl.content.kind == "photo" || pl.content.kind == "document" {
@@ -1258,6 +1324,17 @@ pub(crate) fn validate_schedule_payload(
                 if txt.trim().encode_utf16().count() > max_alt_units {
                     return Err(AppError::bad_request(format!(
                         "定时追单第 {} 条候选变体文案超过 {max_alt_units} 字符单位上限",
+                        idx + 1
+                    )));
+                }
+            }
+            if pl.followup_step_texts.len() > 10 {
+                return Err(AppError::bad_request("多步递进追单话术最多配置 10 个阶段"));
+            }
+            for (idx, txt) in pl.followup_step_texts.iter().enumerate() {
+                if txt.trim().encode_utf16().count() > max_alt_units {
+                    return Err(AppError::bad_request(format!(
+                        "第 {} 次追单话术超过 {max_alt_units} 字符单位上限",
                         idx + 1
                     )));
                 }
@@ -1289,6 +1366,76 @@ pub(crate) fn validate_schedule_payload(
                 if !parse_hhmm(a) || !parse_hhmm(b) {
                     return Err(AppError::bad_request("定时追单活跃时段格式无效，需为 HH:MM"));
                 }
+            }
+        }
+        "bot_broadcast" => {
+            let pl: crate::scheduler::BotBroadcastSchedulePayload =
+                serde_json::from_value(payload.clone())
+                    .map_err(|e| AppError::bad_request(format!("定时 Bot 广播配置无效: {e}")))?;
+            if pl.bot_ids.len() > 50 {
+                return Err(AppError::bad_request("定时 Bot 广播最多指定 50 个 Bot"));
+            }
+            if pl.bot_tags.len() > 20 {
+                return Err(AppError::bad_request("定时 Bot 广播最多指定 20 个分组标签"));
+            }
+            let has_photo = pl
+                .photo_url
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            if pl.text.trim().is_empty() && !has_photo {
+                return Err(AppError::bad_request("定时 Bot 广播请填写消息文案或配图 URL"));
+            }
+            if has_photo {
+                let purl = pl.photo_url.as_deref().unwrap_or("").trim();
+                let lower = purl.to_ascii_lowercase();
+                if !lower.starts_with("https://") && !lower.starts_with("http://") {
+                    return Err(AppError::bad_request("定时 Bot 广播配图地址需为 http(s):// 链接"));
+                }
+            }
+            let clean_buttons =
+                crate::telegram::bot_ops::validate_inline_buttons(&pl.inline_buttons)?;
+            let _ = crate::telegram::bot_ops::validate_bot_keyboard_mode_for_batch(
+                &pl.keyboard_mode,
+                &clean_buttons,
+            )?;
+            if let Some(d) = pl.delay_ms {
+                if !(50..=5000).contains(&d) {
+                    return Err(AppError::bad_request("定时 Bot 广播发送间隔需在 50–5000 毫秒之间"));
+                }
+            }
+            if let Some(cap) = pl.max_targets_per_bot {
+                if !(1..=crate::storage::Storage::MAX_BOT_SUBSCRIBERS_PER_BOT).contains(&cap) {
+                    return Err(AppError::bad_request(
+                        "定时 Bot 广播单 Bot 目标上限需在 1–5000 之间",
+                    ));
+                }
+            }
+            if let Some(mins) = pl.auto_delete_after_mins {
+                if mins > 1440 {
+                    return Err(AppError::bad_request("定时 Bot 广播发后自毁时间不能超过 1440 分钟（24 小时）"));
+                }
+            }
+            if let Some(ref cf) = pl.campaign_filter {
+                if cf.trim().chars().count() > 64 {
+                    return Err(AppError::bad_request("定时 Bot 广播深链渠道筛选参数不能超过 64 字符"));
+                }
+            }
+            if let Some(ref tf) = pl.tag_filter {
+                if tf.trim().chars().count() > 32 {
+                    return Err(AppError::bad_request("定时 Bot 广播订阅者标签筛选参数不能超过 32 字符"));
+                }
+            }
+        }
+        "bot_sync" => {
+            let pl: crate::scheduler::BotSyncSchedulePayload =
+                serde_json::from_value(payload.clone())
+                    .map_err(|e| AppError::bad_request(format!("定时 Bot 巡检配置无效: {e}")))?;
+            if pl.bot_ids.len() > 50 {
+                return Err(AppError::bad_request("定时 Bot 巡检最多指定 50 个 Bot"));
+            }
+            if pl.bot_tags.len() > 20 {
+                return Err(AppError::bad_request("定时 Bot 巡检最多指定 20 个分组标签"));
             }
         }
         _ => return Err(AppError::bad_request("不支持的定时任务类型")),
@@ -1358,9 +1505,15 @@ pub async fn save_schedule(
     validate_schedule_payload(&state.config.uploads_dir(), &req.job_type, &req.payload)?;
     if principal.is_account_scoped() {
         let allowed_ids = allowed_account_ids_for_principal(&state, &principal)?;
-        if !schedule_allowed_for_principal(&req.job_type, &req.payload, &principal, &allowed_ids) {
+        if !schedule_allowed_for_principal_with_storage(
+            &state.storage,
+            &req.job_type,
+            &req.payload,
+            &principal,
+            &allowed_ids,
+        ) {
             return Err(AppError::forbidden(format!(
-                "账号标签隔离模式下仅允许为授权标签 [{}] 下的账号或标签创建定时计划（禁止全局通配与代理池巡检）",
+                "账号标签隔离模式下仅允许为授权标签 [{}] 下的账号/Bot或标签创建定时计划（禁止全局通配与代理池巡检）",
                 principal.allowed_tags.join(" / ")
             )));
         }
@@ -1406,7 +1559,8 @@ pub async fn save_schedule(
     if let Some(ref prev) = existing {
         if principal.is_account_scoped() {
             let allowed_ids = allowed_account_ids_for_principal(&state, &principal)?;
-            if !schedule_allowed_for_principal(
+            if !schedule_allowed_for_principal_with_storage(
+                &state.storage,
                 &prev.job_type,
                 &prev.payload,
                 &principal,
@@ -1523,7 +1677,8 @@ pub async fn batch_toggle_schedules(
                     continue;
                 }
                 if let Some(ref allow) = allowed_ids {
-                    if !schedule_allowed_for_principal(
+                    if !schedule_allowed_for_principal_with_storage(
+                        &storage,
                         &job.job_type,
                         &job.payload,
                         &principal_for_blocking,
@@ -1601,7 +1756,8 @@ pub async fn toggle_schedule(
                 .filter(|a| principal_for_blocking.allows_account(a))
                 .map(|a| a.id)
                 .collect();
-            if !schedule_allowed_for_principal(
+            if !schedule_allowed_for_principal_with_storage(
+                &storage,
                 &existing.job_type,
                 &existing.payload,
                 &principal_for_blocking,
@@ -1646,7 +1802,8 @@ pub async fn delete_schedule(
     if let Some(ref job) = existing {
         if principal.is_account_scoped() {
             let allowed_ids = allowed_account_ids_for_principal(&state, &principal)?;
-            if !schedule_allowed_for_principal(
+            if !schedule_allowed_for_principal_with_storage(
+                &state.storage,
                 &job.job_type,
                 &job.payload,
                 &principal,
@@ -1720,7 +1877,8 @@ pub async fn batch_delete_schedules(
                 continue;
             }
             if let Some(ref allow) = allowed_ids {
-                if !schedule_allowed_for_principal(
+                if !schedule_allowed_for_principal_with_storage(
+                    &storage,
                     &job.job_type,
                     &job.payload,
                     &principal_for_blocking,
@@ -1765,7 +1923,13 @@ pub async fn run_schedule_now(
         .ok_or_else(|| AppError::not_found("定时任务不存在"))?;
     if principal.is_account_scoped() {
         let allowed_ids = allowed_account_ids_for_principal(&state, &principal)?;
-        if !schedule_allowed_for_principal(&job.job_type, &job.payload, &principal, &allowed_ids) {
+        if !schedule_allowed_for_principal_with_storage(
+            &state.storage,
+            &job.job_type,
+            &job.payload,
+            &principal,
+            &allowed_ids,
+        ) {
             return Err(AppError::forbidden("无权手动试跑其他分组的定时计划"));
         }
     }

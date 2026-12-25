@@ -5,6 +5,7 @@
 //! - 非 `/api` 路径由 [`rust_embed`] 托管内置的 Vue 3 单页应用（SPA 回退到 `index.html`）
 
 pub mod accounts;
+pub mod bots;
 pub mod broadcast;
 pub mod direct;
 pub mod groups;
@@ -80,6 +81,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/auth/login", post(login_handler))
         .route("/auth/logout", post(logout_handler))
         .route("/auth/me", get(me_handler))
+        .route(
+            "/webhooks/telegram-bot/{bot_id}",
+            post(bots::receive_telegram_bot_webhook_handler),
+        )
         .with_state(state.clone());
 
     let protected_api = Router::new()
@@ -105,6 +110,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/proxies/prune-failed", post(system::prune_failed_proxies))
         .route("/proxies/batch-note", post(system::batch_update_proxy_note))
         .route("/proxies/batch-delete", post(system::batch_delete_proxies))
+        .route("/proxies/probe-exit-ips", post(system::probe_proxy_exit_ips))
         .route(
             "/proxies/{id}",
             patch(system::update_proxy).delete(system::delete_proxy),
@@ -131,6 +137,7 @@ pub fn build_router(state: AppState) -> Router {
         // AI Knowledge Base / FAQ
         .route("/kb", get(system::list_kb).post(system::save_kb))
         .route("/kb/import", post(system::import_kb))
+        .route("/kb/ai-extract", post(system::ai_extract_kb))
         .route("/kb/batch-toggle", post(system::batch_toggle_kb))
         .route("/kb/batch-delete", post(system::batch_delete_kb))
         .route("/kb/categories/manage", post(system::manage_kb_category))
@@ -147,6 +154,8 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(system::delete_api_key),
         )
         .route("/system/metrics", get(system::system_metrics))
+        .route("/system/diagnostics", get(system::system_diagnostics_handler))
+        .route("/openapi.json", get(system::get_openapi_spec))
         .route(
             "/system/auto-deletes",
             get(system::list_pending_auto_deletes_handler),
@@ -218,6 +227,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/accounts/export", post(accounts::export_accounts))
         .route("/accounts/export-string", post(accounts::export_string_sessions))
         .route("/accounts/batch-security", post(accounts::start_batch_security_harden))
+        .route("/accounts/batch-mute-archive", post(accounts::start_batch_mute_archive))
         .route("/accounts/batch-connection", post(accounts::batch_update_connection))
         .route("/accounts/batch-remark", post(accounts::batch_update_remark))
         .route("/accounts/batch-tags", post(accounts::batch_update_tags))
@@ -243,10 +253,142 @@ pub fn build_router(state: AppState) -> Router {
         .route("/accounts/{id}/tags", patch(accounts::update_tags))
         .route("/accounts/{id}/connection", patch(accounts::update_connection))
         .route("/accounts/{id}/joined-groups", get(accounts::get_joined_groups).post(accounts::refresh_joined_groups))
+        .route("/accounts/{id}/groups/search", get(groups::search_public_groups_handler))
+        .route(
+            "/accounts/{id}/groups/recommendations",
+            get(groups::get_channel_recommendations_handler),
+        )
+        .route("/accounts/{id}/groups/create", post(groups::create_group_handler))
+        .route(
+            "/accounts/{id}/groups/share-folder",
+            post(groups::export_share_folder_handler),
+        )
+        .route(
+            "/accounts/{id}/groups/{group_id}/full-info",
+            get(groups::get_group_full_info_handler),
+        )
+        .route(
+            "/accounts/{id}/groups/{group_id}/stats",
+            get(groups::get_group_stats_handler),
+        )
+        .route(
+            "/accounts/{id}/groups/{group_id}/members",
+            get(groups::list_group_members_handler),
+        )
+        .route(
+            "/accounts/{id}/groups/{group_id}/admin-log",
+            get(groups::list_group_admin_log_handler),
+        )
+        .route(
+            "/accounts/{id}/groups/{group_id}/permissions",
+            post(groups::set_group_permissions_handler),
+        )
+        .route(
+            "/accounts/{id}/groups/{group_id}/toggles",
+            post(groups::toggle_group_security_handler),
+        )
+        .route(
+            "/accounts/{id}/groups/{group_id}/admins",
+            post(groups::edit_group_admin_handler),
+        )
+        .route(
+            "/accounts/{id}/groups/{group_id}/moderate",
+            post(groups::moderate_group_member_handler),
+        )
+        .route(
+            "/accounts/{id}/groups/{group_id}/topics",
+            get(groups::list_forum_topics).post(groups::create_forum_topic_handler),
+        )
+        .route(
+            "/accounts/{id}/groups/{group_id}/topics/{topic_id}",
+            patch(groups::edit_forum_topic_handler),
+        )
+        .route(
+            "/accounts/{id}/groups/{group_id}/info",
+            patch(groups::edit_group_info_handler),
+        )
+        .route(
+            "/accounts/{id}/groups/{group_id}/photo",
+            post(groups::update_group_photo_handler),
+        )
+        .route(
+            "/accounts/{id}/groups/{group_id}/discussion",
+            post(groups::set_channel_discussion_handler),
+        )
+        .route(
+            "/accounts/{id}/groups/{group_id}/invite-link",
+            post(groups::export_group_invite_handler),
+        )
+        .route(
+            "/accounts/{id}/groups/{group_id}/invite-links",
+            get(groups::list_group_invites_handler),
+        )
+        .route(
+            "/accounts/{id}/groups/{group_id}/invite-link/revoke",
+            post(groups::revoke_group_invite_handler),
+        )
+        .route(
+            "/accounts/{id}/groups/{group_id}/join-requests",
+            get(groups::list_join_requests_handler),
+        )
+        .route(
+            "/accounts/{id}/groups/{group_id}/join-requests/one",
+            post(groups::resolve_one_join_request_handler),
+        )
+        .route(
+            "/accounts/{id}/groups/{group_id}/join-requests/resolve",
+            post(groups::resolve_join_requests_handler),
+        )
         .route("/accounts/{id}/mute-archive", post(accounts::start_mute_archive))
         .route("/accounts/{id}/devices", get(accounts::list_devices))
         .route("/accounts/{id}/devices/kick", post(accounts::kick_devices))
+        .route("/accounts/{id}/devices/ttl", post(accounts::set_device_ttl))
+        .route("/accounts/{id}/web-sessions", get(accounts::list_web_sessions))
+        .route(
+            "/accounts/{id}/web-sessions/kick",
+            post(accounts::kick_web_sessions),
+        )
         .route("/accounts/{id}/2fa", get(accounts::get_twofa).post(accounts::update_twofa))
+        .route(
+            "/accounts/{id}/2fa/decline-reset",
+            post(accounts::decline_twofa_reset),
+        )
+        .route(
+            "/accounts/{id}/drafts/clear",
+            post(accounts::clear_account_drafts),
+        )
+        .route(
+            "/accounts/{id}/profile/live",
+            get(accounts::get_account_live_profile_handler)
+                .patch(accounts::patch_account_live_profile_handler),
+        )
+        .route(
+            "/accounts/{id}/profile/avatar",
+            post(accounts::update_account_avatar_handler),
+        )
+        .route(
+            "/accounts/{id}/profile/personal-channel",
+            post(accounts::set_account_personal_channel_handler),
+        )
+        .route(
+            "/accounts/{id}/privacy",
+            get(accounts::get_account_privacy).patch(accounts::patch_account_privacy),
+        )
+        .route("/accounts/{id}/contacts", get(accounts::list_account_contacts_handler))
+        .route(
+            "/accounts/{id}/contacts/add",
+            post(accounts::add_account_contact_handler),
+        )
+        .route(
+            "/accounts/{id}/contacts/delete",
+            post(accounts::delete_account_contact_handler),
+        )
+        .route("/accounts/{id}/blocked", get(accounts::list_blocked_peers))
+        .route(
+            "/accounts/{id}/blocked/unblock",
+            post(accounts::unblock_blocked_peer),
+        )
+        .route("/accounts/{id}/otp", get(history::get_account_otp_handler))
         // Unified cross-account inbox + account dialog & message history
         .route("/inbox", get(history::unified_inbox))
         .route(
@@ -260,6 +402,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/inbox/agents", get(history::list_inbox_agents))
         .route("/inbox/auto-assign", post(history::auto_assign_inbox_dialogs))
         .route("/inbox/handover", post(history::handover_inbox_dialogs))
+        .route("/inbox/batch-action", post(history::batch_inbox_action))
         .route("/inbox/quick-blacklist", post(history::quick_blacklist_inbox_user))
         .route(
             "/inbox/quick-blacklist/{user_id}",
@@ -269,15 +412,59 @@ pub fn build_router(state: AppState) -> Router {
         .route("/inbox/ai-draft", post(history::ai_draft_inbox_reply))
         .route("/inbox/summarize", post(history::summarize_inbox_dialog))
         .route("/accounts/{id}/dialogs", get(history::list_dialogs))
+        .route(
+            "/accounts/{id}/dialogs/folders",
+            get(history::list_dialog_folders_handler).post(history::upsert_dialog_folder_handler),
+        )
+        .route(
+            "/accounts/{id}/dialogs/folders/{filter_id}",
+            delete(history::delete_dialog_folder_handler),
+        )
         .route("/accounts/{id}/dialogs/read", post(history::mark_read))
+        .route(
+            "/accounts/{id}/dialogs/read-all",
+            post(history::mark_all_dialogs_read),
+        )
         .route("/accounts/{id}/dialogs/resolve", post(history::resolve_dialog))
+        .route("/accounts/{id}/dialogs/action", post(history::dialog_action_handler))
         .route("/accounts/{id}/messages", get(history::list_messages))
+        .route(
+            "/accounts/{id}/messages/media-counts",
+            get(history::get_dialog_media_counts_handler),
+        )
+        .route(
+            "/accounts/{id}/messages/search-global",
+            get(history::search_global_messages_handler),
+        )
         .route("/accounts/{id}/messages/send", post(history::send_message))
         .route("/accounts/{id}/messages/send-media", post(history::send_media_message))
+        .route("/accounts/{id}/messages/send-poll", post(history::send_poll_message_handler))
+        .route("/accounts/{id}/messages/vote", post(history::vote_poll_message_handler))
+        .route(
+            "/accounts/{id}/messages/comments",
+            get(history::list_post_comments_handler).post(history::send_post_comment_handler),
+        )
         .route("/accounts/{id}/messages/forward", post(history::forward_message))
         .route("/accounts/{id}/messages/react", post(history::react_message))
         .route("/accounts/{id}/messages/pin", post(history::pin_message))
+        .route(
+            "/accounts/{id}/messages/unpin-all",
+            post(history::unpin_all_messages_handler),
+        )
+        .route(
+            "/accounts/{id}/messages/batch-delete",
+            post(history::batch_delete_messages_handler),
+        )
         .route("/accounts/{id}/messages/export", get(history::export_messages))
+        .route("/accounts/{id}/messages/scheduled", get(history::list_scheduled_messages))
+        .route(
+            "/accounts/{id}/messages/scheduled/{msg_id}",
+            delete(history::delete_scheduled_message_handler),
+        )
+        .route(
+            "/accounts/{id}/messages/scheduled/{msg_id}/send",
+            post(history::send_scheduled_message_now_handler),
+        )
         .route(
             "/accounts/{id}/messages/{msg_id}",
             patch(history::edit_message).delete(history::delete_message),
@@ -287,10 +474,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/profile/avatar", post(profile::upload_avatar))
         .route("/profile/usernames/generate", post(profile::generate_usernames))
         .route("/profile/usernames/check", post(profile::check_usernames))
+        .route("/profile/ai-personas", post(profile::generate_ai_personas_handler))
         .route("/profile/apply", post(profile::apply_profile))
         // Groups (join / sync / leave / directory)
         .route("/groups/directory", get(groups::list_group_directory))
         .route("/groups/directory/batch-tags", post(groups::batch_update_group_tags))
+        .route(
+            "/groups/directory/batch-security",
+            post(groups::batch_group_security_handler),
+        )
         .route("/groups/directory/tags/manage", post(groups::manage_group_tag))
         .route("/groups/directory/{group_id}/meta", axum::routing::put(groups::save_group_meta))
         .route("/groups/parse", post(groups::parse_links))
@@ -307,6 +499,131 @@ pub fn build_router(state: AppState) -> Router {
         .route("/relay/preview", post(growth::preview_relay_pipeline))
         .route("/relay/presets", get(growth::list_relay_presets).post(growth::save_relay_preset))
         .route("/relay/presets/{id}", delete(growth::delete_relay_preset))
+        // Multi-Bot Management Matrix
+        .route("/bots", get(bots::list_bots_handler).post(bots::create_bot_handler))
+        .route("/bots/import", post(bots::batch_import_bots_handler))
+        .route("/bots/sync-all", post(bots::sync_all_bots_handler))
+        .route("/bots/batch-polling", post(bots::batch_toggle_polling_handler))
+        .route("/bots/batch-tags", post(bots::batch_update_bot_tags_handler))
+        .route("/bots/batch-webhook", post(bots::batch_bot_webhook_handler))
+        .route("/bots/batch-delete", post(bots::batch_delete_bots_handler))
+        .route("/bots/events/all", get(bots::list_all_bots_events_handler))
+        .route(
+            "/bots/analytics/matrix",
+            get(bots::get_bot_matrix_analytics_handler),
+        )
+        .route(
+            "/bots/subscribers/search",
+            get(bots::search_matrix_bot_subscribers_handler),
+        )
+        .route(
+            "/bots/matrix-broadcast",
+            post(bots::matrix_broadcast_bots_handler),
+        )
+        .route(
+            "/bots/{id}",
+            patch(bots::update_bot_handler).delete(bots::delete_bot_handler),
+        )
+        .route("/bots/{id}/sync", post(bots::sync_bot_handler))
+        .route(
+            "/bots/{id}/profile",
+            get(bots::get_bot_profile_handler).patch(bots::update_bot_profile_handler),
+        )
+        .route(
+            "/bots/{id}/commands",
+            get(bots::get_bot_commands_handler).put(bots::set_bot_commands_handler),
+        )
+        .route(
+            "/bots/{id}/menu-button",
+            get(bots::get_bot_menu_button_handler).post(bots::set_bot_menu_button_handler),
+        )
+        .route(
+            "/bots/{id}/default-admin-rights",
+            get(bots::get_bot_default_admin_rights_handler)
+                .post(bots::set_bot_default_admin_rights_handler),
+        )
+        .route(
+            "/bots/{id}/webhook",
+            post(bots::set_bot_webhook_handler).delete(bots::delete_bot_webhook_handler),
+        )
+        .route("/bots/{id}/webhook/test", post(bots::test_bot_webhook_handler))
+        .route("/bots/{id}/polling", post(bots::toggle_bot_polling_handler))
+        .route("/bots/{id}/clone-config", post(bots::clone_bot_config_handler))
+        .route("/bots/{id}/test-rule", post(bots::test_bot_rule_handler))
+        .route(
+            "/bots/{id}/events",
+            get(bots::list_bot_events_handler).delete(bots::clear_bot_events_handler),
+        )
+        .route(
+            "/bots/{id}/auto-deletes",
+            get(bots::list_bot_auto_deletes_handler).delete(bots::cancel_bot_auto_deletes_handler),
+        )
+        .route("/bots/{id}/send", post(bots::send_bot_message_handler))
+        .route("/bots/{id}/send-photo", post(bots::send_bot_local_photo_handler))
+        .route(
+            "/bots/{id}/send-document",
+            post(bots::send_bot_document_handler),
+        )
+        .route(
+            "/bots/{id}/send-media-group",
+            post(bots::send_bot_media_group_handler),
+        )
+        .route(
+            "/bots/{id}/send-media-group-upload",
+            post(bots::send_bot_media_group_upload_handler),
+        )
+        .route(
+            "/bots/{id}/relay-message",
+            post(bots::relay_bot_message_handler),
+        )
+        .route("/bots/{id}/send-poll", post(bots::send_bot_poll_handler))
+        .route("/bots/{id}/analytics", get(bots::get_bot_analytics_handler))
+        .route(
+            "/bots/{id}/stars/invoice",
+            post(bots::create_or_send_bot_stars_invoice_handler),
+        )
+        .route(
+            "/bots/{id}/stars/transactions",
+            get(bots::list_bot_star_transactions_handler),
+        )
+        .route(
+            "/bots/{id}/stars/refund",
+            post(bots::refund_bot_star_payment_handler),
+        )
+        .route("/bots/{id}/broadcast", post(bots::broadcast_bot_handler))
+        .route("/bots/{id}/chat-action", post(bots::bot_chat_action_handler))
+        .route("/bots/{id}/chat-photo", post(bots::set_bot_chat_photo_handler))
+        .route("/bots/{id}/message-action", post(bots::bot_message_action_handler))
+        .route(
+            "/bots/{id}/subscribers",
+            get(bots::list_bot_subscribers_handler).post(bots::add_bot_subscriber_handler),
+        )
+        .route(
+            "/bots/{id}/subscribers/sync-crm",
+            post(bots::sync_bot_subscribers_to_crm_handler),
+        )
+        .route(
+            "/bots/{id}/subscribers/import",
+            post(bots::import_bot_subscribers_handler),
+        )
+        .route(
+            "/bots/{id}/subscribers/batch-tags",
+            post(bots::batch_update_bot_subscriber_tags_handler),
+        )
+        .route(
+            "/bots/{id}/subscribers/prune-blocked",
+            post(bots::prune_blocked_bot_subscribers_handler),
+        )
+        .route(
+            "/bots/{id}/groups/audit",
+            post(bots::audit_bot_groups_handler),
+        )
+        .route(
+            "/bots/{id}/subscribers/{chat_id}",
+            patch(bots::update_bot_subscriber_meta_handler)
+                .delete(bots::delete_bot_subscriber_handler),
+        )
+        .route("/bots/{id}/set-alert-bot", post(bots::set_alert_bot_handler))
         .route("/relay/tasks", post(growth::create_relay_task))
         // Direct messages, lead scraping, persistent lead pool, auto-reply & dedup ledger
         .route("/direct/tasks", post(direct::create_task))

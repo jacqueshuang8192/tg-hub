@@ -17,9 +17,14 @@ pub use phone_login::{
     qr_login_password, qr_login_poll, qr_login_start,
 };
 pub use security_groups::{
-    batch_refresh_groups, batch_test_proxy, get_joined_groups, get_twofa, kick_devices,
-    list_devices, refresh_joined_groups, start_batch_security_harden, start_login_check,
-    start_mute_archive, start_restriction_check, start_warmup_task, update_twofa,
+    add_account_contact_handler, batch_refresh_groups, batch_test_proxy, clear_account_drafts,
+    decline_twofa_reset, delete_account_contact_handler, get_account_live_profile_handler,
+    get_account_privacy, get_joined_groups, get_twofa, kick_devices, kick_web_sessions,
+    list_account_contacts_handler, list_blocked_peers, list_devices, list_web_sessions,
+    patch_account_live_profile_handler, patch_account_privacy, refresh_joined_groups,
+    set_account_personal_channel_handler, set_device_ttl, start_batch_mute_archive,
+    start_batch_security_harden, start_login_check, start_mute_archive, start_restriction_check,
+    start_warmup_task, unblock_blocked_peer, update_account_avatar_handler, update_twofa,
 };
 
 use std::path::PathBuf;
@@ -1128,6 +1133,13 @@ pub async fn manage_account_tag(
                         preset.updated_at = now.clone();
                         storage.upsert_relay_preset(&preset)?;
                         updated_relay_presets += 1;
+                    }
+                }
+                for mut rule in storage.list_auto_reply_rules()? {
+                    if let Some(next_tags) = rewrite_tag_list(&rule.account_tags, &from_b, Some(&to_b), 20) {
+                        rule.account_tags = next_tags;
+                        rule.updated_at = now.clone();
+                        storage.upsert_auto_reply_rule(&rule)?;
                     }
                 }
             } else {

@@ -23,8 +23,11 @@ pub(crate) use account_tasks::{
     run_security_harden, security_harden_item_outcome, seed_username_check_state,
 };
 #[cfg(test)]
+pub(crate) use direct_tasks::select_followup_step_text;
+#[cfg(test)]
 pub(crate) use group_tasks::{
-    run_join_groups, run_leave_groups, run_sync_groups, sync_groups_item_outcome,
+    resolve_mute_archive_target_ids, run_join_groups, run_leave_groups, run_sync_groups,
+    sync_groups_item_outcome,
 };
 #[cfg(test)]
 pub(crate) use profile_tasks::{profile_edit_summary_state, run_profile_edit};
@@ -61,20 +64,22 @@ pub(crate) use growth_ops_tasks::{extract_clean_username, parse_invite_group_id}
 pub(crate) use growth_ops_tasks::{
     classify_post_engage_result, classify_post_engage_result_with_cancel,
     classify_spam_appeal_outcome, is_invite_sender_retire_error, is_protected_clean_dialog_user,
-    is_spam_appeal_terminal_reply, lookup_dialog_peer_by_id,
-    resolve_discussion_target, run_clean_dialogs, run_invite_group, run_post_engage,
+    is_spam_appeal_terminal_reply, lookup_dialog_peer_by_id, resolve_discussion_target,
+    resolve_engage_post_links, run_clean_dialogs, run_invite_group, run_post_engage,
     run_spam_appeal,
 };
 pub use relay_tasks::{
-    ChannelRelayTaskConfig, TextReplacementRule, append_rendered_relay_footer,
-    apply_relay_body_pipeline, fit_relay_text_to_telegram_limit, render_relay_footer,
-    should_skip_relay_content,
+    ChannelRelayTaskConfig, TextReplacementRule, apply_relay_body_pipeline, combine_relay_affixes,
+    find_bot_relay_self_loop, fit_relay_text_with_affixes, normalize_bot_relay_targets,
+    render_relay_footer, should_skip_relay_content_ext, validate_relay_replacements,
 };
 #[cfg(test)]
 pub(crate) use relay_tasks::{
-    apply_relay_text_pipeline, compute_backfill_watermark, compute_relay_poll_sleep_secs,
-    format_relay_item_key, group_relay_units, resolve_standby_peer, run_channel_relay,
-    sanitize_relay_document_filename, should_commit_relay_poll, should_skip_empty_relay_unit,
+    append_rendered_relay_footer, apply_relay_text_pipeline, compute_backfill_watermark,
+    compute_relay_dedup_fingerprint, compute_relay_poll_sleep_secs,
+    fit_relay_text_to_telegram_limit, format_relay_item_key, group_relay_units,
+    resolve_standby_peer, run_channel_relay, sanitize_relay_document_filename,
+    should_commit_relay_poll, should_skip_empty_relay_unit, should_skip_relay_content,
 };
 pub use warmup_tasks::{WarmupTaskConfig, prune_warmup_runs_for_accounts};
 #[cfg(test)]
@@ -125,6 +130,24 @@ pub struct SecurityHardenTaskConfig {
     /// 隐藏转发消息的原账号链接（设为无人可见，防恶意点击溯源举报）
     #[serde(default)]
     pub hide_forwards: bool,
+    /// 自动归档并静音陌生人新私聊（`GlobalPrivacySettings.archive_and_mute_new_noncontact_peers`）
+    #[serde(default)]
+    pub archive_stranger_dms: bool,
+    /// 隐藏私聊已读时间戳（`GlobalPrivacySettings.hide_read_marks`）
+    #[serde(default)]
+    pub hide_read_marks: bool,
+    /// 新对话默认消息定时自毁天数（`None` 不修改；`Some(0)` 关闭；`Some(1..=365)` 启用）
+    #[serde(default)]
+    pub default_ttl_days: Option<i32>,
+    /// 账号长期不登录防自动注销周期天数（`None` 不修改；`Some(30..=730)` 如 365/548/730 天）
+    #[serde(default)]
+    pub account_ttl_days: Option<i32>,
+    /// 批量解除敏感频道/媒体内容过滤限制（`account.setContentSettings(sensitive_enabled=true)`）
+    #[serde(default)]
+    pub enable_sensitive_content: bool,
+    /// 批量屏蔽「通讯录好友加入 Telegram」新建对话通知（`account.setContactSignUpNotification(silent=true)`）
+    #[serde(default)]
+    pub disable_contact_signup_notify: bool,
     /// 一键踢出除当前会话外的全部其他在线设备
     #[serde(default)]
     pub kick_other_devices: bool,
@@ -215,12 +238,17 @@ pub struct LeaveGroupsTaskConfig {
     pub interval_max: Option<u64>,
 }
 
-/// 一键静音并归档对话任务配置。
+/// 一键静音并归档对话任务配置（支持单账号与多账号批量静音归档）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MuteArchiveTaskConfig {
+    #[serde(default)]
     pub account_id: String,
     #[serde(default)]
+    pub account_ids: Vec<String>,
+    #[serde(default)]
     pub exclusions: Vec<String>,
+    #[serde(default = "default_concurrency_1")]
+    pub concurrency: usize,
 }
 
 /// 批量群发任务配置。
@@ -336,6 +364,9 @@ pub struct DirectTaskConfig {
     /// 受控二次追单模式（Follow-up）：跳过一次性已发防重锁，但仍严格拦截黑名单以及 CRM 中已回复/已转化/已忽略的客户，成功发送后自动递增 `follow_up_count`
     #[serde(default)]
     pub followup_mode: bool,
+    /// 多步递进追单话术（Drip 序列，按线索当前 `follow_up_count` 匹配对应阶段文案：0→第1次追单，1→第2次追单……留空阶段自动回退主文案）
+    #[serde(default)]
+    pub followup_step_texts: Vec<String>,
     /// 可选 7×24 热备替补标签池：当发送账号发生永久受限/掉线隔离时，自动从该标签下挑选健康未用账号顶替入池
     #[serde(default)]
     pub standby_tag: String,
@@ -401,7 +432,9 @@ pub async fn run_task(
         TaskKind::LeaveGroups => {
             group_tasks::run_leave_groups(&mgr, &mut task, &skip_keys, &cancel).await
         }
-        TaskKind::MuteArchive => group_tasks::run_mute_archive(&mgr, &mut task, &cancel).await,
+        TaskKind::MuteArchive => {
+            group_tasks::run_mute_archive(&mgr, &mut task, &skip_keys, &cancel).await
+        }
         TaskKind::Broadcast => {
             broadcast_tasks::run_broadcast(&mgr, &mut task, &skip_keys, &cancel).await
         }

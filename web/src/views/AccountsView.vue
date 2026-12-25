@@ -8,6 +8,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import {
   Activity,
+  ArrowUpRight,
   CheckCircle2,
   ChevronDown,
   Copy,
@@ -28,6 +29,7 @@ import {
   Trash2,
   Upload,
   Users,
+  VolumeX,
   X,
 } from 'lucide-vue-next'
 import {
@@ -55,14 +57,75 @@ import ProxyPoolModal from '../components/accounts/ProxyPoolModal.vue'
 import { useEscapeKey } from '../composables/useEscapeKey'
 import { askConfirm, store, toast } from '../stores/app'
 
-const emit = defineEmits<{ (e: 'open-history', accountId: string): void }>()
+const emit = defineEmits<{
+  (e: 'open-history', accountId: string): void
+  (e: 'navigate', tab: string): void
+}>()
 
 const showExportMenu = ref(false)
+const showHandoffMenu = ref(false)
+
+// 777000 官方登录验证码直读弹窗
+const otpAccount = ref<AccountRecord | null>(null)
+const otpLoading = ref(false)
+const otpError = ref('')
+const otpData = ref<{
+  latest_code: string | null
+  latest_date: string | null
+  messages: { id: number; date: string; date_ts: number; code: string | null; text: string }[]
+} | null>(null)
+let otpReqSeq = 0
+
+async function openAccountOtp(a: AccountRecord) {
+  otpAccount.value = a
+  await fetchOtpForAccount(a)
+}
+
+async function fetchOtpForAccount(a: AccountRecord) {
+  const seq = ++otpReqSeq
+  otpLoading.value = true
+  otpError.value = ''
+  try {
+    const res = await api.getAccountOtp(a.id, 5)
+    if (seq !== otpReqSeq) return
+    otpData.value = {
+      latest_code: res.latest_code,
+      latest_date: res.latest_date,
+      messages: res.messages || [],
+    }
+  } catch (e: any) {
+    if (seq !== otpReqSeq) return
+    otpError.value = e.message || '读取 777000 官方验证码失败'
+  } finally {
+    if (seq === otpReqSeq) otpLoading.value = false
+  }
+}
+
+function closeAccountOtp() {
+  otpReqSeq++
+  otpLoading.value = false
+  otpAccount.value = null
+  otpData.value = null
+  otpError.value = ''
+}
+
+function handoffSelectedTo(target: 'warmup' | 'profile' | 'join' | 'auto_reply') {
+  const ids = Array.from(selectedIds.value)
+  if (ids.length === 0) return toast('请先勾选至少一个账号', 'info')
+  showHandoffMenu.value = false
+  store.preselectedAccounts = { target, ids }
+  if (target === 'warmup') store.warmupOpenTab = 'warmup'
+  else if (target === 'join') store.joinOpenTab = 'join'
+  else if (target === 'auto_reply') store.autoReplyOpenTab = 'rules'
+  emit('navigate', target)
+}
 
 useEscapeKey(
   () =>
     Boolean(
       showExportMenu.value ||
+        showHandoffMenu.value ||
+        otpAccount.value ||
         exportedStringData.value ||
         showCleanDialogs.value ||
         showSpamAppeal.value ||
@@ -74,6 +137,8 @@ useEscapeKey(
     ),
   () => {
     if (showExportMenu.value) showExportMenu.value = false
+    else if (showHandoffMenu.value) showHandoffMenu.value = false
+    else if (otpAccount.value) closeAccountOtp()
     else if (exportedStringData.value) exportedStringData.value = null
     else if (showCleanDialogs.value && !startingClean.value) showCleanDialogs.value = false
     else if (showSpamAppeal.value && !startingAppeal.value) showSpamAppeal.value = false
@@ -760,6 +825,34 @@ function openPhoneLogin() {
   showPhoneLogin.value = true
 }
 
+const startingBatchMute = ref(false)
+async function startBatchMuteArchive() {
+  if (startingBatchMute.value || deletingAccounts.value) return
+  const ids = Array.from(selectedIds.value)
+  if (ids.length === 0) return toast('请先勾选账号', 'error')
+  const exclusionsCount = store.settings?.archive_exclusions?.length ?? 0
+  const ok = await askConfirm({
+    title: `批量静音归档 ${ids.length} 个账号`,
+    message: `将按全局不归档白名单（当前 ${exclusionsCount} 条）并发为所选 ${ids.length} 个账号自动静音并归档其余群组与频道对话，支持随时停止与断点续跑。确认启动？`,
+    confirmText: `确认启动 (${ids.length}号)`,
+  })
+  if (!ok) return
+  startingBatchMute.value = true
+  try {
+    const conc = Math.max(1, Math.min(3, Number(checkConcurrency.value) || 2))
+    const task = await api.startBatchMuteArchive({
+      account_ids: ids,
+      concurrency: conc,
+    })
+    toast(`已启动批量静音归档任务（${ids.length} 号 · 并发 ${conc}）`, 'success')
+    store.detailTaskId = task.id
+  } catch (e: any) {
+    toast(e.message || '启动批量静音归档失败', 'error')
+  } finally {
+    startingBatchMute.value = false
+  }
+}
+
 async function startLoginCheck() {
   if (startingCheck.value || deletingAccounts.value || batchRefreshingGroups.value) return
   const ids = Array.from(selectedIds.value)
@@ -1153,6 +1246,15 @@ function openJoinedGroups(a: AccountRecord) {
             <Eraser class="h-3 w-3" />
             清理会话
           </button>
+          <button
+            class="btn btn-xs !bg-[var(--surface)]"
+            :disabled="deletingAccounts || startingBatchMute"
+            title="按全局白名单一键为所选多个账号并发执行静音并归档"
+            @click="startBatchMuteArchive"
+          >
+            <VolumeX class="h-3 w-3" />
+            {{ startingBatchMute ? '启动中…' : '批量静音归档' }}
+          </button>
           <span class="mx-0.5 hidden h-4 w-px bg-[var(--line)] sm:inline-block"></span>
           <button class="btn btn-xs !bg-[var(--surface)]" :disabled="deletingAccounts" @click="openBatchProxy">
             <Globe class="h-3 w-3" />
@@ -1176,6 +1278,62 @@ function openJoinedGroups(a: AccountRecord) {
             <ShieldCheck class="h-3 w-3 text-[var(--accent)]" />
             安全加固
           </button>
+          <span class="mx-0.5 hidden h-4 w-px bg-[var(--line)] sm:inline-block"></span>
+          <div class="relative">
+            <button
+              type="button"
+              class="btn btn-xs !bg-[var(--surface)]"
+              :disabled="deletingAccounts"
+              title="直接将当前已勾选的这批账号带入养号、改资料、批量加群或自动回复监听"
+              @click.stop="showHandoffMenu = !showHandoffMenu"
+            >
+              <ArrowUpRight class="h-3 w-3 text-[var(--accent)]" />
+              <span>带入业务</span>
+              <ChevronDown class="h-3 w-3 opacity-65" />
+            </button>
+            <div
+              v-if="showHandoffMenu"
+              class="fixed inset-0 z-20"
+              @click="showHandoffMenu = false"
+            ></div>
+            <div
+              v-if="showHandoffMenu"
+              class="absolute right-0 z-30 mt-1 w-44 overflow-hidden rounded-[8px] border border-[var(--line)] bg-[var(--surface)] p-1 text-xs shadow-lg"
+            >
+              <button
+                type="button"
+                class="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                @click="handoffSelectedTo('warmup')"
+              >
+                <span>带入自动养号</span>
+                <ArrowUpRight class="h-3 w-3 text-[var(--muted)]" />
+              </button>
+              <button
+                type="button"
+                class="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                @click="handoffSelectedTo('profile')"
+              >
+                <span>带入批量改资料</span>
+                <ArrowUpRight class="h-3 w-3 text-[var(--muted)]" />
+              </button>
+              <button
+                type="button"
+                class="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                @click="handoffSelectedTo('join')"
+              >
+                <span>带入批量加群</span>
+                <ArrowUpRight class="h-3 w-3 text-[var(--muted)]" />
+              </button>
+              <button
+                type="button"
+                class="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                @click="handoffSelectedTo('auto_reply')"
+              >
+                <span>带入自动回复</span>
+                <ArrowUpRight class="h-3 w-3 text-[var(--muted)]" />
+              </button>
+            </div>
+          </div>
           <button class="btn btn-danger btn-xs" :disabled="deletingAccounts || batchRefreshingGroups" @click="removeSelected">
             <Trash2 class="h-3 w-3" />
             移除勾选
@@ -1568,6 +1726,15 @@ function openJoinedGroups(a: AccountRecord) {
                       <MessageSquare class="h-3 w-3" />
                       消息
                     </button>
+                    <button
+                      class="btn btn-xs"
+                      :disabled="deletingAccounts"
+                      title="一键直连读取 Telegram 777000 官方最新登录验证码"
+                      @click="openAccountOtp(a)"
+                    >
+                      <KeyRound class="h-3 w-3 text-amber-600 dark:text-amber-400" />
+                      验证码
+                    </button>
                     <button class="btn btn-xs" :disabled="deletingAccounts" @click="openJoinedGroups(a)">
                       <FolderOpen class="h-3 w-3" />
                       群组
@@ -1677,6 +1844,100 @@ function openJoinedGroups(a: AccountRecord) {
             {{ savingRemark ? '保存中…' : '保存' }}
           </button>
         </div>
+      </div>
+    </div>
+
+    <!-- 777000 官方验证码直读弹窗 -->
+    <div v-if="otpAccount" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="closeAccountOtp">
+      <div class="modal-panel w-full max-w-lg space-y-4 p-6">
+        <div class="flex items-start justify-between gap-2">
+          <div>
+            <h3 class="flex items-center gap-1.5 text-[15px] font-semibold text-[var(--ink)]">
+              <KeyRound class="h-4 w-4 text-amber-600 dark:text-amber-400" />
+              <span>777000 官方登录验证码</span>
+            </h3>
+            <p class="mono mt-0.5 text-xs text-[var(--muted)]">{{ accountLabel(otpAccount) }}</p>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              class="btn btn-xs"
+              :disabled="otpLoading"
+              @click="otpAccount && fetchOtpForAccount(otpAccount)"
+            >
+              <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': otpLoading }" />
+              {{ otpLoading ? '读取中…' : '重新拉取' }}
+            </button>
+            <button type="button" class="btn btn-ghost btn-xs" @click="closeAccountOtp">
+              <X class="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        <div v-if="otpLoading && !otpData" class="py-10 text-center text-xs text-[var(--muted)]">
+          正在连接 Telegram 读取 777000 最新官方通知…
+        </div>
+        <div v-else-if="otpError" class="rounded-[6px] border border-rose-300/70 bg-rose-50/70 px-3.5 py-3 text-xs text-rose-700 dark:border-rose-500/35 dark:bg-rose-500/10 dark:text-rose-300">
+          {{ otpError }}
+        </div>
+        <template v-else-if="otpData">
+          <div
+            v-if="otpData.latest_code"
+            class="flex items-center justify-between gap-3 rounded-[8px] border border-amber-300/80 bg-amber-50/80 px-4 py-3 dark:border-amber-500/35 dark:bg-amber-500/10"
+          >
+            <div>
+              <div class="text-[11px] font-medium text-amber-800 dark:text-amber-300">
+                最新登录验证码 · <span class="tabular-nums">{{ otpData.latest_date }}</span>
+              </div>
+              <div class="mono mt-0.5 text-2xl font-bold tracking-[0.22em] text-[var(--ink)]">
+                {{ otpData.latest_code }}
+              </div>
+            </div>
+            <button
+              type="button"
+              class="btn btn-primary btn-sm shrink-0"
+              @click="copyAccountValue(otpData.latest_code, '登录验证码')"
+            >
+              <Copy class="h-3.5 w-3.5" />
+              复制验证码
+            </button>
+          </div>
+          <div
+            v-else
+            class="rounded-[6px] bg-[var(--surface-alt)] px-3.5 py-3 text-xs text-[var(--muted)]"
+          >
+            暂未在最近 777000 官方通知中检测到登录验证码。如需登录客户端，请先在目标设备输入手机号触发验证码后点击右上角「重新拉取」。
+          </div>
+
+          <div v-if="otpData.messages.length > 0" class="space-y-1.5">
+            <div class="text-[11.5px] font-medium text-[var(--muted)]">
+              最近 {{ otpData.messages.length }} 条 777000 官方通知
+            </div>
+            <div class="max-h-60 space-y-1.5 overflow-y-auto pr-0.5">
+              <div
+                v-for="m in otpData.messages"
+                :key="m.id"
+                class="rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2 text-xs"
+              >
+                <div class="flex items-center justify-between gap-2">
+                  <span class="mono text-[11px] text-[var(--muted)] tabular-nums">{{ m.date }}</span>
+                  <button
+                    v-if="m.code"
+                    type="button"
+                    class="badge badge-amber cursor-pointer font-mono font-semibold hover:opacity-80"
+                    title="点击复制此条验证码"
+                    @click="copyAccountValue(m.code, '登录验证码')"
+                  >
+                    {{ m.code }} · 复制
+                  </button>
+                </div>
+                <p class="mt-1 whitespace-pre-wrap break-words text-[11.5px] leading-relaxed text-[var(--ink-secondary)]">
+                  {{ m.text || '（无文本内容）' }}
+                </p>
+              </div>
+            </div>
+          </div>
+        </template>
       </div>
     </div>
 

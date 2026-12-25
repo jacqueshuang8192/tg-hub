@@ -103,6 +103,8 @@ const poolMaxFollowups = ref<number>(-1)
 const selectedPoolIds = ref<Set<number>>(new Set())
 const batchStatus = ref<'' | LeadCrmStatus>('')
 const batchTag = ref('')
+const batchNote = ref('')
+const batchNoteMode = ref<'append' | 'replace'>('append')
 const batchBusy = ref(false)
 const savingNote = ref(false)
 const clearingPool = ref(false)
@@ -720,8 +722,9 @@ async function applyBatchCrm() {
   const ids = Array.from(selectedPoolIds.value)
   if (ids.length === 0) return toast('请先勾选要批量处理的线索', 'error')
   const cleanBatchTag = batchTag.value.trim().replace(/^#+/, '').trim()
-  if (!batchStatus.value && !cleanBatchTag) {
-    return toast('请选择批量修改的状态或输入新的分组标签', 'error')
+  const cleanBatchNote = batchNote.value.trim()
+  if (!batchStatus.value && !cleanBatchTag && !cleanBatchNote) {
+    return toast('请选择批量修改的状态，或输入分组标签 / 批量跟进备注', 'error')
   }
   batchBusy.value = true
   const fSeq = ++funnelSeq
@@ -730,17 +733,81 @@ async function applyBatchCrm() {
       user_ids: ids,
       status: batchStatus.value || undefined,
       tag: cleanBatchTag || undefined,
+      note: cleanBatchNote || undefined,
+      note_mode: cleanBatchNote ? batchNoteMode.value : undefined,
     })
     if (fSeq === funnelSeq && res.funnel) funnel.value = res.funnel
     toast(`已批量更新 ${res.updated} 条线索`, 'success')
     batchStatus.value = ''
     batchTag.value = ''
+    batchNote.value = ''
     await loadLeadPool(true)
   } catch (err: any) {
     toast(err.message || '批量更新失败', 'error')
   } finally {
     batchBusy.value = false
   }
+}
+
+/** 仅导出当前勾选的线索子集为 UTF-8 BOM CSV（含公式注入防护）。 */
+function exportSelectedPoolCsv() {
+  const picked = poolEntries.value.filter((e) => selectedPoolIds.value.has(e.user_id))
+  if (picked.length === 0) {
+    return toast('当前筛选视图中没有已勾选的可导出线索', 'info')
+  }
+  const esc = (raw: unknown) => {
+    let s = String(raw ?? '')
+    const trimmedStart = s.trimStart()
+    if (trimmedStart && ['=', '+', '-', '@', '\t', '\r'].includes(trimmedStart[0])) {
+      s = `'${s}`
+    }
+    return `"${s.replace(/"/g, '""')}"`
+  }
+  const header = [
+    'user_id',
+    'username',
+    'name',
+    'phone',
+    'status',
+    'tag',
+    'source_group',
+    'follow_up_count',
+    'last_variant',
+    'last_contacted_at',
+    'note',
+    'updated_at',
+  ]
+  const rows = [
+    header.join(','),
+    ...picked.map((e) =>
+      [
+        e.user_id,
+        e.username ? `@${e.username}` : '',
+        e.name,
+        e.phone,
+        e.status,
+        e.tag,
+        e.source_group,
+        e.follow_up_count || 0,
+        e.last_variant || '',
+        e.last_contacted_at || '',
+        e.note || '',
+        e.updated_at || '',
+      ]
+        .map(esc)
+        .join(','),
+    ),
+  ]
+  const blob = new Blob(['\uFEFF' + rows.join('\r\n')], { type: 'text/csv;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `crm-selected-leads-${picked.length}.csv`
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+  URL.revokeObjectURL(url)
+  toast(`已导出 ${picked.length} 条已选线索 CSV`, 'success')
 }
 
 async function batchBlacklistSelected() {
@@ -957,6 +1024,21 @@ function exportTxt() {
   if (filteredLeads.value.length === 0) return toast('没有可导出的线索', 'info')
   const lines = filteredLeads.value.map((l) => (l.username ? `@${l.username}` : String(l.user_id)))
   downloadBlob(lines.join('\n'), `tg-leads-${Date.now()}.txt`, 'text/plain;charset=utf-8')
+}
+
+async function copyScrapeUsernames() {
+  const handles = filteredLeads.value
+    .map((l) => (l.username ? `@${l.username}` : ''))
+    .filter(Boolean)
+  if (handles.length === 0) {
+    return toast('当前筛选结果中没有带 @用户名的线索', 'info')
+  }
+  try {
+    await navigator.clipboard.writeText(handles.join('\n'))
+    toast(`已复制 ${handles.length} 个 @用户名到剪贴板`, 'success')
+  } catch {
+    toast('复制失败，请手动导出 TXT', 'error')
+  }
 }
 
 function sendPoolToInviteGroup() {
@@ -1195,6 +1277,10 @@ function activityBadgeClass(label?: string): string {
             >
               <Database class="h-3 w-3" />
               {{ savingPool ? '入池中…' : '存入线索池' }}
+            </button>
+            <button class="btn btn-xs" :disabled="filteredLeads.length === 0" @click="copyScrapeUsernames">
+              <Copy class="h-3 w-3" />
+              复制 @用户名
             </button>
             <button class="btn btn-xs" :disabled="filteredLeads.length === 0" @click="exportTxt">
               <Download class="h-3 w-3" />
@@ -1645,11 +1731,38 @@ function activityBadgeClass(label?: string): string {
             />
             <input
               v-model="batchTag"
-              class="input !w-36 !bg-[var(--surface)] !py-1 !text-xs"
-              placeholder="批量改标签（选填）"
+              class="input !w-32 !bg-[var(--surface)] !py-1 !text-xs"
+              placeholder="批量改标签"
             />
+            <div class="flex items-center gap-1">
+              <AppSelect
+                v-model="batchNoteMode"
+                :options="[
+                  { value: 'append', label: '追加备注' },
+                  { value: 'replace', label: '覆盖备注' },
+                ]"
+                size="xs"
+                surface="card"
+                fit
+              />
+              <input
+                v-model="batchNote"
+                class="input !w-44 !bg-[var(--surface)] !py-1 !text-xs"
+                placeholder="批量跟进备注（选填）"
+                @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); applyBatchCrm() } }"
+              />
+            </div>
             <button class="btn btn-primary btn-xs" :disabled="batchBusy" @click="applyBatchCrm">
               {{ batchBusy ? '更新中…' : '批量应用' }}
+            </button>
+            <button
+              class="btn btn-xs"
+              :disabled="batchBusy"
+              title="将当前已勾选的线索子集直接导出为 CSV（UTF-8 BOM）"
+              @click="exportSelectedPoolCsv"
+            >
+              <Download class="h-3 w-3" />
+              导出已选
             </button>
             <button
               class="btn btn-xs"

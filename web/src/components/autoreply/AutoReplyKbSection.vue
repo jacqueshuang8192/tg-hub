@@ -476,6 +476,29 @@ async function submitKbBulkImport() {
   }
 }
 
+const kbAiExtracting = ref(false)
+async function runAiExtractKbFromRawDoc() {
+  if (kbAiExtracting.value || kbImporting.value) return
+  const raw = kbImportText.value.trim()
+  if (raw.length < 15) {
+    return toast('请先在下方文本框粘贴产品说明、报价表或业务资料（至少 15 字）', 'info')
+  }
+  kbAiExtracting.value = true
+  try {
+    const res = await api.aiExtractKb({
+      raw_text: raw,
+      default_category: kbImportCategory.value.trim(),
+      max_count: 10,
+    })
+    kbImportText.value = JSON.stringify(res.items, null, 2)
+    toast(`AI 已拆解提炼 ${res.count} 条结构化 FAQ，核对无误后点击「确认批量导入」即可入库`, 'success')
+  } catch (e: any) {
+    toast(e.message || 'AI 拆解文档失败', 'error')
+  } finally {
+    kbAiExtracting.value = false
+  }
+}
+
 function exportKbJson() {
   if (kbEntries.value.length === 0) return toast('当前没有可导出的知识库条目', 'info')
   const payload = kbEntries.value.map((k) => ({
@@ -1087,10 +1110,22 @@ async function runKbTest() {
               class="hidden"
               @change="onLoadKbImportFile"
             />
-            <button type="button" class="btn btn-xs" :disabled="kbImporting" @click="kbImportFileInput?.click()">
-              <FileUp class="h-3 w-3" />
-              从本地文件载入
-            </button>
+            <div class="flex items-center gap-1.5">
+              <button
+                type="button"
+                class="btn btn-xs text-[var(--accent)]"
+                :disabled="kbImporting || kbAiExtracting || kbImportText.trim().length < 15"
+                title="粘贴任意原始产品文档/价格表/SOP，让大模型自动拆解为结构化 FAQ JSON 供审阅导入"
+                @click="runAiExtractKbFromRawDoc"
+              >
+                <Sparkles class="h-3 w-3" :class="{ 'animate-spin': kbAiExtracting }" />
+                {{ kbAiExtracting ? 'AI 拆解中…' : 'AI 智能拆解原文为 FAQ' }}
+              </button>
+              <button type="button" class="btn btn-xs" :disabled="kbImporting || kbAiExtracting" @click="kbImportFileInput?.click()">
+                <FileUp class="h-3 w-3" />
+                从本地文件载入
+              </button>
+            </div>
           </div>
           <textarea
             v-model="kbImportText"

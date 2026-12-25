@@ -22,7 +22,7 @@ use crate::error::{extract_wait_error, safe_invocation_error};
 use crate::models::{AutoReplyRule, BroadcastTarget, DialogNoteRecord, LeadPoolEntry, TaskRecord};
 use crate::notify::{
     emit_alert_async, emit_business_event_async, format_kb_context, generate_ai_auto_reply,
-    select_relevant_kb_entries,
+    select_relevant_kb_entries_for_categories,
 };
 use crate::scheduler::is_within_active_window;
 use crate::storage::{Storage, now_str};
@@ -884,6 +884,13 @@ pub(crate) async fn run_auto_reply(
                 r.enabled && (rule_filter.is_empty() || rule_filter.contains(&r.id))
             })
             .collect();
+        let live_account_tags: HashMap<String, Vec<String>> = mgr
+            .storage
+            .list_accounts()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| (a.id, a.tags))
+            .collect();
 
         if cooldowns.len() > 20_000 {
             prune_cooldown_cache(&mut cooldowns, Utc::now().timestamp(), 20_000);
@@ -1222,7 +1229,14 @@ pub(crate) async fn run_auto_reply(
                 if !in_duty_window || rules.is_empty() {
                     continue;
                 }
+                let sess_tags = live_account_tags
+                    .get(&sess.account_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
                 let matched_pair = rules.iter().find_map(|rule| {
+                    if !rule.matches_scene(false) || !rule.matches_account_tags(sess_tags) {
+                        return None;
+                    }
                     match_auto_reply_rule_with_keyword(rule, &incoming_text)
                         .map(|kw| (rule, kw))
                 });
@@ -1322,7 +1336,12 @@ pub(crate) async fn run_auto_reply(
                     ctx_turns.reverse();
                     let cur_settings = mgr.storage.get_settings().unwrap_or_default();
                     let kb_all = mgr.storage.list_kb_entries().unwrap_or_default();
-                    let kb_matched = select_relevant_kb_entries(&kb_all, &incoming_text, 5);
+                    let kb_matched = select_relevant_kb_entries_for_categories(
+                        &kb_all,
+                        &incoming_text,
+                        &rule.kb_categories,
+                        5,
+                    );
                     let kb_ctx = format_kb_context(&kb_matched);
                     let ai_res = tokio::select! {
                         biased;
@@ -2036,11 +2055,19 @@ pub(crate) async fn run_auto_reply(
                     }
                     new_group_msgs.sort_by_key(|(mid, _, _, _, _)| *mid);
 
+                    let sess_tags_grp = live_account_tags
+                        .get(&sess.account_id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
                     for (g_mid, s_uid, s_name, s_uname, g_text) in new_group_msgs {
                         if cancel.is_cancelled() || sess.retired_reason.is_some() {
                             break 'group_loop;
                         }
                         let matched_pair = rules.iter().find_map(|rule| {
+                            if !rule.matches_scene(true) || !rule.matches_account_tags(sess_tags_grp)
+                            {
+                                return None;
+                            }
                             match_group_auto_reply_rule(rule, &g_text).map(|kw| (rule, kw))
                         });
                         let Some((rule, matched_kw)) = matched_pair else {
@@ -2126,7 +2153,12 @@ pub(crate) async fn run_auto_reply(
                             ctx_turns.reverse();
                             let cur_settings = mgr.storage.get_settings().unwrap_or_default();
                             let kb_all = mgr.storage.list_kb_entries().unwrap_or_default();
-                            let kb_matched = select_relevant_kb_entries(&kb_all, &g_text, 5);
+                            let kb_matched = select_relevant_kb_entries_for_categories(
+                                &kb_all,
+                                &g_text,
+                                &rule.kb_categories,
+                                5,
+                            );
                             let kb_ctx = format_kb_context(&kb_matched);
                             let ai_res = tokio::select! {
                                 biased;

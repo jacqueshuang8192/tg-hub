@@ -2545,11 +2545,89 @@ fn format_ts_local(ts: i32) -> String {
         .unwrap_or_default()
 }
 
+/// 活跃设备与不活跃会话自动下线周期快照（`account.getAuthorizations`）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ActiveDevicesSnapshot {
+    pub authorization_ttl_days: i32,
+    pub devices: Vec<ActiveDeviceInfo>,
+}
+
+/// 第三方网站 Telegram Login Widget 授权会话详情（`account.getWebAuthorizations`）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WebAuthorizationInfo {
+    pub hash: String,
+    pub bot_id: i64,
+    pub bot_name: String,
+    pub bot_username: String,
+    pub domain: String,
+    pub browser: String,
+    pub platform: String,
+    pub ip: String,
+    pub region: String,
+    pub date_created: String,
+    pub date_active: String,
+}
+
+/// 校验不活跃会话自动下线天数（Telegram `account.setAuthorizationTTL` 官方允许范围：7–365 天）。
+pub fn validate_authorization_ttl_days(days: i32) -> AppResult<i32> {
+    if !(7..=365).contains(&days) {
+        return Err(AppError::bad_request(
+            "不活跃会话自动下线周期需在 7–365 天之间（推荐 7 / 30 / 90 / 180 / 365 天）",
+        ));
+    }
+    Ok(days)
+}
+
+/// 纯函数解析 `account.WebAuthorizations` TL 结构体，并从 `users` 映射关联 Bot 名称与 `@username`。
+pub fn parse_web_authorizations_from_tl(
+    res: tl::enums::account::WebAuthorizations,
+) -> Vec<WebAuthorizationInfo> {
+    let tl::enums::account::WebAuthorizations::Authorizations(wa) = res;
+    let mut bot_meta: std::collections::HashMap<i64, (String, String)> =
+        std::collections::HashMap::new();
+    for u in wa.users {
+        if let tl::enums::User::User(user) = u {
+            let name = format!(
+                "{} {}",
+                user.first_name.as_deref().unwrap_or(""),
+                user.last_name.as_deref().unwrap_or("")
+            )
+            .trim()
+            .to_string();
+            let uname = user.username.unwrap_or_default();
+            bot_meta.insert(user.id, (name, uname));
+        }
+    }
+    wa.authorizations
+        .into_iter()
+        .map(|a| {
+            let tl::enums::WebAuthorization::Authorization(w) = a;
+            let (bot_name, bot_username) = bot_meta
+                .get(&w.bot_id)
+                .cloned()
+                .unwrap_or_else(|| (format!("Bot #{}", w.bot_id), String::new()));
+            WebAuthorizationInfo {
+                hash: w.hash.to_string(),
+                bot_id: w.bot_id,
+                bot_name,
+                bot_username,
+                domain: w.domain,
+                browser: w.browser,
+                platform: w.platform,
+                ip: w.ip,
+                region: w.region,
+                date_created: format_ts_local(w.date_created),
+                date_active: format_ts_local(w.date_active),
+            }
+        })
+        .collect()
+}
+
 pub async fn list_active_devices(
     account: &AccountRecord,
     settings: &AppSettings,
     history_pool: &Arc<HistoryClientPool>,
-) -> AppResult<Vec<ActiveDeviceInfo>> {
+) -> AppResult<ActiveDevicesSnapshot> {
     let lease = history_pool.acquire_task_session(account, settings).await?;
     let res = match tokio::time::timeout(
         Duration::from_secs(20),
@@ -2571,6 +2649,7 @@ pub async fn list_active_devices(
     };
 
     let tl::enums::account::Authorizations::Authorizations(auths) = res;
+    let ttl_days = auths.authorization_ttl_days;
     let out = auths
         .authorizations
         .into_iter()
@@ -2593,7 +2672,129 @@ pub async fn list_active_devices(
             }
         })
         .collect();
-    Ok(out)
+    Ok(ActiveDevicesSnapshot {
+        authorization_ttl_days: ttl_days,
+        devices: out,
+    })
+}
+
+/// 修改当前账号不活跃会话自动下线周期（`account.setAuthorizationTTL`，7–365 天）。
+pub async fn set_account_authorization_ttl(
+    account: &AccountRecord,
+    settings: &AppSettings,
+    history_pool: &Arc<HistoryClientPool>,
+    ttl_days: i32,
+) -> AppResult<i32> {
+    let valid_days = validate_authorization_ttl_days(ttl_days)?;
+    let lease = history_pool.acquire_task_session(account, settings).await?;
+    match tokio::time::timeout(
+        Duration::from_secs(20),
+        lease
+            .client()
+            .invoke(&tl::functions::account::SetAuthorizationTtl {
+                authorization_ttl_days: valid_days,
+            }),
+    )
+    .await
+    {
+        Ok(Ok(_)) => Ok(valid_days),
+        Ok(Err(e)) => {
+            if is_auth_invalid_error(&e)
+                || is_account_frozen_error(&e)
+                || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+            {
+                lease.invalidate().await;
+            }
+            Err(AppError::bad_request(safe_invocation_error(&e)))
+        }
+        Err(_) => Err(AppError::bad_request("更新不活跃会话自动下线周期超时")),
+    }
+}
+
+/// 读取当前账号已通过 Telegram Login Widget 授权登录的全部第三方网站列表（`account.getWebAuthorizations`）。
+pub async fn list_account_web_authorizations(
+    account: &AccountRecord,
+    settings: &AppSettings,
+    history_pool: &Arc<HistoryClientPool>,
+) -> AppResult<Vec<WebAuthorizationInfo>> {
+    let lease = history_pool.acquire_task_session(account, settings).await?;
+    let res = match tokio::time::timeout(
+        Duration::from_secs(20),
+        lease
+            .client()
+            .invoke(&tl::functions::account::GetWebAuthorizations {}),
+    )
+    .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            if is_auth_invalid_error(&e)
+                || is_account_frozen_error(&e)
+                || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+            {
+                lease.invalidate().await;
+            }
+            return Err(AppError::bad_request(safe_invocation_error(&e)));
+        }
+        Err(_) => return Err(AppError::bad_request("读取第三方网站授权会话超时")),
+    };
+    Ok(parse_web_authorizations_from_tl(res))
+}
+
+/// 断开单个或全部第三方网站 Telegram Login 授权会话（`account.resetWebAuthorization` / `resetWebAuthorizations`）。
+pub async fn kick_account_web_authorizations(
+    account: &AccountRecord,
+    settings: &AppSettings,
+    history_pool: &Arc<HistoryClientPool>,
+    hash_str: Option<&str>,
+) -> AppResult<()> {
+    let lease = history_pool.acquire_task_session(account, settings).await?;
+    if let Some(raw) = hash_str.map(str::trim).filter(|s| !s.is_empty()) {
+        let hash: i64 = raw
+            .parse()
+            .map_err(|_| AppError::bad_request("无效的网站授权 Hash"))?;
+        match tokio::time::timeout(
+            Duration::from_secs(20),
+            lease
+                .client()
+                .invoke(&tl::functions::account::ResetWebAuthorization { hash }),
+        )
+        .await
+        {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => {
+                if is_auth_invalid_error(&e)
+                    || is_account_frozen_error(&e)
+                    || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                {
+                    lease.invalidate().await;
+                }
+                Err(AppError::bad_request(safe_invocation_error(&e)))
+            }
+            Err(_) => Err(AppError::bad_request("断开第三方网站授权超时")),
+        }
+    } else {
+        match tokio::time::timeout(
+            Duration::from_secs(20),
+            lease
+                .client()
+                .invoke(&tl::functions::account::ResetWebAuthorizations {}),
+        )
+        .await
+        {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => {
+                if is_auth_invalid_error(&e)
+                    || is_account_frozen_error(&e)
+                    || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                {
+                    lease.invalidate().await;
+                }
+                Err(AppError::bad_request(safe_invocation_error(&e)))
+            }
+            Err(_) => Err(AppError::bad_request("批量断开第三方网站授权超时")),
+        }
+    }
 }
 
 /// Terminate either one specific device (`Some(hash_str)`) or ALL other devices (`None`).
@@ -2680,12 +2881,88 @@ pub async fn get_twofa_status(
     };
 
     let tl::enums::account::Password::Password(pw) = res;
-    Ok(TwoFaStatus {
+    Ok(parse_twofa_status_from_tl(&pw))
+}
+
+/// 纯函数：从 Telegram `account.Password` 结构提取完整的 2FA 状态、找回/登录邮箱及 7 天强制重置高危倒计时。
+pub fn parse_twofa_status_from_tl(pw: &tl::types::account::Password) -> TwoFaStatus {
+    let pending_reset_date = pw.pending_reset_date.filter(|&ts| ts > 0);
+    let pending_reset_at = pending_reset_date
+        .and_then(|ts| chrono::DateTime::<chrono::Utc>::from_timestamp(ts as i64, 0))
+        .map(|dt| {
+            dt.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_default();
+    TwoFaStatus {
         has_password: pw.has_password,
         has_recovery: pw.has_recovery,
-        hint: pw.hint.unwrap_or_default(),
-        email_unconfirmed_pattern: pw.email_unconfirmed_pattern.unwrap_or_default(),
-    })
+        hint: pw.hint.clone().unwrap_or_default(),
+        email_unconfirmed_pattern: pw.email_unconfirmed_pattern.clone().unwrap_or_default(),
+        pending_reset_date,
+        pending_reset_at,
+        login_email_pattern: pw.login_email_pattern.clone().unwrap_or_default(),
+        has_secure_values: pw.has_secure_values,
+    }
+}
+
+/// 一键中止/拒绝正在进行的 Telegram 7 天强制重置 2FA 倒计时（`account.declinePasswordReset`，防止号商或黑产强拆回收）。
+pub async fn decline_password_reset(
+    account: &AccountRecord,
+    settings: &AppSettings,
+    history_pool: &Arc<HistoryClientPool>,
+) -> AppResult<()> {
+    let lease = history_pool.acquire_task_session(account, settings).await?;
+    match tokio::time::timeout(
+        Duration::from_secs(20),
+        lease
+            .client()
+            .invoke(&tl::functions::account::DeclinePasswordReset {}),
+    )
+    .await
+    {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => {
+            if is_auth_invalid_error(&e)
+                || is_account_frozen_error(&e)
+                || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+            {
+                lease.invalidate().await;
+            }
+            Err(AppError::bad_request(safe_invocation_error(&e)))
+        }
+        Err(_) => Err(AppError::bad_request("中止 2FA 密码重置请求超时")),
+    }
+}
+
+/// 一键清空指定 Telegram 账号云端所有对话中残留的未发送草稿（`messages.clearAllDrafts`）。
+pub async fn clear_account_all_drafts(
+    account: &AccountRecord,
+    settings: &AppSettings,
+    history_pool: &Arc<HistoryClientPool>,
+) -> AppResult<()> {
+    let lease = history_pool.acquire_task_session(account, settings).await?;
+    match tokio::time::timeout(
+        Duration::from_secs(20),
+        lease
+            .client()
+            .invoke(&tl::functions::messages::ClearAllDrafts {}),
+    )
+    .await
+    {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => {
+            if is_auth_invalid_error(&e)
+                || is_account_frozen_error(&e)
+                || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+            {
+                lease.invalidate().await;
+            }
+            Err(AppError::bad_request(safe_invocation_error(&e)))
+        }
+        Err(_) => Err(AppError::bad_request("清空云端草稿超时")),
+    }
 }
 
 /// RAII 敏感字节缓冲：离开作用域时通过 `write_volatile` + 内存屏障强制覆写清零（防 2FA 明文密码与 SRP 中间密钥残留内存）。
@@ -2907,7 +3184,8 @@ pub async fn update_twofa_password(
     Ok(())
 }
 
-/// 批量/单号设置 Telegram 账号隐私保护（隐藏手机号、禁止陌生人拉群、隐藏最后上线时间、隐藏转发消息来源链接）。
+/// 批量/单号设置 Telegram 账号隐私保护、防离线自毁周期与敏感内容解锁。
+#[allow(clippy::too_many_arguments)]
 pub async fn apply_account_privacy(
     account: &AccountRecord,
     settings: &AppSettings,
@@ -2916,6 +3194,12 @@ pub async fn apply_account_privacy(
     restrict_group_invite: bool,
     hide_last_seen: bool,
     hide_forwards: bool,
+    archive_stranger_dms: bool,
+    hide_read_marks: bool,
+    default_ttl_days: Option<i32>,
+    account_ttl_days: Option<i32>,
+    enable_sensitive_content: bool,
+    disable_contact_signup_notify: bool,
 ) -> AppResult<Vec<String>> {
     let lease = history_pool.acquire_task_session(account, settings).await?;
     let mut applied = Vec::new();
@@ -3061,5 +3345,1847 @@ pub async fn apply_account_privacy(
         applied.push("隐藏转发来源链接".to_string());
     }
 
+    if archive_stranger_dms || hide_read_marks {
+        if !applied.is_empty() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let mut gp = match tokio::time::timeout(
+            Duration::from_secs(12),
+            lease
+                .client()
+                .invoke(&tl::functions::account::GetGlobalPrivacySettings {}),
+        )
+        .await
+        {
+            Ok(Ok(tl::enums::GlobalPrivacySettings::Settings(cur))) => cur,
+            _ => tl::types::GlobalPrivacySettings {
+                archive_and_mute_new_noncontact_peers: false,
+                keep_archived_unmuted: false,
+                keep_archived_folders: false,
+                hide_read_marks: false,
+                new_noncontact_peers_require_premium: false,
+                display_gifts_button: false,
+                noncontact_peers_paid_stars: None,
+                disallowed_gifts: None,
+            },
+        };
+        if archive_stranger_dms {
+            gp.archive_and_mute_new_noncontact_peers = true;
+        }
+        if hide_read_marks {
+            gp.hide_read_marks = true;
+        }
+        match tokio::time::timeout(
+            Duration::from_secs(20),
+            lease
+                .client()
+                .invoke(&tl::functions::account::SetGlobalPrivacySettings {
+                    settings: tl::enums::GlobalPrivacySettings::Settings(gp),
+                }),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {
+                if archive_stranger_dms {
+                    applied.push("陌生人私聊自动归档静音".to_string());
+                }
+                if hide_read_marks {
+                    applied.push("隐藏私聊已读时间".to_string());
+                }
+            }
+            Ok(Err(e)) => {
+                if is_auth_invalid_error(&e)
+                    || is_account_frozen_error(&e)
+                    || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                {
+                    lease.invalidate().await;
+                }
+                return Err(AppError::bad_request(format!(
+                    "设置全局防骚扰/已读隐私失败: {}",
+                    safe_invocation_error(&e)
+                )));
+            }
+            Err(_) => return Err(AppError::bad_request("设置全局防骚扰/已读隐私超时")),
+        }
+    }
+
+    if let Some(days) = default_ttl_days {
+        let period = validate_default_history_ttl_days(days)?;
+        if !applied.is_empty() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        match tokio::time::timeout(
+            Duration::from_secs(20),
+            lease
+                .client()
+                .invoke(&tl::functions::messages::SetDefaultHistoryTtl { period }),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {
+                applied.push(if days == 0 {
+                    "关闭默认消息自毁".to_string()
+                } else {
+                    format!("默认消息 {days} 天自毁")
+                });
+            }
+            Ok(Err(e)) => {
+                if is_auth_invalid_error(&e)
+                    || is_account_frozen_error(&e)
+                    || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                {
+                    lease.invalidate().await;
+                }
+                return Err(AppError::bad_request(format!(
+                    "设置默认消息自毁失败: {}",
+                    safe_invocation_error(&e)
+                )));
+            }
+            Err(_) => return Err(AppError::bad_request("设置默认消息自毁超时")),
+        }
+    }
+
+    if let Some(acc_days) = account_ttl_days {
+        let valid_days = validate_account_ttl_days(acc_days)?;
+        if !applied.is_empty() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        match tokio::time::timeout(
+            Duration::from_secs(20),
+            lease
+                .client()
+                .invoke(&tl::functions::account::SetAccountTtl {
+                    ttl: tl::enums::AccountDaysTtl::Ttl(tl::types::AccountDaysTtl {
+                        days: valid_days,
+                    }),
+                }),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {
+                applied.push(format!("离线自毁周期 {valid_days} 天"));
+            }
+            Ok(Err(e)) => {
+                if is_auth_invalid_error(&e)
+                    || is_account_frozen_error(&e)
+                    || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                {
+                    lease.invalidate().await;
+                }
+                return Err(AppError::bad_request(format!(
+                    "设置离线自动注销周期失败: {}",
+                    safe_invocation_error(&e)
+                )));
+            }
+            Err(_) => return Err(AppError::bad_request("设置离线自动注销周期超时")),
+        }
+    }
+
+    if enable_sensitive_content {
+        if !applied.is_empty() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        match tokio::time::timeout(
+            Duration::from_secs(20),
+            lease
+                .client()
+                .invoke(&tl::functions::account::SetContentSettings {
+                    sensitive_enabled: true,
+                }),
+        )
+        .await
+        {
+            Ok(Ok(_)) => applied.push("解锁敏感内容过滤".to_string()),
+            Ok(Err(e)) => {
+                let err_txt = safe_invocation_error(&e);
+                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                    lease.invalidate().await;
+                    return Err(AppError::bad_request(format!("解锁敏感内容失败: {err_txt}")));
+                }
+                if !err_txt.to_ascii_uppercase().contains("SENSITIVE_CHANGE_FORBIDDEN") {
+                    applied.push("敏感内容解锁跳过(受地区限制)".to_string());
+                }
+            }
+            Err(_) => {}
+        }
+    }
+
+    if disable_contact_signup_notify {
+        if !applied.is_empty() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        match tokio::time::timeout(
+            Duration::from_secs(20),
+            lease
+                .client()
+                .invoke(&tl::functions::account::SetContactSignUpNotification { silent: true }),
+        )
+        .await
+        {
+            Ok(Ok(_)) => applied.push("屏蔽好友注册建聊通知".to_string()),
+            Ok(Err(e)) => {
+                if is_auth_invalid_error(&e)
+                    || is_account_frozen_error(&e)
+                    || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                {
+                    lease.invalidate().await;
+                }
+                return Err(AppError::bad_request(format!(
+                    "设置屏蔽好友注册建聊通知失败: {}",
+                    safe_invocation_error(&e)
+                )));
+            }
+            Err(_) => return Err(AppError::bad_request("设置屏蔽好友注册建聊通知超时")),
+        }
+    }
+
     Ok(applied)
+}
+
+/// Telegram 账号黑名单中的被拉黑用户/频道条目。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BlockedPeerItem {
+    pub peer_id: i64,
+    pub access_hash: Option<String>,
+    /// `"user"` | `"channel"` | `"chat"`
+    pub peer_kind: String,
+    pub name: String,
+    pub username: String,
+    pub phone: String,
+    pub is_bot: bool,
+    pub blocked_at: String,
+    pub blocked_ts: i32,
+}
+
+/// 解析 `contacts.getBlocked` 返回的完整黑名单对象列表。
+pub(crate) fn extract_blocked_peers_from_tl(
+    resp: tl::enums::contacts::Blocked,
+) -> (i32, Vec<BlockedPeerItem>) {
+    let (total_count, blocked, chats, users) = match resp {
+        tl::enums::contacts::Blocked::Blocked(b) => {
+            let cnt = i32::try_from(b.blocked.len()).unwrap_or(i32::MAX);
+            (cnt, b.blocked, b.chats, b.users)
+        }
+        tl::enums::contacts::Blocked::Slice(s) => (s.count, s.blocked, s.chats, s.users),
+    };
+    let mut user_map: HashMap<i64, &tl::types::User> = HashMap::new();
+    for u in &users {
+        if let tl::enums::User::User(raw) = u {
+            user_map.insert(raw.id, raw);
+        }
+    }
+    let mut chat_map: HashMap<i64, &tl::enums::Chat> = HashMap::new();
+    for c in &chats {
+        match c {
+            tl::enums::Chat::Channel(ch) => {
+                chat_map.insert(ch.id, c);
+            }
+            tl::enums::Chat::Chat(ch) => {
+                chat_map.insert(ch.id, c);
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::with_capacity(blocked.len());
+    for entry in blocked {
+        let tl::enums::PeerBlocked::Blocked(pb) = entry;
+        match pb.peer_id {
+            tl::enums::Peer::User(pu) => {
+                let (name, username, phone, is_bot, access_hash) =
+                    if let Some(u) = user_map.get(&pu.user_id) {
+                        let full_name = [
+                            u.first_name.as_deref().unwrap_or(""),
+                            u.last_name.as_deref().unwrap_or(""),
+                        ]
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                        (
+                            if full_name.is_empty() {
+                                format!("用户 {}", u.id)
+                            } else {
+                                full_name
+                            },
+                            u.username.clone().unwrap_or_default(),
+                            u.phone.clone().unwrap_or_default(),
+                            u.bot,
+                            u.access_hash.map(|h| h.to_string()),
+                        )
+                    } else {
+                        (
+                            format!("用户 {}", pu.user_id),
+                            String::new(),
+                            String::new(),
+                            false,
+                            None,
+                        )
+                    };
+                out.push(BlockedPeerItem {
+                    peer_id: pu.user_id,
+                    access_hash,
+                    peer_kind: "user".into(),
+                    name,
+                    username,
+                    phone,
+                    is_bot,
+                    blocked_at: format_ts_local(pb.date),
+                    blocked_ts: pb.date,
+                });
+            }
+            tl::enums::Peer::Channel(pc) => {
+                let (name, username, access_hash) = match chat_map.get(&pc.channel_id) {
+                    Some(tl::enums::Chat::Channel(ch)) => (
+                        ch.title.clone(),
+                        ch.username.clone().unwrap_or_default(),
+                        ch.access_hash.map(|h| h.to_string()),
+                    ),
+                    _ => (format!("频道 {}", pc.channel_id), String::new(), None),
+                };
+                out.push(BlockedPeerItem {
+                    peer_id: -1_000_000_000_000i64 - pc.channel_id,
+                    access_hash,
+                    peer_kind: "channel".into(),
+                    name,
+                    username,
+                    phone: String::new(),
+                    is_bot: false,
+                    blocked_at: format_ts_local(pb.date),
+                    blocked_ts: pb.date,
+                });
+            }
+            tl::enums::Peer::Chat(pc) => {
+                let name = match chat_map.get(&pc.chat_id) {
+                    Some(tl::enums::Chat::Chat(ch)) => ch.title.clone(),
+                    _ => format!("群组 {}", pc.chat_id),
+                };
+                out.push(BlockedPeerItem {
+                    peer_id: -pc.chat_id,
+                    access_hash: None,
+                    peer_kind: "chat".into(),
+                    name,
+                    username: String::new(),
+                    phone: String::new(),
+                    is_bot: false,
+                    blocked_at: format_ts_local(pb.date),
+                    blocked_ts: pb.date,
+                });
+            }
+        }
+    }
+    (total_count, out)
+}
+
+/// 读取当前 Telegram 账号已原生拉黑的用户与频道黑名单（`contacts.getBlocked`）。
+pub async fn list_account_blocked_peers(
+    account: &AccountRecord,
+    settings: &AppSettings,
+    history_pool: &Arc<HistoryClientPool>,
+    limit: i32,
+) -> AppResult<(i32, Vec<BlockedPeerItem>)> {
+    let lease = history_pool.acquire_task_session(account, settings).await?;
+    let req = tl::functions::contacts::GetBlocked {
+        my_stories_from: false,
+        offset: 0,
+        limit: limit.clamp(1, 100),
+    };
+    let res = match tokio::time::timeout(Duration::from_secs(20), lease.client().invoke(&req)).await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            if is_auth_invalid_error(&e)
+                || is_account_frozen_error(&e)
+                || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+            {
+                lease.invalidate().await;
+            }
+            return Err(AppError::bad_request(safe_invocation_error(&e)));
+        }
+        Err(_) => return Err(AppError::bad_request("读取 Telegram 黑名单列表超时")),
+    };
+    Ok(extract_blocked_peers_from_tl(res))
+}
+
+/// 解除 Telegram 账号对指定用户或频道的原生拉黑状态（`contacts.unblock`）；
+/// 缺少 `access_hash` 时自动通过 `contacts.getBlocked` 回查真实访问哈希，即使聊天已删除也能准确解封。
+pub async fn unblock_account_peer(
+    account: &AccountRecord,
+    settings: &AppSettings,
+    history_pool: &Arc<HistoryClientPool>,
+    peer_id: i64,
+    peer_kind: &str,
+    access_hash: Option<i64>,
+) -> AppResult<()> {
+    let lease = history_pool.acquire_task_session(account, settings).await?;
+    let mut resolved_ah = access_hash;
+    let kind_norm = peer_kind.trim().to_ascii_lowercase();
+    let effective_kind = if matches!(kind_norm.as_str(), "user" | "channel" | "chat") {
+        kind_norm.as_str()
+    } else if peer_id > 0 {
+        "user"
+    } else if peer_id <= -1_000_000_000_000 {
+        "channel"
+    } else {
+        "chat"
+    };
+
+    if resolved_ah.is_none() && effective_kind != "chat" {
+        if let Ok(Ok(resp)) = tokio::time::timeout(
+            Duration::from_secs(15),
+            lease.client().invoke(&tl::functions::contacts::GetBlocked {
+                my_stories_from: false,
+                offset: 0,
+                limit: 100,
+            }),
+        )
+        .await
+        {
+            let (_, items) = extract_blocked_peers_from_tl(resp);
+            if let Some(hit) = items.into_iter().find(|it| it.peer_id == peer_id) {
+                resolved_ah = hit.access_hash.and_then(|s| s.parse::<i64>().ok());
+            }
+        }
+    }
+
+    let input_peer = match effective_kind {
+        "user" => {
+            let ah = resolved_ah.ok_or_else(|| {
+                AppError::bad_request("缺少目标用户的访问哈希，请先刷新黑名单后重试")
+            })?;
+            tl::enums::InputPeer::User(tl::types::InputPeerUser {
+                user_id: peer_id,
+                access_hash: ah,
+            })
+        }
+        "channel" => {
+            let ah = resolved_ah.ok_or_else(|| {
+                AppError::bad_request("缺少目标频道的访问哈希，请先刷新黑名单后重试")
+            })?;
+            let bare_id = if peer_id <= -1_000_000_000_000 {
+                (-peer_id).saturating_sub(1_000_000_000_000)
+            } else {
+                peer_id.abs()
+            };
+            tl::enums::InputPeer::Channel(tl::types::InputPeerChannel {
+                channel_id: bare_id,
+                access_hash: ah,
+            })
+        }
+        _ => tl::enums::InputPeer::Chat(tl::types::InputPeerChat {
+            chat_id: peer_id.abs(),
+        }),
+    };
+
+    match tokio::time::timeout(
+        Duration::from_secs(20),
+        lease.client().invoke(&tl::functions::contacts::Unblock {
+            my_stories_from: false,
+            id: input_peer,
+        }),
+    )
+    .await
+    {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => {
+            if is_auth_invalid_error(&e)
+                || is_account_frozen_error(&e)
+                || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+            {
+                lease.invalidate().await;
+            }
+            Err(AppError::bad_request(safe_invocation_error(&e)))
+        }
+        Err(_) => Err(AppError::bad_request("解除原生拉黑超时")),
+    }
+}
+
+/// 单账号核心隐私规则实时快照（每项归一化为 `"all"` | `"contacts"` | `"nobody"` | `"custom"`）。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AccountPrivacySnapshot {
+    pub phone_number: String,
+    pub chat_invite: String,
+    pub last_seen: String,
+    pub forwards: String,
+    pub profile_photo: String,
+    /// 自动归档并静音陌生人新私聊（`GlobalPrivacySettings.archive_and_mute_new_noncontact_peers`）。
+    #[serde(default)]
+    pub archive_and_mute_new_noncontact_peers: bool,
+    /// 隐藏私聊已读时间戳（`GlobalPrivacySettings.hide_read_marks`）。
+    #[serde(default)]
+    pub hide_read_marks: bool,
+    /// 仅限联系人或 Premium 发起新私聊（`GlobalPrivacySettings.new_noncontact_peers_require_premium`）。
+    #[serde(default)]
+    pub new_noncontact_peers_require_premium: bool,
+    /// 新对话默认消息自毁天数（`messages.getDefaultHistoryTTL`，0 表示关闭）。
+    #[serde(default)]
+    pub default_history_ttl_days: i32,
+    /// 账号长期不登录自动销毁周期天数（`account.getAccountTTL`，默认 180 天，支持 30–730 天）。
+    #[serde(default)]
+    pub account_ttl_days: i32,
+    /// 是否已开启显示敏感频道/媒体内容（`account.getContentSettings.sensitive_enabled`）。
+    #[serde(default)]
+    pub sensitive_enabled: bool,
+    /// 当前账号是否允许修改敏感内容过滤设置（部分受限地区号段为 `false`）。
+    #[serde(default)]
+    pub sensitive_can_change: bool,
+    /// 是否屏蔽「通讯录好友加入 Telegram」建聊通知（`account.getContactSignUpNotification`，`true` = 静音屏蔽防刷屏）。
+    #[serde(default)]
+    pub contact_signup_silent: bool,
+    /// 陌生人私聊收费门槛（Telegram Stars，`0` 表示免费，`1–10000` 仅 Premium 账号可开启）。
+    #[serde(default)]
+    pub noncontact_peers_paid_stars: i64,
+}
+
+/// 校验陌生人私聊 Telegram Stars 收费门槛（`0` 映射为 `None` 即关闭收费，`1..=10000` 启用收费）。
+pub fn validate_noncontact_paid_stars(stars: i64) -> AppResult<Option<i64>> {
+    if stars == 0 {
+        return Ok(None);
+    }
+    if !(1..=10_000).contains(&stars) {
+        return Err(AppError::bad_request(
+            "陌生人私聊 Stars 收费金额需在 0（免费）或 1–10000 Stars 之间",
+        ));
+    }
+    Ok(Some(stars))
+}
+
+/// 提取 `payments.getStarsStatus` 返回的账户 Stars 余额与当前有效付费订阅数量。
+pub fn extract_stars_status_summary(status: &tl::enums::payments::StarsStatus) -> (i64, usize) {
+    let tl::enums::payments::StarsStatus::Status(st) = status;
+    let bal = st.balance.amount().max(0);
+    let active_subs = st
+        .subscriptions
+        .as_ref()
+        .map(|list| {
+            list.iter()
+                .filter(|s| {
+                    let tl::enums::StarsSubscription::Subscription(sub) = s;
+                    !sub.canceled
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    (bal, active_subs)
+}
+
+/// 校验账号离线自动注销周期天数（Telegram 支持 30–730 天，常见 30/90/180/365/548/730 天）。
+pub(crate) fn validate_account_ttl_days(days: i32) -> AppResult<i32> {
+    if !(30..=730).contains(&days) {
+        return Err(AppError::bad_request(
+            "账号离线自动注销周期需在 30–730 天之间（建议 365 / 548 / 730 天防休眠号被系统销毁）",
+        ));
+    }
+    Ok(days)
+}
+
+/// 校验新对话默认消息自毁天数（0 表示关闭，1–365 天换算为秒数）。
+pub(crate) fn validate_default_history_ttl_days(days: i32) -> AppResult<i32> {
+    if days == 0 {
+        return Ok(0);
+    }
+    if !(1..=365).contains(&days) {
+        return Err(AppError::bad_request(
+            "默认消息自毁天数需为 0（关闭）或 1–365 天",
+        ));
+    }
+    Ok(days * 86_400)
+}
+
+/// 将 Telegram `PrivacyRule` 列表归类为易读档位（`"all"` / `"contacts"` / `"nobody"` / `"custom"`）。
+pub(crate) fn classify_privacy_rules(rules: &[tl::enums::PrivacyRule]) -> String {
+    let mut has_allow_all = false;
+    let mut has_allow_contacts = false;
+    let mut has_disallow_all = false;
+    for r in rules {
+        match r {
+            tl::enums::PrivacyRule::PrivacyValueAllowAll => has_allow_all = true,
+            tl::enums::PrivacyRule::PrivacyValueAllowContacts => has_allow_contacts = true,
+            tl::enums::PrivacyRule::PrivacyValueDisallowAll => has_disallow_all = true,
+            _ => {}
+        }
+    }
+    if has_allow_all {
+        "all".into()
+    } else if has_allow_contacts {
+        "contacts".into()
+    } else if has_disallow_all {
+        "nobody".into()
+    } else {
+        "custom".into()
+    }
+}
+
+/// 将用户选择的隐私档位（`"all"` / `"contacts"` / `"nobody"`）构造为 Telegram `InputPrivacyRule`。
+pub(crate) fn build_input_privacy_rules(level: &str) -> AppResult<Vec<tl::enums::InputPrivacyRule>> {
+    match level.trim().to_ascii_lowercase().as_str() {
+        "all" => Ok(vec![tl::enums::InputPrivacyRule::InputPrivacyValueAllowAll]),
+        "contacts" => Ok(vec![
+            tl::enums::InputPrivacyRule::InputPrivacyValueAllowContacts,
+        ]),
+        "nobody" => Ok(vec![
+            tl::enums::InputPrivacyRule::InputPrivacyValueDisallowAll,
+        ]),
+        _ => Err(AppError::bad_request(
+            "不支持的隐私档位，仅支持 all / contacts / nobody",
+        )),
+    }
+}
+
+/// 实时读取单个 Telegram 账号的 5 项核心隐私规则（手机号可见性、拉群权限、上线时间、转发来源、头像可见性）。
+pub async fn fetch_account_privacy(
+    account: &AccountRecord,
+    settings: &AppSettings,
+    history_pool: &Arc<HistoryClientPool>,
+) -> AppResult<AccountPrivacySnapshot> {
+    let lease = history_pool.acquire_task_session(account, settings).await?;
+    let keys = [
+        tl::enums::InputPrivacyKey::PhoneNumber,
+        tl::enums::InputPrivacyKey::ChatInvite,
+        tl::enums::InputPrivacyKey::StatusTimestamp,
+        tl::enums::InputPrivacyKey::Forwards,
+        tl::enums::InputPrivacyKey::ProfilePhoto,
+    ];
+    let mut vals: Vec<String> = Vec::with_capacity(keys.len());
+    for (idx, key) in keys.into_iter().enumerate() {
+        if idx > 0 {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        let res = match tokio::time::timeout(
+            Duration::from_secs(15),
+            lease
+                .client()
+                .invoke(&tl::functions::account::GetPrivacy { key }),
+        )
+        .await
+        {
+            Ok(Ok(tl::enums::account::PrivacyRules::Rules(pr))) => classify_privacy_rules(&pr.rules),
+            Ok(Err(e)) => {
+                if is_auth_invalid_error(&e)
+                    || is_account_frozen_error(&e)
+                    || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                {
+                    lease.invalidate().await;
+                }
+                return Err(AppError::bad_request(safe_invocation_error(&e)));
+            }
+            Err(_) => return Err(AppError::bad_request("读取账号隐私规则超时")),
+        };
+        vals.push(res);
+    }
+    let mut archive_and_mute = false;
+    let mut hide_read_marks = false;
+    let mut require_premium = false;
+    let mut noncontact_peers_paid_stars = 0i64;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    if let Ok(Ok(tl::enums::GlobalPrivacySettings::Settings(gp))) = tokio::time::timeout(
+        Duration::from_secs(12),
+        lease
+            .client()
+            .invoke(&tl::functions::account::GetGlobalPrivacySettings {}),
+    )
+    .await
+    {
+        archive_and_mute = gp.archive_and_mute_new_noncontact_peers;
+        hide_read_marks = gp.hide_read_marks;
+        require_premium = gp.new_noncontact_peers_require_premium;
+        noncontact_peers_paid_stars = gp.noncontact_peers_paid_stars.unwrap_or(0).max(0);
+    }
+
+    let mut default_history_ttl_days = 0i32;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    if let Ok(Ok(tl::enums::DefaultHistoryTtl::Ttl(ttl))) = tokio::time::timeout(
+        Duration::from_secs(12),
+        lease
+            .client()
+            .invoke(&tl::functions::messages::GetDefaultHistoryTtl {}),
+    )
+    .await
+    {
+        default_history_ttl_days = (ttl.period / 86_400).max(0);
+    }
+
+    let mut account_ttl_days = 180i32;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    if let Ok(Ok(tl::enums::AccountDaysTtl::Ttl(attl))) = tokio::time::timeout(
+        Duration::from_secs(12),
+        lease
+            .client()
+            .invoke(&tl::functions::account::GetAccountTtl {}),
+    )
+    .await
+    {
+        account_ttl_days = attl.days.max(30);
+    }
+
+    let mut sensitive_enabled = false;
+    let mut sensitive_can_change = true;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    if let Ok(Ok(tl::enums::account::ContentSettings::Settings(cs))) = tokio::time::timeout(
+        Duration::from_secs(12),
+        lease
+            .client()
+            .invoke(&tl::functions::account::GetContentSettings {}),
+    )
+    .await
+    {
+        sensitive_enabled = cs.sensitive_enabled;
+        sensitive_can_change = cs.sensitive_can_change;
+    }
+
+    let mut contact_signup_silent = false;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    if let Ok(Ok(silent)) = tokio::time::timeout(
+        Duration::from_secs(12),
+        lease
+            .client()
+            .invoke(&tl::functions::account::GetContactSignUpNotification {}),
+    )
+    .await
+    {
+        contact_signup_silent = silent;
+    }
+
+    Ok(AccountPrivacySnapshot {
+        phone_number: vals[0].clone(),
+        chat_invite: vals[1].clone(),
+        last_seen: vals[2].clone(),
+        forwards: vals[3].clone(),
+        profile_photo: vals[4].clone(),
+        archive_and_mute_new_noncontact_peers: archive_and_mute,
+        hide_read_marks,
+        new_noncontact_peers_require_premium: require_premium,
+        default_history_ttl_days,
+        account_ttl_days,
+        sensitive_enabled,
+        sensitive_can_change,
+        contact_signup_silent,
+        noncontact_peers_paid_stars,
+    })
+}
+
+/// 按需更新单个 Telegram 账号的隐私规则、全局陌生人防骚扰开关、默认消息自毁、离线自动注销周期与敏感内容解锁。
+#[allow(clippy::too_many_arguments)]
+pub async fn update_account_privacy(
+    account: &AccountRecord,
+    settings: &AppSettings,
+    history_pool: &Arc<HistoryClientPool>,
+    phone_number: Option<&str>,
+    chat_invite: Option<&str>,
+    last_seen: Option<&str>,
+    forwards: Option<&str>,
+    profile_photo: Option<&str>,
+    archive_and_mute_new_noncontact_peers: Option<bool>,
+    hide_read_marks: Option<bool>,
+    new_noncontact_peers_require_premium: Option<bool>,
+    default_history_ttl_days: Option<i32>,
+    account_ttl_days: Option<i32>,
+    sensitive_enabled: Option<bool>,
+    contact_signup_silent: Option<bool>,
+    noncontact_peers_paid_stars: Option<i64>,
+) -> AppResult<Vec<&'static str>> {
+    let mut ops: Vec<(tl::enums::InputPrivacyKey, Vec<tl::enums::InputPrivacyRule>, &'static str)> =
+        Vec::new();
+    if let Some(v) = phone_number.map(str::trim).filter(|s| !s.is_empty()) {
+        ops.push((
+            tl::enums::InputPrivacyKey::PhoneNumber,
+            build_input_privacy_rules(v)?,
+            "手机号可见性",
+        ));
+        if v.eq_ignore_ascii_case("nobody") {
+            ops.push((
+                tl::enums::InputPrivacyKey::AddedByPhone,
+                vec![tl::enums::InputPrivacyRule::InputPrivacyValueAllowContacts],
+                "手机号查找限制",
+            ));
+        }
+    }
+    if let Some(v) = chat_invite.map(str::trim).filter(|s| !s.is_empty()) {
+        ops.push((
+            tl::enums::InputPrivacyKey::ChatInvite,
+            build_input_privacy_rules(v)?,
+            "拉群邀请权限",
+        ));
+    }
+    if let Some(v) = last_seen.map(str::trim).filter(|s| !s.is_empty()) {
+        ops.push((
+            tl::enums::InputPrivacyKey::StatusTimestamp,
+            build_input_privacy_rules(v)?,
+            "上线时间可见性",
+        ));
+    }
+    if let Some(v) = forwards.map(str::trim).filter(|s| !s.is_empty()) {
+        ops.push((
+            tl::enums::InputPrivacyKey::Forwards,
+            build_input_privacy_rules(v)?,
+            "转发来源链接",
+        ));
+    }
+    if let Some(v) = profile_photo.map(str::trim).filter(|s| !s.is_empty()) {
+        ops.push((
+            tl::enums::InputPrivacyKey::ProfilePhoto,
+            build_input_privacy_rules(v)?,
+            "头像可见性",
+        ));
+    }
+    let paid_stars_opt = match noncontact_peers_paid_stars {
+        Some(v) => Some(validate_noncontact_paid_stars(v)?),
+        None => None,
+    };
+    let has_global_toggle = archive_and_mute_new_noncontact_peers.is_some()
+        || hide_read_marks.is_some()
+        || new_noncontact_peers_require_premium.is_some()
+        || paid_stars_opt.is_some();
+    let ttl_secs = match default_history_ttl_days {
+        Some(days) => Some(validate_default_history_ttl_days(days)?),
+        None => None,
+    };
+    let valid_account_ttl = match account_ttl_days {
+        Some(days) => Some(validate_account_ttl_days(days)?),
+        None => None,
+    };
+    if ops.is_empty()
+        && !has_global_toggle
+        && ttl_secs.is_none()
+        && valid_account_ttl.is_none()
+        && sensitive_enabled.is_none()
+        && contact_signup_silent.is_none()
+    {
+        return Err(AppError::bad_request("请至少选择一项需要修改的隐私规则或全局安全设置"));
+    }
+
+    let lease = history_pool.acquire_task_session(account, settings).await?;
+    let mut applied = Vec::new();
+    for (idx, (key, rules, label)) in ops.into_iter().enumerate() {
+        if idx > 0 {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        match tokio::time::timeout(
+            Duration::from_secs(15),
+            lease
+                .client()
+                .invoke(&tl::functions::account::SetPrivacy { key, rules }),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {
+                if !applied.contains(&label) {
+                    applied.push(label);
+                }
+            }
+            Ok(Err(e)) => {
+                if is_auth_invalid_error(&e)
+                    || is_account_frozen_error(&e)
+                    || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                {
+                    lease.invalidate().await;
+                }
+                return Err(AppError::bad_request(format!(
+                    "设置{label}失败: {}",
+                    safe_invocation_error(&e)
+                )));
+            }
+            Err(_) => return Err(AppError::bad_request(format!("设置{label}超时"))),
+        }
+    }
+
+    if has_global_toggle {
+        if !applied.is_empty() {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        let mut gp = match tokio::time::timeout(
+            Duration::from_secs(12),
+            lease
+                .client()
+                .invoke(&tl::functions::account::GetGlobalPrivacySettings {}),
+        )
+        .await
+        {
+            Ok(Ok(tl::enums::GlobalPrivacySettings::Settings(cur))) => cur,
+            _ => tl::types::GlobalPrivacySettings {
+                archive_and_mute_new_noncontact_peers: false,
+                keep_archived_unmuted: false,
+                keep_archived_folders: false,
+                hide_read_marks: false,
+                new_noncontact_peers_require_premium: false,
+                display_gifts_button: false,
+                noncontact_peers_paid_stars: None,
+                disallowed_gifts: None,
+            },
+        };
+        if let Some(v) = archive_and_mute_new_noncontact_peers {
+            gp.archive_and_mute_new_noncontact_peers = v;
+        }
+        if let Some(v) = hide_read_marks {
+            gp.hide_read_marks = v;
+        }
+        if let Some(v) = new_noncontact_peers_require_premium {
+            gp.new_noncontact_peers_require_premium = v;
+        }
+        if let Some(stars_val) = paid_stars_opt {
+            gp.noncontact_peers_paid_stars = stars_val;
+        }
+        match tokio::time::timeout(
+            Duration::from_secs(15),
+            lease
+                .client()
+                .invoke(&tl::functions::account::SetGlobalPrivacySettings {
+                    settings: tl::enums::GlobalPrivacySettings::Settings(gp),
+                }),
+        )
+        .await
+        {
+            Ok(Ok(_)) => applied.push("全局陌生人/已读隐私开关"),
+            Ok(Err(e)) => {
+                if is_auth_invalid_error(&e)
+                    || is_account_frozen_error(&e)
+                    || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                {
+                    lease.invalidate().await;
+                }
+                return Err(AppError::bad_request(format!(
+                    "设置全局隐私开关失败: {}",
+                    safe_invocation_error(&e)
+                )));
+            }
+            Err(_) => return Err(AppError::bad_request("设置全局隐私开关超时")),
+        }
+    }
+
+    if let Some(period) = ttl_secs {
+        if !applied.is_empty() {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        match tokio::time::timeout(
+            Duration::from_secs(15),
+            lease
+                .client()
+                .invoke(&tl::functions::messages::SetDefaultHistoryTtl { period }),
+        )
+        .await
+        {
+            Ok(Ok(_)) => applied.push(if period == 0 {
+                "关闭默认消息自毁"
+            } else {
+                "新对话默认消息自毁"
+            }),
+            Ok(Err(e)) => {
+                if is_auth_invalid_error(&e)
+                    || is_account_frozen_error(&e)
+                    || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                {
+                    lease.invalidate().await;
+                }
+                return Err(AppError::bad_request(format!(
+                    "设置默认消息自毁失败: {}",
+                    safe_invocation_error(&e)
+                )));
+            }
+            Err(_) => return Err(AppError::bad_request("设置默认消息自毁超时")),
+        }
+    }
+
+    if let Some(days) = valid_account_ttl {
+        if !applied.is_empty() {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        match tokio::time::timeout(
+            Duration::from_secs(15),
+            lease
+                .client()
+                .invoke(&tl::functions::account::SetAccountTtl {
+                    ttl: tl::enums::AccountDaysTtl::Ttl(tl::types::AccountDaysTtl { days }),
+                }),
+        )
+        .await
+        {
+            Ok(Ok(_)) => applied.push("账号离线自动注销周期"),
+            Ok(Err(e)) => {
+                if is_auth_invalid_error(&e)
+                    || is_account_frozen_error(&e)
+                    || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                {
+                    lease.invalidate().await;
+                }
+                return Err(AppError::bad_request(format!(
+                    "设置离线自动注销周期失败: {}",
+                    safe_invocation_error(&e)
+                )));
+            }
+            Err(_) => return Err(AppError::bad_request("设置离线自动注销周期超时")),
+        }
+    }
+
+    if let Some(flag) = sensitive_enabled {
+        if !applied.is_empty() {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        match tokio::time::timeout(
+            Duration::from_secs(15),
+            lease
+                .client()
+                .invoke(&tl::functions::account::SetContentSettings {
+                    sensitive_enabled: flag,
+                }),
+        )
+        .await
+        {
+            Ok(Ok(_)) => applied.push(if flag {
+                "解锁敏感内容过滤"
+            } else {
+                "恢复敏感内容过滤"
+            }),
+            Ok(Err(e)) => {
+                if is_auth_invalid_error(&e)
+                    || is_account_frozen_error(&e)
+                    || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                {
+                    lease.invalidate().await;
+                }
+                return Err(AppError::bad_request(format!(
+                    "修改敏感内容过滤设置失败: {}",
+                    safe_invocation_error(&e)
+                )));
+            }
+            Err(_) => return Err(AppError::bad_request("修改敏感内容过滤设置超时")),
+        }
+    }
+
+    if let Some(silent) = contact_signup_silent {
+        if !applied.is_empty() {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        match tokio::time::timeout(
+            Duration::from_secs(15),
+            lease
+                .client()
+                .invoke(&tl::functions::account::SetContactSignUpNotification { silent }),
+        )
+        .await
+        {
+            Ok(Ok(_)) => applied.push(if silent {
+                "屏蔽联系人加入提醒"
+            } else {
+                "开启联系人加入提醒"
+            }),
+            Ok(Err(e)) => {
+                if is_auth_invalid_error(&e)
+                    || is_account_frozen_error(&e)
+                    || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                {
+                    lease.invalidate().await;
+                }
+                return Err(AppError::bad_request(format!(
+                    "设置联系人入网提醒失败: {}",
+                    safe_invocation_error(&e)
+                )));
+            }
+            Err(_) => return Err(AppError::bad_request("设置联系人入网提醒超时")),
+        }
+    }
+
+    Ok(applied)
+}
+
+/// Telegram 账号通讯录联系人条目（用于查看、导出 CSV 与一键导入 CRM 线索池）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AccountContactItem {
+    pub user_id: i64,
+    pub access_hash: Option<String>,
+    pub name: String,
+    pub username: String,
+    pub phone: String,
+    pub is_mutual: bool,
+    pub is_premium: bool,
+    pub is_bot: bool,
+    pub last_seen_label: String,
+}
+
+/// 解析 `contacts.getContacts` 响应为标准化联系人列表（含互加状态、Premium 标记与活跃度标签）。
+pub(crate) fn extract_account_contacts_from_tl(
+    resp: tl::enums::contacts::Contacts,
+    now_ts: i64,
+) -> Vec<AccountContactItem> {
+    let tl::enums::contacts::Contacts::Contacts(data) = resp else {
+        return Vec::new();
+    };
+    let mut mutual_map: HashMap<i64, bool> = HashMap::new();
+    for c in data.contacts {
+        let tl::enums::Contact::Contact(ct) = c;
+        mutual_map.insert(ct.user_id, ct.mutual);
+    }
+    let mut items = Vec::with_capacity(data.users.len());
+    for u in data.users {
+        if let tl::enums::User::User(usr) = u {
+            if usr.deleted {
+                continue;
+            }
+            let full = [
+                usr.first_name.as_deref().unwrap_or(""),
+                usr.last_name.as_deref().unwrap_or(""),
+            ]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+            let last_seen_label = match usr.status.as_ref() {
+                Some(tl::enums::UserStatus::Online(_)) => "在线",
+                Some(tl::enums::UserStatus::Recently(_)) => "近期活跃",
+                Some(tl::enums::UserStatus::Offline(off)) => {
+                    let age = now_ts.saturating_sub(off.was_online as i64);
+                    if age <= 3 * 86_400 {
+                        "近期活跃"
+                    } else if age <= 7 * 86_400 {
+                        "一周内"
+                    } else if age <= 30 * 86_400 {
+                        "一月内"
+                    } else {
+                        "更早"
+                    }
+                }
+                Some(tl::enums::UserStatus::LastWeek(_)) => "一周内",
+                Some(tl::enums::UserStatus::LastMonth(_)) => "一月内",
+                _ => "未知",
+            };
+            items.push(AccountContactItem {
+                user_id: usr.id,
+                access_hash: usr.access_hash.map(|h| h.to_string()),
+                name: if full.is_empty() {
+                    format!("用户 {}", usr.id)
+                } else {
+                    full
+                },
+                username: usr.username.unwrap_or_default(),
+                phone: usr.phone.unwrap_or_default(),
+                is_mutual: mutual_map.get(&usr.id).copied().unwrap_or(false),
+                is_premium: usr.premium,
+                is_bot: usr.bot,
+                last_seen_label: last_seen_label.into(),
+            });
+        }
+    }
+    items.sort_by(|a, b| {
+        b.is_mutual
+            .cmp(&a.is_mutual)
+            .then_with(|| b.is_premium.cmp(&a.is_premium))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    items
+}
+
+/// 读取当前 Telegram 账号的原生通讯录好友列表（`contacts.getContacts`）。
+pub async fn list_account_contacts(
+    account: &AccountRecord,
+    settings: &AppSettings,
+    history_pool: &Arc<HistoryClientPool>,
+) -> AppResult<Vec<AccountContactItem>> {
+    let lease = history_pool.acquire_task_session(account, settings).await?;
+    let res = match tokio::time::timeout(
+        Duration::from_secs(20),
+        lease
+            .client()
+            .invoke(&tl::functions::contacts::GetContacts { hash: 0 }),
+    )
+    .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            if is_auth_invalid_error(&e)
+                || is_account_frozen_error(&e)
+                || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+            {
+                lease.invalidate().await;
+            }
+            return Err(AppError::bad_request(safe_invocation_error(&e)));
+        }
+        Err(_) => return Err(AppError::bad_request("读取账号通讯录超时")),
+    };
+    Ok(extract_account_contacts_from_tl(
+        res,
+        chrono::Utc::now().timestamp(),
+    ))
+}
+
+/// 通过国际手机号向 Telegram 账号通讯录导入单个联系人（`contacts.importContacts`）。
+/// 返回匹配到的已注册 Telegram 用户详情（若该手机号未注册或对方隐藏手机号查找则返回 `Ok(None)`）。
+pub async fn add_account_contact(
+    account: &AccountRecord,
+    settings: &AppSettings,
+    history_pool: &Arc<HistoryClientPool>,
+    phone: &str,
+    first_name: &str,
+    last_name: &str,
+) -> AppResult<Option<AccountContactItem>> {
+    let clean_phone = normalize_phone(phone)?;
+    let fn_clean: String = first_name.trim().chars().take(64).collect();
+    if fn_clean.is_empty() {
+        return Err(AppError::bad_request("请填写联系人名字（first_name）"));
+    }
+    let ln_clean: String = last_name.trim().chars().take(64).collect();
+    let lease = history_pool.acquire_task_session(account, settings).await?;
+    let req = tl::functions::contacts::ImportContacts {
+        contacts: vec![tl::enums::InputContact::InputPhoneContact(
+            tl::types::InputPhoneContact {
+                client_id: chrono::Utc::now().timestamp_millis(),
+                phone: clean_phone,
+                first_name: fn_clean,
+                last_name: ln_clean,
+                note: None,
+            },
+        )],
+    };
+    let res = match tokio::time::timeout(Duration::from_secs(20), lease.client().invoke(&req)).await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            if is_auth_invalid_error(&e)
+                || is_account_frozen_error(&e)
+                || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+            {
+                lease.invalidate().await;
+            }
+            return Err(AppError::bad_request(safe_invocation_error(&e)));
+        }
+        Err(_) => return Err(AppError::bad_request("导入通讯录联系人超时")),
+    };
+    let tl::enums::contacts::ImportedContacts::Contacts(imported) = res;
+    let first = imported.users.into_iter().find_map(|u| match u {
+        tl::enums::User::User(usr) if !usr.deleted => {
+            let full = [
+                usr.first_name.as_deref().unwrap_or(""),
+                usr.last_name.as_deref().unwrap_or(""),
+            ]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+            Some(AccountContactItem {
+                user_id: usr.id,
+                access_hash: usr.access_hash.map(|h| h.to_string()),
+                name: if full.is_empty() {
+                    format!("用户 {}", usr.id)
+                } else {
+                    full
+                },
+                username: usr.username.unwrap_or_default(),
+                phone: usr.phone.unwrap_or_default(),
+                is_mutual: usr.mutual_contact,
+                is_premium: usr.premium,
+                is_bot: usr.bot,
+                last_seen_label: "未知".into(),
+            })
+        }
+        _ => None,
+    });
+    Ok(first)
+}
+
+/// 从 Telegram 账号通讯录中删除指定联系人（`contacts.deleteContacts`）；缺少 `access_hash` 时自动回查通讯录补齐。
+pub async fn delete_account_contact(
+    account: &AccountRecord,
+    settings: &AppSettings,
+    history_pool: &Arc<HistoryClientPool>,
+    user_id: i64,
+    access_hash: Option<i64>,
+) -> AppResult<()> {
+    let lease = history_pool.acquire_task_session(account, settings).await?;
+    let mut resolved_ah = access_hash;
+    if resolved_ah.is_none() {
+        if let Ok(Ok(resp)) = tokio::time::timeout(
+            Duration::from_secs(15),
+            lease
+                .client()
+                .invoke(&tl::functions::contacts::GetContacts { hash: 0 }),
+        )
+        .await
+        {
+            let items = extract_account_contacts_from_tl(resp, chrono::Utc::now().timestamp());
+            if let Some(hit) = items.into_iter().find(|c| c.user_id == user_id) {
+                resolved_ah = hit.access_hash.and_then(|s| s.parse::<i64>().ok());
+            }
+        }
+    }
+    let ah = resolved_ah
+        .ok_or_else(|| AppError::bad_request("缺少联系人访问哈希，请先刷新通讯录列表后重试"))?;
+    let req = tl::functions::contacts::DeleteContacts {
+        id: vec![tl::enums::InputUser::User(tl::types::InputUser {
+            user_id,
+            access_hash: ah,
+        })],
+    };
+    match tokio::time::timeout(Duration::from_secs(20), lease.client().invoke(&req)).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => {
+            if is_auth_invalid_error(&e)
+                || is_account_frozen_error(&e)
+                || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+            {
+                lease.invalidate().await;
+            }
+            Err(AppError::bad_request(safe_invocation_error(&e)))
+        }
+        Err(_) => Err(AppError::bad_request("删除通讯录联系人超时")),
+    }
+}
+
+/// Telegram 账号生日快照（`year` 为可选年份）。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct AccountBirthdayInfo {
+    pub day: i32,
+    pub month: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<i32>,
+}
+
+/// Telegram 账号当前实时在线资料与风控标记快照（由 `users.getFullUser(UserSelf)` 读取）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AccountLiveProfile {
+    pub user_id: i64,
+    pub first_name: String,
+    pub last_name: String,
+    pub username: String,
+    pub phone: String,
+    pub about: String,
+    pub is_premium: bool,
+    pub is_verified: bool,
+    pub is_scam: bool,
+    pub is_fake: bool,
+    pub read_dates_private: bool,
+    pub contact_require_premium: bool,
+    pub ttl_period_days: Option<i32>,
+    /// 主页资料卡当前绑定的公开频道 ID（若已绑定）。
+    pub personal_channel_id: Option<i64>,
+    pub personal_channel_title: String,
+    pub personal_channel_username: String,
+    /// 账号当前设置的公开生日（由 `account.updateBirthday` 维护）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub birthday: Option<AccountBirthdayInfo>,
+    /// 账号当前 Telegram Stars 余额（由 `payments.getStarsStatus` 实时查询）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stars_balance: Option<i64>,
+    /// 账号当前生效中的 Telegram Stars 频道/机器人付费订阅数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stars_active_subscriptions: Option<usize>,
+}
+
+/// 解析 `users.getFullUser` 响应中的实时资料、简介、主页绑定频道与账号安全标记。
+pub(crate) fn extract_account_live_profile(
+    resp: tl::enums::users::UserFull,
+) -> AppResult<AccountLiveProfile> {
+    let tl::enums::users::UserFull::Full(wrapper) = resp;
+    let tl::enums::UserFull::Full(uf) = wrapper.full_user;
+    let matched_user = wrapper.users.into_iter().find_map(|u| match u {
+        tl::enums::User::User(raw) if raw.id == uf.id => Some(raw),
+        _ => None,
+    });
+    let (personal_channel_title, personal_channel_username) =
+        if let Some(cid) = uf.personal_channel_id {
+            wrapper
+                .chats
+                .into_iter()
+                .find_map(|c| match c {
+                    tl::enums::Chat::Channel(ch) if ch.id == cid => {
+                        Some((ch.title, ch.username.unwrap_or_default()))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default()
+        } else {
+            (String::new(), String::new())
+        };
+    let (first_name, last_name, username, phone, is_premium, is_verified, is_scam, is_fake) =
+        if let Some(u) = matched_user {
+            (
+                u.first_name.unwrap_or_default(),
+                u.last_name.unwrap_or_default(),
+                u.username.unwrap_or_default(),
+                u.phone.unwrap_or_default(),
+                u.premium,
+                u.verified,
+                u.scam,
+                u.fake,
+            )
+        } else {
+            (
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                false,
+                false,
+                false,
+                false,
+            )
+        };
+    Ok(AccountLiveProfile {
+        user_id: uf.id,
+        first_name,
+        last_name,
+        username,
+        phone,
+        about: uf.about.unwrap_or_default(),
+        is_premium,
+        is_verified,
+        is_scam,
+        is_fake,
+        read_dates_private: uf.read_dates_private,
+        contact_require_premium: uf.contact_require_premium,
+        ttl_period_days: uf.ttl_period.map(|s| s / 86_400),
+        personal_channel_id: uf.personal_channel_id,
+        personal_channel_title,
+        personal_channel_username,
+        birthday: uf.birthday.map(|b| {
+            let tl::enums::Birthday::Birthday(raw) = b;
+            AccountBirthdayInfo {
+                day: raw.day,
+                month: raw.month,
+                year: raw.year,
+            }
+        }),
+        stars_balance: None,
+        stars_active_subscriptions: None,
+    })
+}
+
+/// 实时拉取账号在 Telegram 服务器的最新姓名、用户名、个人简介（Bio）与风控/会员状态（`users.getFullUser` + `payments.getStarsStatus`）。
+pub async fn fetch_account_live_profile(
+    account: &AccountRecord,
+    settings: &AppSettings,
+    history_pool: &Arc<HistoryClientPool>,
+) -> AppResult<AccountLiveProfile> {
+    let lease = history_pool.acquire_task_session(account, settings).await?;
+    let res = match tokio::time::timeout(
+        Duration::from_secs(15),
+        lease.client().invoke(&tl::functions::users::GetFullUser {
+            id: tl::enums::InputUser::UserSelf,
+        }),
+    )
+    .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            if is_auth_invalid_error(&e)
+                || is_account_frozen_error(&e)
+                || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+            {
+                lease.invalidate().await;
+            }
+            return Err(AppError::bad_request(safe_invocation_error(&e)));
+        }
+        Err(_) => return Err(AppError::bad_request("读取账号实时资料超时")),
+    };
+    let mut profile = extract_account_live_profile(res)?;
+    if let Ok(Ok(stars_status)) = tokio::time::timeout(
+        Duration::from_secs(6),
+        lease
+            .client()
+            .invoke(&tl::functions::payments::GetStarsStatus {
+                ton: false,
+                peer: tl::enums::InputPeer::PeerSelf,
+            }),
+    )
+    .await
+    {
+        let (bal, subs) = extract_stars_status_summary(&stars_status);
+        profile.stars_balance = Some(bal);
+        profile.stars_active_subscriptions = Some(subs);
+    }
+    Ok(profile)
+}
+
+/// 校验单账号即时修改资料参数（姓名 ≤64 字符、简介 ≤140 字符以兼容 Premium，用户名留空表示清除或 5–32 位有效 handle）。
+pub(crate) fn validate_single_profile_patch(
+    first_name: Option<&str>,
+    last_name: Option<&str>,
+    about: Option<&str>,
+    username: Option<&str>,
+) -> AppResult<(Option<String>, Option<String>, Option<String>, Option<String>)> {
+    let fn_opt = match first_name {
+        Some(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return Err(AppError::bad_request("名字（First Name）不能为空"));
+            }
+            if t.chars().count() > 64 {
+                return Err(AppError::bad_request("名字长度不能超过 64 字符"));
+            }
+            Some(t.to_string())
+        }
+        None => None,
+    };
+    let ln_opt = match last_name {
+        Some(s) => {
+            let t = s.trim();
+            if t.chars().count() > 64 {
+                return Err(AppError::bad_request("姓氏长度不能超过 64 字符"));
+            }
+            Some(t.to_string())
+        }
+        None => None,
+    };
+    let about_opt = match about {
+        Some(s) => {
+            let t = s.trim();
+            if t.chars().count() > 140 {
+                return Err(AppError::bad_request("个人简介不能超过 140 字符（非会员上限 70 字符）"));
+            }
+            Some(t.to_string())
+        }
+        None => None,
+    };
+    let uname_opt = match username {
+        Some(s) => {
+            let clean = s.trim().trim_start_matches('@').trim();
+            if clean.is_empty() {
+                Some(String::new())
+            } else {
+                let valid = clean.len() >= 5
+                    && clean.len() <= 32
+                    && clean.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                    && clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && !clean.ends_with('_')
+                    && !clean.contains("__");
+                if !valid {
+                    return Err(AppError::bad_request(
+                        "用户名需为 5–32 位字母/数字/下划线，以字母开头且不能含连续或结尾下划线（留空可清除）",
+                    ));
+                }
+                Some(clean.to_string())
+            }
+        }
+        None => None,
+    };
+    if fn_opt.is_none() && ln_opt.is_none() && about_opt.is_none() && uname_opt.is_none() {
+        return Err(AppError::bad_request("请至少修改姓名、简介或用户名中的一项"));
+    }
+    Ok((fn_opt, ln_opt, about_opt, uname_opt))
+}
+
+/// 在线即时更新单个 Telegram 账号的姓名、简介（`account.updateProfile`）与公开 `@username`（`account.updateUsername`）。
+#[allow(clippy::too_many_arguments)]
+pub async fn update_account_live_profile(
+    account: &AccountRecord,
+    settings: &AppSettings,
+    history_pool: &Arc<HistoryClientPool>,
+    first_name: Option<String>,
+    last_name: Option<String>,
+    about: Option<String>,
+    username: Option<String>,
+) -> AppResult<Vec<&'static str>> {
+    let lease = history_pool.acquire_task_session(account, settings).await?;
+    let mut updated = Vec::new();
+
+    if first_name.is_some() || last_name.is_some() || about.is_some() {
+        let req = tl::functions::account::UpdateProfile {
+            first_name: first_name.clone(),
+            last_name: last_name.clone(),
+            about: about.clone(),
+        };
+        match tokio::time::timeout(Duration::from_secs(15), lease.client().invoke(&req)).await {
+            Ok(Ok(_)) => {
+                if first_name.is_some() || last_name.is_some() {
+                    updated.push("姓名");
+                }
+                if about.is_some() {
+                    updated.push("简介");
+                }
+            }
+            Ok(Err(e)) => {
+                if is_auth_invalid_error(&e)
+                    || is_account_frozen_error(&e)
+                    || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                {
+                    lease.invalidate().await;
+                }
+                return Err(AppError::bad_request(safe_invocation_error(&e)));
+            }
+            Err(_) => return Err(AppError::bad_request("修改账号姓名/简介超时")),
+        }
+    }
+
+    if let Some(uname) = username {
+        if !updated.is_empty() {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        let req = tl::functions::account::UpdateUsername {
+            username: uname.clone(),
+        };
+        match tokio::time::timeout(Duration::from_secs(15), lease.client().invoke(&req)).await {
+            Ok(Ok(_)) => {
+                updated.push(if uname.is_empty() {
+                    "已清除用户名"
+                } else {
+                    "用户名"
+                });
+            }
+            Ok(Err(e)) => {
+                if is_auth_invalid_error(&e)
+                    || is_account_frozen_error(&e)
+                    || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                {
+                    lease.invalidate().await;
+                }
+                return Err(AppError::bad_request(safe_invocation_error(&e)));
+            }
+            Err(_) => return Err(AppError::bad_request("修改账号用户名超时")),
+        }
+    }
+
+    Ok(updated)
+}
+
+/// 校验账号生日合法性（支持公历月份与闰年 2 月 29 日检查，年份可选且限制在 1900–2025）。
+pub(crate) fn validate_account_birthday(
+    day: i32,
+    month: i32,
+    year: Option<i32>,
+) -> AppResult<tl::types::Birthday> {
+    if !(1..=12).contains(&month) {
+        return Err(AppError::bad_request("生日月份需在 1–12 之间"));
+    }
+    if let Some(y) = year {
+        if !(1900..=2025).contains(&y) {
+            return Err(AppError::bad_request("生日年份需在 1900–2025 之间（或留空隐藏年份）"));
+        }
+    }
+    let is_leap = match year {
+        Some(y) => (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0),
+        None => true, // 隐藏年份时允许 2 月 29 日
+    };
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 31,
+    };
+    if !(1..=max_day).contains(&day) {
+        return Err(AppError::bad_request(format!(
+            "{month} 月的日期需在 1–{max_day} 之间"
+        )));
+    }
+    Ok(tl::types::Birthday { day, month, year })
+}
+
+/// 在线设置或清除单个 Telegram 账号的个人生日（`account.updateBirthday`）。
+pub async fn update_account_birthday(
+    account: &AccountRecord,
+    settings: &AppSettings,
+    history_pool: &Arc<HistoryClientPool>,
+    birthday: Option<tl::types::Birthday>,
+) -> AppResult<&'static str> {
+    let lease = history_pool.acquire_task_session(account, settings).await?;
+    let req = tl::functions::account::UpdateBirthday {
+        birthday: birthday.clone().map(tl::enums::Birthday::Birthday),
+    };
+    match tokio::time::timeout(Duration::from_secs(15), lease.client().invoke(&req)).await {
+        Ok(Ok(_)) => Ok(if birthday.is_some() {
+            "生日"
+        } else {
+            "已清除生日"
+        }),
+        Ok(Err(e)) => {
+            if is_auth_invalid_error(&e)
+                || is_account_frozen_error(&e)
+                || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+            {
+                lease.invalidate().await;
+            }
+            Err(AppError::bad_request(safe_invocation_error(&e)))
+        }
+        Err(_) => Err(AppError::bad_request("更新账号生日超时")),
+    }
+}
+
+/// 在线即时更换或清除单个 Telegram 账号的头像（支持先清空全部历史头像再上传新方形 JPEG）。
+pub async fn update_account_live_avatar(
+    account: &AccountRecord,
+    settings: &AppSettings,
+    history_pool: &Arc<HistoryClientPool>,
+    avatar_jpeg: Option<Vec<u8>>,
+    clear_old: bool,
+) -> AppResult<(usize, bool)> {
+    if avatar_jpeg.is_none() && !clear_old {
+        return Err(AppError::bad_request("请上传新头像图片或选择清除历史头像"));
+    }
+    let lease = history_pool.acquire_task_session(account, settings).await?;
+    let client = lease.client();
+    let mut deleted_count = 0usize;
+
+    if clear_old {
+        let photos_enum = match tokio::time::timeout(
+            Duration::from_secs(15),
+            client.invoke(&tl::functions::photos::GetUserPhotos {
+                user_id: tl::enums::InputUser::UserSelf,
+                offset: 0,
+                max_id: 0,
+                limit: 100,
+            }),
+        )
+        .await
+        {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => {
+                if is_auth_invalid_error(&e)
+                    || is_account_frozen_error(&e)
+                    || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                {
+                    lease.invalidate().await;
+                }
+                return Err(AppError::bad_request(safe_invocation_error(&e)));
+            }
+            Err(_) => return Err(AppError::bad_request("拉取历史头像列表超时")),
+        };
+        let raw_photos = match photos_enum {
+            tl::enums::photos::Photos::Photos(p) => p.photos,
+            tl::enums::photos::Photos::Slice(p) => p.photos,
+        };
+        let input_photos: Vec<tl::enums::InputPhoto> = raw_photos
+            .into_iter()
+            .filter_map(|p| match p {
+                tl::enums::Photo::Photo(photo) => {
+                    Some(tl::enums::InputPhoto::Photo(tl::types::InputPhoto {
+                        id: photo.id,
+                        access_hash: photo.access_hash,
+                        file_reference: photo.file_reference,
+                    }))
+                }
+                tl::enums::Photo::Empty(_) => None,
+            })
+            .collect();
+        if !input_photos.is_empty() {
+            deleted_count = input_photos.len();
+            match tokio::time::timeout(
+                Duration::from_secs(15),
+                client.invoke(&tl::functions::photos::DeletePhotos { id: input_photos }),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    if is_auth_invalid_error(&e)
+                        || is_account_frozen_error(&e)
+                        || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                    {
+                        lease.invalidate().await;
+                    }
+                    return Err(AppError::bad_request(safe_invocation_error(&e)));
+                }
+                Err(_) => return Err(AppError::bad_request("清理历史头像超时")),
+            }
+        }
+    }
+
+    let mut uploaded_new = false;
+    if let Some(jpeg) = avatar_jpeg {
+        if clear_old && deleted_count > 0 {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        let mut cursor = Cursor::new(jpeg.as_slice());
+        let uploaded = match tokio::time::timeout(
+            Duration::from_secs(30),
+            client.upload_stream(&mut cursor, jpeg.len(), "avatar.jpg".to_string()),
+        )
+        .await
+        {
+            Ok(Ok(u)) => u,
+            Ok(Err(e)) => return Err(AppError::bad_request(format!("上传头像文件失败: {e}"))),
+            Err(_) => return Err(AppError::bad_request("上传头像文件超时")),
+        };
+        match tokio::time::timeout(
+            Duration::from_secs(20),
+            client.invoke(&tl::functions::photos::UploadProfilePhoto {
+                fallback: false,
+                bot: None,
+                file: Some(uploaded.raw),
+                video: None,
+                video_start_ts: None,
+                video_emoji_markup: None,
+            }),
+        )
+        .await
+        {
+            Ok(Ok(_)) => uploaded_new = true,
+            Ok(Err(e)) => {
+                if is_auth_invalid_error(&e)
+                    || is_account_frozen_error(&e)
+                    || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                {
+                    lease.invalidate().await;
+                }
+                return Err(AppError::bad_request(safe_invocation_error(&e)));
+            }
+            Err(_) => return Err(AppError::bad_request("设置新头像超时")),
+        }
+    }
+
+    Ok((deleted_count, uploaded_new))
+}
+
+/// 构造 `account.updatePersonalChannel` 所需的 `InputChannel`（支持 Bot API `-100...` 或裸频道 ID；留空/0 表示解绑）。
+pub(crate) fn build_personal_channel_input(
+    channel_id: Option<i64>,
+    access_hash: Option<i64>,
+) -> AppResult<tl::enums::InputChannel> {
+    let Some(gid) = channel_id.filter(|&v| v != 0) else {
+        return Ok(tl::enums::InputChannel::Empty);
+    };
+    let bare_id = if gid < 0 {
+        let pid = grammers_session::types::PeerId::from_bot_api_dialog_id(gid)
+            .ok_or_else(|| AppError::bad_request("无效的频道 ID"))?;
+        if pid.kind() != grammers_session::types::PeerKind::Channel {
+            return Err(AppError::bad_request("仅支持绑定公开广播频道，不能绑定普通群组"));
+        }
+        pid.bare_id()
+            .ok_or_else(|| AppError::bad_request("无效的频道 ID"))?
+    } else {
+        gid
+    };
+    let ah = access_hash.ok_or_else(|| {
+        AppError::bad_request("缺少频道访问凭据（access_hash），请先刷新该账号群组列表后重试")
+    })?;
+    Ok(tl::enums::InputChannel::Channel(tl::types::InputChannel {
+        channel_id: bare_id,
+        access_hash: ah,
+    }))
+}
+
+/// 绑定或解绑账号个人主页资料卡展示的公开频道（`account.updatePersonalChannel`）。
+pub async fn update_account_personal_channel(
+    account: &AccountRecord,
+    settings: &AppSettings,
+    history_pool: &Arc<HistoryClientPool>,
+    channel_id: Option<i64>,
+    access_hash: Option<i64>,
+) -> AppResult<bool> {
+    let input_channel = build_personal_channel_input(channel_id, access_hash)?;
+    let bound = !matches!(input_channel, tl::enums::InputChannel::Empty);
+    let lease = history_pool.acquire_task_session(account, settings).await?;
+    match tokio::time::timeout(
+        Duration::from_secs(15),
+        lease
+            .client()
+            .invoke(&tl::functions::account::UpdatePersonalChannel {
+                channel: input_channel,
+            }),
+    )
+    .await
+    {
+        Ok(Ok(_)) => Ok(bound),
+        Ok(Err(e)) => {
+            if is_auth_invalid_error(&e)
+                || is_account_frozen_error(&e)
+                || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+            {
+                lease.invalidate().await;
+            }
+            Err(AppError::bad_request(safe_invocation_error(&e)))
+        }
+        Err(_) => Err(AppError::bad_request("更新主页绑定频道超时")),
+    }
 }

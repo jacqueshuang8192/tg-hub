@@ -3,7 +3,7 @@
  * 批量退群视图：按自定义随机间隔跨账号批量退出已加群组/频道，后端自动跳过群主保护。
  */
 import { computed, ref, watch } from 'vue'
-import { FolderOpen, LogOut, RotateCcw, X } from 'lucide-vue-next'
+import { FolderOpen, LogOut, RotateCcw, Sparkles, X } from 'lucide-vue-next'
 import {
   api,
   canResumeTask,
@@ -21,6 +21,57 @@ const taskName = ref('')
 const interval = ref(5)
 const intervalMax = ref<number | string>('')
 const starting = ref(false)
+const smartLoading = ref(false)
+
+/** 智能一键从群组资产库载入需清理目标（禁言/只读群、小群 <50 人、或低群发成功率死群），自动跳过群主保护。 */
+async function smartFillLeaveTargets(mode: 'readonly' | 'small' | 'low_health') {
+  if (smartLoading.value || starting.value) return
+  smartLoading.value = true
+  try {
+    const res = await api.listGroupDirectory()
+    const entries = res.entries || []
+    const existingKeys = new Set(targets.value.map((t) => `${t.account_id}:${t.group_id}`))
+    let added = 0
+    for (const e of entries) {
+      if (mode === 'small') {
+        const cnt = e.participants_count ?? 0
+        if (cnt <= 0 || cnt >= 50) continue
+      } else if (mode === 'low_health') {
+        const totalSent = (e.sent_ok || 0) + (e.sent_fail || 0)
+        if (totalSent < 2 || (e.success_rate_pct ?? 100) >= 50) continue
+      }
+      for (const c of e.covered_accounts || []) {
+        if (c.is_creator) continue
+        if (mode === 'readonly' && (e.is_broadcast || c.can_post)) continue
+        const key = `${c.account_id}:${e.group_id}`
+        if (existingKeys.has(key)) continue
+        existingKeys.add(key)
+        targets.value.push({
+          account_id: c.account_id,
+          account_label: c.account_label,
+          group_id: e.group_id,
+          group_title: e.title,
+          group_type: e.group_type,
+          access_hash: c.access_hash,
+          peer_kind: e.peer_kind,
+        })
+        added += 1
+      }
+    }
+    const lbl =
+      mode === 'readonly' ? '只读/禁言群' : mode === 'small' ? '小群 (<50人)' : '低成功率群 (<50%)'
+    if (added > 0) {
+      if (!taskName.value.trim()) taskName.value = `智能清理${lbl}`
+      toast(`已智能载入 ${added} 个${lbl}退群目标（已自动跳过群主）`, 'success')
+    } else {
+      toast(`当前群组资产库缓存中未发现新的${lbl}（请先刷新已加群缓存）`, 'info')
+    }
+  } catch (e: any) {
+    toast(e?.message || '智能筛选退群目标失败', 'error')
+  } finally {
+    smartLoading.value = false
+  }
+}
 
 /** 若某账号被删除，自动从待退群目标列表中清理对应条目。 */
 watch(
@@ -169,7 +220,35 @@ async function del(id: string) {
             跨账号选择已加入的群组或频道按间隔依次退出；当前账号为群主时自动跳过保护。
           </p>
         </div>
-        <div class="flex items-center gap-2">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            class="btn btn-xs"
+            :disabled="starting || smartLoading"
+            title="从全号已加群缓存中一键载入所有非群主且无法发言的只读/禁言群"
+            @click="smartFillLeaveTargets('readonly')"
+          >
+            <Sparkles class="h-3 w-3 text-amber-500" />
+            载入只读/禁言群
+          </button>
+          <button
+            type="button"
+            class="btn btn-xs"
+            :disabled="starting || smartLoading"
+            title="一键载入成员数少于 50 人的非群主小群"
+            @click="smartFillLeaveTargets('small')"
+          >
+            载入小群 (&lt;50人)
+          </button>
+          <button
+            type="button"
+            class="btn btn-xs"
+            :disabled="starting || smartLoading"
+            title="一键载入历史群发成功率低于 50% 的非群主低质量群"
+            @click="smartFillLeaveTargets('low_health')"
+          >
+            载入低成功率群
+          </button>
           <button class="btn btn-primary btn-sm" :disabled="starting" @click="pickerOpen = true">
             <FolderOpen class="h-3.5 w-3.5" />
             选择退群目标（<span class="tabular-nums">{{ targets.length }}</span>）

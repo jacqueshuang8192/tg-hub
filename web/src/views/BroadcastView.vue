@@ -14,6 +14,7 @@ import {
   isTaskRunning,
   statusBadgeClass,
   type BroadcastTarget,
+  type ForumTopicInfo,
 } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
 import MessageTemplateBar from '../components/MessageTemplateBar.vue'
@@ -34,10 +35,11 @@ const initialDraft = readSessionDraft(DRAFT_KEY)
 const pickerOpen = ref(false)
 const targets = ref<BroadcastTarget[]>(Array.isArray(initialDraft.targets) ? initialDraft.targets : [])
 const taskName = ref<string>(typeof initialDraft.taskName === 'string' ? initialDraft.taskName : '')
-const mode = ref<'text' | 'photo' | 'document' | 'forward'>(
+const mode = ref<'text' | 'photo' | 'document' | 'forward' | 'poll'>(
   initialDraft.mode === 'photo' ||
     initialDraft.mode === 'document' ||
-    initialDraft.mode === 'forward'
+    initialDraft.mode === 'forward' ||
+    initialDraft.mode === 'poll'
     ? initialDraft.mode
     : 'text',
 )
@@ -49,8 +51,40 @@ const parseMode = ref<'plain' | 'markdown' | 'html'>(
 const dropAuthor = ref<boolean>(Boolean(initialDraft.dropAuthor))
 const noWebpage = ref<boolean>(Boolean(initialDraft.noWebpage))
 const silent = ref<boolean>(Boolean(initialDraft.silent))
+const sendAsAlbum = ref<boolean>(Boolean(initialDraft.sendAsAlbum))
+const mediaSpoiler = ref<boolean>(Boolean(initialDraft.mediaSpoiler))
 const text = ref<string>(typeof initialDraft.text === 'string' ? initialDraft.text : '')
 const link = ref<string>(typeof initialDraft.link === 'string' ? initialDraft.link : '')
+const pollQuestion = ref<string>(typeof initialDraft.pollQuestion === 'string' ? initialDraft.pollQuestion : '')
+const pollOptions = ref<string[]>(
+  Array.isArray(initialDraft.pollOptions) && initialDraft.pollOptions.length >= 2
+    ? initialDraft.pollOptions.map((s: any) => String(s ?? ''))
+    : ['', ''],
+)
+const pollPublicVoters = ref<boolean>(Boolean(initialDraft.pollPublicVoters))
+const pollMultipleChoice = ref<boolean>(Boolean(initialDraft.pollMultipleChoice))
+const pollQuiz = ref<boolean>(Boolean(initialDraft.pollQuiz))
+const pollCorrectOption = ref<number>(
+  typeof initialDraft.pollCorrectOption === 'number' ? initialDraft.pollCorrectOption : 0,
+)
+const pollSolution = ref<string>(typeof initialDraft.pollSolution === 'string' ? initialDraft.pollSolution : '')
+
+function addPollOption() {
+  if (pollOptions.value.length >= 10) return
+  pollOptions.value.push('')
+}
+
+function removePollOption(idx: number) {
+  if (pollOptions.value.length <= 2) return
+  pollOptions.value.splice(idx, 1)
+  if (pollCorrectOption.value >= pollOptions.value.length) {
+    pollCorrectOption.value = 0
+  }
+}
+
+watch(pollQuiz, (isQuiz) => {
+  if (isQuiz) pollMultipleChoice.value = false
+})
 const uploadedImages = ref<{ path: string; preview: string }[]>([])
 const uploadingImg = ref(false)
 const uploadedMedia = ref<{ path: string; filename: string; size: number; is_video: boolean } | null>(
@@ -122,6 +156,52 @@ const showAltTexts = ref<boolean>(Boolean(altTextsRaw.value.trim()))
 const aiGeneratingVariants = ref(false)
 const showTopicEditor = ref<boolean>(false)
 const showAdvancedStrategy = ref<boolean>(false)
+const forumTopicsCache = ref<Record<string, { is_forum: boolean; topics: ForumTopicInfo[] }>>({})
+const loadingTopicsKey = ref<string>('')
+
+function topicCacheKey(t: BroadcastTarget): string {
+  return `${t.account_id}:${t.group_id}`
+}
+
+async function fetchTopicsForTarget(t: BroadcastTarget) {
+  const key = topicCacheKey(t)
+  if (loadingTopicsKey.value === key) return
+  loadingTopicsKey.value = key
+  try {
+    const res = await api.listForumTopics(t.account_id, t.group_id, {
+      access_hash: t.access_hash,
+      limit: 100,
+    })
+    if (isUnmounted) return
+    forumTopicsCache.value = {
+      ...forumTopicsCache.value,
+      [key]: { is_forum: res.is_forum, topics: res.topics || [] },
+    }
+    if (!res.is_forum) {
+      toast(`「${t.group_title}」不是话题超级群（普通群无需填写子话题 ID）`, 'info')
+    } else if (res.topics.length === 0) {
+      toast(`「${t.group_title}」未读取到可用子话题`, 'info')
+    } else {
+      toast(`已读取「${t.group_title}」${res.topics.length} 个子话题，可直接下拉选择`, 'success')
+    }
+  } catch (e: any) {
+    if (!isUnmounted) toast(e.message || '读取群子话题失败', 'error')
+  } finally {
+    if (loadingTopicsKey.value === key) loadingTopicsKey.value = ''
+  }
+}
+
+function forumTopicOptionsFor(t: BroadcastTarget) {
+  const entry = forumTopicsCache.value[topicCacheKey(t)]
+  if (!entry || !entry.is_forum) return []
+  return [
+    { value: '', label: '默认通用区（不指定话题）' },
+    ...entry.topics.map((tp) => ({
+      value: String(tp.id),
+      label: `${tp.pinned ? '📌 ' : ''}${tp.closed ? '🔒 ' : ''}#${tp.id} ${tp.title}${tp.closed ? ' (已关闭)' : ''}`,
+    })),
+  ]
+}
 let isUnmounted = false
 let draftResetSeq = 0
 
@@ -139,6 +219,12 @@ const activeStrategySummaryChips = computed(() => {
   if (autoLeave.value) chips.push('禁言自动退群')
   if (noWebpage.value) chips.push('无链接预览')
   if (silent.value) chips.push('静默推送')
+  if (mode.value === 'photo' && sendAsAlbum.value && uploadedImages.value.length >= 2) {
+    chips.push(`相册组 (${Math.min(10, uploadedImages.value.length)}张)`)
+  }
+  if ((mode.value === 'photo' || mode.value === 'document') && mediaSpoiler.value) {
+    chips.push('剧透遮罩')
+  }
   const dailyCap = Math.min(10000, Math.max(0, Math.floor(Number(dailyLimitPerAccount.value) || 0)))
   if (dailyCap > 0) {
     chips.push(`日上限 ${dailyCap}`)
@@ -234,6 +320,13 @@ function clearBroadcastDraft() {
     altTextsRaw.value = ''
     showAltTexts.value = false
     link.value = ''
+    pollQuestion.value = ''
+    pollOptions.value = ['', '']
+    pollPublicVoters.value = false
+    pollMultipleChoice.value = false
+    pollQuiz.value = false
+    pollCorrectOption.value = 0
+    pollSolution.value = ''
     targets.value = []
     uploadedImages.value = []
     uploadedMedia.value = null
@@ -241,6 +334,8 @@ function clearBroadcastDraft() {
     activeEnd.value = ''
     noWebpage.value = false
     silent.value = false
+    sendAsAlbum.value = false
+    mediaSpoiler.value = false
     shuffleTargets.value = false
     deletePrevious.value = false
     pinAfterSend.value = false
@@ -258,16 +353,101 @@ function consumeBroadcastDraftTargets() {
     dedupGroupAcrossAccounts.value = true
     toast(`已带入 ${targets.value.length} 个群发目标`, 'info')
   }
+  if (store.broadcastForwardDraftLink) {
+    const url = store.broadcastForwardDraftLink
+    store.broadcastForwardDraftLink = ''
+    mode.value = 'forward'
+    link.value = url
+    toast('已带入帖子链接并切换至「转发帖子」群发模式', 'info')
+  }
+}
+
+function consumeBroadcastTaskEditLoad() {
+  const loaded = store.taskEditLoad
+  if (!loaded || loaded.kind !== 'broadcast') return
+  store.taskEditLoad = null
+  const c = loaded.config || {}
+  const validAccIds = new Set(store.accounts.map((a) => a.id))
+  const rawTargets: BroadcastTarget[] = Array.isArray(c.targets) ? c.targets : []
+  targets.value =
+    validAccIds.size > 0 || store.authenticated
+      ? rawTargets.filter((t) => validAccIds.has(t.account_id))
+      : [...rawTargets]
+  taskName.value = loaded.name ? `${loaded.name} (修订)` : ''
+  const content = c.content || {}
+  mode.value =
+    content.kind === 'photo' ||
+    content.kind === 'document' ||
+    content.kind === 'forward' ||
+    content.kind === 'poll'
+      ? content.kind
+      : 'text'
+  if (content.poll && typeof content.poll === 'object') {
+    pollQuestion.value = typeof content.poll.question === 'string' ? content.poll.question : ''
+    pollOptions.value =
+      Array.isArray(content.poll.options) && content.poll.options.length >= 2
+        ? content.poll.options.map((s: any) => String(s ?? ''))
+        : ['', '']
+    pollPublicVoters.value = Boolean(content.poll.public_voters)
+    pollMultipleChoice.value = Boolean(content.poll.multiple_choice)
+    pollQuiz.value = Boolean(content.poll.quiz)
+    pollCorrectOption.value =
+      typeof content.poll.correct_option === 'number' ? content.poll.correct_option : 0
+    pollSolution.value = typeof content.poll.solution === 'string' ? content.poll.solution : ''
+  }
+  parseMode.value =
+    content.parse_mode === 'markdown' || content.parse_mode === 'html' ? content.parse_mode : 'plain'
+  text.value = typeof content.text === 'string' ? content.text : ''
+  link.value = typeof content.link === 'string' ? content.link : ''
+  dropAuthor.value = Boolean(content.drop_author)
+  noWebpage.value = Boolean(content.no_webpage)
+  silent.value = Boolean(content.silent)
+  sendAsAlbum.value = Boolean(content.send_as_album)
+  mediaSpoiler.value = Boolean(content.spoiler)
+  uploadedImages.value = []
+  uploadedMedia.value = null
+  altTextsRaw.value = Array.isArray(c.alt_texts) ? c.alt_texts.join('\n---\n') : ''
+  showAltTexts.value = Boolean(altTextsRaw.value.trim())
+  rounds.value = typeof c.rounds === 'number' ? c.rounds : 1
+  roundInterval.value = typeof c.round_interval === 'number' ? c.round_interval : 60
+  sendInterval.value = typeof c.interval === 'number' ? c.interval : 10
+  sendIntervalMax.value = c.interval_max != null ? Number(c.interval_max) : ''
+  concurrency.value = typeof c.concurrency === 'number' ? Math.max(1, Math.min(5, c.concurrency)) : 1
+  activeStart.value = typeof c.active_start === 'string' ? c.active_start : ''
+  activeEnd.value = typeof c.active_end === 'string' ? c.active_end : ''
+  autoLeave.value = Boolean(c.auto_leave)
+  slowmodeSkipSecs.value = typeof c.slowmode_skip_secs === 'number' ? c.slowmode_skip_secs : 60
+  shuffleTargets.value = Boolean(c.shuffle_targets)
+  deletePrevious.value = Boolean(c.delete_previous)
+  pinAfterSend.value = Boolean(c.pin_after_send)
+  dedupGroupAcrossAccounts.value = Boolean(c.dedup_group_across_accounts)
+  autoDeleteAfterSecs.value = typeof c.auto_delete_after_secs === 'number' ? c.auto_delete_after_secs : 0
+  dailyLimitPerAccount.value = typeof c.daily_limit_per_account === 'number' ? c.daily_limit_per_account : 0
+  standbyTag.value = typeof c.standby_tag === 'string' ? c.standby_tag : ''
+  const mediaHint =
+    mode.value === 'photo' || mode.value === 'document'
+      ? '（图片/附件需重新选择本地文件上传）'
+      : ''
+  toast(`已载入群发任务「${loaded.name}」的全部参数，微调后即可启动${mediaHint}`, 'info')
+  window.scrollTo({ top: 0, behavior: 'smooth' })
 }
 
 onMounted(() => {
   consumeBroadcastDraftTargets()
+  consumeBroadcastTaskEditLoad()
 })
 
 watch(
-  () => store.broadcastDraftTargets.length,
-  (len) => {
-    if (len > 0) consumeBroadcastDraftTargets()
+  () => [store.broadcastDraftTargets.length, store.broadcastForwardDraftLink] as const,
+  ([len, fwd]) => {
+    if (len > 0 || fwd) consumeBroadcastDraftTargets()
+  },
+)
+
+watch(
+  () => store.taskEditLoad,
+  (val) => {
+    if (val?.kind === 'broadcast') consumeBroadcastTaskEditLoad()
   },
 )
 
@@ -280,9 +460,18 @@ watch(
     dropAuthor,
     noWebpage,
     silent,
+    sendAsAlbum,
+    mediaSpoiler,
     text,
     altTextsRaw,
     link,
+    pollQuestion,
+    pollOptions,
+    pollPublicVoters,
+    pollMultipleChoice,
+    pollQuiz,
+    pollCorrectOption,
+    pollSolution,
     rounds,
     roundInterval,
     sendInterval,
@@ -310,9 +499,18 @@ watch(
       dropAuthor: dropAuthor.value,
       noWebpage: noWebpage.value,
       silent: silent.value,
+      sendAsAlbum: sendAsAlbum.value,
+      mediaSpoiler: mediaSpoiler.value,
       text: text.value,
       altTextsRaw: altTextsRaw.value,
       link: link.value,
+      pollQuestion: pollQuestion.value,
+      pollOptions: [...pollOptions.value],
+      pollPublicVoters: pollPublicVoters.value,
+      pollMultipleChoice: pollMultipleChoice.value,
+      pollQuiz: pollQuiz.value,
+      pollCorrectOption: pollCorrectOption.value,
+      pollSolution: pollSolution.value,
       rounds: rounds.value,
       roundInterval: roundInterval.value,
       sendInterval: sendInterval.value,
@@ -336,7 +534,13 @@ watch(
 
 const hasDraftContent = computed(
   () =>
-    Boolean(taskName.value.trim() || text.value.trim() || link.value.trim() || targets.value.length > 0),
+    Boolean(
+      taskName.value.trim() ||
+        text.value.trim() ||
+        link.value.trim() ||
+        pollQuestion.value.trim() ||
+        targets.value.length > 0,
+    ),
 )
 
 // Schedule modal state
@@ -525,6 +729,20 @@ function buildBroadcastPayload() {
       drop_author: dropAuthor.value,
       no_webpage: noWebpage.value,
       silent: silent.value,
+      send_as_album: mode.value === 'photo' && sendAsAlbum.value && uploadedImages.value.length >= 2,
+      spoiler: (mode.value === 'photo' || mode.value === 'document') && mediaSpoiler.value,
+      poll:
+        mode.value === 'poll'
+          ? {
+              question: pollQuestion.value.trim(),
+              options: pollOptions.value.map((s) => s.trim()).filter(Boolean),
+              public_voters: pollPublicVoters.value,
+              multiple_choice: pollQuiz.value ? false : pollMultipleChoice.value,
+              quiz: pollQuiz.value,
+              correct_option: pollQuiz.value ? pollCorrectOption.value : null,
+              solution: pollQuiz.value ? pollSolution.value.trim() : '',
+            }
+          : null,
     },
     interval: Math.max(1, Math.min(86400, Math.floor(Number(sendInterval.value) || 1))),
     interval_max:
@@ -539,7 +757,7 @@ function buildBroadcastPayload() {
     active_end: activeEnd.value.trim() || null,
     slowmode_skip_secs: Math.max(0, Math.min(86400, Math.floor(Number(slowmodeSkipSecs.value) || 0))),
     shuffle_targets: shuffleTargets.value,
-    alt_texts: mode.value === 'forward' ? [] : parsedAltTexts.value,
+    alt_texts: mode.value === 'forward' || mode.value === 'poll' ? [] : parsedAltTexts.value,
     delete_previous: deletePrevious.value,
     pin_after_send: pinAfterSend.value,
     pin_silent: true,
@@ -620,8 +838,27 @@ function validateBroadcastContentClient(): string | null {
     if (!uploadedMedia.value) return '请先上传要发送的视频、PDF 或文档附件'
   } else if (mode.value === 'forward') {
     if (!link.value.trim()) return '请输入要转发的频道或群组消息链接'
+  } else if (mode.value === 'poll') {
+    const q = pollQuestion.value.trim()
+    if (!q) return '请填写投票问题标题'
+    if (q.length > 255) return '投票问题长度不能超过 255 个字符单位'
+    const cleanOpts = pollOptions.value.map((s) => s.trim()).filter(Boolean)
+    if (cleanOpts.length < 2) return '原生投票至少需要 2 个非空选项'
+    if (cleanOpts.length > 10) return 'Telegram 原生投票最多支持 10 个选项'
+    if (cleanOpts.some((o) => o.length > 100)) return '单个投票选项不能超过 100 个字符单位'
+    if (new Set(cleanOpts.map((o) => o.toLowerCase())).size !== cleanOpts.length) {
+      return '投票选项存在重复内容，请修改后再发送'
+    }
+    if (pollQuiz.value) {
+      if (pollCorrectOption.value < 0 || pollCorrectOption.value >= cleanOpts.length) {
+        return '知识问答模式请先指定一个有效的正确答案选项'
+      }
+      if (pollSolution.value.trim().length > 200) {
+        return '知识问答解析说明不能超过 200 个字符单位'
+      }
+    }
   }
-  if (mode.value !== 'forward') {
+  if (mode.value !== 'forward' && mode.value !== 'poll') {
     if (textUtf16Len.value > textUtf16Limit.value) {
       return `主文案长度 (${textUtf16Len.value}) 超过 Telegram 上限（${textUtf16Limit.value} UTF-16），请精简后再发`
     }
@@ -935,21 +1172,51 @@ async function del(id: string) {
             {{ showTopicEditor ? '收起话题 ID 配置' : 'Forum 子话题 ID 配置' }}
           </button>
         </div>
-        <div v-if="showTopicEditor" class="grid max-h-44 grid-cols-1 gap-1.5 overflow-y-auto border-t border-[var(--line-subtle)] pt-2 sm:grid-cols-2">
+        <div v-if="showTopicEditor" class="grid max-h-56 grid-cols-1 gap-1.5 overflow-y-auto border-t border-[var(--line-subtle)] pt-2 sm:grid-cols-2">
           <div
             v-for="(t, idx) in targets"
             :key="`${t.account_id}_${t.group_id}_${idx}`"
-            class="flex items-center justify-between gap-2 rounded bg-[var(--surface)] px-2.5 py-1.5"
+            class="flex flex-wrap items-center justify-between gap-1.5 rounded bg-[var(--surface)] px-2.5 py-1.5"
           >
-            <span class="truncate text-[var(--ink)]">{{ t.account_label }} → {{ t.group_title }}</span>
-            <input
-              v-model.number="t.topic_id"
-              type="number"
-              min="1"
-              class="input tabular-nums !w-24 !py-0.5 !text-xs"
-              placeholder="话题ID"
-              title="Telegram 话题群（Forum）的子话题 ID，留空发往默认通用区"
-            />
+            <span class="min-w-0 flex-1 truncate text-[var(--ink)]" :title="`${t.account_label} → ${t.group_title}`">
+              {{ t.account_label }} → {{ t.group_title }}
+            </span>
+            <div class="flex shrink-0 items-center gap-1.5">
+              <template v-if="forumTopicsCache[topicCacheKey(t)]?.is_forum && forumTopicsCache[topicCacheKey(t)].topics.length > 0">
+                <AppSelect
+                  :model-value="t.topic_id && Number(t.topic_id) > 0 ? String(Math.floor(Number(t.topic_id))) : ''"
+                  :options="forumTopicOptionsFor(t)"
+                  size="xs"
+                  fit
+                  :menu-min-width="190"
+                  @update:model-value="(val) => { t.topic_id = val ? Number(val) : null }"
+                />
+              </template>
+              <span
+                v-else-if="forumTopicsCache[topicCacheKey(t)] && !forumTopicsCache[topicCacheKey(t)].is_forum"
+                class="text-[10.5px] text-[var(--muted)]"
+              >
+                普通群
+              </span>
+              <input
+                v-else
+                v-model.number="t.topic_id"
+                type="number"
+                min="1"
+                class="input tabular-nums !w-20 !py-0.5 !text-xs"
+                placeholder="话题ID"
+                title="Telegram 话题群（Forum）的子话题 ID，留空发往默认通用区"
+              />
+              <button
+                type="button"
+                class="btn btn-xs !px-2 !py-0.5 !text-[10.5px]"
+                :disabled="loadingTopicsKey === topicCacheKey(t)"
+                title="从 Telegram 实时拉取该群组的 Forum 子话题列表，免手输数字 ID"
+                @click="fetchTopicsForTarget(t)"
+              >
+                {{ loadingTopicsKey === topicCacheKey(t) ? '读取中…' : '读取话题' }}
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -965,6 +1232,7 @@ async function del(id: string) {
                 { k: 'forward', l: '转发频道消息' },
                 { k: 'photo', l: '图片 + 配文' },
                 { k: 'document', l: '视频 / 文件' },
+                { k: 'poll', l: '原生投票 / 问答' },
               ]"
               :key="m.k"
               type="button"
@@ -1072,7 +1340,7 @@ async function del(id: string) {
             />
           </div>
         </div>
-        <MessageTemplateBar v-model="text" category="broadcast" />
+        <MessageTemplateBar v-model="text" category="broadcast" :parse-mode="parseMode" />
         <textarea v-model="text" rows="4" class="textarea" placeholder="请输入要群发的公告或消息内容，支持 {词A|词B} 随机化与 {{group_title}} 变量…"></textarea>
         <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums">
           <span v-if="overLimitAltCount > 0" class="font-medium text-rose-600 dark:text-rose-400">
@@ -1091,6 +1359,100 @@ async function del(id: string) {
             class="textarea text-xs"
             placeholder="第二套群发文案内容…&#10;---&#10;第三套群发文案内容…"
           ></textarea>
+        </div>
+      </div>
+      <div v-else-if="mode === 'poll'" class="space-y-3 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-4">
+        <div>
+          <div class="mb-1 flex items-center justify-between text-xs">
+            <label class="font-medium text-[var(--ink-secondary)]">
+              投票问题标题（支持 Spintax 与 <code v-pre>{{group_title}}</code> / <code v-pre>{{date}}</code>）
+            </label>
+            <span
+              class="tabular-nums text-[11px]"
+              :class="pollQuestion.length > 255 ? 'font-semibold text-rose-600' : 'text-[var(--muted)]'"
+            >
+              {{ pollQuestion.length }} / 255
+            </span>
+          </div>
+          <input
+            v-model="pollQuestion"
+            maxlength="255"
+            class="input !bg-[var(--surface)]"
+            placeholder="例如：大家最期待下期分享哪个主题？"
+          />
+        </div>
+
+        <div class="space-y-1.5">
+          <div class="flex items-center justify-between text-xs">
+            <span class="font-medium text-[var(--ink-secondary)]">
+              投票选项（2–10 项{{ pollQuiz ? '，请勾选左侧单选框标记正确答案' : '' }}）
+            </span>
+            <button
+              type="button"
+              class="btn btn-xs"
+              :disabled="pollOptions.length >= 10"
+              @click="addPollOption"
+            >
+              + 添加选项 ({{ pollOptions.length }}/10)
+            </button>
+          </div>
+          <div
+            v-for="(_opt, idx) in pollOptions"
+            :key="idx"
+            class="flex items-center gap-2"
+          >
+            <input
+              v-if="pollQuiz"
+              type="radio"
+              name="bc_poll_correct"
+              :checked="pollCorrectOption === idx"
+              title="设为正确答案"
+              @change="pollCorrectOption = idx"
+            />
+            <span class="mono w-5 text-center text-[11px] text-[var(--muted)]">{{ idx + 1 }}.</span>
+            <input
+              v-model="pollOptions[idx]"
+              maxlength="100"
+              class="input flex-1 !bg-[var(--surface)] !py-1.5 text-xs"
+              :placeholder="`选项 ${idx + 1}（最多 100 字）`"
+            />
+            <button
+              type="button"
+              class="btn btn-ghost btn-xs"
+              :disabled="pollOptions.length <= 2"
+              title="移除此选项"
+              @click="removePollOption(idx)"
+            >
+              <X class="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-4 pt-1 text-xs text-[var(--ink-secondary)]">
+          <label class="flex cursor-pointer items-center gap-1.5">
+            <input v-model="pollPublicVoters" type="checkbox" />
+            <span>公开投票人（非匿名；广播频道自动匿名）</span>
+          </label>
+          <label class="flex cursor-pointer items-center gap-1.5" :class="pollQuiz ? 'opacity-50' : ''">
+            <input v-model="pollMultipleChoice" type="checkbox" :disabled="pollQuiz" />
+            <span>允许多选</span>
+          </label>
+          <label class="flex cursor-pointer items-center gap-1.5 font-medium text-[var(--accent)]">
+            <input v-model="pollQuiz" type="checkbox" />
+            <span>知识问答模式（Quiz）</span>
+          </label>
+        </div>
+
+        <div v-if="pollQuiz">
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
+            答案解析说明（选填，答题后弹出，最多 200 字）
+          </label>
+          <input
+            v-model="pollSolution"
+            maxlength="200"
+            class="input !bg-[var(--surface)] text-xs"
+            placeholder="例如：正确答案是 A，因为 Telegram 原生投票互动率最高！"
+          />
         </div>
       </div>
       <div v-else-if="mode === 'forward'" class="space-y-2.5">
@@ -1149,8 +1511,12 @@ async function del(id: string) {
           </label>
         </div>
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <MessageTemplateBar v-model="text" category="broadcast" />
-          <div class="flex items-center gap-2">
+          <MessageTemplateBar v-model="text" category="broadcast" :parse-mode="parseMode" />
+          <div class="flex flex-wrap items-center gap-2.5">
+            <label class="flex cursor-pointer items-center gap-1.5 text-xs text-[var(--ink-secondary)]">
+              <input v-model="mediaSpoiler" type="checkbox" />
+              <span>剧透模糊遮罩 (Spoiler)</span>
+            </label>
             <button
               type="button"
               class="btn btn-xs text-[var(--accent)]"
@@ -1221,13 +1587,43 @@ async function del(id: string) {
           <label class="dropzone flex min-w-[240px] flex-1 cursor-pointer flex-col justify-center px-4 py-4">
             <span class="flex items-center gap-1.5 text-xs font-medium text-[var(--ink)]">
               <ImagePlus class="h-4 w-4 text-[var(--muted)]" />
-              {{ uploadingImg ? '图片上传中…' : '点击选择单张或多张配图（上传多张时按群轮换防重复）' }}
+              {{ uploadingImg ? '图片上传中…' : '点击选择单张或多张配图（支持单图轮换或合并相册组发送）' }}
             </span>
             <input type="file" multiple accept="image/*" class="hidden" :disabled="uploadingImg" @change="onUploadPhotos" />
           </label>
         </div>
+        <div
+          v-if="uploadedImages.length > 0"
+          class="flex flex-wrap items-center justify-between gap-2.5 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/65 px-3 py-2 text-xs"
+        >
+          <div v-if="uploadedImages.length >= 2" class="flex flex-wrap items-center gap-2">
+            <span class="font-medium text-[var(--ink-secondary)]">多图发送方式：</span>
+            <div class="segmented">
+              <button
+                type="button"
+                class="segmented-btn !px-2.5 !py-0.5 !text-[11px]"
+                :class="{ 'segmented-btn-active': !sendAsAlbum }"
+                @click="sendAsAlbum = false"
+              >
+                单图轮播防重
+              </button>
+              <button
+                type="button"
+                class="segmented-btn !px-2.5 !py-0.5 !text-[11px]"
+                :class="{ 'segmented-btn-active': sendAsAlbum }"
+                @click="sendAsAlbum = true"
+              >
+                合并为相册组 (一次发 {{ Math.min(10, uploadedImages.length) }} 张)
+              </button>
+            </div>
+          </div>
+          <label class="flex cursor-pointer items-center gap-1.5 text-[var(--ink-secondary)]">
+            <input v-model="mediaSpoiler" type="checkbox" />
+            <span>剧透模糊遮罩（Spoiler，点击图片才展开）</span>
+          </label>
+        </div>
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <MessageTemplateBar v-model="text" category="broadcast" />
+          <MessageTemplateBar v-model="text" category="broadcast" :parse-mode="parseMode" />
           <div class="flex items-center gap-2">
             <button
               type="button"

@@ -12,8 +12,11 @@ import {
   ArrowUpDown,
   Bell,
   Bookmark,
+  CheckCheck,
+  CheckSquare,
   Clock,
   Copy,
+  Folder,
   Inbox,
   KeyRound,
   Pin,
@@ -29,11 +32,13 @@ import {
   accountLabel,
   api,
   isAccountUnavailable,
+  type DialogFolderInfo,
   type DialogNoteRecord,
   type DialogSummary,
+  type GlobalSearchHit,
   type UnifiedInboxItem,
 } from '../../api/client'
-import { store, toast } from '../../stores/app'
+import { askConfirm, store, toast } from '../../stores/app'
 import { getChatDraft } from '../../composables/useChatDrafts'
 import AppSelect from '../AppSelect.vue'
 import InboxHandoverModal from './InboxHandoverModal.vue'
@@ -67,6 +72,7 @@ const emit = defineEmits<{
   (e: 'select-inbox-item', item: UnifiedInboxItem): void
   (e: 'dialog-resolved', dialog: DialogSummary): void
   (e: 'notes-updated', notes: DialogNoteRecord[]): void
+  (e: 'dialogs-marked-read', dialogIds: number[]): void
 }>()
 
 const dialogFilter = ref<DialogFilter>('all')
@@ -75,6 +81,294 @@ const showArchived = ref(true)
 const showNewChat = ref(false)
 const newChatUsername = ref('')
 const resolvingChat = ref(false)
+const openingSavedMessages = ref(false)
+const markingAllRead = ref(false)
+
+const savedDialogInList = computed(() => props.dialogs.find((d) => d.is_self) || null)
+const isActiveSavedMessages = computed(() =>
+  Boolean(savedDialogInList.value && props.activeDialogId === savedDialogInList.value.dialog_id),
+)
+
+const unreadCountInCurrentFilter = computed(() =>
+  props.dialogs.filter(
+    (d) =>
+      d.unread_count > 0 &&
+      (dialogFilter.value === 'all' || d.dialog_type === dialogFilter.value),
+  ).length,
+)
+
+async function handleMarkAllReadInScope() {
+  if (!props.selectedAccountId || markingAllRead.value) return
+  const unreadCnt = unreadCountInCurrentFilter.value
+  if (unreadCnt === 0) {
+    return toast('当前分类下没有未读对话', 'info')
+  }
+  const scopeLabelMap: Record<DialogFilter, string> = {
+    all: '全部会话',
+    private: '私聊',
+    group: '群聊',
+    channel: '频道',
+    bot: '官方 / Bot',
+  }
+  const scopeLabel = scopeLabelMap[dialogFilter.value]
+  const ok = await askConfirm({
+    title: `一键清空「${scopeLabel}」未读红点？`,
+    message: `即将把当前账号「${scopeLabel}」中 ${unreadCnt} 个未读对话在 Telegram 服务端批量标记为已读（单批最多 100 条）。确认继续？`,
+    confirmText: `全部标已读 (${Math.min(unreadCnt, 100)})`,
+  })
+  if (!ok) return
+  markingAllRead.value = true
+  try {
+    const res = await api.markAllDialogsRead(props.selectedAccountId, {
+      scope: dialogFilter.value,
+      limit: 100,
+    })
+    if (res.marked_dialog_ids?.length) {
+      emit('dialogs-marked-read', res.marked_dialog_ids)
+    }
+    toast(res.message || `已清理 ${res.marked_count} 个未读对话`, 'success')
+  } catch (e: any) {
+    toast(e?.message || '批量标记已读失败', 'error')
+  } finally {
+    markingAllRead.value = false
+  }
+}
+
+// Telegram 原生聊天文件夹（Dialog Filters）筛选
+const accountFolders = ref<DialogFolderInfo[]>([])
+const canManageFolders = computed(() => store.role === 'admin' || store.role === 'operator')
+const showFolderComposer = ref(false)
+const savingFolder = ref(false)
+const deletingFolderId = ref<number | null>(null)
+const newFolderTitle = ref('')
+const newFolderContacts = ref(true)
+const newFolderNonContacts = ref(true)
+const newFolderGroups = ref(false)
+const newFolderBroadcasts = ref(false)
+const newFolderBots = ref(false)
+const newFolderExcludeRead = ref(false)
+const newFolderExcludeMuted = ref(false)
+const newFolderExcludeArchived = ref(true)
+
+function applyFolderPreset(kind: 'unread_dm' | 'groups' | 'channels' | 'bots') {
+  newFolderContacts.value = false
+  newFolderNonContacts.value = false
+  newFolderGroups.value = false
+  newFolderBroadcasts.value = false
+  newFolderBots.value = false
+  newFolderExcludeRead.value = false
+  newFolderExcludeMuted.value = false
+  newFolderExcludeArchived.value = true
+  if (kind === 'unread_dm') {
+    newFolderTitle.value = '未读私聊'
+    newFolderContacts.value = true
+    newFolderNonContacts.value = true
+    newFolderExcludeRead.value = true
+  } else if (kind === 'groups') {
+    newFolderTitle.value = '工作群组'
+    newFolderGroups.value = true
+  } else if (kind === 'channels') {
+    newFolderTitle.value = '订阅频道'
+    newFolderBroadcasts.value = true
+  } else {
+    newFolderTitle.value = '机器人'
+    newFolderBots.value = true
+  }
+}
+
+async function submitSaveDialogFolder() {
+  const accId = props.selectedAccountId
+  if (!accId || savingFolder.value) return
+  const title = newFolderTitle.value.trim()
+  if (!title || title.length > 12) return toast('请输入 1–12 字符的文件夹名称', 'error')
+  if (
+    !(
+      newFolderContacts.value ||
+      newFolderNonContacts.value ||
+      newFolderGroups.value ||
+      newFolderBroadcasts.value ||
+      newFolderBots.value
+    )
+  ) {
+    return toast('请至少勾选一种会话类型', 'error')
+  }
+  savingFolder.value = true
+  try {
+    const res = await api.saveAccountDialogFolder(accId, {
+      title,
+      contacts: newFolderContacts.value,
+      non_contacts: newFolderNonContacts.value,
+      groups: newFolderGroups.value,
+      broadcasts: newFolderBroadcasts.value,
+      bots: newFolderBots.value,
+      exclude_muted: newFolderExcludeMuted.value,
+      exclude_read: newFolderExcludeRead.value,
+      exclude_archived: newFolderExcludeArchived.value,
+    })
+    accountFolders.value = res.folders || []
+    showFolderComposer.value = false
+    newFolderTitle.value = ''
+    toast(res.message || `已创建原生文件夹「${title}」`, 'success')
+  } catch (e: any) {
+    toast(e?.message || '创建 Telegram 原生文件夹失败', 'error')
+  } finally {
+    savingFolder.value = false
+  }
+}
+
+async function handleDeleteDialogFolder(folder: DialogFolderInfo) {
+  const accId = props.selectedAccountId
+  if (!accId || deletingFolderId.value !== null || folder.is_chatlist) return
+  if (!window.confirm(`确定从该 Telegram 账号删除原生聊天文件夹「${folder.title}」？（仅删除分类文件夹，不删除聊天记录）`)) {
+    return
+  }
+  deletingFolderId.value = folder.id
+  try {
+    const res = await api.deleteAccountDialogFolder(accId, folder.id)
+    accountFolders.value = res.folders || []
+    if (activeFolderId.value === folder.id) activeFolderId.value = null
+    toast(res.message || `已移除文件夹「${folder.title}」`, 'success')
+  } catch (e: any) {
+    toast(e?.message || '删除文件夹失败', 'error')
+  } finally {
+    deletingFolderId.value = null
+  }
+}
+const activeFolderId = ref<number | null>(null)
+let foldersLoadSeq = 0
+
+// 跨全号所有会话的 Telegram 服务端全文消息检索（messages.searchGlobal）
+const globalSearchMode = ref(false)
+const globalSearchLoading = ref(false)
+const globalSearchHits = ref<GlobalSearchHit[]>([])
+const globalSearchDoneQuery = ref('')
+let globalSearchSeq = 0
+
+async function runGlobalMessageSearch() {
+  const accId = props.selectedAccountId
+  const q = dialogSearch.value.trim()
+  if (!accId) return
+  if (!q) return toast('请输入要跨会话搜索的关键词', 'info')
+  const seq = ++globalSearchSeq
+  globalSearchLoading.value = true
+  try {
+    const scope: 'all' | 'private' | 'group' | 'channel' =
+      dialogFilter.value === 'private' ||
+      dialogFilter.value === 'group' ||
+      dialogFilter.value === 'channel'
+        ? dialogFilter.value
+        : 'all'
+    const res = await api.searchAccountMessagesGlobal(accId, { q, scope, limit: 40 })
+    if (isUnmounted || seq !== globalSearchSeq || props.selectedAccountId !== accId) return
+    globalSearchHits.value = res.hits || []
+    globalSearchDoneQuery.value = res.query
+  } catch (e: any) {
+    if (!isUnmounted && seq === globalSearchSeq) {
+      toast(e?.message || '全号历史消息检索失败', 'error')
+    }
+  } finally {
+    if (seq === globalSearchSeq) globalSearchLoading.value = false
+  }
+}
+
+function openGlobalSearchHit(hit: GlobalSearchHit) {
+  const existing = props.dialogs.find((d) => d.dialog_id === hit.dialog_id)
+  if (existing) {
+    emit('select-dialog', existing)
+    return
+  }
+  const synthetic: DialogSummary = {
+    dialog_id: hit.dialog_id,
+    access_hash: hit.access_hash,
+    dialog_type: hit.dialog_type,
+    peer_kind: hit.peer_kind,
+    title: hit.dialog_title,
+    username: hit.dialog_username,
+    phone: '',
+    is_bot: hit.dialog_type === 'bot',
+    is_official: hit.dialog_id === 777000,
+    is_self: false,
+    unread_count: 0,
+    pinned: false,
+    archived: false,
+    can_send: hit.dialog_type !== 'channel',
+    last_message_id: hit.msg_id,
+    last_message_text: hit.text,
+    last_message_time: hit.date,
+    last_message_ts: hit.date_ts,
+  }
+  emit('select-dialog', synthetic)
+}
+
+watch(
+  () => props.selectedAccountId,
+  () => {
+    globalSearchSeq++
+    globalSearchMode.value = false
+    globalSearchLoading.value = false
+    globalSearchHits.value = []
+    globalSearchDoneQuery.value = ''
+  },
+)
+
+async function loadAccountFolders(accountId: string) {
+  const seq = ++foldersLoadSeq
+  activeFolderId.value = null
+  accountFolders.value = []
+  if (!accountId) return
+  try {
+    const res = await api.listAccountDialogFolders(accountId)
+    if (isUnmounted || seq !== foldersLoadSeq || props.selectedAccountId !== accountId) return
+    accountFolders.value = res.folders || []
+  } catch {
+    if (!isUnmounted && seq === foldersLoadSeq) accountFolders.value = []
+  }
+}
+
+watch(
+  () => [props.selectedAccountId, props.sidebarMode] as const,
+  ([accId, mode]) => {
+    if (mode === 'single' && accId) {
+      void loadAccountFolders(accId)
+    } else if (!accId) {
+      foldersLoadSeq++
+      accountFolders.value = []
+      activeFolderId.value = null
+    }
+  },
+  { immediate: true },
+)
+
+function dialogMatchesFolder(d: DialogSummary, f: DialogFolderInfo): boolean {
+  if (f.pinned_peer_ids.includes(d.dialog_id) || f.include_peer_ids.includes(d.dialog_id)) {
+    return true
+  }
+  if (f.is_chatlist) return false
+  if (f.exclude_peer_ids.includes(d.dialog_id)) return false
+  if (f.exclude_archived && d.archived) return false
+  if (f.exclude_read && d.unread_count <= 0) return false
+  if (d.dialog_type === 'group' && f.groups) return true
+  if (d.dialog_type === 'channel' && f.broadcasts) return true
+  if (d.dialog_type === 'bot' && f.bots) return true
+  if (d.dialog_type === 'private' && (f.contacts || f.non_contacts)) return true
+  return false
+}
+
+const activeFolder = computed(
+  () => accountFolders.value.find((f) => f.id === activeFolderId.value) || null,
+)
+
+const folderCounts = computed(() => {
+  const m = new Map<number, number>()
+  for (const f of accountFolders.value) {
+    let cnt = 0
+    for (const d of props.dialogs) {
+      if (dialogMatchesFolder(d, f)) cnt += 1
+    }
+    m.set(f.id, cnt)
+  }
+  return m
+})
 
 // 全号聚合收件箱状态
 const inboxItems = ref<UnifiedInboxItem[]>([])
@@ -87,6 +381,9 @@ const inboxClaimFilter = ref<'all' | 'unread' | 'unclaimed' | 'mine' | 'followup
 const inboxSortMode = ref<'newest' | 'sla_wait'>('newest')
 const autoAssigning = ref(false)
 const handoverOpen = ref(false)
+const inboxBatchMode = ref(false)
+const inboxSelectedKeys = ref<Set<string>>(new Set())
+const inboxBatchBusy = ref(false)
 const nowEpochSec = ref(Math.floor(Date.now() / 1000))
 let slaTickTimer: ReturnType<typeof setInterval> | null = null
 const inboxPollSecs = ref<number>(readStoredPollSecs())
@@ -226,7 +523,9 @@ const dialogFilterTabs = computed<{ key: DialogFilter; label: string; count: num
 
 const filteredDialogs = computed(() => {
   const q = dialogSearch.value.trim().toLowerCase()
+  const folder = activeFolder.value
   return props.dialogs.filter((d) => {
+    if (folder && !dialogMatchesFolder(d, folder)) return false
     if (!showArchived.value && d.archived) return false
     if (dialogFilter.value !== 'all' && d.dialog_type !== dialogFilter.value) return false
     if (!q) return true
@@ -308,6 +607,90 @@ const filteredUnclaimedCount = computed(
   () =>
     filteredInbox.value.filter((it) => !noteForDialog(it.account_id, it.dialog_id)?.assignee).length,
 )
+
+function inboxItemKey(it: UnifiedInboxItem): string {
+  return `${it.account_id}:${it.dialog_id}`
+}
+
+const visibleSelectedInboxItems = computed(() =>
+  filteredInbox.value.filter((it) => inboxSelectedKeys.value.has(inboxItemKey(it))),
+)
+const allVisibleInboxSelected = computed(
+  () =>
+    filteredInbox.value.length > 0 &&
+    filteredInbox.value.every((it) => inboxSelectedKeys.value.has(inboxItemKey(it))),
+)
+
+function toggleInboxBatchMode() {
+  inboxBatchMode.value = !inboxBatchMode.value
+  if (!inboxBatchMode.value) {
+    inboxSelectedKeys.value = new Set()
+  }
+}
+
+function toggleInboxSelect(it: UnifiedInboxItem) {
+  const key = inboxItemKey(it)
+  const next = new Set(inboxSelectedKeys.value)
+  if (next.has(key)) next.delete(key)
+  else next.add(key)
+  inboxSelectedKeys.value = next
+}
+
+function toggleSelectAllVisibleInbox() {
+  const next = new Set(inboxSelectedKeys.value)
+  if (allVisibleInboxSelected.value) {
+    for (const it of filteredInbox.value) next.delete(inboxItemKey(it))
+  } else {
+    for (const it of filteredInbox.value.slice(0, 50)) next.add(inboxItemKey(it))
+  }
+  inboxSelectedKeys.value = next
+}
+
+async function runInboxBatchAction(action: 'mark_read' | 'claim' | 'resolve') {
+  if (inboxBatchBusy.value) return
+  const targets = visibleSelectedInboxItems.value.slice(0, 50)
+  if (targets.length === 0) return toast('请先勾选要批量处理的对话', 'info')
+  inboxBatchBusy.value = true
+  try {
+    const res = await api.batchInboxAction({
+      action,
+      items: targets.map((it) => ({
+        account_id: it.account_id,
+        dialog_id: it.dialog_id,
+        access_hash: it.access_hash,
+      })),
+    })
+    if (res.updated_notes?.length) {
+      emit('notes-updated', res.updated_notes)
+    }
+    if (action === 'mark_read' && res.succeeded_items?.length) {
+      const doneSet = new Set(res.succeeded_items.map((x) => `${x.account_id}:${x.dialog_id}`))
+      let clearedUnread = 0
+      for (const it of inboxItems.value) {
+        if (doneSet.has(inboxItemKey(it)) && it.unread_count > 0) {
+          clearedUnread += it.unread_count
+          it.unread_count = 0
+        }
+      }
+      if (clearedUnread > 0) {
+        inboxTotalUnread.value = Math.max(0, inboxTotalUnread.value - clearedUnread)
+        syncDocumentTitleUnread(inboxTotalUnread.value)
+      }
+    }
+    const actionLabel =
+      action === 'mark_read' ? '标记已读' : action === 'claim' ? '认领给我' : '标记已解决'
+    toast(
+      `已批量${actionLabel} ${res.succeeded} 条对话${res.failed > 0 ? `（失败 ${res.failed} 条）` : ''}`,
+      res.failed > 0 ? 'info' : 'success',
+    )
+    inboxSelectedKeys.value = new Set()
+    inboxBatchMode.value = false
+  } catch (e: any) {
+    toast(e.message || '批量处理收件箱失败', 'error')
+  } finally {
+    inboxBatchBusy.value = false
+  }
+}
 
 async function runRoundRobinAutoAssign() {
   if (autoAssigning.value) return
@@ -584,7 +967,7 @@ async function startNewChatByUsername() {
   const reqAccId = props.selectedAccountId
   if (!reqAccId || resolvingChat.value) return
   const u = newChatUsername.value.trim()
-  if (!u) return toast('请输入目标 @用户名', 'error')
+  if (!u) return toast('请输入目标 @用户名、t.me 链接、+国际手机号或 me（收藏夹）', 'error')
   resolvingChat.value = true
   try {
     const res = await api.resolveAccountDialog(reqAccId, u)
@@ -597,6 +980,26 @@ async function startNewChatByUsername() {
     if (!isUnmounted) toast(e.message || '查找用户失败', 'error')
   } finally {
     resolvingChat.value = false
+  }
+}
+
+/** 一键直达当前选中账号的 Telegram「收藏夹 (Saved Messages)」云端备忘录。 */
+async function openSavedMessages() {
+  const reqAccId = props.selectedAccountId
+  if (!reqAccId || openingSavedMessages.value) return
+  if (savedDialogInList.value) {
+    emit('select-dialog', savedDialogInList.value)
+    return
+  }
+  openingSavedMessages.value = true
+  try {
+    const res = await api.resolveAccountDialog(reqAccId, 'me')
+    if (isUnmounted || props.selectedAccountId !== reqAccId) return
+    emit('dialog-resolved', res.dialog)
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '打开收藏夹失败', 'error')
+  } finally {
+    openingSavedMessages.value = false
   }
 }
 
@@ -681,10 +1084,31 @@ defineExpose({ stepDialog })
             class="btn btn-sm shrink-0 !px-2.5"
             :class="showNewChat ? '!bg-[var(--accent)] !text-[var(--accent-ink)]' : ''"
             :disabled="!selectedAccountId"
-            title="按 @用户名 发起新私聊"
+            title="按 @用户名、+国际手机号或 me（收藏夹）发起新会话"
             @click="showNewChat = !showNewChat"
           >
             <UserPlus class="h-3.5 w-3.5" />
+          </button>
+          <button
+            class="btn btn-sm shrink-0 !px-2.5"
+            :class="isActiveSavedMessages ? '!bg-amber-100 !text-amber-800 dark:!bg-amber-500/20 dark:!text-amber-200' : ''"
+            :disabled="!selectedAccountId || openingSavedMessages"
+            title="一键打开当前账号的 Telegram 收藏夹 (Saved Messages) 云端备忘录"
+            @click="openSavedMessages"
+          >
+            <Bookmark class="h-3.5 w-3.5" :class="{ 'animate-pulse': openingSavedMessages }" />
+          </button>
+          <button
+            class="btn btn-sm shrink-0 !px-2.5"
+            :disabled="!selectedAccountId || loading || markingAllRead || unreadCountInCurrentFilter === 0"
+            :title="
+              unreadCountInCurrentFilter > 0
+                ? `一键将当前分类下 ${unreadCountInCurrentFilter} 个未读对话标为已读`
+                : '当前分类暂无未读对话'
+            "
+            @click="handleMarkAllReadInScope"
+          >
+            <CheckCheck class="h-3.5 w-3.5" :class="{ 'animate-pulse text-[var(--accent)]': markingAllRead }" />
           </button>
           <button
             class="btn btn-sm shrink-0 !px-2.5"
@@ -700,7 +1124,7 @@ defineExpose({ stepDialog })
           <input
             v-model="newChatUsername"
             class="input flex-1 !bg-[var(--surface)] !py-1 !text-xs mono"
-            placeholder="输入 @用户名 或 t.me/xxx 回车打开…"
+            placeholder="输入 @用户名 / +86138... / me(收藏夹) 回车直达…"
             @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); startNewChatByUsername() } }"
             @keydown.escape.stop="(e) => { if (!e.isComposing && !resolvingChat) showNewChat = false }"
           />
@@ -732,25 +1156,154 @@ defineExpose({ stepDialog })
           </button>
         </div>
 
-        <div class="flex items-center gap-2">
+        <!-- Telegram 原生聊天文件夹分组快捷筛选与新建/删除管理 -->
+        <div
+          v-if="accountFolders.length > 0 || (canManageFolders && props.selectedAccountId)"
+          class="space-y-1.5"
+        >
+          <div class="flex items-center gap-1 overflow-x-auto pb-0.5 text-[11px]">
+            <button
+              v-if="accountFolders.length > 0"
+              type="button"
+              class="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-full border px-2 py-0.5 font-medium transition"
+              :class="
+                activeFolderId === null
+                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                  : 'border-[var(--line-subtle)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)]'
+              "
+              @click="activeFolderId = null"
+            >
+              <Folder class="h-3 w-3" />
+              <span>全部</span>
+            </button>
+            <div
+              v-for="f in accountFolders"
+              :key="f.id"
+              class="inline-flex shrink-0 items-center rounded-full border transition"
+              :class="
+                activeFolderId === f.id
+                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                  : 'border-[var(--line-subtle)] bg-[var(--surface)] text-[var(--ink-secondary)] hover:border-[var(--line)] hover:text-[var(--ink)]'
+              "
+            >
+              <button
+                type="button"
+                class="inline-flex cursor-pointer items-center gap-1 px-2 py-0.5 font-medium"
+                :title="f.is_chatlist ? `共享文件夹：${f.title}` : `Telegram 原生文件夹：${f.title}`"
+                @click="activeFolderId = activeFolderId === f.id ? null : f.id"
+              >
+                <span v-if="f.emoticon">{{ f.emoticon }}</span>
+                <span>{{ f.title }}</span>
+                <span class="tabular-nums opacity-70">{{ folderCounts.get(f.id) || 0 }}</span>
+              </button>
+              <button
+                v-if="canManageFolders && !f.is_chatlist"
+                type="button"
+                class="pr-1.5 text-[var(--muted)] hover:text-rose-500"
+                :disabled="deletingFolderId === f.id"
+                title="从 Telegram 删除此文件夹"
+                @click.stop="handleDeleteDialogFolder(f)"
+              >
+                <X class="h-2.5 w-2.5" />
+              </button>
+            </div>
+            <button
+              v-if="canManageFolders && props.selectedAccountId"
+              type="button"
+              class="inline-flex shrink-0 cursor-pointer items-center gap-0.5 rounded-full border border-dashed border-[var(--line)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--muted)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+              title="在 Telegram 服务端新建原生聊天分组文件夹 (messages.updateDialogFilter)"
+              @click="showFolderComposer = !showFolderComposer"
+            >
+              <span>{{ showFolderComposer ? '收起' : '+ 文件夹' }}</span>
+            </button>
+          </div>
+
+          <div
+            v-if="showFolderComposer && canManageFolders"
+            class="space-y-2 rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-2 text-[11px]"
+          >
+            <div class="flex flex-wrap items-center gap-1">
+              <span class="text-[10px] text-[var(--muted)]">快捷预设:</span>
+              <button type="button" class="btn btn-xs !px-1.5 !py-0 !text-[10px]" @click="applyFolderPreset('unread_dm')">未读私聊</button>
+              <button type="button" class="btn btn-xs !px-1.5 !py-0 !text-[10px]" @click="applyFolderPreset('groups')">工作群组</button>
+              <button type="button" class="btn btn-xs !px-1.5 !py-0 !text-[10px]" @click="applyFolderPreset('channels')">订阅频道</button>
+              <button type="button" class="btn btn-xs !px-1.5 !py-0 !text-[10px]" @click="applyFolderPreset('bots')">机器人</button>
+            </div>
+            <input
+              v-model="newFolderTitle"
+              maxlength="12"
+              class="input !bg-[var(--surface)] !py-1 text-xs"
+              placeholder="文件夹名（≤12字，如：未读私聊）"
+            />
+            <div class="flex flex-wrap gap-x-2.5 gap-y-1 text-[10.5px] text-[var(--ink-secondary)]">
+              <label class="inline-flex cursor-pointer items-center gap-1"><input v-model="newFolderContacts" type="checkbox" class="rounded" />联系人</label>
+              <label class="inline-flex cursor-pointer items-center gap-1"><input v-model="newFolderNonContacts" type="checkbox" class="rounded" />陌生私聊</label>
+              <label class="inline-flex cursor-pointer items-center gap-1"><input v-model="newFolderGroups" type="checkbox" class="rounded" />群组</label>
+              <label class="inline-flex cursor-pointer items-center gap-1"><input v-model="newFolderBroadcasts" type="checkbox" class="rounded" />频道</label>
+              <label class="inline-flex cursor-pointer items-center gap-1"><input v-model="newFolderBots" type="checkbox" class="rounded" />Bot</label>
+            </div>
+            <div class="flex flex-wrap gap-x-2.5 gap-y-1 border-t border-[var(--line-subtle)] pt-1 text-[10.5px] text-[var(--muted)]">
+              <label class="inline-flex cursor-pointer items-center gap-1"><input v-model="newFolderExcludeRead" type="checkbox" class="rounded" />仅未读</label>
+              <label class="inline-flex cursor-pointer items-center gap-1"><input v-model="newFolderExcludeMuted" type="checkbox" class="rounded" />排除静音</label>
+              <label class="inline-flex cursor-pointer items-center gap-1"><input v-model="newFolderExcludeArchived" type="checkbox" class="rounded" />排除归档</label>
+            </div>
+            <div class="flex justify-end gap-1.5">
+              <button type="button" class="btn btn-xs" @click="showFolderComposer = false">取消</button>
+              <button
+                type="button"
+                class="btn btn-primary btn-xs"
+                :disabled="savingFolder"
+                @click="submitSaveDialogFolder"
+              >
+                {{ savingFolder ? '同步中…' : '同步新建' }}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="flex items-center gap-1.5">
           <div class="relative flex-1">
             <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
             <input
               v-model="dialogSearch"
               class="input !py-1.5 !pl-8 !pr-7 !text-xs"
-              placeholder="搜索对话名 / @用户名 / ID…"
+              :placeholder="
+                globalSearchMode
+                  ? '输入全号聊天关键词，回车直查服务端…'
+                  : '搜索对话名 / @用户名 / ID…'
+              "
+              @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229 && globalSearchMode) { e.preventDefault(); runGlobalMessageSearch() } }"
             />
             <button
               v-if="dialogSearch"
               type="button"
               class="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--muted)] hover:text-[var(--ink)]"
               title="清除搜索词"
-              @click="dialogSearch = ''"
+              @click="dialogSearch = ''; globalSearchHits = []; globalSearchDoneQuery = ''"
             >
               <X class="h-3.5 w-3.5" />
             </button>
           </div>
           <button
+            v-if="globalSearchMode"
+            type="button"
+            class="btn btn-primary btn-xs shrink-0"
+            :disabled="globalSearchLoading || !dialogSearch.trim()"
+            @click="runGlobalMessageSearch"
+          >
+            {{ globalSearchLoading ? '搜索中…' : '搜全号' }}
+          </button>
+          <button
+            type="button"
+            class="btn btn-xs shrink-0"
+            :class="globalSearchMode ? '!bg-[var(--accent)] !text-[var(--accent-ink)]' : ''"
+            title="开启后直接调用 Telegram 服务端全局全文检索该账号所有历史聊天消息（messages.searchGlobal）"
+            @click="globalSearchMode = !globalSearchMode"
+          >
+            全文搜
+          </button>
+          <button
+            v-if="!globalSearchMode"
             type="button"
             class="btn btn-xs shrink-0"
             :class="showArchived ? '!bg-[var(--ink-field)] !text-[var(--ink-field-text)]' : ''"
@@ -911,6 +1464,62 @@ defineExpose({ stepDialog })
               <ArrowRightLeft class="h-3 w-3" />
               换班交接
             </button>
+            <button
+              type="button"
+              class="btn btn-xs"
+              :class="inboxBatchMode ? '!bg-[var(--accent)] !text-[var(--accent-ink)]' : ''"
+              title="开启多选模式，支持批量标已读、批量认领或批量标已解决（单次最多 50 条）"
+              @click="toggleInboxBatchMode"
+            >
+              <CheckSquare class="h-3 w-3" />
+              {{ inboxBatchMode ? '退出批量' : '批量' }}
+            </button>
+          </div>
+        </div>
+
+        <!-- 收件箱批量操作条 -->
+        <div
+          v-if="inboxBatchMode"
+          class="flex flex-wrap items-center justify-between gap-1.5 rounded-[6px] border border-[var(--accent-ring)] bg-[var(--accent-soft)] px-2.5 py-1.5 text-[11px]"
+        >
+          <div class="flex items-center gap-2">
+            <label class="flex cursor-pointer items-center gap-1 font-medium text-[var(--accent)]">
+              <input
+                type="checkbox"
+                :checked="allVisibleInboxSelected"
+                :disabled="filteredInbox.length === 0 || inboxBatchBusy"
+                @change="toggleSelectAllVisibleInbox"
+              />
+              <span class="tabular-nums">已选 {{ visibleSelectedInboxItems.length }}</span>
+            </label>
+          </div>
+          <div class="flex flex-wrap items-center gap-1">
+            <button
+              type="button"
+              class="btn btn-xs"
+              :disabled="inboxBatchBusy || visibleSelectedInboxItems.length === 0"
+              @click="runInboxBatchAction('mark_read')"
+            >
+              <CheckCheck class="h-3 w-3" />
+              标已读
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs"
+              :disabled="inboxBatchBusy || visibleSelectedInboxItems.length === 0"
+              @click="runInboxBatchAction('claim')"
+            >
+              <UserCheck class="h-3 w-3" />
+              认领给我
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs"
+              :disabled="inboxBatchBusy || visibleSelectedInboxItems.length === 0"
+              @click="runInboxBatchAction('resolve')"
+            >
+              标已解决
+            </button>
           </div>
         </div>
 
@@ -931,7 +1540,46 @@ defineExpose({ stepDialog })
 
     <!-- 列表正文：单号模式 -->
     <div v-if="props.sidebarMode === 'single'" class="flex-1 overflow-y-auto p-1.5">
-      <div v-if="store.accounts.length === 0" class="p-8 text-center text-xs text-[var(--muted)]">
+      <!-- 全号历史消息全文检索结果视图 -->
+      <template v-if="globalSearchMode">
+        <div v-if="globalSearchLoading" class="p-8 text-center text-xs text-[var(--muted)]">
+          正在检索该账号全部历史聊天消息…
+        </div>
+        <div v-else-if="!globalSearchDoneQuery" class="p-8 text-center text-xs text-[var(--muted)]">
+          在上方输入任意关键词（如钱包地址、产品名、单号），按回车跨全号私聊/群聊/频道直搜历史消息。
+        </div>
+        <div v-else-if="globalSearchHits.length === 0" class="p-8 text-center text-xs text-[var(--muted)]">
+          未检索到包含「{{ globalSearchDoneQuery }}」的聊天记录
+        </div>
+        <div v-else class="space-y-1">
+          <div class="flex items-center justify-between px-2 py-1 text-[11px] text-[var(--muted)]">
+            <span>「{{ globalSearchDoneQuery }}」命中 {{ globalSearchHits.length }} 条消息</span>
+            <button type="button" class="hover:text-[var(--ink)]" @click="globalSearchMode = false">返回会话列表</button>
+          </div>
+          <button
+            v-for="hit in globalSearchHits"
+            :key="`${hit.dialog_id}-${hit.msg_id}`"
+            type="button"
+            class="flex w-full cursor-pointer flex-col gap-1 rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface)] px-2.5 py-2 text-left transition hover:border-[var(--accent)] hover:bg-[var(--surface-alt)]"
+            @click="openGlobalSearchHit(hit)"
+          >
+            <div class="flex items-center justify-between gap-2 text-xs">
+              <span class="truncate font-semibold text-[var(--ink)]">{{ hit.dialog_title }}</span>
+              <span class="shrink-0 tabular-nums text-[10.5px] text-[var(--muted)]">{{ shortTime(hit.date) }}</span>
+            </div>
+            <div class="flex items-center gap-1.5 text-[11px] text-[var(--muted)]">
+              <span class="badge badge-gray !py-0 !text-[9.5px]">{{ hit.dialog_type }}</span>
+              <span class="truncate font-medium text-[var(--ink-secondary)]">{{ hit.sender_name }}</span>
+              <span class="mono opacity-70">#{{ hit.msg_id }}</span>
+            </div>
+            <p class="line-clamp-2 break-words text-[11.5px] leading-snug text-[var(--ink-secondary)]">
+              {{ hit.text || '（非纯文字媒体消息）' }}
+            </p>
+          </button>
+        </div>
+      </template>
+
+      <div v-else-if="store.accounts.length === 0" class="p-8 text-center text-xs text-[var(--muted)]">
         暂无已接入账号，请先在「账号管理」导入协议号或登录主号。
       </div>
       <div v-else-if="loading && dialogs.length === 0" class="space-y-1.5 p-1">
@@ -1057,12 +1705,21 @@ defineExpose({ stepDialog })
           type="button"
           class="flex w-full cursor-pointer items-start gap-2.5 rounded-[6px] px-2.5 py-2.5 text-left transition-colors"
           :class="
-            selectedAccountId === item.account_id && activeDialogId === item.dialog_id
+            inboxBatchMode && inboxSelectedKeys.has(inboxItemKey(item))
               ? 'bg-[var(--accent-soft)] text-[var(--ink)] ring-1 ring-inset ring-[var(--accent-ring)]'
-              : 'text-[var(--ink)] hover:bg-[var(--surface-alt)]'
+              : selectedAccountId === item.account_id && activeDialogId === item.dialog_id
+                ? 'bg-[var(--accent-soft)] text-[var(--ink)] ring-1 ring-inset ring-[var(--accent-ring)]'
+                : 'text-[var(--ink)] hover:bg-[var(--surface-alt)]'
           "
-          @click="emit('select-inbox-item', item)"
+          @click="inboxBatchMode ? toggleInboxSelect(item) : emit('select-inbox-item', item)"
         >
+          <input
+            v-if="inboxBatchMode"
+            type="checkbox"
+            class="mt-2 shrink-0"
+            :checked="inboxSelectedKeys.has(inboxItemKey(item))"
+            @click.stop="toggleInboxSelect(item)"
+          />
           <div
             class="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-[6px] text-[11px] font-bold"
             :class="

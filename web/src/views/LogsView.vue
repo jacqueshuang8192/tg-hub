@@ -12,7 +12,7 @@ const search = ref('')
 const phoneFilter = ref('')
 const stateFilter = ref('')
 const operatorFilter = ref('')
-const quickPreset = ref<'all' | 'errors' | 'mine' | 'audit'>('all')
+const quickPreset = ref<'all' | 'errors' | 'mine' | 'audit' | 'bot'>('all')
 const dateFrom = ref('')
 const dateTo = ref('')
 const page = ref(1)
@@ -73,7 +73,7 @@ const ERROR_STATES = new Set([
   '检测失败',
   '连接超时',
 ])
-const AUDIT_OP_KEYWORDS = ['登录', '改密', '备份', '恢复', '删除', '清空', '导出', '子账号', 'API', '加固', '设置', '迁移']
+const AUDIT_OP_KEYWORDS = ['登录', '改密', '备份', '恢复', '删除', '清空', '导出', '子账号', 'API', '加固', '设置', '迁移', 'Bot', 'Webhook']
 
 const hasServerFilters = computed(() =>
   Boolean(
@@ -100,6 +100,9 @@ const baseFiltered = computed(() => {
       !l.operator &&
       !AUDIT_OP_KEYWORDS.some((kw) => l.op.includes(kw))
     ) {
+      return false
+    }
+    if (quickPreset.value === 'bot' && !/(bot|webhook)/i.test(l.op)) {
       return false
     }
     if (phoneFilter.value === '-') {
@@ -241,7 +244,7 @@ function clearServerSnapshot() {
   reloading.value = false
 }
 
-function setQuickPreset(preset: 'all' | 'errors' | 'mine' | 'audit') {
+function setQuickPreset(preset: 'all' | 'errors' | 'mine' | 'audit' | 'bot') {
   quickPreset.value = preset
   if (preset === 'mine') {
     operatorFilter.value = ''
@@ -355,7 +358,7 @@ function buildExportQuery(): string {
   if (stateFilter.value) qs.set('state', stateFilter.value)
   const effectiveOp = operatorFilter.value || (quickPreset.value === 'mine' ? store.username || '' : '')
   if (effectiveOp) qs.set('operator', effectiveOp)
-  if (quickPreset.value === 'errors' || quickPreset.value === 'audit') {
+  if (quickPreset.value === 'errors' || quickPreset.value === 'audit' || quickPreset.value === 'bot') {
     qs.set('preset', quickPreset.value)
   }
   if (dateFrom.value) qs.set('date_from', dateFrom.value)
@@ -374,7 +377,9 @@ async function reload() {
   try {
     const effectiveOp = operatorFilter.value || (quickPreset.value === 'mine' ? store.username || '' : '')
     const effectivePreset =
-      quickPreset.value === 'errors' || quickPreset.value === 'audit' ? quickPreset.value : undefined
+      quickPreset.value === 'errors' || quickPreset.value === 'audit' || quickPreset.value === 'bot'
+        ? quickPreset.value
+        : undefined
     const rows = await api.listLogs(1500, {
       phone: phoneFilter.value || undefined,
       state: stateFilter.value || undefined,
@@ -704,6 +709,18 @@ async function exportCsv() {
             @click="setQuickPreset('audit')"
           >
             安全与管理审计
+          </button>
+          <button
+            type="button"
+            class="cursor-pointer rounded-[4px] px-2.5 py-0.5 text-[11.5px] font-medium transition-colors"
+            :class="
+              quickPreset === 'bot'
+                ? 'bg-indigo-600 text-white'
+                : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
+            "
+            @click="setQuickPreset('bot')"
+          >
+            Bot 矩阵流水
           </button>
         </div>
         <div class="flex flex-wrap items-center gap-2.5 tabular-nums text-[11.5px] text-[var(--muted)]">

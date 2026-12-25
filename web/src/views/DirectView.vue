@@ -104,6 +104,8 @@ const parseMode = ref<'plain' | 'markdown' | 'html'>(
 const dropAuthor = ref<boolean>(Boolean(initDraft.dropAuthor))
 const noWebpage = ref<boolean>(Boolean(initDraft.noWebpage))
 const silent = ref<boolean>(Boolean(initDraft.silent))
+const sendAsAlbum = ref<boolean>(Boolean(initDraft.sendAsAlbum))
+const mediaSpoiler = ref<boolean>(Boolean(initDraft.mediaSpoiler))
 const text = ref<string>(typeof initDraft.text === 'string' ? initDraft.text : '')
 const link = ref<string>(typeof initDraft.link === 'string' ? initDraft.link : '')
 const uploadedImages = ref<{ path: string; preview: string }[]>([])
@@ -286,6 +288,8 @@ async function submitTestSend() {
         drop_author: dropAuthor.value,
         no_webpage: noWebpage.value,
         silent: silent.value,
+        send_as_album: contentMode.value === 'photo' && sendAsAlbum.value && uploadedImages.value.length >= 2,
+        spoiler: (contentMode.value === 'photo' || contentMode.value === 'document') && mediaSpoiler.value,
       },
       sample_group_title: pickedGroups.value[0]?.group_title || '示例群组',
       sample_name: '测试客户',
@@ -439,6 +443,8 @@ function hydrateDraftForMode(m: DirectMode) {
     dropAuthor.value = Boolean(d.dropAuthor)
     noWebpage.value = Boolean(d.noWebpage)
     silent.value = Boolean(d.silent)
+    sendAsAlbum.value = Boolean(d.sendAsAlbum)
+    mediaSpoiler.value = Boolean(d.mediaSpoiler)
     text.value = typeof d.text === 'string' ? d.text : ''
     link.value = typeof d.link === 'string' ? d.link : ''
     interval.value = typeof d.interval === 'number' ? d.interval : 15
@@ -488,6 +494,8 @@ watch(
     dropAuthor,
     noWebpage,
     silent,
+    sendAsAlbum,
+    mediaSpoiler,
     text,
     link,
     interval,
@@ -521,6 +529,8 @@ watch(
       dropAuthor: dropAuthor.value,
       noWebpage: noWebpage.value,
       silent: silent.value,
+      sendAsAlbum: sendAsAlbum.value,
+      mediaSpoiler: mediaSpoiler.value,
       text: text.value,
       link: link.value,
       interval: interval.value,
@@ -607,14 +617,107 @@ watch(
   },
 )
 
+function consumeDirectTaskEditLoad() {
+  const loaded = store.taskEditLoad
+  if (!loaded || loaded.kind !== `direct_${props.mode}`) return
+  store.taskEditLoad = null
+  const c = loaded.config || {}
+  const validAccIds = new Set(store.accounts.map((a) => a.id))
+  taskName.value = loaded.name ? `${loaded.name} (修订)` : ''
+  const rawSenders: string[] = Array.isArray(c.sender_account_ids) ? c.sender_account_ids : []
+  senderPoolIds.value =
+    validAccIds.size > 0 || store.authenticated
+      ? rawSenders.filter((id) => validAccIds.has(id))
+      : [...rawSenders]
+  if (props.mode === 'list') {
+    const rid = typeof c.reader_account_id === 'string' ? c.reader_account_id : ''
+    if (rid && validAccIds.has(rid)) listReaderAccountId.value = rid
+    customTargetsText.value = Array.isArray(c.custom_targets) ? c.custom_targets.join('\n') : ''
+    followupMode.value = Boolean(c.followup_mode)
+  } else if (typeof c.reader_account_id === 'string' && validAccIds.has(c.reader_account_id)) {
+    const list: BroadcastTarget[] = []
+    if (c.group_id) {
+      list.push({
+        account_id: c.reader_account_id,
+        group_id: Number(c.group_id),
+        group_title: String(c.group_title || c.group_id),
+      })
+    }
+    if (Array.isArray(c.extra_groups)) {
+      for (const eg of c.extra_groups) {
+        if (eg?.group_id) {
+          list.push({
+            account_id: c.reader_account_id,
+            group_id: Number(eg.group_id),
+            group_title: String(eg.group_title || eg.group_id),
+          })
+        }
+      }
+    }
+    pickedGroups.value = props.mode === 'batch' ? list.slice(0, 1) : list
+  }
+  const content = c.content || {}
+  contentMode.value =
+    content.kind === 'photo' || content.kind === 'document' || content.kind === 'forward'
+      ? content.kind
+      : 'text'
+  parseMode.value =
+    content.parse_mode === 'markdown' || content.parse_mode === 'html' ? content.parse_mode : 'plain'
+  text.value = typeof content.text === 'string' ? content.text : ''
+  link.value = typeof content.link === 'string' ? content.link : ''
+  dropAuthor.value = Boolean(content.drop_author)
+  noWebpage.value = Boolean(content.no_webpage)
+  silent.value = Boolean(content.silent)
+  sendAsAlbum.value = Boolean(content.send_as_album)
+  mediaSpoiler.value = Boolean(content.spoiler)
+  uploadedImages.value = []
+  uploadedMedia.value = null
+  interval.value = typeof c.interval === 'number' ? c.interval : 15
+  intervalMax.value = c.interval_max != null ? Number(c.interval_max) : ''
+  dailyLimitPerAccount.value = typeof c.daily_limit_per_account === 'number' ? c.daily_limit_per_account : 0
+  activeStart.value = typeof c.active_start === 'string' ? c.active_start : ''
+  activeEnd.value = typeof c.active_end === 'string' ? c.active_end : ''
+  altTextsRaw.value = Array.isArray(c.alt_texts) ? c.alt_texts.join('\n---\n') : ''
+  useDedupLedger.value = c.use_dedup_ledger !== false
+  saveToLeadPool.value = Boolean(c.save_to_lead_pool)
+  leadTag.value = typeof c.lead_tag === 'string' ? c.lead_tag : ''
+  captureOnly.value = (props.mode === 'watch' || props.mode === 'keyword') && Boolean(c.capture_only)
+  simulateTyping.value = c.simulate_typing !== false
+  standbyTag.value = typeof c.standby_tag === 'string' ? c.standby_tag : ''
+  if (c.watch_options && typeof c.watch_options === 'object') {
+    const wo = c.watch_options
+    if (wo.history_scope === 'new_only' || wo.history_scope === 'all' || wo.history_scope === 'recent1000') {
+      historyScope.value = wo.history_scope
+    }
+    if (Array.isArray(wo.keywords)) keywordsText.value = wo.keywords.join('\n')
+    if (Array.isArray(wo.exclude_keywords)) excludeKeywordsText.value = wo.exclude_keywords.join('\n')
+    if (wo.match_mode === 'regex' || wo.match_mode === 'contains') matchMode.value = wo.match_mode
+  }
+  const mediaHint =
+    contentMode.value === 'photo' || contentMode.value === 'document'
+      ? '（图片/附件需重新选择本地文件上传）'
+      : ''
+  toast(`已载入任务「${loaded.name}」的全部参数，确认同意勾选后即可启动${mediaHint}`, 'info')
+  window.scrollTo({ top: 0, behavior: 'smooth' })
+}
+
 onMounted(() => {
   consumeDirectListDraft()
+  consumeDirectTaskEditLoad()
 })
+
+watch(
+  () => store.taskEditLoad,
+  (val) => {
+    if (val?.kind === `direct_${props.mode}`) consumeDirectTaskEditLoad()
+  },
+)
 
 watch(
   () => props.mode,
   (nextMode) => {
     hydrateDraftForMode(nextMode)
+    consumeDirectTaskEditLoad()
   },
 )
 
@@ -908,6 +1011,8 @@ async function submit() {
         drop_author: dropAuthor.value,
         no_webpage: noWebpage.value,
         silent: silent.value,
+        send_as_album: contentMode.value === 'photo' && sendAsAlbum.value && uploadedImages.value.length >= 2,
+        spoiler: (contentMode.value === 'photo' || contentMode.value === 'document') && mediaSpoiler.value,
       },
       interval: isCaptureMode ? 15 : Math.max(1, Math.min(86400, Math.floor(baseIv))),
       interval_max:
@@ -1515,7 +1620,7 @@ async function del(id: string) {
             align="right"
           />
         </div>
-        <MessageTemplateBar v-model="text" category="direct" />
+        <MessageTemplateBar v-model="text" category="direct" :parse-mode="parseMode" />
         <textarea v-model="text" rows="3" class="textarea" placeholder="请输入要发送的私信内容，支持 {词A|词B} 随机化与 {{name}} 变量…"></textarea>
         <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums">
           <span v-if="overLimitAltCount > 0" class="font-medium text-rose-600 dark:text-rose-400">
@@ -1547,13 +1652,37 @@ async function del(id: string) {
           <label class="dropzone flex min-w-[220px] flex-1 cursor-pointer flex-col justify-center px-4 py-3.5">
             <span class="flex items-center gap-1.5 text-xs font-medium text-[var(--ink)]">
               <ImagePlus class="h-4 w-4 text-[var(--muted)]" />
-              {{ uploadingImg ? '图片上传中…' : '选择单张或多张私信配图（自动轮换）' }}
+              {{ uploadingImg ? '图片上传中…' : '选择单张或多张私信配图（支持轮换或合并为相册组）' }}
             </span>
             <input type="file" multiple accept="image/*" class="hidden" :disabled="uploadingImg" @change="onUploadPhotos" />
           </label>
         </div>
+        <div
+          v-if="uploadedImages.length >= 2"
+          class="flex flex-wrap items-center justify-between gap-2 rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2 text-xs"
+        >
+          <span class="text-[var(--ink-secondary)]">多图投递方式：</span>
+          <div class="segmented">
+            <button
+              type="button"
+              class="segmented-btn"
+              :class="{ 'segmented-btn-active': !sendAsAlbum }"
+              @click="sendAsAlbum = false"
+            >
+              单图轮播防重
+            </button>
+            <button
+              type="button"
+              class="segmented-btn"
+              :class="{ 'segmented-btn-active': sendAsAlbum }"
+              @click="sendAsAlbum = true"
+            >
+              合并为相册组（最多 10 张）
+            </button>
+          </div>
+        </div>
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <MessageTemplateBar v-model="text" category="direct" />
+          <MessageTemplateBar v-model="text" category="direct" :parse-mode="parseMode" />
           <AppSelect
             v-model="parseMode"
             :options="[
@@ -1615,7 +1744,7 @@ async function del(id: string) {
           </label>
         </div>
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <MessageTemplateBar v-model="text" category="direct" />
+          <MessageTemplateBar v-model="text" category="direct" :parse-mode="parseMode" />
           <AppSelect
             v-model="parseMode"
             :options="[
@@ -1681,6 +1810,14 @@ async function del(id: string) {
         <label class="flex cursor-pointer items-center gap-1.5">
           <input type="checkbox" v-model="silent" />
           <span>静默无声推送（Silent）</span>
+        </label>
+        <label
+          v-if="contentMode === 'photo' || contentMode === 'document'"
+          class="flex cursor-pointer items-center gap-1.5"
+          title="为图片或视频添加 Telegram 原生剧透模糊遮罩，收件人点击后才显示高清画面"
+        >
+          <input type="checkbox" v-model="mediaSpoiler" />
+          <span>剧透模糊遮罩（Spoiler）</span>
         </label>
       </div>
       </template>
