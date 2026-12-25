@@ -15,6 +15,8 @@ import {
   Bot,
   CalendarClock,
   CheckCircle2,
+  CheckSquare,
+  ChevronDown,
   Copy,
   CopyPlus,
   Crosshair,
@@ -37,6 +39,7 @@ import {
   Send,
   Settings2,
   Shield,
+  SlidersHorizontal,
   Sparkles,
   Square,
   Terminal,
@@ -87,6 +90,23 @@ const loading = ref(false)
 const syncingAll = ref(false)
 const searchQuery = ref('')
 const filterTag = ref('')
+const botStatusFilter = ref<'all' | 'polling' | 'webhook' | 'error'>('all')
+const sidebarBatchMode = ref(false)
+const showMatrixOpsMenu = ref(false)
+const showBlueprintMenu = ref(false)
+const showSubToolsMenu = ref(false)
+const showAddSubBar = ref(false)
+const configSection = ref<'webhook' | 'commands' | 'menu' | 'rights'>('webhook')
+const autoReplySection = ref<'rules' | 'ai_handoff' | 'group_guard' | 'growth_monetize' | 'sandbox'>('rules')
+const showPersistentKeyboardEditor = ref(false)
+const expandedRuleIds = ref<Set<string>>(new Set())
+const openSubGovMenuChatId = ref<number | null>(null)
+const subGovMenuPos = ref<{ top: number; right: number; openUp: boolean }>({
+  top: 0,
+  right: 24,
+  openUp: false,
+})
+const eventDirectionFilter = ref<'all' | 'in' | 'out' | 'alerts'>('all')
 const selectedBotId = ref('')
 const activeSubTab = ref<'profile' | 'config' | 'autoreply' | 'send' | 'subscribers' | 'events' | 'analytics'>('profile')
 
@@ -1089,6 +1109,9 @@ const filteredBots = computed(() => {
   const q = searchQuery.value.trim().toLowerCase()
   const tag = filterTag.value.trim().toLowerCase()
   return bots.value.filter((b) => {
+    if (botStatusFilter.value === 'polling' && !b.polling_running) return false
+    if (botStatusFilter.value === 'webhook' && !b.webhook_url) return false
+    if (botStatusFilter.value === 'error' && b.status === '正常' && !b.last_error) return false
     if (tag && !(b.tags || []).some((t) => t.toLowerCase() === tag)) return false
     if (!q) return true
     return (
@@ -1100,6 +1123,100 @@ const filteredBots = computed(() => {
     )
   })
 })
+
+const botWebhookCount = computed(() => bots.value.filter((b) => Boolean(b.webhook_url)).length)
+const botErrorCount = computed(
+  () => bots.value.filter((b) => b.status !== '正常' || Boolean(b.last_error)).length,
+)
+
+const activeAutoReplyRulesCount = computed(() => editRules.value.filter((r) => r.enabled).length)
+const aiHandoffActive = computed(
+  () => aiFallbackEnabled.value || adminForwardMode.value !== 'off',
+)
+const groupGuardActive = computed(
+  () =>
+    groupAntispamEnabled.value ||
+    autoApproveJoinRequests.value ||
+    groupWelcomeEnabled.value ||
+    groupCaptchaEnabled.value,
+)
+const growthMonetizeActive = computed(
+  () =>
+    forceSubEnabled.value ||
+    Boolean(starsFulfillmentText.value.trim()) ||
+    editInlineArticles.value.some((a) => a.enabled),
+)
+
+const filteredBotEvents = computed(() => {
+  if (eventDirectionFilter.value === 'all') return botEvents.value
+  if (eventDirectionFilter.value === 'in') {
+    return botEvents.value.filter((ev) => ev.direction === 'in')
+  }
+  if (eventDirectionFilter.value === 'out') {
+    return botEvents.value.filter((ev) => ev.direction === 'out')
+  }
+  return botEvents.value.filter((ev) =>
+    ['antispam', 'force_sub', 'join_request', 'captcha', 'payment'].includes(ev.kind),
+  )
+})
+
+function toggleRuleAdvanced(ruleId: string) {
+  const next = new Set(expandedRuleIds.value)
+  if (next.has(ruleId)) next.delete(ruleId)
+  else next.add(ruleId)
+  expandedRuleIds.value = next
+}
+
+function ruleAdvancedBadges(rule: BotAutoReplyRule): string[] {
+  const tags: string[] = []
+  if (rule.photo_url?.trim()) tags.push('配图')
+  if (rule.auto_tag?.trim()) tags.push(`#${rule.auto_tag.trim()}`)
+  if (rule.react_emoji?.trim()) tags.push(rule.react_emoji.trim())
+  if (rule.chat_scope === 'private') tags.push('仅私聊')
+  else if (rule.chat_scope === 'group') tags.push('仅群聊')
+  if ((rule.cooldown_secs || 0) > 0) tags.push(`冷却 ${rule.cooldown_secs}s`)
+  if (rule.reply_to_trigger) tags.push('引用触发')
+  if ((rule.auto_delete_after_mins || 0) > 0) tags.push(`自毁 ${rule.auto_delete_after_mins}m`)
+  if (rule.reply_keyboard && rule.reply_keyboard.length > 0) {
+    tags.push(`子键盘 ${rule.reply_keyboard.length}行`)
+  }
+  return tags
+}
+
+function toggleSubGovMenu(chatId: number, ev: MouseEvent) {
+  if (openSubGovMenuChatId.value === chatId) {
+    openSubGovMenuChatId.value = null
+    return
+  }
+  const el = ev.currentTarget as HTMLElement | null
+  if (el) {
+    const rect = el.getBoundingClientRect()
+    const spaceBelow = window.innerHeight - rect.bottom
+    const openUp = spaceBelow < 360 && rect.top > 360
+    subGovMenuPos.value = {
+      top: openUp ? rect.top - 6 : rect.bottom + 6,
+      right: Math.max(12, window.innerWidth - rect.right),
+      openUp,
+    }
+  }
+  openSubGovMenuChatId.value = chatId
+}
+
+function toggleSidebarBatchMode() {
+  sidebarBatchMode.value = !sidebarBatchMode.value
+  if (!sidebarBatchMode.value) {
+    checkedBotIds.value = new Set()
+  }
+}
+
+function selectConfigSection(sec: 'webhook' | 'commands' | 'menu' | 'rights') {
+  configSection.value = sec
+  if (sec === 'menu') {
+    void loadBotMenuButton()
+  } else if (sec === 'rights') {
+    void loadBotDefaultAdminRights(defaultRightsForChannels.value)
+  }
+}
 
 const subscriberAllTags = computed(() => {
   const counts = new Map<string, { tag: string; total: number; active: number }>()
@@ -1320,6 +1437,11 @@ function hydrateEditorFromBot(bot: ManagedBotView | null) {
   adminForwardChatId.value = bot.admin_forward_chat_id || ''
   persistentKeyboardText.value = formatReplyKeyboardText(bot.persistent_keyboard)
   persistentKeyboardPlaceholder.value = bot.persistent_keyboard_placeholder || ''
+  showPersistentKeyboardEditor.value = Boolean(persistentKeyboardText.value.trim())
+  expandedRuleIds.value = new Set()
+  openSubGovMenuChatId.value = null
+  showBlueprintMenu.value = false
+  showSubToolsMenu.value = false
   starsGeneratedLink.value = ''
   starsLedger.value = null
   botAnalytics.value = null
@@ -1471,6 +1593,10 @@ onBeforeUnmount(() => {
 
 useEscapeKey(
   () =>
+    showMatrixOpsMenu.value ||
+    showBlueprintMenu.value ||
+    showSubToolsMenu.value ||
+    openSubGovMenuChatId.value !== null ||
     (addModalOpen.value && !creatingBot.value) ||
     (cloneModalOpen.value && !cloningConfig.value) ||
     (matrixModalOpen.value && !matrixSending.value) ||
@@ -1478,7 +1604,11 @@ useEscapeKey(
     matrixAnalyticsOpen.value ||
     matrixSubSearchOpen.value,
   () => {
-    if (matrixSubSearchOpen.value) matrixSubSearchOpen.value = false
+    if (openSubGovMenuChatId.value !== null) openSubGovMenuChatId.value = null
+    else if (showMatrixOpsMenu.value) showMatrixOpsMenu.value = false
+    else if (showBlueprintMenu.value) showBlueprintMenu.value = false
+    else if (showSubToolsMenu.value) showSubToolsMenu.value = false
+    else if (matrixSubSearchOpen.value) matrixSubSearchOpen.value = false
     else if (matrixAnalyticsOpen.value) matrixAnalyticsOpen.value = false
     else if (globalFeedOpen.value) globalFeedOpen.value = false
     else if (matrixModalOpen.value && !matrixSending.value) matrixModalOpen.value = false
@@ -4318,22 +4448,27 @@ async function copyText(val: string, label = '内容') {
 </script>
 
 <template>
-  <div class="space-y-5">
-    <!-- 顶部指标与动作栏 -->
-    <div class="card p-5">
+  <div class="space-y-4">
+    <!-- 顶部控制台总览与核心动作栏 -->
+    <div class="card px-5 py-4">
       <div class="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <div class="flex items-center gap-2">
-            <h2 class="text-[16px] font-semibold text-[var(--ink)]">Telegram 多 Bot 矩阵管理</h2>
+        <div class="min-w-0">
+          <div class="flex flex-wrap items-center gap-2">
+            <h2 class="text-[16px] font-semibold tracking-tight text-[var(--ink)]">Telegram 多 Bot 矩阵管理</h2>
             <span class="badge badge-blue tabular-nums">{{ summary.total }} 个 Bot</span>
             <span v-if="summary.polling > 0" class="badge badge-green tabular-nums">
-              {{ summary.polling }} 个 7×24 托管中
+              {{ summary.polling }} 运行中
+            </span>
+            <span v-if="botErrorCount > 0" class="badge badge-red tabular-nums">
+              {{ botErrorCount }} 异常
             </span>
           </div>
           <p class="mt-0.5 text-xs text-[var(--muted)]">
-            统一管理多个 Telegram Bot：在线改名/简介/命令菜单、Webhook、7×24 长轮询自动回复与内联菜单、AI 知识库客服与全量订阅者广播
+            统一管理多 Bot 接入配置、7×24 自动化引擎、广播与 Stars 变现以及关联群组治理
           </p>
         </div>
+
+        <!-- 精简核心动作区：主 CTA + 协同广播 + 收纳运维菜单 -->
         <div class="flex flex-wrap items-center gap-2">
           <button
             type="button"
@@ -4347,145 +4482,285 @@ async function copyText(val: string, label = '内容') {
             type="button"
             class="btn btn-sm"
             :disabled="bots.length === 0"
-            @click="openGlobalBotFeedModal"
-          >
-            <Activity class="h-3.5 w-3.5 text-emerald-600" />
-            全矩阵实时监控
-          </button>
-          <button
-            type="button"
-            class="btn btn-sm"
-            :disabled="bots.length === 0"
-            @click="openMatrixAnalyticsModal"
-          >
-            <BarChart3 class="h-3.5 w-3.5 text-sky-600" />
-            全矩阵分析排行
-          </button>
-          <button
-            type="button"
-            class="btn btn-sm"
-            :disabled="bots.length === 0"
-            title="跨全部授权 Bot 一键反查任意 @用户名 / Chat ID / 标签 / 深链渠道，并支持跨矩阵受众 CSV 导出"
-            @click="openMatrixSubSearchModal"
-          >
-            <Search class="h-3.5 w-3.5 text-indigo-600" />
-            全矩阵搜受众
-          </button>
-          <button
-            type="button"
-            class="btn btn-sm"
-            :disabled="bots.length === 0"
             @click="openMatrixBroadcastModal"
           >
             <Megaphone class="h-3.5 w-3.5 text-[var(--accent)]" />
             多 Bot 协同广播
           </button>
-          <button
-            type="button"
-            class="btn btn-sm"
-            :disabled="Boolean(busyAction) || bots.length === 0"
-            @click="runBatchPolling(true)"
-          >
-            <Play class="h-3.5 w-3.5 text-emerald-600" />
-            全部启动托管
-          </button>
-          <button
-            type="button"
-            class="btn btn-sm"
-            :disabled="Boolean(busyAction) || summary.polling === 0"
-            @click="runBatchPolling(false)"
-          >
-            <Square class="h-3.5 w-3.5 text-rose-500" />
-            全部停止
-          </button>
-          <button
-            type="button"
-            class="btn btn-sm"
-            :disabled="syncingAll || bots.length === 0"
-            @click="runSyncAllBots"
-          >
-            <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': syncingAll }" />
-            {{ syncingAll ? '体检中…' : '全量在线体检' }}
-          </button>
-          <button
-            type="button"
-            class="btn btn-sm"
-            :disabled="filteredBots.length === 0"
-            title="导出当前筛选的多 Bot 矩阵运行台账 CSV（不含明文 Token 与密钥）"
-            @click="exportBotsMatrixCsv"
-          >
-            <Download class="h-3.5 w-3.5" />
-            导出矩阵 CSV
-          </button>
-          <button type="button" class="btn btn-sm" :disabled="loading" @click="loadBots(true)">
-            刷新
-          </button>
+          <div class="relative">
+            <button
+              type="button"
+              class="btn btn-sm"
+              @click.stop="showMatrixOpsMenu = !showMatrixOpsMenu"
+            >
+              <SlidersHorizontal class="h-3.5 w-3.5 text-[var(--muted)]" />
+              <span>矩阵运维</span>
+              <ChevronDown class="h-3.5 w-3.5 opacity-65" />
+            </button>
+            <div
+              v-if="showMatrixOpsMenu"
+              class="fixed inset-0 z-20"
+              @click="showMatrixOpsMenu = false"
+            ></div>
+            <div
+              v-if="showMatrixOpsMenu"
+              class="absolute right-0 z-30 mt-1.5 w-56 overflow-hidden rounded-[10px] border border-[var(--line)] bg-[var(--surface)] p-1 text-xs shadow-lg"
+            >
+              <div class="px-2.5 py-1 text-[10.5px] font-medium text-[var(--muted)]">全局矩阵大屏</div>
+              <button
+                type="button"
+                class="flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)] disabled:opacity-45"
+                :disabled="bots.length === 0"
+                @click="showMatrixOpsMenu = false; openGlobalBotFeedModal()"
+              >
+                <Activity class="h-3.5 w-3.5 text-emerald-600" />
+                <span>全矩阵实时监控大屏</span>
+              </button>
+              <button
+                type="button"
+                class="flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)] disabled:opacity-45"
+                :disabled="bots.length === 0"
+                @click="showMatrixOpsMenu = false; openMatrixAnalyticsModal()"
+              >
+                <BarChart3 class="h-3.5 w-3.5 text-sky-600" />
+                <span>全矩阵运营排行分析</span>
+              </button>
+              <button
+                type="button"
+                class="flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)] disabled:opacity-45"
+                :disabled="bots.length === 0"
+                @click="showMatrixOpsMenu = false; openMatrixSubSearchModal()"
+              >
+                <Search class="h-3.5 w-3.5 text-indigo-600" />
+                <span>跨 Bot 全局搜受众 / 群组</span>
+              </button>
+
+              <div class="my-1 border-t border-[var(--line-subtle)]"></div>
+              <div class="px-2.5 py-1 text-[10.5px] font-medium text-[var(--muted)]">批量启停与体检</div>
+              <button
+                type="button"
+                class="flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)] disabled:opacity-45"
+                :disabled="Boolean(busyAction) || bots.length === 0"
+                @click="showMatrixOpsMenu = false; runBatchPolling(true)"
+              >
+                <Play class="h-3.5 w-3.5 text-emerald-600" />
+                <span>全部启动 7×24 托管</span>
+              </button>
+              <button
+                type="button"
+                class="flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)] disabled:opacity-45"
+                :disabled="Boolean(busyAction) || summary.polling === 0"
+                @click="showMatrixOpsMenu = false; runBatchPolling(false)"
+              >
+                <Square class="h-3.5 w-3.5 text-rose-500" />
+                <span>全部停止托管</span>
+              </button>
+              <button
+                type="button"
+                class="flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)] disabled:opacity-45"
+                :disabled="syncingAll || bots.length === 0"
+                @click="showMatrixOpsMenu = false; runSyncAllBots()"
+              >
+                <RefreshCw class="h-3.5 w-3.5 text-[var(--muted)]" :class="{ 'animate-spin': syncingAll }" />
+                <span>{{ syncingAll ? '全量在线体检中…' : '全量在线体检' }}</span>
+              </button>
+
+              <div class="my-1 border-t border-[var(--line-subtle)]"></div>
+              <button
+                type="button"
+                class="flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)] disabled:opacity-45"
+                :disabled="filteredBots.length === 0"
+                @click="showMatrixOpsMenu = false; exportBotsMatrixCsv()"
+              >
+                <Download class="h-3.5 w-3.5 text-[var(--muted)]" />
+                <span>导出矩阵运行台账 CSV</span>
+              </button>
+              <button
+                type="button"
+                class="flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)] disabled:opacity-45"
+                :disabled="loading"
+                @click="showMatrixOpsMenu = false; loadBots(true)"
+              >
+                <RefreshCw class="h-3.5 w-3.5 text-[var(--muted)]" :class="{ 'animate-spin': loading }" />
+                <span>刷新 Bot 列表</span>
+              </button>
+            </div>
+          </div>
         </div>
       </div>
 
-      <div class="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
-        <div class="surface-muted rounded-[8px] px-3.5 py-2.5">
-          <div class="text-[11px] text-[var(--muted)]">托管 Bot 总数</div>
-          <div class="mt-1 text-lg font-semibold tabular-nums text-[var(--ink)]">{{ summary.total }}</div>
+      <!-- 紧凑 4 维核心指标 + 快捷全局视角入口 -->
+      <div class="mt-3.5 flex flex-wrap items-center justify-between gap-3 border-t border-[var(--line-subtle)] pt-3">
+        <div class="grid flex-1 grid-cols-2 gap-2.5 sm:grid-cols-4">
+          <button
+            type="button"
+            class="surface-muted flex items-baseline justify-between px-3 py-2 text-left transition hover:border-[var(--line)]"
+            @click="botStatusFilter = 'all'"
+          >
+            <span class="text-[11px] text-[var(--muted)]">托管总数</span>
+            <span class="text-[15px] font-semibold tabular-nums text-[var(--ink)]">{{ summary.total }}</span>
+          </button>
+          <button
+            type="button"
+            class="surface-muted flex items-baseline justify-between px-3 py-2 text-left transition hover:border-[var(--line)]"
+            @click="botStatusFilter = botStatusFilter === 'polling' ? 'all' : 'polling'"
+          >
+            <span class="text-[11px] text-[var(--muted)]">长轮询运行</span>
+            <span class="text-[15px] font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
+              {{ summary.polling }}
+            </span>
+          </button>
+          <button
+            type="button"
+            class="surface-muted flex items-baseline justify-between px-3 py-2 text-left transition hover:border-[var(--line)]"
+            @click="botStatusFilter = botStatusFilter === 'webhook' ? 'all' : 'webhook'"
+          >
+            <span class="text-[11px] text-[var(--muted)]">在线 / Webhook</span>
+            <span class="text-[15px] font-semibold tabular-nums text-[var(--accent)]">
+              {{ summary.online }}<span class="text-[11px] font-normal text-[var(--muted)]"> / {{ botWebhookCount }}</span>
+            </span>
+          </button>
+          <button
+            type="button"
+            class="surface-muted flex items-baseline justify-between px-3 py-2 text-left transition hover:border-[var(--line)]"
+            :disabled="bots.length === 0"
+            title="点击跨全部 Bot 反查受众与群组"
+            @click="openMatrixSubSearchModal"
+          >
+            <span class="text-[11px] text-[var(--muted)]">累计受众/群组</span>
+            <span class="text-[15px] font-semibold tabular-nums text-[var(--ink)]">
+              {{ summary.total_subscribers }}
+            </span>
+          </button>
         </div>
-        <div class="surface-muted rounded-[8px] px-3.5 py-2.5">
-          <div class="text-[11px] text-[var(--muted)]">Token 正常在线</div>
-          <div class="mt-1 text-lg font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
-            {{ summary.online }}
-          </div>
-        </div>
-        <div class="surface-muted rounded-[8px] px-3.5 py-2.5">
-          <div class="text-[11px] text-[var(--muted)]">长轮询 7×24 运行中</div>
-          <div class="mt-1 text-lg font-semibold tabular-nums text-[var(--accent)]">{{ summary.polling }}</div>
-        </div>
-        <div class="surface-muted rounded-[8px] px-3.5 py-2.5">
-          <div class="text-[11px] text-[var(--muted)]">累计收录用户 / 群组</div>
-          <div class="mt-1 text-lg font-semibold tabular-nums text-[var(--ink)]">
-            {{ summary.total_subscribers }}
-          </div>
+
+        <div class="flex shrink-0 items-center gap-1 rounded-[9px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-1 text-[11.5px]">
+          <button
+            type="button"
+            class="inline-flex cursor-pointer items-center gap-1 rounded-[6px] px-2.5 py-1 font-medium text-[var(--ink-secondary)] transition hover:bg-[var(--surface)] hover:text-[var(--ink)] disabled:opacity-45"
+            :disabled="bots.length === 0"
+            @click="openGlobalBotFeedModal"
+          >
+            <Activity class="h-3.5 w-3.5 text-emerald-600" />
+            <span>实时监控</span>
+          </button>
+          <button
+            type="button"
+            class="inline-flex cursor-pointer items-center gap-1 rounded-[6px] px-2.5 py-1 font-medium text-[var(--ink-secondary)] transition hover:bg-[var(--surface)] hover:text-[var(--ink)] disabled:opacity-45"
+            :disabled="bots.length === 0"
+            @click="openMatrixAnalyticsModal"
+          >
+            <BarChart3 class="h-3.5 w-3.5 text-sky-600" />
+            <span>排行分析</span>
+          </button>
+          <button
+            type="button"
+            class="inline-flex cursor-pointer items-center gap-1 rounded-[6px] px-2.5 py-1 font-medium text-[var(--ink-secondary)] transition hover:bg-[var(--surface)] hover:text-[var(--ink)] disabled:opacity-45"
+            :disabled="bots.length === 0"
+            @click="openMatrixSubSearchModal"
+          >
+            <Search class="h-3.5 w-3.5 text-indigo-600" />
+            <span>搜受众</span>
+          </button>
         </div>
       </div>
     </div>
 
-    <!-- 主从双栏工作台 -->
-    <div class="grid grid-cols-1 gap-5 lg:grid-cols-12">
-      <!-- 左侧：多 Bot 矩阵列表 -->
-      <div class="card flex flex-col overflow-hidden lg:col-span-4">
-        <div class="space-y-2 border-b border-[var(--line-subtle)] p-3.5">
-          <div class="relative">
-            <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
-            <input
-              v-model="searchQuery"
-              class="input !py-1.5 !pl-8 !pr-7 text-xs"
-              placeholder="搜索 Bot 名称 / @用户名 / 标签 / 备注…"
-            />
+    <!-- 主从双栏工作台（左侧紧凑 296px 导航轨 + 右侧宽敞详情工作区） -->
+    <div class="grid grid-cols-1 gap-4 lg:grid-cols-[296px_minmax(0,1fr)]">
+      <!-- 左侧：多 Bot 矩阵目录 -->
+      <div class="card flex flex-col overflow-hidden">
+        <div class="space-y-2 border-b border-[var(--line-subtle)] p-3">
+          <div class="flex items-center gap-1.5">
+            <div class="relative flex-1">
+              <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
+              <input
+                v-model="searchQuery"
+                class="input !py-1.5 !pl-8 !pr-7 text-xs"
+                placeholder="搜名称 / @用户名 / 标签…"
+              />
+              <button
+                v-if="searchQuery"
+                type="button"
+                class="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--muted)] hover:text-[var(--ink)]"
+                @click="searchQuery = ''"
+              >
+                <X class="h-3.5 w-3.5" />
+              </button>
+            </div>
             <button
-              v-if="searchQuery"
+              v-if="filteredBots.length > 0"
               type="button"
-              class="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--muted)] hover:text-[var(--ink)]"
-              @click="searchQuery = ''"
+              class="btn btn-xs shrink-0 !px-2 !py-1.5"
+              :class="sidebarBatchMode ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : ''"
+              title="开启或退出多选批量打标 / 批量 Webhook / 批量删除"
+              @click="toggleSidebarBatchMode"
             >
-              <X class="h-3.5 w-3.5" />
+              <CheckSquare class="h-3.5 w-3.5" />
+              <span>{{ sidebarBatchMode ? '完成' : '批量' }}</span>
             </button>
           </div>
-          <div v-if="allBotTags.length > 0" class="flex flex-wrap items-center gap-1">
+
+          <!-- 状态快捷筛选 -->
+          <div class="flex flex-wrap items-center gap-1 text-[11px]">
             <button
               type="button"
-              class="rounded-full px-2 py-0.5 text-[11px] transition"
+              class="cursor-pointer rounded-full px-2 py-0.5 transition"
               :class="
-                filterTag === ''
+                botStatusFilter === 'all'
                   ? 'bg-[var(--ink-field)] text-[var(--ink-field-text)]'
                   : 'bg-[var(--surface-alt)] text-[var(--muted)] hover:text-[var(--ink)]'
               "
-              @click="filterTag = ''"
+              @click="botStatusFilter = 'all'"
             >
-              全部
+              全部 {{ bots.length }}
             </button>
+            <button
+              type="button"
+              class="cursor-pointer rounded-full px-2 py-0.5 transition"
+              :class="
+                botStatusFilter === 'polling'
+                  ? 'bg-emerald-600 text-white'
+                  : 'bg-[var(--surface-alt)] text-[var(--muted)] hover:text-[var(--ink)]'
+              "
+              @click="botStatusFilter = botStatusFilter === 'polling' ? 'all' : 'polling'"
+            >
+              长轮询 {{ summary.polling }}
+            </button>
+            <button
+              v-if="botWebhookCount > 0"
+              type="button"
+              class="cursor-pointer rounded-full px-2 py-0.5 transition"
+              :class="
+                botStatusFilter === 'webhook'
+                  ? 'bg-sky-600 text-white'
+                  : 'bg-[var(--surface-alt)] text-[var(--muted)] hover:text-[var(--ink)]'
+              "
+              @click="botStatusFilter = botStatusFilter === 'webhook' ? 'all' : 'webhook'"
+            >
+              Webhook {{ botWebhookCount }}
+            </button>
+            <button
+              v-if="botErrorCount > 0"
+              type="button"
+              class="cursor-pointer rounded-full px-2 py-0.5 transition"
+              :class="
+                botStatusFilter === 'error'
+                  ? 'bg-rose-600 text-white'
+                  : 'bg-rose-50 text-rose-700 hover:bg-rose-100 dark:bg-rose-500/15 dark:text-rose-300'
+              "
+              @click="botStatusFilter = botStatusFilter === 'error' ? 'all' : 'error'"
+            >
+              异常 {{ botErrorCount }}
+            </button>
+          </div>
+
+          <div v-if="allBotTags.length > 0" class="flex flex-wrap items-center gap-1">
             <button
               v-for="t in allBotTags"
               :key="t"
               type="button"
-              class="rounded-full px-2 py-0.5 text-[11px] transition"
+              class="cursor-pointer rounded-full px-2 py-0.5 text-[10.5px] transition"
               :class="
                 filterTag === t
                   ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
@@ -4496,24 +4771,35 @@ async function copyText(val: string, label = '内容') {
               #{{ t }}
             </button>
           </div>
-          <!-- 矩阵批量治理工具条（多选批量打标 / 移除标签 / 批量删除） -->
+
+          <!-- 批量治理上下文工具栏（仅在点击「批量」模式后展开） -->
           <div
-            v-if="filteredBots.length > 0"
-            class="flex flex-wrap items-center justify-between gap-1.5 border-t border-[var(--line-subtle)] pt-2 text-[11px]"
+            v-if="sidebarBatchMode && filteredBots.length > 0"
+            class="space-y-1.5 rounded-[8px] border border-[var(--accent-ring)] bg-[var(--accent-soft)]/50 p-2 text-[11px]"
           >
-            <label class="inline-flex cursor-pointer items-center gap-1.5 text-[var(--ink-secondary)]">
-              <input
-                type="checkbox"
-                class="rounded"
-                :checked="filteredBots.length > 0 && filteredBots.every((b) => checkedBotIds.has(b.id))"
-                @change="toggleCheckAllFilteredBots"
-              />
-              <span>已选 {{ checkedBotIds.size }} / {{ filteredBots.length }}</span>
-            </label>
+            <div class="flex items-center justify-between gap-2">
+              <label class="inline-flex cursor-pointer items-center gap-1.5 font-medium text-[var(--ink)]">
+                <input
+                  type="checkbox"
+                  class="rounded"
+                  :checked="filteredBots.length > 0 && filteredBots.every((b) => checkedBotIds.has(b.id))"
+                  @change="toggleCheckAllFilteredBots"
+                />
+                <span>全选 ({{ checkedBotIds.size }}/{{ filteredBots.length }})</span>
+              </label>
+              <button
+                v-if="checkedBotIds.size > 0"
+                type="button"
+                class="text-[11px] text-[var(--muted)] hover:text-[var(--ink)]"
+                @click="checkedBotIds = new Set()"
+              >
+                清空
+              </button>
+            </div>
             <div v-if="checkedBotIds.size > 0" class="flex flex-wrap items-center gap-1">
               <input
                 v-model="batchTagInput"
-                class="input !w-24 !py-0.5 text-[11px]"
+                class="input !h-6 !w-24 !bg-[var(--surface)] !py-0 text-[11px]"
                 placeholder="标签名"
               />
               <button
@@ -4536,7 +4822,7 @@ async function copyText(val: string, label = '内容') {
                 type="button"
                 class="btn btn-xs !px-1.5 !py-0.5 !text-[10.5px]"
                 :disabled="batchGovBusy"
-                title="对已选 Bot 批量一键切换本系统自托管 HTTPS Webhook（每 Bot 独立随机密钥）或批量清除 Webhook"
+                title="对已选 Bot 批量一键配置或清除自托管 HTTPS Webhook"
                 @click="openBatchWebhookModal"
               >
                 批Webhook
@@ -4553,7 +4839,7 @@ async function copyText(val: string, label = '内容') {
           </div>
         </div>
 
-        <div class="max-h-[70vh] flex-1 divide-y divide-[var(--line-subtle)] overflow-y-auto">
+        <div class="max-h-[72vh] flex-1 divide-y divide-[var(--line-subtle)] overflow-y-auto">
           <div v-if="loading && bots.length === 0" class="py-12 text-center text-xs text-[var(--muted)]">
             正在加载托管 Bot 列表…
           </div>
@@ -4562,7 +4848,7 @@ async function copyText(val: string, label = '内容') {
             class="flex flex-col items-center justify-center gap-2 px-4 py-12 text-center text-xs text-[var(--muted)]"
           >
             <Bot class="h-7 w-7 opacity-40" />
-            <span>{{ bots.length === 0 ? '尚未添加任何 Telegram Bot' : '没有符合条件的 Bot' }}</span>
+            <span>{{ bots.length === 0 ? '尚未添加任何 Telegram Bot' : '当前筛选下暂无匹配的 Bot' }}</span>
             <button
               v-if="bots.length === 0"
               type="button"
@@ -4576,92 +4862,86 @@ async function copyText(val: string, label = '内容') {
           <div
             v-for="b in filteredBots"
             :key="b.id"
-            class="cursor-pointer p-3.5 transition"
+            class="cursor-pointer border-l-2 px-3 py-2.5 transition"
             :class="
               selectedBotId === b.id
-                ? 'bg-[var(--accent-soft)]'
-                : 'hover:bg-[var(--surface-alt)]'
+                ? 'border-l-[var(--accent)] bg-[var(--accent-soft)]/70'
+                : 'border-l-transparent hover:bg-[var(--surface-alt)]'
             "
             @click="selectedBotId = b.id"
           >
-            <div class="flex items-start justify-between gap-2">
-              <div class="flex min-w-0 items-start gap-2">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex min-w-0 items-center gap-2">
                 <input
+                  v-if="sidebarBatchMode"
                   type="checkbox"
-                  class="mt-1 shrink-0 rounded"
+                  class="shrink-0 rounded"
                   :checked="checkedBotIds.has(b.id)"
                   @click.stop="toggleCheckBot(b.id)"
                 />
-                <div class="min-w-0">
-                  <div class="flex items-center gap-1.5">
-                  <span
-                    class="h-2 w-2 shrink-0 rounded-full"
-                    :class="
-                      b.polling_running
+                <span
+                  class="h-2 w-2 shrink-0 rounded-full"
+                  :class="
+                    b.last_error || b.status !== '正常'
+                      ? 'bg-rose-500'
+                      : b.polling_running
                         ? 'animate-pulse bg-emerald-500'
-                        : b.status === '正常'
+                        : b.webhook_url
                           ? 'bg-sky-500'
-                          : 'bg-rose-500'
-                    "
-                  ></span>
-                  <span class="truncate text-[13px] font-semibold text-[var(--ink)]">
-                    {{ b.name || '未命名 Bot' }}
-                  </span>
-                </div>
-                <div class="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11.5px] text-[var(--muted)]">
-                  <span v-if="b.username" class="mono text-[var(--accent)]">@{{ b.username }}</span>
-                  <span v-else class="mono">ID {{ b.bot_user_id }}</span>
-                </div>
-                </div>
+                          : 'bg-zinc-400'
+                  "
+                ></span>
+                <span class="truncate text-[13px] font-semibold text-[var(--ink)]">
+                  {{ b.name || '未命名 Bot' }}
+                </span>
               </div>
               <button
                 type="button"
-                class="btn btn-xs shrink-0 !py-0.5 !text-[10.5px]"
-                :class="b.polling_running ? '!bg-emerald-100 !text-emerald-800 dark:!bg-emerald-500/20 dark:!text-emerald-200' : ''"
+                class="btn btn-xs shrink-0 !px-1.5 !py-0.5 !text-[10.5px]"
+                :class="b.polling_running ? '!border-emerald-300/60 !bg-emerald-50 !text-emerald-800 dark:!border-emerald-500/30 dark:!bg-emerald-500/20 dark:!text-emerald-200' : ''"
                 :disabled="Boolean(busyAction)"
-                :title="b.polling_running ? '点击停止 7×24 长轮询' : '点击一键启动 7×24 长轮询自动回复与用户收集'"
+                :title="b.polling_running ? '点击停止 7×24 长轮询' : '点击一键启动 7×24 长轮询'"
                 @click.stop="togglePollingForBot(b, !b.polling_running)"
               >
                 <Square v-if="b.polling_running" class="h-2.5 w-2.5" />
                 <Play v-else class="h-2.5 w-2.5" />
-                {{ b.polling_running ? '运行中' : '启动' }}
+                {{ b.polling_running ? '运行' : '启动' }}
               </button>
             </div>
 
-            <div class="mt-2 flex flex-wrap items-center gap-1">
-              <span
-                class="badge !py-0 !text-[10px]"
-                :class="b.status === '正常' ? 'badge-green' : 'badge-red'"
-              >
-                {{ b.status }}
-              </span>
+            <div class="mt-1 flex items-center justify-between gap-2 pl-4 text-[11px] text-[var(--muted)]">
+              <span v-if="b.username" class="mono truncate text-[var(--accent)]">@{{ b.username }}</span>
+              <span v-else class="mono truncate">ID {{ b.bot_user_id }}</span>
+              <span class="shrink-0 tabular-nums">{{ b.subscriber_count }} 目标 · {{ b.auto_replies.length }} 规则</span>
+            </div>
+
+            <div
+              v-if="b.webhook_url || b.ai_fallback_enabled || (b.tags && b.tags.length > 0)"
+              class="mt-1.5 flex flex-wrap items-center gap-1 pl-4"
+            >
               <span v-if="b.webhook_url" class="badge badge-blue !py-0 !text-[10px]">Webhook</span>
-              <span v-if="b.ai_fallback_enabled" class="badge badge-blue !py-0 !text-[10px]">AI 客服</span>
+              <span v-if="b.ai_fallback_enabled" class="badge badge-green !py-0 !text-[10px]">AI</span>
               <span
-                v-for="t in b.tags || []"
+                v-for="t in (b.tags || []).slice(0, 3)"
                 :key="t"
                 class="badge badge-gray !py-0 !text-[10px]"
               >
                 #{{ t }}
               </span>
+              <span v-if="(b.tags || []).length > 3" class="text-[10px] text-[var(--muted)]">
+                +{{ (b.tags || []).length - 3 }}
+              </span>
             </div>
 
-            <div class="mt-2 flex items-center justify-between text-[11px] tabular-nums text-[var(--muted)]">
-              <span>目标 {{ b.subscriber_count }} · 规则 {{ b.auto_replies.length }}</span>
-              <span>收 {{ b.total_received }} / 发 {{ b.total_sent }}</span>
-            </div>
-            <p v-if="b.remark" class="mt-1 truncate text-[11px] text-[var(--muted)]">
-              备注：{{ b.remark }}
-            </p>
-            <p v-if="b.last_error" class="mt-1 truncate text-[11px] text-rose-600 dark:text-rose-400">
-              {{ b.last_error }}
+            <p v-if="b.last_error" class="mt-1 truncate pl-4 text-[10.5px] text-rose-600 dark:text-rose-400">
+              ⚠ {{ b.last_error }}
             </p>
           </div>
         </div>
       </div>
 
       <!-- 右侧：当前选中 Bot 详情工作台 -->
-      <div class="card flex flex-col overflow-hidden lg:col-span-8">
+      <div class="card flex min-w-0 flex-col overflow-hidden">
         <div
           v-if="!selectedBot"
           class="flex flex-1 flex-col items-center justify-center gap-2 py-24 text-center text-xs text-[var(--muted)]"
@@ -4671,57 +4951,65 @@ async function copyText(val: string, label = '内容') {
         </div>
 
         <template v-else>
-          <!-- Bot 顶栏 -->
-          <div class="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line-subtle)] px-5 py-4">
-            <div class="min-w-0">
-              <div class="flex flex-wrap items-center gap-2">
-                <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">
-                  {{ selectedBot.name || '未命名 Bot' }}
-                </h3>
-                <button
-                  v-if="selectedBot.username"
-                  type="button"
-                  class="mono inline-flex items-center gap-1 text-xs text-[var(--accent)] hover:underline"
-                  title="点击复制 @用户名"
-                  @click="copyText(`@${selectedBot.username}`, 'Bot 用户名')"
-                >
-                  @{{ selectedBot.username }}
-                  <Copy class="h-3 w-3 opacity-70" />
-                </button>
-                <a
-                  v-if="selectedBot.username"
-                  :href="`https://t.me/${selectedBot.username}`"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  class="inline-flex items-center gap-0.5 text-[11px] text-[var(--muted)] hover:text-[var(--ink)]"
-                >
-                  打开 <ExternalLink class="h-3 w-3" />
-                </a>
-                <span
-                  class="badge"
-                  :class="selectedBot.polling_running ? 'badge-green' : selectedBot.webhook_url ? 'badge-blue' : 'badge-gray'"
-                >
-                  {{
-                    selectedBot.polling_running
-                      ? '7×24 长轮询托管中'
-                      : selectedBot.webhook_url
-                        ? 'Webhook 模式'
-                        : '已暂停/待机'
-                  }}
-                </span>
+          <!-- Bot 身份顶栏 -->
+          <div class="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line-subtle)] px-5 py-3.5">
+            <div class="flex min-w-0 items-center gap-3">
+              <div
+                class="flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] border border-[var(--line-subtle)] bg-[var(--accent-soft)] text-[var(--accent)]"
+              >
+                <Bot class="h-4.5 w-4.5" />
               </div>
-              <div class="mt-1 flex flex-wrap items-center gap-2 text-[11.5px] text-[var(--muted)]">
-                <span class="mono">ID {{ selectedBot.bot_user_id }}</span>
-                <span>·</span>
-                <span class="mono">Token {{ selectedBot.token_masked }}</span>
-                <span>·</span>
-                <span>{{ selectedBot.can_join_groups ? '允许进群' : '禁止进群' }}</span>
-                <span>·</span>
-                <span>{{ selectedBot.can_read_all_group_messages ? '关闭隐私模式(可读全群)' : '隐私模式(仅命令/提及)' }}</span>
+              <div class="min-w-0">
+                <div class="flex flex-wrap items-center gap-2">
+                  <h3 class="truncate text-[15px] font-semibold text-[var(--ink)]">
+                    {{ selectedBot.name || '未命名 Bot' }}
+                  </h3>
+                  <button
+                    v-if="selectedBot.username"
+                    type="button"
+                    class="mono inline-flex cursor-pointer items-center gap-1 rounded bg-[var(--surface-alt)] px-1.5 py-0.5 text-[11.5px] text-[var(--accent)] hover:underline"
+                    title="点击复制 @用户名"
+                    @click="copyText(`@${selectedBot.username}`, 'Bot 用户名')"
+                  >
+                    @{{ selectedBot.username }}
+                    <Copy class="h-2.5 w-2.5 opacity-70" />
+                  </button>
+                  <a
+                    v-if="selectedBot.username"
+                    :href="`https://t.me/${selectedBot.username}`"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="inline-flex items-center gap-0.5 text-[11px] text-[var(--muted)] hover:text-[var(--ink)]"
+                    title="在 Telegram 中打开"
+                  >
+                    <ExternalLink class="h-3 w-3" />
+                  </a>
+                  <span
+                    class="badge !py-0.5 !text-[10.5px]"
+                    :class="selectedBot.polling_running ? 'badge-green' : selectedBot.webhook_url ? 'badge-blue' : 'badge-gray'"
+                  >
+                    {{
+                      selectedBot.polling_running
+                        ? '7×24 长轮询托管中'
+                        : selectedBot.webhook_url
+                          ? 'Webhook 接入中'
+                          : '待机未启动'
+                    }}
+                  </span>
+                </div>
+                <div class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--muted)]">
+                  <span class="mono">ID {{ selectedBot.bot_user_id }}</span>
+                  <span>·</span>
+                  <span class="mono">{{ selectedBot.token_masked }}</span>
+                  <span>·</span>
+                  <span>{{ selectedBot.can_join_groups ? '可进群' : '禁进群' }}</span>
+                  <span>·</span>
+                  <span>{{ selectedBot.can_read_all_group_messages ? '可读全群' : '隐私模式' }}</span>
+                </div>
               </div>
             </div>
 
-            <div class="flex flex-wrap items-center gap-1.5">
+            <div class="flex shrink-0 flex-wrap items-center gap-1.5">
               <button
                 v-if="bots.length >= 2"
                 type="button"
@@ -4730,7 +5018,7 @@ async function copyText(val: string, label = '内容') {
                 @click="openCloneConfigModal"
               >
                 <CopyPlus class="h-3 w-3" />
-                克隆配置
+                克隆
               </button>
               <button
                 type="button"
@@ -4739,7 +5027,7 @@ async function copyText(val: string, label = '内容') {
                 @click="runSyncSingleBot(selectedBot)"
               >
                 <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': syncingBotId === selectedBot.id }" />
-                同步状态
+                同步
               </button>
               <button
                 type="button"
@@ -4762,172 +5050,302 @@ async function copyText(val: string, label = '内容') {
             最近异常：{{ selectedBot.last_error }}
           </div>
 
-          <!-- 5 子标签导航 -->
-          <div class="border-b border-[var(--line-subtle)] bg-[var(--surface-alt)] px-5 py-2">
-            <div class="segmented flex-wrap">
-              <button
-                type="button"
-                class="segmented-btn"
-                :class="activeSubTab === 'profile' ? 'segmented-btn-active' : ''"
-                @click="activeSubTab = 'profile'"
+          <!-- 单行清爽下划线子标签导航（绝不折行拥挤） -->
+          <div class="flex items-center gap-1 overflow-x-auto border-b border-[var(--line-subtle)] bg-[var(--surface)] px-5">
+            <button
+              type="button"
+              class="inline-flex shrink-0 cursor-pointer items-center gap-1.5 border-b-2 px-3 py-2.5 text-xs font-medium transition"
+              :class="
+                activeSubTab === 'profile'
+                  ? 'border-[var(--accent)] text-[var(--accent)]'
+                  : 'border-transparent text-[var(--muted)] hover:text-[var(--ink)]'
+              "
+              @click="activeSubTab = 'profile'"
+            >
+              <Settings2 class="h-3.5 w-3.5" />
+              <span>资料与设置</span>
+            </button>
+            <button
+              type="button"
+              class="inline-flex shrink-0 cursor-pointer items-center gap-1.5 border-b-2 px-3 py-2.5 text-xs font-medium transition"
+              :class="
+                activeSubTab === 'config'
+                  ? 'border-[var(--accent)] text-[var(--accent)]'
+                  : 'border-transparent text-[var(--muted)] hover:text-[var(--ink)]'
+              "
+              @click="activeSubTab = 'config'; if (configSection === 'menu') loadBotMenuButton()"
+            >
+              <Terminal class="h-3.5 w-3.5" />
+              <span>接入与菜单</span>
+            </button>
+            <button
+              type="button"
+              class="inline-flex shrink-0 cursor-pointer items-center gap-1.5 border-b-2 px-3 py-2.5 text-xs font-medium transition"
+              :class="
+                activeSubTab === 'autoreply'
+                  ? 'border-[var(--accent)] text-[var(--accent)]'
+                  : 'border-transparent text-[var(--muted)] hover:text-[var(--ink)]'
+              "
+              @click="activeSubTab = 'autoreply'"
+            >
+              <MessageSquare class="h-3.5 w-3.5" />
+              <span>自动化引擎</span>
+              <span class="rounded-full bg-[var(--surface-alt)] px-1.5 py-0 text-[10.5px] tabular-nums text-[var(--muted)]">
+                {{ selectedBot.auto_replies.length }}
+              </span>
+            </button>
+            <button
+              type="button"
+              class="inline-flex shrink-0 cursor-pointer items-center gap-1.5 border-b-2 px-3 py-2.5 text-xs font-medium transition"
+              :class="
+                activeSubTab === 'send'
+                  ? 'border-[var(--accent)] text-[var(--accent)]'
+                  : 'border-transparent text-[var(--muted)] hover:text-[var(--ink)]'
+              "
+              @click="activeSubTab = 'send'"
+            >
+              <Send class="h-3.5 w-3.5" />
+              <span>推送与变现</span>
+            </button>
+            <button
+              type="button"
+              class="inline-flex shrink-0 cursor-pointer items-center gap-1.5 border-b-2 px-3 py-2.5 text-xs font-medium transition"
+              :class="
+                activeSubTab === 'subscribers'
+                  ? 'border-[var(--accent)] text-[var(--accent)]'
+                  : 'border-transparent text-[var(--muted)] hover:text-[var(--ink)]'
+              "
+              @click="activeSubTab = 'subscribers'; loadSubscribers(selectedBot.id)"
+            >
+              <Users class="h-3.5 w-3.5" />
+              <span>受众与群管</span>
+              <span class="rounded-full bg-[var(--surface-alt)] px-1.5 py-0 text-[10.5px] tabular-nums text-[var(--muted)]">
+                {{ selectedBot.subscriber_count }}
+              </span>
+            </button>
+            <button
+              type="button"
+              class="inline-flex shrink-0 cursor-pointer items-center gap-1.5 border-b-2 px-3 py-2.5 text-xs font-medium transition"
+              :class="
+                activeSubTab === 'events'
+                  ? 'border-[var(--accent)] text-[var(--accent)]'
+                  : 'border-transparent text-[var(--muted)] hover:text-[var(--ink)]'
+              "
+              @click="activeSubTab = 'events'; loadBotEvents(selectedBot.id)"
+            >
+              <Activity class="h-3.5 w-3.5" />
+              <span>实时消息流</span>
+              <span
+                v-if="botEvents.length > 0"
+                class="rounded-full bg-[var(--surface-alt)] px-1.5 py-0 text-[10.5px] tabular-nums text-[var(--muted)]"
               >
-                <Settings2 class="mr-1 inline h-3.5 w-3.5" />
-                资料与设置
-              </button>
-              <button
-                type="button"
-                class="segmented-btn"
-                :class="activeSubTab === 'config' ? 'segmented-btn-active' : ''"
-                @click="activeSubTab = 'config'; loadBotMenuButton()"
-              >
-                <Terminal class="mr-1 inline h-3.5 w-3.5" />
-                命令 / Mini App / Webhook
-              </button>
-              <button
-                type="button"
-                class="segmented-btn"
-                :class="activeSubTab === 'autoreply' ? 'segmented-btn-active' : ''"
-                @click="activeSubTab = 'autoreply'"
-              >
-                <MessageSquare class="mr-1 inline h-3.5 w-3.5" />
-                自动回复 ({{ selectedBot.auto_replies.length }})
-              </button>
-              <button
-                type="button"
-                class="segmented-btn"
-                :class="activeSubTab === 'send' ? 'segmented-btn-active' : ''"
-                @click="activeSubTab = 'send'"
-              >
-                <Send class="mr-1 inline h-3.5 w-3.5" />
-                推送与广播
-              </button>
-              <button
-                type="button"
-                class="segmented-btn"
-                :class="activeSubTab === 'subscribers' ? 'segmented-btn-active' : ''"
-                @click="activeSubTab = 'subscribers'; loadSubscribers(selectedBot.id)"
-              >
-                <Users class="mr-1 inline h-3.5 w-3.5" />
-                订阅者/群组 ({{ selectedBot.subscriber_count }})
-              </button>
-              <button
-                type="button"
-                class="segmented-btn"
-                :class="activeSubTab === 'events' ? 'segmented-btn-active' : ''"
-                @click="activeSubTab = 'events'; loadBotEvents(selectedBot.id)"
-              >
-                <Activity class="mr-1 inline h-3.5 w-3.5" />
-                实时消息流 ({{ botEvents.length }})
-              </button>
-              <button
-                type="button"
-                class="segmented-btn"
-                :class="activeSubTab === 'analytics' ? 'segmented-btn-active' : ''"
-                @click="activeSubTab = 'analytics'; loadBotAnalytics(selectedBot.id)"
-              >
-                <BarChart3 class="mr-1 inline h-3.5 w-3.5" />
-                运营分析
-              </button>
-            </div>
+                {{ botEvents.length }}
+              </span>
+            </button>
+            <button
+              type="button"
+              class="inline-flex shrink-0 cursor-pointer items-center gap-1.5 border-b-2 px-3 py-2.5 text-xs font-medium transition"
+              :class="
+                activeSubTab === 'analytics'
+                  ? 'border-[var(--accent)] text-[var(--accent)]'
+                  : 'border-transparent text-[var(--muted)] hover:text-[var(--ink)]'
+              "
+              @click="activeSubTab = 'analytics'; loadBotAnalytics(selectedBot.id)"
+            >
+              <BarChart3 class="h-3.5 w-3.5" />
+              <span>运营分析</span>
+            </button>
           </div>
 
-          <!-- Tab 1: 在线资料与基础配置 -->
-          <div v-if="activeSubTab === 'profile'" class="space-y-5 p-5 text-xs">
-            <div class="space-y-3 rounded-[8px] border border-[var(--line-subtle)] p-4">
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <div class="font-semibold text-[var(--ink)]">在线修改 Telegram Bot 资料（支持多语种本地化）</div>
-                  <div class="text-[11px] text-[var(--muted)]">
-                    无需前往 @BotFather，按用户客户端语言分别配置显示名称、简介（About）与启动欢迎说明（Description）
+          <!-- Tab 1: 在线资料与基础配置（清晰双栏 + 推广深链 + 独立危险操作区） -->
+          <div v-if="activeSubTab === 'profile'" class="space-y-4 p-5 text-xs">
+            <div class="grid grid-cols-1 gap-4 xl:grid-cols-12">
+              <div class="space-y-3 rounded-[10px] border border-[var(--line-subtle)] p-4 xl:col-span-7">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div class="font-semibold text-[var(--ink)]">Telegram 在线资料（多语种本地化）</div>
+                    <div class="text-[11px] text-[var(--muted)]">
+                      免进 @BotFather，按语言直接同步名称、简介与启动说明
+                    </div>
+                  </div>
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <div class="w-32" title="选择 ISO 639-1 语言版本">
+                      <AppSelect
+                        :model-value="profileLanguageCode"
+                        :options="BOT_LANGUAGE_OPTIONS"
+                        size="sm"
+                        @update:model-value="(v) => switchProfileLanguage(String(v))"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      class="btn btn-primary btn-xs"
+                      :disabled="busyAction === 'profile' || loadingLocalizedProfile"
+                      @click="saveBotProfileToTg"
+                    >
+                      {{
+                        loadingLocalizedProfile
+                          ? '读取中…'
+                          : busyAction === 'profile'
+                            ? '同步中…'
+                            : '同步至 Telegram'
+                      }}
+                    </button>
                   </div>
                 </div>
-                <div class="flex flex-wrap items-center gap-1.5">
-                  <div class="w-36" title="选择要编辑的 ISO 639-1 语言版本，切换自动从 Telegram 读取">
-                    <AppSelect
-                      :model-value="profileLanguageCode"
-                      :options="BOT_LANGUAGE_OPTIONS"
-                      size="sm"
-                      @update:model-value="(v) => switchProfileLanguage(String(v))"
-                    />
+                <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label class="mb-1 block font-medium text-[var(--ink-secondary)]">Bot 显示名称 (1–64 字)</label>
+                    <input v-model="profName" maxlength="64" class="input text-xs" placeholder="如：官方客服助手" />
                   </div>
-                  <button
-                    type="button"
-                    class="btn btn-primary btn-xs"
-                    :disabled="busyAction === 'profile' || loadingLocalizedProfile"
-                    @click="saveBotProfileToTg"
-                  >
-                    {{
-                      loadingLocalizedProfile
-                        ? '读取中…'
-                        : busyAction === 'profile'
-                          ? '同步中…'
-                          : '同步资料至 Telegram'
-                    }}
-                  </button>
+                  <div>
+                    <label class="mb-1 block font-medium text-[var(--ink-secondary)]">主页简介 About (≤120 字)</label>
+                    <input v-model="profShortDesc" maxlength="120" class="input text-xs" placeholder="展示在资料卡的一句话简介" />
+                  </div>
+                  <div class="sm:col-span-2">
+                    <label class="mb-1 block font-medium text-[var(--ink-secondary)]">
+                      启动欢迎说明 Description (≤512 字，用户点 Start 前可见)
+                    </label>
+                    <textarea
+                      v-model="profDesc"
+                      rows="3"
+                      maxlength="512"
+                      class="textarea text-xs"
+                      placeholder="介绍这个 Bot 能做什么、服务时间或官网信息…"
+                    ></textarea>
+                  </div>
                 </div>
               </div>
-              <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div>
-                  <label class="mb-1 block font-medium text-[var(--ink-secondary)]">Bot 显示名称 (1–64 字)</label>
-                  <input v-model="profName" maxlength="64" class="input text-xs" placeholder="如：官方客服助手" />
+
+              <div class="flex flex-col justify-between space-y-3 rounded-[10px] border border-[var(--line-subtle)] p-4 xl:col-span-5">
+                <div class="space-y-3">
+                  <div class="flex items-center justify-between gap-2">
+                    <div>
+                      <div class="font-semibold text-[var(--ink)]">面板标签、备注与密钥轮换</div>
+                      <div class="text-[11px] text-[var(--muted)]">仅保存于本后台，支持多租户按标签隔离</div>
+                    </div>
+                    <button
+                      type="button"
+                      class="btn btn-xs"
+                      :disabled="busyAction === 'meta'"
+                      @click="saveBotMeta"
+                    >
+                      {{ busyAction === 'meta' ? '保存中…' : '保存配置' }}
+                    </button>
+                  </div>
+                  <div>
+                    <label class="mb-1 block font-medium text-[var(--ink-secondary)]">分组标签（逗号分隔）</label>
+                    <input v-model="metaTagsText" class="input text-xs" placeholder="如：客服, 品牌A, 告警" />
+                  </div>
+                  <div>
+                    <label class="mb-1 block font-medium text-[var(--ink-secondary)]">运营备注</label>
+                    <input v-model="metaRemark" maxlength="120" class="input text-xs" placeholder="记录用途、所属业务线等" />
+                  </div>
+                  <div>
+                    <label class="mb-1 block font-medium text-[var(--ink-secondary)]">
+                      轮换新 Bot Token（@BotFather /revoke 后填写）
+                    </label>
+                    <input
+                      v-model="rotateToken"
+                      type="password"
+                      autocomplete="off"
+                      class="input mono text-xs"
+                      placeholder="留空保持不变（密钥严格脱敏保存）"
+                    />
+                  </div>
                 </div>
-                <div>
-                  <label class="mb-1 block font-medium text-[var(--ink-secondary)]">主页简介 About (≤120 字)</label>
-                  <input v-model="profShortDesc" maxlength="120" class="input text-xs" placeholder="展示在 Bot 资料卡的一句话简介" />
-                </div>
-                <div class="sm:col-span-2">
-                  <label class="mb-1 block font-medium text-[var(--ink-secondary)]">
-                    启动欢迎说明 Description (≤512 字，用户点 Start 前可见)
-                  </label>
-                  <textarea
-                    v-model="profDesc"
-                    rows="3"
-                    maxlength="512"
-                    class="textarea text-xs"
-                    placeholder="介绍这个 Bot 能做什么、服务时间或官网信息…"
-                  ></textarea>
+                <div class="border-t border-[var(--line-subtle)] pt-2 text-[11px] text-[var(--muted)]">
+                  创建时间：{{ selectedBot.created_at }}
                 </div>
               </div>
             </div>
 
-            <div class="space-y-3 rounded-[8px] border border-[var(--line-subtle)] p-4">
-              <div class="flex items-center justify-between">
-                <div class="font-semibold text-[var(--ink)]">面板分组标签、备注与 Token 轮换</div>
-                <button
-                  type="button"
-                  class="btn btn-xs"
-                  :disabled="busyAction === 'meta'"
-                  @click="saveBotMeta"
-                >
-                  {{ busyAction === 'meta' ? '保存中…' : '保存本地配置' }}
-                </button>
-              </div>
-              <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <!-- Deep-Link 推广渠道深链 & 一键拉进群/频道管理员直链生成器 -->
+            <div
+              v-if="generatedDeepLinks"
+              class="space-y-2.5 rounded-[10px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/55 p-4"
+            >
+              <div class="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <label class="mb-1 block font-medium text-[var(--ink-secondary)]">分组标签（逗号分隔，用于子账号隔离）</label>
-                  <input v-model="metaTagsText" class="input text-xs" placeholder="如：客服, 品牌A, 告警" />
+                  <div class="flex items-center gap-1.5 font-semibold text-[var(--ink)]">
+                    <Link2 class="h-3.5 w-3.5 text-[var(--accent)]" />
+                    <span>Deep-Link 渠道推广深链与一键拉管直链</span>
+                  </div>
+                  <div class="mt-0.5 text-[11px] text-[var(--muted)]">
+                    通过私聊深链进来的用户将自动记录首触渠道（<code class="mono">start_param</code>）并在「受众与群管」统计留存
+                  </div>
                 </div>
-                <div>
-                  <label class="mb-1 block font-medium text-[var(--ink-secondary)]">运营备注</label>
-                  <input v-model="metaRemark" maxlength="120" class="input text-xs" placeholder="记录用途、所属业务线等" />
-                </div>
-                <div class="sm:col-span-2">
-                  <label class="mb-1 block font-medium text-[var(--ink-secondary)]">
-                    轮换新 Bot Token（在 @BotFather 执行 /revoke 后填写；留空保持不变）
-                  </label>
+                <div class="flex items-center gap-1.5">
+                  <span class="text-[11px] text-[var(--muted)]">渠道参数：</span>
                   <input
-                    v-model="rotateToken"
-                    type="password"
-                    autocomplete="off"
-                    class="input mono text-xs"
-                    placeholder="留空不修改（当前密钥已脱敏保存）"
+                    v-model="deepLinkCampaign"
+                    maxlength="64"
+                    class="input mono !w-36 !bg-[var(--surface)] !py-1 text-xs"
+                    placeholder="kol_alice"
                   />
                 </div>
               </div>
+              <div class="grid gap-2 md:grid-cols-3">
+                <div class="space-y-1 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface)] p-2.5">
+                  <div class="flex items-center justify-between">
+                    <span class="font-medium text-[var(--ink)]">私聊归因深链</span>
+                    <div class="flex items-center gap-1">
+                      <button
+                        type="button"
+                        class="btn btn-xs !px-1.5 !py-0.5 !text-[10.5px]"
+                        title="生成离线高清 SVG 二维码"
+                        @click="openLinkQrModal('私聊归因深链二维码', generatedDeepLinks.dm)"
+                      >
+                        <QrCode class="h-2.5 w-2.5" />
+                        码
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-xs !px-1.5 !py-0.5 !text-[10.5px]"
+                        @click="copyText(generatedDeepLinks.dm, '私聊归因深链')"
+                      >
+                        <Copy class="h-2.5 w-2.5" />
+                        复制
+                      </button>
+                    </div>
+                  </div>
+                  <div class="mono break-all text-[10.5px] text-[var(--accent)]">{{ generatedDeepLinks.dm }}</div>
+                </div>
+                <div class="space-y-1 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface)] p-2.5">
+                  <div class="flex items-center justify-between">
+                    <span class="font-medium text-[var(--ink)]">拉进群并授管理</span>
+                    <button
+                      type="button"
+                      class="btn btn-xs !px-1.5 !py-0.5 !text-[10.5px]"
+                      @click="copyText(generatedDeepLinks.groupAdmin, '拉群授权直链')"
+                    >
+                      <Copy class="h-2.5 w-2.5" />
+                      复制
+                    </button>
+                  </div>
+                  <div class="mono break-all text-[10.5px] text-[var(--muted)]">{{ generatedDeepLinks.groupAdmin }}</div>
+                </div>
+                <div class="space-y-1 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface)] p-2.5">
+                  <div class="flex items-center justify-between">
+                    <span class="font-medium text-[var(--ink)]">拉进频道发帖管理</span>
+                    <button
+                      type="button"
+                      class="btn btn-xs !px-1.5 !py-0.5 !text-[10.5px]"
+                      @click="copyText(generatedDeepLinks.channelAdmin, '拉频道发帖直链')"
+                    >
+                      <Copy class="h-2.5 w-2.5" />
+                      复制
+                    </button>
+                  </div>
+                  <div class="mono break-all text-[10.5px] text-[var(--muted)]">{{ generatedDeepLinks.channelAdmin }}</div>
+                </div>
+              </div>
             </div>
 
-            <div class="flex flex-wrap items-center justify-between gap-3 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-4">
+            <!-- 系统联动与危险操作区 -->
+            <div class="flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/55 px-4 py-3">
               <div v-if="store.role === 'admin'" class="flex flex-wrap items-center gap-2">
+                <span class="font-medium text-[var(--ink-secondary)]">系统告警通知：</span>
                 <input
                   v-model="alertChatIdOverride"
                   class="input mono !w-44 !bg-[var(--surface)] !py-1 text-xs"
@@ -4940,12 +5358,10 @@ async function copyText(val: string, label = '内容') {
                   @click="promoteAsAlertBot"
                 >
                   <BellRing class="h-3 w-3 text-amber-600" />
-                  设为系统告警通知 Bot
+                  设为系统告警 Bot
                 </button>
               </div>
-              <div v-else class="text-[11px] text-[var(--muted)]">
-                创建时间：{{ selectedBot.created_at }}
-              </div>
+              <div v-else class="text-[11px] text-[var(--muted)]">仅管理员可变更系统告警通知 Bot</div>
               <button
                 type="button"
                 class="btn btn-danger btn-xs"
@@ -4956,91 +5372,57 @@ async function copyText(val: string, label = '内容') {
                 删除此托管 Bot
               </button>
             </div>
-            <!-- Deep-Link 推广渠道深链 & 一键拉进群/频道管理员直链生成器 -->
-            <div
-              v-if="generatedDeepLinks"
-              class="space-y-2.5 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/60 p-4"
-            >
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <div class="flex items-center gap-1.5 font-semibold text-[var(--ink)]">
-                  <Link2 class="h-3.5 w-3.5 text-[var(--accent)]" />
-                  <span>Deep-Link 渠道推广深链与一键拉管直链生成器</span>
-                </div>
-                <div class="flex items-center gap-1.5">
-                  <span class="text-[11px] text-[var(--muted)]">渠道参数：</span>
-                  <input
-                    v-model="deepLinkCampaign"
-                    maxlength="64"
-                    class="input mono !w-36 !bg-[var(--surface)] !py-0.5 text-xs"
-                    placeholder="kol_alice"
-                  />
-                </div>
-              </div>
-              <div class="text-[11px] text-[var(--muted)]">
-                开启长轮询后，通过下方私聊深链进来的用户将自动记录首触渠道来源（<code class="mono">start_param</code>），在「订阅者/群组」页自动生成渠道留存排行并可按渠道同步至 CRM
-              </div>
-              <div class="grid gap-2 md:grid-cols-3">
-                <div class="space-y-1 rounded border border-[var(--line-subtle)] bg-[var(--surface)] p-2.5">
-                  <div class="flex items-center justify-between">
-                    <span class="font-medium text-[var(--ink)]">私聊归因深链</span>
-                    <div class="flex items-center gap-1">
-                      <button
-                        type="button"
-                        class="btn btn-xs !py-0.5 !text-[10.5px]"
-                        title="生成离线高清 SVG 二维码（支持下载用于海报/名片）"
-                        @click="openLinkQrModal('私聊归因深链二维码', generatedDeepLinks.dm)"
-                      >
-                        <QrCode class="h-2.5 w-2.5" />
-                        二维码
-                      </button>
-                      <button
-                        type="button"
-                        class="btn btn-xs !py-0.5 !text-[10.5px]"
-                        @click="copyText(generatedDeepLinks.dm, '私聊归因深链')"
-                      >
-                        <Copy class="h-2.5 w-2.5" />
-                        复制
-                      </button>
-                    </div>
-                  </div>
-                  <div class="mono break-all text-[10.5px] text-[var(--accent)]">{{ generatedDeepLinks.dm }}</div>
-                </div>
-                <div class="space-y-1 rounded border border-[var(--line-subtle)] bg-[var(--surface)] p-2.5">
-                  <div class="flex items-center justify-between">
-                    <span class="font-medium text-[var(--ink)]">一键拉进群并授管理</span>
-                    <button
-                      type="button"
-                      class="btn btn-xs !py-0.5 !text-[10.5px]"
-                      @click="copyText(generatedDeepLinks.groupAdmin, '拉群授权直链')"
-                    >
-                      <Copy class="h-2.5 w-2.5" />
-                      复制
-                    </button>
-                  </div>
-                  <div class="mono break-all text-[10.5px] text-[var(--muted)]">{{ generatedDeepLinks.groupAdmin }}</div>
-                </div>
-                <div class="space-y-1 rounded border border-[var(--line-subtle)] bg-[var(--surface)] p-2.5">
-                  <div class="flex items-center justify-between">
-                    <span class="font-medium text-[var(--ink)]">一键拉进频道发帖管理</span>
-                    <button
-                      type="button"
-                      class="btn btn-xs !py-0.5 !text-[10.5px]"
-                      @click="copyText(generatedDeepLinks.channelAdmin, '拉频道发帖直链')"
-                    >
-                      <Copy class="h-2.5 w-2.5" />
-                      复制
-                    </button>
-                  </div>
-                  <div class="mono break-all text-[10.5px] text-[var(--muted)]">{{ generatedDeepLinks.channelAdmin }}</div>
-                </div>
-              </div>
-            </div>
           </div>
 
-          <!-- Tab 2: 斜杠命令菜单 & Webhook -->
-          <div v-else-if="activeSubTab === 'config'" class="space-y-5 p-5 text-xs">
+          <!-- Tab 2: 接入与菜单（4 模块聚焦切换：Webhook / 斜杠命令 / Mini App / 默认管理权限） -->
+          <div v-else-if="activeSubTab === 'config'" class="space-y-4 p-5 text-xs">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="segmented flex-wrap">
+                <button
+                  type="button"
+                  class="segmented-btn !py-1 !text-[11.5px]"
+                  :class="configSection === 'webhook' ? 'segmented-btn-active' : ''"
+                  @click="selectConfigSection('webhook')"
+                >
+                  <Globe class="mr-1 inline h-3.5 w-3.5" />
+                  Webhook 接入
+                  <span
+                    v-if="selectedBot.webhook_url"
+                    class="ml-1 inline-block h-1.5 w-1.5 rounded-full bg-emerald-500"
+                  ></span>
+                </button>
+                <button
+                  type="button"
+                  class="segmented-btn !py-1 !text-[11.5px]"
+                  :class="configSection === 'commands' ? 'segmented-btn-active' : ''"
+                  @click="selectConfigSection('commands')"
+                >
+                  <Terminal class="mr-1 inline h-3.5 w-3.5" />
+                  斜杠命令 ({{ editCommands.length }})
+                </button>
+                <button
+                  type="button"
+                  class="segmented-btn !py-1 !text-[11.5px]"
+                  :class="configSection === 'menu' ? 'segmented-btn-active' : ''"
+                  @click="selectConfigSection('menu')"
+                >
+                  <AppWindow class="mr-1 inline h-3.5 w-3.5" />
+                  Mini App 菜单
+                </button>
+                <button
+                  type="button"
+                  class="segmented-btn !py-1 !text-[11.5px]"
+                  :class="configSection === 'rights' ? 'segmented-btn-active' : ''"
+                  @click="selectConfigSection('rights')"
+                >
+                  <Shield class="mr-1 inline h-3.5 w-3.5" />
+                  默认管理权限
+                </button>
+              </div>
+            </div>
+
             <!-- Webhook 管理 -->
-            <div class="space-y-3 rounded-[8px] border border-[var(--line-subtle)] p-4">
+            <div v-if="configSection === 'webhook'" class="space-y-3 rounded-[10px] border border-[var(--line-subtle)] p-4">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex items-center gap-2">
                   <Globe class="h-4 w-4 text-[var(--accent)]" />
@@ -5180,7 +5562,7 @@ async function copyText(val: string, label = '内容') {
             </div>
 
             <!-- 斜杠命令菜单编辑 -->
-            <div class="space-y-3 rounded-[8px] border border-[var(--line-subtle)] p-4">
+            <div v-else-if="configSection === 'commands'" class="space-y-3 rounded-[10px] border border-[var(--line-subtle)] p-4">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <div class="font-semibold text-[var(--ink)]">斜杠命令菜单（setMyCommands · 分作用域）</div>
@@ -5297,7 +5679,7 @@ async function copyText(val: string, label = '内容') {
             </div>
 
             <!-- Telegram Mini App / WebApp 左下角菜单按钮 -->
-            <div class="space-y-3 rounded-[8px] border border-[var(--line-subtle)] p-4">
+            <div v-else-if="configSection === 'menu'" class="space-y-3 rounded-[10px] border border-[var(--line-subtle)] p-4">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex items-center gap-2">
                   <AppWindow class="h-4 w-4 text-[var(--accent)]" />
@@ -5354,7 +5736,7 @@ async function copyText(val: string, label = '内容') {
             </div>
 
             <!-- 默认推荐管理员权限（setMyDefaultAdministratorRights） -->
-            <div class="space-y-3 rounded-[8px] border border-[var(--line-subtle)] p-4">
+            <div v-else-if="configSection === 'rights'" class="space-y-3 rounded-[10px] border border-[var(--line-subtle)] p-4">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex items-center gap-2">
                   <Shield class="h-4 w-4 text-emerald-600" />
@@ -5455,18 +5837,31 @@ async function copyText(val: string, label = '内容') {
             </div>
           </div>
 
-          <!-- Tab 3: 自动回复与内联菜单 + AI 知识库 -->
+          <!-- Tab 3: 自动化引擎（5 大模块聚焦切换 + 顶部统一保存栏） -->
           <div v-else-if="activeSubTab === 'autoreply'" class="space-y-4 p-5 text-xs">
-            <div class="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-4 py-3">
-              <div class="space-y-0.5">
-                <div class="font-semibold text-[var(--ink)]">
-                  自动回复引擎状态：{{ selectedBot.polling_running ? '运行中（实时监听）' : '未启动' }}
-                </div>
-                <div class="text-[11px] text-[var(--muted)]">
-                  支持模板变量：<code class="mono">{first_name}</code>、<code class="mono">{username}</code>、<code class="mono">{chat_id}</code>、<code class="mono">{bot_name}</code>
+            <!-- 顶部统一命令栏 -->
+            <div class="flex flex-wrap items-center justify-between gap-2.5 rounded-[10px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-4 py-3">
+              <div class="flex min-w-0 items-center gap-2.5">
+                <span
+                  class="h-2.5 w-2.5 shrink-0 rounded-full"
+                  :class="selectedBot.polling_running || selectedBot.webhook_url ? 'bg-emerald-500' : 'bg-zinc-400'"
+                ></span>
+                <div class="min-w-0">
+                  <div class="font-semibold text-[var(--ink)]">
+                    {{
+                      selectedBot.polling_running
+                        ? '自动化引擎运行中（7×24 长轮询）'
+                        : selectedBot.webhook_url
+                          ? '自动化引擎运行中（Webhook 模式）'
+                          : '自动化引擎未启动（保存后启动长轮询或 Webhook 即生效）'
+                    }}
+                  </div>
+                  <div class="text-[11px] text-[var(--muted)]">
+                    切换下方模块不会丢失未保存修改，编辑完成后点右侧「保存全部配置」一次提交；模板变量：<code class="mono">{first_name}</code> <code class="mono">{username}</code> <code class="mono">{bot_name}</code>
+                  </div>
                 </div>
               </div>
-              <div class="flex flex-wrap items-center gap-1.5">
+              <div class="flex shrink-0 flex-wrap items-center gap-1.5">
                 <input
                   ref="blueprintImportInput"
                   type="file"
@@ -5474,34 +5869,118 @@ async function copyText(val: string, label = '内容') {
                   class="hidden"
                   @change="onImportBotBlueprintJson"
                 />
-                <button type="button" class="btn btn-xs" @click="exportBotBlueprintJson">
-                  <Download class="h-3 w-3" />
-                  导出蓝图
-                </button>
-                <button type="button" class="btn btn-xs" @click="blueprintImportInput?.click()">
-                  <Upload class="h-3 w-3" />
-                  导入蓝图
-                </button>
-                <button type="button" class="btn btn-xs" @click="addStarterMenuRules">
-                  填入 /start 菜单示例
-                </button>
-                <button type="button" class="btn btn-xs" @click="addAutoReplyRule">
-                  <Plus class="h-3 w-3" />
-                  新增规则
-                </button>
+                <div class="relative">
+                  <button
+                    type="button"
+                    class="btn btn-xs"
+                    @click.stop="showBlueprintMenu = !showBlueprintMenu"
+                  >
+                    <Download class="h-3 w-3" />
+                    <span>蓝图</span>
+                    <ChevronDown class="h-3 w-3 opacity-65" />
+                  </button>
+                  <div
+                    v-if="showBlueprintMenu"
+                    class="fixed inset-0 z-20"
+                    @click="showBlueprintMenu = false"
+                  ></div>
+                  <div
+                    v-if="showBlueprintMenu"
+                    class="absolute right-0 z-30 mt-1 w-44 overflow-hidden rounded-[9px] border border-[var(--line)] bg-[var(--surface)] p-1 text-xs shadow-lg"
+                  >
+                    <button
+                      type="button"
+                      class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                      @click="showBlueprintMenu = false; exportBotBlueprintJson()"
+                    >
+                      <Download class="h-3.5 w-3.5 text-[var(--muted)]" />
+                      <span>导出配置蓝图 JSON</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                      @click="showBlueprintMenu = false; blueprintImportInput?.click()"
+                    >
+                      <Upload class="h-3.5 w-3.5 text-[var(--muted)]" />
+                      <span>导入配置蓝图 JSON</span>
+                    </button>
+                  </div>
+                </div>
                 <button
                   type="button"
                   class="btn btn-primary btn-xs"
                   :disabled="busyAction === 'autoreply'"
                   @click="saveAutoReplyConfig"
                 >
-                  {{ busyAction === 'autoreply' ? '保存中…' : '保存全部规则' }}
+                  {{ busyAction === 'autoreply' ? '保存中…' : '保存全部配置' }}
                 </button>
               </div>
             </div>
 
+            <!-- 5 大自动化子模块导航（带实时启用指示灯，告别十屏纵向堆叠） -->
+            <div class="segmented flex-wrap">
+              <button
+                type="button"
+                class="segmented-btn !py-1 !text-[11.5px]"
+                :class="autoReplySection === 'rules' ? 'segmented-btn-active' : ''"
+                @click="autoReplySection = 'rules'"
+              >
+                <MessageSquare class="mr-1 inline h-3.5 w-3.5" />
+                回复规则与键盘 ({{ activeAutoReplyRulesCount }}/{{ editRules.length }})
+              </button>
+              <button
+                type="button"
+                class="segmented-btn !py-1 !text-[11.5px]"
+                :class="autoReplySection === 'ai_handoff' ? 'segmented-btn-active' : ''"
+                @click="autoReplySection = 'ai_handoff'"
+              >
+                <Sparkles class="mr-1 inline h-3.5 w-3.5" />
+                AI 与人工转接
+                <span
+                  v-if="aiHandoffActive"
+                  class="ml-1 inline-block h-1.5 w-1.5 rounded-full bg-emerald-500"
+                ></span>
+              </button>
+              <button
+                type="button"
+                class="segmented-btn !py-1 !text-[11.5px]"
+                :class="autoReplySection === 'group_guard' ? 'segmented-btn-active' : ''"
+                @click="autoReplySection = 'group_guard'"
+              >
+                <Shield class="mr-1 inline h-3.5 w-3.5" />
+                群守卫与欢迎
+                <span
+                  v-if="groupGuardActive"
+                  class="ml-1 inline-block h-1.5 w-1.5 rounded-full bg-emerald-500"
+                ></span>
+              </button>
+              <button
+                type="button"
+                class="segmented-btn !py-1 !text-[11.5px]"
+                :class="autoReplySection === 'growth_monetize' ? 'segmented-btn-active' : ''"
+                @click="autoReplySection = 'growth_monetize'"
+              >
+                <Megaphone class="mr-1 inline h-3.5 w-3.5" />
+                涨粉与变现
+                <span
+                  v-if="growthMonetizeActive"
+                  class="ml-1 inline-block h-1.5 w-1.5 rounded-full bg-emerald-500"
+                ></span>
+              </button>
+              <button
+                type="button"
+                class="segmented-btn !py-1 !text-[11.5px]"
+                :class="autoReplySection === 'sandbox' ? 'segmented-btn-active' : ''"
+                @click="autoReplySection = 'sandbox'"
+              >
+                <FlaskConical class="mr-1 inline h-3.5 w-3.5" />
+                离线沙盒测试
+              </button>
+            </div>
+
+            <div class="flex flex-col gap-4">
             <!-- AI + 企业知识库私聊兜底 -->
-            <div class="space-y-2.5 rounded-[8px] border border-[var(--line-subtle)] p-4">
+            <div v-if="autoReplySection === 'ai_handoff'" class="space-y-2.5 rounded-[10px] border border-[var(--line-subtle)] p-4">
               <label class="flex cursor-pointer items-center justify-between gap-2">
                 <span class="flex items-center gap-2">
                   <Sparkles class="h-4 w-4 text-[var(--accent)]" />
@@ -5527,7 +6006,7 @@ async function copyText(val: string, label = '内容') {
             </div>
 
             <!-- 客户私聊实时抄送 / 人工客服通知群转接（Admin Handoff） -->
-            <div class="space-y-2.5 rounded-[8px] border border-[var(--line-subtle)] p-4">
+            <div v-if="autoReplySection === 'ai_handoff'" class="space-y-2.5 rounded-[10px] border border-[var(--line-subtle)] p-4">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex items-center gap-2">
                   <BellRing class="h-4 w-4 text-sky-600" />
@@ -5566,16 +6045,34 @@ async function copyText(val: string, label = '内容') {
               </div>
             </div>
 
-            <!-- 底部常驻快捷键盘菜单（ReplyKeyboardMarkup） -->
-            <div class="space-y-2.5 rounded-[8px] border border-[var(--line-subtle)] p-4">
+            <!-- 底部常驻快捷键盘菜单（ReplyKeyboardMarkup，可折叠收纳） -->
+            <div v-if="autoReplySection === 'rules'" class="space-y-2.5 rounded-[10px] border border-[var(--line-subtle)] p-4">
               <div class="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <div class="font-semibold text-[var(--ink)]">私聊底部常驻快捷键盘（ReplyKeyboardMarkup）</div>
-                  <div class="text-[11px] text-[var(--muted)]">
-                    固定显示在用户聊天输入框下方的常驻菜单栏（区别于随消息滚走的内联按钮）。用户 <code class="mono">/start</code> 时自动挂载，点按按钮发送对应文案即可触发下方自动回复规则或人工客服；每行一排，按钮用 <code class="mono">|</code> 分隔（最多 6 行 × 4 列）。
+                <button
+                  type="button"
+                  class="flex cursor-pointer items-center gap-2 text-left"
+                  @click="showPersistentKeyboardEditor = !showPersistentKeyboardEditor"
+                >
+                  <ChevronDown
+                    class="h-4 w-4 text-[var(--muted)] transition-transform"
+                    :class="showPersistentKeyboardEditor ? '' : '-rotate-90'"
+                  />
+                  <div>
+                    <div class="flex flex-wrap items-center gap-2 font-semibold text-[var(--ink)]">
+                      <span>私聊底部常驻快捷键盘（ReplyKeyboardMarkup）</span>
+                      <span
+                        class="badge !py-0 !text-[10px]"
+                        :class="persistentKeyboardPreviewRows.length > 0 ? 'badge-green' : 'badge-gray'"
+                      >
+                        {{ persistentKeyboardPreviewRows.length > 0 ? `已配 ${persistentKeyboardPreviewRows.length} 行` : '未配置' }}
+                      </span>
+                    </div>
+                    <div class="text-[11px] text-[var(--muted)]">
+                      固定在聊天输入框下方的常驻菜单栏，用户 <code class="mono">/start</code> 时自动挂载；每行一排，按钮用 <code class="mono">|</code> 分隔
+                    </div>
                   </div>
-                </div>
-                <div class="flex flex-wrap items-center gap-1.5">
+                </button>
+                <div v-if="showPersistentKeyboardEditor" class="flex flex-wrap items-center gap-1.5">
                   <button type="button" class="btn btn-xs" @click="applyPersistentKeyboardPreset('sales')">
                     套用电商销售菜单
                   </button>
@@ -5592,7 +6089,7 @@ async function copyText(val: string, label = '内容') {
                   </button>
                 </div>
               </div>
-              <div class="grid grid-cols-1 gap-2.5 lg:grid-cols-12">
+              <div v-if="showPersistentKeyboardEditor" class="grid grid-cols-1 gap-2.5 lg:grid-cols-12">
                 <div class="lg:col-span-7">
                   <textarea
                     v-model="persistentKeyboardText"
@@ -5637,7 +6134,7 @@ async function copyText(val: string, label = '内容') {
             </div>
 
             <!-- 入群申请自动审批 + 免 /start 私聊欢迎漏斗 + 群新成员自动欢迎 -->
-            <div class="grid grid-cols-1 gap-3 lg:grid-cols-2">
+            <div v-if="autoReplySection === 'group_guard'" class="grid grid-cols-1 gap-4 lg:grid-cols-2">
               <div class="space-y-2.5 rounded-[8px] border border-[var(--line-subtle)] p-4">
                 <div class="font-semibold text-[var(--ink)]">入群/频道申请自动审批漏斗（chat_join_request）</div>
                 <p class="text-[11px] text-[var(--muted)]">
@@ -5786,7 +6283,7 @@ async function copyText(val: string, label = '内容') {
             </div>
 
             <!-- Inline Mode 全网内联卡片库（@bot 关键词 任意聊天随打随发） -->
-            <div class="space-y-3 rounded-[8px] border border-[var(--line-subtle)] p-4">
+            <div v-if="autoReplySection === 'growth_monetize'" class="space-y-3 rounded-[10px] border border-[var(--line-subtle)] p-4">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <div class="flex flex-wrap items-center gap-2 font-semibold text-[var(--ink)]">
@@ -5910,7 +6407,7 @@ async function copyText(val: string, label = '内容') {
             </div>
 
             <!-- 私聊强制关注频道/群组门禁（Force-Subscribe 涨粉导流神器） -->
-            <div class="space-y-3 rounded-[8px] border border-[var(--line-subtle)] p-4">
+            <div v-if="autoReplySection === 'growth_monetize'" class="order-first space-y-3 rounded-[10px] border border-[var(--line-subtle)] p-4">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex items-center gap-2">
                   <Megaphone class="h-4 w-4 text-[var(--accent)]" />
@@ -5962,7 +6459,7 @@ async function copyText(val: string, label = '内容') {
             </div>
 
             <!-- Telegram Stars 付款成交自动发货与 CRM 转化闭环 -->
-            <div class="space-y-3 rounded-[8px] border border-[var(--line-subtle)] p-4">
+            <div v-if="autoReplySection === 'growth_monetize'" class="space-y-3 rounded-[10px] border border-[var(--line-subtle)] p-4">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex items-center gap-2">
                   <Sparkles class="h-4 w-4 text-amber-500" />
@@ -6021,7 +6518,7 @@ async function copyText(val: string, label = '内容') {
             </div>
 
             <!-- 7×24 群防广告 / 违禁词自动清理守护引擎（自动豁免群主与管理员） -->
-            <div class="space-y-3 rounded-[8px] border border-[var(--line-subtle)] p-4">
+            <div v-if="autoReplySection === 'group_guard'" class="order-first space-y-3 rounded-[10px] border border-[var(--line-subtle)] p-4">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <label class="flex cursor-pointer items-center gap-2">
                   <Shield class="h-4 w-4 text-rose-500" />
@@ -6129,7 +6626,7 @@ async function copyText(val: string, label = '内容') {
             </div>
 
             <!-- 离线规则命中沙盒模拟器 -->
-            <div class="space-y-2.5 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-3.5">
+            <div v-if="autoReplySection === 'sandbox'" class="space-y-3 rounded-[10px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-4">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex items-center gap-1.5 font-semibold text-[var(--ink)]">
                   <FlaskConical class="h-3.5 w-3.5 text-[var(--accent)]" />
@@ -6331,9 +6828,27 @@ async function copyText(val: string, label = '内容') {
               </div>
             </div>
 
-            <!-- 规则列表 -->
-            <div v-if="editRules.length === 0" class="rounded-[8px] border border-dashed border-[var(--line)] py-8 text-center text-[var(--muted)]">
-              尚未配置自动回复规则，点击「填入 /start 菜单示例」或「新增规则」快速创建
+            <!-- 规则列表（在「回复规则与键盘」分区置顶展示） -->
+            <div v-if="autoReplySection === 'rules'" class="order-first space-y-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <span class="font-semibold text-[var(--ink)]">自动回复规则列表（按从上到下优先命中）</span>
+                  <span class="ml-2 text-[11px] text-[var(--muted)]">
+                    共 {{ editRules.length }} 条 · 已启用 {{ activeAutoReplyRulesCount }} 条
+                  </span>
+                </div>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <button type="button" class="btn btn-xs" @click="addStarterMenuRules">
+                    填入 /start 菜单示例
+                  </button>
+                  <button type="button" class="btn btn-primary btn-xs" @click="addAutoReplyRule">
+                    <Plus class="h-3 w-3" />
+                    新增规则
+                  </button>
+                </div>
+              </div>
+            <div v-if="editRules.length === 0" class="rounded-[10px] border border-dashed border-[var(--line)] py-8 text-center text-[var(--muted)]">
+              尚未配置自动回复规则，点击右上角「填入 /start 菜单示例」或「新增规则」快速创建
             </div>
             <div v-else class="space-y-3">
               <div
@@ -6412,57 +6927,100 @@ async function copyText(val: string, label = '内容') {
                   class="textarea text-xs"
                   placeholder="输入自动回复内容（HTML 模式支持 <b>加粗</b>、<a href='...'>链接</a>）…"
                 ></textarea>
-                <div class="grid grid-cols-1 gap-2 sm:grid-cols-12">
-                  <input
-                    v-model="rule.photo_url"
-                    class="input mono !py-1 text-xs sm:col-span-4"
-                    placeholder="可选配图 HTTPS URL（留空纯文本）"
-                  />
-                  <input
-                    v-model="rule.auto_tag"
-                    maxlength="24"
-                    class="input !py-1 text-xs sm:col-span-2"
-                    placeholder="自动打标"
-                  />
-                  <div class="sm:col-span-2" title="命中时自动调用 setMessageReaction 给用户原消息贴 Emoji 表情反应">
-                    <AppSelect v-model="rule.react_emoji" :options="REACT_EMOJI_OPTIONS" size="sm" />
-                  </div>
-                  <div class="sm:col-span-2" title="规则生效会话范围（fallback 兜底在全场景下自动仅限私聊，防止大群刷屏）">
-                    <AppSelect v-model="rule.chat_scope" :options="RULE_CHAT_SCOPE_OPTIONS" size="sm" />
-                  </div>
-                  <input
-                    v-model.number="rule.cooldown_secs"
-                    type="number"
-                    min="0"
-                    max="86400"
-                    class="input tabular-nums !py-1 text-center text-xs sm:col-span-2"
-                    placeholder="冷却秒(0=不限)"
-                    title="单会话同规则触发冷却时间（秒，0–86400；群聊关键词防连续刷屏）"
-                  />
-                </div>
-                <div class="flex flex-wrap items-center gap-4 text-[11px] text-[var(--ink-secondary)]">
-                  <label
-                    class="inline-flex cursor-pointer items-center gap-1.5"
-                    title="群聊或私聊命中普通消息时通过 Bot API reply_parameters 自动引用回复触发者原消息"
+
+                <!-- 规则高级选项折叠条（展示已启用的配置徽标，默认折叠保持卡片清爽） -->
+                <div class="rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/70">
+                  <button
+                    type="button"
+                    class="flex w-full cursor-pointer flex-wrap items-center justify-between gap-2 px-3 py-1.5 text-left text-[11px]"
+                    @click="toggleRuleAdvanced(rule.id)"
                   >
-                    <input v-model="rule.reply_to_trigger" type="checkbox" class="rounded" />
-                    <span>引用回复触发消息</span>
-                  </label>
-                  <label
-                    class="inline-flex items-center gap-1.5"
-                    title="自动回复发出后定时自毁撤回（0 = 永久保留，1–60 分钟持久化自动清理防群刷屏）"
-                  >
-                    <span class="text-[var(--muted)]">回复自毁(分):</span>
-                    <input
-                      v-model.number="rule.auto_delete_after_mins"
-                      type="number"
-                      min="0"
-                      max="60"
-                      class="input !w-16 !py-0.5 text-center tabular-nums text-[11px]"
-                      placeholder="0"
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <SlidersHorizontal class="h-3 w-3 text-[var(--muted)]" />
+                      <span class="font-medium text-[var(--ink-secondary)]">高级选项（配图 / 打标 / 反应 / 作用域 / 冷却 / 自毁 / 子键盘）</span>
+                      <span
+                        v-for="b in ruleAdvancedBadges(rule)"
+                        :key="b"
+                        class="badge badge-blue !py-0 !text-[10px]"
+                      >
+                        {{ b }}
+                      </span>
+                    </div>
+                    <ChevronDown
+                      class="h-3.5 w-3.5 shrink-0 text-[var(--muted)] transition-transform"
+                      :class="expandedRuleIds.has(rule.id) ? '' : '-rotate-90'"
                     />
-                    <span class="text-[10.5px] text-[var(--muted)]">0=不删 · 1–60分</span>
-                  </label>
+                  </button>
+                  <div
+                    v-if="expandedRuleIds.has(rule.id)"
+                    class="space-y-2.5 border-t border-[var(--line-subtle)] bg-[var(--surface)] p-3"
+                  >
+                    <div class="grid grid-cols-1 gap-2 sm:grid-cols-12">
+                      <input
+                        v-model="rule.photo_url"
+                        class="input mono !py-1 text-xs sm:col-span-4"
+                        placeholder="可选配图 HTTPS URL（留空纯文本）"
+                      />
+                      <input
+                        v-model="rule.auto_tag"
+                        maxlength="24"
+                        class="input !py-1 text-xs sm:col-span-2"
+                        placeholder="自动打标"
+                      />
+                      <div class="sm:col-span-2" title="命中时自动调用 setMessageReaction 给用户原消息贴 Emoji 表情反应">
+                        <AppSelect v-model="rule.react_emoji" :options="REACT_EMOJI_OPTIONS" size="sm" />
+                      </div>
+                      <div class="sm:col-span-2" title="规则生效会话范围（fallback 兜底在全场景下自动仅限私聊，防止大群刷屏）">
+                        <AppSelect v-model="rule.chat_scope" :options="RULE_CHAT_SCOPE_OPTIONS" size="sm" />
+                      </div>
+                      <input
+                        v-model.number="rule.cooldown_secs"
+                        type="number"
+                        min="0"
+                        max="86400"
+                        class="input tabular-nums !py-1 text-center text-xs sm:col-span-2"
+                        placeholder="冷却秒(0=不限)"
+                        title="单会话同规则触发冷却时间（秒，0–86400；群聊关键词防连续刷屏）"
+                      />
+                    </div>
+                    <div class="flex flex-wrap items-center gap-4 text-[11px] text-[var(--ink-secondary)]">
+                      <label
+                        class="inline-flex cursor-pointer items-center gap-1.5"
+                        title="群聊或私聊命中普通消息时通过 Bot API reply_parameters 自动引用回复触发者原消息"
+                      >
+                        <input v-model="rule.reply_to_trigger" type="checkbox" class="rounded" />
+                        <span>引用回复触发消息</span>
+                      </label>
+                      <label
+                        class="inline-flex items-center gap-1.5"
+                        title="自动回复发出后定时自毁撤回（0 = 永久保留，1–60 分钟持久化自动清理防群刷屏）"
+                      >
+                        <span class="text-[var(--muted)]">回复自毁(分):</span>
+                        <input
+                          v-model.number="rule.auto_delete_after_mins"
+                          type="number"
+                          min="0"
+                          max="60"
+                          class="input !w-16 !py-0.5 text-center tabular-nums text-[11px]"
+                          placeholder="0"
+                        />
+                        <span class="text-[10.5px] text-[var(--muted)]">0=不删 · 1–60分</span>
+                      </label>
+                    </div>
+                    <!-- 可选：命中本规则时切换私聊底部子菜单键盘 -->
+                    <div class="space-y-1">
+                      <label class="block text-[10.5px] text-[var(--muted)]">
+                        可选：私聊命中后切换底部快捷键盘子菜单（每行用 <code class="mono">|</code> 分隔，如 <code class="mono">🔥 套餐A | ⭐ 套餐B</code>）
+                      </label>
+                      <textarea
+                        rows="2"
+                        class="input w-full font-mono text-[11px]"
+                        :value="formatReplyKeyboardText(rule.reply_keyboard)"
+                        placeholder="留空保持用户当前底部键盘不变"
+                        @change="(e) => { rule.reply_keyboard = parseReplyKeyboardText((e.target as HTMLTextAreaElement).value) }"
+                      ></textarea>
+                    </div>
+                  </div>
                 </div>
 
                 <!-- 规则内联键盘按钮行 -->
@@ -6533,84 +7091,72 @@ async function copyText(val: string, label = '内容') {
                     </div>
                   </div>
                 </div>
-
-                <!-- 可选：命中本规则时切换私聊底部子菜单键盘 -->
-                <div class="space-y-1">
-                  <label class="block text-[10.5px] text-[var(--muted)]">
-                    可选：私聊命中后切换底部快捷键盘子菜单（每行用 <code class="mono">|</code> 分隔，如 <code class="mono">🔥 套餐A | ⭐ 套餐B</code> 换行 <code class="mono">⬅️ 返回主菜单</code>）
-                  </label>
-                  <textarea
-                    rows="2"
-                    class="input w-full font-mono text-[11px]"
-                    :value="formatReplyKeyboardText(rule.reply_keyboard)"
-                    placeholder="留空保持用户当前底部键盘不变"
-                    @change="(e) => { rule.reply_keyboard = parseReplyKeyboardText((e.target as HTMLTextAreaElement).value) }"
-                  ></textarea>
-                </div>
               </div>
+            </div>
+            </div>
             </div>
           </div>
 
-          <!-- Tab 4: 消息推送与订阅者批量广播 -->
+          <!-- Tab 4: 消息推送与变现 -->
           <div v-else-if="activeSubTab === 'send'" class="space-y-4 p-5 text-xs">
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="segmented">
+              <div class="segmented flex-wrap">
                 <button
                   type="button"
-                  class="segmented-btn"
+                  class="segmented-btn !px-2.5 !py-1 !text-[11.5px]"
                   :class="sendMode === 'single' ? 'segmented-btn-active' : ''"
                   @click="sendMode = 'single'"
                 >
                   <Send class="mr-1 inline h-3.5 w-3.5" />
-                  单目标精准推送
+                  单发推送
                 </button>
                 <button
                   type="button"
-                  class="segmented-btn"
+                  class="segmented-btn !px-2.5 !py-1 !text-[11.5px]"
                   :class="sendMode === 'broadcast' ? 'segmented-btn-active' : ''"
                   @click="sendMode = 'broadcast'"
                 >
                   <Megaphone class="mr-1 inline h-3.5 w-3.5" />
-                  全量订阅者 / 群组广播
+                  批量广播
                 </button>
                 <button
                   type="button"
-                  class="segmented-btn"
-                  :class="sendMode === 'poll' ? 'segmented-btn-active' : ''"
-                  @click="sendMode = 'poll'"
-                >
-                  <BarChart3 class="mr-1 inline h-3.5 w-3.5" />
-                  原生投票 / 测验
-                </button>
-                <button
-                  type="button"
-                  class="segmented-btn"
+                  class="segmented-btn !px-2.5 !py-1 !text-[11.5px]"
                   :class="sendMode === 'album' ? 'segmented-btn-active' : ''"
                   @click="sendMode = 'album'"
                 >
                   <ImagePlus class="mr-1 inline h-3.5 w-3.5" />
-                  多图相册 (2–10张)
+                  多图相册
                 </button>
                 <button
                   type="button"
-                  class="segmented-btn"
+                  class="segmented-btn !px-2.5 !py-1 !text-[11.5px]"
+                  :class="sendMode === 'poll' ? 'segmented-btn-active' : ''"
+                  @click="sendMode = 'poll'"
+                >
+                  <BarChart3 class="mr-1 inline h-3.5 w-3.5" />
+                  原生投票
+                </button>
+                <button
+                  type="button"
+                  class="segmented-btn !px-2.5 !py-1 !text-[11.5px]"
                   :class="sendMode === 'relay' ? 'segmented-btn-active' : ''"
                   @click="sendMode = 'relay'"
                 >
                   <ExternalLink class="mr-1 inline h-3.5 w-3.5" />
-                  转推贴文 (复制/转发)
+                  贴文转推
                 </button>
                 <button
                   type="button"
-                  class="segmented-btn"
+                  class="segmented-btn !px-2.5 !py-1 !text-[11.5px]"
                   :class="sendMode === 'stars' ? 'segmented-btn-active' : ''"
                   @click="sendMode = 'stars'; if (!starsLedger) loadStarsLedger()"
                 >
                   <Sparkles class="mr-1 inline h-3.5 w-3.5 text-amber-500" />
-                  Stars 收款 / 账单
+                  Stars 收款
                 </button>
               </div>
-              <div v-if="sendMode !== 'poll' && sendMode !== 'stars' && sendMode !== 'relay'" class="w-44">
+              <div v-if="sendMode !== 'poll' && sendMode !== 'stars' && sendMode !== 'relay'" class="w-40">
                 <AppSelect v-model="sendParseMode" :options="PARSE_MODE_OPTIONS" size="sm" />
               </div>
             </div>
@@ -7559,8 +8105,8 @@ async function copyText(val: string, label = '内容') {
               </div>
             </div>
 
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="flex flex-wrap items-center gap-4 text-[11.5px] text-[var(--ink-secondary)]">
+            <div class="flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3.5 py-2.5">
+              <div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-[11.5px] text-[var(--ink-secondary)]">
                 <label class="inline-flex cursor-pointer items-center gap-1.5">
                   <input v-model="sendDisablePreview" type="checkbox" class="rounded" />
                   <span>关闭链接预览</span>
@@ -7705,26 +8251,9 @@ async function copyText(val: string, label = '内容') {
             </div>
           </div>
 
-          <!-- Tab 5: 订阅者与关联群组目录 -->
+          <!-- Tab 5: 受众与群管（紧凑工具栏 + 按需登记抽屉 + 群治理收纳菜单） -->
           <div v-else-if="activeSubTab === 'subscribers'" class="flex flex-1 flex-col overflow-hidden text-xs">
             <div class="space-y-2.5 border-b border-[var(--line-subtle)] px-5 py-3">
-              <div class="flex flex-wrap items-center gap-2">
-                <input
-                  v-model="addSubChatInput"
-                  class="input mono min-w-[200px] flex-1 !py-1 text-xs"
-                  placeholder="手动登记群组/频道/用户：输入 Chat ID (-100...) 或 @公开频道名（通过 getChat 验证）"
-                  @keydown.enter.prevent="submitAddSubscriber"
-                />
-                <button
-                  type="button"
-                  class="btn btn-primary btn-xs"
-                  :disabled="addingSub"
-                  @click="submitAddSubscriber"
-                >
-                  <UserPlus class="h-3 w-3" />
-                  {{ addingSub ? '验证中…' : '验证并登记目标' }}
-                </button>
-              </div>
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex flex-wrap items-center gap-2">
                   <div class="relative w-52">
@@ -7772,6 +8301,15 @@ async function copyText(val: string, label = '内容') {
                 </div>
                 <div class="flex flex-wrap items-center gap-1.5">
                   <button
+                    type="button"
+                    class="btn btn-xs"
+                    :class="showAddSubBar ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : ''"
+                    @click="showAddSubBar = !showAddSubBar"
+                  >
+                    <UserPlus class="h-3 w-3" />
+                    登记目标
+                  </button>
+                  <button
                     v-if="activeGroupSubsCount > 0"
                     type="button"
                     class="btn btn-xs"
@@ -7780,57 +8318,101 @@ async function copyText(val: string, label = '内容') {
                     @click="runAuditAllBotGroups"
                   >
                     <Shield class="h-3 w-3 text-emerald-600" />
-                    {{ auditingBotGroups ? '全群体检中…' : `全群权限体检 (${activeGroupSubsCount})` }}
+                    {{ auditingBotGroups ? '体检中…' : `全群体检 (${activeGroupSubsCount})` }}
                   </button>
-                  <button
-                    type="button"
-                    class="btn btn-xs"
-                    :disabled="syncingCrm || subscribers.filter((s) => s.chat_type === 'private' && !s.blocked).length === 0"
-                    title="将当前 Bot 活跃私聊用户一键沉淀到统一 CRM 线索池，方便后续跟进与递进追单"
-                    @click="syncSubscribersToCrm"
-                  >
-                    <Crosshair class="h-3 w-3 text-[var(--accent)]" />
-                    {{ syncingCrm ? '同步中…' : '同步私聊至 CRM' }}
-                  </button>
-                  <button
-                    type="button"
-                    class="btn btn-xs"
-                    :class="subImportOpen ? 'border-[var(--accent)] text-[var(--accent)]' : ''"
-                    title="从其他平台或已导出的 CSV 批量导入迁移存量 Bot 订阅者 Chat ID"
-                    @click="subImportOpen = !subImportOpen"
-                  >
-                    <Upload class="h-3 w-3" />
-                    批量导入 / 迁移
-                  </button>
-                  <button
-                    type="button"
-                    class="btn btn-xs"
-                    :disabled="filteredSubscribers.length === 0"
-                    @click="exportSubscribersCsv"
-                  >
-                    <Download class="h-3 w-3" />
-                    导出 CSV
-                  </button>
-                  <button
-                    v-if="blockedSubscribersCount > 0"
-                    type="button"
-                    class="btn btn-xs text-rose-600"
-                    :disabled="pruningBlockedSubs"
-                    title="一键清理所有已拉黑 (403) 或已退群/被踢出的失效记录"
-                    @click="handlePruneBlockedSubscribers"
-                  >
-                    <Trash2 class="h-3 w-3" />
-                    {{ pruningBlockedSubs ? '清理中…' : `清理失效 (${blockedSubscribersCount})` }}
-                  </button>
-                  <button
-                    type="button"
-                    class="btn btn-xs"
-                    :disabled="loadingSubscribers"
-                    @click="loadSubscribers(selectedBot.id)"
-                  >
-                    刷新
-                  </button>
+                  <div class="relative">
+                    <button
+                      type="button"
+                      class="btn btn-xs"
+                      @click.stop="showSubToolsMenu = !showSubToolsMenu"
+                    >
+                      <SlidersHorizontal class="h-3 w-3 text-[var(--muted)]" />
+                      <span>更多工具</span>
+                      <ChevronDown class="h-3 w-3 opacity-65" />
+                    </button>
+                    <div
+                      v-if="showSubToolsMenu"
+                      class="fixed inset-0 z-20"
+                      @click="showSubToolsMenu = false"
+                    ></div>
+                    <div
+                      v-if="showSubToolsMenu"
+                      class="absolute right-0 z-30 mt-1 w-52 overflow-hidden rounded-[9px] border border-[var(--line)] bg-[var(--surface)] p-1 text-xs shadow-lg"
+                    >
+                      <button
+                        type="button"
+                        class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                        @click="showSubToolsMenu = false; subImportOpen = !subImportOpen"
+                      >
+                        <Upload class="h-3.5 w-3.5 text-[var(--muted)]" />
+                        <span>批量导入 / 迁移存量订阅者</span>
+                      </button>
+                      <button
+                        type="button"
+                        class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)] disabled:opacity-45"
+                        :disabled="syncingCrm || subscribers.filter((s) => s.chat_type === 'private' && !s.blocked).length === 0"
+                        @click="showSubToolsMenu = false; syncSubscribersToCrm()"
+                      >
+                        <Crosshair class="h-3.5 w-3.5 text-[var(--accent)]" />
+                        <span>{{ syncingCrm ? '同步中…' : '同步活跃私聊至 CRM' }}</span>
+                      </button>
+                      <button
+                        type="button"
+                        class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)] disabled:opacity-45"
+                        :disabled="filteredSubscribers.length === 0"
+                        @click="showSubToolsMenu = false; exportSubscribersCsv()"
+                      >
+                        <Download class="h-3.5 w-3.5 text-[var(--muted)]" />
+                        <span>导出当前列表 CSV</span>
+                      </button>
+                      <button
+                        v-if="blockedSubscribersCount > 0"
+                        type="button"
+                        class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-500/10 disabled:opacity-45"
+                        :disabled="pruningBlockedSubs"
+                        @click="showSubToolsMenu = false; handlePruneBlockedSubscribers()"
+                      >
+                        <Trash2 class="h-3.5 w-3.5" />
+                        <span>{{ pruningBlockedSubs ? '清理中…' : `清理失效目标 (${blockedSubscribersCount})` }}</span>
+                      </button>
+                      <div class="my-1 border-t border-[var(--line-subtle)]"></div>
+                      <button
+                        type="button"
+                        class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)] disabled:opacity-45"
+                        :disabled="loadingSubscribers"
+                        @click="showSubToolsMenu = false; loadSubscribers(selectedBot.id)"
+                      >
+                        <RefreshCw class="h-3.5 w-3.5 text-[var(--muted)]" :class="{ 'animate-spin': loadingSubscribers }" />
+                        <span>刷新受众列表</span>
+                      </button>
+                    </div>
+                  </div>
                 </div>
+              </div>
+
+              <!-- 按需展开的手动登记群组/频道/用户条 -->
+              <div
+                v-if="showAddSubBar"
+                class="flex flex-wrap items-center gap-2 rounded-[8px] border border-[var(--accent-ring)] bg-[var(--accent-soft)]/35 p-2.5"
+              >
+                <input
+                  v-model="addSubChatInput"
+                  class="input mono min-w-[200px] flex-1 !bg-[var(--surface)] !py-1 text-xs"
+                  placeholder="输入群组/频道/用户 Chat ID (-100...) 或 @公开频道名（通过 getChat 验证登记）"
+                  @keydown.enter.prevent="submitAddSubscriber"
+                />
+                <button
+                  type="button"
+                  class="btn btn-primary btn-xs"
+                  :disabled="addingSub"
+                  @click="submitAddSubscriber"
+                >
+                  <UserPlus class="h-3 w-3" />
+                  {{ addingSub ? '验证中…' : '验证并登记' }}
+                </button>
+                <button type="button" class="btn btn-ghost btn-xs" @click="showAddSubBar = false">
+                  <X class="h-3 w-3" />
+                </button>
               </div>
               <!-- 存量订阅者 CSV / TXT 批量迁移导入抽屉 -->
               <div
@@ -8537,113 +9119,7 @@ async function copyText(val: string, label = '内容') {
                     </td>
                     <td class="tabular-nums text-[11px] text-[var(--muted)]">{{ s.last_seen_at }}</td>
                     <td class="text-right">
-                      <div class="inline-flex flex-wrap items-center justify-end gap-1">
-                        <template v-if="s.chat_type !== 'private' && !s.blocked">
-                          <button
-                            type="button"
-                            class="btn btn-xs !px-1.5"
-                            title="实时查询该群/频道成员人数 (getChatMemberCount)"
-                            :disabled="Boolean(chatActionBusyKey)"
-                            @click="runBotChatAction(s, 'member_count')"
-                          >
-                            <Users class="h-3 w-3" />
-                            人数
-                          </button>
-                          <button
-                            type="button"
-                            class="btn btn-xs !px-1.5"
-                            title="实时核验 Bot 在该群/频道的管理员权限位 (getChatMember：删帖/禁言/置顶/邀链/发帖)"
-                            :disabled="Boolean(chatActionBusyKey)"
-                            @click="runBotChatAction(s, 'check_rights')"
-                          >
-                            <Shield class="h-3 w-3 text-emerald-600" />
-                            权检
-                          </button>
-                          <button
-                            type="button"
-                            class="btn btn-xs !px-1.5 text-sky-600"
-                            title="拉取该群/频道全部管理员与群主安全花名册，排查离职/未知高危管理员 (getChatAdministrators)"
-                            :disabled="Boolean(chatActionBusyKey)"
-                            @click="runBotChatAction(s, 'list_admins')"
-                          >
-                            查管理
-                          </button>
-                          <button
-                            type="button"
-                            class="btn btn-xs !px-1.5"
-                            title="生成官方邀请链接并自动复制 (createChatInviteLink)"
-                            :disabled="Boolean(chatActionBusyKey)"
-                            @click="runBotChatAction(s, 'create_invite')"
-                          >
-                            <Link2 class="h-3 w-3" />
-                            邀链
-                          </button>
-                          <button
-                            v-if="s.chat_type === 'channel'"
-                            type="button"
-                            class="btn btn-xs !px-1.5 text-amber-600"
-                            title="生成 Telegram Stars 包月付费订阅频道邀请链接 (createChatSubscriptionInviteLink，30天自动续费)"
-                            :disabled="Boolean(chatActionBusyKey)"
-                            @click="toggleSubInviteEditor(s)"
-                          >
-                            ⭐ 订阅链
-                          </button>
-                          <button
-                            type="button"
-                            class="btn btn-xs !px-1.5 text-rose-600"
-                            title="粘贴并立即作废泄露或过期的群/频道邀请链接 (revokeChatInviteLink)"
-                            :disabled="Boolean(chatActionBusyKey)"
-                            @click="toggleRevokeInviteEditor(s)"
-                          >
-                            作废链
-                          </button>
-                          <button
-                            type="button"
-                            class="btn btn-xs !px-1.5"
-                            title="在线修改该群/频道名称、简介、更换/清除头像，或一键切换全群禁言/仅文字/恢复发言权限（setChatPermissions）"
-                            :disabled="Boolean(chatActionBusyKey)"
-                            @click="openGroupGovEditor(s)"
-                          >
-                            治理/权限
-                          </button>
-                          <button
-                            v-if="s.chat_type !== 'channel'"
-                            type="button"
-                            class="btn btn-xs !px-1.5 text-indigo-600"
-                            title="管理论坛超级群子话题（新建 / 关闭 / 重开 / 删除，并一键直达子话题推送）"
-                            :disabled="Boolean(chatActionBusyKey)"
-                            @click="toggleForumTopicEditor(s)"
-                          >
-                            话题
-                          </button>
-                          <button
-                            type="button"
-                            class="btn btn-xs !px-1.5"
-                            title="一键清空该群/频道全部历史置顶公告（unpinAllChatMessages）"
-                            :disabled="Boolean(chatActionBusyKey)"
-                            @click="runBotChatAction(s, 'unpin_all')"
-                          >
-                            清置顶
-                          </button>
-                          <button
-                            type="button"
-                            class="btn btn-xs !px-1.5 text-amber-600"
-                            title="让 Bot 退出该群组/频道 (leaveChat)"
-                            :disabled="Boolean(chatActionBusyKey)"
-                            @click="runBotChatAction(s, 'leave')"
-                          >
-                            <LogOut class="h-3 w-3" />
-                            退群
-                          </button>
-                        </template>
-                        <button
-                          type="button"
-                          class="btn btn-xs"
-                          title="编辑该订阅者的分群标签与客户备注"
-                          @click="openSubMetaEditor(s)"
-                        >
-                          标签
-                        </button>
+                      <div class="inline-flex items-center justify-end gap-1 whitespace-nowrap">
                         <button
                           type="button"
                           class="btn btn-xs"
@@ -8654,7 +9130,147 @@ async function copyText(val: string, label = '内容') {
                         </button>
                         <button
                           type="button"
+                          class="btn btn-xs"
+                          title="编辑该目标的分群标签与客户备注"
+                          @click="openSubMetaEditor(s)"
+                        >
+                          标签
+                        </button>
+
+                        <!-- 群组/频道统一收纳治理菜单（取代原先 13 个并排微按钮，彻底消除操作列拥挤） -->
+                        <div v-if="s.chat_type !== 'private' && !s.blocked" class="relative">
+                          <button
+                            type="button"
+                            class="btn btn-xs"
+                            :class="openSubGovMenuChatId === s.chat_id ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : ''"
+                            :disabled="Boolean(chatActionBusyKey)"
+                            @click.stop="toggleSubGovMenu(s.chat_id, $event)"
+                          >
+                            <Shield class="h-3 w-3 text-emerald-600" />
+                            <span>群治理</span>
+                            <ChevronDown class="h-3 w-3 opacity-65" />
+                          </button>
+                          <div
+                            v-if="openSubGovMenuChatId === s.chat_id"
+                            class="fixed inset-0 z-30"
+                            @click="openSubGovMenuChatId = null"
+                          ></div>
+                          <div
+                            v-if="openSubGovMenuChatId === s.chat_id"
+                            class="fixed z-40 w-52 overflow-hidden rounded-[9px] border border-[var(--line)] bg-[var(--surface)] p-1 text-left text-xs shadow-xl"
+                            :style="{
+                              top: `${subGovMenuPos.top}px`,
+                              right: `${subGovMenuPos.right}px`,
+                              transform: subGovMenuPos.openUp ? 'translateY(-100%)' : 'none',
+                            }"
+                          >
+                            <div class="px-2 py-0.5 text-[10px] font-medium text-[var(--muted)]">体检与安全审计</div>
+                            <button
+                              type="button"
+                              class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2 py-1.5 text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                              @click="openSubGovMenuChatId = null; runBotChatAction(s, 'member_count')"
+                            >
+                              <Users class="h-3.5 w-3.5 text-[var(--muted)]" />
+                              <span>查询实时人数</span>
+                            </button>
+                            <button
+                              type="button"
+                              class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2 py-1.5 text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                              @click="openSubGovMenuChatId = null; runBotChatAction(s, 'check_rights')"
+                            >
+                              <Shield class="h-3.5 w-3.5 text-emerald-600" />
+                              <span>核验管理员权限位</span>
+                            </button>
+                            <button
+                              type="button"
+                              class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2 py-1.5 text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                              @click="openSubGovMenuChatId = null; runBotChatAction(s, 'list_admins')"
+                            >
+                              <Users class="h-3.5 w-3.5 text-sky-600" />
+                              <span>查看管理员安全花名册</span>
+                            </button>
+
+                            <div class="my-1 border-t border-[var(--line-subtle)]"></div>
+                            <div class="px-2 py-0.5 text-[10px] font-medium text-[var(--muted)]">邀请链接与变现</div>
+                            <button
+                              type="button"
+                              class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2 py-1.5 text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                              @click="openSubGovMenuChatId = null; runBotChatAction(s, 'create_invite')"
+                            >
+                              <Link2 class="h-3.5 w-3.5 text-[var(--accent)]" />
+                              <span>生成官方邀请链接</span>
+                            </button>
+                            <button
+                              v-if="s.chat_type === 'channel'"
+                              type="button"
+                              class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2 py-1.5 text-amber-700 hover:bg-amber-50 dark:text-amber-300 dark:hover:bg-amber-500/10"
+                              @click="openSubGovMenuChatId = null; toggleSubInviteEditor(s)"
+                            >
+                              <Sparkles class="h-3.5 w-3.5" />
+                              <span>⭐ 生成 Stars 包月订阅链</span>
+                            </button>
+                            <button
+                              type="button"
+                              class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2 py-1.5 text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                              @click="openSubGovMenuChatId = null; toggleRevokeInviteEditor(s)"
+                            >
+                              <X class="h-3.5 w-3.5 text-rose-500" />
+                              <span>作废泄露邀请链接</span>
+                            </button>
+
+                            <div class="my-1 border-t border-[var(--line-subtle)]"></div>
+                            <div class="px-2 py-0.5 text-[10px] font-medium text-[var(--muted)]">群组与话题治理</div>
+                            <button
+                              type="button"
+                              class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2 py-1.5 text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                              @click="openSubGovMenuChatId = null; openGroupGovEditor(s)"
+                            >
+                              <Settings2 class="h-3.5 w-3.5 text-[var(--muted)]" />
+                              <span>改群名 / 简介 / 头像 / 禁言</span>
+                            </button>
+                            <button
+                              v-if="s.chat_type !== 'channel'"
+                              type="button"
+                              class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2 py-1.5 text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                              @click="openSubGovMenuChatId = null; toggleForumTopicEditor(s)"
+                            >
+                              <MessageSquare class="h-3.5 w-3.5 text-indigo-600" />
+                              <span>论坛超级群子话题管理</span>
+                            </button>
+                            <button
+                              type="button"
+                              class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2 py-1.5 text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                              @click="openSubGovMenuChatId = null; runBotChatAction(s, 'unpin_all')"
+                            >
+                              <Trash2 class="h-3.5 w-3.5 text-[var(--muted)]" />
+                              <span>清空全部历史置顶</span>
+                            </button>
+
+                            <div class="my-1 border-t border-[var(--line-subtle)]"></div>
+                            <button
+                              type="button"
+                              class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2 py-1.5 text-amber-700 hover:bg-amber-50 dark:text-amber-300 dark:hover:bg-amber-500/10"
+                              @click="openSubGovMenuChatId = null; runBotChatAction(s, 'leave')"
+                            >
+                              <LogOut class="h-3.5 w-3.5" />
+                              <span>让 Bot 退出该群/频道</span>
+                            </button>
+                            <button
+                              type="button"
+                              class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2 py-1.5 text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-500/10"
+                              @click="openSubGovMenuChatId = null; removeSubscriber(s)"
+                            >
+                              <Trash2 class="h-3.5 w-3.5" />
+                              <span>从列表删除记录</span>
+                            </button>
+                          </div>
+                        </div>
+
+                        <button
+                          v-else
+                          type="button"
                           class="btn btn-ghost btn-xs text-rose-600"
+                          title="从列表删除记录"
                           @click="removeSubscriber(s)"
                         >
                           <Trash2 class="h-3 w-3" />
@@ -8670,9 +9286,42 @@ async function copyText(val: string, label = '内容') {
           <!-- Tab 6: 实时收信 / 回调 / 自动回复消息流 + 内联快速回复 -->
           <div v-else-if="activeSubTab === 'events'" class="flex flex-1 flex-col overflow-hidden text-xs">
             <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] px-5 py-3">
-              <div class="flex flex-wrap items-center gap-3">
-                <span class="font-semibold text-[var(--ink)]">实时交互流水（内存保留最新 100 条）</span>
-                <label class="inline-flex cursor-pointer items-center gap-1.5 text-[11.5px] text-[var(--ink-secondary)]">
+              <div class="flex flex-wrap items-center gap-2.5">
+                <div class="segmented">
+                  <button
+                    type="button"
+                    class="segmented-btn !py-0.5 !text-[11px]"
+                    :class="eventDirectionFilter === 'all' ? 'segmented-btn-active' : ''"
+                    @click="eventDirectionFilter = 'all'"
+                  >
+                    全部 ({{ botEvents.length }})
+                  </button>
+                  <button
+                    type="button"
+                    class="segmented-btn !py-0.5 !text-[11px]"
+                    :class="eventDirectionFilter === 'in' ? 'segmented-btn-active' : ''"
+                    @click="eventDirectionFilter = 'in'"
+                  >
+                    用户来信
+                  </button>
+                  <button
+                    type="button"
+                    class="segmented-btn !py-0.5 !text-[11px]"
+                    :class="eventDirectionFilter === 'out' ? 'segmented-btn-active' : ''"
+                    @click="eventDirectionFilter = 'out'"
+                  >
+                    Bot 发出
+                  </button>
+                  <button
+                    type="button"
+                    class="segmented-btn !py-0.5 !text-[11px]"
+                    :class="eventDirectionFilter === 'alerts' ? 'segmented-btn-active' : ''"
+                    @click="eventDirectionFilter = 'alerts'"
+                  >
+                    风控 / 入群 / 成交
+                  </button>
+                </div>
+                <label class="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--ink-secondary)]">
                   <input v-model="autoRefreshEvents" type="checkbox" class="rounded" />
                   <span>每 5 秒自动刷新</span>
                 </label>
@@ -8693,7 +9342,7 @@ async function copyText(val: string, label = '内容') {
                   :disabled="botEvents.length === 0"
                   @click="clearSelectedBotEvents"
                 >
-                  清空流水
+                  清空
                 </button>
               </div>
             </div>
@@ -8745,11 +9394,15 @@ async function copyText(val: string, label = '内容') {
             </div>
 
             <div class="max-h-[58vh] flex-1 space-y-2 overflow-y-auto p-4">
-              <div v-if="botEvents.length === 0" class="py-12 text-center text-[var(--muted)]">
-                暂无实时交互记录：开启「7×24 长轮询」后，用户发消息、点按钮或触发 AI 回复会实时出现在这里
+              <div v-if="filteredBotEvents.length === 0" class="py-12 text-center text-[var(--muted)]">
+                {{
+                  botEvents.length === 0
+                    ? '暂无实时交互记录：开启「7×24 长轮询」或 Webhook 后，用户发消息、点按钮或触发 AI 回复会实时出现在这里'
+                    : '当前筛选分类下暂无事件记录'
+                }}
               </div>
               <div
-                v-for="ev in botEvents"
+                v-for="ev in filteredBotEvents"
                 :key="ev.id"
                 class="rounded-[8px] border border-[var(--line-subtle)] p-3"
                 :class="ev.direction === 'out' ? 'bg-[var(--accent-soft)]/50' : 'bg-[var(--surface-alt)]'"

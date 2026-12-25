@@ -93,6 +93,7 @@ const draft = ref<AppSettings>({
 })
 const exclText = ref('')
 const saving = ref(false)
+const showEventWebhookPanel = ref(false)
 
 type SettingsTabKey = 'network' | 'ai_notify' | 'storage' | 'security' | 'monitor'
 const activeTab = ref<SettingsTabKey>('network')
@@ -1401,18 +1402,34 @@ async function submitPasswordChange() {
         </div>
       </div>
 
-      <!-- 出站结构化 JSON 业务事件 Webhook（HMAC-SHA256 签名，对接 n8n / Zapier / 自建 CRM） -->
+      <!-- 出站结构化 JSON 业务事件 Webhook（未启用时默认折叠，保持 AI 与通知页清爽聚焦） -->
       <div class="card space-y-3.5 p-5">
         <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="flex items-center gap-2">
-            <Link2 class="h-4 w-4 text-[var(--accent)]" />
+          <button
+            type="button"
+            class="flex cursor-pointer items-center gap-2 text-left"
+            @click="showEventWebhookPanel = !showEventWebhookPanel"
+          >
+            <ChevronDown
+              class="h-4 w-4 shrink-0 text-[var(--muted)] transition-transform"
+              :class="showEventWebhookPanel || Boolean(draft.event_webhook_url?.trim()) || showWebhookLogs ? '' : '-rotate-90'"
+            />
+            <Link2 class="h-4 w-4 shrink-0 text-[var(--accent)]" />
             <div>
-              <h4 class="text-[13.5px] font-semibold text-[var(--ink)]">出站 JSON 业务事件 Webhook（HMAC-SHA256）</h4>
+              <div class="flex flex-wrap items-center gap-2">
+                <h4 class="text-[13.5px] font-semibold text-[var(--ink)]">出站 JSON 业务事件 Webhook（HMAC-SHA256）</h4>
+                <span
+                  class="badge !py-0 !text-[10px]"
+                  :class="draft.event_webhook_url?.trim() ? 'badge-green' : 'badge-gray'"
+                >
+                  {{ draft.event_webhook_url?.trim() ? '已配置' : '未启用（点击展开）' }}
+                </span>
+              </div>
               <p class="text-[11px] text-[var(--muted)]">
                 实时推送标准 JSON 事件流至 n8n / Zapier / 自建 CRM，携带 <code>X-TGHub-Event</code> 与 <code>X-TGHub-Signature-256</code> 验签头。
               </p>
             </div>
-          </div>
+          </button>
           <div class="flex shrink-0 items-center gap-1.5">
             <button
               type="button"
@@ -1420,7 +1437,10 @@ async function submitPasswordChange() {
               @click="
                 () => {
                   showWebhookLogs = !showWebhookLogs
-                  if (showWebhookLogs) loadWebhookLogs(true)
+                  if (showWebhookLogs) {
+                    showEventWebhookPanel = true
+                    loadWebhookLogs(true)
+                  }
                 }
               "
             >
@@ -1444,7 +1464,10 @@ async function submitPasswordChange() {
             </button>
           </div>
         </div>
-        <div class="surface-muted space-y-3 p-4 text-xs">
+        <div
+          v-if="showEventWebhookPanel || Boolean(draft.event_webhook_url?.trim()) || showWebhookLogs"
+          class="surface-muted space-y-3 p-4 text-xs"
+        >
           <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
             <div>
               <label class="mb-1 block font-medium text-[var(--ink-secondary)]">事件接收 URL（留空关闭）</label>

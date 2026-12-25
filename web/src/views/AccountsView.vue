@@ -25,6 +25,7 @@ import {
   Search,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Tag,
   Trash2,
   Upload,
@@ -63,6 +64,32 @@ const emit = defineEmits<{
 }>()
 
 const showExportMenu = ref(false)
+const showToolsMenu = ref(false)
+const openRowMenuAccountId = ref<string | null>(null)
+const rowMenuPos = ref<{ top: number; right: number; openUp: boolean }>({
+  top: 0,
+  right: 24,
+  openUp: false,
+})
+
+function toggleAccountRowMenu(accountId: string, ev: MouseEvent) {
+  if (openRowMenuAccountId.value === accountId) {
+    openRowMenuAccountId.value = null
+    return
+  }
+  const el = ev.currentTarget as HTMLElement | null
+  if (el) {
+    const rect = el.getBoundingClientRect()
+    const spaceBelow = window.innerHeight - rect.bottom
+    const openUp = spaceBelow < 240 && rect.top > 240
+    rowMenuPos.value = {
+      top: openUp ? rect.top - 6 : rect.bottom + 6,
+      right: Math.max(12, window.innerWidth - rect.right),
+      openUp,
+    }
+  }
+  openRowMenuAccountId.value = accountId
+}
 const showHandoffMenu = ref(false)
 
 // 777000 官方登录验证码直读弹窗
@@ -123,7 +150,9 @@ function handoffSelectedTo(target: 'warmup' | 'profile' | 'join' | 'auto_reply')
 useEscapeKey(
   () =>
     Boolean(
-      showExportMenu.value ||
+      openRowMenuAccountId.value ||
+        showToolsMenu.value ||
+        showExportMenu.value ||
         showHandoffMenu.value ||
         otpAccount.value ||
         exportedStringData.value ||
@@ -136,7 +165,9 @@ useEscapeKey(
         showBatchRemark.value,
     ),
   () => {
-    if (showExportMenu.value) showExportMenu.value = false
+    if (openRowMenuAccountId.value) openRowMenuAccountId.value = null
+    else if (showToolsMenu.value) showToolsMenu.value = false
+    else if (showExportMenu.value) showExportMenu.value = false
     else if (showHandoffMenu.value) showHandoffMenu.value = false
     else if (otpAccount.value) closeAccountOtp()
     else if (exportedStringData.value) exportedStringData.value = null
@@ -1101,34 +1132,54 @@ function openJoinedGroups(a: AccountRecord) {
             <Globe class="h-3.5 w-3.5 text-[var(--accent)]" />
             代理资产池
           </button>
-          <button
-            class="btn"
-            title="打开全库分组标签治理（改名 / 合并 / 移除）"
-            @click="openBatchTags"
-          >
-            <Tag class="h-3.5 w-3.5" />
-            标签管理
-          </button>
-          <button
-            v-if="store.accounts.length > 0"
-            class="btn"
-            :disabled="batchTesting || deletingAccounts || batchRefreshingGroups"
-            title="一键并发测试全部账号的代理延迟与连通性"
-            @click="runBatchProxyTest"
-          >
-            <Activity class="h-3.5 w-3.5" />
-            代理测速
-          </button>
-          <button
-            v-if="store.accounts.length > 0"
-            class="btn"
-            :disabled="batchRefreshingGroups || deletingAccounts || batchTesting"
-            title="并发拉取账号已加入群组列表并写入本地缓存，便于群发选群与死群治理"
-            @click="runBatchRefreshGroups"
-          >
-            <FolderOpen class="h-3.5 w-3.5" :class="{ 'animate-pulse': batchRefreshingGroups }" />
-            {{ batchRefreshingGroups ? '同步中…' : '刷新群组' }}
-          </button>
+
+          <!-- 收纳运维工具菜单（标签治理 / 代理测速 / 刷新群组） -->
+          <div class="relative">
+            <button
+              type="button"
+              class="btn"
+              :disabled="deletingAccounts"
+              @click.stop="showToolsMenu = !showToolsMenu"
+            >
+              <SlidersHorizontal class="h-3.5 w-3.5 text-[var(--muted)]" />
+              <span>运维工具</span>
+              <ChevronDown class="h-3.5 w-3.5 opacity-65" />
+            </button>
+            <div v-if="showToolsMenu" class="fixed inset-0 z-20" @click="showToolsMenu = false"></div>
+            <div
+              v-if="showToolsMenu"
+              class="absolute right-0 z-30 mt-1.5 w-48 overflow-hidden rounded-[10px] border border-[var(--line)] bg-[var(--surface)] p-1 text-xs shadow-lg"
+            >
+              <button
+                type="button"
+                class="flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2.5 py-2 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                @click="showToolsMenu = false; openBatchTags()"
+              >
+                <Tag class="h-3.5 w-3.5 text-[var(--muted)]" />
+                <span>分组标签治理</span>
+              </button>
+              <button
+                v-if="store.accounts.length > 0"
+                type="button"
+                class="flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2.5 py-2 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)] disabled:opacity-45"
+                :disabled="batchTesting || deletingAccounts || batchRefreshingGroups"
+                @click="showToolsMenu = false; runBatchProxyTest()"
+              >
+                <Activity class="h-3.5 w-3.5 text-[var(--accent)]" />
+                <span>全号代理测速</span>
+              </button>
+              <button
+                v-if="store.accounts.length > 0"
+                type="button"
+                class="flex w-full cursor-pointer items-center gap-2 rounded-[7px] px-2.5 py-2 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)] disabled:opacity-45"
+                :disabled="batchRefreshingGroups || deletingAccounts || batchTesting"
+                @click="showToolsMenu = false; runBatchRefreshGroups()"
+              >
+                <FolderOpen class="h-3.5 w-3.5 text-[var(--muted)]" :class="{ 'animate-pulse': batchRefreshingGroups }" />
+                <span>{{ batchRefreshingGroups ? '同步群组中…' : '全号刷新已加群组' }}</span>
+              </button>
+            </div>
+          </div>
 
           <!-- 收纳导出菜单（ZIP / StringSession / 清单 CSV） -->
           <div v-if="store.accounts.length > 0 && (store.role === 'admin' || filtered.length > 0)" class="relative">
@@ -1735,22 +1786,66 @@ function openJoinedGroups(a: AccountRecord) {
                       <KeyRound class="h-3 w-3 text-amber-600 dark:text-amber-400" />
                       验证码
                     </button>
-                    <button class="btn btn-xs" :disabled="deletingAccounts" @click="openJoinedGroups(a)">
-                      <FolderOpen class="h-3 w-3" />
-                      群组
-                    </button>
-                    <button
-                      v-if="store.role === 'admin'"
-                      class="btn btn-xs"
-                      :disabled="deletingAccounts"
-                      title="查看活跃登录设备与 2FA 两步验证（仅超级管理员）"
-                      @click="openSecurityModal(a)"
-                    >
-                      <KeyRound class="h-3 w-3" />
-                      安全
-                    </button>
-                    <button class="btn btn-xs" :disabled="deletingAccounts" @click="openConnection(a)">代理</button>
-                    <button class="btn btn-xs" :disabled="deletingAccounts" @click="openRemark(a)">备注</button>
+                    <div class="relative">
+                      <button
+                        type="button"
+                        class="btn btn-xs"
+                        :class="openRowMenuAccountId === a.id ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : ''"
+                        :disabled="deletingAccounts"
+                        @click.stop="toggleAccountRowMenu(a.id, $event)"
+                      >
+                        <span>管理</span>
+                        <ChevronDown class="h-3 w-3 opacity-65" />
+                      </button>
+                      <div
+                        v-if="openRowMenuAccountId === a.id"
+                        class="fixed inset-0 z-30"
+                        @click="openRowMenuAccountId = null"
+                      ></div>
+                      <div
+                        v-if="openRowMenuAccountId === a.id"
+                        class="fixed z-40 w-44 overflow-hidden rounded-[9px] border border-[var(--line)] bg-[var(--surface)] p-1 text-left text-xs shadow-xl"
+                        :style="{
+                          top: `${rowMenuPos.top}px`,
+                          right: `${rowMenuPos.right}px`,
+                          transform: rowMenuPos.openUp ? 'translateY(-100%)' : 'none',
+                        }"
+                      >
+                        <button
+                          type="button"
+                          class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                          @click="openRowMenuAccountId = null; openJoinedGroups(a)"
+                        >
+                          <FolderOpen class="h-3.5 w-3.5 text-[var(--muted)]" />
+                          <span>已加群组与归档</span>
+                        </button>
+                        <button
+                          v-if="store.role === 'admin'"
+                          type="button"
+                          class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                          @click="openRowMenuAccountId = null; openSecurityModal(a)"
+                        >
+                          <ShieldCheck class="h-3.5 w-3.5 text-[var(--accent)]" />
+                          <span>安全 / 资料 / 2FA</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                          @click="openRowMenuAccountId = null; openConnection(a)"
+                        >
+                          <Globe class="h-3.5 w-3.5 text-[var(--muted)]" />
+                          <span>配置代理连接</span>
+                        </button>
+                        <button
+                          type="button"
+                          class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                          @click="openRowMenuAccountId = null; openRemark(a)"
+                        >
+                          <Pencil class="h-3.5 w-3.5 text-[var(--muted)]" />
+                          <span>修改运营备注</span>
+                        </button>
+                      </div>
+                    </div>
                   </div>
                 </td>
               </tr>

@@ -9,6 +9,7 @@ import { computed, ref, watch } from 'vue'
 import {
   AlertTriangle,
   CalendarClock,
+  ChevronDown,
   Copy,
   Flame,
   Megaphone,
@@ -267,6 +268,7 @@ const actionMin = ref(4)
 const actionMax = ref(12)
 const accountInterval = ref(5)
 const graduateAfterRuns = ref(0)
+const showGraduateBox = ref(false)
 const graduateRemoveTag = ref('新号')
 const graduateAddTag = ref('主力')
 const dailyTime = ref('09:30')
@@ -1028,16 +1030,38 @@ async function deleteWarmupTask(id: string) {
           </div>
         </div>
 
-        <!-- 新号自动毕业晋升（标签自动流转） -->
-        <div class="surface-muted space-y-2.5 rounded-[8px] p-3.5 text-xs">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div>
+        <!-- 新号自动毕业晋升（默认折叠，开启次数 > 0 时自动展开显示徽标） -->
+        <div class="surface-muted rounded-[8px] text-xs">
+          <button
+            type="button"
+            class="flex w-full cursor-pointer flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-left"
+            @click="showGraduateBox = !showGraduateBox"
+          >
+            <div class="flex flex-wrap items-center gap-2">
               <span class="font-semibold text-[var(--ink)]">新号自动毕业晋升（可选）</span>
-              <span class="ml-1.5 text-[11px] text-[var(--muted)]">
-                累计养号成功满指定次数后自动流转账号标签，配合每日定时养号实现无人值守孵化
+              <span
+                class="badge !py-0 !text-[10px]"
+                :class="graduateAfterRuns > 0 ? 'badge-green' : 'badge-gray'"
+              >
+                {{
+                  graduateAfterRuns > 0
+                    ? `满 ${graduateAfterRuns} 次自动流转标签`
+                    : '未启用'
+                }}
               </span>
             </div>
-          </div>
+            <ChevronDown
+              class="h-3.5 w-3.5 shrink-0 text-[var(--muted)] transition-transform"
+              :class="showGraduateBox || graduateAfterRuns > 0 ? '' : '-rotate-90'"
+            />
+          </button>
+          <div
+            v-if="showGraduateBox || graduateAfterRuns > 0"
+            class="space-y-2.5 border-t border-[var(--line-subtle)] p-3.5"
+          >
+            <p class="text-[11px] text-[var(--muted)]">
+              累计养号成功满指定次数后自动流转账号标签，配合每日定时养号实现无人值守孵化。
+            </p>
           <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
             <div>
               <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">
@@ -1094,6 +1118,7 @@ async function deleteWarmupTask(id: string) {
             >
               #{{ tg }}
             </button>
+          </div>
           </div>
         </div>
 

@@ -174,7 +174,7 @@ const allNavGroups: NavGroup[] = [
     ],
   },
   {
-    title: '增长触达',
+    title: '群组与内容',
     items: [
       {
         key: 'group_directory',
@@ -211,6 +211,11 @@ const allNavGroups: NavGroup[] = [
         icon: UserMinus,
         roles: ['admin', 'operator'],
       },
+    ],
+  },
+  {
+    title: '线索与私信',
+    items: [
       {
         key: 'leads',
         label: '线索 CRM',

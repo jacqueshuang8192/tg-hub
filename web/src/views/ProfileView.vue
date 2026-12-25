@@ -3,7 +3,7 @@
  * 批量资料修改视图：支持多行姓名池、简介池（Spintax）、多头像池随机/轮询分配，以及随机用户名生成与预检。
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { Copy, Download, ImagePlus, Play, RotateCcw, Search, Shuffle, Sparkles, Square, Trash2, Upload, X } from 'lucide-vue-next'
+import { ChevronDown, Copy, Download, ImagePlus, Play, RotateCcw, Search, Shuffle, Sparkles, Square, Trash2, Upload, X } from 'lucide-vue-next'
 import {
   accountLabel,
   api,
@@ -19,6 +19,7 @@ import { askConfirm, store, toast } from '../stores/app'
 
 const selectedIds = ref<Set<string>>(new Set())
 const search = ref('')
+const showPersonaMenu = ref(false)
 
 function consumePreselectedProfileAccounts() {
   const handoff = store.preselectedAccounts
@@ -775,24 +776,39 @@ async function deleteProfileTask(id: string) {
               <Sparkles class="h-3.5 w-3.5" />
               AI 批量生成人设池
             </button>
-            <button
-              type="button"
-              class="btn btn-xs"
-              title="将当前姓名池与简介池导出为 JSON 文件备份或团队复用"
-              @click="exportPersonaPoolJson"
-            >
-              <Download class="h-3 w-3" />
-              导出人设池
-            </button>
-            <button
-              type="button"
-              class="btn btn-xs"
-              title="导入先前导出的 JSON 人设池文件"
-              @click="personaPoolImportInput?.click()"
-            >
-              <Upload class="h-3 w-3" />
-              导入人设池
-            </button>
+            <div class="relative">
+              <button
+                type="button"
+                class="btn btn-xs"
+                @click.stop="showPersonaMenu = !showPersonaMenu"
+              >
+                <Download class="h-3 w-3" />
+                <span>人设池</span>
+                <ChevronDown class="h-3 w-3 opacity-65" />
+              </button>
+              <div v-if="showPersonaMenu" class="fixed inset-0 z-20" @click="showPersonaMenu = false"></div>
+              <div
+                v-if="showPersonaMenu"
+                class="absolute right-0 z-30 mt-1 w-40 overflow-hidden rounded-[9px] border border-[var(--line)] bg-[var(--surface)] p-1 text-xs shadow-lg"
+              >
+                <button
+                  type="button"
+                  class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                  @click="showPersonaMenu = false; exportPersonaPoolJson()"
+                >
+                  <Download class="h-3.5 w-3.5 text-[var(--muted)]" />
+                  <span>导出人设池 JSON</span>
+                </button>
+                <button
+                  type="button"
+                  class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                  @click="showPersonaMenu = false; personaPoolImportInput?.click()"
+                >
+                  <Upload class="h-3.5 w-3.5 text-[var(--muted)]" />
+                  <span>导入人设池 JSON</span>
+                </button>
+              </div>
+            </div>
             <input
               ref="personaPoolImportInput"
               type="file"

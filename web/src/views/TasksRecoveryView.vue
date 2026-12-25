@@ -25,6 +25,31 @@ const kindFilter = ref<'all' | TaskKind>('all')
 const statusFilter = ref<'all' | 'running' | 'recoverable' | 'finished'>('all')
 const search = ref('')
 const schedSearch = ref('')
+const openTaskRowMenuId = ref<string | null>(null)
+const taskRowMenuPos = ref<{ top: number; right: number; openUp: boolean }>({
+  top: 0,
+  right: 24,
+  openUp: false,
+})
+
+function toggleTaskRowMenu(taskId: string, ev: MouseEvent) {
+  if (openTaskRowMenuId.value === taskId) {
+    openTaskRowMenuId.value = null
+    return
+  }
+  const el = ev.currentTarget as HTMLElement | null
+  if (el) {
+    const rect = el.getBoundingClientRect()
+    const spaceBelow = window.innerHeight - rect.bottom
+    const openUp = spaceBelow < 180 && rect.top > 180
+    taskRowMenuPos.value = {
+      top: openUp ? rect.top - 6 : rect.bottom + 6,
+      right: Math.max(12, window.innerWidth - rect.right),
+      openUp,
+    }
+  }
+  openTaskRowMenuId.value = taskId
+}
 
 watch(
   () => [store.tasksOpenSection, store.tasksSchedSearch] as const,
@@ -1770,7 +1795,7 @@ onBeforeUnmount(() => {
               <th>成功 / 跳过 / 失败</th>
               <th>进度与说明</th>
               <th>创建时间</th>
-              <th class="w-80 text-right">操作</th>
+              <th class="w-48 text-right">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -1816,29 +1841,9 @@ onBeforeUnmount(() => {
                 <span v-if="t.countdown" class="ml-1.5 font-medium text-[var(--accent)]">· {{ t.countdown }}</span>
               </td>
               <td class="tabular-nums text-xs text-[var(--muted)]">{{ t.created_at }}</td>
-              <td>
-                <div class="flex flex-wrap justify-end gap-1.5">
+              <td class="whitespace-nowrap text-right">
+                <div class="inline-flex items-center justify-end gap-1">
                   <button class="btn btn-xs" @click="store.detailTaskId = t.id">明细</button>
-                  <button
-                    v-if="canMutateTask(t) && store.role !== 'support'"
-                    class="btn btn-xs"
-                    :disabled="taskMutating"
-                    title="一键克隆参数重新执行"
-                    @click="cloneTask(t.id)"
-                  >
-                    <Copy class="h-3 w-3" />
-                    克隆
-                  </button>
-                  <button
-                    v-if="canMutateTask(t) && store.role !== 'support' && canRetryFailedTask(t)"
-                    class="btn btn-xs"
-                    :disabled="taskMutating"
-                    title="仅重跑明确失败的条目"
-                    @click="retryFailed(t.id)"
-                  >
-                    <RotateCcw class="h-3 w-3" />
-                    重跑失败
-                  </button>
                   <button
                     v-if="canMutateTask(t) && isTaskRunning(t.status)"
                     class="btn btn-danger btn-xs"
@@ -1855,14 +1860,60 @@ onBeforeUnmount(() => {
                   >
                     继续
                   </button>
-                  <button
-                    v-if="canMutateTask(t) && !isTaskRunning(t.status)"
-                    class="btn btn-ghost btn-xs"
-                    :disabled="taskMutating"
-                    @click="del(t.id)"
-                  >
-                    删除
-                  </button>
+                  <div v-if="canMutateTask(t)" class="relative">
+                    <button
+                      type="button"
+                      class="btn btn-xs"
+                      :class="openTaskRowMenuId === t.id ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : ''"
+                      :disabled="taskMutating"
+                      @click.stop="toggleTaskRowMenu(t.id, $event)"
+                    >
+                      <span>更多</span>
+                      <ChevronDown class="h-3 w-3 opacity-65" />
+                    </button>
+                    <div
+                      v-if="openTaskRowMenuId === t.id"
+                      class="fixed inset-0 z-30"
+                      @click="openTaskRowMenuId = null"
+                    ></div>
+                    <div
+                      v-if="openTaskRowMenuId === t.id"
+                      class="fixed z-40 w-40 overflow-hidden rounded-[9px] border border-[var(--line)] bg-[var(--surface)] p-1 text-left text-xs shadow-xl"
+                      :style="{
+                        top: `${taskRowMenuPos.top}px`,
+                        right: `${taskRowMenuPos.right}px`,
+                        transform: taskRowMenuPos.openUp ? 'translateY(-100%)' : 'none',
+                      }"
+                    >
+                      <button
+                        v-if="store.role !== 'support'"
+                        type="button"
+                        class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                        @click="openTaskRowMenuId = null; cloneTask(t.id)"
+                      >
+                        <Copy class="h-3.5 w-3.5 text-[var(--muted)]" />
+                        <span>克隆任务参数</span>
+                      </button>
+                      <button
+                        v-if="store.role !== 'support' && canRetryFailedTask(t)"
+                        type="button"
+                        class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                        @click="openTaskRowMenuId = null; retryFailed(t.id)"
+                      >
+                        <RotateCcw class="h-3.5 w-3.5 text-[var(--accent)]" />
+                        <span>仅重跑失败项</span>
+                      </button>
+                      <button
+                        v-if="!isTaskRunning(t.status)"
+                        type="button"
+                        class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-500/10"
+                        @click="openTaskRowMenuId = null; del(t.id)"
+                      >
+                        <Trash2 class="h-3.5 w-3.5" />
+                        <span>删除记录</span>
+                      </button>
+                    </div>
+                  </div>
                 </div>
               </td>
             </tr>

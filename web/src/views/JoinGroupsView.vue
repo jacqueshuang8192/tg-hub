@@ -3,7 +3,7 @@
  * 批量加群视图：支持公开链接、私有邀请码、共享文件夹与主号群组同步，自动暂存草稿至 sessionStorage。
  */
 import { computed, onMounted, ref, watch } from 'vue'
-import { CalendarClock, Copy, FolderSync, RotateCcw, Search, SearchCheck, Sparkles, Trash2, Upload, UserPlus, Users, X } from 'lucide-vue-next'
+import { CalendarClock, ChevronDown, Copy, FolderSync, RotateCcw, Search, SearchCheck, Sparkles, Trash2, Upload, UserPlus, Users, X } from 'lucide-vue-next'
 import {
   accountLabel,
   api,
@@ -343,6 +343,8 @@ watch(
 )
 
 const showSyncModal = ref(false)
+const showJoinToolsMenu = ref(false)
+const joinLinksFileInput = ref<HTMLInputElement | null>(null)
 const syncMasterId = ref('')
 const syncIncludeChannels = ref(false)
 const syncLoading = ref(false)
@@ -1114,16 +1116,8 @@ async function del(id: string) {
       <div class="card space-y-3.5 p-5 xl:col-span-7">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">目标群组 / 频道 / 共享文件夹链接</h3>
-          <div class="flex flex-wrap gap-2">
-            <label class="btn btn-sm cursor-pointer" title="从本地 TXT 或 CSV 文件批量载入群链接">
-              <Upload class="h-3.5 w-3.5" />
-              载入 TXT/CSV
-              <input type="file" accept=".txt,.csv,text/plain,text/csv" class="hidden" @change="onLoadLinksFile" />
-            </label>
-            <button class="btn btn-sm" @click="showSyncModal = true">
-              <FolderSync class="h-3.5 w-3.5" />
-              从主号同步群组
-            </button>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <input ref="joinLinksFileInput" type="file" accept=".txt,.csv,text/plain,text/csv" class="hidden" @change="onLoadLinksFile" />
             <button
               class="btn btn-sm"
               :class="showDiscoverPanel ? 'btn-primary' : ''"
@@ -1134,10 +1128,6 @@ async function del(id: string) {
               <Search class="h-3.5 w-3.5" />
               全网发现公开群
             </button>
-            <button class="btn btn-sm" :disabled="organizing" @click="organizeLinks">
-              <Sparkles class="h-3.5 w-3.5" />
-              {{ organizing ? '整理中…' : '整理去重' }}
-            </button>
             <button
               class="btn btn-sm"
               :disabled="prechecking || healthyAccounts.length === 0"
@@ -1145,8 +1135,49 @@ async function del(id: string) {
               @click="runPrecheckLinks"
             >
               <SearchCheck class="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-              {{ prechecking ? '验活探测中…' : '批量验活' }}
+              {{ prechecking ? '验活中…' : '批量验活' }}
             </button>
+            <div class="relative">
+              <button
+                type="button"
+                class="btn btn-sm"
+                @click.stop="showJoinToolsMenu = !showJoinToolsMenu"
+              >
+                <span>导入 / 整理</span>
+                <ChevronDown class="h-3.5 w-3.5 opacity-65" />
+              </button>
+              <div v-if="showJoinToolsMenu" class="fixed inset-0 z-20" @click="showJoinToolsMenu = false"></div>
+              <div
+                v-if="showJoinToolsMenu"
+                class="absolute right-0 z-30 mt-1.5 w-48 overflow-hidden rounded-[9px] border border-[var(--line)] bg-[var(--surface)] p-1 text-xs shadow-lg"
+              >
+                <button
+                  type="button"
+                  class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                  @click="showJoinToolsMenu = false; joinLinksFileInput?.click()"
+                >
+                  <Upload class="h-3.5 w-3.5 text-[var(--muted)]" />
+                  <span>载入本地 TXT / CSV</span>
+                </button>
+                <button
+                  type="button"
+                  class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                  @click="showJoinToolsMenu = false; showSyncModal = true"
+                >
+                  <FolderSync class="h-3.5 w-3.5 text-[var(--accent)]" />
+                  <span>从主号同步已加群组</span>
+                </button>
+                <button
+                  type="button"
+                  class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)] disabled:opacity-45"
+                  :disabled="organizing"
+                  @click="showJoinToolsMenu = false; organizeLinks()"
+                >
+                  <Sparkles class="h-3.5 w-3.5 text-amber-500" />
+                  <span>{{ organizing ? '整理去重中…' : '链接规范整理去重' }}</span>
+                </button>
+              </div>
+            </div>
           </div>
         </div>
         <!-- Telegram 全网公开群组/频道关键词发现面板 -->
@@ -1240,29 +1271,29 @@ async function del(id: string) {
           @input="markLinksMutated"
         ></textarea>
         <div class="space-y-3 pt-1">
-          <div class="flex flex-wrap items-center gap-3 text-xs text-[var(--ink-secondary)]">
-            <label class="flex items-center gap-1.5">
-              单群间隔
-              <input v-model.number="groupInterval" type="number" min="0" max="3600" class="input tabular-nums !w-18" />
-              <span>~</span>
-              <input
-                v-model="groupIntervalMax"
-                type="number"
-                min="0"
-                max="3600"
-                class="input tabular-nums !w-20"
-                placeholder="上限"
-                title="随机间隔上限（留空则固定）"
-              />
-              秒
-            </label>
-            <label class="flex items-center gap-1.5">
-              账号间隔
-              <input v-model.number="accountInterval" type="number" min="0" max="3600" class="input tabular-nums !w-18" />
-              秒
-            </label>
-            <label class="flex items-center gap-1.5">
-              并发数
+          <div class="surface-muted grid grid-cols-2 gap-3 rounded-[8px] p-3 text-xs text-[var(--ink-secondary)] sm:grid-cols-4">
+            <div>
+              <label class="mb-1 block text-[11px] font-medium text-[var(--muted)]">单群间隔（秒）</label>
+              <div class="flex items-center gap-1">
+                <input v-model.number="groupInterval" type="number" min="0" max="3600" class="input !bg-[var(--surface)] !py-1 tabular-nums text-xs" />
+                <span>~</span>
+                <input
+                  v-model="groupIntervalMax"
+                  type="number"
+                  min="0"
+                  max="3600"
+                  class="input !bg-[var(--surface)] !py-1 tabular-nums text-xs"
+                  placeholder="上限"
+                  title="随机间隔上限（留空则固定）"
+                />
+              </div>
+            </div>
+            <div>
+              <label class="mb-1 block text-[11px] font-medium text-[var(--muted)]">账号切换间隔（秒）</label>
+              <input v-model.number="accountInterval" type="number" min="0" max="3600" class="input !bg-[var(--surface)] !py-1 tabular-nums text-xs" />
+            </div>
+            <div>
+              <label class="mb-1 block text-[11px] font-medium text-[var(--muted)]">并发执行账号数</label>
               <AppSelect
                 v-model="concurrency"
                 :options="[
@@ -1273,25 +1304,26 @@ async function del(id: string) {
                   { value: 5, label: '5 号并发' },
                 ]"
                 size="xs"
-                fit
+                surface="card"
                 tabular
               />
-            </label>
-            <label
-              class="flex items-center gap-1.5"
-              title="每个账号每日最多加入群组/频道上限（跨任务持久化），填 0 表示不限制"
-            >
-              单号日上限
+            </div>
+            <div>
+              <label
+                class="mb-1 block text-[11px] font-medium text-[var(--muted)]"
+                title="每个账号每日最多加入群组/频道上限（跨任务持久化），填 0 表示不限制"
+              >
+                单号日上限（0=不限）
+              </label>
               <input
                 v-model.number="dailyLimitPerAccount"
                 type="number"
                 min="0"
                 max="1000"
-                class="input tabular-nums !w-18"
+                class="input !bg-[var(--surface)] !py-1 tabular-nums text-xs"
                 placeholder="0"
               />
-              群
-            </label>
+            </div>
           </div>
           <div class="flex flex-wrap items-center justify-between gap-3">
             <div class="flex flex-wrap items-center gap-3 text-xs text-[var(--ink-secondary)]">

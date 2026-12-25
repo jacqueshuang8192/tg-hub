@@ -1223,16 +1223,16 @@ async function del(id: string) {
 
       <!-- Segmented Send Mode + Name -->
       <div class="grid grid-cols-1 gap-3.5 md:grid-cols-12">
-        <div class="md:col-span-6">
+        <div class="md:col-span-7">
           <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">发送模式</label>
-          <div class="segmented w-full">
+          <div class="segmented w-full overflow-x-auto">
             <button
               v-for="m in [
                 { k: 'text', l: '文字 / 富文本' },
-                { k: 'forward', l: '转发频道消息' },
-                { k: 'photo', l: '图片 + 配文' },
+                { k: 'forward', l: '转发频道' },
+                { k: 'photo', l: '图片配文' },
                 { k: 'document', l: '视频 / 文件' },
-                { k: 'poll', l: '原生投票 / 问答' },
+                { k: 'poll', l: '原生投票' },
               ]"
               :key="m.k"
               type="button"
@@ -1245,7 +1245,7 @@ async function del(id: string) {
             </button>
           </div>
         </div>
-        <div class="md:col-span-6">
+        <div class="md:col-span-5">
           <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">任务名称（可选）</label>
           <input v-model="taskName" maxlength="80" class="input" placeholder="留空自动生成，例如：群发任务 12:30:00" />
         </div>

@@ -2308,6 +2308,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
+          <!-- 精简会话操作栏：保留 5 个高频操作，其余工具统一收纳至「更多 ▾」菜单 -->
           <div class="flex shrink-0 flex-wrap items-center gap-1.5">
             <button
               class="btn btn-xs"
@@ -2342,6 +2343,15 @@ onBeforeUnmount(() => {
             />
             <button
               class="btn btn-xs"
+              :class="showCrmBar || activeDialogNote?.note ? '!bg-[var(--accent-soft)] !text-[var(--accent)]' : ''"
+              title="展开客户备注与线索快捷建档/拉黑工具条"
+              @click="showCrmBar = !showCrmBar"
+            >
+              <Database class="h-3 w-3" />
+              CRM
+            </button>
+            <button
+              class="btn btn-xs"
               :class="aiSummary ? '!bg-violet-100 !text-violet-700 dark:!bg-violet-500/20 dark:!text-violet-200' : ''"
               :disabled="summarizingDialog || loadingMessages || messages.length === 0"
               title="使用大模型提炼本段聊天核心摘要、客户意向等级与建议下一步动作（支持一键写入 CRM）"
@@ -2351,50 +2361,13 @@ onBeforeUnmount(() => {
               {{ summarizingDialog ? '提炼中…' : 'AI 摘要' }}
             </button>
             <button
-              class="btn btn-xs"
-              :class="showCrmBar || activeDialogNote?.note ? '!bg-[var(--accent-soft)] !text-[var(--accent)]' : ''"
-              title="展开客户备注与线索快捷建档/拉黑工具条"
-              @click="showCrmBar = !showCrmBar"
-            >
-              <Database class="h-3 w-3" />
-              CRM
-            </button>
-            <button
-              v-if="activeDialog.can_send && (activeDialog.dialog_type === 'group' || activeDialog.dialog_type === 'channel')"
-              class="btn btn-xs"
-              title="在当前群组或频道直接发起一条 Telegram 原生投票/问答"
-              @click="openChatPollModal"
-            >
-              <Sparkles class="h-3 w-3 text-[var(--accent)]" />
-              发投票
-            </button>
-            <button
               v-if="activeDialog.can_send && scheduledMessages.length > 0"
               class="btn btn-xs !bg-amber-100 !text-amber-800 dark:!bg-amber-500/20 dark:!text-amber-200"
               title="查看或取消当前对话挂在 Telegram 服务端的待发定时消息"
               @click="showScheduledDrawer = !showScheduledDrawer"
             >
               <Clock class="h-3 w-3" />
-              <span class="tabular-nums">定时队列 ({{ scheduledMessages.length }})</span>
-            </button>
-            <button
-              v-if="translateEnabled"
-              class="btn btn-xs"
-              :class="autoTranslateIncoming ? '!bg-[var(--accent-soft)] !text-[var(--accent)]' : ''"
-              title="开启后自动将本对话新加载或新到达的外语来信译为中文（自动缓存防重复消耗额度）"
-              @click="toggleAutoTranslateIncoming"
-            >
-              <Languages class="h-3 w-3" />
-              {{ autoTranslateIncoming ? '自动译:开' : '自动译' }}
-            </button>
-            <button
-              class="btn btn-xs"
-              :class="livePoll ? '!bg-[#dcf2e7] !text-[#0a6b48] dark:!bg-emerald-500/20 dark:!text-emerald-200' : ''"
-              title="开启后每 6 秒自动增量拉取新消息"
-              @click="livePoll = !livePoll"
-            >
-              <Radio class="h-3 w-3" :class="{ 'animate-pulse': livePoll }" />
-              {{ livePoll ? '实时' : '手动' }}
+              <span class="tabular-nums">定时 ({{ scheduledMessages.length }})</span>
             </button>
             <button
               class="btn btn-xs"
@@ -2406,39 +2379,25 @@ onBeforeUnmount(() => {
               @click="showFilterBar = !showFilterBar"
             >
               <Filter class="h-3 w-3" />
-              搜索 / 筛选
+              搜索
             </button>
-            <button
-              class="btn btn-xs"
-              :class="multiSelectMsgs ? '!bg-[var(--accent)] !text-[var(--accent-ink)]' : ''"
-              :disabled="messages.length === 0"
-              title="开启消息多选模式，一次勾选并批量删除多条消息"
-              @click="multiSelectMsgs = !multiSelectMsgs; selectedMsgIds = new Set()"
-            >
-              <CheckSquare class="h-3 w-3" />
-              多选
-            </button>
-            <button class="btn btn-xs" :disabled="loadingMessages" title="刷新消息" @click="loadMessages(true)">
+            <button class="btn btn-xs !px-2" :disabled="loadingMessages" title="刷新当前对话消息" @click="loadMessages(true)">
               <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': loadingMessages }" />
-              刷新
-            </button>
-            <button class="btn btn-xs" :disabled="exportingMessages" title="导出 TXT 聊天记录" @click="exportCurrent('txt')">
-              <Download class="h-3 w-3" />
-              TXT
-            </button>
-            <button class="btn btn-xs" :disabled="exportingMessages" title="导出 JSON 聊天记录" @click="exportCurrent('json')">
-              <Download class="h-3 w-3" />
-              JSON
             </button>
             <div class="relative">
               <button
                 type="button"
                 class="btn btn-xs"
+                :class="
+                  multiSelectMsgs || autoTranslateIncoming
+                    ? 'border-[var(--accent)] text-[var(--accent)]'
+                    : ''
+                "
                 :disabled="dialogActionBusy"
-                title="归档/静音当前对话，或对私聊用户执行 Telegram 原生拉黑/解封"
+                title="展开会话工具（投票/自动翻译/实时轮询/多选/导出）与 Telegram 原生管理操作"
                 @click.stop="dialogActionMenuOpen = !dialogActionMenuOpen"
               >
-                <span>{{ dialogActionBusy ? '处理中…' : '管理' }}</span>
+                <span>{{ dialogActionBusy ? '处理中…' : '更多' }}</span>
                 <ChevronDown class="h-3 w-3 opacity-70" />
               </button>
               <div
@@ -2448,8 +2407,81 @@ onBeforeUnmount(() => {
               ></div>
               <div
                 v-if="dialogActionMenuOpen"
-                class="absolute right-0 z-30 mt-1 w-44 overflow-hidden rounded-[8px] border border-[var(--line)] bg-[var(--surface)] p-1 text-xs shadow-lg"
+                class="absolute right-0 z-30 mt-1 max-h-[75vh] w-52 overflow-y-auto rounded-[10px] border border-[var(--line)] bg-[var(--surface)] p-1 text-xs shadow-xl"
               >
+                <div class="px-2.5 py-1 text-[10px] font-medium text-[var(--muted)]">会话工具与导出</div>
+                <button
+                  v-if="activeDialog.can_send && (activeDialog.dialog_type === 'group' || activeDialog.dialog_type === 'channel')"
+                  type="button"
+                  class="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                  @click="dialogActionMenuOpen = false; openChatPollModal()"
+                >
+                  <span class="inline-flex items-center gap-1.5">
+                    <Sparkles class="h-3.5 w-3.5 text-[var(--accent)]" />
+                    发起原生投票 / 问答
+                  </span>
+                </button>
+                <button
+                  v-if="translateEnabled"
+                  type="button"
+                  class="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                  @click="dialogActionMenuOpen = false; toggleAutoTranslateIncoming()"
+                >
+                  <span class="inline-flex items-center gap-1.5">
+                    <Languages class="h-3.5 w-3.5 text-[var(--muted)]" />
+                    外语来信自动译文
+                  </span>
+                  <span class="badge !py-0 !text-[10px]" :class="autoTranslateIncoming ? 'badge-green' : 'badge-gray'">
+                    {{ autoTranslateIncoming ? '开' : '关' }}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  class="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                  @click="dialogActionMenuOpen = false; livePoll = !livePoll"
+                >
+                  <span class="inline-flex items-center gap-1.5">
+                    <Radio class="h-3.5 w-3.5 text-emerald-600" />
+                    6 秒实时自动拉新
+                  </span>
+                  <span class="badge !py-0 !text-[10px]" :class="livePoll ? 'badge-green' : 'badge-gray'">
+                    {{ livePoll ? '开' : '关' }}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  class="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)] disabled:opacity-45"
+                  :disabled="messages.length === 0"
+                  @click="dialogActionMenuOpen = false; multiSelectMsgs = !multiSelectMsgs; selectedMsgIds = new Set()"
+                >
+                  <span class="inline-flex items-center gap-1.5">
+                    <CheckSquare class="h-3.5 w-3.5 text-[var(--muted)]" />
+                    {{ multiSelectMsgs ? '退出消息多选模式' : '消息多选删/转发' }}
+                  </span>
+                </button>
+                <div class="grid grid-cols-2 gap-1 px-1.5 py-1">
+                  <button
+                    type="button"
+                    class="btn btn-xs justify-center"
+                    :disabled="exportingMessages"
+                    @click="dialogActionMenuOpen = false; exportCurrent('txt')"
+                  >
+                    <Download class="h-3 w-3" />
+                    导出 TXT
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-xs justify-center"
+                    :disabled="exportingMessages"
+                    @click="dialogActionMenuOpen = false; exportCurrent('json')"
+                  >
+                    <Download class="h-3 w-3" />
+                    导出 JSON
+                  </button>
+                </div>
+
+                <div class="my-1 border-t border-[var(--line-subtle)]"></div>
+                <div class="px-2.5 py-1 text-[10px] font-medium text-[var(--muted)]">Telegram 原生操作</div>
                 <button
                   type="button"
                   class="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"

@@ -3,7 +3,7 @@
  * 操作流水日志视图：支持按手机号、状态、日期区间与关键字组合查询，并提供 CSV / JSON 导出与清空。
  */
 import { computed, onMounted, ref, watch } from 'vue'
-import { Copy, Download, FileSpreadsheet, RefreshCw, Search, Trash2, X } from 'lucide-vue-next'
+import { ChevronDown, Copy, Download, FileSpreadsheet, RefreshCw, Search, Trash2, X } from 'lucide-vue-next'
 import { api, downloadAuthenticatedFile, statusBadgeClass } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
 import { askConfirm, store, toast } from '../stores/app'
@@ -20,6 +20,7 @@ const pageSize = ref(20)
 const reloading = ref(false)
 const clearing = ref(false)
 const exporting = ref<'csv' | 'json' | null>(null)
+const showLogExportMenu = ref(false)
 let logLoadSeq = 0
 
 const serverRows = ref<typeof store.logs | null>(null)
@@ -517,115 +518,30 @@ async function exportCsv() {
 <template>
   <div class="space-y-3.5">
     <div class="card space-y-3 p-4">
+      <!-- 第一行：搜索输入 + 核心导出与清理动作 -->
       <div class="flex flex-wrap items-center justify-between gap-2.5">
-        <div class="flex flex-wrap items-center gap-2">
-          <div class="relative w-64">
-            <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
-            <input
-              v-model="search"
-              class="input !pl-8 !pr-7"
-              placeholder="搜手机号 / 操作 / 操作人 / 详情…"
-              @input="page = 1"
-              @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); reload() } }"
-            />
-            <button
-              v-if="search"
-              type="button"
-              class="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--muted)] hover:text-[var(--ink)]"
-              title="清除搜索词"
-              @click="search = ''; page = 1"
-            >
-              <X class="h-3.5 w-3.5" />
-            </button>
-          </div>
-          <AppSelect
-            v-model="phoneFilter"
-            :options="phoneFilterOptions"
-            fit
-            @change="page = 1"
+        <div class="relative min-w-[240px] flex-1 sm:max-w-sm">
+          <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
+          <input
+            v-model="search"
+            class="input !pl-8 !pr-7"
+            placeholder="搜手机号 / 操作 / 操作人 / 详情…"
+            @input="page = 1"
+            @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); reload() } }"
           />
-          <AppSelect
-            v-model="stateFilter"
-            :options="[
-              { value: '', label: '全部状态' },
-              { value: '成功', label: '成功' },
-              { value: '失败', label: '失败' },
-              { value: '跳过', label: '跳过' },
-              { value: '结果未知', label: '结果未知' },
-              { value: '正常', label: '正常' },
-              { value: '双向受限', label: '双向受限' },
-              { value: '永久受限', label: '永久受限' },
-              { value: '登录失效', label: '登录失效' },
-              { value: '疑似冻结', label: '疑似冻结' },
-            ]"
-            fit
-            @change="page = 1"
-          />
-          <AppSelect
-            v-if="distinctOperators.length > 0 || Boolean(operatorFilter)"
-            v-model="operatorFilter"
-            :options="[
-              { value: '', label: '全部操作人' },
-              ...distinctOperators.map((op) => ({ value: op, label: `@${op}` })),
-            ]"
-            fit
-            @change="onOperatorSelectChange"
-          />
-          <input v-model="dateFrom" type="date" class="input !w-auto !text-xs" title="开始日期" @change="page = 1" />
-          <span class="text-xs text-[var(--muted)]">~</span>
-          <input v-model="dateTo" type="date" class="input !w-auto !text-xs" title="结束日期" @change="page = 1" />
-          <div class="inline-flex items-center gap-1">
-            <button
-              type="button"
-              class="cursor-pointer rounded-[4px] px-2 py-1 text-[11px] font-medium transition-colors"
-              :class="
-                activeDatePreset === 'today'
-                  ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
-                  : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
-              "
-              title="快速检索今天的全部服务端日志"
-              @click="applyDatePreset('today')"
-            >
-              今天
-            </button>
-            <button
-              type="button"
-              class="cursor-pointer rounded-[4px] px-2 py-1 text-[11px] font-medium transition-colors"
-              :class="
-                activeDatePreset === '7d'
-                  ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
-                  : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
-              "
-              title="快速检索近 7 天服务端日志"
-              @click="applyDatePreset('7d')"
-            >
-              近 7 天
-            </button>
-            <button
-              type="button"
-              class="cursor-pointer rounded-[4px] px-2 py-1 text-[11px] font-medium transition-colors"
-              :class="
-                activeDatePreset === '30d'
-                  ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
-                  : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
-              "
-              title="快速检索近 30 天服务端日志"
-              @click="applyDatePreset('30d')"
-            >
-              近 30 天
-            </button>
-          </div>
           <button
-            v-if="search || phoneFilter || stateFilter || operatorFilter || quickPreset !== 'all' || dateFrom || dateTo || failureCategoryFilter || serverRows !== null"
-            class="btn btn-ghost btn-xs"
-            @click="resetFilters"
+            v-if="search"
+            type="button"
+            class="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--muted)] hover:text-[var(--ink)]"
+            title="清除搜索词"
+            @click="search = ''; page = 1"
           >
-            重置
+            <X class="h-3.5 w-3.5" />
           </button>
-          <span class="badge badge-gray tabular-nums">共 {{ filtered.length }} 条</span>
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
+          <span class="badge badge-gray tabular-nums">共 {{ filtered.length }} 条</span>
           <button
             class="btn btn-sm"
             :disabled="reloading"
@@ -635,19 +551,40 @@ async function exportCsv() {
             <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': reloading }" />
             {{ hasServerFilters ? '检索服务端' : '刷新' }}
           </button>
-          <button
-            class="btn btn-primary btn-sm"
-            :disabled="Boolean(exporting)"
-            title="按当前筛选（含异常/审计快捷视图）导出 Excel 可直接打开的 CSV"
-            @click="exportCsv"
-          >
-            <FileSpreadsheet class="h-3.5 w-3.5" />
-            {{ exporting === 'csv' ? '导出中…' : '导出 CSV' }}
-          </button>
-          <button class="btn btn-sm" :disabled="Boolean(exporting)" @click="exportJson">
-            <Download class="h-3.5 w-3.5" />
-            {{ exporting === 'json' ? '导出中…' : 'JSON' }}
-          </button>
+          <div class="relative">
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              :disabled="Boolean(exporting)"
+              @click.stop="showLogExportMenu = !showLogExportMenu"
+            >
+              <Download class="h-3.5 w-3.5" />
+              <span>{{ exporting ? '导出中…' : '导出日志' }}</span>
+              <ChevronDown class="h-3.5 w-3.5 opacity-75" />
+            </button>
+            <div v-if="showLogExportMenu" class="fixed inset-0 z-20" @click="showLogExportMenu = false"></div>
+            <div
+              v-if="showLogExportMenu"
+              class="absolute right-0 z-30 mt-1.5 w-44 overflow-hidden rounded-[9px] border border-[var(--line)] bg-[var(--surface)] p-1 text-xs shadow-lg"
+            >
+              <button
+                type="button"
+                class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                @click="showLogExportMenu = false; exportCsv()"
+              >
+                <FileSpreadsheet class="h-3.5 w-3.5 text-emerald-600" />
+                <span>导出 Excel CSV</span>
+              </button>
+              <button
+                type="button"
+                class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                @click="showLogExportMenu = false; exportJson()"
+              >
+                <Download class="h-3.5 w-3.5 text-[var(--muted)]" />
+                <span>导出原始 JSON</span>
+              </button>
+            </div>
+          </div>
           <button
             v-if="store.role === 'admin'"
             class="btn btn-danger btn-sm"
@@ -655,9 +592,102 @@ async function exportCsv() {
             @click="clearLogs"
           >
             <Trash2 class="h-3.5 w-3.5" />
-            {{ clearing ? '清除中…' : '清除记录' }}
+            {{ clearing ? '清除中…' : '清除' }}
           </button>
         </div>
+      </div>
+
+      <!-- 第二行：维度筛选与日期区间 -->
+      <div class="flex flex-wrap items-center gap-2 border-t border-[var(--line-subtle)] pt-2.5">
+        <AppSelect
+          v-model="phoneFilter"
+          :options="phoneFilterOptions"
+          size="xs"
+          fit
+          @change="page = 1"
+        />
+        <AppSelect
+          v-model="stateFilter"
+          :options="[
+            { value: '', label: '全部状态' },
+            { value: '成功', label: '成功' },
+            { value: '失败', label: '失败' },
+            { value: '跳过', label: '跳过' },
+            { value: '结果未知', label: '结果未知' },
+            { value: '正常', label: '正常' },
+            { value: '双向受限', label: '双向受限' },
+            { value: '永久受限', label: '永久受限' },
+            { value: '登录失效', label: '登录失效' },
+            { value: '疑似冻结', label: '疑似冻结' },
+          ]"
+          size="xs"
+          fit
+          @change="page = 1"
+        />
+        <AppSelect
+          v-if="distinctOperators.length > 0 || Boolean(operatorFilter)"
+          v-model="operatorFilter"
+          :options="[
+            { value: '', label: '全部操作人' },
+            ...distinctOperators.map((op) => ({ value: op, label: `@${op}` })),
+          ]"
+          size="xs"
+          fit
+          @change="onOperatorSelectChange"
+        />
+        <div class="flex flex-wrap items-center gap-1.5">
+          <input v-model="dateFrom" type="date" class="input !w-auto !py-1 !text-xs" title="开始日期" @change="page = 1" />
+          <span class="text-xs text-[var(--muted)]">~</span>
+          <input v-model="dateTo" type="date" class="input !w-auto !py-1 !text-xs" title="结束日期" @change="page = 1" />
+        </div>
+        <div class="inline-flex items-center gap-1">
+          <button
+            type="button"
+            class="cursor-pointer rounded-[4px] px-2 py-1 text-[11px] font-medium transition-colors"
+            :class="
+              activeDatePreset === 'today'
+                ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
+                : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
+            "
+            title="快速检索今天的全部服务端日志"
+            @click="applyDatePreset('today')"
+          >
+            今天
+          </button>
+          <button
+            type="button"
+            class="cursor-pointer rounded-[4px] px-2 py-1 text-[11px] font-medium transition-colors"
+            :class="
+              activeDatePreset === '7d'
+                ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
+                : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
+            "
+            title="快速检索近 7 天服务端日志"
+            @click="applyDatePreset('7d')"
+          >
+            近 7 天
+          </button>
+          <button
+            type="button"
+            class="cursor-pointer rounded-[4px] px-2 py-1 text-[11px] font-medium transition-colors"
+            :class="
+              activeDatePreset === '30d'
+                ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
+                : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
+            "
+            title="快速检索近 30 天服务端日志"
+            @click="applyDatePreset('30d')"
+          >
+            近 30 天
+          </button>
+        </div>
+        <button
+          v-if="search || phoneFilter || stateFilter || operatorFilter || quickPreset !== 'all' || dateFrom || dateTo || failureCategoryFilter || serverRows !== null"
+          class="btn btn-ghost btn-xs ml-auto"
+          @click="resetFilters"
+        >
+          重置筛选
+        </button>
       </div>
 
       <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line-subtle)] pt-2.5 text-xs">

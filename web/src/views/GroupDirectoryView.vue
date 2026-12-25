@@ -490,6 +490,7 @@ async function submitCreateForumTopic() {
 
 // 覆盖账号展开弹窗 & 话题群子话题探索 & 私有邀请链接生成 & 实时群组深度遥测
 const inspectEntry = ref<GroupDirectoryEntry | null>(null)
+const inspectTab = ref<'overview' | 'governance' | 'invites' | 'analytics' | 'topics_log'>('overview')
 const inspectTelemetry = ref<GroupFullTelemetry | null>(null)
 const inspectTelemetryLoading = ref(false)
 const inspectTelemetryError = ref('')
@@ -1082,7 +1083,8 @@ watch(
     inspectTopicsError.value = ''
     newTopicTitle.value = ''
     togglingTopicId.value = null
-    showEditInfoBox.value = false
+    showEditInfoBox.value = true
+    inspectTab.value = 'overview'
     editInfoTitle.value = inspectEntry.value?.title || ''
     editInfoAbout.value = ''
     editInfoUsername.value = inspectEntry.value?.username || ''
@@ -2931,10 +2933,16 @@ function exportDirectoryCsv() {
                 </div>
               </td>
               <td class="text-right">
-                <button class="btn btn-xs" title="编辑群业务标签与备注" @click="openMetaEditor(e)">
-                  <Pencil class="h-3 w-3" />
-                  标注
-                </button>
+                <div class="inline-flex items-center justify-end gap-1 whitespace-nowrap">
+                  <button class="btn btn-xs" title="打开群组深度详情、安全开关、权限、邀请链接与审计日志" @click="inspectEntry = e">
+                    <Shield class="h-3 w-3 text-[var(--accent)]" />
+                    治理
+                  </button>
+                  <button class="btn btn-xs" title="编辑群业务标签与备注" @click="openMetaEditor(e)">
+                    <Pencil class="h-3 w-3" />
+                    标注
+                  </button>
+                </div>
               </td>
             </tr>
           </tbody>
@@ -3011,7 +3019,7 @@ function exportDirectoryCsv() {
       </div>
     </div>
 
-    <!-- 覆盖账号明细弹窗 -->
+    <!-- 群组深度治理与覆盖账号弹窗（5 分页签清晰分组，告别千行纵向长窗） -->
     <div
       v-if="liveInspectEntry"
       class="modal-backdrop"
@@ -3019,22 +3027,79 @@ function exportDirectoryCsv() {
       aria-modal="true"
       @click.self="inspectEntry = null"
     >
-      <div class="modal-panel max-h-[88vh] w-full max-w-xl space-y-3 overflow-y-auto p-6">
-        <div class="flex items-start justify-between gap-2">
-          <div>
-            <h3 class="text-[15px] font-semibold text-[var(--ink)]">
-              覆盖「{{ liveInspectEntry.title }}」的账号列表 ({{ liveInspectEntry.covered_accounts.length }})
-            </h3>
+      <div class="modal-panel flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden">
+        <div class="flex items-start justify-between gap-3 border-b border-[var(--line-subtle)] px-5 py-4">
+          <div class="min-w-0">
+            <div class="flex flex-wrap items-center gap-2">
+              <h3 class="truncate text-[15px] font-semibold text-[var(--ink)]">
+                {{ liveInspectEntry.title }}
+              </h3>
+              <span class="badge badge-blue tabular-nums !text-[10.5px]">
+                {{ liveInspectEntry.covered_accounts.length }} 个覆盖号
+              </span>
+              <span v-if="liveInspectEntry.is_forum" class="badge badge-blue !text-[10.5px]">话题群</span>
+              <span class="badge !text-[10.5px]" :class="liveInspectEntry.can_post_any ? 'badge-green' : 'badge-gray'">
+                {{ liveInspectEntry.can_post_any ? '可发言' : '只读' }}
+              </span>
+            </div>
             <p class="mt-0.5 text-xs text-[var(--muted)]">
-              多号同群时建议在批量群发开启「跨号同群防撞车」，或在批量退群移除冗余覆盖号。
+              ID {{ liveInspectEntry.group_id }}
+              <template v-if="liveInspectEntry.username"> · @{{ liveInspectEntry.username }}</template>
+              · 按上方分页签快速切换实时遥测、群管权限、邀请审批、官方数据与话题审计
             </p>
           </div>
-          <button class="btn btn-ghost btn-xs" @click="inspectEntry = null">
+          <button class="btn btn-ghost btn-xs shrink-0" @click="inspectEntry = null">
             <X class="h-4 w-4" />
           </button>
         </div>
+
+        <!-- 5 分页签导航 -->
+        <div class="flex items-center gap-1 overflow-x-auto border-b border-[var(--line-subtle)] bg-[var(--surface-alt)] px-5">
+          <button
+            type="button"
+            class="shrink-0 cursor-pointer border-b-2 px-3 py-2 text-xs font-medium transition"
+            :class="inspectTab === 'overview' ? 'border-[var(--accent)] text-[var(--accent)]' : 'border-transparent text-[var(--muted)] hover:text-[var(--ink)]'"
+            @click="inspectTab = 'overview'"
+          >
+            概览与防护
+          </button>
+          <button
+            type="button"
+            class="shrink-0 cursor-pointer border-b-2 px-3 py-2 text-xs font-medium transition"
+            :class="inspectTab === 'governance' ? 'border-[var(--accent)] text-[var(--accent)]' : 'border-transparent text-[var(--muted)] hover:text-[var(--ink)]'"
+            @click="inspectTab = 'governance'"
+          >
+            资料与成员群管
+          </button>
+          <button
+            type="button"
+            class="shrink-0 cursor-pointer border-b-2 px-3 py-2 text-xs font-medium transition"
+            :class="inspectTab === 'invites' ? 'border-[var(--accent)] text-[var(--accent)]' : 'border-transparent text-[var(--muted)] hover:text-[var(--ink)]'"
+            @click="inspectTab = 'invites'"
+          >
+            邀请链接与审批
+          </button>
+          <button
+            type="button"
+            class="shrink-0 cursor-pointer border-b-2 px-3 py-2 text-xs font-medium transition"
+            :class="inspectTab === 'analytics' ? 'border-[var(--accent)] text-[var(--accent)]' : 'border-transparent text-[var(--muted)] hover:text-[var(--ink)]'"
+            @click="inspectTab = 'analytics'"
+          >
+            数据与相似频道
+          </button>
+          <button
+            type="button"
+            class="shrink-0 cursor-pointer border-b-2 px-3 py-2 text-xs font-medium transition"
+            :class="inspectTab === 'topics_log' ? 'border-[var(--accent)] text-[var(--accent)]' : 'border-transparent text-[var(--muted)] hover:text-[var(--ink)]'"
+            @click="inspectTab = 'topics_log'"
+          >
+            话题与审计日志
+          </button>
+        </div>
+
+        <div class="flex-1 space-y-4 overflow-y-auto px-5 py-4">
         <!-- Telegram 服务端实时深度遥测（在线人数 / 慢速模式 / 待审入群 / 隐藏成员 / 付费发言 / 简介） -->
-        <div class="rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2.5 text-xs">
+        <div v-if="inspectTab === 'overview'" class="rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3.5 py-3 text-xs">
           <div class="flex items-center justify-between gap-2">
             <span class="font-semibold text-[var(--ink)]">Telegram 服务端实时详情</span>
             <button
@@ -3251,8 +3316,8 @@ function exportDirectoryCsv() {
 
         <!-- Telegram 官方频道 / 超级群周期数据分析 (stats.getBroadcastStats / stats.getMegagroupStats) -->
         <div
-          v-if="liveInspectEntry"
-          class="mb-3 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-3 text-xs"
+          v-if="inspectTab === 'analytics' && liveInspectEntry"
+          class="rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-3.5 text-xs"
         >
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -3363,8 +3428,8 @@ function exportDirectoryCsv() {
 
         <!-- Telegram 官方相似频道裂变拓源 (channels.getChannelRecommendations) -->
         <div
-          v-if="liveInspectEntry && liveInspectEntry.is_broadcast"
-          class="mb-3 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-3 text-xs"
+          v-if="inspectTab === 'analytics' && liveInspectEntry && liveInspectEntry.is_broadcast"
+          class="rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-3.5 text-xs"
         >
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -3417,7 +3482,12 @@ function exportDirectoryCsv() {
           </div>
         </div>
 
-        <div class="max-h-72 space-y-1.5 overflow-y-auto">
+        <div v-if="inspectTab === 'overview'" class="space-y-2">
+          <div class="flex items-center justify-between text-xs">
+            <span class="font-semibold text-[var(--ink)]">覆盖该群的矩阵账号 ({{ liveInspectEntry.covered_accounts.length }})</span>
+            <span class="text-[11px] text-[var(--muted)]">多号同群群发建议开启「跨号防撞车」</span>
+          </div>
+          <div class="max-h-72 space-y-1.5 overflow-y-auto">
           <div
             v-for="c in liveInspectEntry.covered_accounts"
             :key="c.account_id"
@@ -3446,9 +3516,10 @@ function exportDirectoryCsv() {
             </div>
           </div>
         </div>
+        </div>
 
         <!-- 原生修改 Telegram 群名 / 简介 / 慢速模式（需群主或管理权限） -->
-        <div class="space-y-2 border-t border-[var(--line-subtle)] pt-3">
+        <div v-if="inspectTab === 'governance'" class="space-y-2">
           <div class="flex items-center justify-between gap-2">
             <span class="text-xs font-semibold text-[var(--ink)]">修改 Telegram 群名称 / 简介 / 慢速模式</span>
             <button
@@ -3546,7 +3617,7 @@ function exportDirectoryCsv() {
 
         <!-- 全员发言权限应急切换（全群禁言 / 仅限纯文字 / 恢复自由发言） -->
         <div
-          v-if="!liveInspectEntry.is_broadcast"
+          v-if="inspectTab === 'governance' && !liveInspectEntry.is_broadcast"
           class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line-subtle)] pt-3"
         >
           <span class="text-xs font-semibold text-[var(--ink)]">群全员发言权限（防刷屏应急开关）</span>
@@ -3583,7 +3654,7 @@ function exportDirectoryCsv() {
 
         <!-- 超级群成员治理（封禁名单 / 禁言受限 / 管理员列表 + 一键解封） -->
         <div
-          v-if="liveInspectEntry.peer_kind === 'channel' || liveInspectEntry.group_id <= -1000000000000"
+          v-if="inspectTab === 'governance' && (liveInspectEntry.peer_kind === 'channel' || liveInspectEntry.group_id <= -1000000000000)"
           class="space-y-2 border-t border-[var(--line-subtle)] pt-3"
         >
           <div class="flex flex-wrap items-center justify-between gap-2">
@@ -3744,7 +3815,7 @@ function exportDirectoryCsv() {
         </div>
 
         <!-- 私有邀请链接生成、渠道归因统计与入群审批（需群主或管理权限） -->
-        <div class="space-y-2 border-t border-[var(--line-subtle)] pt-3">
+        <div v-if="inspectTab === 'invites'" class="space-y-2.5">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <span class="text-xs font-semibold text-[var(--ink)]">私有邀请链接与入群申请审批</span>
             <div class="flex flex-wrap items-center gap-1.5">
@@ -3973,8 +4044,8 @@ function exportDirectoryCsv() {
 
         <!-- 近 48 小时 Telegram 原生管理审计日志（Recent Actions，含被删消息原文与权责追溯） -->
         <div
-          v-if="liveInspectEntry.peer_kind === 'channel' || liveInspectEntry.group_id <= -1000000000000"
-          class="space-y-2 border-t border-[var(--line-subtle)] pt-3"
+          v-if="inspectTab === 'topics_log' && (liveInspectEntry.peer_kind === 'channel' || liveInspectEntry.group_id <= -1000000000000)"
+          class="space-y-2"
         >
           <div class="flex flex-wrap items-center justify-between gap-2">
             <span class="text-xs font-semibold text-[var(--ink)]">近 48h 管理审计日志（Recent Actions）</span>
@@ -4031,7 +4102,7 @@ function exportDirectoryCsv() {
 
         <!-- 话题超级群（Forum Topics）直达探索 -->
         <div
-          v-if="!liveInspectEntry.is_broadcast"
+          v-if="inspectTab === 'topics_log' && !liveInspectEntry.is_broadcast"
           class="space-y-2 border-t border-[var(--line-subtle)] pt-3"
         >
           <div class="flex items-center justify-between gap-2">
@@ -4124,6 +4195,7 @@ function exportDirectoryCsv() {
               {{ creatingTopic ? '创建中…' : '新建话题' }}
             </button>
           </div>
+        </div>
         </div>
       </div>
     </div>

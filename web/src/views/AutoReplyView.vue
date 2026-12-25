@@ -88,6 +88,9 @@ watch(activeTab, (tab) => {
 
 // 规则编辑器状态
 const editingId = ref<string | null>(null)
+const ruleEditorOpen = ref(false)
+const ruleAdvancedOpen = ref(false)
+const taskAdvancedOpen = ref(false)
 const ruleName = ref('')
 const rulePriority = ref(10)
 const ruleMatchMode = ref<'contains' | 'regex' | 'any'>('contains')
@@ -812,11 +815,21 @@ function resetRuleForm(force = false) {
   ruleAccountTags.value = []
   ruleKbCategories.value = []
   ruleEnabled.value = true
+  ruleEditorOpen.value = false
+  ruleAdvancedOpen.value = false
 }
 
 function loadRuleForEdit(r: AutoReplyRule) {
   if (isRuleMutationBusy.value || uploadingImg.value || uploadingMedia.value) return
   ruleFormGen += 1
+  ruleEditorOpen.value = true
+  ruleAdvancedOpen.value = Boolean(
+    r.scene !== 'all' ||
+      (r.account_tags && r.account_tags.length > 0) ||
+      r.auto_lead_tag ||
+      r.auto_lead_status ||
+      r.auto_assign_to,
+  )
   editingId.value = r.id
   ruleName.value = r.name
   rulePriority.value = r.priority
@@ -1274,26 +1287,47 @@ function crmStatusLabel(st?: string): string {
     <div class="grid grid-cols-1 gap-3.5 xl:grid-cols-12">
       <!-- 左 7 列：自动回复规则编辑与列表 -->
       <div class="space-y-3.5 xl:col-span-7">
-        <!-- 规则编辑表单 -->
+        <!-- 规则编辑表单（有存量规则时默认折叠，聚焦规则列表；点「+ 新建规则」或「编辑」即展开） -->
         <div class="card space-y-3.5 p-5">
-          <div class="flex items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex items-center gap-2">
               <Bot class="h-4.5 w-4.5 text-[var(--accent)]" />
-              <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">
-                {{ editingId ? '编辑自动回复规则' : '新建私聊自动回复规则' }}
-              </h3>
+              <div>
+                <h3 class="text-[14.5px] font-semibold text-[var(--ink)]">
+                  {{ editingId ? '编辑自动回复规则' : '自动回复规则编辑器' }}
+                </h3>
+                <p
+                  v-if="!ruleEditorOpen && !editingId && store.autoReplyRules.length > 0"
+                  class="text-[11.5px] text-[var(--muted)]"
+                >
+                  点击右侧按钮新建关键词、正则或 AI 兜底规则，或在下方列表点击任意规则进行修改
+                </p>
+              </div>
             </div>
-            <button
-              v-if="editingId"
-              type="button"
-              class="btn btn-xs"
-              :disabled="savingRule || uploadingImg || uploadingMedia"
-              @click="resetRuleForm()"
-            >
-              取消编辑
-            </button>
+            <div class="flex items-center gap-1.5">
+              <button
+                v-if="editingId"
+                type="button"
+                class="btn btn-xs"
+                :disabled="savingRule || uploadingImg || uploadingMedia"
+                @click="resetRuleForm()"
+              >
+                取消编辑
+              </button>
+              <button
+                v-else-if="store.autoReplyRules.length > 0"
+                type="button"
+                class="btn btn-xs"
+                :class="ruleEditorOpen ? '' : 'btn-primary'"
+                @click="ruleEditorOpen = !ruleEditorOpen"
+              >
+                <Plus v-if="!ruleEditorOpen" class="h-3 w-3" />
+                {{ ruleEditorOpen ? '收起表单' : '新建规则' }}
+              </button>
+            </div>
           </div>
 
+          <template v-if="ruleEditorOpen || editingId || store.autoReplyRules.length === 0">
           <div class="grid grid-cols-1 gap-3 sm:grid-cols-12">
             <div class="sm:col-span-5">
               <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">规则名称</label>
@@ -1316,8 +1350,36 @@ function crmStatusLabel(st?: string): string {
             </div>
           </div>
 
+          <!-- 可折叠高级策略（场景隔离 / 账号标签范围 / CRM 坐席联动） -->
+          <div class="rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/55">
+            <button
+              type="button"
+              class="flex w-full cursor-pointer flex-wrap items-center justify-between gap-2 px-3 py-2 text-left text-xs"
+              @click="ruleAdvancedOpen = !ruleAdvancedOpen"
+            >
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="font-medium text-[var(--ink)]">场景隔离、账号标签与 CRM 自动联动（选填）</span>
+                <span v-if="ruleScene !== 'all'" class="badge badge-blue !py-0 !text-[10px]">
+                  {{ ruleScene === 'dm' ? '仅私聊' : '仅群聊' }}
+                </span>
+                <span v-if="ruleAccountTags.length > 0" class="badge badge-blue !py-0 !text-[10px]">
+                  限 {{ ruleAccountTags.length }} 标签
+                </span>
+                <span v-if="ruleAutoLeadTag.trim()" class="badge badge-green !py-0 !text-[10px]">
+                  CRM:#{{ ruleAutoLeadTag.trim() }}
+                </span>
+                <span v-if="ruleAutoAssignTo" class="badge badge-amber !py-0 !text-[10px]">
+                  自动派单
+                </span>
+              </div>
+              <ChevronDown
+                class="h-3.5 w-3.5 shrink-0 text-[var(--muted)] transition-transform"
+                :class="ruleAdvancedOpen ? '' : '-rotate-90'"
+              />
+            </button>
+            <div v-if="ruleAdvancedOpen" class="space-y-3 border-t border-[var(--line-subtle)] bg-[var(--surface)] p-3">
           <!-- 多品牌/多语种隔离：生效场景 + 账号标签范围 -->
-          <div class="grid grid-cols-1 gap-3 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/55 p-3 sm:grid-cols-12">
+          <div class="grid grid-cols-1 gap-3 sm:grid-cols-12">
             <div class="sm:col-span-4">
               <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">生效场景</label>
               <AppSelect
@@ -1363,6 +1425,58 @@ function crmStatusLabel(st?: string): string {
               <p v-else class="text-[11px] text-[var(--muted)]">
                 暂无账号分组标签，可先在「账号管理」为不同业务线打标后在此限定生效范围。
               </p>
+            </div>
+          </div>
+          <!-- 命中后 CRM 与坐席自动联动 -->
+          <div class="border-t border-[var(--line-subtle)] pt-3 space-y-2">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="flex items-center gap-1.5 text-xs font-medium text-[var(--ink)]">
+                <UserCheck class="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                <span>命中后 CRM 与坐席自动联动</span>
+              </span>
+              <span class="text-[11px] text-[var(--muted)]">
+                回复成功后自动写入线索标签、推进阶段并派发给指定或负载最轻客服
+              </span>
+            </div>
+            <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              <div>
+                <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">
+                  自动 CRM 打标
+                </label>
+                <input
+                  v-model="ruleAutoLeadTag"
+                  maxlength="40"
+                  class="input text-xs"
+                  placeholder="例如：高意向 / 待报价"
+                />
+              </div>
+              <div>
+                <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">
+                  推进线索阶段（不降级已成交）
+                </label>
+                <AppSelect
+                  v-model="ruleAutoLeadStatus"
+                  :options="[
+                    { value: '', label: '保持不变' },
+                    { value: 'contacted', label: '推进为：已触达' },
+                    { value: 'replied', label: '推进为：已回复' },
+                    { value: 'converted', label: '推进为：已成交' },
+                  ]"
+                  size="sm"
+                />
+              </div>
+              <div>
+                <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">
+                  自动认领/指派坐席
+                </label>
+                <AppSelect
+                  v-model="ruleAutoAssignTo"
+                  :options="agentAssignOptions"
+                  size="sm"
+                />
+              </div>
+            </div>
+          </div>
             </div>
           </div>
 
@@ -1488,56 +1602,6 @@ function crmStatusLabel(st?: string): string {
             </div>
           </div>
 
-          <div class="rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/70 p-3 space-y-2.5">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <span class="flex items-center gap-1.5 text-xs font-medium text-[var(--ink)]">
-                <UserCheck class="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-                <span>命中后 CRM 与坐席自动联动（选填）</span>
-              </span>
-              <span class="text-[11px] text-[var(--muted)]">
-                高意向客户触发规则并回复成功后自动写入线索标签、推进阶段并派发给指定或负载最轻客服
-              </span>
-            </div>
-            <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-              <div>
-                <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">
-                  自动 CRM 打标
-                </label>
-                <input
-                  v-model="ruleAutoLeadTag"
-                  maxlength="40"
-                  class="input text-xs"
-                  placeholder="例如：高意向 / 待报价"
-                />
-              </div>
-              <div>
-                <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">
-                  推进线索阶段（不降级已成交）
-                </label>
-                <AppSelect
-                  v-model="ruleAutoLeadStatus"
-                  :options="[
-                    { value: '', label: '保持不变' },
-                    { value: 'contacted', label: '推进为：已触达' },
-                    { value: 'replied', label: '推进为：已回复' },
-                    { value: 'converted', label: '推进为：已成交' },
-                  ]"
-                  size="sm"
-                />
-              </div>
-              <div>
-                <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">
-                  自动认领/指派坐席
-                </label>
-                <AppSelect
-                  v-model="ruleAutoAssignTo"
-                  :options="agentAssignOptions"
-                  size="sm"
-                />
-              </div>
-            </div>
-          </div>
-
           <div class="flex flex-wrap items-center gap-3">
             <div v-if="ruleImagePath" class="flex items-center gap-2 rounded-[6px] bg-[var(--surface-alt)] px-2.5 py-1.5 text-xs">
               <img v-if="ruleImagePreview" :src="ruleImagePreview" alt="配图" class="h-8 w-8 rounded object-cover" />
@@ -1626,6 +1690,7 @@ function crmStatusLabel(st?: string): string {
               {{ savingRule ? '保存中…' : editingId ? '保存修改' : '添加规则' }}
             </button>
           </div>
+          </template>
         </div>
 
         <!-- 已有规则列表 -->
@@ -2161,6 +2226,31 @@ function crmStatusLabel(st?: string): string {
           </div>
         </div>
 
+        <!-- 可折叠：高级监听参数（群聊答疑 / 指定规则范围 / 轮询与延迟节奏） -->
+        <div class="rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/55">
+          <button
+            type="button"
+            class="flex w-full cursor-pointer flex-wrap items-center justify-between gap-2 px-3 py-2 text-left text-xs"
+            @click="taskAdvancedOpen = !taskAdvancedOpen"
+          >
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="font-medium text-[var(--ink)]">群聊答疑、规则范围与轮询节奏</span>
+              <span v-if="groupTargets.length > 0" class="badge badge-blue !py-0 !text-[10px]">
+                {{ groupTargets.length }} 个答疑群
+              </span>
+              <span v-if="selectedRuleIds.size > 0" class="badge badge-amber !py-0 !text-[10px]">
+                限定 {{ selectedRuleIds.size }} 条规则
+              </span>
+              <span class="text-[11px] tabular-nums text-[var(--muted)]">
+                每 {{ pollInterval }}s 轮询
+              </span>
+            </div>
+            <ChevronDown
+              class="h-3.5 w-3.5 shrink-0 text-[var(--muted)] transition-transform"
+              :class="taskAdvancedOpen ? '' : '-rotate-90'"
+            />
+          </button>
+          <div v-if="taskAdvancedOpen" class="space-y-3 border-t border-[var(--line-subtle)] bg-[var(--surface)] p-3">
         <!-- 附加群聊关键词 / AI 知识库自动答疑（选填） -->
         <div v-if="store.role !== 'support'" class="space-y-2 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-3">
           <div class="flex flex-wrap items-center justify-between gap-2">
@@ -2280,6 +2370,8 @@ function crmStatusLabel(st?: string): string {
               值守时段结束（支持跨午夜）
             </label>
             <input v-model="dutyEnd" type="time" class="input text-xs" title="例如 08:30" />
+          </div>
+        </div>
           </div>
         </div>
 

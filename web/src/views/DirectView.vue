@@ -4,6 +4,7 @@
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
+  ChevronDown,
   Clock,
   Copy,
   Database,
@@ -68,6 +69,8 @@ const senderPoolIds = ref<string[]>(
   Array.isArray(initDraft.senderPoolIds) ? initDraft.senderPoolIds : [],
 )
 const senderPoolSearch = ref('')
+const showSenderPool = ref(false)
+const showAltTextsPool = ref(false)
 const filteredSenderPoolAccounts = computed(() =>
   store.accounts.filter((a) => matchesAccountQuery(a, senderPoolSearch.value)),
 )
@@ -1268,21 +1271,40 @@ async function del(id: string) {
         </div>
       </div>
 
-      <!-- Multi-Sender Pool Selector -->
-      <div class="surface-muted space-y-2 p-3.5">
-        <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
-          <span class="font-semibold text-[var(--ink)]">
-            发送账号轮询池（留空默认与读取账号相同；勾选多个将轮流发送，单号受限自动切下一号）
-          </span>
-          <button
-            v-if="senderPoolIds.length > 0"
-            type="button"
-            class="text-xs text-[var(--accent)] hover:underline"
-            @click="senderPoolIds = []"
-          >
-            重置为同读取号
-          </button>
-        </div>
+      <!-- Multi-Sender Pool Selector（默认折叠为紧凑概览条，按需展开多号轮询池） -->
+      <div class="surface-muted rounded-[8px]">
+        <button
+          type="button"
+          class="flex w-full cursor-pointer flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-left text-xs"
+          @click="showSenderPool = !showSenderPool"
+        >
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="font-semibold text-[var(--ink)]">发送账号轮询池（选填）</span>
+            <span
+              class="badge !py-0 !text-[10.5px]"
+              :class="senderPoolIds.length > 0 ? 'badge-blue' : 'badge-gray'"
+            >
+              {{ senderPoolIds.length > 0 ? `已选 ${senderPoolIds.length} 号轮询` : '默认与读取号相同' }}
+            </span>
+          </div>
+          <div class="flex items-center gap-2">
+            <span
+              v-if="senderPoolIds.length > 0"
+              class="text-xs text-[var(--accent)] hover:underline"
+              @click.stop="senderPoolIds = []"
+            >
+              重置
+            </span>
+            <ChevronDown
+              class="h-3.5 w-3.5 text-[var(--muted)] transition-transform"
+              :class="showSenderPool || senderPoolIds.length > 0 ? '' : '-rotate-90'"
+            />
+          </div>
+        </button>
+        <div
+          v-if="showSenderPool || senderPoolIds.length > 0"
+          class="space-y-2 border-t border-[var(--line-subtle)] px-3.5 py-3"
+        >
         <AccountTagQuickSelect
           v-model:search="senderPoolSearch"
           show-search
@@ -1321,6 +1343,7 @@ async function del(id: string) {
             align="right"
             :menu-min-width="190"
           />
+        </div>
         </div>
       </div>
 
@@ -1778,29 +1801,40 @@ async function del(id: string) {
           <span>无来源复制转发（隐藏原频道转发标识）</span>
         </label>
       </div>
-      <!-- 多文案/多配文轮播候选池（文字、图片配文与附件配文共用，避免切换模式隐藏超长备选话术） -->
-      <div v-if="contentMode !== 'forward'">
-        <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
-          <label class="block text-[11.5px] font-medium text-[var(--muted)]">
-            多{{ contentMode === 'text' ? '文案' : '配文' }}轮播候选池（选填，用单独一行 <code class="mono">---</code> 分隔多套话术，按序号轮换防同质化；单条上限 {{ textUtf16Limit }} 字符单位）
-          </label>
+      <!-- 多文案/多配文轮播候选池（按需折叠，保持编辑区聚焦主文案） -->
+      <div v-if="contentMode !== 'forward'" class="rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/55">
+        <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+          <button
+            type="button"
+            class="flex cursor-pointer items-center gap-1.5 text-left text-xs font-medium text-[var(--ink-secondary)]"
+            @click="showAltTextsPool = !showAltTextsPool"
+          >
+            <ChevronDown
+              class="h-3.5 w-3.5 text-[var(--muted)] transition-transform"
+              :class="showAltTextsPool || altTextsRaw.trim() ? '' : '-rotate-90'"
+            />
+            <span>多{{ contentMode === 'text' ? '文案' : '配文' }}轮播候选池（选填，用 <code class="mono">---</code> 分隔）</span>
+            <span v-if="altTextsRaw.trim()" class="badge badge-blue !py-0 !text-[10px]">已填备选</span>
+          </button>
           <button
             type="button"
             class="btn btn-xs text-[var(--accent)]"
             :disabled="isComposerBusy || !text.trim()"
             title="根据主私信文案一键生成 3 套防重变体填入下方候选池"
-            @click="generateAiAltVariants"
+            @click="showAltTextsPool = true; generateAiAltVariants()"
           >
             <Sparkles class="h-3 w-3" :class="aiGeneratingVariants ? 'animate-spin' : ''" />
             {{ aiGeneratingVariants ? 'AI 扩写中…' : 'AI 生成防重变体' }}
           </button>
         </div>
-        <textarea
-          v-model="altTextsRaw"
-          rows="2"
-          class="textarea text-xs"
-          :placeholder="`备选${contentMode === 'text' ? '话术' : '配文'} 2（支持 Spintax 与 {{name}} / {{keyword}}）\n---\n备选${contentMode === 'text' ? '话术' : '配文'} 3`"
-        ></textarea>
+        <div v-if="showAltTextsPool || altTextsRaw.trim()" class="border-t border-[var(--line-subtle)] bg-[var(--surface)] p-3">
+          <textarea
+            v-model="altTextsRaw"
+            rows="2"
+            class="textarea text-xs"
+            :placeholder="`备选${contentMode === 'text' ? '话术' : '配文'} 2（支持 Spintax 与 {{name}} / {{keyword}}）\n---\n备选${contentMode === 'text' ? '话术' : '配文'} 3`"
+          ></textarea>
+        </div>
       </div>
       <div class="flex flex-wrap items-center gap-4 text-xs text-[var(--ink-secondary)]">
         <label class="flex cursor-pointer items-center gap-1.5">

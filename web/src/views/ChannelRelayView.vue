@@ -6,7 +6,7 @@
  * 顺序文本替换（如替换 @handle）、自动剥离外链水印、无痕复制转发、追加自有尾部文案以及 AI 自动洗稿。
  */
 import { computed, onMounted, ref, watch } from 'vue'
-import { AlertTriangle, Bookmark, Bot, CopyPlus, Download, FlaskConical, FolderOpen, Pencil, Play, Plus, Repeat, Save, Sparkles, Square, Trash2, Upload, X } from 'lucide-vue-next'
+import { AlertTriangle, Bookmark, Bot, ChevronDown, CopyPlus, Download, FlaskConical, FolderOpen, Pencil, Play, Plus, Repeat, Save, Sparkles, Square, Trash2, Upload, X } from 'lucide-vue-next'
 import {
   api,
   buildStandbyTagOptions,
@@ -43,6 +43,9 @@ const includeKeywordsText = ref('')
 const excludeKeywordsText = ref('广告\n赞助\n博彩')
 const replacementsText = ref('')
 const stripLinks = ref(false)
+const showBotPublishPanel = ref(false)
+const showFilterRulesPanel = ref(false)
+const showRewriteOptionsPanel = ref(false)
 const skipForwarded = ref(false)
 const skipMediaOnly = ref(false)
 const requireMedia = ref(false)
@@ -1154,17 +1157,30 @@ async function del(id: string) {
         </div>
       </div>
 
-      <!-- 托管 Bot 官方通道协同发布（MTProto 无痕读源 + Managed Bot 官方频道发帖带 CTA 按钮） -->
-      <div class="space-y-3 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/60 p-3.5 text-xs">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="flex items-center gap-2 font-semibold text-[var(--ink)]">
+      <!-- 托管 Bot 官方通道协同发布（按需折叠，启用时自动展示徽标与编辑区） -->
+      <div class="rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/60 text-xs">
+        <button
+          type="button"
+          class="flex w-full cursor-pointer flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-left"
+          @click="showBotPublishPanel = !showBotPublishPanel"
+        >
+          <div class="flex flex-wrap items-center gap-2">
             <Bot class="h-4 w-4 text-[var(--accent)]" />
-            <span>托管 Bot 官方通道协同发布（可选 · 支持贴底 CTA 内联按钮与防转发保护）</span>
+            <span class="font-semibold text-[var(--ink)]">托管 Bot 官方通道协同发布（选填）</span>
+            <span v-if="publishBotId" class="badge badge-blue !py-0 !text-[10.5px]">
+              已启用双引擎（CTA 按钮 / 防转发 / 自毁）
+            </span>
+            <span v-else class="text-[11px] text-[var(--muted)]">MTProto 无痕读源 + Bot 官方频道发帖</span>
           </div>
-          <span v-if="publishBotId" class="badge badge-blue !py-0 !text-[10.5px]">
-            已启用双引擎搬运（可留空个人号目标）
-          </span>
-        </div>
+          <ChevronDown
+            class="h-3.5 w-3.5 shrink-0 text-[var(--muted)] transition-transform"
+            :class="showBotPublishPanel || publishBotId ? '' : '-rotate-90'"
+          />
+        </button>
+        <div
+          v-if="showBotPublishPanel || publishBotId"
+          class="space-y-3 border-t border-[var(--line-subtle)] p-3.5"
+        >
         <div class="grid gap-3 md:grid-cols-12">
           <div class="md:col-span-5">
             <label class="mb-1 block text-[11.5px] font-medium text-[var(--ink-secondary)]">
@@ -1267,6 +1283,7 @@ async function del(id: string) {
               </div>
             </div>
           </div>
+        </div>
         </div>
       </div>
 
@@ -1444,8 +1461,28 @@ async function del(id: string) {
         </div>
       </div>
 
-      <!-- 关键词过滤 & 替换规则 -->
-      <div class="grid grid-cols-1 gap-3 md:grid-cols-3">
+      <!-- 关键词过滤 & 清洗替换规则（可折叠手风琴） -->
+      <div class="rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/55 text-xs">
+        <button
+          type="button"
+          class="flex w-full cursor-pointer flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-left"
+          @click="showFilterRulesPanel = !showFilterRulesPanel"
+        >
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="font-semibold text-[var(--ink)]">关键词过滤、广告屏蔽词与正则文本替换</span>
+            <span v-if="includeKeywordsText.trim()" class="badge badge-blue !py-0 !text-[10px]">含白名单</span>
+            <span v-if="excludeKeywordsText.trim()" class="badge badge-amber !py-0 !text-[10px]">已设屏蔽词</span>
+            <span v-if="replacementsText.trim()" class="badge badge-green !py-0 !text-[10px]">已设清洗替换</span>
+          </div>
+          <ChevronDown
+            class="h-3.5 w-3.5 shrink-0 text-[var(--muted)] transition-transform"
+            :class="showFilterRulesPanel ? '' : '-rotate-90'"
+          />
+        </button>
+        <div
+          v-if="showFilterRulesPanel"
+          class="grid grid-cols-1 gap-3 border-t border-[var(--line-subtle)] bg-[var(--surface)] p-3.5 md:grid-cols-3"
+        >
         <div class="flex flex-col">
           <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
             关键词白名单（留空全搬，每行一个）
@@ -1469,10 +1506,34 @@ async function del(id: string) {
             placeholder="@old_channel => @my_brand&#10;regex:来源[:：]\s*\S+ => "
           ></textarea>
         </div>
+        </div>
       </div>
 
-      <!-- 洗稿与发布选项 -->
-      <div class="surface-muted space-y-3 rounded-[8px] p-3.5 text-xs">
+      <!-- 洗稿与发布选项（可折叠高级策略区，折叠态显示已启用开关徽标） -->
+      <div class="surface-muted rounded-[8px] text-xs">
+        <button
+          type="button"
+          class="flex w-full cursor-pointer flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-left"
+          @click="showRewriteOptionsPanel = !showRewriteOptionsPanel"
+        >
+          <div class="flex flex-wrap items-center gap-1.5">
+            <Sparkles class="h-3.5 w-3.5 text-[var(--accent)]" />
+            <span class="font-semibold text-[var(--ink)]">洗稿、过滤、品牌前后缀与热备策略</span>
+            <span v-if="dropAuthor" class="badge badge-blue !py-0 !text-[10px]">无痕转发</span>
+            <span v-if="stripLinks" class="badge badge-amber !py-0 !text-[10px]">去外链</span>
+            <span v-if="aiRewrite" class="badge badge-green !py-0 !text-[10px]">AI 洗稿</span>
+            <span v-if="dedupWindowMins > 0" class="badge badge-gray !py-0 !text-[10px]">跨源去重</span>
+            <span v-if="standbyTag" class="badge badge-blue !py-0 !text-[10px]">热备 #{{ standbyTag }}</span>
+          </div>
+          <ChevronDown
+            class="h-3.5 w-3.5 shrink-0 text-[var(--muted)] transition-transform"
+            :class="showRewriteOptionsPanel ? '' : '-rotate-90'"
+          />
+        </button>
+        <div
+          v-if="showRewriteOptionsPanel"
+          class="space-y-3 border-t border-[var(--line-subtle)] p-3.5"
+        >
         <div class="flex flex-wrap items-center gap-x-5 gap-y-2">
           <label class="flex cursor-pointer items-center gap-1.5 font-medium text-[var(--ink)]">
             <input v-model="dropAuthor" type="checkbox" />
@@ -1587,6 +1648,7 @@ async function del(id: string) {
               surface="card"
             />
           </div>
+        </div>
         </div>
       </div>
 

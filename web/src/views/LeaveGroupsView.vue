@@ -3,7 +3,7 @@
  * 批量退群视图：按自定义随机间隔跨账号批量退出已加群组/频道，后端自动跳过群主保护。
  */
 import { computed, ref, watch } from 'vue'
-import { FolderOpen, LogOut, RotateCcw, Sparkles, X } from 'lucide-vue-next'
+import { ChevronDown, FolderOpen, LogOut, RotateCcw, Sparkles, X } from 'lucide-vue-next'
 import {
   api,
   canResumeTask,
@@ -22,6 +22,7 @@ const interval = ref(5)
 const intervalMax = ref<number | string>('')
 const starting = ref(false)
 const smartLoading = ref(false)
+const showSmartFillMenu = ref(false)
 
 /** 智能一键从群组资产库载入需清理目标（禁言/只读群、小群 <50 人、或低群发成功率死群），自动跳过群主保护。 */
 async function smartFillLeaveTargets(mode: 'readonly' | 'small' | 'low_health') {
@@ -220,40 +221,51 @@ async function del(id: string) {
             跨账号选择已加入的群组或频道按间隔依次退出；当前账号为群主时自动跳过保护。
           </p>
         </div>
-        <div class="flex flex-wrap items-center gap-1.5">
-          <button
-            type="button"
-            class="btn btn-xs"
-            :disabled="starting || smartLoading"
-            title="从全号已加群缓存中一键载入所有非群主且无法发言的只读/禁言群"
-            @click="smartFillLeaveTargets('readonly')"
-          >
-            <Sparkles class="h-3 w-3 text-amber-500" />
-            载入只读/禁言群
-          </button>
-          <button
-            type="button"
-            class="btn btn-xs"
-            :disabled="starting || smartLoading"
-            title="一键载入成员数少于 50 人的非群主小群"
-            @click="smartFillLeaveTargets('small')"
-          >
-            载入小群 (&lt;50人)
-          </button>
-          <button
-            type="button"
-            class="btn btn-xs"
-            :disabled="starting || smartLoading"
-            title="一键载入历史群发成功率低于 50% 的非群主低质量群"
-            @click="smartFillLeaveTargets('low_health')"
-          >
-            载入低成功率群
-          </button>
+        <div class="flex flex-wrap items-center gap-2">
+          <div class="relative">
+            <button
+              type="button"
+              class="btn btn-sm"
+              :disabled="starting || smartLoading"
+              @click.stop="showSmartFillMenu = !showSmartFillMenu"
+            >
+              <Sparkles class="h-3.5 w-3.5 text-amber-500" />
+              <span>{{ smartLoading ? '载入中…' : '智能筛选载入' }}</span>
+              <ChevronDown class="h-3.5 w-3.5 opacity-65" />
+            </button>
+            <div v-if="showSmartFillMenu" class="fixed inset-0 z-20" @click="showSmartFillMenu = false"></div>
+            <div
+              v-if="showSmartFillMenu"
+              class="absolute right-0 z-30 mt-1.5 w-52 overflow-hidden rounded-[9px] border border-[var(--line)] bg-[var(--surface)] p-1 text-xs shadow-lg"
+            >
+              <button
+                type="button"
+                class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                @click="showSmartFillMenu = false; smartFillLeaveTargets('readonly')"
+              >
+                <span>载入只读 / 禁言群</span>
+              </button>
+              <button
+                type="button"
+                class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                @click="showSmartFillMenu = false; smartFillLeaveTargets('small')"
+              >
+                <span>载入小群（&lt;50 人）</span>
+              </button>
+              <button
+                type="button"
+                class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                @click="showSmartFillMenu = false; smartFillLeaveTargets('low_health')"
+              >
+                <span>载入低群发成功率群（&lt;50%）</span>
+              </button>
+            </div>
+          </div>
           <button class="btn btn-primary btn-sm" :disabled="starting" @click="pickerOpen = true">
             <FolderOpen class="h-3.5 w-3.5" />
             选择退群目标（<span class="tabular-nums">{{ targets.length }}</span>）
           </button>
-          <button v-if="targets.length > 0" class="btn btn-sm" :disabled="starting" @click="targets = []">清空已选</button>
+          <button v-if="targets.length > 0" class="btn btn-sm" :disabled="starting" @click="targets = []">清空</button>
         </div>
       </div>
 
