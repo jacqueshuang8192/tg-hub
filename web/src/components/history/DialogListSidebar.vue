@@ -73,6 +73,7 @@ const emit = defineEmits<{
   (e: 'dialog-resolved', dialog: DialogSummary): void
   (e: 'notes-updated', notes: DialogNoteRecord[]): void
   (e: 'dialogs-marked-read', dialogIds: number[]): void
+  (e: 'inbox-item-marked-read', payload: { accountId: string; dialogId: number }): void
 }>()
 
 const dialogFilter = ref<DialogFilter>('all')
@@ -83,6 +84,8 @@ const newChatUsername = ref('')
 const resolvingChat = ref(false)
 const openingSavedMessages = ref(false)
 const markingAllRead = ref(false)
+const markingAllInboxRead = ref(false)
+const markingOneKeys = ref<Set<string>>(new Set())
 
 const savedDialogInList = computed(() => props.dialogs.find((d) => d.is_self) || null)
 const isActiveSavedMessages = computed(() =>
@@ -646,6 +649,108 @@ function toggleSelectAllVisibleInbox() {
   inboxSelectedKeys.value = next
 }
 
+const filteredUnreadInboxItems = computed(() =>
+  filteredInbox.value.filter((it) => it.unread_count > 0),
+)
+
+function syncInboxItemUnread(accountId: string, dialogId: number, nextUnread: number) {
+  const safeNext = Math.max(0, Math.floor(Number(nextUnread) || 0))
+  let delta = 0
+  for (const it of inboxItems.value) {
+    if (it.account_id === accountId && it.dialog_id === dialogId) {
+      delta += safeNext - (it.unread_count || 0)
+      it.unread_count = safeNext
+    }
+  }
+  if (delta !== 0) {
+    inboxTotalUnread.value = Math.max(0, inboxTotalUnread.value + delta)
+    syncDocumentTitleUnread(inboxTotalUnread.value)
+  }
+}
+
+async function markSingleInboxItemRead(item: UnifiedInboxItem, e: MouseEvent) {
+  e.stopPropagation()
+  if (item.unread_count <= 0) return
+  const key = inboxItemKey(item)
+  if (markingOneKeys.value.has(key)) return
+  const nextBusy = new Set(markingOneKeys.value)
+  nextBusy.add(key)
+  markingOneKeys.value = nextBusy
+  try {
+    await api.markDialogRead(item.account_id, item.dialog_id, item.access_hash)
+    syncInboxItemUnread(item.account_id, item.dialog_id, 0)
+    emit('inbox-item-marked-read', { accountId: item.account_id, dialogId: item.dialog_id })
+    toast(`已将「${item.title}」标为已读`, 'success')
+  } catch (err: any) {
+    toast(err?.message || '标记已读失败', 'error')
+  } finally {
+    const done = new Set(markingOneKeys.value)
+    done.delete(key)
+    markingOneKeys.value = done
+  }
+}
+
+async function markSingleDialogRead(d: DialogSummary, e: MouseEvent) {
+  e.stopPropagation()
+  if (!props.selectedAccountId || d.unread_count <= 0) return
+  const reqAcc = props.selectedAccountId
+  const key = `${reqAcc}:${d.dialog_id}`
+  if (markingOneKeys.value.has(key)) return
+  const nextBusy = new Set(markingOneKeys.value)
+  nextBusy.add(key)
+  markingOneKeys.value = nextBusy
+  try {
+    await api.markDialogRead(reqAcc, d.dialog_id, d.access_hash)
+    syncInboxItemUnread(reqAcc, d.dialog_id, 0)
+    emit('dialogs-marked-read', [d.dialog_id])
+    toast(`已将「${d.title}」标为已读`, 'success')
+  } catch (err: any) {
+    toast(err?.message || '标记已读失败', 'error')
+  } finally {
+    const done = new Set(markingOneKeys.value)
+    done.delete(key)
+    markingOneKeys.value = done
+  }
+}
+
+async function markAllVisibleInboxRead() {
+  if (markingAllInboxRead.value || inboxBatchBusy.value) return
+  const unreadTargets = filteredUnreadInboxItems.value.slice(0, 50)
+  if (unreadTargets.length === 0) return toast('当前列表没有未读对话', 'info')
+  const totalUnreadRows = filteredUnreadInboxItems.value.length
+  const ok = await askConfirm({
+    title: '一键将聚合收件箱未读标为已读',
+    message: `即将把当前列表中 ${unreadTargets.length} 条未读对话${totalUnreadRows > 50 ? `（共 ${totalUnreadRows} 条，单批最多处理 50 条）` : ''}在 Telegram 服务端标记为已读。确认继续？`,
+    confirmText: `确认标已读 (${unreadTargets.length})`,
+  })
+  if (!ok) return
+  markingAllInboxRead.value = true
+  try {
+    const res = await api.batchInboxAction({
+      action: 'mark_read',
+      items: unreadTargets.map((it) => ({
+        account_id: it.account_id,
+        dialog_id: it.dialog_id,
+        access_hash: it.access_hash,
+      })),
+    })
+    if (res.succeeded_items?.length) {
+      for (const done of res.succeeded_items) {
+        syncInboxItemUnread(done.account_id, done.dialog_id, 0)
+        emit('inbox-item-marked-read', { accountId: done.account_id, dialogId: done.dialog_id })
+      }
+    }
+    toast(
+      `已标记 ${res.succeeded} 条对话为已读${res.failed > 0 ? `（失败 ${res.failed} 条）` : ''}`,
+      res.failed > 0 ? 'info' : 'success',
+    )
+  } catch (err: any) {
+    toast(err?.message || '批量标记已读失败', 'error')
+  } finally {
+    markingAllInboxRead.value = false
+  }
+}
+
 async function runInboxBatchAction(action: 'mark_read' | 'claim' | 'resolve') {
   if (inboxBatchBusy.value) return
   const targets = visibleSelectedInboxItems.value.slice(0, 50)
@@ -664,17 +769,9 @@ async function runInboxBatchAction(action: 'mark_read' | 'claim' | 'resolve') {
       emit('notes-updated', res.updated_notes)
     }
     if (action === 'mark_read' && res.succeeded_items?.length) {
-      const doneSet = new Set(res.succeeded_items.map((x) => `${x.account_id}:${x.dialog_id}`))
-      let clearedUnread = 0
-      for (const it of inboxItems.value) {
-        if (doneSet.has(inboxItemKey(it)) && it.unread_count > 0) {
-          clearedUnread += it.unread_count
-          it.unread_count = 0
-        }
-      }
-      if (clearedUnread > 0) {
-        inboxTotalUnread.value = Math.max(0, inboxTotalUnread.value - clearedUnread)
-        syncDocumentTitleUnread(inboxTotalUnread.value)
+      for (const done of res.succeeded_items) {
+        syncInboxItemUnread(done.account_id, done.dialog_id, 0)
+        emit('inbox-item-marked-read', { accountId: done.account_id, dialogId: done.dialog_id })
       }
     }
     const actionLabel =
@@ -1033,7 +1130,7 @@ function stepDialog(delta: -1 | 1): boolean {
   return true
 }
 
-defineExpose({ stepDialog })
+defineExpose({ stepDialog, syncInboxItemUnread })
 </script>
 
 <template>
@@ -1465,6 +1562,17 @@ defineExpose({ stepDialog })
               换班交接
             </button>
             <button
+              v-if="filteredUnreadInboxItems.length > 0"
+              type="button"
+              class="btn btn-xs"
+              :disabled="markingAllInboxRead || inboxBatchBusy"
+              :title="`一键将当前列表中最多 50 条未读对话在 Telegram 服务端标为已读（当前共 ${filteredUnreadInboxItems.length} 条未读）`"
+              @click="markAllVisibleInboxRead"
+            >
+              <CheckCheck class="h-3 w-3 text-[var(--accent)]" :class="{ 'animate-pulse': markingAllInboxRead }" />
+              {{ markingAllInboxRead ? '处理中…' : `全标已读 (${Math.min(filteredUnreadInboxItems.length, 50)})` }}
+            </button>
+            <button
               type="button"
               class="btn btn-xs"
               :class="inboxBatchMode ? '!bg-[var(--accent)] !text-[var(--accent-ink)]' : ''"
@@ -1662,12 +1770,24 @@ defineExpose({ stepDialog })
                     : shortFollowUpLabel(noteForDialog(selectedAccountId, d.dialog_id)?.follow_up_at)
                 }}
               </span>
-              <span
-                v-if="d.unread_count > 0"
-                class="tabular-nums shrink-0 rounded-[4px] bg-[var(--accent)] px-1.5 py-0.5 text-[10.5px] font-semibold leading-none text-[var(--accent-ink)]"
-              >
-                {{ d.unread_count > 999 ? '999+' : d.unread_count }}
-              </span>
+              <div v-if="d.unread_count > 0" class="flex shrink-0 items-center gap-1">
+                <span
+                  class="tabular-nums rounded-[4px] bg-[var(--accent)] px-1.5 py-0.5 text-[10.5px] font-semibold leading-none text-[var(--accent-ink)]"
+                >
+                  {{ d.unread_count > 999 ? '999+' : d.unread_count }}
+                </span>
+                <span
+                  role="button"
+                  tabindex="0"
+                  class="inline-flex h-5 items-center justify-center rounded-[4px] border border-[var(--line-subtle)] bg-[var(--surface)] px-1 text-[10px] text-[var(--muted)] transition hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                  :class="markingOneKeys.has(`${selectedAccountId}:${d.dialog_id}`) ? 'pointer-events-none opacity-50' : ''"
+                  title="手动标记此对话为已读（不打开消息窗口）"
+                  @click.stop="markSingleDialogRead(d, $event)"
+                  @keydown.enter.stop.prevent="markSingleDialogRead(d, $event as any)"
+                >
+                  <CheckCheck class="h-3 w-3" :class="{ 'animate-pulse': markingOneKeys.has(`${selectedAccountId}:${d.dialog_id}`) }" />
+                </span>
+              </div>
             </div>
           </div>
         </button>
@@ -1781,12 +1901,25 @@ defineExpose({ stepDialog })
                     : shortFollowUpLabel(noteForDialog(item.account_id, item.dialog_id)?.follow_up_at)
                 }}
               </span>
-              <span
-                v-if="item.unread_count > 0"
-                class="tabular-nums ml-auto shrink-0 rounded-[4px] bg-[var(--accent)] px-1.5 py-0.5 text-[10px] font-semibold leading-none text-[var(--accent-ink)]"
-              >
-                {{ item.unread_count }}
-              </span>
+              <div v-if="item.unread_count > 0" class="ml-auto flex shrink-0 items-center gap-1">
+                <span
+                  class="tabular-nums rounded-[4px] bg-[var(--accent)] px-1.5 py-0.5 text-[10px] font-semibold leading-none text-[var(--accent-ink)]"
+                >
+                  {{ item.unread_count }}
+                </span>
+                <span
+                  role="button"
+                  tabindex="0"
+                  class="inline-flex items-center gap-0.5 rounded-[4px] border border-[var(--line-subtle)] bg-[var(--surface)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-[var(--ink-secondary)] transition hover:border-[var(--accent)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)]"
+                  :class="markingOneKeys.has(inboxItemKey(item)) ? 'pointer-events-none opacity-50' : ''"
+                  title="手动将此未读对话标记为已读"
+                  @click.stop="markSingleInboxItemRead(item, $event)"
+                  @keydown.enter.stop.prevent="markSingleInboxItemRead(item, $event as any)"
+                >
+                  <CheckCheck class="h-2.5 w-2.5" :class="{ 'animate-pulse': markingOneKeys.has(inboxItemKey(item)) }" />
+                  <span>{{ markingOneKeys.has(inboxItemKey(item)) ? '…' : '已读' }}</span>
+                </span>
+              </div>
             </div>
 
             <div class="mt-1 truncate text-[12px] opacity-80">

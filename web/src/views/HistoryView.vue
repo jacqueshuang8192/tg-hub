@@ -10,6 +10,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   ArrowDown,
   Bookmark,
+  CheckCheck,
   CheckSquare,
   ChevronDown,
   ChevronUp,
@@ -89,7 +90,10 @@ const sidebarMode = ref<'single' | 'inbox'>(initialOpenInbox ? 'inbox' : 'single
 const inboxTriggerSeq = ref(0)
 let loadedDialogsAccountId = ''
 
-const sidebarRef = ref<{ stepDialog: (delta: -1 | 1) => boolean } | null>(null)
+const sidebarRef = ref<{
+  stepDialog: (delta: -1 | 1) => boolean
+  syncInboxItemUnread?: (accountId: string, dialogId: number, unreadCount: number) => void
+} | null>(null)
 const deletingMsgId = ref<number | null>(null)
 const downloadingMsgId = ref<number | null>(null)
 const selectedAccountId = ref('')
@@ -534,6 +538,11 @@ async function runDialogNativeAction(
         inList.unread_count = Math.max(1, inList.unread_count || 0)
       } else if (action === 'mark_read') inList.unread_count = 0
     }
+    if (action === 'mark_read') {
+      sidebarRef.value?.syncInboxItemUnread?.(reqAcc, dlg.dialog_id, 0)
+    } else if (action === 'mark_unread') {
+      sidebarRef.value?.syncInboxItemUnread?.(reqAcc, dlg.dialog_id, Math.max(1, dlg.unread_count || 1))
+    }
     toast(`已执行：${res.label}`, 'success')
   } catch (e: any) {
     toast(e?.message || '执行对话操作失败', 'error')
@@ -823,6 +832,16 @@ function onDialogsMarkedRead(dialogIds: number[]) {
   }
   if (activeDialog.value && idSet.has(activeDialog.value.dialog_id)) {
     activeDialog.value.unread_count = 0
+  }
+}
+
+function onInboxItemMarkedRead(payload: { accountId: string; dialogId: number }) {
+  if (selectedAccountId.value === payload.accountId) {
+    const inList = dialogs.value.find((d) => d.dialog_id === payload.dialogId)
+    if (inList) inList.unread_count = 0
+    if (activeDialog.value && activeDialog.value.dialog_id === payload.dialogId) {
+      activeDialog.value.unread_count = 0
+    }
   }
 }
 
@@ -1956,6 +1975,7 @@ async function openInboxItem(item: UnifiedInboxItem) {
   }
   const loaded = await openDialog(summary)
   if (loaded) {
+    sidebarRef.value?.syncInboxItemUnread?.(item.account_id, item.dialog_id, 0)
     item.unread_count = 0
   }
 }
@@ -2217,6 +2237,7 @@ onBeforeUnmount(() => {
       @dialog-resolved="onDialogResolved"
       @notes-updated="onNotesUpdated"
       @dialogs-marked-read="onDialogsMarkedRead"
+      @inbox-item-marked-read="onInboxItemMarkedRead"
     />
 
     <!-- Right Column: Recessed Chat Window + Inline Images + Collapsible Search + Composer -->
@@ -2310,6 +2331,17 @@ onBeforeUnmount(() => {
 
           <!-- 精简会话操作栏：保留 5 个高频操作，其余工具统一收纳至「更多 ▾」菜单 -->
           <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+            <button
+              v-if="activeDialog.unread_count > 0"
+              type="button"
+              class="btn btn-xs !border-[var(--accent-ring)] !bg-[var(--accent-soft)] !text-[var(--accent)]"
+              :disabled="dialogActionBusy"
+              title="手动在 Telegram 服务端将当前对话标记为已读"
+              @click="runDialogNativeAction('mark_read')"
+            >
+              <CheckCheck class="h-3 w-3" />
+              标为已读
+            </button>
             <button
               class="btn btn-xs"
               :class="
@@ -2492,9 +2524,9 @@ onBeforeUnmount(() => {
                 <button
                   type="button"
                   class="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
-                  @click="runDialogNativeAction('mark_unread')"
+                  @click="runDialogNativeAction(activeDialog.unread_count > 0 ? 'mark_read' : 'mark_unread')"
                 >
-                  <span>标记为未读</span>
+                  <span>{{ activeDialog.unread_count > 0 ? '标记为已读' : '标记为未读' }}</span>
                 </button>
                 <button
                   type="button"

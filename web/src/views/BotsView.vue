@@ -840,10 +840,10 @@ function jumpFromMatrixSubHit(hit: MatrixBotSubscriberHit, mode: 'send' | 'subsc
   if (mode === 'send') {
     activeSubTab.value = 'send'
     sendMode.value = 'single'
-    sendChatId.value = String(hit.chat_id)
+    sendChatTarget.value = String(hit.chat_id)
   } else {
     activeSubTab.value = 'subscribers'
-    subSearch.value = String(hit.chat_id)
+    subscriberSearch.value = String(hit.chat_id)
     void loadSubscribers(hit.bot_id)
   }
 }
@@ -5241,18 +5241,18 @@ async function copyText(val: string, label = '内容') {
                     <label class="mb-1 block font-medium text-[var(--ink-secondary)]">运营备注</label>
                     <input v-model="metaRemark" maxlength="120" class="input text-xs" placeholder="记录用途、所属业务线等" />
                   </div>
-                  <div>
+                  <form @submit.prevent="saveBotMeta">
                     <label class="mb-1 block font-medium text-[var(--ink-secondary)]">
                       轮换新 Bot Token（@BotFather /revoke 后填写）
                     </label>
                     <input
                       v-model="rotateToken"
                       type="password"
-                      autocomplete="off"
+                      autocomplete="new-password"
                       class="input mono text-xs"
                       placeholder="留空保持不变（密钥严格脱敏保存）"
                     />
-                  </div>
+                  </form>
                 </div>
                 <div class="border-t border-[var(--line-subtle)] pt-2 text-[11px] text-[var(--muted)]">
                   创建时间：{{ selectedBot.created_at }}
@@ -9950,10 +9950,10 @@ async function copyText(val: string, label = '内容') {
                 全选 / 取消全选
               </button>
             </div>
-            <div v-if="allTags.length > 0" class="flex flex-wrap items-center gap-1.5 text-[11px]">
+            <div v-if="allBotTags.length > 0" class="flex flex-wrap items-center gap-1.5 text-[11px]">
               <span class="text-[var(--muted)]">按分组标签快选：</span>
               <button
-                v-for="t in allTags"
+                v-for="t in allBotTags"
                 :key="t"
                 type="button"
                 class="rounded-full border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-2 py-0.5 text-[10.5px] text-[var(--ink-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"

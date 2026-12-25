@@ -1308,13 +1308,28 @@ pub async fn vote_in_poll(
     Ok(None)
 }
 
+/// 合并 Telegram `unread_count` 与手动标未读标志 `unread_mark` 为前端一致的有效未读数。
+pub(crate) fn compute_effective_dialog_unread(unread_count: i32, unread_mark: bool) -> i32 {
+    if unread_count > 0 {
+        unread_count
+    } else if unread_mark {
+        1
+    } else {
+        0
+    }
+}
+
 fn dialog_to_summary(dialog: &Dialog) -> Option<DialogSummary> {
     let peer_ref = dialog.peer_ref();
     let dialog_id = peer_ref.id.bot_api_dialog_id()?;
     let now_ts = chrono::Utc::now().timestamp();
 
     let (unread_count, pinned, archived) = match &dialog.raw {
-        tl::enums::Dialog::Dialog(d) => (d.unread_count, d.pinned, d.folder_id == Some(1)),
+        tl::enums::Dialog::Dialog(d) => (
+            compute_effective_dialog_unread(d.unread_count, d.unread_mark),
+            d.pinned,
+            d.folder_id == Some(1),
+        ),
         _ => (0, false, false),
     };
 
@@ -1901,11 +1916,21 @@ pub async fn send_dialog_media(
 }
 
 /// Mark a dialog's messages as read on Telegram.
+/// 将目标对话在 Telegram 服务端彻底标记为已读：同时推进 `readHistory` 已读水位并清除手动 `unread_mark` 蓝点。
 pub async fn mark_dialog_read(client: &Client, peer_ref: PeerRef) -> AppResult<()> {
     tokio::time::timeout(Duration::from_secs(15), client.mark_as_read(peer_ref))
         .await
         .map_err(|_| AppError::bad_request("标记已读超时"))?
         .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
+    // 兼容曾通过 Telegram 手动「标记为未读」(unread_mark=true) 的对话，顺带清除未读标记
+    let clear_mark = tl::functions::messages::MarkDialogUnread {
+        unread: false,
+        parent_peer: None,
+        peer: tl::enums::InputDialogPeer::Peer(tl::types::InputDialogPeer {
+            peer: peer_ref.into(),
+        }),
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(5), client.invoke(&clear_mark)).await;
     Ok(())
 }
 
@@ -2608,10 +2633,13 @@ pub async fn perform_dialog_action(
                 "取消置顶此对话"
             })
         }
-        "mark_unread" | "mark_read" => {
-            let unread = action == "mark_unread";
+        "mark_read" => {
+            mark_dialog_read(client, peer_ref).await?;
+            Ok("标记对话为已读")
+        }
+        "mark_unread" => {
             let req = tl::functions::messages::MarkDialogUnread {
-                unread,
+                unread: true,
                 parent_peer: None,
                 peer: tl::enums::InputDialogPeer::Peer(tl::types::InputDialogPeer {
                     peer: peer_ref.into(),
@@ -2619,13 +2647,9 @@ pub async fn perform_dialog_action(
             };
             tokio::time::timeout(Duration::from_secs(15), client.invoke(&req))
                 .await
-                .map_err(|_| AppError::bad_request("切换未读标记超时，请稍后重试"))?
+                .map_err(|_| AppError::bad_request("标记对话未读超时，请稍后重试"))?
                 .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
-            Ok(if unread {
-                "标记对话为未读"
-            } else {
-                "清除对话未读标记"
-            })
+            Ok("标记对话为未读")
         }
         "clear_mentions_reactions" => {
             let input_peer: tl::enums::InputPeer = peer_ref.into();

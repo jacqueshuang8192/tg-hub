@@ -55336,6 +55336,21 @@ fn test_round371_bot_media_caption_edit_fallback_and_album_spoiler_wave98() {
     assert!(!String::from_utf8_lossy(&body_plain).contains("has_spoiler"));
 }
 
+#[test]
+fn test_round372_dialog_effective_unread_mark_read() {
+    use crate::telegram::history_ops::{compute_effective_dialog_unread, is_valid_dialog_action};
+
+    assert_eq!(compute_effective_dialog_unread(0, false), 0);
+    assert_eq!(compute_effective_dialog_unread(0, true), 1);
+    assert_eq!(compute_effective_dialog_unread(5, false), 5);
+    assert_eq!(compute_effective_dialog_unread(5, true), 5);
+    assert_eq!(compute_effective_dialog_unread(-1, true), 1);
+    assert_eq!(compute_effective_dialog_unread(-1, false), 0);
+
+    assert!(is_valid_dialog_action("mark_read"));
+    assert!(is_valid_dialog_action("mark_unread"));
+}
+
 
 
 
