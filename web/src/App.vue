@@ -34,6 +34,7 @@ import {
   ShieldAlert,
   Square,
   Sun,
+  UserCheck,
   UserCog,
   UserMinus,
   UserPlus,
@@ -62,6 +63,7 @@ import DashboardView from './views/DashboardView.vue'
 
 // 除首页外的所有业务视图按需懒加载，缩短首屏解析与渲染耗时
 const AccountsView = defineAsyncComponent(() => import('./views/AccountsView.vue'))
+const AccountRolesView = defineAsyncComponent(() => import('./views/AccountRolesView.vue'))
 const AutoReplyView = defineAsyncComponent(() => import('./views/AutoReplyView.vue'))
 const BotsView = defineAsyncComponent(() => import('./views/BotsView.vue'))
 const BroadcastView = defineAsyncComponent(() => import('./views/BroadcastView.vue'))
@@ -129,6 +131,13 @@ const allNavGroups: NavGroup[] = [
         label: '账号管理',
         subtitle: '协议号 / tdata / 扫码登录、标签分组、代理池与批量安全加固',
         icon: Users,
+        roles: ['admin', 'operator'],
+      },
+      {
+        key: 'roles',
+        label: '账号角色',
+        subtitle: '按职责分配拉群专员、气氛活跃员与每日信息收集员，支持 AI 日报与每日定时执行',
+        icon: UserCheck,
         roles: ['admin', 'operator'],
       },
       {
@@ -323,6 +332,9 @@ const canStopAll = computed(
   () => store.role === 'admin' || store.role === 'operator',
 )
 const dueFollowUpsCount = computed(() => store.dashboard?.due_follow_ups || 0)
+const pendingRoleDraftsCount = computed(
+  () => (store.roleDigestDrafts || []).filter((d) => d.status === 'pending').length,
+)
 
 function readTabFromHash(): string {
   const raw = window.location.hash.replace(/^#\/?/, '').trim()
@@ -647,6 +659,19 @@ onBeforeUnmount(() => {
                 class="hidden h-2 w-2 rounded-full bg-amber-500 lg:absolute lg:right-2.5 lg:top-2.5 lg:block"
                 :title="`${dueFollowUpsCount} 条预约回访已到期`"
               ></span>
+              <span
+                v-if="item.key === 'roles' && pendingRoleDraftsCount > 0"
+                class="tabular-nums rounded-full bg-amber-600 px-1.5 py-0.5 text-[10px] font-bold text-white dark:bg-amber-400 dark:text-[#1c1200]"
+                :class="railCollapsed ? 'lg:hidden' : ''"
+                :title="`${pendingRoleDraftsCount} 份每日简报草稿待审核发布`"
+              >
+                {{ pendingRoleDraftsCount > 99 ? '99+' : pendingRoleDraftsCount }}
+              </span>
+              <span
+                v-if="item.key === 'roles' && pendingRoleDraftsCount > 0 && railCollapsed"
+                class="hidden h-2 w-2 rounded-full bg-amber-500 lg:absolute lg:right-2.5 lg:top-2.5 lg:block"
+                :title="`${pendingRoleDraftsCount} 份每日简报草稿待审核发布`"
+              ></span>
             </button>
           </div>
         </div>
@@ -846,6 +871,11 @@ onBeforeUnmount(() => {
                 selectTab('history')
               }
             "
+          />
+          <AccountRolesView
+            v-else-if="activeTab === 'roles'"
+            key="roles"
+            @navigate="selectTab"
           />
           <BotsView v-else-if="activeTab === 'bots'" key="bots" />
           <ProfileView v-else-if="activeTab === 'profile'" key="profile" />

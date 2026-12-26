@@ -460,6 +460,21 @@ pub(crate) async fn run_invite_group(
 
     let mut rr_cursor = 0usize;
     let mut seq = super::next_task_item_seq_base(mgr, &task.id, skip_keys.len());
+    // 若该拉群任务由「账号角色矩阵 · 拉群专员」发起，提取关联角色元数据以实现跨天防重拉与 CRM 状态/标签回写
+    let role_id_opt: Option<String> = task
+        .config
+        .get("role_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let role_mark_lead_tag: String = task
+        .config
+        .get("role_mark_lead_tag")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
 
     for (idx, raw_target) in cfg.targets.iter().enumerate() {
         if cancel.is_cancelled() {
@@ -761,6 +776,7 @@ pub(crate) async fn run_invite_group(
             )
             .await;
             task.countdown.clear();
+            let mut resolved_user_uid: Option<i64> = None;
             let resolved_user = match resolve_res {
                 Ok(Some(Peer::User(u))) => {
                     if u.is_self() || u.is_bot() || u.deleted() {
@@ -784,6 +800,7 @@ pub(crate) async fn run_invite_group(
                         target_done = true;
                         break;
                     }
+                    resolved_user_uid = u.id().bare_id();
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => {
@@ -947,6 +964,24 @@ pub(crate) async fn run_invite_group(
                         "成功",
                         &format!("邀请 @{uname} 进入 {group_raw}"),
                     );
+                    if let Some(ref rid) = role_id_opt {
+                        let _ = mgr
+                            .storage
+                            .record_role_invite_attempt(rid, &group_raw, &uname);
+                    }
+                    if let Some(uid) = resolved_user_uid.filter(|&id| id > 0) {
+                        if role_id_opt.is_some() || !role_mark_lead_tag.is_empty() {
+                            let _ = mgr.storage.advance_lead_status_if_present(uid, "contacted");
+                            if !role_mark_lead_tag.is_empty() {
+                                let _ = mgr.storage.update_lead_crm(
+                                    uid,
+                                    None,
+                                    Some(&role_mark_lead_tag),
+                                    None,
+                                );
+                            }
+                        }
+                    }
                     target_done = true;
                     break;
                 }
@@ -960,6 +995,11 @@ pub(crate) async fn run_invite_group(
                         _ => "",
                     };
                     if let Some(reason) = classify_invite_target_skip_rpc(rpc_name) {
+                        if let Some(ref rid) = role_id_opt {
+                            let _ = mgr
+                                .storage
+                                .record_role_invite_attempt(rid, &group_raw, &uname);
+                        }
                         seq += 1;
                         mgr.record_item(
                             &task.id,

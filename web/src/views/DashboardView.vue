@@ -23,6 +23,7 @@ import {
   Send,
   ShieldCheck,
   Shuffle,
+  UserCheck,
   UserPlus,
   Users,
   X,
@@ -115,6 +116,16 @@ const opBreakdown = computed(() => store.dashboard?.op_breakdown || [])
 const deadGroups = computed(() => store.dashboard?.dead_groups || [])
 const leadFunnel = computed(() => store.dashboard?.lead_funnel || null)
 const dueFollowUps = computed(() => store.dashboard?.due_follow_ups || 0)
+const pendingRoleDrafts = computed(
+  () => (store.roleDigestDrafts || []).filter((d) => d.status === 'pending').length,
+)
+const highRiskRoleConflicts = computed(
+  () => (store.roleConflicts || []).filter((c) => c.severity === 'high').length,
+)
+function openPendingRoleDrafts() {
+  store.rolesOpenDrafts = true
+  emit('navigate', 'roles')
+}
 const proxyPoolSummary = computed(() => store.dashboard?.proxy_pool_summary || null)
 const todayQuotas = computed(() => store.dashboard?.today_quotas || [])
 const proxyOverloads = computed(() => store.dashboard?.proxy_overloads || [])
@@ -264,6 +275,39 @@ async function rebalanceOverloadedProxies() {
         <Inbox class="h-3.5 w-3.5" />
         立即处理待回访
       </button>
+    </div>
+
+    <div
+      v-if="!isSupportRole && (pendingRoleDrafts > 0 || highRiskRoleConflicts > 0)"
+      class="flex flex-wrap items-center justify-between gap-3 rounded-[11px] border border-amber-300/70 bg-amber-500/[0.08] px-4 py-2.5 text-xs text-amber-900 dark:border-amber-400/35 dark:bg-amber-500/10 dark:text-amber-200"
+    >
+      <div class="flex flex-wrap items-center gap-2.5">
+        <UserCheck class="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-300" />
+        <span>
+          <strong v-if="pendingRoleDrafts > 0" class="font-semibold">
+            有 {{ pendingRoleDrafts }} 份每日简报草稿待人工审核发布
+          </strong>
+          <strong v-else class="font-semibold">
+            账号角色矩阵检测到 {{ highRiskRoleConflicts }} 个账号同时担任拉群与活跃角色
+          </strong>
+          <span v-if="pendingRoleDrafts > 0 && highRiskRoleConflicts > 0" class="ml-1.5 opacity-85">
+            · 另有 {{ highRiskRoleConflicts }} 个高风险角色混用冲突提醒
+          </span>
+        </span>
+      </div>
+      <div class="flex items-center gap-1.5">
+        <button
+          v-if="pendingRoleDrafts > 0"
+          type="button"
+          class="btn btn-xs !border-amber-500/60 !bg-amber-600 !text-white hover:!bg-amber-700"
+          @click="openPendingRoleDrafts"
+        >
+          立即审核草稿
+        </button>
+        <button type="button" class="btn btn-xs" @click="emit('navigate', 'roles')">
+          查看角色矩阵
+        </button>
+      </div>
     </div>
 
     <div

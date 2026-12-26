@@ -98,6 +98,8 @@ pub struct SqliteMigrationReport {
     pub managed_bots: usize,
     #[serde(default)]
     pub bot_subscribers: usize,
+    #[serde(default)]
+    pub account_roles: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -136,6 +138,8 @@ pub struct BackupRestoreReport {
     pub managed_bots: usize,
     #[serde(default)]
     pub bot_subscribers: usize,
+    #[serde(default)]
+    pub account_roles: usize,
 }
 
 /// 数据库在线整理与碎片压缩报告（SQLite 执行 WAL 截断 + VACUUM + optimize；MySQL 执行核心表 ANALYZE TABLE）。
@@ -164,6 +168,8 @@ pub struct BackupInspectReport {
     pub target_presets: usize,
     pub relay_presets: usize,
     pub group_annotations: usize,
+    #[serde(default)]
+    pub account_roles: usize,
     pub scheduled_jobs: usize,
     pub auto_reply_rules: usize,
     pub knowledge_base: usize,
@@ -711,6 +717,22 @@ impl Storage {
                     .get_meta_value("group_annotations_json")?
                     .and_then(|s| serde_json::from_str(&s).ok())
                     .unwrap_or_default();
+                let account_roles: Vec<crate::models::AccountRoleProfile> = mysql
+                    .get_meta_value("account_roles_json")?
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                let role_digest_seen: HashMap<String, Vec<(String, i64)>> = mysql
+                    .get_meta_value("role_digest_seen_json")?
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                let role_invite_ledger: HashMap<String, Vec<(String, i64)>> = mysql
+                    .get_meta_value("role_invite_ledger_json")?
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                let role_digest_drafts: Vec<crate::models::RoleDigestDraft> = mysql
+                    .get_meta_value("role_digest_drafts_json")?
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
                 let warmup_runs: HashMap<String, u32> = mysql
                     .get_meta_value("account_warmup_runs_json")?
                     .and_then(|s| serde_json::from_str(&s).ok())
@@ -760,6 +782,7 @@ impl Storage {
                         "api_keys": api_keys.len(),
                         "relay_presets": relay_presets.len(),
                         "group_annotations": group_annotations.len(),
+                        "account_roles": account_roles.len(),
                         "auto_reply_cooldowns": auto_reply_cooldowns.len(),
                         "pending_auto_deletes": pending_auto_deletes.len(),
                         "pending_bot_auto_deletes": pending_bot_auto_deletes.len(),
@@ -813,6 +836,10 @@ impl Storage {
                     write_json(&mut zw, opts, "api_keys.json", &api_key_records)?;
                     write_json(&mut zw, opts, "relay_presets.json", &relay_presets)?;
                     write_json(&mut zw, opts, "group_annotations.json", &group_annotations)?;
+                    write_json(&mut zw, opts, "account_roles.json", &account_roles)?;
+                    write_json(&mut zw, opts, "role_digest_seen.json", &role_digest_seen)?;
+                    write_json(&mut zw, opts, "role_invite_ledger.json", &role_invite_ledger)?;
+                    write_json(&mut zw, opts, "role_digest_drafts.json", &role_digest_drafts)?;
                     write_json(&mut zw, opts, "warmup_runs.json", &warmup_runs)?;
                     write_json(
                         &mut zw,
@@ -2122,6 +2149,8 @@ impl Storage {
                 count_json_array(read_entry(&mut archive, "relay_presets.json")?);
             report.group_annotations =
                 count_json_array(read_entry(&mut archive, "group_annotations.json")?);
+            report.account_roles =
+                count_json_array(read_entry(&mut archive, "account_roles.json")?);
             report.scheduled_jobs =
                 count_json_array(read_entry(&mut archive, "scheduled_jobs.json")?);
             report.auto_reply_rules =
@@ -2190,6 +2219,7 @@ impl Storage {
         report.target_presets = snap.target_presets.len();
         report.relay_presets = snap.relay_presets.len();
         report.group_annotations = snap.group_annotations.len();
+        report.account_roles = snap.account_roles.len();
         report.scheduled_jobs = snap.scheduled_jobs.len();
         report.auto_reply_rules = snap.auto_reply_rules.len();
         report.knowledge_base = snap.knowledge_base.len();
@@ -2437,6 +2467,36 @@ impl Storage {
                         .filter_map(Self::sanitize_restored_group_annotation)
                         .collect();
                     report.group_annotations += self.merge_group_annotations(valid).unwrap_or(0);
+                }
+            }
+            if let Some(bytes) = read_entry(&mut archive, "account_roles.json")? {
+                if let Ok(list) = serde_json::from_slice::<Vec<crate::models::AccountRoleProfile>>(&bytes) {
+                    let valid: Vec<_> = list
+                        .into_iter()
+                        .filter(|r| !r.id.trim().is_empty() && !r.name.trim().is_empty())
+                        .collect();
+                    report.account_roles += self.merge_account_roles(valid).unwrap_or(0);
+                }
+            }
+            if let Some(bytes) = read_entry(&mut archive, "role_digest_seen.json")? {
+                if let Ok(map) =
+                    serde_json::from_slice::<HashMap<String, Vec<(String, i64)>>>(&bytes)
+                {
+                    let _ = self.merge_role_digest_seen_map(map);
+                }
+            }
+            if let Some(bytes) = read_entry(&mut archive, "role_invite_ledger.json")? {
+                if let Ok(map) =
+                    serde_json::from_slice::<HashMap<String, Vec<(String, i64)>>>(&bytes)
+                {
+                    let _ = self.merge_role_invite_ledger_map(map);
+                }
+            }
+            if let Some(bytes) = read_entry(&mut archive, "role_digest_drafts.json")? {
+                if let Ok(list) =
+                    serde_json::from_slice::<Vec<crate::models::RoleDigestDraft>>(&bytes)
+                {
+                    let _ = self.merge_role_digest_drafts(list);
                 }
             }
             if let Some(bytes) = read_entry(&mut archive, "bot_subscribers.json")? {
@@ -2690,6 +2750,23 @@ impl Storage {
             .filter_map(Self::sanitize_restored_group_annotation)
             .collect();
         report.group_annotations += self.merge_group_annotations(valid_group_anns).unwrap_or(0);
+        if !snap.account_roles.is_empty() {
+            let valid_roles: Vec<_> = snap
+                .account_roles
+                .into_iter()
+                .filter(|r| !r.id.trim().is_empty() && !r.name.trim().is_empty())
+                .collect();
+            report.account_roles += self.merge_account_roles(valid_roles).unwrap_or(0);
+        }
+        if !snap.role_digest_seen.is_empty() {
+            let _ = self.merge_role_digest_seen_map(snap.role_digest_seen);
+        }
+        if !snap.role_invite_ledger.is_empty() {
+            let _ = self.merge_role_invite_ledger_map(snap.role_invite_ledger);
+        }
+        if !snap.role_digest_drafts.is_empty() {
+            let _ = self.merge_role_digest_drafts(snap.role_digest_drafts);
+        }
         if !snap.warmup_runs.is_empty() {
             let _ = self.merge_warmup_runs(&snap.warmup_runs);
         }
@@ -2761,6 +2838,41 @@ impl Storage {
         static GROUP_ANNOTATIONS_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
             std::sync::OnceLock::new();
         GROUP_ANNOTATIONS_LOCK.get_or_init(|| std::sync::Mutex::new(()))
+    }
+
+    /// 全局互斥锁：协调账号角色矩阵配置保存、定时触发更新、删号级联与备份恢复。
+    pub(crate) fn account_roles_lock() -> &'static std::sync::Mutex<()> {
+        static ACCOUNT_ROLES_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        ACCOUNT_ROLES_LOCK.get_or_init(|| std::sync::Mutex::new(()))
+    }
+
+    /// 全局互斥锁：协调每日信息收集员跨运行去重指纹账本的读写与清理。
+    pub(crate) fn role_digest_seen_lock() -> &'static std::sync::Mutex<()> {
+        static ROLE_DIGEST_SEEN_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        ROLE_DIGEST_SEEN_LOCK.get_or_init(|| std::sync::Mutex::new(()))
+    }
+
+    /// 全局互斥锁：协调拉群专员跨天已邀请/隐私拒绝去重账本。
+    pub(crate) fn role_invite_ledger_lock() -> &'static std::sync::Mutex<()> {
+        static ROLE_INVITE_LEDGER_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        ROLE_INVITE_LEDGER_LOCK.get_or_init(|| std::sync::Mutex::new(()))
+    }
+
+    /// 全局互斥锁：协调每日信息收集员待审核草稿箱。
+    pub(crate) fn role_digest_drafts_lock() -> &'static std::sync::Mutex<()> {
+        static ROLE_DIGEST_DRAFTS_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        ROLE_DIGEST_DRAFTS_LOCK.get_or_init(|| std::sync::Mutex::new(()))
+    }
+
+    /// 全局互斥锁：协调信息收集员单源健康度追踪状态。
+    pub(crate) fn role_source_health_lock() -> &'static std::sync::Mutex<()> {
+        static ROLE_SOURCE_HEALTH_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        ROLE_SOURCE_HEALTH_LOCK.get_or_init(|| std::sync::Mutex::new(()))
     }
 
     /// 读取全部账号的累计养号成功次数台账（供账号资产页进度展示与自动毕业判断共用）。
@@ -3418,6 +3530,7 @@ impl Storage {
         Ok(removed)
     }
 
+
     /// 内存级 Bot 身份去重合并（供 SQLite / MySQL 恢复与迁移共用）：
     /// - 优先按 `id` 匹配，其次按 Telegram Bot 唯一身份（相同 `token` 或相同非零 `bot_user_id`）归并，杜绝双实例 `409 Conflict` 轮询冲突；
     /// - 归并时保留既有规范 `id`、单调不回退 `total_sent`/`total_received`/`last_update_id`，并返回 `(合入条数, 旧ID→规范ID映射)` 供定时计划、频道搬运预设/任务、订阅者与待撤回队列重映射。
@@ -3885,6 +3998,7 @@ impl Storage {
         Ok(removed)
     }
 
+
     /// 原子单次读-筛-写清理指定 Bot 下已拉黑/移出的失效订阅者（`scope`: `"all"` | `"private"` | `"groups"`），
     /// 返回 `(pruned_count, remaining_for_bot)`。
     pub fn prune_blocked_bot_subscribers(
@@ -4157,6 +4271,674 @@ impl Storage {
         let raw = serde_json::to_string(&list)
             .map_err(|e| AppError::internal(format!("序列化群组标注失败: {e}")))?;
         self.set_meta_value("group_annotations_json", &raw)?;
+        Ok(changed)
+    }
+
+    // ---------- Account Role Profiles (stored in settings meta across SQLite & MySQL) ----------
+
+    pub const MAX_ACCOUNT_ROLES: usize = 200;
+
+    pub fn list_account_roles(&self) -> AppResult<Vec<crate::models::AccountRoleProfile>> {
+        let Some(raw) = self.get_meta_value("account_roles_json")? else {
+            return Ok(Vec::new());
+        };
+        Ok(serde_json::from_str(&raw).unwrap_or_default())
+    }
+
+    pub fn get_account_role(&self, id: &str) -> AppResult<Option<crate::models::AccountRoleProfile>> {
+        let want = id.trim();
+        if want.is_empty() {
+            return Ok(None);
+        }
+        Ok(self.list_account_roles()?.into_iter().find(|r| r.id == want))
+    }
+
+    pub fn upsert_account_role(&self, role: &crate::models::AccountRoleProfile) -> AppResult<()> {
+        let _guard = Self::account_roles_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut list = self.list_account_roles()?;
+        if let Some(pos) = list.iter().position(|r| r.id == role.id) {
+            list[pos] = role.clone();
+        } else {
+            if list.len() >= Self::MAX_ACCOUNT_ROLES {
+                return Err(AppError::bad_request(format!(
+                    "最多支持配置 {} 个账号角色方案",
+                    Self::MAX_ACCOUNT_ROLES
+                )));
+            }
+            list.push(role.clone());
+        }
+        let raw = serde_json::to_string(&list)
+            .map_err(|e| AppError::internal(format!("序列化账号角色配置失败: {e}")))?;
+        self.set_meta_value("account_roles_json", &raw)
+    }
+
+    pub fn update_account_role_in_place<F>(
+        &self,
+        id: &str,
+        mutator: F,
+    ) -> AppResult<Option<crate::models::AccountRoleProfile>>
+    where
+        F: FnOnce(&mut crate::models::AccountRoleProfile),
+    {
+        let want = id.trim();
+        if want.is_empty() {
+            return Ok(None);
+        }
+        let _guard = Self::account_roles_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut list = self.list_account_roles()?;
+        let Some(pos) = list.iter().position(|r| r.id == want) else {
+            return Ok(None);
+        };
+        mutator(&mut list[pos]);
+        let updated = list[pos].clone();
+        let raw = serde_json::to_string(&list)
+            .map_err(|e| AppError::internal(format!("序列化账号角色配置失败: {e}")))?;
+        self.set_meta_value("account_roles_json", &raw)?;
+        Ok(Some(updated))
+    }
+
+    pub fn delete_account_role(&self, id: &str) -> AppResult<bool> {
+        let want = id.trim();
+        if want.is_empty() {
+            return Ok(false);
+        }
+        let deleted = {
+            let _guard = Self::account_roles_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut list = self.list_account_roles()?;
+            let before = list.len();
+            list.retain(|r| r.id != want);
+            if list.len() == before {
+                false
+            } else {
+                let raw = serde_json::to_string(&list)
+                    .map_err(|e| AppError::internal(format!("序列化账号角色配置失败: {e}")))?;
+                self.set_meta_value("account_roles_json", &raw)?;
+                true
+            }
+        };
+        if deleted {
+            let _ = self.clear_role_digest_seen(want);
+            let _ = self.clear_role_invite_ledger(want);
+            let _ = self.delete_role_digest_drafts_for_role(want);
+            let _ = self.clear_role_source_health(want);
+        }
+        Ok(deleted)
+    }
+
+    const ROLE_DIGEST_SEEN_TTL_SECS: i64 = 7 * 86_400;
+    const MAX_ROLE_DIGEST_SEEN_PER_ROLE: usize = 240;
+
+    fn load_role_digest_seen_map(&self) -> HashMap<String, Vec<(String, i64)>> {
+        let Some(raw) = self
+            .get_meta_value("role_digest_seen_json")
+            .ok()
+            .flatten()
+        else {
+            return HashMap::new();
+        };
+        serde_json::from_str::<HashMap<String, Vec<(String, i64)>>>(&raw).unwrap_or_default()
+    }
+
+    /// 读取指定收集员角色近 7 天内已发群的资讯去重指纹集合（自动过滤过期项）。
+    pub fn get_role_digest_seen_set(&self, role_id: &str) -> AppResult<HashSet<String>> {
+        let want = role_id.trim();
+        if want.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let _guard = Self::role_digest_seen_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cutoff = chrono::Utc::now().timestamp() - Self::ROLE_DIGEST_SEEN_TTL_SECS;
+        let map = self.load_role_digest_seen_map();
+        let set = map
+            .get(want)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|(_, ts)| *ts >= cutoff)
+                    .map(|(fp, _)| fp.clone())
+                    .collect::<HashSet<_>>()
+            })
+            .unwrap_or_default();
+        Ok(set)
+    }
+
+    /// 记录指定收集员角色本轮已成功发群的资讯指纹（自动淘汰 7 天前过期项并限制单角色最多保留 240 条）。
+    pub fn record_role_digest_seen(
+        &self,
+        role_id: &str,
+        fingerprints: &[String],
+    ) -> AppResult<usize> {
+        let want = role_id.trim();
+        if want.is_empty() || fingerprints.is_empty() {
+            return Ok(0);
+        }
+        let _guard = Self::role_digest_seen_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now_ts = chrono::Utc::now().timestamp();
+        let cutoff = now_ts - Self::ROLE_DIGEST_SEEN_TTL_SECS;
+        let mut map = self.load_role_digest_seen_map();
+        // 顺带裁剪所有角色中已过期的历史指纹，避免长期堆积
+        for entries in map.values_mut() {
+            entries.retain(|(_, ts)| *ts >= cutoff);
+        }
+        map.retain(|_, entries| !entries.is_empty());
+
+        let bucket = map.entry(want.to_string()).or_default();
+        let mut added = 0usize;
+        for fp in fingerprints {
+            let clean = fp.trim();
+            if clean.is_empty() {
+                continue;
+            }
+            if let Some(pos) = bucket.iter().position(|(k, _)| k == clean) {
+                bucket[pos].1 = now_ts;
+            } else {
+                bucket.push((clean.to_string(), now_ts));
+                added += 1;
+            }
+        }
+        if bucket.len() > Self::MAX_ROLE_DIGEST_SEEN_PER_ROLE {
+            bucket.sort_by_key(|(_, ts)| *ts);
+            let drop_n = bucket.len() - Self::MAX_ROLE_DIGEST_SEEN_PER_ROLE;
+            bucket.drain(0..drop_n);
+        }
+        let raw = serde_json::to_string(&map)
+            .map_err(|e| AppError::internal(format!("序列化资讯去重指纹失败: {e}")))?;
+        self.set_meta_value("role_digest_seen_json", &raw)?;
+        Ok(added)
+    }
+
+    /// 清空指定收集员角色的跨运行资讯去重历史（便于运营手动重新发布测试或重推日报）。
+    pub fn clear_role_digest_seen(&self, role_id: &str) -> AppResult<usize> {
+        let want = role_id.trim();
+        if want.is_empty() {
+            return Ok(0);
+        }
+        let _guard = Self::role_digest_seen_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut map = self.load_role_digest_seen_map();
+        let removed = map.remove(want).map(|v| v.len()).unwrap_or(0);
+        if removed > 0 {
+            let raw = serde_json::to_string(&map)
+                .map_err(|e| AppError::internal(format!("序列化资讯去重指纹失败: {e}")))?;
+            self.set_meta_value("role_digest_seen_json", &raw)?;
+        }
+        Ok(removed)
+    }
+
+    // ---- 拉群专员跨天已邀请/隐私拒绝去重账本 ----
+    const ROLE_INVITE_LEDGER_TTL_SECS: i64 = 30 * 86_400;
+    const MAX_ROLE_INVITE_LEDGER_PER_ROLE: usize = 3000;
+
+    fn load_role_invite_ledger_map(&self) -> HashMap<String, Vec<(String, i64)>> {
+        let Some(raw) = self
+            .get_meta_value("role_invite_ledger_json")
+            .ok()
+            .flatten()
+        else {
+            return HashMap::new();
+        };
+        serde_json::from_str::<HashMap<String, Vec<(String, i64)>>>(&raw).unwrap_or_default()
+    }
+
+    /// 读取指定拉群角色针对某目标群（30 天内）已成功拉入或终态隐私拒绝的 `@username` 集合（小写无 `@`）。
+    pub fn get_role_invite_ledger_set(
+        &self,
+        role_id: &str,
+        group_key: &str,
+    ) -> AppResult<HashSet<String>> {
+        let rid = role_id.trim();
+        let gkey = group_key.trim().to_ascii_lowercase();
+        if rid.is_empty() || gkey.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let _guard = Self::role_invite_ledger_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cutoff = chrono::Utc::now().timestamp() - Self::ROLE_INVITE_LEDGER_TTL_SECS;
+        let map = self.load_role_invite_ledger_map();
+        let prefix = format!("{gkey}::");
+        let set = map
+            .get(rid)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|(_, ts)| *ts >= cutoff)
+                    .filter_map(|(k, _)| k.strip_prefix(&prefix).map(String::from))
+                    .collect::<HashSet<_>>()
+            })
+            .unwrap_or_default();
+        Ok(set)
+    }
+
+    /// 返回指定拉群角色当前有效去重账本条目总数。
+    pub fn count_role_invite_ledger(&self, role_id: &str) -> usize {
+        let rid = role_id.trim();
+        if rid.is_empty() {
+            return 0;
+        }
+        let _guard = Self::role_invite_ledger_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cutoff = chrono::Utc::now().timestamp() - Self::ROLE_INVITE_LEDGER_TTL_SECS;
+        self.load_role_invite_ledger_map()
+            .get(rid)
+            .map(|entries| entries.iter().filter(|(_, ts)| *ts >= cutoff).count())
+            .unwrap_or(0)
+    }
+
+    /// 记录单次拉群结果（成功或终态跳过）到该角色的去重账本（按 `(group_key, username)` 30 天去重）。
+    pub fn record_role_invite_attempt(
+        &self,
+        role_id: &str,
+        group_key: &str,
+        username: &str,
+    ) -> AppResult<bool> {
+        let rid = role_id.trim();
+        let gkey = group_key.trim().to_ascii_lowercase();
+        let uname = username.trim().trim_start_matches('@').to_ascii_lowercase();
+        if rid.is_empty() || gkey.is_empty() || uname.is_empty() {
+            return Ok(false);
+        }
+        let _guard = Self::role_invite_ledger_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now_ts = chrono::Utc::now().timestamp();
+        let cutoff = now_ts - Self::ROLE_INVITE_LEDGER_TTL_SECS;
+        let mut map = self.load_role_invite_ledger_map();
+        for entries in map.values_mut() {
+            entries.retain(|(_, ts)| *ts >= cutoff);
+        }
+        map.retain(|_, entries| !entries.is_empty());
+
+        let composite = format!("{gkey}::{uname}");
+        let bucket = map.entry(rid.to_string()).or_default();
+        let inserted = if let Some(pos) = bucket.iter().position(|(k, _)| k == &composite) {
+            bucket[pos].1 = now_ts;
+            false
+        } else {
+            bucket.push((composite, now_ts));
+            true
+        };
+        if bucket.len() > Self::MAX_ROLE_INVITE_LEDGER_PER_ROLE {
+            bucket.sort_by_key(|(_, ts)| *ts);
+            let drop_n = bucket.len() - Self::MAX_ROLE_INVITE_LEDGER_PER_ROLE;
+            bucket.drain(0..drop_n);
+        }
+        let raw = serde_json::to_string(&map)
+            .map_err(|e| AppError::internal(format!("序列化拉群去重账本失败: {e}")))?;
+        self.set_meta_value("role_invite_ledger_json", &raw)?;
+        Ok(inserted)
+    }
+
+    /// 清空指定拉群专员角色的跨天去重账本。
+    pub fn clear_role_invite_ledger(&self, role_id: &str) -> AppResult<usize> {
+        let rid = role_id.trim();
+        if rid.is_empty() {
+            return Ok(0);
+        }
+        let _guard = Self::role_invite_ledger_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut map = self.load_role_invite_ledger_map();
+        let removed = map.remove(rid).map(|v| v.len()).unwrap_or(0);
+        if removed > 0 {
+            let raw = serde_json::to_string(&map)
+                .map_err(|e| AppError::internal(format!("序列化拉群去重账本失败: {e}")))?;
+            self.set_meta_value("role_invite_ledger_json", &raw)?;
+        }
+        Ok(removed)
+    }
+
+    // ---- 信息收集员「先审后发」草稿箱 ----
+    const MAX_ROLE_DIGEST_DRAFTS: usize = 60;
+
+    pub fn list_role_digest_drafts(&self) -> AppResult<Vec<crate::models::RoleDigestDraft>> {
+        let Some(raw) = self.get_meta_value("role_digest_drafts_json")? else {
+            return Ok(Vec::new());
+        };
+        let mut drafts: Vec<crate::models::RoleDigestDraft> =
+            serde_json::from_str(&raw).unwrap_or_default();
+        drafts.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        Ok(drafts)
+    }
+
+    pub fn get_role_digest_draft(
+        &self,
+        draft_id: &str,
+    ) -> AppResult<Option<crate::models::RoleDigestDraft>> {
+        let want = draft_id.trim();
+        if want.is_empty() {
+            return Ok(None);
+        }
+        Ok(self
+            .list_role_digest_drafts()?
+            .into_iter()
+            .find(|d| d.id == want))
+    }
+
+    pub fn upsert_role_digest_draft(
+        &self,
+        draft: &crate::models::RoleDigestDraft,
+    ) -> AppResult<()> {
+        let _guard = Self::role_digest_drafts_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut list = self.list_role_digest_drafts()?;
+        if let Some(pos) = list.iter().position(|d| d.id == draft.id) {
+            list[pos] = draft.clone();
+        } else {
+            list.insert(0, draft.clone());
+        }
+        list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        if list.len() > Self::MAX_ROLE_DIGEST_DRAFTS {
+            list.truncate(Self::MAX_ROLE_DIGEST_DRAFTS);
+        }
+        let raw = serde_json::to_string(&list)
+            .map_err(|e| AppError::internal(format!("序列化日报草稿失败: {e}")))?;
+        self.set_meta_value("role_digest_drafts_json", &raw)?;
+        Ok(())
+    }
+
+    pub fn delete_role_digest_draft(&self, draft_id: &str) -> AppResult<bool> {
+        let want = draft_id.trim();
+        if want.is_empty() {
+            return Ok(false);
+        }
+        let _guard = Self::role_digest_drafts_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut list = self.list_role_digest_drafts()?;
+        let before = list.len();
+        list.retain(|d| d.id != want);
+        if list.len() == before {
+            return Ok(false);
+        }
+        let raw = serde_json::to_string(&list)
+            .map_err(|e| AppError::internal(format!("序列化日报草稿失败: {e}")))?;
+        self.set_meta_value("role_digest_drafts_json", &raw)?;
+        Ok(true)
+    }
+
+    pub fn delete_role_digest_drafts_for_role(&self, role_id: &str) -> AppResult<usize> {
+        let want = role_id.trim();
+        if want.is_empty() {
+            return Ok(0);
+        }
+        let _guard = Self::role_digest_drafts_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut list = self.list_role_digest_drafts()?;
+        let before = list.len();
+        list.retain(|d| d.role_id != want);
+        let removed = before.saturating_sub(list.len());
+        if removed > 0 {
+            let raw = serde_json::to_string(&list)
+                .map_err(|e| AppError::internal(format!("序列化日报草稿失败: {e}")))?;
+            self.set_meta_value("role_digest_drafts_json", &raw)?;
+        }
+        Ok(removed)
+    }
+
+    // ---- 信息收集员单源健康度追踪 ----
+
+    pub fn list_all_role_source_health(
+        &self,
+    ) -> AppResult<HashMap<String, Vec<crate::models::RoleSourceHealthRecord>>> {
+        let Some(raw) = self.get_meta_value("role_source_health_json")? else {
+            return Ok(HashMap::new());
+        };
+        Ok(serde_json::from_str(&raw).unwrap_or_default())
+    }
+
+    /// 批量更新某个收集员角色下各信息源的最新健康状态（`(source_key, source_kind, Result<item_count, err_msg>)`）。
+    pub fn record_role_source_health_batch(
+        &self,
+        role_id: &str,
+        outcomes: &[(String, String, Result<usize, String>)],
+    ) -> AppResult<()> {
+        let rid = role_id.trim();
+        if rid.is_empty() || outcomes.is_empty() {
+            return Ok(());
+        }
+        let _guard = Self::role_source_health_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now = now_str();
+        let mut map = self.list_all_role_source_health()?;
+        let bucket = map.entry(rid.to_string()).or_default();
+        for (src_key, src_kind, res) in outcomes {
+            let clean_key = src_key.trim();
+            if clean_key.is_empty() {
+                continue;
+            }
+            let entry = if let Some(pos) = bucket
+                .iter()
+                .position(|r| r.source_key.eq_ignore_ascii_case(clean_key))
+            {
+                &mut bucket[pos]
+            } else {
+                bucket.push(crate::models::RoleSourceHealthRecord {
+                    source_key: clean_key.to_string(),
+                    source_kind: src_kind.clone(),
+                    ..Default::default()
+                });
+                bucket.last_mut().expect("just pushed")
+            };
+            entry.source_kind = src_kind.clone();
+            match res {
+                Ok(cnt) => {
+                    entry.consecutive_failures = 0;
+                    entry.last_ok_at = now.clone();
+                    entry.last_error.clear();
+                    entry.last_item_count = *cnt;
+                }
+                Err(err_msg) => {
+                    entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                    entry.last_error_at = now.clone();
+                    entry.last_error = err_msg.chars().take(180).collect();
+                }
+            }
+        }
+        if bucket.len() > 60 {
+            bucket.truncate(60);
+        }
+        let raw = serde_json::to_string(&map)
+            .map_err(|e| AppError::internal(format!("序列化信息源健康状态失败: {e}")))?;
+        self.set_meta_value("role_source_health_json", &raw)?;
+        Ok(())
+    }
+
+    pub fn clear_role_source_health(&self, role_id: &str) -> AppResult<()> {
+        let rid = role_id.trim();
+        if rid.is_empty() {
+            return Ok(());
+        }
+        let _guard = Self::role_source_health_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut map = self.list_all_role_source_health()?;
+        if map.remove(rid).is_some() {
+            let raw = serde_json::to_string(&map)
+                .map_err(|e| AppError::internal(format!("序列化信息源健康状态失败: {e}")))?;
+            self.set_meta_value("role_source_health_json", &raw)?;
+        }
+        Ok(())
+    }
+
+    pub fn merge_role_digest_seen_map(
+        &self,
+        incoming: HashMap<String, Vec<(String, i64)>>,
+    ) -> AppResult<usize> {
+        if incoming.is_empty() {
+            return Ok(0);
+        }
+        let _guard = Self::role_digest_seen_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cutoff = chrono::Utc::now().timestamp() - Self::ROLE_DIGEST_SEEN_TTL_SECS;
+        let mut map = self.load_role_digest_seen_map();
+        let mut added = 0usize;
+        for (rid, entries) in incoming {
+            let clean_rid = rid.trim().to_string();
+            if clean_rid.is_empty() {
+                continue;
+            }
+            let bucket = map.entry(clean_rid).or_default();
+            for (fp, ts) in entries {
+                if ts < cutoff || fp.trim().is_empty() {
+                    continue;
+                }
+                if let Some(pos) = bucket.iter().position(|(k, _)| k == &fp) {
+                    bucket[pos].1 = bucket[pos].1.max(ts);
+                } else {
+                    bucket.push((fp, ts));
+                    added += 1;
+                }
+            }
+            if bucket.len() > Self::MAX_ROLE_DIGEST_SEEN_PER_ROLE {
+                bucket.sort_by_key(|(_, ts)| *ts);
+                let drop_n = bucket.len() - Self::MAX_ROLE_DIGEST_SEEN_PER_ROLE;
+                bucket.drain(0..drop_n);
+            }
+        }
+        let raw = serde_json::to_string(&map)
+            .map_err(|e| AppError::internal(format!("序列化资讯去重指纹失败: {e}")))?;
+        self.set_meta_value("role_digest_seen_json", &raw)?;
+        Ok(added)
+    }
+
+    pub fn merge_role_invite_ledger_map(
+        &self,
+        incoming: HashMap<String, Vec<(String, i64)>>,
+    ) -> AppResult<usize> {
+        if incoming.is_empty() {
+            return Ok(0);
+        }
+        let _guard = Self::role_invite_ledger_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cutoff = chrono::Utc::now().timestamp() - Self::ROLE_INVITE_LEDGER_TTL_SECS;
+        let mut map = self.load_role_invite_ledger_map();
+        let mut added = 0usize;
+        for (rid, entries) in incoming {
+            let clean_rid = rid.trim().to_string();
+            if clean_rid.is_empty() {
+                continue;
+            }
+            let bucket = map.entry(clean_rid).or_default();
+            for (k, ts) in entries {
+                if ts < cutoff || k.trim().is_empty() {
+                    continue;
+                }
+                if let Some(pos) = bucket.iter().position(|(ek, _)| ek == &k) {
+                    bucket[pos].1 = bucket[pos].1.max(ts);
+                } else {
+                    bucket.push((k, ts));
+                    added += 1;
+                }
+            }
+            if bucket.len() > Self::MAX_ROLE_INVITE_LEDGER_PER_ROLE {
+                bucket.sort_by_key(|(_, ts)| *ts);
+                let drop_n = bucket.len() - Self::MAX_ROLE_INVITE_LEDGER_PER_ROLE;
+                bucket.drain(0..drop_n);
+            }
+        }
+        let raw = serde_json::to_string(&map)
+            .map_err(|e| AppError::internal(format!("序列化拉群去重账本失败: {e}")))?;
+        self.set_meta_value("role_invite_ledger_json", &raw)?;
+        Ok(added)
+    }
+
+    pub fn merge_role_digest_drafts(
+        &self,
+        incoming: Vec<crate::models::RoleDigestDraft>,
+    ) -> AppResult<usize> {
+        if incoming.is_empty() {
+            return Ok(0);
+        }
+        let _guard = Self::role_digest_drafts_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut list = self.list_role_digest_drafts()?;
+        let mut added = 0usize;
+        for d in incoming {
+            if d.id.trim().is_empty() || d.role_id.trim().is_empty() {
+                continue;
+            }
+            if !list.iter().any(|x| x.id == d.id) {
+                list.push(d);
+                added += 1;
+            }
+        }
+        if added > 0 {
+            list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+            if list.len() > Self::MAX_ROLE_DIGEST_DRAFTS {
+                list.truncate(Self::MAX_ROLE_DIGEST_DRAFTS);
+            }
+            let raw = serde_json::to_string(&list)
+                .map_err(|e| AppError::internal(format!("序列化日报草稿失败: {e}")))?;
+            self.set_meta_value("role_digest_drafts_json", &raw)?;
+        }
+        Ok(added)
+    }
+
+    pub fn merge_account_roles(
+        &self,
+        incoming: Vec<crate::models::AccountRoleProfile>,
+    ) -> AppResult<usize> {
+        if incoming.is_empty() {
+            return Ok(0);
+        }
+        let _guard = Self::account_roles_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut list = self.list_account_roles()?;
+        let mut applied = 0usize;
+        for role in incoming {
+            if role.id.trim().is_empty() || role.name.trim().is_empty() {
+                continue;
+            }
+            if let Some(pos) = list.iter().position(|r| r.id == role.id) {
+                list[pos] = role;
+                applied += 1;
+            } else if list.len() < Self::MAX_ACCOUNT_ROLES {
+                list.push(role);
+                applied += 1;
+            }
+        }
+        if applied > 0 {
+            let raw = serde_json::to_string(&list)
+                .map_err(|e| AppError::internal(format!("序列化账号角色配置失败: {e}")))?;
+            self.set_meta_value("account_roles_json", &raw)?;
+        }
+        Ok(applied)
+    }
+
+    pub fn update_account_roles_batch<F>(&self, mutator: F) -> AppResult<usize>
+    where
+        F: FnOnce(&mut Vec<crate::models::AccountRoleProfile>) -> usize,
+    {
+        let _guard = Self::account_roles_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut list = self.list_account_roles()?;
+        let changed = mutator(&mut list);
+        if changed == 0 {
+            return Ok(0);
+        }
+        let raw = serde_json::to_string(&list)
+            .map_err(|e| AppError::internal(format!("序列化账号角色配置失败: {e}")))?;
+        self.set_meta_value("account_roles_json", &raw)?;
         Ok(changed)
     }
 

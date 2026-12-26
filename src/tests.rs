@@ -73671,6 +73671,917 @@ fn test_round484_history_flood_abort_agent_role_guard_and_audit_sanitize_wave234
     );
 }
 
+#[test]
+fn test_round485_account_roles_storage_rss_web_parser_schedule_rbac_and_cascade() {
+    use std::collections::HashSet;
+    use std::io::Write;
+    use chrono::NaiveDateTime;
+    use crate::api::accounts::cleanup_deleted_account_references;
+    use crate::api::roles::{
+        SaveAccountRoleReq, role_visible_to_principal, validate_and_build_role_profile,
+    };
+    use crate::auth::{AuthPrincipal, role_allows_route};
+    use crate::models::{
+        AccountConnection, AccountRecord, AccountRoleProfile, BroadcastTarget, CollectedInfoItem,
+        TaskKind,
+    };
+    use crate::storage::Storage;
+    use crate::tasks::workers::role_tasks::{
+        extract_web_page_item, filter_and_dedup_collected_items, find_due_role_schedule_slot,
+        format_fallback_digest_text, parse_role_schedule_slots, parse_rss_or_atom_feed,
+    };
+
+    // 1. TaskKind::RoleEngage & RoleDigest serialization roundtrip
+    assert_eq!(TaskKind::RoleEngage.as_str(), "role_engage");
+    assert_eq!(TaskKind::from_str("role_engage"), Some(TaskKind::RoleEngage));
+    assert_eq!(TaskKind::RoleEngage.display_name(), "角色活跃气氛");
+    assert_eq!(TaskKind::RoleDigest.as_str(), "role_digest");
+    assert_eq!(TaskKind::from_str("role_digest"), Some(TaskKind::RoleDigest));
+    assert_eq!(TaskKind::RoleDigest.display_name(), "每日信息收集");
+
+    // 2. Storage CRUD + ZIP backup/inspect/restore parity
+    let tmp = std::env::temp_dir().join(format!("tg_roles_r485_{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let db_path = tmp.join("panel.db");
+    let dedup_path = tmp.join("dedup.db");
+    let logs_path = tmp.join("logs.db");
+    let st = Storage::open(db_path, dedup_path, logs_path).unwrap();
+
+    let now = crate::storage::now_str();
+    let mk_acc = |id: &str, phone: &str, tags: Vec<&str>| AccountRecord {
+        id: id.into(),
+        session_path: format!("{id}.session"),
+        json_path: format!("{id}.json"),
+        phone: phone.into(),
+        fingerprint: format!("fp_{id}"),
+        name: format!("User {id}"),
+        username: format!("u_{id}"),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: tags.into_iter().map(String::from).collect(),
+        is_master: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    let acc_a = mk_acc("acc_r485_a", "+15550004851", vec!["team_a"]);
+    let acc_b = mk_acc("acc_r485_b", "+15550004852", vec!["team_b"]);
+    st.upsert_account(&acc_a).unwrap();
+    st.upsert_account(&acc_b).unwrap();
+
+    let role_collector = AccountRoleProfile {
+        id: "role_col_1".into(),
+        name: "AI 行业早报员".into(),
+        role_type: "collector".into(),
+        enabled: true,
+        account_ids: vec![acc_a.id.clone()],
+        persona_prompt: "专业科技编辑".into(),
+        target_groups: vec![BroadcastTarget {
+            account_id: acc_a.id.clone(),
+            account_label: acc_a.display_label(),
+            group_id: -1001234567890,
+            group_title: "科技交流群".into(),
+            group_type: "超级群".into(),
+            access_hash: Some(42),
+            peer_kind: "channel".into(),
+            topic_id: None,
+        }],
+        schedule_enabled: true,
+        schedule_time: "09:00,21:00".into(),
+        collector_rss_urls: vec!["https://example.com/feed.xml".into()],
+        collector_keywords: vec!["AI".into(), "Rust".into()],
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        ..Default::default()
+    };
+    st.upsert_account_role(&role_collector).unwrap();
+    assert_eq!(st.list_account_roles().unwrap().len(), 1);
+    assert_eq!(
+        st.get_account_role("role_col_1").unwrap().unwrap().name,
+        "AI 行业早报员"
+    );
+    st.update_account_role_in_place("role_col_1", |r| {
+        r.total_runs = 3;
+        r.last_status = "已完成".into();
+    })
+    .unwrap();
+    assert_eq!(st.get_account_role("role_col_1").unwrap().unwrap().total_runs, 3);
+
+    // JSON snapshot ZIP inspect + restore roundtrip
+    let mut zbuf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut zbuf);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("backup_meta.json", opts).unwrap();
+        zw.write_all(br#"{"engine":"mysql","exported_at":"2026-12-26 20:00:00"}"#)
+            .unwrap();
+        zw.start_file("account_roles.json", opts).unwrap();
+        zw.write_all(
+            serde_json::to_string(&vec![role_collector.clone()])
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap();
+        zw.finish().unwrap();
+    }
+    let inspected = Storage::inspect_backup_zip(zbuf.get_ref()).unwrap();
+    assert_eq!(inspected.account_roles, 1);
+
+    // Delete then restore from ZIP
+    assert!(st.delete_account_role("role_col_1").unwrap());
+    assert!(st.list_account_roles().unwrap().is_empty());
+    let restored = st.restore_from_backup_zip(zbuf.get_ref()).unwrap();
+    assert_eq!(restored.account_roles, 1);
+    assert_eq!(st.list_account_roles().unwrap().len(), 1);
+
+    // 3. RSS 2.0 + Atom 1.0 parser + HTML extractor + dedup/filter + HTML fallback formatter
+    let rss_xml = r#"<?xml version="1.0"?>
+    <rss version="2.0"><channel><title>Tech Daily</title>
+      <item>
+        <title><![CDATA[Rust 2.0 &amp; AI Runtime Released]]></title>
+        <link>https://news.example.com/rust-ai</link>
+        <description><![CDATA[<p>Major <b>performance</b> boost for AI workloads.</p>]]></description>
+        <pubDate>Sat, 26 Dec 2026 08:00:00 +0000</pubDate>
+      </item>
+      <item>
+        <title>Very Old Post</title>
+        <link>https://news.example.com/old</link>
+        <description>Should be cut off</description>
+        <pubDate>Mon, 01 Jan 2024 00:00:00 +0000</pubDate>
+      </item>
+    </channel></rss>"#;
+    let cutoff_ts = chrono::DateTime::parse_from_rfc2822("Fri, 25 Dec 2026 00:00:00 +0000")
+        .unwrap()
+        .timestamp();
+    let rss_items = parse_rss_or_atom_feed(rss_xml, "fallback", cutoff_ts, 10);
+    assert_eq!(rss_items.len(), 1);
+    assert_eq!(rss_items[0].source_label, "Tech Daily");
+    assert!(rss_items[0].title.contains("Rust 2.0 & AI"));
+    assert!(!rss_items[0].summary.contains("<p>"));
+
+    let atom_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <title>Atom Feed</title>
+      <entry>
+        <title>AI Agent Toolkit Update</title>
+        <link rel="alternate" href="https://atom.example.com/post-1"/>
+        <updated>2026-12-26T09:30:00Z</updated>
+        <summary>New multi-agent orchestration features.</summary>
+      </entry>
+    </feed>"#;
+    let atom_items = parse_rss_or_atom_feed(atom_xml, "atom", cutoff_ts, 10);
+    assert_eq!(atom_items.len(), 1);
+    assert_eq!(atom_items[0].url, "https://atom.example.com/post-1");
+
+    let web_html = r#"<html><head><title>Web Brief &lt;Today&gt;</title>
+      <meta name="description" content="Daily roundup of AI infrastructure and developer tools news."/>
+      <script>alert("xss")</script></head><body><p>Body content here.</p></body></html>"#;
+    let web_item = extract_web_page_item(web_html, "https://blog.example.com/today").unwrap();
+    assert_eq!(web_item.title, "Web Brief <Today>");
+    assert!(!web_item.summary.contains("alert"));
+
+    let dup_clone = rss_items[0].clone();
+    let merged = filter_and_dedup_collected_items(
+        vec![rss_items[0].clone(), dup_clone, atom_items[0].clone(), web_item],
+        &["ai".into()],
+        2,
+    );
+    assert_eq!(merged.len(), 2);
+
+    let html_digest = format_fallback_digest_text(
+        "每日简报 {{date}}",
+        "html",
+        &[CollectedInfoItem {
+            source_kind: "web".into(),
+            source_label: "blog.example.com".into(),
+            title: "Safe <script> & \"Quotes\"".into(),
+            summary: "Summary <tag>".into(),
+            url: "https://blog.example.com/a?x=1&y=2".into(),
+            published_at: "2026-12-26 10:00".into(),
+            published_ts: 1798250400,
+        }],
+    );
+    assert!(html_digest.contains("&lt;script&gt;"));
+    assert!(html_digest.contains("&amp; &quot;Quotes&quot;"));
+    assert!(!html_digest.contains("<script>"));
+
+    // 4. Schedule slots parsing & 15-minute window dedup
+    let slots = parse_role_schedule_slots("21:00, 09:00, 09:00, 15:30").unwrap();
+    assert_eq!(slots, vec!["09:00", "15:30", "21:00"]);
+    assert!(parse_role_schedule_slots("25:99").is_err());
+
+    let dt_due = NaiveDateTime::parse_from_str("2026-12-26 09:07:00", "%Y-%m-%d %H:%M:%S").unwrap();
+    assert_eq!(
+        find_due_role_schedule_slot(&role_collector, dt_due),
+        Some("2026-12-26 09:00".to_string())
+    );
+    let mut ran_role = role_collector.clone();
+    ran_role.last_run_slot = "2026-12-26 09:00".into();
+    assert_eq!(find_due_role_schedule_slot(&ran_role, dt_due), None);
+    let dt_stale = NaiveDateTime::parse_from_str("2026-12-26 11:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
+    assert_eq!(find_due_role_schedule_slot(&role_collector, dt_stale), None);
+
+    // 5. Validation (SSRF URL block) + multi-tenant visibility + RBAC route check
+    let admin_p = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let op_team_a = AuthPrincipal {
+        username: "op_a".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["team_a".into()],
+    };
+    let op_team_b = AuthPrincipal {
+        username: "op_b".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["team_b".into()],
+    };
+
+    let ssrf_req = SaveAccountRoleReq {
+        id: None,
+        name: "SSRF Test".into(),
+        role_type: "collector".into(),
+        enabled: true,
+        account_ids: vec![acc_a.id.clone()],
+        persona_prompt: String::new(),
+        target_groups: role_collector.target_groups.clone(),
+        remark: String::new(),
+        schedule_enabled: false,
+        schedule_time: String::new(),
+        active_start: String::new(),
+        active_end: String::new(),
+        invite_group_link: String::new(),
+        invite_targets: vec![],
+        invite_lead_tag: String::new(),
+        invite_daily_limit: None,
+        invite_interval_secs: None,
+        invite_standby_tag: String::new(),
+        engage_use_ai: None,
+        engage_reply_to_recent: None,
+        engage_scripts: vec![],
+        engage_reaction_emojis: vec![],
+        engage_reaction_probability: None,
+        engage_messages_per_run: None,
+        engage_interval_min: None,
+        engage_interval_max: None,
+        engage_context_messages: None,
+        collector_rss_urls: vec!["http://127.0.0.1:8080/feed.xml".into()],
+        collector_web_urls: vec![],
+        collector_tg_channels: vec![],
+        collector_keywords: vec![],
+        collector_lookback_hours: None,
+        collector_max_items: None,
+        collector_use_ai: None,
+        collector_digest_prompt: String::new(),
+        collector_header_title: String::new(),
+        collector_parse_mode: "html".into(),
+        collector_silent: false,
+        collector_no_webpage: None,
+        collector_pin_after_send: false,
+        ..Default::default()
+    };
+    assert!(validate_and_build_role_profile(ssrf_req, None, &admin_p, &st).is_err());
+
+    let allowed_a: HashSet<String> = [acc_a.id.clone()].into_iter().collect();
+    let allowed_b: HashSet<String> = [acc_b.id.clone()].into_iter().collect();
+    assert!(role_visible_to_principal(&role_collector, &op_team_a, &allowed_a));
+    assert!(!role_visible_to_principal(&role_collector, &op_team_b, &allowed_b));
+
+    assert!(role_allows_route("admin", "GET", "/api/roles"));
+    assert!(role_allows_route("operator", "POST", "/api/roles/r1/run"));
+    assert!(!role_allows_route("support", "GET", "/api/roles"));
+    assert!(!role_allows_route("support", "POST", "/api/roles/r1/preview-digest"));
+    assert!(!role_allows_route("viewer", "GET", "/api/roles"));
+
+    // 6. Account deletion cascades into AccountRoleProfile: removes deleted account, pauses empty schedule, preserves target group list for swap-in
+    let deleted_set: HashSet<String> = [acc_a.id.clone()].into_iter().collect();
+    cleanup_deleted_account_references(&st, &deleted_set).unwrap();
+    let after_del = st.get_account_role("role_col_1").unwrap().unwrap();
+    assert!(after_del.account_ids.is_empty());
+    assert_eq!(after_del.target_groups.len(), 1);
+    assert!(!after_del.schedule_enabled);
+    assert!(after_del.last_status.contains("自动暂停"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round486_role_active_window_digest_seen_dedup_engage_preview_and_rbac_wave235() {
+    use chrono::NaiveDateTime;
+    use crate::auth::role_allows_route;
+    use crate::models::{AccountRoleProfile, AppSettings, CollectedInfoItem};
+    use crate::storage::Storage;
+    use crate::tasks::workers::role_tasks::{
+        collected_item_fingerprint, find_due_role_schedule_slot, preview_role_engage_reply,
+    };
+
+    // 1. find_due_role_schedule_slot enforces active_start..active_end window
+    let role_win = AccountRoleProfile {
+        id: "role_win_1".into(),
+        name: "Night Guarded".into(),
+        role_type: "engager".into(),
+        enabled: true,
+        schedule_enabled: true,
+        schedule_time: "03:00,10:00".into(),
+        active_start: "09:00".into(),
+        active_end: "22:00".into(),
+        ..Default::default()
+    };
+    let dt_outside = NaiveDateTime::parse_from_str("2026-12-26 03:05:00", "%Y-%m-%d %H:%M:%S").unwrap();
+    let dt_inside = NaiveDateTime::parse_from_str("2026-12-26 10:05:00", "%Y-%m-%d %H:%M:%S").unwrap();
+    assert_eq!(find_due_role_schedule_slot(&role_win, dt_outside), None);
+    assert_eq!(
+        find_due_role_schedule_slot(&role_win, dt_inside),
+        Some("2026-12-26 10:00".to_string())
+    );
+
+    // 2. collected_item_fingerprint + Storage 7-day cross-run seen ledger + auto-clear on role deletion
+    let item_url = CollectedInfoItem {
+        source_kind: "rss".into(),
+        source_label: "Feed".into(),
+        title: "Breaking News".into(),
+        summary: "Details".into(),
+        url: "  HTTPS://Example.COM/News/1 ".into(),
+        published_at: "2026-12-26 09:00".into(),
+        published_ts: 1798250400,
+    };
+    assert_eq!(collected_item_fingerprint(&item_url), "u:https://example.com/news/1");
+    let item_no_url = CollectedInfoItem {
+        url: String::new(),
+        ..item_url.clone()
+    };
+    assert!(collected_item_fingerprint(&item_no_url).starts_with("t:breakingnews"));
+
+    let tmp = std::env::temp_dir().join(format!("tg_roles_r486_{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let st = Storage::open(tmp.join("panel.db"), tmp.join("dedup.db"), tmp.join("logs.db")).unwrap();
+
+    let col_role = AccountRoleProfile {
+        id: "role_seen_1".into(),
+        name: "Digest Collector".into(),
+        role_type: "collector".into(),
+        ..Default::default()
+    };
+    st.upsert_account_role(&col_role).unwrap();
+    let fps = vec![
+        collected_item_fingerprint(&item_url),
+        collected_item_fingerprint(&item_no_url),
+    ];
+    assert_eq!(st.record_role_digest_seen("role_seen_1", &fps).unwrap(), 2);
+    // Re-recording same fingerprints adds 0 new entries
+    assert_eq!(st.record_role_digest_seen("role_seen_1", &fps).unwrap(), 0);
+    let loaded = st.get_role_digest_seen_set("role_seen_1").unwrap();
+    assert_eq!(loaded.len(), 2);
+    assert!(loaded.contains("u:https://example.com/news/1"));
+
+    // Clear removes all recorded fingerprints
+    assert_eq!(st.clear_role_digest_seen("role_seen_1").unwrap(), 2);
+    assert!(st.get_role_digest_seen_set("role_seen_1").unwrap().is_empty());
+
+    // Deleting role auto-clears its seen ledger
+    st.record_role_digest_seen("role_seen_1", &fps).unwrap();
+    assert!(st.delete_account_role("role_seen_1").unwrap());
+    assert!(st.get_role_digest_seen_set("role_seen_1").unwrap().is_empty());
+
+    // 3. preview_role_engage_reply renders Spintax fallback + sample emoji cleanly when AI disabled
+    let eng_role = AccountRoleProfile {
+        id: "role_eng_preview".into(),
+        name: "暖群老友".into(),
+        role_type: "engager".into(),
+        engage_use_ai: false,
+        engage_scripts: vec!["{早安|你好} {{group}}".into()],
+        engage_reaction_emojis: vec!["🔥".into()],
+        engage_reaction_probability: 80,
+        ..Default::default()
+    };
+    let mut settings = AppSettings::default();
+    settings.translate_enabled = false;
+    let (reply, used_ai, note, fallback, emoji) =
+        preview_role_engage_reply(&eng_role, &settings, "产品交流群", &["老陈：早安".into()]).await;
+    assert!(!used_ai);
+    assert!(note.is_some());
+    assert!(reply == "早安 产品交流群" || reply == "你好 产品交流群");
+    assert_eq!(fallback.as_deref(), Some(reply.as_str()));
+    assert_eq!(emoji.as_deref(), Some("🔥"));
+
+    // 4. RBAC route checks for new Wave 235 role endpoints
+    assert!(role_allows_route("admin", "POST", "/api/roles/batch-toggle"));
+    assert!(role_allows_route("operator", "POST", "/api/roles/r1/preview-engage"));
+    assert!(role_allows_route("operator", "DELETE", "/api/roles/r1/seen-digest"));
+    assert!(!role_allows_route("support", "POST", "/api/roles/batch-toggle"));
+    assert!(!role_allows_route("support", "POST", "/api/roles/r1/preview-engage"));
+    assert!(!role_allows_route("support", "DELETE", "/api/roles/r1/seen-digest"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round487_wave236_role_jitter_web_hash_exclude_kw_invite_ledger_drafts_and_conflicts() {
+    use std::collections::HashMap;
+    use chrono::NaiveDateTime;
+    use crate::api::roles::detect_account_role_conflicts;
+    use crate::auth::role_allows_route;
+    use crate::models::{AccountRoleProfile, CollectedInfoItem, RoleDigestDraft};
+    use crate::storage::Storage;
+    use crate::tasks::workers::role_tasks::{
+        collected_item_fingerprint, compute_role_slot_jitter_secs,
+        filter_and_dedup_collected_items_ex, find_due_role_schedule_slot,
+    };
+
+    // 1. Deterministic per-day slot jitter
+    assert_eq!(compute_role_slot_jitter_secs("r1", "2026-12-26", "10:00", 0), 0);
+    let j1 = compute_role_slot_jitter_secs("r_jitter", "2026-12-26", "10:00", 15);
+    let j2 = compute_role_slot_jitter_secs("r_jitter", "2026-12-26", "10:00", 15);
+    assert_eq!(j1, j2);
+    assert!((-900..=900).contains(&j1));
+
+    let role_j = AccountRoleProfile {
+        id: "r_jitter".into(),
+        name: "Jittered".into(),
+        role_type: "engager".into(),
+        enabled: true,
+        schedule_enabled: true,
+        schedule_time: "10:00".into(),
+        schedule_jitter_mins: 15,
+        ..Default::default()
+    };
+    let base_dt = NaiveDateTime::parse_from_str("2026-12-26 10:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
+    let due_dt = base_dt + chrono::Duration::seconds(j1 + 60);
+    let early_dt = base_dt + chrono::Duration::seconds(j1 - 60);
+    assert_eq!(
+        find_due_role_schedule_slot(&role_j, due_dt),
+        Some("2026-12-26 10:00".to_string())
+    );
+    assert_eq!(find_due_role_schedule_slot(&role_j, early_dt), None);
+
+    // 2. Web content-hash fingerprint detects content changes on same URL
+    let web_v1 = CollectedInfoItem {
+        source_kind: "web".into(),
+        source_label: "example.com".into(),
+        title: "Notice v1".into(),
+        summary: "Today announcement A".into(),
+        url: "https://example.com/announcements".into(),
+        published_at: "2026-12-26 09:00".into(),
+        published_ts: 1798250400,
+    };
+    let web_v2 = CollectedInfoItem {
+        title: "Notice v2".into(),
+        summary: "Updated announcement B".into(),
+        ..web_v1.clone()
+    };
+    let fp_v1 = collected_item_fingerprint(&web_v1);
+    let fp_v2 = collected_item_fingerprint(&web_v2);
+    assert!(fp_v1.starts_with("w:https://example.com/announcements#"));
+    assert_ne!(fp_v1, fp_v2);
+
+    // 3. Exclude keywords blacklist filters out ads/giveaways even when include keyword matches
+    let ad_item = CollectedInfoItem {
+        source_kind: "rss".into(),
+        source_label: "Feed".into(),
+        title: "AI Token Giveaway Sponsored".into(),
+        summary: "Join our AI airdrop".into(),
+        url: "https://example.com/ad".into(),
+        published_at: "2026-12-26 09:00".into(),
+        published_ts: 1798250500,
+    };
+    let clean_item = CollectedInfoItem {
+        source_kind: "rss".into(),
+        source_label: "Feed".into(),
+        title: "AI Compiler Benchmark Release".into(),
+        summary: "Real engineering news".into(),
+        url: "https://example.com/real".into(),
+        published_at: "2026-12-26 09:00".into(),
+        published_ts: 1798250400,
+    };
+    let filtered = filter_and_dedup_collected_items_ex(
+        vec![ad_item, clean_item],
+        &["ai".into()],
+        &["giveaway".into(), "广告".into()],
+        10,
+    );
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].url, "https://example.com/real");
+
+    // 4. Storage: Invite ledger + Digest drafts + Source health + auto-cleanup on role deletion
+    let tmp = std::env::temp_dir().join(format!("tg_roles_r487_{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let st = Storage::open(tmp.join("panel.db"), tmp.join("dedup.db"), tmp.join("logs.db")).unwrap();
+
+    let role_rec = AccountRoleProfile {
+        id: "role_w236".into(),
+        name: "W236 Role".into(),
+        role_type: "inviter".into(),
+        ..Default::default()
+    };
+    st.upsert_account_role(&role_rec).unwrap();
+
+    assert!(st.record_role_invite_attempt("role_w236", "-100111", "@Alice").unwrap());
+    assert!(!st.record_role_invite_attempt("role_w236", "-100111", "alice").unwrap());
+    assert!(st.record_role_invite_attempt("role_w236", "-100222", "@Bob").unwrap());
+    assert_eq!(st.count_role_invite_ledger("role_w236"), 2);
+    let g1_set = st.get_role_invite_ledger_set("role_w236", "-100111").unwrap();
+    assert!(g1_set.contains("alice"));
+    assert!(!g1_set.contains("bob"));
+
+    let draft = RoleDigestDraft {
+        id: "draft_1".into(),
+        role_id: "role_w236".into(),
+        role_name: "W236 Role".into(),
+        digest_text: "Hello daily brief".into(),
+        parse_mode: "html".into(),
+        item_count: 3,
+        used_ai: true,
+        warnings: vec![],
+        target_groups: vec![],
+        sent_fingerprints: vec!["u:https://a.com".into()],
+        status: "pending".into(),
+        created_at: crate::storage::now_str(),
+        published_at: String::new(),
+    };
+    st.upsert_role_digest_draft(&draft).unwrap();
+    assert_eq!(st.list_role_digest_drafts().unwrap().len(), 1);
+
+    st.record_role_source_health_batch(
+        "role_w236",
+        &[("https://bad.example/rss".into(), "rss".into(), Err("HTTP 404".into()))],
+    )
+    .unwrap();
+    st.record_role_source_health_batch(
+        "role_w236",
+        &[("https://bad.example/rss".into(), "rss".into(), Err("HTTP 404".into()))],
+    )
+    .unwrap();
+    let health = st.list_all_role_source_health().unwrap();
+    assert_eq!(health["role_w236"][0].consecutive_failures, 2);
+    // Recovers to 0 on Ok
+    st.record_role_source_health_batch(
+        "role_w236",
+        &[("https://bad.example/rss".into(), "rss".into(), Ok(5))],
+    )
+    .unwrap();
+    assert_eq!(
+        st.list_all_role_source_health().unwrap()["role_w236"][0].consecutive_failures,
+        0
+    );
+
+    // Deleting role auto-cleans invite ledger, drafts, and source health
+    assert!(st.delete_account_role("role_w236").unwrap());
+    assert_eq!(st.count_role_invite_ledger("role_w236"), 0);
+    assert!(st.list_role_digest_drafts().unwrap().is_empty());
+    assert!(!st.list_all_role_source_health().unwrap().contains_key("role_w236"));
+
+    // 5. Account role conflict detection (high for inviter+engager, medium for >=3 enabled roles, ignores disabled)
+    let r_inv = AccountRoleProfile {
+        id: "c1".into(),
+        name: "Inviter A".into(),
+        role_type: "inviter".into(),
+        enabled: true,
+        account_ids: vec!["acc_mix".into()],
+        ..Default::default()
+    };
+    let r_eng = AccountRoleProfile {
+        id: "c2".into(),
+        name: "Engager B".into(),
+        role_type: "engager".into(),
+        enabled: true,
+        account_ids: vec!["acc_mix".into()],
+        ..Default::default()
+    };
+    let r_disabled = AccountRoleProfile {
+        id: "c3".into(),
+        name: "Disabled Inviter".into(),
+        role_type: "inviter".into(),
+        enabled: false,
+        account_ids: vec!["acc_ok".into()],
+        ..Default::default()
+    };
+    let r_eng_ok = AccountRoleProfile {
+        id: "c4".into(),
+        name: "Engager OK".into(),
+        role_type: "engager".into(),
+        enabled: true,
+        account_ids: vec!["acc_ok".into()],
+        ..Default::default()
+    };
+    let labels: HashMap<String, String> = [
+        ("acc_mix".into(), "+10001".into()),
+        ("acc_ok".into(), "+10002".into()),
+    ]
+    .into_iter()
+    .collect();
+    let conflicts = detect_account_role_conflicts(&[r_inv, r_eng, r_disabled, r_eng_ok], &labels);
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0]["account_id"], "acc_mix");
+    assert_eq!(conflicts[0]["severity"], "high");
+
+    // 6. RBAC route checks for Wave 236 role endpoints
+    assert!(role_allows_route("admin", "GET", "/api/roles/drafts"));
+    assert!(role_allows_route("operator", "POST", "/api/roles/drafts/d1/publish"));
+    assert!(role_allows_route("operator", "DELETE", "/api/roles/drafts/d1"));
+    assert!(role_allows_route("operator", "DELETE", "/api/roles/r1/invite-ledger"));
+    assert!(!role_allows_route("support", "GET", "/api/roles/drafts"));
+    assert!(!role_allows_route("support", "POST", "/api/roles/drafts/d1/publish"));
+    assert!(!role_allows_route("support", "DELETE", "/api/roles/r1/invite-ledger"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round488_wave237_weekdays_smart_split_ledger_backup_and_diagnostics() {
+    use std::collections::HashMap;
+    use std::io::Write;
+    use chrono::NaiveDateTime;
+    use crate::api::roles::{SaveAccountRoleReq, validate_and_build_role_profile};
+    use crate::api::system::{SystemDiagnosticsInput, evaluate_system_diagnostics};
+    use crate::auth::{AuthPrincipal, role_allows_route};
+    use crate::models::{
+        AccountConnection, AccountRecord, AccountRoleProfile, BroadcastTarget, RoleDigestDraft,
+    };
+    use crate::storage::Storage;
+    use crate::tasks::workers::role_tasks::{find_due_role_schedule_slot, split_digest_text_smart};
+
+    // 1. Weekday scheduling (2026-12-26 is Saturday=6; 2026-12-28 is Monday=1)
+    let mut role_wd = AccountRoleProfile {
+        id: "r_wd_1".into(),
+        name: "Weekday Collector".into(),
+        role_type: "collector".into(),
+        enabled: true,
+        schedule_enabled: true,
+        schedule_time: "09:00".into(),
+        schedule_weekdays: vec![1, 2, 3, 4, 5],
+        ..Default::default()
+    };
+    let sat_due = NaiveDateTime::parse_from_str("2026-12-26 09:05:00", "%Y-%m-%d %H:%M:%S").unwrap();
+    let mon_due = NaiveDateTime::parse_from_str("2026-12-28 09:05:00", "%Y-%m-%d %H:%M:%S").unwrap();
+    assert_eq!(find_due_role_schedule_slot(&role_wd, sat_due), None);
+    assert_eq!(
+        find_due_role_schedule_slot(&role_wd, mon_due),
+        Some("2026-12-28 09:00".to_string())
+    );
+    role_wd.schedule_weekdays.clear();
+    assert_eq!(
+        find_due_role_schedule_slot(&role_wd, sat_due),
+        Some("2026-12-26 09:00".to_string())
+    );
+
+    // 2. Smart multi-message HTML digest splitting (splits cleanly on line breaks, <= max_utf16)
+    let short_msg = "<b>Daily Brief</b>\n1. Item A";
+    assert_eq!(split_digest_text_smart(short_msg, 3900), vec![short_msg.to_string()]);
+
+    let mut long_lines = vec!["<b>每日行业精选 · 2026-12-26</b>".to_string()];
+    for i in 1..=30 {
+        long_lines.push(format!(
+            "{i}. <a href=\"https://example.com/item/{i}\">新闻条目 #{i}：关于云计算与人工智能系统架构演进的深度长文摘要说明</a>"
+        ));
+    }
+    let long_digest = long_lines.join("\n");
+    let chunks = split_digest_text_smart(&long_digest, 600);
+    assert!(chunks.len() >= 2 && chunks.len() <= 5);
+    for ch in &chunks {
+        assert!(ch.encode_utf16().count() <= 600);
+        assert_eq!(ch.matches("<a ").count(), ch.matches("</a>").count());
+    }
+
+    // 3. Backup ZIP restore parity for role_digest_seen, role_invite_ledger, role_digest_drafts
+    let tmp = std::env::temp_dir().join(format!("tg_roles_r488_{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let st = Storage::open(tmp.join("panel.db"), tmp.join("dedup.db"), tmp.join("logs.db")).unwrap();
+
+    let now_ts = chrono::Utc::now().timestamp();
+    let seen_map: HashMap<String, Vec<(String, i64)>> = [(
+        "r_bak_1".into(),
+        vec![("u:https://example.com/post-1".into(), now_ts)],
+    )]
+    .into_iter()
+    .collect();
+    let invite_map: HashMap<String, Vec<(String, i64)>> = [(
+        "r_bak_1".into(),
+        vec![("-100999::alice".into(), now_ts)],
+    )]
+    .into_iter()
+    .collect();
+    let draft_rec = RoleDigestDraft {
+        id: "draft_bak_1".into(),
+        role_id: "r_bak_1".into(),
+        role_name: "Backup Collector".into(),
+        digest_text: "Backup draft body".into(),
+        parse_mode: "html".into(),
+        item_count: 2,
+        used_ai: false,
+        warnings: vec![],
+        target_groups: vec![],
+        sent_fingerprints: vec!["u:https://example.com/post-1".into()],
+        status: "pending".into(),
+        created_at: crate::storage::now_str(),
+        published_at: String::new(),
+    };
+    let mut zbuf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut zbuf);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("backup_meta.json", opts).unwrap();
+        zw.write_all(br#"{"engine":"mysql","exported_at":"2026-12-26 22:00:00"}"#)
+            .unwrap();
+        zw.start_file("account_roles.json", opts).unwrap();
+        zw.write_all(
+            serde_json::to_string(&vec![AccountRoleProfile {
+                id: "r_bak_1".into(),
+                name: "Backup Collector".into(),
+                role_type: "collector".into(),
+                ..Default::default()
+            }])
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+        zw.start_file("role_digest_seen.json", opts).unwrap();
+        zw.write_all(serde_json::to_string(&seen_map).unwrap().as_bytes())
+            .unwrap();
+        zw.start_file("role_invite_ledger.json", opts).unwrap();
+        zw.write_all(serde_json::to_string(&invite_map).unwrap().as_bytes())
+            .unwrap();
+        zw.start_file("role_digest_drafts.json", opts).unwrap();
+        zw.write_all(serde_json::to_string(&vec![draft_rec]).unwrap().as_bytes())
+            .unwrap();
+        zw.finish().unwrap();
+    }
+    st.restore_from_backup_zip(zbuf.get_ref()).unwrap();
+    assert!(
+        st.get_role_digest_seen_set("r_bak_1")
+            .unwrap()
+            .contains("u:https://example.com/post-1")
+    );
+    assert!(
+        st.get_role_invite_ledger_set("r_bak_1", "-100999")
+            .unwrap()
+            .contains("alice")
+    );
+    let restored_drafts = st.list_role_digest_drafts().unwrap();
+    assert_eq!(restored_drafts.len(), 1);
+    assert_eq!(restored_drafts[0].id, "draft_bak_1");
+
+    // 4. System diagnostics Check #9 ("account_roles_health")
+    let diag_none = evaluate_system_diagnostics(&SystemDiagnosticsInput {
+        is_admin: true,
+        total_accounts: 2,
+        healthy_accounts: 2,
+        auto_backup_enabled: true,
+        total_roles: 0,
+        ..Default::default()
+    });
+    assert!(diag_none.checks.iter().all(|c| c.key != "account_roles_health"));
+
+    let diag_ok = evaluate_system_diagnostics(&SystemDiagnosticsInput {
+        is_admin: true,
+        total_accounts: 2,
+        healthy_accounts: 2,
+        auto_backup_enabled: true,
+        total_roles: 3,
+        ..Default::default()
+    });
+    let c_ok = diag_ok
+        .checks
+        .iter()
+        .find(|c| c.key == "account_roles_health")
+        .unwrap();
+    assert_eq!(c_ok.level, "ok");
+
+    let diag_warn = evaluate_system_diagnostics(&SystemDiagnosticsInput {
+        is_admin: true,
+        total_accounts: 2,
+        healthy_accounts: 2,
+        auto_backup_enabled: true,
+        total_roles: 3,
+        role_conflicts_high: 1,
+        broken_role_sources: 2,
+        pending_role_drafts: 1,
+        ..Default::default()
+    });
+    let c_warn = diag_warn
+        .checks
+        .iter()
+        .find(|c| c.key == "account_roles_health")
+        .unwrap();
+    assert_eq!(c_warn.level, "warn");
+    assert!(c_warn.summary.contains("冲突"));
+    assert!(c_warn.summary.contains("信息源"));
+    assert!(c_warn.summary.contains("草稿"));
+
+    let diag_err = evaluate_system_diagnostics(&SystemDiagnosticsInput {
+        is_admin: true,
+        total_accounts: 2,
+        healthy_accounts: 2,
+        auto_backup_enabled: true,
+        total_roles: 3,
+        dead_account_roles: 1,
+        ..Default::default()
+    });
+    let c_err = diag_err
+        .checks
+        .iter()
+        .find(|c| c.key == "account_roles_health")
+        .unwrap();
+    assert_eq!(c_err.level, "error");
+
+    // 5. Validation blocks SSRF cover image URL & normalizes weekdays / silent mins
+    let now = crate::storage::now_str();
+    let acc = AccountRecord {
+        id: "acc_r488".into(),
+        session_path: "acc_r488.session".into(),
+        json_path: "acc_r488.json".into(),
+        phone: "+15550004881".into(),
+        fingerprint: "fp_r488".into(),
+        name: "R488".into(),
+        username: "u_r488".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec![],
+        is_master: false,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    st.upsert_account(&acc).unwrap();
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let target = BroadcastTarget {
+        account_id: acc.id.clone(),
+        account_label: acc.display_label(),
+        group_id: -100488,
+        group_title: "测试群".into(),
+        group_type: "超级群".into(),
+        access_hash: Some(1),
+        peer_kind: "channel".into(),
+        topic_id: None,
+    };
+    let ssrf_cover_req = SaveAccountRoleReq {
+        name: "Bad Cover".into(),
+        role_type: "collector".into(),
+        enabled: true,
+        account_ids: vec![acc.id.clone()],
+        target_groups: vec![target.clone()],
+        collector_rss_urls: vec!["https://example.com/rss".into()],
+        collector_cover_image_url: "http://127.0.0.1/internal.png".into(),
+        ..Default::default()
+    };
+    assert!(validate_and_build_role_profile(ssrf_cover_req, None, &admin, &st).is_err());
+
+    let valid_req = SaveAccountRoleReq {
+        name: "Valid Cover & Weekdays".into(),
+        role_type: "collector".into(),
+        enabled: true,
+        account_ids: vec![acc.id.clone()],
+        target_groups: vec![target],
+        schedule_weekdays: vec![5, 1, 9, 0, 5, 3],
+        engage_min_silent_mins: Some(99999),
+        collector_rss_urls: vec!["https://example.com/rss".into()],
+        collector_cover_image_url: "https://example.com/cover.jpg".into(),
+        ..Default::default()
+    };
+    let built = validate_and_build_role_profile(valid_req, None, &admin, &st).unwrap();
+    assert_eq!(built.schedule_weekdays, vec![1, 3, 5]);
+    assert_eq!(built.engage_min_silent_mins, 10080);
+    assert_eq!(built.collector_cover_image_url, "https://example.com/cover.jpg");
+
+    // 6. RBAC route checks for Wave 237 role export/import endpoints
+    assert!(role_allows_route("admin", "GET", "/api/roles/export"));
+    assert!(role_allows_route("operator", "GET", "/api/roles/export"));
+    assert!(role_allows_route("operator", "POST", "/api/roles/import"));
+    assert!(!role_allows_route("support", "GET", "/api/roles/export"));
+    assert!(!role_allows_route("support", "POST", "/api/roles/import"));
+    assert!(!role_allows_route("viewer", "GET", "/api/roles/export"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 
 
 

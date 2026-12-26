@@ -555,6 +555,10 @@ pub enum TaskKind {
     CleanDialogs,
     /// 批量同步账号已加群/频道缓存（供定时刷新群组资产库）
     SyncGroups,
+    /// 账号角色：气氛活跃员（群聊 AI 拟人接话 / 话术发言 / 随机点赞表态）
+    RoleEngage,
+    /// 账号角色：每日信息收集员（RSS / 网页 / Telegram 源频道采集 + AI 日报整理发布）
+    RoleDigest,
 }
 
 impl TaskKind {
@@ -582,6 +586,8 @@ impl TaskKind {
             Self::SpamAppeal => "spam_appeal",
             Self::CleanDialogs => "clean_dialogs",
             Self::SyncGroups => "sync_groups",
+            Self::RoleEngage => "role_engage",
+            Self::RoleDigest => "role_digest",
         }
     }
 
@@ -609,6 +615,8 @@ impl TaskKind {
             "spam_appeal" => Some(Self::SpamAppeal),
             "clean_dialogs" => Some(Self::CleanDialogs),
             "sync_groups" => Some(Self::SyncGroups),
+            "role_engage" => Some(Self::RoleEngage),
+            "role_digest" => Some(Self::RoleDigest),
             _ => None,
         }
     }
@@ -638,6 +646,8 @@ impl TaskKind {
             Self::SpamAppeal => "SpamBot申诉",
             Self::CleanDialogs => "清理历史会话",
             Self::SyncGroups => "同步群缓存",
+            Self::RoleEngage => "角色活跃气氛",
+            Self::RoleDigest => "每日信息收集",
         }
     }
 }
@@ -2128,6 +2138,353 @@ pub struct BotSubscriberRecord {
     pub blocked: bool,
     pub first_seen_at: String,
     pub last_seen_at: String,
+}
+
+fn default_true_role() -> bool {
+    true
+}
+
+fn default_role_invite_daily_limit() -> usize {
+    15
+}
+
+fn default_role_invite_interval() -> u64 {
+    25
+}
+
+fn default_role_engage_reaction_emojis() -> Vec<String> {
+    vec![
+        "👍".to_string(),
+        "🔥".to_string(),
+        "❤️".to_string(),
+        "👏".to_string(),
+        "🎉".to_string(),
+    ]
+}
+
+fn default_role_engage_reaction_prob() -> u8 {
+    60
+}
+
+fn default_role_engage_msgs_per_run() -> usize {
+    2
+}
+
+fn default_role_engage_interval_min() -> u64 {
+    15
+}
+
+fn default_role_engage_interval_max() -> u64 {
+    45
+}
+
+fn default_role_engage_ctx_msgs() -> usize {
+    10
+}
+
+fn default_role_collector_lookback_hours() -> u32 {
+    24
+}
+
+fn default_role_collector_max_items() -> usize {
+    10
+}
+
+fn default_role_collector_parse_mode() -> String {
+    "plain".to_string()
+}
+
+fn default_role_invite_multi_group_mode() -> String {
+    "round_robin".to_string()
+}
+fn default_role_engage_skip_self_n() -> usize {
+    2
+}
+
+/// 账号业务角色矩阵配置（支持「拉群专员」「气氛活跃员」「每日信息收集员」三类可调度角色）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountRoleProfile {
+    pub id: String,
+    pub name: String,
+    /// `"inviter"`（拉群专员）| `"engager"`（气氛活跃员）| `"collector"`（每日信息收集员）
+    pub role_type: String,
+    #[serde(default = "default_true_role")]
+    pub enabled: bool,
+    /// 承担该角色的账号 ID 列表（支持多号错峰协同）
+    #[serde(default)]
+    pub account_ids: Vec<String>,
+    /// 角色人设 / 说话风格 / 编辑视角提示词
+    #[serde(default)]
+    pub persona_prompt: String,
+    /// 负责的目标群组或频道（支持话题群 `topic_id`）
+    #[serde(default)]
+    pub target_groups: Vec<BroadcastTarget>,
+    #[serde(default)]
+    pub remark: String,
+
+    // ---- 每日定时自动调度 ----
+    #[serde(default)]
+    pub schedule_enabled: bool,
+    /// 每日自动执行时间（`HH:MM`，支持逗号分隔多个时段如 `"09:00,15:00,21:00"`）
+    #[serde(default)]
+    pub schedule_time: String,
+    /// 每日定时随机抖动偏移（±分钟，0–60，防每日分秒不差整点触发暴露自动化特征）
+    #[serde(default)]
+    pub schedule_jitter_mins: u32,
+    /// 可选星期几排班过滤（1=周一…7=周日；留空表示每日执行，如 `[1,2,3,4,5]` 仅工作日）
+    #[serde(default)]
+    pub schedule_weekdays: Vec<u8>,
+    /// 可选活跃时间窗口起（`HH:MM`）
+    #[serde(default)]
+    pub active_start: String,
+    /// 可选活跃时间窗口止（`HH:MM`）
+    #[serde(default)]
+    pub active_end: String,
+
+    // ---- 1. 拉群专员（inviter）专属配置 ----
+    #[serde(default)]
+    pub invite_group_link: String,
+    #[serde(default)]
+    pub invite_targets: Vec<String>,
+    #[serde(default)]
+    pub invite_lead_tag: String,
+    /// 可选：仅拉取处于指定 CRM 状态的线索（如 `["new","contacted","replied"]`；留空则自动排除 `ignored`）
+    #[serde(default)]
+    pub invite_lead_statuses: Vec<String>,
+    /// 跨天自动跳过本角色在该目标群已邀请过或触发隐私拒绝的用户（防白耗拉人配额与 PEER_FLOOD）
+    #[serde(default = "default_true_role")]
+    pub invite_skip_already_invited: bool,
+    /// 拉群成功后自动回写给 CRM 线索的新标签（如 `"已进群"`，留空则仅推进状态为 `contacted`）
+    #[serde(default)]
+    pub invite_mark_lead_tag: String,
+    /// 绑定多个目标群时的切换策略：`"round_robin"`（每次运行轮换下一个群）| `"first"`（仅首个群）
+    #[serde(default = "default_role_invite_multi_group_mode")]
+    pub invite_multi_group_mode: String,
+    /// 多群轮换持久化游标
+    #[serde(default)]
+    pub invite_group_cursor: usize,
+    #[serde(default = "default_role_invite_daily_limit")]
+    pub invite_daily_limit: usize,
+    #[serde(default = "default_role_invite_interval")]
+    pub invite_interval_secs: u64,
+    #[serde(default)]
+    pub invite_standby_tag: String,
+
+    // ---- 2. 气氛活跃员（engager）专属配置 ----
+    #[serde(default = "default_true_role")]
+    pub engage_use_ai: bool,
+    #[serde(default = "default_true_role")]
+    pub engage_reply_to_recent: bool,
+    /// 多号差异化子人设池（每账号按索引轮换独立子人设，杜绝同组多号口吻雷同）
+    #[serde(default)]
+    pub engage_persona_pool: Vec<String>,
+    /// 双簧协同暖群模式（同群有 ≥2 个健康账号时，后一号自动承接前一号刚发的消息自然接梗）
+    #[serde(default)]
+    pub engage_duo_mode: bool,
+    /// 防自嗨护栏：若群内最近 N 条消息均由本角色矩阵账号发出则跳过本轮发言（0=关闭，默认 2）
+    #[serde(default = "default_role_engage_skip_self_n")]
+    pub engage_skip_if_self_last_n: usize,
+    /// 群热度自适应：若近 X 分钟内群友已有 ≥5 条真实讨论则静默让位，避免强行插话（0=关闭）
+    #[serde(default)]
+    pub engage_skip_if_recent_busy_mins: u32,
+    /// 沉默群精准破冰：仅当群内最近一条消息距今已超过 X 分钟真正冷场时才出手活跃（0=不限制）
+    #[serde(default)]
+    pub engage_min_silent_mins: u32,
+    #[serde(default)]
+    pub engage_scripts: Vec<String>,
+    #[serde(default = "default_role_engage_reaction_emojis")]
+    pub engage_reaction_emojis: Vec<String>,
+    #[serde(default = "default_role_engage_reaction_prob")]
+    pub engage_reaction_probability: u8,
+    #[serde(default = "default_role_engage_msgs_per_run")]
+    pub engage_messages_per_run: usize,
+    #[serde(default = "default_role_engage_interval_min")]
+    pub engage_interval_min: u64,
+    #[serde(default = "default_role_engage_interval_max")]
+    pub engage_interval_max: u64,
+    #[serde(default = "default_role_engage_ctx_msgs")]
+    pub engage_context_messages: usize,
+
+    // ---- 3. 每日信息收集员（collector）专属配置 ----
+    #[serde(default)]
+    pub collector_rss_urls: Vec<String>,
+    #[serde(default)]
+    pub collector_web_urls: Vec<String>,
+    #[serde(default)]
+    pub collector_tg_channels: Vec<String>,
+    #[serde(default)]
+    pub collector_keywords: Vec<String>,
+    /// 排除关键词黑名单（命中标题或摘要即剔除，如 广告 / 招聘 / 抽奖）
+    #[serde(default)]
+    pub collector_exclude_keywords: Vec<String>,
+    #[serde(default = "default_role_collector_lookback_hours")]
+    pub collector_lookback_hours: u32,
+    #[serde(default = "default_role_collector_max_items")]
+    pub collector_max_items: usize,
+    #[serde(default = "default_true_role")]
+    pub collector_use_ai: bool,
+    #[serde(default)]
+    pub collector_digest_prompt: String,
+    #[serde(default)]
+    pub collector_header_title: String,
+    #[serde(default = "default_role_collector_parse_mode")]
+    pub collector_parse_mode: String,
+    #[serde(default)]
+    pub collector_silent: bool,
+    #[serde(default = "default_true_role")]
+    pub collector_no_webpage: bool,
+    #[serde(default)]
+    pub collector_pin_after_send: bool,
+    /// 先审后发草稿模式：抓取整理后先进入待审草稿箱，由运营审核/微调后再一键发布至全部目标群
+    #[serde(default)]
+    pub collector_review_mode: bool,
+    /// 发布后同步推送一份结构化事件到系统出站 Webhook
+    #[serde(default)]
+    pub collector_notify_webhook: bool,
+    /// 可选：发布后同步转发给指定托管 Telegram Bot 的活跃订阅者（留空不启用）
+    #[serde(default)]
+    pub collector_notify_bot_id: String,
+    /// 可选：每日简报附带的公网 HTTPS 封面头图 URL（留空发纯文）
+    #[serde(default)]
+    pub collector_cover_image_url: String,
+
+    // ---- 运行态统计 ----
+    #[serde(default)]
+    pub last_run_at: String,
+    #[serde(default)]
+    pub last_run_slot: String,
+    #[serde(default)]
+    pub last_status: String,
+    #[serde(default)]
+    pub total_runs: u64,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+impl Default for AccountRoleProfile {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            role_type: "engager".to_string(),
+            enabled: true,
+            account_ids: Vec::new(),
+            persona_prompt: String::new(),
+            target_groups: Vec::new(),
+            remark: String::new(),
+            schedule_enabled: false,
+            schedule_time: String::new(),
+            schedule_jitter_mins: 0,
+            schedule_weekdays: Vec::new(),
+            active_start: String::new(),
+            active_end: String::new(),
+            invite_group_link: String::new(),
+            invite_targets: Vec::new(),
+            invite_lead_tag: String::new(),
+            invite_lead_statuses: Vec::new(),
+            invite_skip_already_invited: true,
+            invite_mark_lead_tag: String::new(),
+            invite_multi_group_mode: default_role_invite_multi_group_mode(),
+            invite_group_cursor: 0,
+            invite_daily_limit: default_role_invite_daily_limit(),
+            invite_interval_secs: default_role_invite_interval(),
+            invite_standby_tag: String::new(),
+            engage_use_ai: true,
+            engage_reply_to_recent: true,
+            engage_persona_pool: Vec::new(),
+            engage_duo_mode: false,
+            engage_skip_if_self_last_n: default_role_engage_skip_self_n(),
+            engage_skip_if_recent_busy_mins: 0,
+            engage_min_silent_mins: 0,
+            engage_scripts: Vec::new(),
+            engage_reaction_emojis: default_role_engage_reaction_emojis(),
+            engage_reaction_probability: default_role_engage_reaction_prob(),
+            engage_messages_per_run: default_role_engage_msgs_per_run(),
+            engage_interval_min: default_role_engage_interval_min(),
+            engage_interval_max: default_role_engage_interval_max(),
+            engage_context_messages: default_role_engage_ctx_msgs(),
+            collector_rss_urls: Vec::new(),
+            collector_web_urls: Vec::new(),
+            collector_tg_channels: Vec::new(),
+            collector_keywords: Vec::new(),
+            collector_exclude_keywords: Vec::new(),
+            collector_lookback_hours: default_role_collector_lookback_hours(),
+            collector_max_items: default_role_collector_max_items(),
+            collector_use_ai: true,
+            collector_digest_prompt: String::new(),
+            collector_header_title: String::new(),
+            collector_parse_mode: default_role_collector_parse_mode(),
+            collector_silent: false,
+            collector_no_webpage: true,
+            collector_pin_after_send: false,
+            collector_review_mode: false,
+            collector_notify_webhook: false,
+            collector_notify_bot_id: String::new(),
+            collector_cover_image_url: String::new(),
+            last_run_at: String::new(),
+            last_run_slot: String::new(),
+            last_status: String::new(),
+            total_runs: 0,
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+}
+
+/// 信息收集员「先审后发」待审核简报草稿记录。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoleDigestDraft {
+    pub id: String,
+    pub role_id: String,
+    pub role_name: String,
+    pub digest_text: String,
+    pub parse_mode: String,
+    pub item_count: usize,
+    pub used_ai: bool,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub target_groups: Vec<BroadcastTarget>,
+    #[serde(default)]
+    pub sent_fingerprints: Vec<String>,
+    /// `"pending"` | `"published"` | `"discarded"`
+    pub status: String,
+    pub created_at: String,
+    #[serde(default)]
+    pub published_at: String,
+}
+
+/// 信息收集员单个来源的健康度追踪记录（用于标红长期 404/超时失效的 RSS/网页/TG 源）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RoleSourceHealthRecord {
+    pub source_key: String,
+    /// `"rss"` | `"web"` | `"telegram"`
+    pub source_kind: String,
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    #[serde(default)]
+    pub last_ok_at: String,
+    #[serde(default)]
+    pub last_error_at: String,
+    #[serde(default)]
+    pub last_error: String,
+    #[serde(default)]
+    pub last_item_count: usize,
+}
+
+/// 信息收集员单条抓取摘要（供预览与 AI 日报合成共用）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollectedInfoItem {
+    /// `"rss"` | `"web"` | `"telegram"`
+    pub source_kind: String,
+    pub source_label: String,
+    pub title: String,
+    pub summary: String,
+    pub url: String,
+    pub published_at: String,
+    pub published_ts: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

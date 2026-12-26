@@ -55,6 +55,10 @@ pub struct SqliteSnapshot {
     pub api_keys: Vec<ApiKeyRecord>,
     pub relay_presets: Vec<crate::models::RelayPreset>,
     pub group_annotations: Vec<crate::models::GroupAnnotation>,
+    pub account_roles: Vec<crate::models::AccountRoleProfile>,
+    pub role_digest_seen: HashMap<String, Vec<(String, i64)>>,
+    pub role_invite_ledger: HashMap<String, Vec<(String, i64)>>,
+    pub role_digest_drafts: Vec<crate::models::RoleDigestDraft>,
     pub warmup_runs: HashMap<String, u32>,
     pub auto_reply_rule_stats: HashMap<String, crate::models::AutoReplyRuleHitStats>,
     pub auto_reply_cooldowns: Vec<(String, i64, String, i64)>,
@@ -595,6 +599,10 @@ impl SqliteStore {
             api_keys: Vec::new(),
             relay_presets: Vec::new(),
             group_annotations: Vec::new(),
+            account_roles: Vec::new(),
+            role_digest_seen: HashMap::new(),
+            role_invite_ledger: HashMap::new(),
+            role_digest_drafts: Vec::new(),
             warmup_runs: HashMap::new(),
             auto_reply_rule_stats: HashMap::new(),
             auto_reply_cooldowns: Vec::new(),
@@ -1095,6 +1103,60 @@ impl SqliteStore {
                 {
                     if let Ok(list) = serde_json::from_str::<Vec<crate::models::GroupAnnotation>>(&raw_ann) {
                         snap.group_annotations = list;
+                    }
+                }
+                if let Ok(Some(raw_roles)) = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'account_roles_json'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                {
+                    if let Ok(list) = serde_json::from_str::<Vec<crate::models::AccountRoleProfile>>(&raw_roles) {
+                        snap.account_roles = list;
+                    }
+                }
+                if let Ok(Some(raw_seen)) = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'role_digest_seen_json'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                {
+                    if let Ok(map) =
+                        serde_json::from_str::<HashMap<String, Vec<(String, i64)>>>(&raw_seen)
+                    {
+                        snap.role_digest_seen = map;
+                    }
+                }
+                if let Ok(Some(raw_inv)) = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'role_invite_ledger_json'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                {
+                    if let Ok(map) =
+                        serde_json::from_str::<HashMap<String, Vec<(String, i64)>>>(&raw_inv)
+                    {
+                        snap.role_invite_ledger = map;
+                    }
+                }
+                if let Ok(Some(raw_drafts)) = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'role_digest_drafts_json'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                {
+                    if let Ok(list) =
+                        serde_json::from_str::<Vec<crate::models::RoleDigestDraft>>(&raw_drafts)
+                    {
+                        snap.role_digest_drafts = list;
                     }
                 }
                 if let Ok(Some(raw_bots)) = conn

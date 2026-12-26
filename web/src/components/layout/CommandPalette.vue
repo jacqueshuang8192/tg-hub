@@ -246,6 +246,13 @@ const items = computed<PaletteEntry[]>(() => {
         run: () => emit('select-tab', 'bots'),
       },
       {
+        id: 'sub:account_roles',
+        group: '子模块直达',
+        title: '账号角色矩阵（拉群专员 / 气氛活跃员 / 每日信息收集员）',
+        desc: '为账号分配拉人进群、AI 拟人暖群活跃或每日 RSS/网页/频道资讯收集发群角色，支持每日自动排班',
+        run: () => emit('select-tab', 'roles'),
+      },
+      {
         id: 'sub:bots_global_events',
         group: '子模块直达',
         title: '全矩阵多 Bot 聚合实时监控大屏',

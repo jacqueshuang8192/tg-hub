@@ -12,6 +12,7 @@ pub mod groups;
 pub mod growth;
 pub mod history;
 pub mod profile;
+pub mod roles;
 pub mod system;
 
 use std::collections::{HashMap, HashSet};
@@ -242,6 +243,45 @@ pub fn build_router(state: AppState) -> Router {
         .route("/accounts/batch-test-proxy", post(accounts::batch_test_proxy))
         .route("/accounts/batch-refresh-groups", post(accounts::batch_refresh_groups))
         .route("/accounts/warmup", post(accounts::start_warmup_task))
+        // Account Roles & Automated Playbooks (Inviter / Engager / Daily Collector)
+        .route(
+            "/roles",
+            get(roles::list_account_roles_handler).post(roles::save_account_role_handler),
+        )
+        .route(
+            "/roles/batch-toggle",
+            post(roles::batch_toggle_account_roles_handler),
+        )
+        .route("/roles/export", get(roles::export_account_roles_handler))
+        .route("/roles/import", post(roles::import_account_roles_handler))
+        .route("/roles/drafts", get(roles::list_role_digest_drafts_handler))
+        .route(
+            "/roles/drafts/{draft_id}/publish",
+            post(roles::publish_role_digest_draft_handler),
+        )
+        .route(
+            "/roles/drafts/{draft_id}",
+            delete(roles::delete_role_digest_draft_handler),
+        )
+        .route("/roles/{id}", delete(roles::delete_account_role_handler))
+        .route("/roles/{id}/toggle", patch(roles::toggle_account_role_handler))
+        .route("/roles/{id}/run", post(roles::run_account_role_handler))
+        .route(
+            "/roles/{id}/preview-digest",
+            post(roles::preview_role_digest_handler),
+        )
+        .route(
+            "/roles/{id}/preview-engage",
+            post(roles::preview_role_engage_handler),
+        )
+        .route(
+            "/roles/{id}/seen-digest",
+            delete(roles::clear_role_digest_seen_handler),
+        )
+        .route(
+            "/roles/{id}/invite-ledger",
+            delete(roles::clear_role_invite_ledger_handler),
+        )
         .route("/accounts/engage", post(growth::start_engage_task))
         .route("/accounts/appeal-restriction", post(growth::start_spam_appeal_task))
         .route("/accounts/clean-dialogs", post(growth::start_clean_dialogs_task))

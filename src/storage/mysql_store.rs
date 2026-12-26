@@ -4071,6 +4071,98 @@ impl MysqlStore {
                 report.group_annotations += added_anns;
             }
         }
+        if !snap.account_roles.is_empty() {
+            let _guard = Storage::account_roles_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut merged: Vec<crate::models::AccountRoleProfile> = self
+                .get_meta_value("account_roles_json")?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            let mut added_roles = 0usize;
+            for role in snap.account_roles {
+                if role.id.trim().is_empty() || role.name.trim().is_empty() {
+                    continue;
+                }
+                if let Some(pos) = merged.iter().position(|x| x.id == role.id) {
+                    merged[pos] = role;
+                    added_roles += 1;
+                } else if merged.len() < Storage::MAX_ACCOUNT_ROLES {
+                    merged.push(role);
+                    added_roles += 1;
+                }
+            }
+            if added_roles > 0 {
+                let raw = serde_json::to_string(&merged)
+                    .map_err(|e| AppError::internal(format!("序列化账号角色配置失败: {e}")))?;
+                self.set_meta_value("account_roles_json", &raw)?;
+                report.account_roles += added_roles;
+            }
+        }
+        if !snap.role_digest_seen.is_empty() {
+            let _guard = Storage::role_digest_seen_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut merged: HashMap<String, Vec<(String, i64)>> = self
+                .get_meta_value("role_digest_seen_json")?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            for (rid, entries) in snap.role_digest_seen {
+                let bucket = merged.entry(rid).or_default();
+                for (fp, ts) in entries {
+                    if let Some(pos) = bucket.iter().position(|(k, _)| k == &fp) {
+                        bucket[pos].1 = bucket[pos].1.max(ts);
+                    } else if bucket.len() < 240 {
+                        bucket.push((fp, ts));
+                    }
+                }
+            }
+            if let Ok(raw) = serde_json::to_string(&merged) {
+                let _ = self.set_meta_value("role_digest_seen_json", &raw);
+            }
+        }
+        if !snap.role_invite_ledger.is_empty() {
+            let _guard = Storage::role_invite_ledger_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut merged: HashMap<String, Vec<(String, i64)>> = self
+                .get_meta_value("role_invite_ledger_json")?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            for (rid, entries) in snap.role_invite_ledger {
+                let bucket = merged.entry(rid).or_default();
+                for (k, ts) in entries {
+                    if let Some(pos) = bucket.iter().position(|(ek, _)| ek == &k) {
+                        bucket[pos].1 = bucket[pos].1.max(ts);
+                    } else if bucket.len() < 3000 {
+                        bucket.push((k, ts));
+                    }
+                }
+            }
+            if let Ok(raw) = serde_json::to_string(&merged) {
+                let _ = self.set_meta_value("role_invite_ledger_json", &raw);
+            }
+        }
+        if !snap.role_digest_drafts.is_empty() {
+            let _guard = Storage::role_digest_drafts_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut merged: Vec<crate::models::RoleDigestDraft> = self
+                .get_meta_value("role_digest_drafts_json")?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            for draft in snap.role_digest_drafts {
+                if draft.id.trim().is_empty() || merged.iter().any(|d| d.id == draft.id) {
+                    continue;
+                }
+                if merged.len() < 60 {
+                    merged.push(draft);
+                }
+            }
+            if let Ok(raw) = serde_json::to_string(&merged) {
+                let _ = self.set_meta_value("role_digest_drafts_json", &raw);
+            }
+        }
         if !snap.warmup_runs.is_empty() {
             let _guard = Storage::warmup_runs_lock()
                 .lock()

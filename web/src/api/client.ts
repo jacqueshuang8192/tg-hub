@@ -11,6 +11,8 @@ import type {
   AccountLiveProfile,
   AccountPrivacySnapshot,
   AccountRecord,
+  AccountRoleProfile,
+  AccountRolesListResponse,
   ActiveDeviceInfo,
   WebAuthorizationInfo,
   AdminLogEventItem,
@@ -81,6 +83,10 @@ import type {
   ProxyTestResult,
   ProxyType,
   RelayPreset,
+  RoleDigestDraft,
+  RoleDigestPreviewResult,
+  RoleEngagePreviewResult,
+  SaveAccountRolePayload,
   ScheduledJob,
   ScheduledMessageItem,
   ScrapedLead,
@@ -3908,5 +3914,99 @@ export const api = {
       body: fd,
     })
   },
+
+  // Account Roles Matrix
+  listAccountRoles: () => request<AccountRolesListResponse>('/api/roles'),
+  saveAccountRole: (payload: SaveAccountRolePayload) =>
+    request<{ ok: boolean; role: AccountRoleProfile }>('/api/roles', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteAccountRole: (id: string) =>
+    request<{ ok: boolean; deleted: boolean }>(`/api/roles/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  toggleAccountRole: (id: string, payload: { enabled?: boolean; schedule_enabled?: boolean }) =>
+    request<{ ok: boolean; role: AccountRoleProfile }>(
+      `/api/roles/${encodeURIComponent(id)}/toggle`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    ),
+  runAccountRole: (id: string) =>
+    request<{ ok: boolean; task: TaskRecord }>(`/api/roles/${encodeURIComponent(id)}/run`, {
+      method: 'POST',
+    }),
+  previewRoleDigest: (id: string) =>
+    request<RoleDigestPreviewResult>(
+      `/api/roles/${encodeURIComponent(id)}/preview-digest`,
+      {
+        method: 'POST',
+      },
+    ),
+  previewRoleEngage: (id: string, payload?: { group_title?: string; sample_messages?: string[] }) =>
+    request<RoleEngagePreviewResult>(
+      `/api/roles/${encodeURIComponent(id)}/preview-engage`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload || {}),
+      },
+    ),
+  clearRoleDigestSeen: (id: string) =>
+    request<{ ok: boolean; cleared: number }>(
+      `/api/roles/${encodeURIComponent(id)}/seen-digest`,
+      {
+        method: 'DELETE',
+      },
+    ),
+  batchToggleAccountRoles: (payload: {
+    ids: string[]
+    enabled?: boolean
+    schedule_enabled?: boolean
+  }) =>
+    request<{ ok: boolean; updated: number; skipped_no_schedule: number }>(
+      '/api/roles/batch-toggle',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  clearRoleInviteLedger: (id: string) =>
+    request<{ ok: boolean; cleared: number }>(
+      `/api/roles/${encodeURIComponent(id)}/invite-ledger`,
+      {
+        method: 'DELETE',
+      },
+    ),
+  listRoleDigestDrafts: () =>
+    request<{ ok: boolean; drafts: RoleDigestDraft[] }>('/api/roles/drafts'),
+  publishRoleDigestDraft: (draftId: string, digest_text?: string) =>
+    request<{ ok: boolean; task: TaskRecord }>(
+      `/api/roles/drafts/${encodeURIComponent(draftId)}/publish`,
+      {
+        method: 'POST',
+        body: JSON.stringify(digest_text !== undefined ? { digest_text } : {}),
+      },
+    ),
+  deleteRoleDigestDraft: (draftId: string) =>
+    request<{ ok: boolean; deleted: boolean }>(
+      `/api/roles/drafts/${encodeURIComponent(draftId)}`,
+      {
+        method: 'DELETE',
+      },
+    ),
+  exportAccountRoles: () =>
+    request<{ ok: boolean; exported_at: string; count: number; roles: AccountRoleProfile[] }>(
+      '/api/roles/export',
+    ),
+  importAccountRoles: (roles: SaveAccountRolePayload[], fallback_account_ids?: string[]) =>
+    request<{ ok: boolean; imported: number; skipped: number; errors: string[] }>(
+      '/api/roles/import',
+      {
+        method: 'POST',
+        body: JSON.stringify({ roles, fallback_account_ids }),
+      },
+    ),
 }
 

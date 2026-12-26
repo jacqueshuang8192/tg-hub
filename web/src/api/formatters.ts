@@ -112,8 +112,49 @@ export function taskKindName(k: TaskKind): string {
     spam_appeal: 'SpamBot申诉',
     clean_dialogs: '清理历史会话',
     sync_groups: '同步群缓存',
+    role_engage: '角色活跃气氛',
+    role_digest: '每日信息收集',
   }
   return m[k] || k
+}
+
+/** 账号角色类型的中文展示名称、短标签与徽章语义色映射。 */
+export function accountRoleTypeMeta(roleType?: string | null): {
+  label: string
+  shortLabel: string
+  badgeClass: string
+  desc: string
+} {
+  switch (roleType) {
+    case 'inviter':
+      return {
+        label: '拉群专员',
+        shortLabel: '拉群',
+        badgeClass: 'badge-blue',
+        desc: '按名单或 CRM 线索标签分批拉人进目标群组，内置日限额与热备替补保护',
+      }
+    case 'engager':
+      return {
+        label: '气氛活跃员',
+        shortLabel: '活跃',
+        badgeClass: 'badge-amber',
+        desc: '读取群近期上下文，结合 AI 拟人接话、Spintax 话术池与 Emoji 表态错峰暖群',
+      }
+    case 'collector':
+      return {
+        label: '每日信息收集员',
+        shortLabel: '资讯',
+        badgeClass: 'badge-green',
+        desc: '聚合 RSS / 网页 / Telegram 频道最新资讯，AI 提炼每日简报并自动发布至目标群',
+      }
+    default:
+      return {
+        label: roleType || '自定义角色',
+        shortLabel: '角色',
+        badgeClass: 'badge-gray',
+        desc: '自定义账号角色自动化方案',
+      }
+  }
 }
 
 /** 将 RBAC 角色代码转换为中文展示名称。 */

@@ -1528,6 +1528,47 @@ pub fn spawn_scheduler(
                             }
                         }
                     }
+                    // 2.1 Check due scheduled AccountRoleProfiles (拉群专员 / 气氛活跃员 / 每日信息收集员)
+                    if let Ok(roles) = st_jobs.list_account_roles() {
+                        let now_dt = Local::now().naive_local();
+                        for role in roles {
+                            if cancel_jobs.is_cancelled() || tasks_jobs.is_shutting_down() {
+                                break;
+                            }
+                            if let Some(slot_key) =
+                                crate::tasks::workers::role_tasks::find_due_role_schedule_slot(
+                                    &role, now_dt,
+                                )
+                            {
+                                match crate::tasks::workers::role_tasks::start_account_role_task(
+                                    &st_jobs,
+                                    &tasks_jobs,
+                                    &role,
+                                    "schedule",
+                                    Some(&slot_key),
+                                ) {
+                                    Ok(t) => {
+                                        info!(
+                                            "scheduled account role '{}' ({}) triggered task {}",
+                                            role.name, role.role_type, t.id
+                                        );
+                                    }
+                                    Err(e) => {
+                                        let err_msg = format!("定时触发失败: {e}");
+                                        warn!(
+                                            "scheduled account role '{}' failed: {}",
+                                            role.name, err_msg
+                                        );
+                                        let _ = st_jobs.update_account_role_in_place(&role.id, |r| {
+                                            r.last_run_slot = slot_key.clone();
+                                            r.last_status = err_msg.clone();
+                                            r.updated_at = now_str();
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
                 })
                 .await;
             }

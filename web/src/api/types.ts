@@ -163,6 +163,8 @@ export type TaskKind =
   | 'spam_appeal'
   | 'clean_dialogs'
   | 'sync_groups'
+  | 'role_engage'
+  | 'role_digest'
 
 export interface TaskRecord {
   id: string
@@ -680,6 +682,7 @@ export interface SqliteMigrationReport {
   pending_bot_auto_deletes?: number
   managed_bots?: number
   bot_subscribers?: number
+  account_roles?: number
 }
 
 export interface BackupRestoreReport {
@@ -703,6 +706,7 @@ export interface BackupRestoreReport {
   pending_bot_auto_deletes?: number
   managed_bots?: number
   bot_subscribers?: number
+  account_roles?: number
 }
 
 export interface DbCompactReport {
@@ -741,6 +745,7 @@ export interface BackupInspectReport {
   pending_bot_auto_deletes?: number
   managed_bots?: number
   bot_subscribers?: number
+  account_roles?: number
 }
 
 export interface DialogFolderInfo {
@@ -1765,6 +1770,249 @@ export interface MatrixBotSubscriberSearchResponse {
   bots_matched: number
   returned: number
   items: MatrixBotSubscriberHit[]
+}
+
+export type AccountRoleType = 'inviter' | 'engager' | 'collector'
+
+export interface AccountRoleBadge {
+  id: string
+  name: string
+  role_type: AccountRoleType | string
+  enabled: boolean
+}
+
+export interface AccountRoleProfile {
+  id: string
+  name: string
+  role_type: AccountRoleType | string
+  enabled: boolean
+  account_ids: string[]
+  persona_prompt: string
+  target_groups: BroadcastTarget[]
+  remark: string
+  schedule_enabled: boolean
+  schedule_time: string
+  schedule_jitter_mins?: number
+  schedule_weekdays?: number[]
+  active_start: string
+  active_end: string
+  // Inviter
+  invite_group_link: string
+  invite_targets: string[]
+  invite_lead_tag: string
+  invite_lead_statuses?: string[]
+  invite_skip_already_invited?: boolean
+  invite_mark_lead_tag?: string
+  invite_multi_group_mode?: 'round_robin' | 'first' | string
+  invite_group_cursor?: number
+  invite_daily_limit: number
+  invite_interval_secs: number
+  invite_standby_tag: string
+  // Engager
+  engage_use_ai: boolean
+  engage_reply_to_recent: boolean
+  engage_persona_pool?: string[]
+  engage_duo_mode?: boolean
+  engage_skip_if_self_last_n?: number
+  engage_skip_if_recent_busy_mins?: number
+  engage_min_silent_mins?: number
+  engage_scripts: string[]
+  engage_reaction_emojis: string[]
+  engage_reaction_probability: number
+  engage_messages_per_run: number
+  engage_interval_min: number
+  engage_interval_max: number
+  engage_context_messages: number
+  // Collector
+  collector_rss_urls: string[]
+  collector_web_urls: string[]
+  collector_tg_channels: string[]
+  collector_keywords: string[]
+  collector_exclude_keywords?: string[]
+  collector_lookback_hours: number
+  collector_max_items: number
+  collector_use_ai: boolean
+  collector_digest_prompt: string
+  collector_header_title: string
+  collector_parse_mode: 'html' | 'markdown' | 'plain' | string
+  collector_silent: boolean
+  collector_no_webpage: boolean
+  collector_pin_after_send: boolean
+  collector_review_mode?: boolean
+  collector_notify_webhook?: boolean
+  collector_notify_bot_id?: string
+  collector_cover_image_url?: string
+  // Runtime stats
+  last_run_at: string
+  last_run_slot: string
+  last_status: string
+  total_runs: number
+  created_at: string
+  updated_at: string
+}
+
+export interface SaveAccountRolePayload {
+  id?: string
+  name: string
+  role_type: AccountRoleType | string
+  enabled?: boolean
+  account_ids: string[]
+  persona_prompt?: string
+  target_groups?: BroadcastTarget[]
+  remark?: string
+  schedule_enabled?: boolean
+  schedule_time?: string
+  schedule_jitter_mins?: number
+  schedule_weekdays?: number[]
+  active_start?: string
+  active_end?: string
+  invite_group_link?: string
+  invite_targets?: string[]
+  invite_lead_tag?: string
+  invite_lead_statuses?: string[]
+  invite_skip_already_invited?: boolean
+  invite_mark_lead_tag?: string
+  invite_multi_group_mode?: string
+  invite_daily_limit?: number
+  invite_interval_secs?: number
+  invite_standby_tag?: string
+  engage_use_ai?: boolean
+  engage_reply_to_recent?: boolean
+  engage_persona_pool?: string[]
+  engage_duo_mode?: boolean
+  engage_skip_if_self_last_n?: number
+  engage_skip_if_recent_busy_mins?: number
+  engage_min_silent_mins?: number
+  engage_scripts?: string[]
+  engage_reaction_emojis?: string[]
+  engage_reaction_probability?: number
+  engage_messages_per_run?: number
+  engage_interval_min?: number
+  engage_interval_max?: number
+  engage_context_messages?: number
+  collector_rss_urls?: string[]
+  collector_web_urls?: string[]
+  collector_tg_channels?: string[]
+  collector_keywords?: string[]
+  collector_exclude_keywords?: string[]
+  collector_lookback_hours?: number
+  collector_max_items?: number
+  collector_use_ai?: boolean
+  collector_digest_prompt?: string
+  collector_header_title?: string
+  collector_parse_mode?: string
+  collector_silent?: boolean
+  collector_no_webpage?: boolean
+  collector_pin_after_send?: boolean
+  collector_review_mode?: boolean
+  collector_notify_webhook?: boolean
+  collector_notify_bot_id?: string
+  collector_cover_image_url?: string
+}
+
+export interface RoleDigestDraft {
+  id: string
+  role_id: string
+  role_name: string
+  digest_text: string
+  parse_mode: string
+  item_count: number
+  used_ai: boolean
+  warnings: string[]
+  target_groups: BroadcastTarget[]
+  sent_fingerprints: string[]
+  status: 'pending' | 'published' | 'discarded' | string
+  created_at: string
+  published_at: string
+}
+
+export interface RoleSourceHealthRecord {
+  source_key: string
+  source_kind: 'rss' | 'web' | 'telegram' | string
+  consecutive_failures: number
+  last_ok_at: string
+  last_error_at: string
+  last_error: string
+  last_item_count: number
+}
+
+export interface AccountRoleConflict {
+  account_id: string
+  account_label: string
+  severity: 'high' | 'medium' | string
+  role_names: string[]
+  role_types: string[]
+  reason: string
+}
+
+export interface RolePerRoleAnalytics7d {
+  runs_7d: number
+  succeeded_7d: number
+  failed_7d: number
+  skipped_7d: number
+  success_rate_pct: number
+}
+
+export interface RoleMatrixAnalytics7d {
+  total_runs: number
+  total_succeeded: number
+  total_failed: number
+  success_rate_pct: number
+  per_role: Record<string, RolePerRoleAnalytics7d>
+}
+
+export interface AccountRolesSummary {
+  total: number
+  inviter: number
+  engager: number
+  collector: number
+  scheduled: number
+}
+
+export interface AccountRolesListResponse {
+  roles: AccountRoleProfile[]
+  running_role_ids: string[]
+  account_roles_map: Record<string, AccountRoleBadge[]>
+  invite_ledger_counts?: Record<string, number>
+  conflicts?: AccountRoleConflict[]
+  source_health_map?: Record<string, RoleSourceHealthRecord[]>
+  drafts?: RoleDigestDraft[]
+  pending_drafts_count?: number
+  analytics_7d?: RoleMatrixAnalytics7d
+  summary: AccountRolesSummary
+}
+
+export interface CollectedInfoItem {
+  source_kind: 'rss' | 'web' | 'telegram' | string
+  source_label: string
+  title: string
+  summary: string
+  url: string
+  published_at: string
+  published_ts: number
+}
+
+export interface RoleDigestPreviewResult {
+  ok: boolean
+  item_count: number
+  new_item_count?: number
+  already_sent_count?: number
+  already_sent_indices?: number[]
+  seen_history_count?: number
+  items: CollectedInfoItem[]
+  digest_text: string
+  used_ai: boolean
+  ai_note?: string | null
+  warnings: string[]
+}
+
+export interface RoleEngagePreviewResult {
+  ok: boolean
+  reply_text: string
+  used_ai: boolean
+  ai_note?: string | null
+  fallback_sample?: string | null
+  sample_emoji?: string | null
 }
 
 

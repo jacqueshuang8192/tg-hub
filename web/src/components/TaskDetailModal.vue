@@ -206,6 +206,19 @@ const sanitizedConfig = computed<Record<string, any>>(() => {
 const configSummaryChips = computed<{ label: string; value: string; tone?: 'accent' | 'amber' | 'default' }[]>(() => {
   const c = sanitizedConfig.value
   const chips: { label: string; value: string; tone?: 'accent' | 'amber' | 'default' }[] = []
+  if (typeof c.role_id === 'string' && c.role_id.trim()) {
+    const matchedRole = store.accountRoles.find((r) => r.id === c.role_id)
+    chips.push({
+      label: '账号角色',
+      value: matchedRole ? matchedRole.name : c.role_id.slice(0, 8),
+      tone: 'accent',
+    })
+    if (c.trigger === 'schedule') {
+      chips.push({ label: '触发来源', value: '每日定时排班', tone: 'accent' })
+    } else if (c.trigger === 'manual') {
+      chips.push({ label: '触发来源', value: '手动立即运行' })
+    }
+  }
   if (Array.isArray(c.account_ids) && c.account_ids.length > 0) {
     chips.push({ label: '账号数', value: `${c.account_ids.length} 个` })
   }

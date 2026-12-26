@@ -290,6 +290,24 @@ pub(crate) fn cleanup_deleted_account_references(
         summary.updated_schedules += 1;
     }
 
+    // 同步清理账号角色矩阵中已删账号的悬空绑定，若某角色账号清空则自动暂停定时执行
+    let _ = storage.update_account_roles_batch(|roles| {
+        let mut changed = 0usize;
+        for role in roles.iter_mut() {
+            let before = role.account_ids.len();
+            role.account_ids.retain(|id| !deleted_ids.contains(id.trim()));
+            if role.account_ids.len() != before {
+                if role.account_ids.is_empty() && role.schedule_enabled {
+                    role.schedule_enabled = false;
+                    role.last_status = "关联账号已删除，定时已自动暂停".to_string();
+                }
+                role.updated_at = now.clone();
+                changed += 1;
+            }
+        }
+        changed
+    });
+
     Ok(summary)
 }
 

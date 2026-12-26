@@ -1,0 +1,3380 @@
+<script setup lang="ts">
+/**
+ * 账号角色矩阵视图（拉群专员 / 气氛活跃员 / 每日信息收集员）。
+ *
+ * 为 Telegram 账号分配清晰职责、绑定负责群组与人设风格，支持一键立即执行与每日多时段自动排班，
+ * 并为每日信息收集员提供不发群的试抓与 AI 日报预览能力。
+ */
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Clock,
+  Copy,
+  CopyPlus,
+  Download,
+  ExternalLink,
+  Eye,
+  FileCheck2,
+  Globe,
+  History,
+  Image as ImageIcon,
+  MessageSquare,
+  Newspaper,
+  Pencil,
+  Play,
+  Plus,
+  Power,
+  Radio,
+  RefreshCw,
+  RotateCcw,
+  Rss,
+  Search,
+  Send,
+  ShieldAlert,
+  Sparkles,
+  Trash2,
+  Upload,
+  UserCheck,
+  UserPlus,
+  Users,
+  X,
+} from 'lucide-vue-next'
+import {
+  accountLabel,
+  accountRoleTypeMeta,
+  api,
+  isAccountUnavailable,
+  isTaskRunning,
+  statusBadgeClass,
+  type AccountRecord,
+  type AccountRoleProfile,
+  type AccountRoleType,
+  type BroadcastTarget,
+  type RoleDigestDraft,
+  type RoleDigestPreviewResult,
+  type RoleEngagePreviewResult,
+  type RoleSourceHealthRecord,
+  type SaveAccountRolePayload,
+  type TaskRecord,
+} from '../api/client'
+import AppSelect from '../components/AppSelect.vue'
+import TargetPickerModal from '../components/TargetPickerModal.vue'
+import { useEscapeKey } from '../composables/useEscapeKey'
+import { askConfirm, refreshAccountRoles, store, toast } from '../stores/app'
+
+const emit = defineEmits<{ (e: 'navigate', tab: string): void }>()
+
+let isUnmounted = false
+
+const refreshing = ref(false)
+const roleTypeFilter = ref<'all' | AccountRoleType>('all')
+const statusFilter = ref<'all' | 'scheduled' | 'disabled'>('all')
+const search = ref('')
+const busyRoleId = ref<string | null>(null)
+const batchBusy = ref(false)
+const crmLeadTags = ref<{ tag: string; count: number }[]>([])
+let crmTagsLoaded = false
+
+// Create / Edit Role Modal
+const showEditor = ref(false)
+const saving = ref(false)
+const showTargetPicker = ref(false)
+const accPickerSearch = ref('')
+const accPickerTag = ref('')
+
+interface RoleFormState {
+  id: string
+  name: string
+  role_type: AccountRoleType
+  enabled: boolean
+  account_ids: string[]
+  persona_prompt: string
+  target_groups: BroadcastTarget[]
+  remark: string
+  schedule_enabled: boolean
+  schedule_time: string
+  schedule_weekdays: number[]
+  schedule_jitter_mins: number
+  active_start: string
+  active_end: string
+  // Inviter
+  invite_group_link: string
+  invite_targets_text: string
+  invite_lead_tag: string
+  invite_lead_statuses: string[]
+  invite_skip_already_invited: boolean
+  invite_mark_lead_tag: string
+  invite_multi_group_mode: 'round_robin' | 'first'
+  invite_daily_limit: number
+  invite_interval_secs: number
+  invite_standby_tag: string
+  // Engager
+  engage_use_ai: boolean
+  engage_reply_to_recent: boolean
+  engage_persona_pool_text: string
+  engage_duo_mode: boolean
+  engage_skip_if_self_last_n: number
+  engage_skip_if_recent_busy_mins: number
+  engage_min_silent_mins: number
+  engage_scripts_text: string
+  engage_reaction_emojis_text: string
+  engage_reaction_probability: number
+  engage_messages_per_run: number
+  engage_interval_min: number
+  engage_interval_max: number
+  engage_context_messages: number
+  // Collector
+  collector_rss_text: string
+  collector_web_text: string
+  collector_tg_text: string
+  collector_keywords_text: string
+  collector_exclude_keywords_text: string
+  collector_lookback_hours: number
+  collector_max_items: number
+  collector_use_ai: boolean
+  collector_digest_prompt: string
+  collector_header_title: string
+  collector_cover_image_url: string
+  collector_parse_mode: 'html' | 'markdown' | 'plain'
+  collector_silent: boolean
+  collector_no_webpage: boolean
+  collector_pin_after_send: boolean
+  collector_review_mode: boolean
+  collector_notify_webhook: boolean
+  collector_notify_bot_id: string
+}
+
+function makeDefaultForm(roleType: AccountRoleType = 'engager'): RoleFormState {
+  const isCollector = roleType === 'collector'
+  const isInviter = roleType === 'inviter'
+  return {
+    id: '',
+    name: isInviter
+      ? '拉群专员 · 增长引流组'
+      : isCollector
+        ? '每日资讯收集员 · 行业早报'
+        : '气氛活跃员 · 社区暖群组',
+    role_type: roleType,
+    enabled: true,
+    account_ids: [],
+    persona_prompt: isInviter
+      ? '负责将潜在目标客户合规分批拉入核心交流群，注重频率与账号安全保护。'
+      : isCollector
+        ? '你是一位专业克制的行业资讯编辑，擅长从多源信息中筛选高价值动态并整理成条理清晰的中文日报。'
+        : '你是一位热情友善、懂行且接地气的老群友，发言简短自然像真人聊天，偶尔抛话题带动讨论，绝不机械推销。',
+    target_groups: [],
+    remark: '',
+    schedule_enabled: false,
+    schedule_time: isCollector ? '09:00' : isInviter ? '10:00' : '10:00,15:00,21:00',
+    schedule_weekdays: [],
+    schedule_jitter_mins: isCollector ? 0 : 10,
+    active_start: isCollector ? '' : '09:00',
+    active_end: isCollector ? '' : '22:30',
+    invite_group_link: '',
+    invite_targets_text: '',
+    invite_lead_tag: '',
+    invite_lead_statuses: ['new', 'contacted', 'replied'],
+    invite_skip_already_invited: true,
+    invite_mark_lead_tag: '',
+    invite_multi_group_mode: 'round_robin',
+    invite_daily_limit: 12,
+    invite_interval_secs: 45,
+    invite_standby_tag: '',
+    engage_use_ai: true,
+    engage_reply_to_recent: true,
+    engage_persona_pool_text: '',
+    engage_duo_mode: false,
+    engage_skip_if_self_last_n: 2,
+    engage_skip_if_recent_busy_mins: 0,
+    engage_min_silent_mins: 0,
+    engage_scripts_text:
+      '{大家早安|早上好呀|上午好}，今天{群里|各位}有什么新动态吗？\n刚看到讨论挺热闹的，我也来{围观|冒泡|学习}一下\n这个思路挺有意思的，{赞同|支持|确实如此} 👍',
+    engage_reaction_emojis_text: '👍 🔥 ❤️ 🎉 👏 😂',
+    engage_reaction_probability: 45,
+    engage_messages_per_run: 2,
+    engage_interval_min: 18,
+    engage_interval_max: 60,
+    engage_context_messages: 10,
+    collector_rss_text: '',
+    collector_web_text: '',
+    collector_tg_text: '',
+    collector_keywords_text: '',
+    collector_exclude_keywords_text: '广告, 推广, 抽奖, Giveaway',
+    collector_lookback_hours: 24,
+    collector_max_items: 12,
+    collector_use_ai: true,
+    collector_digest_prompt: '',
+    collector_header_title: '📰 每日精选资讯 · {{date}}',
+    collector_cover_image_url: '',
+    collector_parse_mode: 'html',
+    collector_silent: false,
+    collector_no_webpage: true,
+    collector_pin_after_send: false,
+    collector_review_mode: false,
+    collector_notify_webhook: false,
+    collector_notify_bot_id: '',
+  }
+}
+
+const form = ref<RoleFormState>(makeDefaultForm('engager'))
+
+// Digest Preview Modal (Collector)
+const previewRole = ref<AccountRoleProfile | null>(null)
+const previewLoading = ref(false)
+const previewError = ref('')
+const previewData = ref<RoleDigestPreviewResult | null>(null)
+const previewTab = ref<'digest' | 'items'>('digest')
+const clearingSeen = ref(false)
+let previewReqSeq = 0
+
+// Engage AI Tone Preview Modal (Engager)
+const engagePreviewRole = ref<AccountRoleProfile | null>(null)
+const engagePreviewGroup = ref('')
+const engagePreviewSamplesText = ref(
+  '老陈：今天市场波动挺大的，大家都在关注什么方向？\n阿杰：我也在观望，看看晚点有没有新消息出来',
+)
+const engagePreviewLoading = ref(false)
+const engagePreviewError = ref('')
+const engagePreviewData = ref<RoleEngagePreviewResult | null>(null)
+let engagePreviewReqSeq = 0
+
+const engagePreviewScenarios = [
+  {
+    label: '行业讨论',
+    lines: '老陈：今天市场波动挺大的，大家都在关注什么方向？\n阿杰：我也在观望，看看晚点有没有新消息出来',
+  },
+  {
+    label: '新人提问',
+    lines: '小雨：刚进群，请问平时大家都是用什么工具整理资料的呀？\n管理员：欢迎新人，群置顶有入门清单',
+  },
+  {
+    label: '早安闲聊',
+    lines: '大周：各位早安！新的一周开始了\n林琳：早呀，今天群里挺热闹',
+  },
+]
+
+const collectorSourcePresets = [
+  {
+    label: '+ 科技 / AI 动态',
+    rss: ['https://hnrss.org/frontpage', 'https://techcrunch.com/feed/'],
+    keywords: ['AI', 'LLM', 'OpenAI', 'Cloud', 'Rust'],
+  },
+  {
+    label: '+ 开源与开发者',
+    rss: ['https://github.blog/feed/', 'https://blog.cloudflare.com/rss/'],
+    keywords: ['release', 'open source', 'security', 'performance'],
+  },
+  {
+    label: '+ Telegram 官方动态',
+    tg: ['@telegram', '@durov'],
+    keywords: [],
+  },
+]
+
+// Pending Digest Drafts Review Modal
+const showDraftsModal = ref(false)
+const activeDraft = ref<RoleDigestDraft | null>(null)
+const draftEditText = ref('')
+const draftActionBusy = ref(false)
+
+// Source Health Detail Modal
+const healthModalRole = ref<AccountRoleProfile | null>(null)
+const healthModalRecords = computed(() =>
+  healthModalRole.value ? store.roleSourceHealthMap[healthModalRole.value.id] || [] : [],
+)
+
+// Portable Role JSON Export / Import
+const importExportBusy = ref(false)
+const importFileInput = ref<HTMLInputElement | null>(null)
+
+const weekdayOptions = [
+  { value: 1, label: '一' },
+  { value: 2, label: '二' },
+  { value: 3, label: '三' },
+  { value: 4, label: '四' },
+  { value: 5, label: '五' },
+  { value: 6, label: '六' },
+  { value: 7, label: '日' },
+]
+
+function toggleWeekdayInForm(day: number) {
+  const idx = form.value.schedule_weekdays.indexOf(day)
+  if (idx >= 0) form.value.schedule_weekdays.splice(idx, 1)
+  else form.value.schedule_weekdays.push(day)
+}
+
+function formatWeekdaysSummary(days?: number[]): string {
+  const unique = Array.from(
+    new Set((days || []).filter((d) => Number.isInteger(d) && d >= 1 && d <= 7)),
+  ).sort((a, b) => a - b)
+  if (unique.length === 0 || unique.length >= 7) return '每日'
+  const key = unique.join(',')
+  if (key === '1,2,3,4,5') return '工作日'
+  if (key === '6,7') return '周末'
+  const labels = '一二三四五六日'
+  return `周${unique.map((d) => labels[d - 1]).join('')}`
+}
+
+function openSourceHealthModal(r: AccountRoleProfile) {
+  healthModalRole.value = r
+}
+
+function editRoleFromHealthModal() {
+  const r = healthModalRole.value
+  healthModalRole.value = null
+  if (r) openEditModal(r)
+}
+
+async function exportRolesJson() {
+  if (importExportBusy.value) return
+  importExportBusy.value = true
+  try {
+    const res = await api.exportAccountRoles()
+    if (isUnmounted) return
+    const blob = new Blob([JSON.stringify(res, null, 2)], { type: 'application/json;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    const day = new Date().toISOString().slice(0, 10)
+    a.href = url
+    a.download = `tg-account-roles-${day}.json`
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    URL.revokeObjectURL(url)
+    toast(`已导出 ${res.count} 套账号角色配置`, 'success')
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '导出角色配置失败', 'error')
+  } finally {
+    if (!isUnmounted) importExportBusy.value = false
+  }
+}
+
+function triggerImportRoles() {
+  if (importExportBusy.value) return
+  importFileInput.value?.click()
+}
+
+async function onImportRolesFileSelected(ev: Event) {
+  const input = ev.target as HTMLInputElement | null
+  const file = input?.files?.[0]
+  if (input) input.value = ''
+  if (!file || importExportBusy.value) return
+  importExportBusy.value = true
+  try {
+    const rawText = await file.text()
+    const parsed = JSON.parse(rawText)
+    const roles: SaveAccountRolePayload[] = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray(parsed?.roles)
+        ? parsed.roles
+        : []
+    if (roles.length === 0) {
+      return toast('JSON 文件中未找到可导入的角色配置数组（roles）', 'error')
+    }
+    const healthyAcc = store.accounts.find((a) => !isAccountUnavailable(a.status)) || store.accounts[0]
+    const fallbackIds = healthyAcc ? [healthyAcc.id] : []
+    const res = await api.importAccountRoles({
+      roles,
+      fallback_account_ids: fallbackIds,
+    })
+    if (isUnmounted) return
+    await refreshAccountRoles()
+    if (res.imported > 0) {
+      const skipNote = res.skipped > 0 ? `，跳过 ${res.skipped} 套` : ''
+      toast(`已导入 ${res.imported} 套账号角色（定时已默认暂停）${skipNote}`, 'success')
+    } else {
+      const reason = res.errors?.[0] ? `：${res.errors[0]}` : ''
+      toast(`未能导入任何角色方案${reason}`, 'error')
+    }
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '解析或导入角色 JSON 失败', 'error')
+  } finally {
+    if (!isUnmounted) importExportBusy.value = false
+  }
+}
+
+const pendingDrafts = computed(() =>
+  (store.roleDigestDrafts || []).filter((d) => d.status === 'pending'),
+)
+
+const crmLeadStatusChoices = [
+  { value: 'new', label: '新线索' },
+  { value: 'contacted', label: '已触达' },
+  { value: 'replied', label: '已回复' },
+  { value: 'converted', label: '已转化' },
+]
+
+const botNotifyOptions = computed(() => [
+  { value: '', label: '不联动托管 Bot（仅发目标群）' },
+  ...(store.managedBots || []).map((b) => ({
+    value: b.id,
+    label: `${b.name}${b.username ? ` (@${b.username})` : ''} · ${b.subscribers_active ?? 0} 活跃订阅`,
+  })),
+])
+
+function failingSourcesForRole(roleId: string): RoleSourceHealthRecord[] {
+  return (store.roleSourceHealthMap[roleId] || []).filter((s) => s.consecutive_failures >= 2)
+}
+
+function toggleLeadStatusInForm(st: string) {
+  const idx = form.value.invite_lead_statuses.indexOf(st)
+  if (idx >= 0) form.value.invite_lead_statuses.splice(idx, 1)
+  else form.value.invite_lead_statuses.push(st)
+}
+
+function fillDefaultSubPersonas() {
+  form.value.engage_persona_pool_text = [
+    '刚入群不久的好奇新人，喜欢围绕大家讨论的细节提简短实在的问题，语气真诚谦逊',
+    '行业干货老手，习惯用一两句简洁实战心得补充观点，不啰嗦不说教',
+    '热心捧哏老群友，擅长自然附和、顺着聊两句生活化感受带动气氛',
+  ].join('\n')
+}
+
+function openDraftsReview(draft?: RoleDigestDraft) {
+  const target = draft || pendingDrafts.value[0] || store.roleDigestDrafts[0] || null
+  activeDraft.value = target
+  draftEditText.value = target?.digest_text || ''
+  showDraftsModal.value = true
+}
+
+function selectDraftInModal(d: RoleDigestDraft) {
+  activeDraft.value = d
+  draftEditText.value = d.digest_text || ''
+}
+
+async function publishActiveDraft() {
+  const d = activeDraft.value
+  if (!d || draftActionBusy.value) return
+  if (!draftEditText.value.trim()) return toast('日报正文不能为空', 'error')
+  draftActionBusy.value = true
+  try {
+    const res = await api.publishRoleDigestDraft(d.id, draftEditText.value)
+    if (isUnmounted) return
+    showDraftsModal.value = false
+    activeDraft.value = null
+    await refreshAccountRoles()
+    toast(`已批准草稿并启动发布任务：${res.task.name}`, 'success')
+    store.detailTaskId = res.task.id
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '发布日报草稿失败', 'error')
+  } finally {
+    if (!isUnmounted) draftActionBusy.value = false
+  }
+}
+
+async function discardActiveDraft() {
+  const d = activeDraft.value
+  if (!d || draftActionBusy.value) return
+  const ok = await askConfirm({
+    title: '丢弃待审日报草稿',
+    message: `确定删除角色「${d.role_name}」的这份日报草稿？删除后不会发送到任何群组。`,
+    confirmText: '确认丢弃',
+    danger: true,
+  })
+  if (!ok || isUnmounted) return
+  draftActionBusy.value = true
+  try {
+    await api.deleteRoleDigestDraft(d.id)
+    if (isUnmounted) return
+    await refreshAccountRoles()
+    const next = pendingDrafts.value[0] || null
+    activeDraft.value = next
+    draftEditText.value = next?.digest_text || ''
+    if (!next) showDraftsModal.value = false
+    toast('已丢弃该份日报草稿', 'info')
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '丢弃草稿失败', 'error')
+  } finally {
+    if (!isUnmounted) draftActionBusy.value = false
+  }
+}
+
+async function clearInviteLedger(r: AccountRoleProfile) {
+  if (busyRoleId.value) return
+  const cnt = store.roleInviteLedgerCounts[r.id] || 0
+  const ok = await askConfirm({
+    title: '清空拉群去重账本',
+    message: `确定清空「${r.name}」近 30 天记录的 ${cnt} 条已邀请/隐私拒绝去重名单？清空后再次运行将重新尝试名单中的用户。`,
+    confirmText: '确认清空',
+  })
+  if (!ok || isUnmounted) return
+  busyRoleId.value = r.id
+  try {
+    const res = await api.clearRoleInviteLedger(r.id)
+    if (isUnmounted) return
+    await refreshAccountRoles()
+    toast(`已清空 ${res.cleared} 条拉群去重记录`, 'success')
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '清空拉群去重记录失败', 'error')
+  } finally {
+    if (!isUnmounted) busyRoleId.value = null
+  }
+}
+
+useEscapeKey(
+  () =>
+    Boolean(
+      (showEditor.value && !showTargetPicker.value) ||
+        previewRole.value ||
+        engagePreviewRole.value ||
+        showDraftsModal.value ||
+        healthModalRole.value,
+    ),
+  () => {
+    if (healthModalRole.value) {
+      healthModalRole.value = null
+    } else if (showDraftsModal.value && !draftActionBusy.value) {
+      showDraftsModal.value = false
+    } else if (engagePreviewRole.value && !engagePreviewLoading.value) {
+      closeEngagePreview()
+    } else if (previewRole.value && !previewLoading.value && !clearingSeen.value) {
+      closePreviewModal()
+    } else if (showEditor.value && !showTargetPicker.value && !saving.value) {
+      showEditor.value = false
+    }
+  },
+)
+
+const accountById = computed(() => {
+  const m = new Map<string, AccountRecord>()
+  for (const a of store.accounts) m.set(a.id, a)
+  return m
+})
+
+const allAccountTags = computed(() => {
+  const s = new Set<string>()
+  for (const a of store.accounts) {
+    for (const t of a.tags || []) {
+      const clean = t.trim()
+      if (clean) s.add(clean)
+    }
+  }
+  return Array.from(s).sort()
+})
+
+const pickerAccounts = computed(() => {
+  const q = accPickerSearch.value.trim().toLowerCase()
+  const tag = accPickerTag.value.trim().toLowerCase()
+  return store.accounts.filter((a) => {
+    if (tag && !(a.tags || []).some((t) => t.trim().toLowerCase() === tag)) return false
+    if (!q) return true
+    return (
+      a.phone.toLowerCase().includes(q) ||
+      a.name.toLowerCase().includes(q) ||
+      a.username.toLowerCase().includes(q) ||
+      a.remark.toLowerCase().includes(q)
+    )
+  })
+})
+
+const runningTaskByRoleId = computed(() => {
+  const m = new Map<string, TaskRecord>()
+  for (const t of store.tasks) {
+    if (!isTaskRunning(t.status)) continue
+    const rid = typeof t.config?.role_id === 'string' ? t.config.role_id : ''
+    if (rid && !m.has(rid)) m.set(rid, t)
+  }
+  return m
+})
+
+const latestTaskByRoleId = computed(() => {
+  const m = new Map<string, TaskRecord>()
+  for (const t of store.tasks) {
+    const rid = typeof t.config?.role_id === 'string' ? t.config.role_id : ''
+    if (!rid) continue
+    const prev = m.get(rid)
+    if (!prev || (t.created_at || '') > (prev.created_at || '')) {
+      m.set(rid, t)
+    }
+  }
+  return m
+})
+
+function isRoleCurrentlyRunning(roleId: string): boolean {
+  return runningTaskByRoleId.value.has(roleId) || store.runningRoleIds.includes(roleId)
+}
+
+const kpi = computed(() => {
+  const roles = store.accountRoles
+  let inviter = 0
+  let engager = 0
+  let collector = 0
+  let scheduled = 0
+  for (const r of roles) {
+    if (r.role_type === 'inviter') inviter++
+    else if (r.role_type === 'engager') engager++
+    else if (r.role_type === 'collector') collector++
+    if (r.enabled && r.schedule_enabled) scheduled++
+  }
+  return { total: roles.length, inviter, engager, collector, scheduled }
+})
+
+const filteredRoles = computed(() => {
+  const q = search.value.trim().toLowerCase()
+  return store.accountRoles.filter((r) => {
+    if (roleTypeFilter.value !== 'all' && r.role_type !== roleTypeFilter.value) return false
+    if (statusFilter.value === 'scheduled' && !(r.enabled && r.schedule_enabled)) return false
+    if (statusFilter.value === 'disabled' && r.enabled) return false
+    if (!q) return true
+    if (r.name.toLowerCase().includes(q)) return true
+    if (r.remark.toLowerCase().includes(q)) return true
+    if (r.persona_prompt.toLowerCase().includes(q)) return true
+    if (r.invite_group_link.toLowerCase().includes(q)) return true
+    if (r.target_groups.some((g) => g.group_title.toLowerCase().includes(q))) return true
+    if (
+      r.account_ids.some((aid) => {
+        const acc = accountById.value.get(aid)
+        if (!acc) return false
+        return (
+          acc.phone.toLowerCase().includes(q) ||
+          acc.remark.toLowerCase().includes(q) ||
+          acc.name.toLowerCase().includes(q)
+        )
+      })
+    ) {
+      return true
+    }
+    return false
+  })
+})
+
+const hasGlobalAiConfigured = computed(() =>
+  Boolean(store.settings?.translate_api_key_set && store.settings?.translate_base_url?.trim()),
+)
+
+const roleTypeOptions: {
+  value: AccountRoleType
+  title: string
+  subtitle: string
+  badge: string
+}[] = [
+  {
+    value: 'inviter',
+    title: '拉群专员',
+    subtitle: '按 @名单或 CRM 线索标签把目标用户分批拉入指定群组',
+    badge: '增长拉新',
+  },
+  {
+    value: 'engager',
+    title: '气氛活跃员',
+    subtitle: 'AI 上下文拟人接话 + 话术池 + Emoji 表态多号错峰暖群',
+    badge: '社群暖场',
+  },
+  {
+    value: 'collector',
+    title: '每日信息收集员',
+    subtitle: '聚合 RSS / 网页 / TG 频道资讯，AI 编排日报定时发群',
+    badge: '情报简报',
+  },
+]
+
+const personaPresets = computed(() => {
+  if (form.value.role_type === 'inviter') {
+    return [
+      {
+        label: '稳健拉新专员',
+        text: '负责将高意向潜在客户稳健拉入核心交流群，严格遵守每日限额与冷却间隔。',
+      },
+      {
+        label: '老客社群邀约',
+        text: '面向已建档的 CRM 活跃线索定期拉群汇总，保持稳定转化节奏。',
+      },
+    ]
+  }
+  if (form.value.role_type === 'collector') {
+    return [
+      {
+        label: '行业早报主编',
+        text: '你是一位专业克制的行业资讯主编，提炼关键事实、标注信息来源并按板块清晰排版，杜绝标题党。',
+      },
+      {
+        label: '跨境 / Web3 情报员',
+        text: '聚焦核心政策、市场异动、工具更新与重大公告，用简明中文要点汇总高价值一手动态。',
+      },
+      {
+        label: '轻松社群早茶播报',
+        text: '语气轻松友好像社区管家，用 3-5 分钟能读完的精华要点整理今日热门资讯，并在末尾抛一个互动小问题。',
+      },
+    ]
+  }
+  return [
+    {
+      label: '热情老群友',
+      text: '你是一位热情友善、懂行且接地气的老群友，发言简短自然（15-45字），顺着大家聊的话题顺口接话，绝不机械推销。',
+    },
+    {
+      label: '好奇提问者',
+      text: '你是一位爱交流的群成员，擅长针对大家刚聊的话题提出自然的小问题或分享体验感受，激发其他人参与讨论。',
+    },
+    {
+      label: '专业干货达人',
+      text: '你是一位经验丰富的业内人士，语气平易近人，擅长用一两句实用见解回应群友疑问，营造高质量讨论氛围。',
+    },
+  ]
+})
+
+function splitLines(text: string): string[] {
+  return text
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
+function splitTokens(text: string): string[] {
+  return text
+    .split(/[\s,，、;；\r\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+
+function ensureCrmLeadTagsLoaded() {
+  if (crmTagsLoaded) return
+  crmTagsLoaded = true
+  api
+    .listLeadPool({ limit: 1 })
+    .then((res) => {
+      if (!isUnmounted && Array.isArray(res?.tag_counts)) {
+        crmLeadTags.value = res.tag_counts
+      }
+    })
+    .catch(() => {
+      crmTagsLoaded = false
+    })
+}
+
+function applyCollectorPreset(preset: { rss?: string[]; tg?: string[]; keywords?: string[] }) {
+  if (preset.rss?.length) {
+    const existing = splitLines(form.value.collector_rss_text)
+    const merged = [...new Set([...existing, ...preset.rss])]
+    form.value.collector_rss_text = merged.join('\n')
+  }
+  if (preset.tg?.length) {
+    const existing = splitLines(form.value.collector_tg_text)
+    const merged = [...new Set([...existing, ...preset.tg])]
+    form.value.collector_tg_text = merged.join('\n')
+  }
+  if (preset.keywords?.length && !form.value.collector_keywords_text.trim()) {
+    form.value.collector_keywords_text = preset.keywords.join(', ')
+  }
+}
+
+function openCreateModal(roleType: AccountRoleType = 'engager', presetAccountIds?: string[]) {
+  const next = makeDefaultForm(roleType)
+  if (presetAccountIds && presetAccountIds.length > 0) {
+    next.account_ids = [...new Set(presetAccountIds)]
+  }
+  form.value = next
+  accPickerSearch.value = ''
+  accPickerTag.value = ''
+  ensureCrmLeadTagsLoaded()
+  showEditor.value = true
+}
+
+function openCloneModal(r: AccountRoleProfile) {
+  openEditModal(r)
+  form.value.id = ''
+  form.value.name = `${r.name.slice(0, 56)} (副本)`
+  form.value.schedule_enabled = false
+}
+
+function openEditModal(r: AccountRoleProfile) {
+  ensureCrmLeadTagsLoaded()
+  const rt: AccountRoleType =
+    r.role_type === 'inviter' || r.role_type === 'collector' ? r.role_type : 'engager'
+  const pm =
+    r.collector_parse_mode === 'markdown' || r.collector_parse_mode === 'plain'
+      ? r.collector_parse_mode
+      : 'html'
+  form.value = {
+    id: r.id,
+    name: r.name,
+    role_type: rt,
+    enabled: r.enabled,
+    account_ids: [...(r.account_ids || [])],
+    persona_prompt: r.persona_prompt || '',
+    target_groups: (r.target_groups || []).map((t) => ({ ...t })),
+    remark: r.remark || '',
+    schedule_enabled: Boolean(r.schedule_enabled),
+    schedule_time: r.schedule_time || '',
+    schedule_weekdays: [...(r.schedule_weekdays || [])],
+    schedule_jitter_mins: r.schedule_jitter_mins || 0,
+    active_start: r.active_start || '',
+    active_end: r.active_end || '',
+    invite_group_link: r.invite_group_link || '',
+    invite_targets_text: (r.invite_targets || []).join('\n'),
+    invite_lead_tag: r.invite_lead_tag || '',
+    invite_lead_statuses: [...(r.invite_lead_statuses || [])],
+    invite_skip_already_invited: r.invite_skip_already_invited ?? true,
+    invite_mark_lead_tag: r.invite_mark_lead_tag || '',
+    invite_multi_group_mode: r.invite_multi_group_mode === 'first' ? 'first' : 'round_robin',
+    invite_daily_limit: r.invite_daily_limit || 12,
+    invite_interval_secs: r.invite_interval_secs || 45,
+    invite_standby_tag: r.invite_standby_tag || '',
+    engage_use_ai: r.engage_use_ai ?? true,
+    engage_reply_to_recent: r.engage_reply_to_recent ?? true,
+    engage_persona_pool_text: (r.engage_persona_pool || []).join('\n'),
+    engage_duo_mode: Boolean(r.engage_duo_mode),
+    engage_skip_if_self_last_n: r.engage_skip_if_self_last_n ?? 2,
+    engage_skip_if_recent_busy_mins: r.engage_skip_if_recent_busy_mins || 0,
+    engage_min_silent_mins: r.engage_min_silent_mins || 0,
+    engage_scripts_text: (r.engage_scripts || []).join('\n'),
+    engage_reaction_emojis_text: (r.engage_reaction_emojis || []).join(' '),
+    engage_reaction_probability: r.engage_reaction_probability ?? 45,
+    engage_messages_per_run: r.engage_messages_per_run || 2,
+    engage_interval_min: r.engage_interval_min || 18,
+    engage_interval_max: r.engage_interval_max || 60,
+    engage_context_messages: r.engage_context_messages || 10,
+    collector_rss_text: (r.collector_rss_urls || []).join('\n'),
+    collector_web_text: (r.collector_web_urls || []).join('\n'),
+    collector_tg_text: (r.collector_tg_channels || []).join('\n'),
+    collector_keywords_text: (r.collector_keywords || []).join(', '),
+    collector_exclude_keywords_text: (r.collector_exclude_keywords || []).join(', '),
+    collector_lookback_hours: r.collector_lookback_hours || 24,
+    collector_max_items: r.collector_max_items || 12,
+    collector_use_ai: r.collector_use_ai ?? true,
+    collector_digest_prompt: r.collector_digest_prompt || '',
+    collector_header_title: r.collector_header_title || '',
+    collector_cover_image_url: r.collector_cover_image_url || '',
+    collector_parse_mode: pm,
+    collector_silent: Boolean(r.collector_silent),
+    collector_no_webpage: r.collector_no_webpage ?? true,
+    collector_pin_after_send: Boolean(r.collector_pin_after_send),
+    collector_review_mode: Boolean(r.collector_review_mode),
+    collector_notify_webhook: Boolean(r.collector_notify_webhook),
+    collector_notify_bot_id: r.collector_notify_bot_id || '',
+  }
+  accPickerSearch.value = ''
+  accPickerTag.value = ''
+  showEditor.value = true
+}
+
+function selectRoleTypeInForm(nextType: AccountRoleType) {
+  if (form.value.role_type === nextType) return
+  const wasNew = !form.value.id
+  form.value.role_type = nextType
+  if (wasNew) {
+    const defaults = makeDefaultForm(nextType)
+    if (
+      !form.value.name.trim() ||
+      form.value.name.startsWith('拉群专员 ·') ||
+      form.value.name.startsWith('气氛活跃员 ·') ||
+      form.value.name.startsWith('每日资讯收集员 ·')
+    ) {
+      form.value.name = defaults.name
+    }
+    if (!form.value.schedule_time.trim()) {
+      form.value.schedule_time = defaults.schedule_time
+    }
+  }
+}
+
+function toggleFormAccount(accountId: string) {
+  const idx = form.value.account_ids.indexOf(accountId)
+  if (idx >= 0) form.value.account_ids.splice(idx, 1)
+  else form.value.account_ids.push(accountId)
+}
+
+function selectAllHealthyPickerAccounts() {
+  const ids = pickerAccounts.value
+    .filter((a) => !isAccountUnavailable(a.status))
+    .map((a) => a.id)
+  if (ids.length === 0) return toast('当前筛选下没有可用账号', 'info')
+  form.value.account_ids = [...new Set([...form.value.account_ids, ...ids])]
+}
+
+function clearFormAccounts() {
+  form.value.account_ids = []
+}
+
+function onTargetPickerConfirm(targets: BroadcastTarget[]) {
+  form.value.target_groups = targets.map((t) => ({ ...t }))
+  showTargetPicker.value = false
+}
+
+function removeTargetGroup(idx: number) {
+  form.value.target_groups.splice(idx, 1)
+}
+
+async function handleRefresh() {
+  if (refreshing.value) return
+  refreshing.value = true
+  try {
+    await refreshAccountRoles()
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '刷新账号角色列表失败', 'error')
+  } finally {
+    if (!isUnmounted) refreshing.value = false
+  }
+}
+
+async function submitRoleForm() {
+  if (saving.value) return
+  const f = form.value
+  const name = f.name.trim()
+  if (!name) return toast('请填写角色方案名称', 'error')
+  if (f.account_ids.length === 0) return toast('请至少绑定 1 个 Telegram 执行账号', 'error')
+
+  const inviteTargets = splitTokens(f.invite_targets_text)
+  const rssUrls = splitLines(f.collector_rss_text)
+  const webUrls = splitLines(f.collector_web_text)
+  const tgChannels = splitLines(f.collector_tg_text)
+
+  if (f.role_type === 'inviter') {
+    if (!f.invite_group_link.trim() && f.target_groups.length === 0) {
+      return toast('拉群专员请选择目标群组或填写目标群链接', 'error')
+    }
+    if (inviteTargets.length === 0 && !f.invite_lead_tag.trim()) {
+      return toast('请填写至少 1 个待拉 @用户名，或指定一个 CRM 线索标签', 'error')
+    }
+  } else if (f.role_type === 'engager') {
+    if (f.target_groups.length === 0) {
+      return toast('气氛活跃员请至少选择 1 个负责暖场的群组', 'error')
+    }
+  } else if (f.role_type === 'collector') {
+    if (f.target_groups.length === 0) {
+      return toast('每日信息收集员请至少选择 1 个发布日报的目标群或频道', 'error')
+    }
+    if (rssUrls.length === 0 && webUrls.length === 0 && tgChannels.length === 0) {
+      return toast('请至少配置 1 个信息来源（RSS 订阅源、网页链接或 Telegram 源频道）', 'error')
+    }
+  }
+
+  if (f.schedule_enabled && !f.schedule_time.trim()) {
+    return toast('开启每日定时执行时，请填写执行时间（如 09:00）', 'error')
+  }
+
+  const payload: SaveAccountRolePayload = {
+    id: f.id || undefined,
+    name,
+    role_type: f.role_type,
+    enabled: f.enabled,
+    account_ids: [...f.account_ids],
+    persona_prompt: f.persona_prompt.trim(),
+    target_groups: f.target_groups.map((t) => ({ ...t })),
+    remark: f.remark.trim(),
+    schedule_enabled: f.schedule_enabled,
+    schedule_time: f.schedule_time.trim(),
+    schedule_weekdays: Array.from(new Set(f.schedule_weekdays)).sort((a, b) => a - b),
+    schedule_jitter_mins: Math.max(0, Math.min(60, Number(f.schedule_jitter_mins) || 0)),
+    active_start: f.active_start.trim(),
+    active_end: f.active_end.trim(),
+    invite_group_link: f.invite_group_link.trim(),
+    invite_targets: inviteTargets,
+    invite_lead_tag: f.invite_lead_tag.trim(),
+    invite_lead_statuses: [...f.invite_lead_statuses],
+    invite_skip_already_invited: f.invite_skip_already_invited,
+    invite_mark_lead_tag: f.invite_mark_lead_tag.trim(),
+    invite_multi_group_mode: f.invite_multi_group_mode,
+    invite_daily_limit: Number(f.invite_daily_limit) || 12,
+    invite_interval_secs: Number(f.invite_interval_secs) || 45,
+    invite_standby_tag: f.invite_standby_tag.trim(),
+    engage_use_ai: f.engage_use_ai,
+    engage_reply_to_recent: f.engage_reply_to_recent,
+    engage_persona_pool: splitLines(f.engage_persona_pool_text),
+    engage_duo_mode: f.engage_duo_mode,
+    engage_skip_if_self_last_n: Math.max(0, Math.min(10, Number(f.engage_skip_if_self_last_n) || 0)),
+    engage_skip_if_recent_busy_mins: Math.max(0, Math.min(1440, Number(f.engage_skip_if_recent_busy_mins) || 0)),
+    engage_min_silent_mins: Math.max(0, Math.min(10080, Number(f.engage_min_silent_mins) || 0)),
+    engage_scripts: splitLines(f.engage_scripts_text),
+    engage_reaction_emojis: splitTokens(f.engage_reaction_emojis_text),
+    engage_reaction_probability: Math.max(0, Math.min(100, Number(f.engage_reaction_probability) || 0)),
+    engage_messages_per_run: Math.max(1, Math.min(20, Number(f.engage_messages_per_run) || 2)),
+    engage_interval_min: Math.max(5, Number(f.engage_interval_min) || 18),
+    engage_interval_max: Math.max(5, Number(f.engage_interval_max) || 60),
+    engage_context_messages: Math.max(1, Math.min(30, Number(f.engage_context_messages) || 10)),
+    collector_rss_urls: rssUrls,
+    collector_web_urls: webUrls,
+    collector_tg_channels: tgChannels,
+    collector_keywords: splitTokens(f.collector_keywords_text),
+    collector_exclude_keywords: splitTokens(f.collector_exclude_keywords_text),
+    collector_lookback_hours: Math.max(1, Math.min(168, Number(f.collector_lookback_hours) || 24)),
+    collector_max_items: Math.max(1, Math.min(50, Number(f.collector_max_items) || 12)),
+    collector_use_ai: f.collector_use_ai,
+    collector_digest_prompt: f.collector_digest_prompt.trim(),
+    collector_header_title: f.collector_header_title.trim(),
+    collector_cover_image_url: f.collector_cover_image_url.trim(),
+    collector_parse_mode: f.collector_parse_mode,
+    collector_silent: f.collector_silent,
+    collector_no_webpage: f.collector_no_webpage,
+    collector_pin_after_send: f.collector_pin_after_send,
+    collector_review_mode: f.collector_review_mode,
+    collector_notify_webhook: f.collector_notify_webhook,
+    collector_notify_bot_id: f.collector_notify_bot_id.trim(),
+  }
+
+  saving.value = true
+  try {
+    await api.saveAccountRole(payload)
+    if (isUnmounted) return
+    showEditor.value = false
+    await refreshAccountRoles()
+    toast(f.id ? `已更新角色「${name}」` : `已创建角色「${name}」`, 'success')
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '保存账号角色方案失败', 'error')
+  } finally {
+    if (!isUnmounted) saving.value = false
+  }
+}
+
+async function toggleRoleFlag(
+  r: AccountRoleProfile,
+  field: 'enabled' | 'schedule_enabled',
+) {
+  if (busyRoleId.value) return
+  busyRoleId.value = r.id
+  try {
+    const nextVal = !r[field]
+    await api.toggleAccountRole(r.id, { [field]: nextVal })
+    if (isUnmounted) return
+    await refreshAccountRoles()
+    if (field === 'enabled') {
+      toast(`角色「${r.name}」已${nextVal ? '启用' : '停用'}`, 'info')
+    } else {
+      toast(`角色「${r.name}」每日定时已${nextVal ? '开启' : '暂停'}`, 'info')
+    }
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '切换角色状态失败', 'error')
+  } finally {
+    if (!isUnmounted) busyRoleId.value = null
+  }
+}
+
+async function runRoleNow(r: AccountRoleProfile) {
+  if (busyRoleId.value) return
+  busyRoleId.value = r.id
+  try {
+    const res = await api.runAccountRole(r.id)
+    if (isUnmounted) return
+    await refreshAccountRoles()
+    toast(`已启动角色任务：${res.task.name}`, 'success')
+    store.detailTaskId = res.task.id
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '启动角色任务失败', 'error')
+  } finally {
+    if (!isUnmounted) busyRoleId.value = null
+  }
+}
+
+async function deleteRole(r: AccountRoleProfile) {
+  if (busyRoleId.value) return
+  const ok = await askConfirm({
+    title: '删除账号角色方案',
+    message: `确定永久删除角色「${r.name}」（${accountRoleTypeMeta(r.role_type).label}）？该操作不会删除所绑定的 Telegram 账号本身。`,
+    confirmText: '确认删除',
+    danger: true,
+  })
+  if (!ok || isUnmounted) return
+  busyRoleId.value = r.id
+  try {
+    await api.deleteAccountRole(r.id)
+    if (isUnmounted) return
+    await refreshAccountRoles()
+    toast(`已删除角色「${r.name}」`, 'info')
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '删除角色方案失败', 'error')
+  } finally {
+    if (!isUnmounted) busyRoleId.value = null
+  }
+}
+
+async function openDigestPreview(r: AccountRoleProfile) {
+  previewRole.value = r
+  previewTab.value = 'digest'
+  previewError.value = ''
+  previewData.value = null
+  const seq = ++previewReqSeq
+  previewLoading.value = true
+  try {
+    const res = await api.previewRoleDigest(r.id)
+    if (isUnmounted || seq !== previewReqSeq) return
+    previewData.value = res
+  } catch (e: any) {
+    if (isUnmounted || seq !== previewReqSeq) return
+    previewError.value = e?.message || '抓取信息源或生成日报预览失败'
+  } finally {
+    if (!isUnmounted && seq === previewReqSeq) previewLoading.value = false
+  }
+}
+
+function closePreviewModal() {
+  previewReqSeq += 1
+  previewLoading.value = false
+  previewRole.value = null
+  previewData.value = null
+  previewError.value = ''
+}
+
+async function copyDigestText() {
+  const txt = previewData.value?.digest_text
+  if (!txt) return
+  try {
+    await navigator.clipboard.writeText(txt)
+    toast('已复制日报预览正文到剪贴板', 'success')
+  } catch {
+    toast('复制失败，请手动选中复制', 'error')
+  }
+}
+
+async function runPreviewedRoleNow() {
+  const r = previewRole.value
+  if (!r) return
+  closePreviewModal()
+  await runRoleNow(r)
+}
+
+async function clearPreviewSeenHistory() {
+  const r = previewRole.value
+  if (!r || clearingSeen.value) return
+  clearingSeen.value = true
+  try {
+    const res = await api.clearRoleDigestSeen(r.id)
+    if (isUnmounted) return
+    toast(`已清空 ${res.cleared} 条历史去重记录，正在重新预览…`, 'success')
+    await openDigestPreview(r)
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '清空去重记录失败', 'error')
+  } finally {
+    if (!isUnmounted) clearingSeen.value = false
+  }
+}
+
+function openEngagePreview(r: AccountRoleProfile) {
+  engagePreviewRole.value = r
+  engagePreviewGroup.value = r.target_groups[0]?.group_title || '核心交流群'
+  engagePreviewError.value = ''
+  engagePreviewData.value = null
+  void runEngagePreview()
+}
+
+async function runEngagePreview() {
+  const r = engagePreviewRole.value
+  if (!r) return
+  const seq = ++engagePreviewReqSeq
+  engagePreviewLoading.value = true
+  engagePreviewError.value = ''
+  try {
+    const res = await api.previewRoleEngage(r.id, {
+      group_title: engagePreviewGroup.value.trim(),
+      sample_messages: splitLines(engagePreviewSamplesText.value),
+    })
+    if (isUnmounted || seq !== engagePreviewReqSeq) return
+    engagePreviewData.value = res
+  } catch (e: any) {
+    if (isUnmounted || seq !== engagePreviewReqSeq) return
+    engagePreviewError.value = e?.message || '生成活跃发言试听预览失败'
+  } finally {
+    if (!isUnmounted && seq === engagePreviewReqSeq) engagePreviewLoading.value = false
+  }
+}
+
+function closeEngagePreview() {
+  engagePreviewReqSeq += 1
+  engagePreviewLoading.value = false
+  engagePreviewRole.value = null
+  engagePreviewData.value = null
+  engagePreviewError.value = ''
+}
+
+async function batchToggleVisibleSchedules(enable: boolean) {
+  if (batchBusy.value) return
+  const targets = filteredRoles.value.filter((r) => r.schedule_enabled !== enable)
+  if (targets.length === 0) {
+    return toast(enable ? '当前列表中的角色定时均已开启' : '当前列表中没有处于开启状态的定时角色', 'info')
+  }
+  const ok = await askConfirm({
+    title: enable ? '批量开启角色每日定时' : '批量暂停角色每日定时',
+    message: `确定对当前筛选中的 ${targets.length} 个角色方案${enable ? '开启' : '暂停'}每日定时自动执行？（未配置定时时间的方案将自动跳过）`,
+    confirmText: enable ? '批量开启' : '批量暂停',
+  })
+  if (!ok || isUnmounted) return
+  batchBusy.value = true
+  try {
+    const res = await api.batchToggleAccountRoles({
+      ids: targets.map((r) => r.id),
+      schedule_enabled: enable,
+    })
+    if (isUnmounted) return
+    await refreshAccountRoles()
+    const skipNote = res.skipped_no_schedule > 0 ? `（跳过 ${res.skipped_no_schedule} 个未配置时间）` : ''
+    toast(`已${enable ? '开启' : '暂停'} ${res.updated} 个角色的每日定时${skipNote}`, 'success')
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '批量切换定时状态失败', 'error')
+  } finally {
+    if (!isUnmounted) batchBusy.value = false
+  }
+}
+
+function sourceKindLabel(kind: string): string {
+  if (kind === 'rss') return 'RSS'
+  if (kind === 'web') return '网页'
+  if (kind === 'telegram') return 'TG 频道'
+  return kind || '来源'
+}
+
+function consumeDraftAccounts() {
+  if (store.rolesDraftAccountIds.length > 0) {
+    const ids = [...store.rolesDraftAccountIds]
+    store.rolesDraftAccountIds = []
+    openCreateModal('engager', ids)
+  }
+}
+
+async function consumeOpenDraftsIntent() {
+  if (!store.rolesOpenDrafts) return
+  store.rolesOpenDrafts = false
+  try {
+    await refreshAccountRoles()
+  } catch {
+    // ignore
+  }
+  if (!isUnmounted) openDraftsReview()
+}
+
+onMounted(() => {
+  refreshAccountRoles()
+    .then(() => {
+      if (!isUnmounted && store.rolesOpenDrafts) void consumeOpenDraftsIntent()
+    })
+    .catch(() => {})
+  consumeDraftAccounts()
+})
+
+watch(
+  () => store.rolesDraftAccountIds.length,
+  (len) => {
+    if (len > 0) consumeDraftAccounts()
+  },
+)
+
+watch(
+  () => store.rolesOpenDrafts,
+  (v) => {
+    if (v) void consumeOpenDraftsIntent()
+  },
+)
+
+onBeforeUnmount(() => {
+  isUnmounted = true
+  previewReqSeq += 1
+  engagePreviewReqSeq += 1
+})
+</script>
+
+<template>
+  <div class="space-y-4">
+    <!-- 顶部 KPI 概览 + 主操作栏 -->
+    <div class="card p-4">
+      <div class="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <div class="flex flex-wrap items-center gap-2">
+            <h2 class="text-[15.5px] font-semibold text-[var(--ink)]">账号角色矩阵</h2>
+            <span class="badge badge-blue tabular-nums">{{ kpi.total }} 套方案</span>
+            <span v-if="kpi.scheduled > 0" class="badge badge-green tabular-nums">
+              {{ kpi.scheduled }} 套定时值守中
+            </span>
+            <span
+              v-if="store.roleAnalytics7d && store.roleAnalytics7d.total_runs > 0"
+              class="badge badge-gray tabular-nums"
+              :title="`近 7 日共执行 ${store.roleAnalytics7d.total_runs} 次，成功 ${store.roleAnalytics7d.total_succeeded} / 失败 ${store.roleAnalytics7d.total_failed}`"
+            >
+              近7日 {{ store.roleAnalytics7d.total_runs }}次 · 成功率 {{ store.roleAnalytics7d.success_rate_pct }}%
+            </span>
+          </div>
+          <p class="mt-1 text-xs text-[var(--muted)]">
+            按业务分工为不同 Telegram 账号配置专属角色：拉群专员负责引流建群、气氛活跃员负责多号错峰暖群、信息收集员负责每日抓取整理并发布群简报。
+          </p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            v-if="pendingDrafts.length > 0"
+            type="button"
+            class="btn btn-sm border-amber-500/40 bg-amber-500/12 text-amber-800 hover:bg-amber-500/20 dark:text-amber-200"
+            @click="openDraftsReview()"
+          >
+            <FileCheck2 class="h-3.5 w-3.5" />
+            待审日报草稿 ({{ pendingDrafts.length }})
+          </button>
+          <input
+            ref="importFileInput"
+            type="file"
+            accept=".json,application/json"
+            class="hidden"
+            @change="onImportRolesFileSelected"
+          />
+          <button
+            v-if="store.accountRoles.length > 0"
+            type="button"
+            class="btn btn-sm"
+            :disabled="importExportBusy"
+            title="导出全部账号角色配置为可移植 JSON 文件"
+            @click="exportRolesJson"
+          >
+            <Download class="h-3.5 w-3.5" />
+            导出 JSON
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="importExportBusy"
+            title="从导出的角色 JSON 文件批量导入角色方案（导入后默认暂停定时）"
+            @click="triggerImportRoles"
+          >
+            <Upload class="h-3.5 w-3.5" />
+            导入 JSON
+          </button>
+          <button type="button" class="btn btn-sm" :disabled="refreshing" @click="handleRefresh">
+            <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': refreshing }" />
+            刷新状态
+          </button>
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            @click="openCreateModal(roleTypeFilter === 'all' ? 'engager' : roleTypeFilter)"
+          >
+            <Plus class="h-3.5 w-3.5" />
+            新建账号角色
+          </button>
+        </div>
+      </div>
+
+      <!-- 账号职责冲突风控预警条 -->
+      <div
+        v-if="store.roleConflicts.length > 0"
+        class="mt-3 flex flex-wrap items-start justify-between gap-2 rounded-[9px] border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200"
+      >
+        <div class="space-y-1">
+          <div class="flex items-center gap-1.5 font-semibold">
+            <ShieldAlert class="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+            检测到 {{ store.roleConflicts.length }} 个账号存在角色职责冲突 / 高负载风险：
+          </div>
+          <div class="flex flex-wrap gap-1.5">
+            <button
+              v-for="c in store.roleConflicts.slice(0, 6)"
+              :key="c.account_id"
+              type="button"
+              class="cursor-pointer rounded bg-amber-500/18 px-2 py-0.5 text-[11px] font-medium hover:bg-amber-500/28"
+              :title="`${c.reason}（涉及：${c.role_names.join('、')}），点击筛选涉及角色`"
+              @click="search = c.account_label.split(' ')[0]"
+            >
+              {{ c.account_label }} · {{ c.severity === 'high' ? '拉群+活跃混用' : `${c.role_names.length}角色重负` }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 4 卡角色分布 KPI（点击即筛选） -->
+      <div class="mt-4 grid grid-cols-2 gap-2.5 lg:grid-cols-4">
+        <button
+          type="button"
+          class="cursor-pointer rounded-[10px] border p-3 text-left transition"
+          :class="
+            roleTypeFilter === 'all'
+              ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+              : 'border-[var(--line-subtle)] bg-[var(--surface-alt)]/55 hover:border-[var(--line)]'
+          "
+          @click="roleTypeFilter = 'all'"
+        >
+          <div class="flex items-center justify-between text-xs text-[var(--muted)]">
+            <span>全部角色方案</span>
+            <UserCheck class="h-3.5 w-3.5 text-[var(--accent)]" />
+          </div>
+          <div class="mt-1.5 flex items-baseline gap-2">
+            <span class="text-xl font-bold tabular-nums text-[var(--ink)]">{{ kpi.total }}</span>
+            <span class="text-[11px] text-[var(--muted)]">定时 {{ kpi.scheduled }}</span>
+          </div>
+        </button>
+
+        <button
+          type="button"
+          class="cursor-pointer rounded-[10px] border p-3 text-left transition"
+          :class="
+            roleTypeFilter === 'inviter'
+              ? 'border-blue-500/60 bg-blue-500/10'
+              : 'border-[var(--line-subtle)] bg-[var(--surface-alt)]/55 hover:border-[var(--line)]'
+          "
+          @click="roleTypeFilter = roleTypeFilter === 'inviter' ? 'all' : 'inviter'"
+        >
+          <div class="flex items-center justify-between text-xs text-[var(--muted)]">
+            <span>拉群专员</span>
+            <UserPlus class="h-3.5 w-3.5 text-blue-500" />
+          </div>
+          <div class="mt-1.5 flex items-baseline gap-2">
+            <span class="text-xl font-bold tabular-nums text-[var(--ink)]">{{ kpi.inviter }}</span>
+            <span class="text-[11px] text-[var(--muted)]">名单 / CRM 拉新</span>
+          </div>
+        </button>
+
+        <button
+          type="button"
+          class="cursor-pointer rounded-[10px] border p-3 text-left transition"
+          :class="
+            roleTypeFilter === 'engager'
+              ? 'border-amber-500/60 bg-amber-500/10'
+              : 'border-[var(--line-subtle)] bg-[var(--surface-alt)]/55 hover:border-[var(--line)]'
+          "
+          @click="roleTypeFilter = roleTypeFilter === 'engager' ? 'all' : 'engager'"
+        >
+          <div class="flex items-center justify-between text-xs text-[var(--muted)]">
+            <span>气氛活跃员</span>
+            <Sparkles class="h-3.5 w-3.5 text-amber-500" />
+          </div>
+          <div class="mt-1.5 flex items-baseline gap-2">
+            <span class="text-xl font-bold tabular-nums text-[var(--ink)]">{{ kpi.engager }}</span>
+            <span class="text-[11px] text-[var(--muted)]">AI 拟人 / 表态暖群</span>
+          </div>
+        </button>
+
+        <button
+          type="button"
+          class="cursor-pointer rounded-[10px] border p-3 text-left transition"
+          :class="
+            roleTypeFilter === 'collector'
+              ? 'border-emerald-500/60 bg-emerald-500/10'
+              : 'border-[var(--line-subtle)] bg-[var(--surface-alt)]/55 hover:border-[var(--line)]'
+          "
+          @click="roleTypeFilter = roleTypeFilter === 'collector' ? 'all' : 'collector'"
+        >
+          <div class="flex items-center justify-between text-xs text-[var(--muted)]">
+            <span>每日信息收集员</span>
+            <Newspaper class="h-3.5 w-3.5 text-emerald-500" />
+          </div>
+          <div class="mt-1.5 flex items-baseline gap-2">
+            <span class="text-xl font-bold tabular-nums text-[var(--ink)]">{{ kpi.collector }}</span>
+            <span class="text-[11px] text-[var(--muted)]">RSS / 网页 / 频道日报</span>
+          </div>
+        </button>
+      </div>
+
+      <!-- 搜索与过滤条 -->
+      <div class="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line-subtle)] pt-3">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <button
+            v-for="tab in [
+              { key: 'all', label: '全部' },
+              { key: 'inviter', label: '拉群专员' },
+              { key: 'engager', label: '气氛活跃员' },
+              { key: 'collector', label: '每日信息收集员' },
+            ]"
+            :key="tab.key"
+            type="button"
+            class="cursor-pointer rounded-[6px] px-2.5 py-1 text-xs font-medium transition"
+            :class="
+              roleTypeFilter === tab.key
+                ? 'bg-[var(--ink-field)] text-[var(--ink-field-text)]'
+                : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
+            "
+            @click="roleTypeFilter = tab.key as any"
+          >
+            {{ tab.label }}
+          </button>
+          <AppSelect
+            v-model="statusFilter"
+            :options="[
+              { value: 'all', label: '全部运行态' },
+              { value: 'scheduled', label: '仅定时值守中' },
+              { value: 'disabled', label: '已停用方案' },
+            ]"
+            size="xs"
+            fit
+            :menu-min-width="136"
+          />
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <div v-if="filteredRoles.length > 0" class="flex items-center gap-1">
+            <button
+              type="button"
+              class="btn btn-xs"
+              :disabled="batchBusy"
+              title="批量开启当前列表中已设时间槽角色的每日定时"
+              @click="batchToggleVisibleSchedules(true)"
+            >
+              <Clock class="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+              批量启定时
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs"
+              :disabled="batchBusy"
+              title="批量暂停当前列表角色的每日定时"
+              @click="batchToggleVisibleSchedules(false)"
+            >
+              批量停定时
+            </button>
+          </div>
+          <div class="relative">
+            <Search class="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
+            <input
+              v-model="search"
+              class="input !w-60 !pl-8 !pr-7"
+              placeholder="搜索角色名 / 账号 / 负责群组…"
+            />
+            <button
+              v-if="search"
+              type="button"
+              class="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--muted)] hover:text-[var(--ink)]"
+              @click="search = ''"
+            >
+              <X class="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 空状态：三大角色快速引导模板 -->
+    <div v-if="store.accountRoles.length === 0" class="card p-6">
+      <div class="mx-auto max-w-3xl text-center">
+        <div class="mx-auto flex h-11 w-11 items-center justify-center rounded-[10px] bg-[var(--ink-field)] text-[var(--ink-field-text)]">
+          <UserCheck class="h-5 w-5" />
+        </div>
+        <h3 class="mt-3 text-[15px] font-semibold text-[var(--ink)]">尚未配置任何账号角色方案</h3>
+        <p class="mt-1 text-xs leading-relaxed text-[var(--muted)]">
+          选择下方任意一种角色模板，即可快速为你的 Telegram 账号分配职责、绑定负责群组，并按需开启每日自动执行。
+        </p>
+      </div>
+
+      <div class="mt-5 grid grid-cols-1 gap-3 md:grid-cols-3">
+        <div class="flex flex-col justify-between rounded-[12px] border border-[var(--line)] bg-[var(--surface-alt)]/50 p-4">
+          <div>
+            <div class="flex items-center gap-2">
+              <span class="flex h-8 w-8 items-center justify-center rounded-[8px] bg-blue-500/15 text-blue-600 dark:text-blue-400">
+                <UserPlus class="h-4 w-4" />
+              </span>
+              <div>
+                <div class="text-sm font-semibold text-[var(--ink)]">拉群专员</div>
+                <div class="text-[11px] text-[var(--muted)]">自动引流建群</div>
+              </div>
+            </div>
+            <p class="mt-2.5 text-xs leading-relaxed text-[var(--ink-secondary)]">
+              指定目标群与待拉 @名单（或直接动态拉取 CRM 线索池指定标签），自动控制单号日拉人上限、安全冷却间隔与替补接管。
+            </p>
+          </div>
+          <button type="button" class="btn btn-sm mt-4 w-full justify-center" @click="openCreateModal('inviter')">
+            <Plus class="h-3.5 w-3.5" />
+            创建拉群专员
+          </button>
+        </div>
+
+        <div class="flex flex-col justify-between rounded-[12px] border border-[var(--line)] bg-[var(--surface-alt)]/50 p-4">
+          <div>
+            <div class="flex items-center gap-2">
+              <span class="flex h-8 w-8 items-center justify-center rounded-[8px] bg-amber-500/15 text-amber-600 dark:text-amber-400">
+                <Sparkles class="h-4 w-4" />
+              </span>
+              <div>
+                <div class="text-sm font-semibold text-[var(--ink)]">气氛活跃员</div>
+                <div class="text-[11px] text-[var(--muted)]">AI 拟人暖群 + 表态互动</div>
+              </div>
+            </div>
+            <p class="mt-2.5 text-xs leading-relaxed text-[var(--ink-secondary)]">
+              绑定多个氛围账号负责指定群组，自动读取最近聊天上下文由 AI 顺势拟人接话，支持备用话术池、随机 Emoji 点赞表态与多时段错峰活跃。
+            </p>
+          </div>
+          <button type="button" class="btn btn-sm mt-4 w-full justify-center" @click="openCreateModal('engager')">
+            <Plus class="h-3.5 w-3.5" />
+            创建气氛活跃员
+          </button>
+        </div>
+
+        <div class="flex flex-col justify-between rounded-[12px] border border-[var(--line)] bg-[var(--surface-alt)]/50 p-4">
+          <div>
+            <div class="flex items-center gap-2">
+              <span class="flex h-8 w-8 items-center justify-center rounded-[8px] bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+                <Newspaper class="h-4 w-4" />
+              </span>
+              <div>
+                <div class="text-sm font-semibold text-[var(--ink)]">每日信息收集员</div>
+                <div class="text-[11px] text-[var(--muted)]">多源抓取 + AI 日报发群</div>
+              </div>
+            </div>
+            <p class="mt-2.5 text-xs leading-relaxed text-[var(--ink-secondary)]">
+              每日自动采集 RSS/Atom 订阅、网页资讯与 Telegram 源频道最新动态，按关键词过滤去重并由 AI 整理成结构化简报，支持先预览再定时发群。
+            </p>
+          </div>
+          <button type="button" class="btn btn-sm mt-4 w-full justify-center" @click="openCreateModal('collector')">
+            <Plus class="h-3.5 w-3.5" />
+            创建信息收集员
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 无筛选结果 -->
+    <div v-else-if="filteredRoles.length === 0" class="card px-6 py-12 text-center text-xs text-[var(--muted)]">
+      <span>当前筛选条件下暂无匹配的账号角色方案</span>
+      <button
+        type="button"
+        class="ml-2 cursor-pointer font-medium text-[var(--accent)] hover:underline"
+        @click="roleTypeFilter = 'all'; statusFilter = 'all'; search = ''"
+      >
+        重置筛选
+      </button>
+    </div>
+
+    <!-- 角色卡片网格 -->
+    <div v-else class="grid grid-cols-1 gap-3.5 xl:grid-cols-2">
+      <div
+        v-for="r in filteredRoles"
+        :key="r.id"
+        class="card flex flex-col justify-between p-4 transition"
+        :class="!r.enabled ? 'opacity-75' : ''"
+      >
+        <div class="space-y-3">
+          <!-- 卡片头部：角色类型、名称、状态 -->
+          <div class="flex items-start justify-between gap-2.5">
+            <div class="min-w-0 flex-1">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="badge" :class="accountRoleTypeMeta(r.role_type).badgeClass">
+                  <UserPlus v-if="r.role_type === 'inviter'" class="mr-0.5 h-3 w-3" />
+                  <Sparkles v-else-if="r.role_type === 'engager'" class="mr-0.5 h-3 w-3" />
+                  <Newspaper v-else class="mr-0.5 h-3 w-3" />
+                  {{ accountRoleTypeMeta(r.role_type).label }}
+                </span>
+                <h3 class="truncate text-[14.5px] font-semibold text-[var(--ink)]">{{ r.name }}</h3>
+                <button
+                  v-if="runningTaskByRoleId.get(r.id)"
+                  type="button"
+                  class="badge badge-blue cursor-pointer animate-pulse"
+                  title="点击查看实时任务执行明细"
+                  @click="store.detailTaskId = runningTaskByRoleId.get(r.id)!.id"
+                >
+                  运行中 · 查看明细
+                </button>
+                <span v-else-if="isRoleCurrentlyRunning(r.id)" class="badge badge-blue animate-pulse">
+                  运行中
+                </span>
+                <span v-if="!r.enabled" class="badge badge-gray">已停用</span>
+              </div>
+              <p
+                v-if="r.persona_prompt || r.remark"
+                class="mt-1.5 line-clamp-2 text-xs leading-relaxed text-[var(--muted)]"
+                :title="r.persona_prompt || r.remark"
+              >
+                {{ r.persona_prompt || r.remark }}
+              </p>
+            </div>
+
+            <div class="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                class="btn btn-ghost btn-xs"
+                :disabled="busyRoleId === r.id"
+                :title="r.enabled ? '停用该角色方案' : '启用该角色方案'"
+                @click="toggleRoleFlag(r, 'enabled')"
+              >
+                <Power class="h-3.5 w-3.5" :class="r.enabled ? 'text-emerald-600 dark:text-emerald-400' : 'text-[var(--muted)]'" />
+              </button>
+              <button
+                type="button"
+                class="btn btn-ghost btn-xs"
+                title="复制一份角色配置用于其他群组或账号"
+                @click="openCloneModal(r)"
+              >
+                <CopyPlus class="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                class="btn btn-ghost btn-xs"
+                title="编辑角色配置"
+                @click="openEditModal(r)"
+              >
+                <Pencil class="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                class="btn btn-ghost btn-xs text-rose-600 hover:text-rose-700 dark:text-rose-400"
+                :disabled="busyRoleId === r.id"
+                title="删除角色方案"
+                @click="deleteRole(r)"
+              >
+                <Trash2 class="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+
+          <!-- 结构化资产绑定区（账号 + 目标群 + 专属参数摘要） -->
+          <div class="space-y-2 rounded-[9px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/55 p-3 text-xs">
+            <!-- 绑定执行账号 -->
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-[var(--muted)]">
+                <Users class="h-3 w-3" />
+                执行账号 ({{ r.account_ids.length }})：
+              </span>
+              <span
+                v-if="r.account_ids.length === 0"
+                class="text-[11px] text-amber-600 dark:text-amber-400"
+              >
+                未绑定账号
+              </span>
+              <span
+                v-for="aid in r.account_ids.slice(0, 4)"
+                :key="aid"
+                class="inline-flex items-center gap-1 rounded-[5px] border border-[var(--line)] bg-[var(--surface)] px-1.5 py-0.5 text-[11px] text-[var(--ink)]"
+              >
+                <span
+                  class="h-1.5 w-1.5 rounded-full"
+                  :class="
+                    accountById.get(aid) && !isAccountUnavailable(accountById.get(aid)!.status)
+                      ? 'bg-emerald-500'
+                      : 'bg-rose-500'
+                  "
+                ></span>
+                <span class="max-w-[140px] truncate">
+                  {{ accountById.get(aid) ? accountLabel(accountById.get(aid)!) : aid.slice(0, 8) }}
+                </span>
+              </span>
+              <span
+                v-if="r.account_ids.length > 4"
+                class="rounded-[5px] bg-[var(--surface-hover)] px-1.5 py-0.5 text-[11px] text-[var(--muted)]"
+              >
+                +{{ r.account_ids.length - 4 }}
+              </span>
+            </div>
+
+            <!-- 绑定负责群组 -->
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-[var(--muted)]">
+                <MessageSquare class="h-3 w-3" />
+                负责群组 ({{ r.target_groups.length }})：
+              </span>
+              <span
+                v-if="r.target_groups.length === 0 && r.invite_group_link"
+                class="mono rounded-[5px] bg-[var(--surface)] px-1.5 py-0.5 text-[11px] text-[var(--accent)]"
+              >
+                {{ r.invite_group_link }}
+              </span>
+              <span
+                v-else-if="r.target_groups.length === 0"
+                class="text-[11px] text-[var(--muted)]"
+              >
+                暂未绑定
+              </span>
+              <span
+                v-for="(g, gi) in r.target_groups.slice(0, 3)"
+                :key="`${g.account_id}_${g.group_id}_${g.topic_id || 0}_${gi}`"
+                class="inline-flex max-w-[190px] items-center gap-1 truncate rounded-[5px] border border-[var(--line-subtle)] bg-[var(--surface)] px-1.5 py-0.5 text-[11px] text-[var(--ink-secondary)]"
+                :title="g.group_title"
+              >
+                <span class="truncate">{{ g.group_title }}</span>
+                <span v-if="g.topic_id" class="shrink-0 text-[10px] text-[var(--accent)]">#{{ g.topic_id }}</span>
+              </span>
+              <span
+                v-if="r.target_groups.length > 3"
+                class="rounded-[5px] bg-[var(--surface-hover)] px-1.5 py-0.5 text-[11px] text-[var(--muted)]"
+              >
+                +{{ r.target_groups.length - 3 }}
+              </span>
+            </div>
+
+            <!-- 角色专属关键参数摘要 -->
+            <div class="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11px] text-[var(--ink-secondary)]">
+              <template v-if="r.role_type === 'inviter'">
+                <span class="rounded bg-[var(--surface)] px-1.5 py-0.5">
+                  固定名单 {{ r.invite_targets.length }} 人
+                </span>
+                <span v-if="r.invite_lead_tag" class="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[var(--accent)]">
+                  CRM 标签 #{{ r.invite_lead_tag }}
+                </span>
+                <span v-if="r.target_groups.length > 1" class="rounded bg-blue-500/12 px-1.5 py-0.5 text-blue-700 dark:text-blue-300">
+                  {{ r.invite_multi_group_mode === 'first' ? '固定首群' : `多群轮换 (${r.target_groups.length}群)` }}
+                </span>
+                <span class="rounded bg-[var(--surface)] px-1.5 py-0.5 tabular-nums">
+                  单号日限 {{ r.invite_daily_limit }} · 间隔 {{ r.invite_interval_secs }}s
+                </span>
+                <span v-if="r.invite_mark_lead_tag" class="rounded bg-emerald-500/12 px-1.5 py-0.5 text-emerald-700 dark:text-emerald-300">
+                  成单打标 #{{ r.invite_mark_lead_tag }}
+                </span>
+                <span v-if="(store.roleInviteLedgerCounts[r.id] || 0) > 0" class="rounded bg-[var(--surface)] px-1.5 py-0.5 tabular-nums text-[var(--muted)]">
+                  30日防重拉 {{ store.roleInviteLedgerCounts[r.id] }} 人
+                </span>
+                <span v-if="r.invite_standby_tag" class="rounded bg-[var(--surface)] px-1.5 py-0.5">
+                  热备 #{{ r.invite_standby_tag }}
+                </span>
+              </template>
+
+              <template v-else-if="r.role_type === 'engager'">
+                <span class="rounded px-1.5 py-0.5" :class="r.engage_use_ai ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300' : 'bg-[var(--surface)]'">
+                  {{ r.engage_use_ai ? 'AI 上下文拟人' : '纯话术池模式' }}
+                </span>
+                <span v-if="(r.engage_persona_pool || []).length > 0" class="rounded bg-purple-500/12 px-1.5 py-0.5 text-purple-700 dark:text-purple-300">
+                  {{ r.engage_persona_pool!.length }} 套差异子人设
+                </span>
+                <span v-if="r.engage_duo_mode" class="rounded bg-blue-500/12 px-1.5 py-0.5 text-blue-700 dark:text-blue-300">
+                  双簧协同
+                </span>
+                <span v-if="(r.engage_skip_if_self_last_n || 0) > 0" class="rounded bg-[var(--surface)] px-1.5 py-0.5 tabular-nums">
+                  防自嗨 ≥{{ r.engage_skip_if_self_last_n }}条
+                </span>
+                <span v-if="(r.engage_skip_if_recent_busy_mins || 0) > 0" class="rounded bg-[var(--surface)] px-1.5 py-0.5 tabular-nums">
+                  热聊让位 {{ r.engage_skip_if_recent_busy_mins }}m
+                </span>
+                <span v-if="(r.engage_min_silent_mins || 0) > 0" class="rounded bg-indigo-500/12 px-1.5 py-0.5 tabular-nums text-indigo-700 dark:text-indigo-300">
+                  沉默破冰 ≥{{ r.engage_min_silent_mins }}m
+                </span>
+                <span class="rounded bg-[var(--surface)] px-1.5 py-0.5 tabular-nums">
+                  表态 {{ r.engage_reaction_probability }}% · 每轮 {{ r.engage_messages_per_run }} 条
+                </span>
+              </template>
+
+              <template v-else>
+                <span v-if="r.collector_rss_urls.length > 0" class="inline-flex items-center gap-1 rounded bg-[var(--surface)] px-1.5 py-0.5 tabular-nums">
+                  <Rss class="h-3 w-3 text-orange-500" />
+                  RSS {{ r.collector_rss_urls.length }}
+                </span>
+                <span v-if="r.collector_web_urls.length > 0" class="inline-flex items-center gap-1 rounded bg-[var(--surface)] px-1.5 py-0.5 tabular-nums">
+                  <Globe class="h-3 w-3 text-blue-500" />
+                  网页 {{ r.collector_web_urls.length }}
+                </span>
+                <span v-if="r.collector_tg_channels.length > 0" class="inline-flex items-center gap-1 rounded bg-[var(--surface)] px-1.5 py-0.5 tabular-nums">
+                  <Radio class="h-3 w-3 text-emerald-500" />
+                  TG 源 {{ r.collector_tg_channels.length }}
+                </span>
+                <span class="rounded px-1.5 py-0.5" :class="r.collector_use_ai ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : 'bg-[var(--surface)]'">
+                  {{ r.collector_use_ai ? 'AI 日报编排' : '模板直出' }}
+                </span>
+                <span v-if="r.collector_cover_image_url" class="inline-flex items-center gap-1 rounded bg-purple-500/12 px-1.5 py-0.5 text-purple-700 dark:text-purple-300">
+                  <ImageIcon class="h-3 w-3" />
+                  封面头图
+                </span>
+                <span v-if="r.collector_review_mode" class="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 dark:text-amber-300">
+                  先审后发
+                </span>
+                <span v-if="r.collector_notify_webhook || r.collector_notify_bot_id" class="rounded bg-blue-500/12 px-1.5 py-0.5 text-blue-700 dark:text-blue-300">
+                  多渠道同步
+                </span>
+                <span v-if="(r.collector_exclude_keywords || []).length > 0" class="rounded bg-[var(--surface)] px-1.5 py-0.5">
+                  屏蔽 {{ r.collector_exclude_keywords!.length }} 词
+                </span>
+                <button
+                  v-if="failingSourcesForRole(r.id).length > 0"
+                  type="button"
+                  class="inline-flex cursor-pointer items-center gap-1 rounded bg-rose-500/15 px-1.5 py-0.5 font-medium text-rose-700 transition hover:bg-rose-500/25 dark:text-rose-300"
+                  title="点击查看各信息源连续失败详情与报错原因"
+                  @click="openSourceHealthModal(r)"
+                >
+                  <AlertTriangle class="h-3 w-3" />
+                  {{ failingSourcesForRole(r.id).length }} 个异常源 · 排查
+                </button>
+                <button
+                  v-else-if="(store.roleSourceHealthMap[r.id] || []).length > 0"
+                  type="button"
+                  class="inline-flex cursor-pointer items-center gap-1 rounded bg-emerald-500/12 px-1.5 py-0.5 text-emerald-700 transition hover:bg-emerald-500/22 dark:text-emerald-300"
+                  title="点击查看各信息源最近抓取健康状态"
+                  @click="openSourceHealthModal(r)"
+                >
+                  <CheckCircle2 class="h-3 w-3" />
+                  源健康 ({{ (store.roleSourceHealthMap[r.id] || []).length }})
+                </button>
+              </template>
+            </div>
+          </div>
+
+          <!-- 定时与历史状态条 -->
+          <div class="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[var(--muted)]">
+            <div class="flex flex-wrap items-center gap-2">
+              <span
+                class="inline-flex items-center gap-1 rounded-[5px] px-1.5 py-0.5 font-medium"
+                :class="
+                  r.enabled && r.schedule_enabled && r.schedule_time
+                    ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-[var(--surface-alt)] text-[var(--muted)]'
+                "
+              >
+                <Clock class="h-3 w-3" />
+                {{
+                  r.schedule_enabled && r.schedule_time
+                    ? `${formatWeekdaysSummary(r.schedule_weekdays)} ${r.schedule_time}`
+                    : r.schedule_time
+                      ? `定时已暂停 (${formatWeekdaysSummary(r.schedule_weekdays)} ${r.schedule_time})`
+                      : '仅手动执行'
+                }}
+              </span>
+              <span v-if="(r.schedule_jitter_mins || 0) > 0" class="tabular-nums text-[11px]">
+                ±{{ r.schedule_jitter_mins }}m抖动
+              </span>
+              <span v-if="r.active_start && r.active_end" class="tabular-nums">
+                活跃窗口 {{ r.active_start }}–{{ r.active_end }}
+              </span>
+            </div>
+            <div class="flex flex-wrap items-center gap-2 tabular-nums">
+              <span
+                v-if="store.roleAnalytics7d?.per_role?.[r.id]"
+                class="rounded bg-[var(--surface-alt)] px-1.5 py-0.5 text-[10.5px] text-[var(--ink-secondary)]"
+              >
+                7日 成功{{ store.roleAnalytics7d.per_role[r.id].succeeded_7d }}/失败{{ store.roleAnalytics7d.per_role[r.id].failed_7d }}
+              </span>
+              <span v-if="r.last_run_at">
+                上次 {{ r.last_run_at.slice(5, 16) }} · {{ r.last_status || '已运行' }} · 累计 {{ r.total_runs }} 次
+              </span>
+              <span v-else>尚未执行</span>
+              <button
+                v-if="latestTaskByRoleId.get(r.id)"
+                type="button"
+                class="inline-flex cursor-pointer items-center gap-1 rounded bg-[var(--surface-alt)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent)] hover:bg-[var(--surface-hover)]"
+                title="打开该角色最近一次执行任务的逐条明细"
+                @click="store.detailTaskId = latestTaskByRoleId.get(r.id)!.id"
+              >
+                <History class="h-3 w-3" />
+                最近明细 ({{ latestTaskByRoleId.get(r.id)!.succeeded }}/{{ latestTaskByRoleId.get(r.id)!.total }})
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 底部操作按钮条 -->
+        <div class="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line-subtle)] pt-3">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              class="btn btn-primary btn-xs"
+              :disabled="busyRoleId === r.id || isRoleCurrentlyRunning(r.id) || r.account_ids.length === 0"
+              @click="runRoleNow(r)"
+            >
+              <Play class="h-3 w-3" />
+              {{ isRoleCurrentlyRunning(r.id) ? '执行中…' : '立即运行' }}
+            </button>
+            <button
+              v-if="r.role_type === 'inviter' && (store.roleInviteLedgerCounts[r.id] || 0) > 0"
+              type="button"
+              class="btn btn-xs"
+              :disabled="busyRoleId === r.id"
+              title="清空该拉群专员 30 天内记录的已邀请/隐私拒绝去重名单"
+              @click="clearInviteLedger(r)"
+            >
+              <RotateCcw class="h-3 w-3" />
+              清空已拉 ({{ store.roleInviteLedgerCounts[r.id] }})
+            </button>
+            <button
+              v-if="r.role_type === 'engager'"
+              type="button"
+              class="btn btn-xs"
+              :disabled="busyRoleId === r.id"
+              title="不连接 Telegram、不发群，试听当前人设的 AI 接话与话术渲染效果"
+              @click="openEngagePreview(r)"
+            >
+              <Sparkles class="h-3 w-3 text-amber-500" />
+              试听发言
+            </button>
+            <button
+              v-if="r.role_type === 'collector'"
+              type="button"
+              class="btn btn-xs"
+              :disabled="busyRoleId === r.id"
+              title="试抓已配置的信息源并生成日报预览，不实际发群"
+              @click="openDigestPreview(r)"
+            >
+              <Eye class="h-3 w-3 text-[var(--accent)]" />
+              预览日报
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs"
+              :disabled="busyRoleId === r.id"
+              @click="toggleRoleFlag(r, 'schedule_enabled')"
+            >
+              <Clock class="h-3 w-3" />
+              {{ r.schedule_enabled ? '暂停定时' : '开启定时' }}
+            </button>
+          </div>
+          <button type="button" class="btn btn-ghost btn-xs" @click="openEditModal(r)">
+            配置详情
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 新建 / 编辑账号角色弹窗 -->
+    <div
+      v-if="showEditor"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3 backdrop-blur-[2px] sm:p-5"
+      @click.self="!saving && !showTargetPicker && (showEditor = false)"
+    >
+      <div class="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-[14px] border border-[var(--line)] bg-[var(--surface)] shadow-2xl">
+        <!-- 弹窗头 -->
+        <div class="flex items-center justify-between border-b border-[var(--line-subtle)] px-5 py-3.5">
+          <div>
+            <h3 class="text-[15px] font-semibold text-[var(--ink)]">
+              {{ form.id ? '编辑账号角色方案' : '新建账号角色方案' }}
+            </h3>
+            <p class="mt-0.5 text-xs text-[var(--muted)]">
+              配置角色分工、执行账号、负责群组与自动调度规则
+            </p>
+          </div>
+          <button
+            type="button"
+            class="rounded-md p-1.5 text-[var(--muted)] transition hover:bg-[var(--surface-alt)] hover:text-[var(--ink)]"
+            :disabled="saving"
+            @click="showEditor = false"
+          >
+            <X class="h-4 w-4" />
+          </button>
+        </div>
+
+        <!-- 弹窗滚动体 -->
+        <div class="flex-1 space-y-5 overflow-y-auto px-5 py-4">
+          <!-- 1. 角色类型与基础信息 -->
+          <section class="space-y-3">
+            <div class="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
+              1. 角色定位与名称
+            </div>
+            <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              <button
+                v-for="opt in roleTypeOptions"
+                :key="opt.value"
+                type="button"
+                class="cursor-pointer rounded-[10px] border p-3 text-left transition"
+                :class="
+                  form.role_type === opt.value
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                    : 'border-[var(--line)] bg-[var(--surface-alt)]/50 hover:border-[var(--accent-ring)]'
+                "
+                @click="selectRoleTypeInForm(opt.value)"
+              >
+                <div class="flex items-center justify-between gap-2">
+                  <span class="text-xs font-semibold text-[var(--ink)]">{{ opt.title }}</span>
+                  <span class="rounded bg-[var(--surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)]">
+                    {{ opt.badge }}
+                  </span>
+                </div>
+                <p class="mt-1 text-[11px] leading-relaxed text-[var(--muted)]">{{ opt.subtitle }}</p>
+              </button>
+            </div>
+
+            <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div class="sm:col-span-2">
+                <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
+                  角色方案名称 <span class="text-rose-500">*</span>
+                </label>
+                <input
+                  v-model="form.name"
+                  class="input w-full"
+                  maxlength="64"
+                  placeholder="例如：海外社区暖群活跃组 / 行业早报收集员"
+                />
+              </div>
+              <div>
+                <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">方案状态</label>
+                <label class="flex h-[38px] cursor-pointer items-center gap-2 rounded-[8px] border border-[var(--line)] bg-[var(--surface-alt)]/50 px-3 text-xs text-[var(--ink)]">
+                  <input v-model="form.enabled" type="checkbox" />
+                  <span>启用该角色方案</span>
+                </label>
+              </div>
+            </div>
+
+            <div>
+              <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
+                <label class="text-xs font-medium text-[var(--ink-secondary)]">
+                  人设风格 / 角色提示词（AI 发言或编排简报时自动注入）
+                </label>
+                <div class="flex flex-wrap items-center gap-1">
+                  <button
+                    v-for="p in personaPresets"
+                    :key="p.label"
+                    type="button"
+                    class="cursor-pointer rounded bg-[var(--surface-alt)] px-1.5 py-0.5 text-[11px] text-[var(--accent)] hover:bg-[var(--surface-hover)]"
+                    @click="form.persona_prompt = p.text"
+                  >
+                    + {{ p.label }}
+                  </button>
+                </div>
+              </div>
+              <textarea
+                v-model="form.persona_prompt"
+                rows="2"
+                class="input w-full"
+                placeholder="描述该角色的说话语气、专业视角或注意事项…"
+              ></textarea>
+            </div>
+          </section>
+
+          <!-- 2. 绑定执行账号 -->
+          <section class="space-y-2.5 border-t border-[var(--line-subtle)] pt-4">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
+                2. 绑定执行账号（已选 {{ form.account_ids.length }} 个）
+              </div>
+              <div class="flex flex-wrap items-center gap-1.5">
+                <button type="button" class="btn btn-xs" @click="selectAllHealthyPickerAccounts">
+                  全选当前可用号
+                </button>
+                <button
+                  v-if="form.account_ids.length > 0"
+                  type="button"
+                  class="btn btn-ghost btn-xs"
+                  @click="clearFormAccounts"
+                >
+                  清空已选
+                </button>
+              </div>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-2">
+              <div class="relative flex-1 min-w-[200px]">
+                <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
+                <input
+                  v-model="accPickerSearch"
+                  class="input !h-8 w-full !pl-8 text-xs"
+                  placeholder="筛选手机号 / 姓名 / 备注…"
+                />
+              </div>
+              <div v-if="allAccountTags.length > 0" class="flex flex-wrap items-center gap-1">
+                <button
+                  type="button"
+                  class="cursor-pointer rounded px-2 py-0.5 text-[11px]"
+                  :class="
+                    accPickerTag === ''
+                      ? 'bg-[var(--ink-field)] text-[var(--ink-field-text)]'
+                      : 'bg-[var(--surface-alt)] text-[var(--muted)]'
+                  "
+                  @click="accPickerTag = ''"
+                >
+                  全部标签
+                </button>
+                <button
+                  v-for="tg in allAccountTags.slice(0, 8)"
+                  :key="tg"
+                  type="button"
+                  class="cursor-pointer rounded px-2 py-0.5 text-[11px]"
+                  :class="
+                    accPickerTag === tg
+                      ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
+                      : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)]'
+                  "
+                  @click="accPickerTag = accPickerTag === tg ? '' : tg"
+                >
+                  #{{ tg }}
+                </button>
+              </div>
+            </div>
+
+            <div class="max-h-44 overflow-y-auto rounded-[9px] border border-[var(--line)] bg-[var(--surface-alt)]/35 p-2">
+              <div v-if="pickerAccounts.length === 0" class="py-6 text-center text-xs text-[var(--muted)]">
+                暂无可选 Telegram 账号，请先在「账号管理」接入账号
+              </div>
+              <div v-else class="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                <label
+                  v-for="a in pickerAccounts"
+                  :key="a.id"
+                  class="flex cursor-pointer items-center justify-between gap-2 rounded-[7px] border px-2.5 py-1.5 text-xs transition"
+                  :class="
+                    form.account_ids.includes(a.id)
+                      ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                      : 'border-transparent bg-[var(--surface)] hover:border-[var(--line)]'
+                  "
+                >
+                  <div class="flex min-w-0 items-center gap-2">
+                    <input
+                      type="checkbox"
+                      :checked="form.account_ids.includes(a.id)"
+                      @change="toggleFormAccount(a.id)"
+                    />
+                    <div class="min-w-0">
+                      <div class="truncate font-medium text-[var(--ink)]">{{ accountLabel(a) }}</div>
+                      <div class="flex flex-wrap items-center gap-1 text-[10.5px] text-[var(--muted)]">
+                        <span>{{ a.name || a.username || '未设昵称' }}</span>
+                        <span
+                          v-for="badge in (store.accountRolesMap[a.id] || []).slice(0, 2)"
+                          :key="badge.id"
+                          class="rounded bg-[var(--surface-alt)] px-1 text-[10px] text-[var(--accent)]"
+                        >
+                          {{ accountRoleTypeMeta(badge.role_type).shortLabel }}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                  <span class="badge shrink-0" :class="statusBadgeClass(a.status)">{{ a.status }}</span>
+                </label>
+              </div>
+            </div>
+          </section>
+
+          <!-- 3. 绑定负责群组 / 频道 -->
+          <section class="space-y-2.5 border-t border-[var(--line-subtle)] pt-4">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
+                3. {{
+                  form.role_type === 'collector'
+                    ? '日报发布目标群组 / 频道'
+                    : form.role_type === 'inviter'
+                      ? '拉人目标群组'
+                      : '负责活跃的目标群组'
+                }}
+                （已选 {{ form.target_groups.length }} 个）
+              </div>
+              <div class="flex items-center gap-1.5">
+                <button type="button" class="btn btn-xs" @click="showTargetPicker = true">
+                  <Plus class="h-3 w-3" />
+                  选择目标群组
+                </button>
+                <button
+                  v-if="form.target_groups.length > 0"
+                  type="button"
+                  class="btn btn-ghost btn-xs"
+                  @click="form.target_groups = []"
+                >
+                  清空
+                </button>
+              </div>
+            </div>
+
+            <div
+              v-if="form.target_groups.length > 0"
+              class="flex flex-wrap gap-1.5 rounded-[9px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/40 p-2.5"
+            >
+              <span
+                v-for="(g, idx) in form.target_groups"
+                :key="`${g.account_id}_${g.group_id}_${g.topic_id || 0}_${idx}`"
+                class="inline-flex items-center gap-1.5 rounded-[6px] border border-[var(--line)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--ink)]"
+              >
+                <span class="max-w-[200px] truncate font-medium">{{ g.group_title }}</span>
+                <span v-if="g.topic_id" class="text-[10.5px] text-[var(--accent)]">话题 #{{ g.topic_id }}</span>
+                <span class="text-[10.5px] text-[var(--muted)]">· {{ g.account_label }}</span>
+                <button
+                  type="button"
+                  class="rounded p-0.5 text-[var(--muted)] hover:text-rose-500"
+                  @click="removeTargetGroup(idx)"
+                >
+                  <X class="h-3 w-3" />
+                </button>
+              </span>
+            </div>
+            <div v-else class="rounded-[9px] border border-dashed border-[var(--line)] px-3 py-3 text-center text-xs text-[var(--muted)]">
+              暂未选择群组，请点击上方「选择目标群组」从账号已加群中勾选（支持话题超级群）
+            </div>
+          </section>
+
+          <!-- 4. 角色专属业务配置 -->
+          <section class="space-y-3 border-t border-[var(--line-subtle)] pt-4">
+            <div class="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
+              4. {{ accountRoleTypeMeta(form.role_type).label }}专属策略
+            </div>
+
+            <!-- 4A. 拉群专员 -->
+            <template v-if="form.role_type === 'inviter'">
+              <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
+                    目标群公开链接 / @用户名（可选，留空优先用已选群组）
+                  </label>
+                  <input
+                    v-model="form.invite_group_link"
+                    class="input w-full"
+                    placeholder="例如：https://t.me/yourgroup 或 @yourgroup"
+                  />
+                </div>
+                <div>
+                  <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
+                    动态拉取 CRM 线索池标签（可选，执行时自动读取该标签下的线索）
+                  </label>
+                  <input
+                    v-model="form.invite_lead_tag"
+                    class="input w-full"
+                    placeholder="例如：高意向客户 / 待拉群"
+                  />
+                  <div v-if="crmLeadTags.length > 0" class="mt-1 flex flex-wrap gap-1">
+                    <button
+                      v-for="lt in crmLeadTags.slice(0, 6)"
+                      :key="lt.tag"
+                      type="button"
+                      class="cursor-pointer rounded bg-[var(--surface-alt)] px-1.5 py-0.5 text-[10.5px] text-[var(--accent)] hover:bg-[var(--surface-hover)]"
+                      @click="form.invite_lead_tag = lt.tag"
+                    >
+                      #{{ lt.tag }} ({{ lt.count }})
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
+                  固定待拉 @用户名名单（每行或空格分隔，可与 CRM 标签叠加去重）
+                </label>
+                <textarea
+                  v-model="form.invite_targets_text"
+                  rows="3"
+                  class="input mono w-full text-xs"
+                  placeholder="@alice&#10;@bob&#10;charlie"
+                ></textarea>
+              </div>
+
+              <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div>
+                  <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">单号每日拉人上限 (1–50)</label>
+                  <input v-model.number="form.invite_daily_limit" type="number" min="1" max="50" class="input w-full" />
+                </div>
+                <div>
+                  <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">每次拉人安全间隔 (秒)</label>
+                  <input v-model.number="form.invite_interval_secs" type="number" min="5" max="600" class="input w-full" />
+                </div>
+                <div>
+                  <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">热备替补账号标签（可选）</label>
+                  <input
+                    v-model="form.invite_standby_tag"
+                    class="input w-full"
+                    placeholder="账号限流时自动接管"
+                  />
+                  <div v-if="allAccountTags.length > 0" class="mt-1 flex flex-wrap gap-1">
+                    <button
+                      v-for="tg in allAccountTags.slice(0, 5)"
+                      :key="tg"
+                      type="button"
+                      class="cursor-pointer rounded bg-[var(--surface-alt)] px-1.5 py-0.5 text-[10.5px] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]"
+                      @click="form.invite_standby_tag = tg"
+                    >
+                      #{{ tg }}
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div>
+                  <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">多目标群拉人策略</label>
+                  <AppSelect
+                    v-model="form.invite_multi_group_mode"
+                    :options="[
+                      { value: 'round_robin', label: '自动轮换所有已选目标群（推荐）' },
+                      { value: 'first', label: '仅固定拉入第 1 个目标群' },
+                    ]"
+                  />
+                </div>
+                <div>
+                  <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">拉群成功后回写 CRM 标签（可选）</label>
+                  <input
+                    v-model="form.invite_mark_lead_tag"
+                    class="input w-full"
+                    placeholder="例如：已进群（自动推进线索状态）"
+                  />
+                </div>
+                <div class="flex items-end">
+                  <label class="flex h-[38px] w-full cursor-pointer items-center gap-2 rounded-[8px] border border-[var(--line)] bg-[var(--surface-alt)]/50 px-3 text-xs text-[var(--ink)]">
+                    <input v-model="form.invite_skip_already_invited" type="checkbox" />
+                    <span>30日自动跳过已拉/隐私拒绝名单</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-2 rounded-[9px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/45 px-3 py-2 text-xs">
+                <span class="text-[var(--muted)]">仅拉取以下 CRM 线索状态（全不选则排除已忽略）：</span>
+                <label
+                  v-for="st in crmLeadStatusChoices"
+                  :key="st.value"
+                  class="flex cursor-pointer items-center gap-1 rounded bg-[var(--surface)] px-2 py-0.5 text-[11.5px] text-[var(--ink)]"
+                >
+                  <input
+                    type="checkbox"
+                    :checked="form.invite_lead_statuses.includes(st.value)"
+                    @change="toggleLeadStatusInForm(st.value)"
+                  />
+                  <span>{{ st.label }}</span>
+                </label>
+              </div>
+            </template>
+
+            <!-- 4B. 气氛活跃员 -->
+            <template v-else-if="form.role_type === 'engager'">
+              <div class="flex flex-wrap items-center gap-4 rounded-[9px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/50 px-3.5 py-2.5 text-xs">
+                <label class="flex cursor-pointer items-center gap-2 text-[var(--ink)]">
+                  <input v-model="form.engage_use_ai" type="checkbox" />
+                  <span class="font-medium">启用 AI 读取群近期聊天上下文拟人接话</span>
+                </label>
+                <label class="flex cursor-pointer items-center gap-2 text-[var(--ink)]">
+                  <input v-model="form.engage_reply_to_recent" type="checkbox" />
+                  <span>优先引用回复群友最近一条发言</span>
+                </label>
+                <label class="flex cursor-pointer items-center gap-2 text-[var(--ink)]">
+                  <input v-model="form.engage_duo_mode" type="checkbox" />
+                  <span class="font-medium text-blue-600 dark:text-blue-400">双簧协同模式（多号自然接梗互动）</span>
+                </label>
+              </div>
+
+              <div>
+                <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
+                  <label class="text-xs font-medium text-[var(--ink-secondary)]">
+                    多号差异化子人设池（每行一个，不同账号按序号轮换口吻，避免矩阵同质化）
+                  </label>
+                  <button
+                    type="button"
+                    class="cursor-pointer rounded bg-[var(--surface-alt)] px-1.5 py-0.5 text-[11px] text-[var(--accent)] hover:bg-[var(--surface-hover)]"
+                    @click="fillDefaultSubPersonas"
+                  >
+                    + 填充 3 种经典群友子人设
+                  </button>
+                </div>
+                <textarea
+                  v-model="form.engage_persona_pool_text"
+                  rows="2"
+                  class="input w-full text-xs"
+                  placeholder="第1号：爱提问的好奇新人&#10;第2号：简短干货老手&#10;第3号：轻松附和的捧哏群友"
+                ></textarea>
+              </div>
+
+              <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div>
+                  <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
+                    防自嗨护栏：最近 N 条全为本矩阵号发言则跳过（0=关闭）
+                  </label>
+                  <input v-model.number="form.engage_skip_if_self_last_n" type="number" min="0" max="10" class="input w-full" />
+                </div>
+                <div>
+                  <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
+                    群热度自适应：近 X 分钟群友热聊 ≥5 条则让位（0=关闭）
+                  </label>
+                  <input v-model.number="form.engage_skip_if_recent_busy_mins" type="number" min="0" max="1440" class="input w-full" />
+                </div>
+                <div>
+                  <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
+                    沉默群精准破冰：仅群沉寂超 X 分钟才活跃（0=不限）
+                  </label>
+                  <input v-model.number="form.engage_min_silent_mins" type="number" min="0" max="10080" class="input w-full" />
+                </div>
+              </div>
+
+              <div
+                v-if="form.engage_use_ai && !hasGlobalAiConfigured"
+                class="flex items-center justify-between gap-2 rounded-[8px] border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
+              >
+                <span class="flex items-center gap-1.5">
+                  <AlertTriangle class="h-3.5 w-3.5 shrink-0" />
+                  当前尚未配置全局 AI 大模型密钥，运行时将自动回退至下方备用话术池。
+                </span>
+                <button
+                  type="button"
+                  class="shrink-0 font-semibold underline"
+                  @click="showEditor = false; store.settingsOpenTab = 'ai_notify'; emit('navigate', 'settings')"
+                >
+                  去配置 AI
+                </button>
+              </div>
+
+              <div>
+                <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
+                  暖群备用话术 / 话题池（每行一条，支持 Spintax <code class="mono">&#123;早安|早上好&#125;</code> 与变量 <code class="mono">&#123;&#123;name&#125;&#125;</code> / <code class="mono">&#123;&#123;group&#125;&#125;</code>）
+                </label>
+                <textarea
+                  v-model="form.engage_scripts_text"
+                  rows="3"
+                  class="input w-full text-xs"
+                  placeholder="{大家早安|上午好}，今天有什么新讨论吗？"
+                ></textarea>
+              </div>
+
+              <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
+                    随机点赞表态 Emoji 池（空格分隔）
+                  </label>
+                  <input
+                    v-model="form.engage_reaction_emojis_text"
+                    class="input w-full"
+                    placeholder="👍 🔥 ❤️ 🎉 👏 😂"
+                  />
+                </div>
+                <div>
+                  <label class="mb-1 flex items-center justify-between text-xs font-medium text-[var(--ink-secondary)]">
+                    <span>随机 Emoji 表态概率</span>
+                    <span class="tabular-nums font-semibold text-[var(--accent)]">{{ form.engage_reaction_probability }}%</span>
+                  </label>
+                  <input
+                    v-model.number="form.engage_reaction_probability"
+                    type="range"
+                    min="0"
+                    max="100"
+                    class="mt-2 w-full accent-[var(--accent)]"
+                  />
+                </div>
+              </div>
+
+              <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                <div>
+                  <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">单轮每群发言数</label>
+                  <input v-model.number="form.engage_messages_per_run" type="number" min="1" max="20" class="input w-full" />
+                </div>
+                <div>
+                  <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">读取上下文条数</label>
+                  <input v-model.number="form.engage_context_messages" type="number" min="1" max="30" class="input w-full" />
+                </div>
+                <div>
+                  <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">最小错峰间隔 (秒)</label>
+                  <input v-model.number="form.engage_interval_min" type="number" min="5" max="600" class="input w-full" />
+                </div>
+                <div>
+                  <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">最大错峰间隔 (秒)</label>
+                  <input v-model.number="form.engage_interval_max" type="number" min="5" max="600" class="input w-full" />
+                </div>
+              </div>
+            </template>
+
+            <!-- 4C. 每日信息收集员 -->
+            <template v-else>
+              <div class="flex flex-wrap items-center justify-between gap-2 rounded-[9px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/45 px-3 py-2 text-xs">
+                <span class="text-[var(--muted)]">快速追加常用公开信息源模板：</span>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <button
+                    v-for="preset in collectorSourcePresets"
+                    :key="preset.label"
+                    type="button"
+                    class="cursor-pointer rounded bg-[var(--surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent)] ring-1 ring-[var(--line)] hover:bg-[var(--accent-soft)]"
+                    @click="applyCollectorPreset(preset)"
+                  >
+                    {{ preset.label }}
+                  </button>
+                </div>
+              </div>
+              <div class="grid grid-cols-1 gap-3 lg:grid-cols-3">
+                <div>
+                  <label class="mb-1 flex items-center gap-1 text-xs font-medium text-[var(--ink-secondary)]">
+                    <Rss class="h-3.5 w-3.5 text-orange-500" />
+                    RSS / Atom 订阅源（每行一个 URL）
+                  </label>
+                  <textarea
+                    v-model="form.collector_rss_text"
+                    rows="4"
+                    class="input mono w-full text-xs"
+                    placeholder="https://example.com/feed.xml&#10;https://news.ycombinator.com/rss"
+                  ></textarea>
+                </div>
+                <div>
+                  <label class="mb-1 flex items-center gap-1 text-xs font-medium text-[var(--ink-secondary)]">
+                    <Globe class="h-3.5 w-3.5 text-blue-500" />
+                    公网网页资讯链接（每行一个 URL）
+                  </label>
+                  <textarea
+                    v-model="form.collector_web_text"
+                    rows="4"
+                    class="input mono w-full text-xs"
+                    placeholder="https://example.com/latest-news"
+                  ></textarea>
+                </div>
+                <div>
+                  <label class="mb-1 flex items-center gap-1 text-xs font-medium text-[var(--ink-secondary)]">
+                    <Radio class="h-3.5 w-3.5 text-emerald-500" />
+                    Telegram 源频道 / 已加群（每行一个）
+                  </label>
+                  <textarea
+                    v-model="form.collector_tg_text"
+                    rows="4"
+                    class="input mono w-full text-xs"
+                    placeholder="@durov&#10;https://t.me/telegram"
+                  ></textarea>
+                </div>
+              </div>
+
+              <div class="grid grid-cols-1 gap-3 sm:grid-cols-4">
+                <div>
+                  <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
+                    正向关键词（逗号分隔，留空全收）
+                  </label>
+                  <input
+                    v-model="form.collector_keywords_text"
+                    class="input w-full"
+                    placeholder="AI, 融资, 更新"
+                  />
+                </div>
+                <div>
+                  <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
+                    排除黑名单关键词（命中即屏蔽）
+                  </label>
+                  <input
+                    v-model="form.collector_exclude_keywords_text"
+                    class="input w-full"
+                    placeholder="广告, 招聘, 抽奖, Giveaway"
+                  />
+                </div>
+                <div>
+                  <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">回溯时长 (小时)</label>
+                  <input v-model.number="form.collector_lookback_hours" type="number" min="1" max="168" class="input w-full" />
+                </div>
+                <div>
+                  <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">最多保留条数</label>
+                  <input v-model.number="form.collector_max_items" type="number" min="1" max="50" class="input w-full" />
+                </div>
+              </div>
+
+              <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div class="sm:col-span-2">
+                  <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
+                    日报标题模板（支持 <code class="mono">&#123;&#123;date&#125;&#125;</code> 自动替换今日日期）
+                  </label>
+                  <input
+                    v-model="form.collector_header_title"
+                    class="input w-full"
+                    placeholder="📰 每日精选资讯 · {{date}}"
+                  />
+                </div>
+                <div>
+                  <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">消息格式</label>
+                  <AppSelect
+                    v-model="form.collector_parse_mode"
+                    :options="[
+                      { value: 'html', label: 'HTML 富文本（推荐）' },
+                      { value: 'markdown', label: 'Markdown' },
+                      { value: 'plain', label: '纯文本' },
+                    ]"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label class="mb-1 flex items-center gap-1 text-xs font-medium text-[var(--ink-secondary)]">
+                  <ImageIcon class="h-3.5 w-3.5 text-purple-500" />
+                  每日简报封面头图 URL（可选，公网 HTTPS 图片；长文将自动带封面分条发送不断行）
+                </label>
+                <input
+                  v-model="form.collector_cover_image_url"
+                  class="input mono w-full text-xs"
+                  placeholder="https://example.com/daily-brief-banner.jpg"
+                />
+              </div>
+
+              <div class="flex flex-wrap items-center gap-4 rounded-[9px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/50 px-3.5 py-2.5 text-xs">
+                <label class="flex cursor-pointer items-center gap-2 text-[var(--ink)]">
+                  <input v-model="form.collector_use_ai" type="checkbox" />
+                  <span class="font-medium">使用 AI 自动去重提炼每日简报（未配 AI 时自动降级结构化模板）</span>
+                </label>
+                <label class="flex cursor-pointer items-center gap-2 text-[var(--ink)]">
+                  <input v-model="form.collector_no_webpage" type="checkbox" />
+                  <span>禁用链接预览</span>
+                </label>
+                <label class="flex cursor-pointer items-center gap-2 text-[var(--ink)]">
+                  <input v-model="form.collector_silent" type="checkbox" />
+                  <span>静默推送</span>
+                </label>
+                <label class="flex cursor-pointer items-center gap-2 text-[var(--ink)]">
+                  <input v-model="form.collector_pin_after_send" type="checkbox" />
+                  <span>发群后尝试置顶</span>
+                </label>
+                <label class="flex cursor-pointer items-center gap-2 text-amber-700 dark:text-amber-300">
+                  <input v-model="form.collector_review_mode" type="checkbox" />
+                  <span class="font-medium">先审后发（进入待审草稿箱确认后再群发）</span>
+                </label>
+                <label class="flex cursor-pointer items-center gap-2 text-[var(--ink)]">
+                  <input v-model="form.collector_notify_webhook" type="checkbox" />
+                  <span>同步推送业务 Webhook</span>
+                </label>
+              </div>
+
+              <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div v-if="form.collector_use_ai">
+                  <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
+                    自定义 AI 日报编排要求（可选）
+                  </label>
+                  <textarea
+                    v-model="form.collector_digest_prompt"
+                    rows="2"
+                    class="input w-full text-xs"
+                    placeholder="例如：按「重磅动态 / 行业工具 / 市场参考」三个板块分类，每条不超过 40 字…"
+                  ></textarea>
+                </div>
+                <div>
+                  <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
+                    同步转发给托管 Telegram Bot 订阅者（可选）
+                  </label>
+                  <AppSelect
+                    v-model="form.collector_notify_bot_id"
+                    :options="botNotifyOptions"
+                  />
+                  <p class="mt-1 text-[11px] text-[var(--muted)]">
+                    日报成功发群后，自动通过所选托管 Bot 向最多 200 位活跃订阅者同步推送一份。
+                  </p>
+                </div>
+              </div>
+            </template>
+          </section>
+
+          <!-- 5. 每日定时自动排班 -->
+          <section class="space-y-3 border-t border-[var(--line-subtle)] pt-4">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
+                5. 每日自动排班与备注
+              </div>
+              <label class="flex cursor-pointer items-center gap-2 text-xs font-medium text-[var(--ink)]">
+                <input v-model="form.schedule_enabled" type="checkbox" />
+                <span>开启每日定时自动执行</span>
+              </label>
+            </div>
+
+            <div class="grid grid-cols-1 gap-3 sm:grid-cols-4">
+              <div class="sm:col-span-2">
+                <div class="mb-1 flex items-center justify-between">
+                  <label class="text-xs font-medium text-[var(--ink-secondary)]">每日触发时间（支持多时段逗号分隔）</label>
+                </div>
+                <input
+                  v-model="form.schedule_time"
+                  class="input mono w-full"
+                  placeholder="09:00 或 10:00,15:00,21:00"
+                />
+                <div class="mt-1 flex flex-wrap gap-1">
+                  <button
+                    type="button"
+                    class="cursor-pointer rounded bg-[var(--surface-alt)] px-1.5 py-0.5 text-[10.5px] text-[var(--accent)] hover:bg-[var(--surface-hover)]"
+                    @click="form.schedule_time = '09:00'"
+                  >
+                    早报 09:00
+                  </button>
+                  <button
+                    type="button"
+                    class="cursor-pointer rounded bg-[var(--surface-alt)] px-1.5 py-0.5 text-[10.5px] text-[var(--accent)] hover:bg-[var(--surface-hover)]"
+                    @click="form.schedule_time = '10:00,15:00,21:00'"
+                  >
+                    三餐活跃
+                  </button>
+                  <button
+                    type="button"
+                    class="cursor-pointer rounded bg-[var(--surface-alt)] px-1.5 py-0.5 text-[10.5px] text-[var(--accent)] hover:bg-[var(--surface-hover)]"
+                    @click="form.schedule_time = '09:00,20:00'"
+                  >
+                    早晚双更
+                  </button>
+                </div>
+              </div>
+              <div>
+                <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">随机抖动 (±分钟, 0–60)</label>
+                <input v-model.number="form.schedule_jitter_mins" type="number" min="0" max="60" class="input w-full" />
+                <div class="mt-1 flex gap-1">
+                  <button type="button" class="cursor-pointer rounded bg-[var(--surface-alt)] px-1.5 py-0.5 text-[10.5px] text-[var(--muted)]" @click="form.schedule_jitter_mins = 0">准点</button>
+                  <button type="button" class="cursor-pointer rounded bg-[var(--surface-alt)] px-1.5 py-0.5 text-[10.5px] text-[var(--accent)]" @click="form.schedule_jitter_mins = 10">±10m</button>
+                  <button type="button" class="cursor-pointer rounded bg-[var(--surface-alt)] px-1.5 py-0.5 text-[10.5px] text-[var(--accent)]" @click="form.schedule_jitter_mins = 20">±20m</button>
+                </div>
+              </div>
+              <div class="grid grid-cols-2 gap-1.5">
+                <div>
+                  <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">窗口起</label>
+                  <input v-model="form.active_start" class="input mono w-full" placeholder="09:00" />
+                </div>
+                <div>
+                  <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">窗口止</label>
+                  <input v-model="form.active_end" class="input mono w-full" placeholder="22:30" />
+                </div>
+              </div>
+            </div>
+
+            <div class="flex flex-wrap items-center justify-between gap-2 rounded-[9px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/45 px-3 py-2 text-xs">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="font-medium text-[var(--ink-secondary)]">执行星期：</span>
+                <button
+                  type="button"
+                  class="cursor-pointer rounded px-2 py-0.5 text-[11px] font-medium transition"
+                  :class="
+                    form.schedule_weekdays.length === 0
+                      ? 'bg-[var(--ink-field)] text-[var(--ink-field-text)]'
+                      : 'bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)]'
+                  "
+                  @click="form.schedule_weekdays = []"
+                >
+                  每日
+                </button>
+                <button
+                  type="button"
+                  class="cursor-pointer rounded px-2 py-0.5 text-[11px] font-medium transition"
+                  :class="
+                    formatWeekdaysSummary(form.schedule_weekdays) === '工作日'
+                      ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
+                      : 'bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)]'
+                  "
+                  @click="form.schedule_weekdays = [1, 2, 3, 4, 5]"
+                >
+                  仅工作日
+                </button>
+                <button
+                  type="button"
+                  class="cursor-pointer rounded px-2 py-0.5 text-[11px] font-medium transition"
+                  :class="
+                    formatWeekdaysSummary(form.schedule_weekdays) === '周末'
+                      ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
+                      : 'bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)]'
+                  "
+                  @click="form.schedule_weekdays = [6, 7]"
+                >
+                  仅周末
+                </button>
+              </div>
+              <div class="flex flex-wrap items-center gap-1">
+                <button
+                  v-for="wd in weekdayOptions"
+                  :key="wd.value"
+                  type="button"
+                  class="flex h-6 w-7 cursor-pointer items-center justify-center rounded text-[11px] font-medium transition"
+                  :class="
+                    form.schedule_weekdays.includes(wd.value)
+                      ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
+                      : 'border border-[var(--line)] bg-[var(--surface)] text-[var(--ink-secondary)] hover:border-[var(--accent-ring)]'
+                  "
+                  @click="toggleWeekdayInForm(wd.value)"
+                >
+                  {{ wd.label }}
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">内部备注（可选）</label>
+              <input v-model="form.remark" class="input w-full" placeholder="记录适用项目、负责人或排班说明…" />
+            </div>
+          </section>
+        </div>
+
+        <!-- 弹窗底栏 -->
+        <div class="flex items-center justify-end gap-2 border-t border-[var(--line-subtle)] bg-[var(--surface-alt)]/45 px-5 py-3">
+          <button type="button" class="btn btn-sm" :disabled="saving" @click="showEditor = false">
+            取消
+          </button>
+          <button type="button" class="btn btn-primary btn-sm" :disabled="saving" @click="submitRoleForm">
+            <CheckCircle2 class="h-3.5 w-3.5" />
+            {{ saving ? '保存中…' : form.id ? '保存修改' : '创建角色方案' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 群组目标选择器弹窗 -->
+    <TargetPickerModal
+      :open="showTargetPicker"
+      :title="form.role_type === 'collector' ? '选择日报发布目标群组 / 频道' : '选择角色负责的目标群组'"
+      :groups-only="form.role_type !== 'collector'"
+      :initial-targets="form.target_groups"
+      @close="showTargetPicker = false"
+      @confirm="onTargetPickerConfirm"
+    />
+
+    <!-- 每日信息收集员：试抓 & 日报预览弹窗 -->
+    <div
+      v-if="previewRole"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3 backdrop-blur-[2px] sm:p-5"
+      @click.self="!previewLoading && closePreviewModal()"
+    >
+      <div class="flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-[14px] border border-[var(--line)] bg-[var(--surface)] shadow-2xl">
+        <div class="flex items-center justify-between border-b border-[var(--line-subtle)] px-5 py-3.5">
+          <div>
+            <h3 class="text-[15px] font-semibold text-[var(--ink)]">
+              每日简报试抓预览 · {{ previewRole.name }}
+            </h3>
+            <p class="mt-0.5 text-xs text-[var(--muted)]">
+              仅实时抓取信息源并生成排版预览，不会向任何群组发送消息
+            </p>
+          </div>
+          <button
+            type="button"
+            class="rounded-md p-1.5 text-[var(--muted)] hover:bg-[var(--surface-alt)] hover:text-[var(--ink)]"
+            @click="closePreviewModal"
+          >
+            <X class="h-4 w-4" />
+          </button>
+        </div>
+
+        <div class="flex-1 space-y-3.5 overflow-y-auto px-5 py-4">
+          <div v-if="previewLoading" class="flex flex-col items-center justify-center py-14 text-xs text-[var(--muted)]">
+            <RefreshCw class="h-6 w-6 animate-spin text-[var(--accent)]" />
+            <div class="mt-3 font-medium text-[var(--ink)]">正在抓取 RSS / 网页 / Telegram 源频道并编排简报…</div>
+            <div class="mt-1">通常耗时 3–15 秒，请稍候</div>
+          </div>
+
+          <div
+            v-else-if="previewError"
+            class="rounded-[10px] border border-rose-500/30 bg-rose-500/10 p-4 text-xs text-rose-700 dark:text-rose-300"
+          >
+            {{ previewError }}
+          </div>
+
+          <template v-else-if="previewData">
+            <!-- 状态汇总栏 -->
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="badge badge-blue tabular-nums">采集 {{ previewData.item_count }} 条</span>
+                <span
+                  v-if="previewData.new_item_count !== undefined"
+                  class="badge badge-green tabular-nums"
+                >
+                  未发新资讯 {{ previewData.new_item_count }} 条
+                </span>
+                <span
+                  v-if="(previewData.already_sent_count || 0) > 0"
+                  class="badge badge-amber tabular-nums"
+                  title="近 7 日已发群的重复条目在正式执行时会自动跳过"
+                >
+                  7日去重 {{ previewData.already_sent_count }} 条
+                </span>
+                <span class="badge" :class="previewData.used_ai ? 'badge-green' : 'badge-amber'">
+                  {{ previewData.used_ai ? 'AI 智能编排' : '结构化模板兜底' }}
+                </span>
+                <span v-if="previewData.ai_note" class="text-[11px] text-amber-600 dark:text-amber-300">
+                  {{ previewData.ai_note }}
+                </span>
+              </div>
+              <div class="flex items-center gap-1 rounded-[7px] bg-[var(--surface-alt)] p-0.5 text-xs">
+                <button
+                  type="button"
+                  class="cursor-pointer rounded-[5px] px-2.5 py-1 font-medium transition"
+                  :class="previewTab === 'digest' ? 'bg-[var(--surface)] text-[var(--ink)] shadow-xs' : 'text-[var(--muted)]'"
+                  @click="previewTab = 'digest'"
+                >
+                  最终发群正文
+                </button>
+                <button
+                  type="button"
+                  class="cursor-pointer rounded-[5px] px-2.5 py-1 font-medium transition"
+                  :class="previewTab === 'items' ? 'bg-[var(--surface)] text-[var(--ink)] shadow-xs' : 'text-[var(--muted)]'"
+                  @click="previewTab = 'items'"
+                >
+                  原始条目 ({{ previewData.items.length }})
+                </button>
+              </div>
+            </div>
+
+            <!-- 抓取告警 -->
+            <div
+              v-if="previewData.warnings.length > 0"
+              class="space-y-1 rounded-[9px] border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200"
+            >
+              <div class="flex items-center gap-1.5 font-semibold">
+                <AlertTriangle class="h-3.5 w-3.5 shrink-0" />
+                部分信息源抓取提示 ({{ previewData.warnings.length }})
+              </div>
+              <ul class="list-disc space-y-0.5 pl-4 text-[11.5px]">
+                <li v-for="(w, wi) in previewData.warnings" :key="wi">{{ w }}</li>
+              </ul>
+            </div>
+
+            <!-- Tab 1: 最终发群正文 -->
+            <div v-if="previewTab === 'digest'">
+              <div
+                v-if="!previewData.digest_text"
+                class="rounded-[10px] border border-dashed border-[var(--line)] py-10 text-center text-xs text-[var(--muted)]"
+              >
+                当前回溯时间窗与关键词条件下未采集到符合条件的新资讯
+              </div>
+              <pre
+                v-else
+                class="max-h-[45vh] overflow-y-auto whitespace-pre-wrap break-words rounded-[10px] border border-[var(--line)] bg-[var(--surface-alt)]/60 p-4 font-sans text-[12.5px] leading-relaxed text-[var(--ink)]"
+              >{{ previewData.digest_text }}</pre>
+            </div>
+
+            <!-- Tab 2: 原始条目列表 -->
+            <div v-else class="space-y-2">
+              <div
+                v-if="previewData.items.length === 0"
+                class="rounded-[10px] border border-dashed border-[var(--line)] py-10 text-center text-xs text-[var(--muted)]"
+              >
+                暂无原始采集条目
+              </div>
+              <div
+                v-for="(it, idx) in previewData.items"
+                :key="idx"
+                class="rounded-[9px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/45 p-3 text-xs"
+              >
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex items-center gap-1.5">
+                    <span class="badge badge-gray">{{ sourceKindLabel(it.source_kind) }}</span>
+                    <span class="font-medium text-[var(--muted)]">{{ it.source_label }}</span>
+                    <span
+                      v-if="(previewData.already_sent_indices || []).includes(idx)"
+                      class="badge badge-amber"
+                    >
+                      近7日已发
+                    </span>
+                  </div>
+                  <span v-if="it.published_at" class="tabular-nums text-[11px] text-[var(--muted)]">
+                    {{ it.published_at }}
+                  </span>
+                </div>
+                <div class="mt-1.5 font-semibold text-[var(--ink)]">{{ it.title }}</div>
+                <p v-if="it.summary" class="mt-1 line-clamp-2 text-[11.5px] leading-relaxed text-[var(--ink-secondary)]">
+                  {{ it.summary }}
+                </p>
+                <a
+                  v-if="it.url"
+                  :href="it.url"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="mt-1.5 inline-flex items-center gap-1 text-[11px] text-[var(--accent)] hover:underline"
+                >
+                  <ExternalLink class="h-3 w-3" />
+                  <span class="max-w-md truncate">{{ it.url }}</span>
+                </a>
+              </div>
+            </div>
+          </template>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line-subtle)] bg-[var(--surface-alt)]/45 px-5 py-3">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button
+              v-if="previewData?.digest_text"
+              type="button"
+              class="btn btn-xs"
+              @click="copyDigestText"
+            >
+              <Copy class="h-3 w-3" />
+              复制正文
+            </button>
+            <button
+              v-if="(previewData?.seen_history_count || 0) > 0"
+              type="button"
+              class="btn btn-xs"
+              :disabled="clearingSeen || previewLoading"
+              title="清空近 7 日已发群资讯的跨运行去重记录，允许重新发布"
+              @click="clearPreviewSeenHistory"
+            >
+              <RotateCcw class="h-3 w-3" />
+              {{ clearingSeen ? '清空中…' : `清空去重历史 (${previewData?.seen_history_count})` }}
+            </button>
+          </div>
+          <div class="flex items-center gap-2">
+            <button type="button" class="btn btn-sm" @click="closePreviewModal">关闭</button>
+            <button
+              v-if="previewData?.digest_text && previewRole"
+              type="button"
+              class="btn btn-primary btn-sm"
+              @click="runPreviewedRoleNow"
+            >
+              <Play class="h-3.5 w-3.5" />
+              立即采集并发群
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 气氛活跃员：AI 拟人语气试听预览弹窗 -->
+    <div
+      v-if="engagePreviewRole"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3 backdrop-blur-[2px] sm:p-5"
+      @click.self="!engagePreviewLoading && closeEngagePreview()"
+    >
+      <div class="flex max-h-[86vh] w-full max-w-2xl flex-col overflow-hidden rounded-[14px] border border-[var(--line)] bg-[var(--surface)] shadow-2xl">
+        <div class="flex items-center justify-between border-b border-[var(--line-subtle)] px-5 py-3.5">
+          <div>
+            <h3 class="text-[15px] font-semibold text-[var(--ink)]">
+              气氛活跃员发言试听 · {{ engagePreviewRole.name }}
+            </h3>
+            <p class="mt-0.5 text-xs text-[var(--muted)]">
+              不连接账号、不向任何群发消息，仅模拟近期聊天上下文验证人设风格与话术效果
+            </p>
+          </div>
+          <button
+            type="button"
+            class="rounded-md p-1.5 text-[var(--muted)] hover:bg-[var(--surface-alt)] hover:text-[var(--ink)]"
+            @click="closeEngagePreview"
+          >
+            <X class="h-4 w-4" />
+          </button>
+        </div>
+
+        <div class="flex-1 space-y-3.5 overflow-y-auto px-5 py-4 text-xs">
+          <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            <div>
+              <label class="mb-1 block font-medium text-[var(--ink-secondary)]">模拟群名称</label>
+              <input v-model="engagePreviewGroup" class="input w-full" placeholder="核心交流群" />
+            </div>
+            <div>
+              <label class="mb-1 block font-medium text-[var(--ink-secondary)]">快捷场景预设</label>
+              <div class="flex flex-wrap gap-1.5 pt-1">
+                <button
+                  v-for="sc in engagePreviewScenarios"
+                  :key="sc.label"
+                  type="button"
+                  class="cursor-pointer rounded bg-[var(--surface-alt)] px-2 py-1 text-[11px] font-medium text-[var(--accent)] hover:bg-[var(--surface-hover)]"
+                  @click="engagePreviewSamplesText = sc.lines; runEngagePreview()"
+                >
+                  {{ sc.label }}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <label class="mb-1 block font-medium text-[var(--ink-secondary)]">
+              模拟最近群聊记录（每行一条，格式「昵称：发言内容」）
+            </label>
+            <textarea
+              v-model="engagePreviewSamplesText"
+              rows="3"
+              class="input w-full text-xs"
+              placeholder="老陈：今天行情怎么看？"
+            ></textarea>
+          </div>
+
+          <div v-if="engagePreviewLoading" class="flex items-center justify-center gap-2 rounded-[10px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/50 py-8 text-[var(--muted)]">
+            <RefreshCw class="h-4 w-4 animate-spin text-[var(--accent)]" />
+            <span>正在生成模拟接话预览…</span>
+          </div>
+
+          <div
+            v-else-if="engagePreviewError"
+            class="rounded-[10px] border border-rose-500/30 bg-rose-500/10 p-3 text-rose-700 dark:text-rose-300"
+          >
+            {{ engagePreviewError }}
+          </div>
+
+          <div v-else-if="engagePreviewData" class="space-y-3">
+            <div class="rounded-[10px] border border-[var(--line)] bg-[var(--surface-alt)]/55 p-3.5">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex items-center gap-1.5">
+                  <span class="badge" :class="engagePreviewData.used_ai ? 'badge-green' : 'badge-amber'">
+                    {{ engagePreviewData.used_ai ? 'AI 拟人接话输出' : '话术池兜底输出' }}
+                  </span>
+                  <span v-if="engagePreviewData.sample_emoji" class="badge badge-blue">
+                    模拟表态 {{ engagePreviewData.sample_emoji }}
+                  </span>
+                </div>
+                <span v-if="engagePreviewData.ai_note" class="text-[11px] text-amber-600 dark:text-amber-300">
+                  {{ engagePreviewData.ai_note }}
+                </span>
+              </div>
+              <div class="mt-2.5 whitespace-pre-wrap rounded-[8px] bg-[var(--surface)] p-3 text-[13px] leading-relaxed text-[var(--ink)]">
+                {{ engagePreviewData.reply_text || '（未生成发言，请开启 AI 引擎或填写至少一条备用话术）' }}
+              </div>
+            </div>
+
+            <div
+              v-if="engagePreviewData.used_ai && engagePreviewData.fallback_sample"
+              class="rounded-[9px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/35 p-3"
+            >
+              <div class="text-[11px] font-medium text-[var(--muted)]">Spintax 备用话术池随机抽样预览：</div>
+              <div class="mt-1 text-xs text-[var(--ink-secondary)]">{{ engagePreviewData.fallback_sample }}</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="flex items-center justify-end gap-2 border-t border-[var(--line-subtle)] bg-[var(--surface-alt)]/45 px-5 py-3">
+          <button type="button" class="btn btn-sm" @click="closeEngagePreview">关闭</button>
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            :disabled="engagePreviewLoading"
+            @click="runEngagePreview"
+          >
+            <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': engagePreviewLoading }" />
+            再生成一条
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 每日信息收集员：待审核日报草稿箱弹窗 -->
+    <div
+      v-if="showDraftsModal"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3 backdrop-blur-[2px] sm:p-5"
+      @click.self="!draftActionBusy && (showDraftsModal = false)"
+    >
+      <div class="flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-[14px] border border-[var(--line)] bg-[var(--surface)] shadow-2xl">
+        <div class="flex items-center justify-between border-b border-[var(--line-subtle)] px-5 py-3.5">
+          <div>
+            <h3 class="text-[15px] font-semibold text-[var(--ink)]">
+              每日简报待审草稿箱（{{ pendingDrafts.length }} 份待审）
+            </h3>
+            <p class="mt-0.5 text-xs text-[var(--muted)]">
+              支持在线审校与微调正文，确认无误后一键推送到全部绑定目标群及联动渠道
+            </p>
+          </div>
+          <button
+            type="button"
+            class="rounded-md p-1.5 text-[var(--muted)] hover:bg-[var(--surface-alt)] hover:text-[var(--ink)]"
+            :disabled="draftActionBusy"
+            @click="showDraftsModal = false"
+          >
+            <X class="h-4 w-4" />
+          </button>
+        </div>
+
+        <div class="grid flex-1 grid-cols-1 overflow-hidden md:grid-cols-3">
+          <!-- 左侧草稿列表 -->
+          <div class="max-h-48 space-y-1.5 overflow-y-auto border-b border-[var(--line-subtle)] bg-[var(--surface-alt)]/40 p-3 md:max-h-none md:border-r md:border-b-0">
+            <div v-if="store.roleDigestDrafts.length === 0" class="py-8 text-center text-xs text-[var(--muted)]">
+              暂无日报草稿
+            </div>
+            <button
+              v-for="d in store.roleDigestDrafts"
+              :key="d.id"
+              type="button"
+              class="w-full cursor-pointer rounded-[8px] border p-2.5 text-left text-xs transition"
+              :class="
+                activeDraft?.id === d.id
+                  ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                  : 'border-transparent bg-[var(--surface)] hover:border-[var(--line)]'
+              "
+              @click="selectDraftInModal(d)"
+            >
+              <div class="flex items-center justify-between gap-1.5">
+                <span class="truncate font-semibold text-[var(--ink)]">{{ d.role_name }}</span>
+                <span
+                  class="badge shrink-0"
+                  :class="d.status === 'pending' ? 'badge-amber' : d.status === 'published' ? 'badge-green' : 'badge-gray'"
+                >
+                  {{ d.status === 'pending' ? '待审' : d.status === 'published' ? '已发' : '已弃' }}
+                </span>
+              </div>
+              <div class="mt-1 flex items-center justify-between text-[10.5px] text-[var(--muted)] tabular-nums">
+                <span>{{ d.item_count }} 条 · {{ d.target_groups.length }} 群</span>
+                <span>{{ d.created_at.slice(5, 16) }}</span>
+              </div>
+            </button>
+          </div>
+
+          <!-- 右侧审核编辑区 -->
+          <div class="flex flex-1 flex-col space-y-3 overflow-y-auto p-4 md:col-span-2">
+            <div v-if="!activeDraft" class="py-12 text-center text-xs text-[var(--muted)]">
+              请从左侧选择一份日报草稿进行审核
+            </div>
+            <template v-else>
+              <div class="flex flex-wrap items-center gap-1.5 text-xs">
+                <span class="badge badge-blue">{{ activeDraft.role_name }}</span>
+                <span class="badge badge-gray tabular-nums">{{ activeDraft.item_count }} 条资讯</span>
+                <span class="badge" :class="activeDraft.used_ai ? 'badge-green' : 'badge-amber'">
+                  {{ activeDraft.used_ai ? 'AI 整理' : '模板生成' }}
+                </span>
+                <span class="badge badge-gray">{{ activeDraft.parse_mode.toUpperCase() }}</span>
+                <span class="text-[11px] text-[var(--muted)]">
+                  发布至 {{ activeDraft.target_groups.length }} 个群组
+                </span>
+              </div>
+
+              <div
+                v-if="activeDraft.warnings.length > 0"
+                class="rounded-[8px] border border-amber-500/30 bg-amber-500/10 p-2.5 text-[11.5px] text-amber-800 dark:text-amber-200"
+              >
+                采集提示：{{ activeDraft.warnings.slice(0, 3).join('；') }}
+              </div>
+
+              <div class="flex-1">
+                <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
+                  可在线微调待发正文（审核通过后将严格按此正文群发）
+                </label>
+                <textarea
+                  v-model="draftEditText"
+                  rows="13"
+                  class="input w-full font-sans text-[12.5px] leading-relaxed"
+                  :readonly="activeDraft.status !== 'pending'"
+                ></textarea>
+              </div>
+            </template>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line-subtle)] bg-[var(--surface-alt)]/45 px-5 py-3">
+          <button
+            v-if="activeDraft"
+            type="button"
+            class="btn btn-danger btn-xs"
+            :disabled="draftActionBusy"
+            @click="discardActiveDraft"
+          >
+            <Trash2 class="h-3 w-3" />
+            丢弃草稿
+          </button>
+          <span v-else></span>
+          <div class="flex items-center gap-2">
+            <button type="button" class="btn btn-sm" :disabled="draftActionBusy" @click="showDraftsModal = false">
+              关闭
+            </button>
+            <button
+              v-if="activeDraft && activeDraft.status === 'pending'"
+              type="button"
+              class="btn btn-primary btn-sm"
+              :disabled="draftActionBusy"
+              @click="publishActiveDraft"
+            >
+              <Send class="h-3.5 w-3.5" />
+              {{ draftActionBusy ? '提交发布中…' : '批准并发布到群' }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 每日信息收集员：信息源健康诊断弹窗 -->
+    <div
+      v-if="healthModalRole"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-3 backdrop-blur-[2px] sm:p-5"
+      @click.self="healthModalRole = null"
+    >
+      <div class="flex max-h-[84vh] w-full max-w-2xl flex-col overflow-hidden rounded-[14px] border border-[var(--line)] bg-[var(--surface)] shadow-2xl">
+        <div class="flex items-center justify-between border-b border-[var(--line-subtle)] px-5 py-3.5">
+          <div>
+            <h3 class="text-[15px] font-semibold text-[var(--ink)]">
+              信息源健康诊断 · {{ healthModalRole.name }}
+            </h3>
+            <p class="mt-0.5 text-xs text-[var(--muted)]">
+              展示该收集员最近各 RSS / 网页 / TG 源频道的抓取结果与连续报错明细
+            </p>
+          </div>
+          <button
+            type="button"
+            class="rounded-md p-1.5 text-[var(--muted)] hover:bg-[var(--surface-alt)] hover:text-[var(--ink)]"
+            @click="healthModalRole = null"
+          >
+            <X class="h-4 w-4" />
+          </button>
+        </div>
+
+        <div class="flex-1 space-y-2.5 overflow-y-auto px-5 py-4 text-xs">
+          <div
+            v-if="healthModalRecords.length === 0"
+            class="rounded-[10px] border border-dashed border-[var(--line)] py-10 text-center text-[var(--muted)]"
+          >
+            尚无源抓取记录，请先执行一次「预览日报」或「立即运行」
+          </div>
+          <div
+            v-for="rec in healthModalRecords"
+            :key="`${rec.source_kind}_${rec.source_key}`"
+            class="rounded-[10px] border p-3"
+            :class="
+              rec.consecutive_failures >= 2
+                ? 'border-rose-500/35 bg-rose-500/8'
+                : rec.consecutive_failures === 1
+                  ? 'border-amber-500/35 bg-amber-500/8'
+                  : 'border-[var(--line-subtle)] bg-[var(--surface-alt)]/45'
+            "
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex min-w-0 items-center gap-1.5">
+                <span class="badge badge-gray shrink-0">{{ sourceKindLabel(rec.source_kind) }}</span>
+                <span class="mono truncate font-medium text-[var(--ink)]" :title="rec.source_key">
+                  {{ rec.source_key }}
+                </span>
+              </div>
+              <span
+                class="badge shrink-0"
+                :class="
+                  rec.consecutive_failures >= 2
+                    ? 'badge-red'
+                    : rec.consecutive_failures === 1
+                      ? 'badge-amber'
+                      : 'badge-green'
+                "
+              >
+                {{
+                  rec.consecutive_failures >= 2
+                    ? `连续失败 ${rec.consecutive_failures} 次`
+                    : rec.consecutive_failures === 1
+                      ? '最近 1 次失败'
+                      : '抓取正常'
+                }}
+              </span>
+            </div>
+            <div class="mt-2 flex flex-wrap items-center gap-3 text-[11px] text-[var(--muted)] tabular-nums">
+              <span>最近条数：{{ rec.last_item_count }} 条</span>
+              <span v-if="rec.last_ok_at">最近成功：{{ rec.last_ok_at }}</span>
+              <span v-if="rec.last_error_at">最近失败：{{ rec.last_error_at }}</span>
+            </div>
+            <div
+              v-if="rec.last_error"
+              class="mt-2 rounded-[7px] bg-rose-500/12 px-2.5 py-1.5 text-[11.5px] leading-relaxed text-rose-800 dark:text-rose-200"
+            >
+              报错原因：{{ rec.last_error }}
+            </div>
+          </div>
+        </div>
+
+        <div class="flex items-center justify-end gap-2 border-t border-[var(--line-subtle)] bg-[var(--surface-alt)]/45 px-5 py-3">
+          <button type="button" class="btn btn-sm" @click="healthModalRole = null">关闭</button>
+          <button type="button" class="btn btn-primary btn-sm" @click="editRoleFromHealthModal">
+            <Pencil class="h-3.5 w-3.5" />
+            去编辑信息源
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>

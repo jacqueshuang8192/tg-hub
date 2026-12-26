@@ -35,6 +35,7 @@ import {
 } from 'lucide-vue-next'
 import {
   accountLabel,
+  accountRoleTypeMeta,
   api,
   computeAccountHealthScore,
   computeActiveProxyDensity,
@@ -60,7 +61,7 @@ import JoinedGroupsModal from '../components/accounts/JoinedGroupsModal.vue'
 import PhoneLoginModal from '../components/accounts/PhoneLoginModal.vue'
 import ProxyPoolModal from '../components/accounts/ProxyPoolModal.vue'
 import { useEscapeKey } from '../composables/useEscapeKey'
-import { askConfirm, refreshPresets, refreshSchedules, store, toast } from '../stores/app'
+import { askConfirm, refreshAccountRoles, refreshPresets, refreshSchedules, store, toast } from '../stores/app'
 
 const emit = defineEmits<{
   (e: 'open-history', accountId: string): void
@@ -141,10 +142,15 @@ function closeAccountOtp() {
   otpError.value = ''
 }
 
-function handoffSelectedTo(target: 'warmup' | 'profile' | 'join' | 'auto_reply') {
+function handoffSelectedTo(target: 'warmup' | 'profile' | 'join' | 'auto_reply' | 'roles') {
   const ids = Array.from(selectedIds.value)
   if (ids.length === 0) return toast('请先勾选至少一个账号', 'info')
   showHandoffMenu.value = false
+  if (target === 'roles') {
+    store.rolesDraftAccountIds = ids
+    emit('navigate', 'roles')
+    return
+  }
   store.preselectedAccounts = { target, ids }
   if (target === 'warmup') store.warmupOpenTab = 'warmup'
   else if (target === 'join') store.joinOpenTab = 'join'
@@ -188,6 +194,7 @@ useEscapeKey(
 
 const search = ref('')
 const statusFilter = ref<'all' | 'valid' | 'restricted' | 'invalid' | 'unchecked' | 'low_health'>('all')
+const roleFilter = ref<'' | 'inviter' | 'engager' | 'collector' | '__unassigned__'>('')
 const sortBy = ref<'default' | 'health_asc' | 'health_desc' | 'warmup_desc' | 'quota_desc'>('default')
 const tagFilter = ref('')
 const proxyHostFilter = ref('')
@@ -210,6 +217,14 @@ function proxyEndpointKey(a: AccountRecord): string {
 const proxyDensityMap = computed(() =>
   computeActiveProxyDensity(store.accounts, store.settings),
 )
+
+const roleConflictByAccountId = computed(() => {
+  const m = new Map<string, { severity: string; reason: string }>()
+  for (const c of store.roleConflicts || []) {
+    m.set(c.account_id, { severity: c.severity, reason: c.reason })
+  }
+  return m
+})
 
 const crowdedProxies = computed(() =>
   Array.from(proxyDensityMap.value.entries())
@@ -493,6 +508,7 @@ const hasActiveFilters = computed(
   () =>
     Boolean(search.value.trim()) ||
     statusFilter.value !== 'all' ||
+    Boolean(roleFilter.value) ||
     Boolean(tagFilter.value) ||
     Boolean(proxyHostFilter.value) ||
     sortBy.value !== 'default',
@@ -501,6 +517,7 @@ const hasActiveFilters = computed(
 function resetFilters() {
   search.value = ''
   statusFilter.value = 'all'
+  roleFilter.value = ''
   tagFilter.value = ''
   proxyHostFilter.value = ''
   sortBy.value = 'default'
@@ -560,6 +577,14 @@ const filtered = computed(() => {
     } else if (tagFilter.value) {
       if (!(a.tags || []).includes(tagFilter.value)) return false
     }
+    if (roleFilter.value) {
+      const roles = store.accountRolesMap[a.id] || []
+      if (roleFilter.value === '__unassigned__') {
+        if (roles.length > 0) return false
+      } else if (!roles.some((r) => r.role_type === roleFilter.value)) {
+        return false
+      }
+    }
     if (proxyHostFilter.value) {
       if (proxyHostFilter.value.endsWith(' (全局)')) {
         if (a.connection.mode !== 'global') return false
@@ -587,7 +612,7 @@ const filtered = computed(() => {
 })
 
 const totalPages = computed(() => Math.max(1, Math.ceil(filtered.value.length / pageSize.value)))
-watch([page, search, statusFilter, tagFilter, proxyHostFilter, sortBy], () => {
+watch([page, search, statusFilter, roleFilter, tagFilter, proxyHostFilter, sortBy], () => {
   openRowMenuAccountId.value = null
 })
 // 删除末页账号或条件收敛时自动夹紧页码，并剔除勾选集合中已不存在的陈旧账号 ID
@@ -1007,6 +1032,7 @@ async function cleanupInvalidZombies() {
     )
     if (presetCnt > 0) void refreshPresets()
     if ((res.updated_schedules || 0) > 0) void refreshSchedules()
+    void refreshAccountRoles()
   } catch (e: any) {
     if (!isUnmounted) toast(e?.message || '清理失效号失败', 'error')
   } finally {
@@ -1044,6 +1070,7 @@ async function removeSelected() {
     )
     if (presetCnt > 0) void refreshPresets()
     if ((res.updated_schedules || 0) > 0) void refreshSchedules()
+    void refreshAccountRoles()
   } catch (e: any) {
     if (!isUnmounted) toast(e?.message || '移除账号失败', 'error')
   } finally {
@@ -1452,6 +1479,14 @@ function openJoinedGroups(a: AccountRecord) {
                 <span>带入自动回复</span>
                 <ArrowUpRight class="h-3 w-3 text-[var(--muted)]" />
               </button>
+              <button
+                type="button"
+                class="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left font-medium text-[var(--accent)] hover:bg-[var(--surface-alt)]"
+                @click="handoffSelectedTo('roles')"
+              >
+                <span>配置账号角色</span>
+                <ArrowUpRight class="h-3 w-3 text-[var(--accent)]" />
+              </button>
             </div>
           </div>
           <button class="btn btn-danger btn-xs" :disabled="deletingAccounts || batchRefreshingGroups" @click="removeSelected">
@@ -1493,6 +1528,19 @@ function openJoinedGroups(a: AccountRecord) {
             ]"
             fit
             :menu-min-width="180"
+            @change="page = 1"
+          />
+          <AppSelect
+            v-model="roleFilter"
+            :options="[
+              { value: '', label: '全部角色' },
+              { value: 'inviter', label: '拉群专员' },
+              { value: 'engager', label: '气氛活跃员' },
+              { value: 'collector', label: '每日信息收集员' },
+              { value: '__unassigned__', label: '未分配角色' },
+            ]"
+            fit
+            :menu-min-width="148"
             @change="page = 1"
           />
           <AppSelect
@@ -1760,6 +1808,27 @@ function openJoinedGroups(a: AccountRecord) {
                       @click="openSingleTags(a)"
                     >
                       + 标签
+                    </button>
+                    <button
+                      v-for="rb in store.accountRolesMap[a.id] || []"
+                      :key="rb.id"
+                      type="button"
+                      class="badge cursor-pointer !px-1.5 !py-0 !text-[10px] hover:opacity-80"
+                      :class="rb.enabled ? accountRoleTypeMeta(rb.role_type).badgeClass : 'badge-gray'"
+                      :title="`已分配角色「${rb.name}」（${accountRoleTypeMeta(rb.role_type).label}），点击前往账号角色矩阵管理`"
+                      @click="emit('navigate', 'roles')"
+                    >
+                      {{ accountRoleTypeMeta(rb.role_type).label }}
+                    </button>
+                    <button
+                      v-if="roleConflictByAccountId.get(a.id)"
+                      type="button"
+                      class="badge cursor-pointer !px-1.5 !py-0 !text-[10px]"
+                      :class="roleConflictByAccountId.get(a.id)!.severity === 'high' ? 'badge-red' : 'badge-amber'"
+                      :title="`角色风控预警：${roleConflictByAccountId.get(a.id)!.reason}`"
+                      @click="emit('navigate', 'roles')"
+                    >
+                      角色冲突
                     </button>
                   </div>
                 </td>

@@ -15,6 +15,7 @@ mod group_tasks;
 mod growth_ops_tasks;
 mod profile_tasks;
 mod relay_tasks;
+pub mod role_tasks;
 mod warmup_tasks;
 
 #[cfg(test)]
@@ -69,12 +70,12 @@ pub(crate) use direct_tasks::{
 pub use growth_ops_tasks::{
     CleanDialogsTaskConfig, InviteGroupTaskConfig, PostEngageTaskConfig, SpamAppealTaskConfig,
 };
-pub(crate) use growth_ops_tasks::{extract_clean_username, parse_invite_group_id};
+pub(crate) use growth_ops_tasks::{dedup_account_ids_ordered, extract_clean_username, parse_invite_group_id};
 #[cfg(test)]
 pub(crate) use growth_ops_tasks::{
     classify_invite_target_skip_rpc, classify_post_engage_result,
     classify_post_engage_result_with_cancel, classify_spam_appeal_outcome,
-    dedup_account_ids_ordered, is_invite_sender_retire_error, is_protected_clean_dialog_user,
+    is_invite_sender_retire_error, is_protected_clean_dialog_user,
     is_spam_appeal_terminal_reply, lookup_dialog_peer_by_id, post_engage_item_key,
     resolve_discussion_target, resolve_engage_post_links, run_clean_dialogs, run_invite_group,
     run_post_engage, run_spam_appeal,
@@ -485,6 +486,12 @@ pub async fn run_task(
         }
         TaskKind::SyncGroups => {
             group_tasks::run_sync_groups(&mgr, &mut task, &skip_keys, &cancel).await
+        }
+        TaskKind::RoleEngage => {
+            role_tasks::run_role_engage(&mgr, &mut task, &skip_keys, &cancel).await
+        }
+        TaskKind::RoleDigest => {
+            role_tasks::run_role_digest(&mgr, &mut task, &skip_keys, &cancel).await
         }
     }
 }

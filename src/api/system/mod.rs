@@ -1226,6 +1226,11 @@ pub struct SystemDiagnosticsInput {
     pub is_mysql: bool,
     pub auto_backup_enabled: bool,
     pub local_backup_count: usize,
+    pub total_roles: usize,
+    pub dead_account_roles: usize,
+    pub role_conflicts_high: usize,
+    pub broken_role_sources: usize,
+    pub pending_role_drafts: usize,
 }
 
 /// 纯函数：根据运行态快照生成 8 维企业级运维健康体检报告与 0–100 综合健康分。
@@ -1533,6 +1538,62 @@ pub fn evaluate_system_diagnostics(input: &SystemDiagnosticsInput) -> SystemDiag
         }
     }
 
+    // 9. 账号角色矩阵与信息源健康（仅已配置角色方案时纳入巡检，零常态噪音）
+    if input.total_roles > 0 {
+        if input.dead_account_roles > 0 {
+            score -= 10;
+            checks.push(DiagnosticCheckItem {
+                key: "account_roles_health".into(),
+                title: "账号角色矩阵与信息源".into(),
+                level: "error".into(),
+                summary: format!(
+                    "有 {} 套启用中的角色方案已无健康可用执行账号（共 {} 套角色）",
+                    input.dead_account_roles, input.total_roles
+                ),
+                suggestion: "请前往「账号角色」为失效角色换绑健康账号，避免定时排班空转".into(),
+                action_tab: "roles".into(),
+                action_label: "修复角色".into(),
+            });
+        } else if input.role_conflicts_high > 0
+            || input.broken_role_sources > 0
+            || input.pending_role_drafts > 0
+        {
+            score -= 5;
+            let mut notes = Vec::new();
+            if input.role_conflicts_high > 0 {
+                notes.push(format!("{} 个账号存在拉群+活跃角色混用冲突", input.role_conflicts_high));
+            }
+            if input.broken_role_sources > 0 {
+                notes.push(format!("{} 个收集员信息源连续抓取失败", input.broken_role_sources));
+            }
+            if input.pending_role_drafts > 0 {
+                notes.push(format!("{} 份每日简报草稿待人工审核发布", input.pending_role_drafts));
+            }
+            checks.push(DiagnosticCheckItem {
+                key: "account_roles_health".into(),
+                title: "账号角色矩阵与信息源".into(),
+                level: "warn".into(),
+                summary: notes.join("；"),
+                suggestion: "建议及时前往「账号角色」隔离拉群/暖群账号、修复异常源或审核待发简报".into(),
+                action_tab: "roles".into(),
+                action_label: "查看角色矩阵".into(),
+            });
+        } else {
+            checks.push(DiagnosticCheckItem {
+                key: "account_roles_health".into(),
+                title: "账号角色矩阵与信息源".into(),
+                level: "ok".into(),
+                summary: format!(
+                    "全部 {} 套账号角色方案执行账号健康，无冲突与异常信息源",
+                    input.total_roles
+                ),
+                suggestion: "继续保持拉群号与活跃号职责隔离与随机抖动排班".into(),
+                action_tab: "roles".into(),
+                action_label: "管理角色".into(),
+            });
+        }
+    }
+
     let ok_count = checks.iter().filter(|c| c.level == "ok").count();
     let warn_count = checks.iter().filter(|c| c.level == "warn").count();
     let error_count = checks.iter().filter(|c| c.level == "error").count();
@@ -1772,6 +1833,71 @@ pub async fn system_diagnostics_handler(
             0
         };
 
+        let (
+            total_roles,
+            dead_account_roles,
+            role_conflicts_high,
+            broken_role_sources,
+            pending_role_drafts,
+        ) = if principal_b.role != "support" {
+            let visible_roles: Vec<_> = storage
+                .list_account_roles()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|r| {
+                    crate::api::roles::role_visible_to_principal(r, &principal_b, &allowed_acc_ids)
+                })
+                .collect();
+            let healthy_acc_set: HashSet<String> = scoped_accounts
+                .iter()
+                .filter(|a| !matches!(a.status.as_str(), "登录失效" | "疑似冻结"))
+                .map(|a| a.id.clone())
+                .collect();
+            let dead_roles = visible_roles
+                .iter()
+                .filter(|r| {
+                    r.enabled
+                        && !r
+                            .account_ids
+                            .iter()
+                            .any(|aid| healthy_acc_set.contains(aid.trim()))
+                })
+                .count();
+            let acc_labels: std::collections::HashMap<String, String> = scoped_accounts
+                .iter()
+                .map(|a| (a.id.clone(), a.display_label()))
+                .collect();
+            let high_conflicts =
+                crate::api::roles::detect_account_role_conflicts(&visible_roles, &acc_labels)
+                    .into_iter()
+                    .filter(|c| c["severity"] == "high")
+                    .count();
+            let vis_role_ids: HashSet<String> = visible_roles.iter().map(|r| r.id.clone()).collect();
+            let broken_sources = storage
+                .list_all_role_source_health()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(rid, _)| vis_role_ids.contains(rid))
+                .flat_map(|(_, recs)| recs)
+                .filter(|rec| rec.consecutive_failures >= 2)
+                .count();
+            let pending_drafts = storage
+                .list_role_digest_drafts()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|d| d.status == "pending" && vis_role_ids.contains(&d.role_id))
+                .count();
+            (
+                visible_roles.len(),
+                dead_roles,
+                high_conflicts,
+                broken_sources,
+                pending_drafts,
+            )
+        } else {
+            (0, 0, 0, 0, 0)
+        };
+
         let input = SystemDiagnosticsInput {
             is_admin,
             is_default_password: is_admin
@@ -1802,6 +1928,11 @@ pub async fn system_diagnostics_handler(
             is_mysql: storage.is_mysql(),
             auto_backup_enabled: settings.auto_backup_enabled,
             local_backup_count,
+            total_roles,
+            dead_account_roles,
+            role_conflicts_high,
+            broken_role_sources,
+            pending_role_drafts,
         };
         Ok(evaluate_system_diagnostics(&input))
     })

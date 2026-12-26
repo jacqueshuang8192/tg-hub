@@ -3128,3 +3128,341 @@ pub async fn summarize_inbox_conversation(
         .ok_or_else(|| AppError::bad_request("AI 摘要接口未返回有效内容"))?;
     Ok(parse_ai_summary_response(&content, model))
 }
+
+/// 安全抓取外部公网二进制/字节资源（如日报封面图、RSS 原始字节；内置每跳 SSRF 校验、最多 3 次 3xx 跳转、严格字节上限与 15 秒超时，遵循全局代理）。
+pub async fn fetch_public_url_bytes_bounded(
+    settings: &AppSettings,
+    raw_url: &str,
+    max_bytes: usize,
+) -> AppResult<(String, Vec<u8>)> {
+    let mut current_url = raw_url.trim().to_string();
+    if current_url.is_empty() {
+        return Err(AppError::bad_request("抓取链接不能为空"));
+    }
+    let cap = max_bytes.clamp(4 * 1024, 6 * 1024 * 1024);
+
+    for hop in 0..=3 {
+        validate_webhook_url(&current_url)?;
+        validate_webhook_resolved_ips(&current_url).await?;
+
+        let client = build_http_client_for_url(settings, &current_url)?;
+        let resp = tokio::time::timeout(
+            Duration::from_secs(15),
+            client
+                .get(&current_url)
+                .header(
+                    reqwest::header::USER_AGENT,
+                    "Mozilla/5.0 (compatible; TG-Hub-Collector/1.0)",
+                )
+                .header(
+                    reqwest::header::ACCEPT,
+                    "application/rss+xml, application/atom+xml, application/xml, text/xml, text/html, image/*;q=0.9, */*;q=0.8",
+                )
+                .send(),
+        )
+        .await
+        .map_err(|_| AppError::bad_request("抓取外部链接超时 (15s)"))?
+        .map_err(|e| AppError::bad_request(format!("抓取外部链接失败: {}", e.without_url())))?;
+
+        let status = resp.status();
+        if status.is_redirection() {
+            if hop >= 3 {
+                return Err(AppError::bad_request("抓取外部链接重定向次数过多"));
+            }
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| AppError::bad_request("重定向响应缺少 Location 地址"))?;
+            let base = Url::parse(&current_url)
+                .map_err(|_| AppError::bad_request("当前抓取地址解析失败"))?;
+            let next = base
+                .join(loc)
+                .map_err(|_| AppError::bad_request("重定向目标地址无效"))?;
+            current_url = next.to_string();
+            continue;
+        }
+        if !status.is_success() {
+            return Err(AppError::bad_request(format!(
+                "抓取外部链接返回 HTTP {}",
+                status.as_u16()
+            )));
+        }
+
+        let mut buf: Vec<u8> = Vec::with_capacity(cap.min(64 * 1024));
+        let mut resp = resp;
+        let read_res = tokio::time::timeout(Duration::from_secs(15), async {
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| AppError::bad_request(format!("读取外部响应失败: {}", e.without_url())))?
+            {
+                let remaining = cap.saturating_sub(buf.len());
+                if remaining == 0 {
+                    break;
+                }
+                let take = chunk.len().min(remaining);
+                buf.extend_from_slice(&chunk[..take]);
+                if buf.len() >= cap {
+                    break;
+                }
+            }
+            Ok::<(), AppError>(())
+        })
+        .await;
+        match read_res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err(AppError::bad_request("读取外部链接正文超时 (15s)")),
+        }
+        return Ok((current_url, buf));
+    }
+    Err(AppError::bad_request("抓取外部链接重定向次数过多"))
+}
+
+/// 安全抓取外部公网 RSS / Atom / 网页文本（内置每跳 SSRF 校验、最多 3 次 3xx 跳转、严格字节上限与 15 秒超时，遵循全局代理）。
+pub async fn fetch_public_url_text_bounded(
+    settings: &AppSettings,
+    raw_url: &str,
+    max_bytes: usize,
+) -> AppResult<(String, String)> {
+    let cap = max_bytes.clamp(4 * 1024, 2 * 1024 * 1024);
+    let (final_url, buf) = fetch_public_url_bytes_bounded(settings, raw_url, cap).await?;
+    Ok((final_url, String::from_utf8_lossy(&buf).into_owned()))
+}
+
+/// 借助 OpenAI 兼容大模型为「气氛活跃员」生成贴合群聊近期上下文的拟人接话内容（严格规避 AI 腔与重复话术）。
+pub async fn generate_role_group_chat_reply(
+    settings: &AppSettings,
+    persona_prompt: &str,
+    group_title: &str,
+    speaker_name: &str,
+    recent_messages: &[(String, String)],
+    previous_own_lines: &[String],
+) -> AppResult<String> {
+    if !settings.translate_enabled {
+        return Err(AppError::bad_request("系统设置未启用 AI 大模型引擎"));
+    }
+    if settings.translate_provider.trim().eq_ignore_ascii_case("deepl") {
+        return Err(AppError::bad_request("气氛活跃 AI 拟人发言需配置 OpenAI 兼容模型"));
+    }
+    let api_url = settings.translate_api_url.trim();
+    if api_url.is_empty() {
+        return Err(AppError::bad_request("未配置 OpenAI 兼容 API 地址"));
+    }
+    validate_webhook_url(api_url)?;
+    let api_key = settings.translate_api_key.trim();
+    if api_key.chars().any(|c| c.is_control()) {
+        return Err(AppError::bad_request("AI API Key 不能包含换行或控制字符"));
+    }
+    validate_webhook_resolved_ips(api_url).await?;
+
+    let model = if settings.translate_model.trim().is_empty() {
+        "gpt-4o-mini"
+    } else {
+        settings.translate_model.trim()
+    };
+
+    let safe_group = sanitize_prompt_name(group_title);
+    let safe_speaker = sanitize_prompt_name(speaker_name);
+    let custom_persona: String = persona_prompt.trim().chars().take(1500).collect();
+
+    let mut sys_parts = vec![format!(
+        "你正在扮演 Telegram 社群「{safe_group}」里的真实群友「{safe_speaker}」。\
+你的任务是根据群内最近的聊天氛围，发一条简短、自然、口语化、有互动感的消息来活跃群气氛。\
+要求：\n\
+1. 仅输出你要发送到群里的纯文本消息正文（15–90 字为宜，最多 2 句），严禁加引号、严禁写旁白或角色名；\n\
+2. 使用与群聊主要语言一致的语言，语气接地气，绝不能暴露 AI/机器人身份，避免官方套话；\n\
+3. 严禁编造虚假中奖/投资收益承诺或外部未知链接。"
+    )];
+    if !custom_persona.is_empty() {
+        sys_parts.push(format!("【你的人设与说话风格】\n{custom_persona}"));
+    }
+    if !previous_own_lines.is_empty() {
+        let avoid: Vec<String> = previous_own_lines
+            .iter()
+            .rev()
+            .take(5)
+            .map(|s| s.chars().take(80).collect())
+            .collect();
+        sys_parts.push(format!(
+            "【本轮已发过的内容（请换新角度/新话题，切勿重复）】\n- {}",
+            avoid.join("\n- ")
+        ));
+    }
+
+    let mut ctx_lines = Vec::new();
+    for (author, txt) in recent_messages.iter().rev().take(12).rev() {
+        let a = sanitize_prompt_name(author);
+        let t: String = txt.trim().chars().take(260).collect();
+        if !t.is_empty() {
+            ctx_lines.push(format!("{a}: {t}"));
+        }
+    }
+    let user_msg = if ctx_lines.is_empty() {
+        format!("群「{safe_group}」刚刚比较安静，请自然地抛一个轻松的互动话题或问候来暖场。")
+    } else {
+        format!(
+            "以下是群「{safe_group}」最近的聊天记录：\n{}\n\n请以你的人设顺着聊一句或提出有意思的互动问题。",
+            ctx_lines.join("\n")
+        )
+    };
+
+    let payload = json!({
+        "model": model,
+        "temperature": 0.8,
+        "max_tokens": 220,
+        "messages": [
+            { "role": "system", "content": sys_parts.join("\n\n") },
+            { "role": "user", "content": user_msg }
+        ]
+    });
+
+    let client = build_http_client_for_url(settings, api_url)?;
+    let mut req = client.post(api_url).json(&payload);
+    if !api_key.is_empty() {
+        req = req.bearer_auth(api_key);
+    }
+    let resp = tokio::time::timeout(Duration::from_secs(20), req.send())
+        .await
+        .map_err(|_| AppError::bad_request("AI 群聊发言生成超时 (20s)"))?
+        .map_err(|e| AppError::bad_request(format!("AI 接口请求失败: {}", e.without_url())))?;
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let snippet = read_bounded_error_snippet(resp, 120).await;
+        return Err(AppError::bad_request(format!("AI 接口 HTTP {code}: {snippet}")));
+    }
+    let val = read_bounded_json(resp, "AI 群聊发言响应", 15).await?;
+    let reply = extract_openai_message_text(&val)
+        .ok_or_else(|| AppError::bad_request("AI 未返回有效群聊发言内容"))?;
+    let trimmed = reply.trim().trim_matches('"').trim_matches('「').trim_matches('」').trim();
+    if trimmed.is_empty() {
+        return Err(AppError::bad_request("AI 返回了空白发言内容"));
+    }
+    Ok(trimmed.chars().take(600).collect())
+}
+
+/// 借助 OpenAI 兼容大模型将「每日信息收集员」抓取的 RSS / 网页 / Telegram 源频道素材提炼整理成可直接发布的群日报。
+pub async fn generate_role_daily_digest(
+    settings: &AppSettings,
+    persona_prompt: &str,
+    digest_prompt: &str,
+    header_title: &str,
+    parse_mode: &str,
+    items: &[crate::models::CollectedInfoItem],
+) -> AppResult<String> {
+    if !settings.translate_enabled {
+        return Err(AppError::bad_request("系统设置未启用 AI 大模型引擎"));
+    }
+    if settings.translate_provider.trim().eq_ignore_ascii_case("deepl") {
+        return Err(AppError::bad_request("AI 每日简报整理需配置 OpenAI 兼容模型"));
+    }
+    if items.is_empty() {
+        return Err(AppError::bad_request("暂无可整理的采集素材"));
+    }
+    let api_url = settings.translate_api_url.trim();
+    if api_url.is_empty() {
+        return Err(AppError::bad_request("未配置 OpenAI 兼容 API 地址"));
+    }
+    validate_webhook_url(api_url)?;
+    let api_key = settings.translate_api_key.trim();
+    if api_key.chars().any(|c| c.is_control()) {
+        return Err(AppError::bad_request("AI API Key 不能包含换行或控制字符"));
+    }
+    validate_webhook_resolved_ips(api_url).await?;
+
+    let model = if settings.translate_model.trim().is_empty() {
+        "gpt-4o-mini"
+    } else {
+        settings.translate_model.trim()
+    };
+
+    let format_hint = match parse_mode.trim().to_ascii_lowercase().as_str() {
+        "html" => "输出格式：Telegram HTML（仅可使用 <b>、<i>、<code>、<a href=\"...\">，不要使用其他 HTML 标签）",
+        "markdown" => "输出格式：简洁 Markdown（仅使用 *粗体* 与简洁列表，避免复杂嵌套符号）",
+        _ => "输出格式：清晰易读的纯文本排版（使用 Emoji 图标与编号，不要输出 Markdown 星号或 HTML 标签）",
+    };
+
+    let mut sys_parts = vec![format!(
+        "你是一名专业、高效的 Telegram 社群每日情报编辑。请将下方采集到的多源最新资讯整理成一篇精炼、有条理、适合直接在 Telegram 群组发布的「每日资讯简报」。\n\
+要求：\n\
+1. 去重合并同类资讯，提炼核心要点与简短点评，篇幅控制在 2500 字以内（绝不超过 3600 字符）；\n\
+2. {format_hint}；\n\
+3. 若素材为外文请自然翻译为中文；保留关键原文链接或来源标注；严禁凭空编造素材中不存在的数据或新闻。"
+    )];
+    if !header_title.trim().is_empty() {
+        sys_parts.push(format!("【建议顶部标题】\n{}", header_title.trim()));
+    }
+    if !persona_prompt.trim().is_empty() {
+        sys_parts.push(format!(
+            "【编辑角色人设】\n{}",
+            persona_prompt.trim().chars().take(1200).collect::<String>()
+        ));
+    }
+    if !digest_prompt.trim().is_empty() {
+        sys_parts.push(format!(
+            "【用户自定义整理指令（请严格优先遵循）】\n{}",
+            digest_prompt.trim().chars().take(1800).collect::<String>()
+        ));
+    }
+
+    let mut material = String::new();
+    for (idx, it) in items.iter().take(30).enumerate() {
+        let title: String = it.title.trim().chars().take(180).collect();
+        let summary: String = it.summary.trim().chars().take(420).collect();
+        let src: String = it.source_label.trim().chars().take(80).collect();
+        material.push_str(&format!(
+            "{}. [{} · {}] {}\n",
+            idx + 1,
+            it.source_kind,
+            src,
+            if title.is_empty() { "无标题动态" } else { &title }
+        ));
+        if !summary.is_empty() {
+            material.push_str(&format!("   摘要: {summary}\n"));
+        }
+        if !it.url.trim().is_empty() {
+            material.push_str(&format!("   链接: {}\n", it.url.trim()));
+        }
+        if !it.published_at.trim().is_empty() {
+            material.push_str(&format!("   时间: {}\n", it.published_at.trim()));
+        }
+    }
+
+    let payload = json!({
+        "model": model,
+        "temperature": 0.4,
+        "max_tokens": 1600,
+        "messages": [
+            { "role": "system", "content": sys_parts.join("\n\n") },
+            { "role": "user", "content": format!("今天采集到的原始素材如下（共 {} 条）：\n\n{material}", items.len().min(30)) }
+        ]
+    });
+
+    let client = build_http_client_for_url(settings, api_url)?;
+    let mut req = client.post(api_url).json(&payload);
+    if !api_key.is_empty() {
+        req = req.bearer_auth(api_key);
+    }
+    let resp = tokio::time::timeout(Duration::from_secs(35), req.send())
+        .await
+        .map_err(|_| AppError::bad_request("AI 日报生成超时 (35s)"))?
+        .map_err(|e| AppError::bad_request(format!("AI 日报接口请求失败: {}", e.without_url())))?;
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let snippet = read_bounded_error_snippet(resp, 140).await;
+        return Err(AppError::bad_request(format!(
+            "AI 日报接口返回 HTTP {code}: {snippet}"
+        )));
+    }
+    let val = read_bounded_json(resp, "AI 日报响应", 20).await?;
+    let content = extract_openai_message_text(&val)
+        .ok_or_else(|| AppError::bad_request("AI 日报接口未返回有效正文"))?;
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::bad_request("AI 返回了空白日报内容"));
+    }
+    Ok(crate::telegram::parser::truncate_telegram_text(trimmed, 3800).into_owned())
+}

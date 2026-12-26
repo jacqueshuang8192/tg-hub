@@ -14,6 +14,10 @@ import {
   api,
   setUnauthorizedHandler,
   type AccountRecord,
+  type AccountRoleBadge,
+  type AccountRoleConflict,
+  type AccountRoleProfile,
+  type AccountRolesListResponse,
   type AppSettings,
   type AutoReplyRule,
   type DashboardData,
@@ -21,6 +25,9 @@ import {
   type ManagedBotView,
   type MessageTemplate,
   type PanelUser,
+  type RoleDigestDraft,
+  type RoleMatrixAnalytics7d,
+  type RoleSourceHealthRecord,
   type ScheduledJob,
   type TargetPreset,
   type TaskItemRecord,
@@ -81,6 +88,7 @@ let sseAuthProbeInFlight = false
 let sseReconnectTimer: ReturnType<typeof setTimeout> | null = null
 let sseReconnectAttempt = 0
 let dashboardRefreshTimer: ReturnType<typeof setTimeout> | null = null
+let accountRolesRefreshTimer: ReturnType<typeof setTimeout> | null = null
 let itemSubscribers = new Set<(item: TaskItemRecord) => void>()
 let confirmResolver: ((ok: boolean) => void) | null = null
 
@@ -129,6 +137,14 @@ export const store = reactive({
   presets: [] as TargetPreset[],
   schedules: [] as ScheduledJob[],
   autoReplyRules: [] as AutoReplyRule[],
+  accountRoles: [] as AccountRoleProfile[],
+  accountRolesMap: {} as Record<string, AccountRoleBadge[]>,
+  runningRoleIds: [] as string[],
+  roleInviteLedgerCounts: {} as Record<string, number>,
+  roleConflicts: [] as AccountRoleConflict[],
+  roleSourceHealthMap: {} as Record<string, RoleSourceHealthRecord[]>,
+  roleDigestDrafts: [] as RoleDigestDraft[],
+  roleAnalytics7d: null as RoleMatrixAnalytics7d | null,
   managedBots: [] as ManagedBotView[],
   panelUsers: [] as PanelUser[],
   settings: null as AppSettings | null,
@@ -191,6 +207,10 @@ export const store = reactive({
     target: 'warmup' | 'profile' | 'join' | 'auto_reply'
     ids: string[]
   } | null,
+  /** 由「账号管理」勾选批量账号一键带入「账号角色矩阵」新建角色的一次性账号 ID 载体 */
+  rolesDraftAccountIds: [] as string[],
+  /** 由「运营驾驶舱」点击「立即审核日报草稿」直达「账号角色矩阵」并自动打开草稿箱弹窗 */
+  rolesOpenDrafts: false as boolean,
   /** ⌘K 命令面板直达指定托管 Bot 或多 Bot 全局大屏的一次性跳转指令 */
   botsPresetAction: null as {
     botId?: string
@@ -215,6 +235,7 @@ export function clearSessionState() {
   presetsRefreshSeq += 1
   schedulesRefreshSeq += 1
   templatesRefreshSeq += 1
+  accountRolesRefreshSeq += 1
   sseWasDisconnected = false
   lastSseAuthProbeAt = 0
   sseAuthProbeInFlight = false
@@ -236,6 +257,14 @@ export function clearSessionState() {
   store.presets = []
   store.schedules = []
   store.autoReplyRules = []
+  store.accountRoles = []
+  store.accountRolesMap = {}
+  store.runningRoleIds = []
+  store.roleInviteLedgerCounts = {}
+  store.roleConflicts = []
+  store.roleSourceHealthMap = {}
+  store.roleDigestDrafts = []
+  store.roleAnalytics7d = null
   store.managedBots = []
   store.panelUsers = []
   store.settings = null
@@ -269,6 +298,8 @@ export function clearSessionState() {
   store.autoReplyPresetSearch = ''
   store.taskEditLoad = null
   store.preselectedAccounts = null
+  store.rolesDraftAccountIds = []
+  store.rolesOpenDrafts = false
   store.botsPresetAction = null
   if (confirmResolver) {
     confirmResolver(false)
@@ -350,6 +381,7 @@ let panelUsersRefreshSeq = 0
 let presetsRefreshSeq = 0
 let schedulesRefreshSeq = 0
 let templatesRefreshSeq = 0
+let accountRolesRefreshSeq = 0
 
 /** 并行拉取控制台核心业务数据，用于登录初始化、手动刷新与 SSE 断线重连校准（按角色自动容忍 403，且瞬时网络故障不会清空已有缓存）。 */
 export async function refreshAll() {
@@ -369,6 +401,7 @@ export async function refreshAll() {
     presets,
     schedules,
     autoReplyRules,
+    accountRolesRes,
     managedBots,
     settings,
     dashboard,
@@ -387,6 +420,23 @@ export async function refreshAll() {
       ? Promise.resolve([] as ScheduledJob[])
       : api.listSchedules().catch((e) => (isForbiddenError(e) ? ([] as ScheduledJob[]) : null)),
     api.listAutoReplyRules().catch((e) => (isForbiddenError(e) ? ([] as AutoReplyRule[]) : null)),
+    isSupport
+      ? Promise.resolve({
+          roles: [],
+          running_role_ids: [],
+          account_roles_map: {},
+          summary: { total: 0, inviter: 0, engager: 0, collector: 0, scheduled: 0 },
+        } as AccountRolesListResponse)
+      : api.listAccountRoles().catch((e) =>
+          isForbiddenError(e)
+            ? ({
+                roles: [],
+                running_role_ids: [],
+                account_roles_map: {},
+                summary: { total: 0, inviter: 0, engager: 0, collector: 0, scheduled: 0 },
+              } as AccountRolesListResponse)
+            : null,
+        ),
     isSupport
       ? Promise.resolve([] as ManagedBotView[])
       : api
@@ -412,6 +462,16 @@ export async function refreshAll() {
   if (presets !== null) store.presets = presets
   if (schedules !== null) store.schedules = schedules
   if (autoReplyRules !== null) store.autoReplyRules = autoReplyRules
+  if (accountRolesRes !== null) {
+    store.accountRoles = accountRolesRes.roles || []
+    store.accountRolesMap = accountRolesRes.account_roles_map || {}
+    store.runningRoleIds = accountRolesRes.running_role_ids || []
+    store.roleInviteLedgerCounts = accountRolesRes.invite_ledger_counts || {}
+    store.roleConflicts = accountRolesRes.conflicts || []
+    store.roleSourceHealthMap = accountRolesRes.source_health_map || {}
+    store.roleDigestDrafts = accountRolesRes.drafts || []
+    store.roleAnalytics7d = accountRolesRes.analytics_7d || null
+  }
   if (managedBots !== null) store.managedBots = managedBots
   if (settings) store.settings = settings
   if (dashSeq === dashboardRefreshSeq) {
@@ -487,6 +547,33 @@ export async function refreshTemplates() {
   }
 }
 
+export async function refreshAccountRoles() {
+  if (store.role === 'support') {
+    store.accountRoles = []
+    store.accountRolesMap = {}
+    store.runningRoleIds = []
+    store.roleInviteLedgerCounts = {}
+    store.roleConflicts = []
+    store.roleSourceHealthMap = {}
+    store.roleDigestDrafts = []
+    store.roleAnalytics7d = null
+    return
+  }
+  const baseSeq = refreshAllSeq
+  const seq = ++accountRolesRefreshSeq
+  const next = await api.listAccountRoles().catch(() => null)
+  if (next && seq === accountRolesRefreshSeq && baseSeq === refreshAllSeq && store.authenticated) {
+    store.accountRoles = next.roles || []
+    store.accountRolesMap = next.account_roles_map || {}
+    store.runningRoleIds = next.running_role_ids || []
+    store.roleInviteLedgerCounts = next.invite_ledger_counts || {}
+    store.roleConflicts = next.conflicts || []
+    store.roleSourceHealthMap = next.source_health_map || {}
+    store.roleDigestDrafts = next.drafts || []
+    store.roleAnalytics7d = next.analytics_7d || null
+  }
+}
+
 export async function refreshDashboard(days?: 7 | 14 | 30, throwOnError = false) {
   const prevDays = store.dashboardDays
   if (days) store.dashboardDays = days
@@ -518,6 +605,15 @@ function scheduleRefreshDashboard() {
     dashboardRefreshTimer = null
     refreshDashboard()
   }, 1200)
+}
+
+function scheduleRefreshAccountRoles() {
+  if (store.role === 'support') return
+  if (accountRolesRefreshTimer) clearTimeout(accountRolesRefreshTimer)
+  accountRolesRefreshTimer = setTimeout(() => {
+    accountRolesRefreshTimer = null
+    refreshAccountRoles().catch(() => {})
+  }, 800)
 }
 
 function scheduleSseReconnect() {
@@ -600,10 +696,12 @@ export function connectSse() {
           const rec: TaskRecord = msg.data
           const idx = store.tasks.findIndex((t) => t.id === rec.id)
           let statsChanged = true
+          let statusChanged = true
           if (idx >= 0) {
             const prev = store.tasks[idx]
+            statusChanged = prev.status !== rec.status
             statsChanged =
-              prev.status !== rec.status ||
+              statusChanged ||
               prev.processed !== rec.processed ||
               prev.succeeded !== rec.succeeded ||
               prev.failed !== rec.failed ||
@@ -614,6 +712,14 @@ export function connectSse() {
           }
           if (statsChanged) {
             scheduleRefreshDashboard()
+          }
+          if (
+            statusChanged &&
+            (rec.kind === 'role_engage' ||
+              rec.kind === 'role_digest' ||
+              Boolean(rec.config?.role_id))
+          ) {
+            scheduleRefreshAccountRoles()
           }
           break
         }
@@ -659,6 +765,9 @@ export function connectSse() {
           if (store.historyAccountId === id) {
             store.historyAccountId = ''
           }
+          if (store.role !== 'support') {
+            refreshAccountRoles().catch(() => {})
+          }
           scheduleRefreshDashboard()
           break
         }
@@ -682,6 +791,10 @@ export function disconnectSse() {
   if (dashboardRefreshTimer) {
     clearTimeout(dashboardRefreshTimer)
     dashboardRefreshTimer = null
+  }
+  if (accountRolesRefreshTimer) {
+    clearTimeout(accountRolesRefreshTimer)
+    accountRolesRefreshTimer = null
   }
   if (sseReconnectTimer) {
     clearTimeout(sseReconnectTimer)
