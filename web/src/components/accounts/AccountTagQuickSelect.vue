@@ -7,7 +7,7 @@
  */
 import { computed } from 'vue'
 import { Search, Tag, X } from 'lucide-vue-next'
-import { isAccountUnavailable } from '../../api/client'
+import { isAccountRestricted, isAccountUnavailable } from '../../api/client'
 import { store } from '../../stores/app'
 
 const props = defineProps<{
@@ -44,7 +44,7 @@ function pickValid() {
       (a) =>
         a.id !== props.excludeId &&
         a.status === '可用' &&
-        !['双向受限', '永久受限'].includes(a.restriction_status),
+        !isAccountRestricted(a.restriction_status),
     )
     .map((a) => a.id)
   emit('select-ids', ids)

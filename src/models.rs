@@ -141,6 +141,20 @@ impl AccountRecord {
     }
 }
 
+/// 统一判定账号受限状态（兼容现行「双向受限 / 永久受限」与历史「受限 / 限时受限」枚举），
+/// 供仪表盘、体检诊断、Prometheus 指标、每日战报、热备替补池与日志统计共享单一权威口径。
+pub fn is_restricted_account_status(status: &str) -> bool {
+    matches!(
+        status.trim(),
+        "双向受限" | "永久受限" | "受限" | "限时受限"
+    )
+}
+
+/// 判断账号是否处于可到期自动复检的临时受限状态（排除永久受限）。
+pub fn is_temporary_restricted_account_status(status: &str) -> bool {
+    matches!(status.trim(), "双向受限" | "受限" | "限时受限")
+}
+
 /// 将 64 位 Telegram `access_hash`（`Option<i64>`）在 JSON 边界统一序列化为十进制字符串，
 /// 彻底规避 JavaScript IEEE-754 超过 `Number.MAX_SAFE_INTEGER`（2^53-1）时的低位精度丢失与 422 溢出；
 /// 反序列化同时兼容字符串、整数与 `null`，无缝兼容历史数据库快照、旧备份及外部 API 调用方。
@@ -447,6 +461,27 @@ pub struct BroadcastContent {
 
 fn default_parse_mode() -> String {
     "plain".to_string()
+}
+
+impl Default for BroadcastContent {
+    fn default() -> Self {
+        Self {
+            kind: "text".to_string(),
+            text: String::new(),
+            image_path: None,
+            image_paths: Vec::new(),
+            file_path: None,
+            file_name: String::new(),
+            link: String::new(),
+            parse_mode: default_parse_mode(),
+            drop_author: false,
+            no_webpage: false,
+            silent: false,
+            send_as_album: false,
+            spoiler: false,
+            poll: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1535,6 +1570,8 @@ pub struct UnifiedInboxItem {
     pub username: String,
     pub is_official: bool,
     pub unread_count: i32,
+    #[serde(default)]
+    pub archived: bool,
     pub can_send: bool,
     pub last_message_id: i32,
     pub last_message_text: String,
@@ -1686,14 +1723,20 @@ pub struct BotCommandItem {
     pub description: String,
 }
 
-/// Telegram Bot 消息内联按钮（支持跳转外链 `url` 或触发自动化回调 `callback_data`）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Telegram Bot 消息内联按钮（支持外链 `url`、回调 `callback_data`、Mini App `web_app_url` 或 Bot API 7.11 一键复制 `copy_text`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotInlineButton {
     pub text: String,
     #[serde(default)]
     pub url: String,
     #[serde(default)]
     pub callback_data: String,
+    /// 可选：Telegram Mini App 内嵌网页链接（必须为公网 https:// URL）
+    #[serde(default)]
+    pub web_app_url: String,
+    /// 可选：Telegram Bot API 7.11 一键复制文本（1–256 字符，如优惠码 / 钱包地址 / 邀请码）
+    #[serde(default)]
+    pub copy_text: String,
 }
 
 /// Telegram Bot 自动回复与菜单交互规则（支持 `/start` 命令、内联按钮回调、关键词、正则与兜底回复）。
@@ -1735,6 +1778,15 @@ pub struct BotAutoReplyRule {
     /// 规则回复发出后持久化定时自动撤回分钟数（0=永久保留，1–60 分钟防群刷屏，跨容器重启仍生效）
     #[serde(default)]
     pub auto_delete_after_mins: u32,
+    /// 仅对 `callback` 规则生效：命中按钮回调时优先原位编辑原菜单消息（`editMessageText` / `editMessageCaption`），构建丝滑多级菜单；失败自动降级补发新消息
+    #[serde(default)]
+    pub edit_in_place: bool,
+    /// 仅对 `callback` 规则生效：点击按钮后在 Telegram 顶部展示的轻量 Toast 反馈文案（≤200 字符，支持模板变量与 Spintax）
+    #[serde(default)]
+    pub callback_toast: String,
+    /// 可选：Telegram Bot API 7.4+ 私聊全屏动效 ID（如 🔥/🎉/❤️/👍，仅对私聊生效，群组/频道自动忽略防止 400）
+    #[serde(default)]
+    pub message_effect_id: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
@@ -1921,6 +1973,27 @@ pub struct ManagedBotRecord {
     /// 底部常驻快捷键盘输入框占位提示语（Telegram `input_field_placeholder`，最长 64 字符）
     #[serde(default)]
     pub persistent_keyboard_placeholder: String,
+    /// 开启频道新帖（`channel_post`）自动挂载内联 CTA 按钮（原帖已带自定义按钮时自动跳过，防覆盖广播按钮）
+    #[serde(default)]
+    pub channel_auto_buttons_enabled: bool,
+    /// 频道新帖自动挂载的多行内联按钮（需将 Bot 设为频道管理员并授予编辑消息权限）
+    #[serde(default)]
+    pub channel_auto_buttons: Vec<Vec<BotInlineButton>>,
+    /// 频道新帖自动贴上的标准 Emoji 表情反应（如 `🔥` / `👍` / `❤`，留空关闭）
+    #[serde(default)]
+    pub channel_auto_react_emoji: String,
+    /// Bot 人工/AI 正常工作时段起始（本地时间 `HH:MM`，如 `09:00`；留空表示 7×24 全天值班）
+    #[serde(default)]
+    pub duty_active_start: String,
+    /// Bot 人工/AI 正常工作时段结束（本地时间 `HH:MM`，如 `22:00`，支持跨午夜窗口）
+    #[serde(default)]
+    pub duty_active_end: String,
+    /// 非工作时段未命中静态规则时自动发送的离岗值守提示（HTML，支持 Spintax 与 `{first_name}` / `{bot_name}`，留空不启用）
+    #[serde(default)]
+    pub off_hours_reply_text: String,
+    /// 非工作时段离岗提示单用户冷却分钟数（0=不限，默认 30 分钟，上限 1440 分钟防连发刷屏）
+    #[serde(default)]
+    pub off_hours_cooldown_mins: u32,
     /// `"正常"` | `"Token异常"` | `"待检测"`
     #[serde(default)]
     pub status: String,
@@ -2011,6 +2084,13 @@ pub struct ManagedBotPublicView {
     pub admin_forward_mode: String,
     pub persistent_keyboard: Vec<Vec<String>>,
     pub persistent_keyboard_placeholder: String,
+    pub channel_auto_buttons_enabled: bool,
+    pub channel_auto_buttons: Vec<Vec<BotInlineButton>>,
+    pub channel_auto_react_emoji: String,
+    pub duty_active_start: String,
+    pub duty_active_end: String,
+    pub off_hours_reply_text: String,
+    pub off_hours_cooldown_mins: u32,
     pub status: String,
     pub last_error: String,
     pub tags: Vec<String>,

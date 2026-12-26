@@ -51,7 +51,7 @@ async function doLogin() {
       toast('已进入 TG-Hub 控制台', 'success')
     }
   } catch (e: any) {
-    loginError.value = e.message || '用户名或密码不正确'
+    loginError.value = e?.message || '用户名或密码不正确'
   } finally {
     loggingIn.value = false
   }

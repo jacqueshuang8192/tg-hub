@@ -298,12 +298,13 @@ async function submitTestSend() {
       sample_name: '测试客户',
       sample_username: 'demo_client',
     })
+    if (isUnmounted) return
     showTestSend.value = false
     toast(res.message || '预览消息已发往收藏夹', 'success')
   } catch (e: any) {
-    toast(e.message || '收藏夹预览发送失败', 'error')
+    if (!isUnmounted) toast(e?.message || '收藏夹预览发送失败', 'error')
   } finally {
-    testSending.value = false
+    if (!isUnmounted) testSending.value = false
   }
 }
 
@@ -321,10 +322,10 @@ async function generateAiAltVariants() {
     toast(`AI 已生成 ${res.count} 套私信防重变体并填入轮播池`, 'success')
   } catch (e: any) {
     if (!isUnmounted && gen === composerGen) {
-      toast(e.message || 'AI 扩写失败', 'error')
+      toast(e?.message || 'AI 扩写失败', 'error')
     }
   } finally {
-    aiGeneratingVariants.value = false
+    if (!isUnmounted) aiGeneratingVariants.value = false
   }
 }
 
@@ -598,10 +599,10 @@ async function runKeywordTest() {
     }
   } catch (e: any) {
     if (!isUnmounted && reqSeq === kwTestSeq) {
-      toast(e.message || '规则试测失败', 'error')
+      toast(e?.message || '规则试测失败', 'error')
     }
   } finally {
-    if (reqSeq === kwTestSeq) {
+    if (!isUnmounted && reqSeq === kwTestSeq) {
       kwTesting.value = false
     }
   }
@@ -638,21 +639,35 @@ function consumeDirectTaskEditLoad() {
     customTargetsText.value = Array.isArray(c.custom_targets) ? c.custom_targets.join('\n') : ''
     followupMode.value = Boolean(c.followup_mode)
   } else if (typeof c.reader_account_id === 'string' && validAccIds.has(c.reader_account_id)) {
+    const readerAcc = store.accounts.find((a) => a.id === c.reader_account_id)
+    const readerLabel = readerAcc ? accountLabel(readerAcc) : c.reader_account_id
     const list: BroadcastTarget[] = []
-    if (c.group_id) {
+    if (c.group_id && Number.isFinite(Number(c.group_id))) {
       list.push({
         account_id: c.reader_account_id,
+        account_label: readerLabel,
         group_id: Number(c.group_id),
         group_title: String(c.group_title || c.group_id),
+        group_type: 'group',
+        access_hash: null,
+        peer_kind: 'channel',
       })
     }
     if (Array.isArray(c.extra_groups)) {
       for (const eg of c.extra_groups) {
-        if (eg?.group_id) {
+        // 兼容 Rust 后端 DirectTaskConfig 序列化的二元组 [group_id, group_title] 及对象 { group_id, group_title }
+        const rawGid = Array.isArray(eg) ? eg[0] : eg?.group_id
+        const rawTitle = Array.isArray(eg) ? eg[1] : eg?.group_title
+        const numGid = Number(rawGid)
+        if (rawGid != null && Number.isFinite(numGid) && numGid !== 0) {
           list.push({
             account_id: c.reader_account_id,
-            group_id: Number(eg.group_id),
-            group_title: String(eg.group_title || eg.group_id),
+            account_label: readerLabel,
+            group_id: numGid,
+            group_title: String(rawTitle || numGid),
+            group_type: 'group',
+            access_hash: null,
+            peer_kind: 'channel',
           })
         }
       }
@@ -689,7 +704,13 @@ function consumeDirectTaskEditLoad() {
   standbyTag.value = typeof c.standby_tag === 'string' ? c.standby_tag : ''
   if (c.watch_options && typeof c.watch_options === 'object') {
     const wo = c.watch_options
-    if (wo.history_scope === 'new_only' || wo.history_scope === 'all' || wo.history_scope === 'recent1000') {
+    if ('history_limit' in wo) {
+      if (wo.history_limit === 0) historyScope.value = 'new_only'
+      else if (wo.history_limit === null) historyScope.value = 'all'
+      else if (typeof wo.history_limit === 'number' && wo.history_limit > 0) {
+        historyScope.value = 'recent1000'
+      }
+    } else if (wo.history_scope === 'new_only' || wo.history_scope === 'all' || wo.history_scope === 'recent1000') {
       historyScope.value = wo.history_scope
     }
     if (Array.isArray(wo.keywords)) keywordsText.value = wo.keywords.join('\n')
@@ -838,9 +859,9 @@ async function onUploadPhotos(e: Event) {
         : ''
     toast(`已上传 ${added} 张私信配图${clipped}`, 'success')
   } catch (e: any) {
-    if (!isUnmounted && gen === composerGen) toast(e.message, 'error')
+    if (!isUnmounted && gen === composerGen) toast(e?.message || '上传配图失败', 'error')
   } finally {
-    uploadingImg.value = false
+    if (!isUnmounted) uploadingImg.value = false
     input.value = ''
   }
 }
@@ -866,9 +887,9 @@ async function onUploadMedia(e: Event) {
     uploadedMedia.value = res
     toast(`已上传私信${res.is_video ? '视频' : '文档'}「${res.filename}」`, 'success')
   } catch (err: any) {
-    if (!isUnmounted && gen === composerGen) toast(err.message || '附件上传失败', 'error')
+    if (!isUnmounted && gen === composerGen) toast(err?.message || '附件上传失败', 'error')
   } finally {
-    uploadingMedia.value = false
+    if (!isUnmounted) uploadingMedia.value = false
     input.value = ''
   }
 }
@@ -979,6 +1000,11 @@ async function submit() {
   if (!isCaptureMode && contentMode.value !== 'forward' && altTexts.length > 50) {
     return toast(`多文案轮播候选池最多支持 50 条（当前 ${altTexts.length} 条）`, 'error')
   }
+  const rawLeadTag = leadTag.value.trim()
+  const cleanLeadTag = rawLeadTag.replace(/^#+/, '').replace(/[\u0000-\u001F\u007F]/g, '').trim()
+  if (rawLeadTag && !cleanLeadTag) {
+    return toast('线索分组标签无效（请勿仅包含 # 或控制字符；不指定标签请留空）', 'error')
+  }
 
   if (activeTargetsReader) {
     try {
@@ -989,10 +1015,12 @@ async function submit() {
     activeTargetsReader = null
     loadingTargetsFile.value = false
   }
+  const submitMode = props.mode
+  const submitGen = composerGen
   submitting.value = true
   try {
     const task = await api.createDirectTask({
-      mode: props.mode,
+      mode: submitMode,
       name: taskName.value.trim(),
       reader_account_id: readerAccountId,
       sender_account_id: senders[0],
@@ -1001,7 +1029,7 @@ async function submit() {
       group_id: primaryGroupId,
       group_title: groupTitle,
       extra_groups: extraGroups,
-      custom_targets: props.mode === 'list' ? parsedCustomTargets.value : undefined,
+      custom_targets: submitMode === 'list' ? parsedCustomTargets.value : undefined,
       content: {
         kind: contentMode.value,
         text: text.value,
@@ -1022,8 +1050,8 @@ async function submit() {
         !isCaptureMode && ivMaxVal !== null && ivMaxVal > 0
           ? Math.max(1, Math.min(86400, Math.floor(ivMaxVal)))
           : null,
-      history_scope: props.mode === 'watch' ? historyScope.value : undefined,
-      keywords: props.mode === 'keyword' ? keywords : undefined,
+      history_scope: submitMode === 'watch' ? historyScope.value : undefined,
+      keywords: submitMode === 'keyword' ? keywords : undefined,
       exclude_keywords: excludeKeywords,
       match_mode: matchMode.value,
       consent_confirmed: isCaptureMode ? true : consent.value,
@@ -1032,27 +1060,30 @@ async function submit() {
       active_end: isCaptureMode ? null : winEnd || null,
       alt_texts: isCaptureMode || contentMode.value === 'forward' ? [] : altTexts,
       save_to_lead_pool: saveToLeadPool.value || isCaptureMode,
-      lead_tag: leadTag.value.trim(),
+      lead_tag: cleanLeadTag,
       capture_only: isCaptureMode,
       simulate_typing: simulateTyping.value,
-      followup_mode: props.mode === 'list' && followupMode.value,
+      followup_mode: submitMode === 'list' && followupMode.value,
       standby_tag: standbyTag.value,
     })
-    composerGen += 1
-    draftCtrl.runSilently(() => {
-      taskName.value = ''
-      if (props.mode === 'list') {
-        customTargetsText.value = ''
-        followupMode.value = false
-      }
-      removeSessionDraft(draftKey(props.mode))
-    })
+    removeSessionDraft(draftKey(submitMode))
+    if (isUnmounted) return
+    if (props.mode === submitMode && composerGen === submitGen) {
+      composerGen += 1
+      draftCtrl.runSilently(() => {
+        taskName.value = ''
+        if (submitMode === 'list') {
+          customTargetsText.value = ''
+          followupMode.value = false
+        }
+      })
+    }
     toast('单发 / 监控任务已启动', 'success')
     store.detailTaskId = task.id
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '创建私信/监控任务失败', 'error')
   } finally {
-    submitting.value = false
+    if (!isUnmounted) submitting.value = false
   }
 }
 
@@ -1114,14 +1145,14 @@ async function clearDedup() {
       confirmText: '确认清空账本',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     const res = await api.dedupClear()
     await refreshDashboard()
-    toast(`已清空 ${res.cleared} 条去重记录`, 'success')
+    if (!isUnmounted) toast(`已清空 ${res.cleared} 条去重记录`, 'success')
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '清空去重库失败', 'error')
   } finally {
-    clearingDedup.value = false
+    if (!isUnmounted) clearingDedup.value = false
   }
 }
 
@@ -1132,9 +1163,9 @@ async function stop(id: string) {
   try {
     await api.stopTask(id)
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '停止任务失败', 'error')
   } finally {
-    taskActionBusy.value = false
+    if (!isUnmounted) taskActionBusy.value = false
   }
 }
 async function resume(id: string) {
@@ -1143,9 +1174,9 @@ async function resume(id: string) {
   try {
     await api.resumeTask(id)
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '恢复任务失败', 'error')
   } finally {
-    taskActionBusy.value = false
+    if (!isUnmounted) taskActionBusy.value = false
   }
 }
 async function cloneTask(id: string) {
@@ -1153,12 +1184,13 @@ async function cloneTask(id: string) {
   taskActionBusy.value = true
   try {
     const t = await api.cloneTask(id)
+    if (isUnmounted) return
     toast('已复刻该任务并启动', 'success')
     store.detailTaskId = t.id
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '复刻任务失败', 'error')
   } finally {
-    taskActionBusy.value = false
+    if (!isUnmounted) taskActionBusy.value = false
   }
 }
 async function retryFailed(id: string) {
@@ -1166,12 +1198,13 @@ async function retryFailed(id: string) {
   taskActionBusy.value = true
   try {
     const t = await api.retryFailedTask(id)
+    if (isUnmounted) return
     toast('已启动仅重试失败项', 'success')
     store.detailTaskId = t.id
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '重试失败项失败', 'error')
   } finally {
-    taskActionBusy.value = false
+    if (!isUnmounted) taskActionBusy.value = false
   }
 }
 async function del(id: string) {
@@ -1184,12 +1217,12 @@ async function del(id: string) {
       confirmText: '确认删除',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     await api.deleteTask(id)
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '删除任务失败', 'error')
   } finally {
-    taskActionBusy.value = false
+    if (!isUnmounted) taskActionBusy.value = false
   }
 }
 </script>
@@ -1206,11 +1239,16 @@ async function del(id: string) {
         <div class="flex flex-wrap items-center gap-2">
           <span class="badge badge-green tabular-nums">
             <ShieldCheck class="h-3.5 w-3.5" />
-            去重库 {{ store.dedup.total }} 条（已发 {{ store.dedup.sent }}）
+            <template v-if="canClearDedup">
+              去重库 {{ store.dedup.total }} 条（已发 {{ store.dedup.sent }}）
+            </template>
+            <template v-else>
+              全局防重与黑名单保护已启用
+            </template>
           </span>
           <button class="btn btn-xs" :disabled="clearingDedup" @click="openDedupLedger">
             <Database class="h-3 w-3" />
-            检索 / 导出 / 黑名单
+            {{ canClearDedup ? '检索 / 导出 / 黑名单' : '批量加入黑名单' }}
           </button>
           <button v-if="canClearDedup" class="btn btn-xs" :disabled="clearingDedup" @click="clearDedup">
             <Trash2 class="h-3 w-3" />

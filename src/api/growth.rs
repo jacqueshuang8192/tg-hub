@@ -18,7 +18,7 @@ use crate::models::{BotInlineButton, BroadcastTarget, RelayPreset, TaskKind, Tas
 use crate::tasks::workers::{
     ChannelRelayTaskConfig, CleanDialogsTaskConfig, InviteGroupTaskConfig, PostEngageTaskConfig,
     SpamAppealTaskConfig, TextReplacementRule, apply_relay_body_pipeline, combine_relay_affixes,
-    extract_clean_username, find_bot_relay_self_loop, fit_relay_text_with_affixes,
+    extract_clean_username, find_bot_relay_self_loop_with_storage, fit_relay_text_with_affixes,
     normalize_bot_relay_targets, render_relay_footer, should_skip_relay_content_ext,
     validate_relay_replacements,
 };
@@ -135,7 +135,7 @@ fn dedup_growth_account_ids(ids: &[String]) -> Vec<String> {
     out
 }
 
-fn validate_optional_hhmm_window(
+pub(crate) fn validate_optional_hhmm_window(
     start: &Option<String>,
     end: &Option<String>,
 ) -> AppResult<(Option<String>, Option<String>)> {
@@ -152,16 +152,28 @@ fn validate_optional_hhmm_window(
     if st.is_some() != ed.is_some() {
         return Err(AppError::bad_request("活跃时段需同时填写开始和结束时间"));
     }
-    if let (Some(a), Some(b)) = (&st, &ed) {
-        if chrono::NaiveTime::parse_from_str(a, "%H:%M").is_err()
-            || chrono::NaiveTime::parse_from_str(b, "%H:%M").is_err()
+    let parse_strict_hhmm = |raw: &str| -> AppResult<String> {
+        let bytes = raw.as_bytes();
+        if bytes.len() != 5
+            || !bytes[0].is_ascii_digit()
+            || !bytes[1].is_ascii_digit()
+            || bytes[2] != b':'
+            || !bytes[3].is_ascii_digit()
+            || !bytes[4].is_ascii_digit()
         {
             return Err(AppError::bad_request(
                 "活跃时段格式无效，需为 HH:MM（如 09:00 ~ 22:30）",
             ));
         }
+        let parsed = chrono::NaiveTime::parse_from_str(raw, "%H:%M").map_err(|_| {
+            AppError::bad_request("活跃时段格式无效，需为 HH:MM（如 09:00 ~ 22:30）")
+        })?;
+        Ok(parsed.format("%H:%M").to_string())
+    };
+    if let (Some(a), Some(b)) = (&st, &ed) {
+        return Ok((Some(parse_strict_hhmm(a)?), Some(parse_strict_hhmm(b)?)));
     }
-    Ok((st, ed))
+    Ok((None, None))
 }
 
 pub(crate) fn relay_preset_allowed_for_principal(
@@ -190,7 +202,7 @@ pub(crate) fn relay_preset_allowed_for_principal(
     refs.into_iter().all(|id| allowed_ids.contains(id))
 }
 
-fn relay_preset_allowed_with_storage(
+pub(crate) fn relay_preset_allowed_with_storage(
     preset: &RelayPreset,
     principal: &AuthPrincipal,
     allowed_ids: &HashSet<String>,
@@ -264,6 +276,9 @@ pub async fn save_relay_preset(
     if req.replacements.len() > 200 {
         return Err(AppError::bad_request("文本替换规则单次最多提交 200 条"));
     }
+    if req.publish_bot_targets.len() > 500 {
+        return Err(AppError::bad_request("Bot 协同发布目标列表单次最多提交 500 项"));
+    }
     let mut seen_acc = HashSet::new();
     let all_acc_ids: Vec<String> = req
         .sources
@@ -281,15 +296,16 @@ pub async fn save_relay_preset(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(128).collect());
-    let existing = if let Some(ref eid) = explicit_id {
-        state
-            .storage
-            .list_relay_presets()?
-            .into_iter()
-            .find(|p| p.id == *eid)
-    } else {
-        None
-    };
+    const MAX_RELAY_PRESETS: usize = 500;
+    let all_existing = state.storage.list_relay_presets()?;
+    let existing = explicit_id
+        .as_ref()
+        .and_then(|eid| all_existing.iter().find(|p| p.id == *eid).cloned());
+    if existing.is_none() && all_existing.len() >= MAX_RELAY_PRESETS {
+        return Err(AppError::bad_request(format!(
+            "频道搬运预设数量已达上限（最多 {MAX_RELAY_PRESETS} 条），请先清理闲置预设后再新增"
+        )));
+    }
     let preset_id = explicit_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if let Some(ref prev) = existing {
         if principal.is_account_scoped() {
@@ -311,8 +327,16 @@ pub async fn save_relay_preset(
         .trim_start_matches('#')
         .trim()
         .chars()
+        .filter(|c| !c.is_control())
         .take(40)
-        .collect();
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if !req.standby_tag.trim().is_empty() && standby_tag.is_empty() {
+        return Err(AppError::bad_request(
+            "搬运预设中的热备标签池格式无效（请勿仅包含 # 或控制字符；不启用热备请留空）",
+        ));
+    }
     if !standby_tag.is_empty() && !principal.allows_tag(&standby_tag) {
         return Err(AppError::forbidden(format!(
             "当前账号无权在搬运预设中绑定未授权热备标签池「#{standby_tag}」"
@@ -337,7 +361,8 @@ pub async fn save_relay_preset(
         .filter(|s| {
             !s.account_id.is_empty()
                 && s.group_id != 0
-                && seen_src.insert((s.account_id.clone(), s.group_id))
+                && s.group_id != i64::MIN
+                && seen_src.insert((s.account_id.clone(), s.group_id, s.topic_id))
         })
         .take(20)
         .collect();
@@ -364,6 +389,7 @@ pub async fn save_relay_preset(
         .filter(|t| {
             !t.account_id.is_empty()
                 && t.group_id != 0
+                && t.group_id != i64::MIN
                 && seen_tgt.insert((t.account_id.clone(), t.group_id, t.topic_id))
         })
         .take(50)
@@ -392,8 +418,12 @@ pub async fn save_relay_preset(
             "当前角色受账号分组隔离约束，保存搬运预设至少需绑定 1 个源/目标频道、授权 Bot 或授权热备标签",
         ));
     }
-    if !clean_sources.is_empty() && !publish_bot_targets.is_empty() {
-        let bot_loops = find_bot_relay_self_loop(&clean_sources, &publish_bot_targets);
+    if !publish_bot_id.is_empty() && !clean_sources.is_empty() && !publish_bot_targets.is_empty() {
+        let bot_loops = find_bot_relay_self_loop_with_storage(
+            &state.storage,
+            &clean_sources,
+            &publish_bot_targets,
+        );
         if !bot_loops.is_empty() {
             return Err(AppError::bad_request(format!(
                 "Bot 协同发布目标（{}）与监听源频道重叠，为防止 7×24 死循环自转发已拦截",
@@ -424,9 +454,19 @@ pub async fn save_relay_preset(
     let send_interval = req.send_interval.min(3600);
     let clean_replacements = clean_bounded_replacements(req.replacements, 40);
     validate_relay_replacements(&clean_replacements)?;
+    let clean_name: String = name
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if clean_name.is_empty() {
+        return Err(AppError::bad_request("请填写搬运预设方案名称"));
+    }
     let preset = RelayPreset {
         id: preset_id,
-        name: name.chars().take(80).collect(),
+        name: clean_name,
         sources: clean_sources,
         targets: clean_targets,
         poll_interval_secs: req.poll_interval_secs.clamp(5, 3600),
@@ -625,13 +665,18 @@ pub async fn create_relay_task(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<CreateRelayReq>,
 ) -> AppResult<Json<TaskRecord>> {
+    if req.publish_bot_targets.len() > 500 {
+        return Err(AppError::bad_request("Bot 协同发布目标列表单次最多提交 500 项"));
+    }
     let publish_bot_id = req.publish_bot_id.trim().to_string();
-    let publish_bot_targets = if publish_bot_id.is_empty() {
-        Vec::new()
+    let (publish_bot_targets, publish_bot_buttons) = if publish_bot_id.is_empty() {
+        (Vec::new(), Vec::new())
     } else {
-        normalize_bot_relay_targets(&req.publish_bot_targets)
+        (
+            normalize_bot_relay_targets(&req.publish_bot_targets),
+            validate_inline_buttons(&req.publish_bot_buttons)?,
+        )
     };
-    let publish_bot_buttons = validate_inline_buttons(&req.publish_bot_buttons)?;
     let has_bot_publish = !publish_bot_id.is_empty() && !publish_bot_targets.is_empty();
     if !publish_bot_id.is_empty() {
         let bot = state
@@ -642,6 +687,12 @@ pub async fn create_relay_task(
             return Err(AppError::forbidden(
                 "当前账号受分组标签隔离约束，无权使用该托管 Bot 发布",
             ));
+        }
+        if bot.token.trim().is_empty() || bot.status == "Token异常" {
+            return Err(AppError::bad_request(format!(
+                "所选协同发布 Bot「{}」Token 已失效或未配置，请先在「Bot 矩阵」更换有效 Token 并核验后再启动搬运",
+                bot.display_label()
+            )));
         }
         if publish_bot_targets.is_empty() {
             return Err(AppError::bad_request(
@@ -684,7 +735,7 @@ pub async fn create_relay_task(
             }
             s
         })
-        .filter(|s| !s.account_id.is_empty() && s.group_id != 0)
+        .filter(|s| !s.account_id.is_empty() && s.group_id != 0 && s.group_id != i64::MIN)
         .collect();
     let Some(primary_reader) = normalized_sources.first().map(|s| s.account_id.clone()) else {
         return Err(AppError::bad_request("请至少选择一个监听源频道 / 群组"));
@@ -700,7 +751,7 @@ pub async fn create_relay_task(
     let mut seen_src = HashSet::new();
     let sources: Vec<BroadcastTarget> = normalized_sources
         .into_iter()
-        .filter(|s| seen_src.insert((s.account_id.clone(), s.group_id)))
+        .filter(|s| seen_src.insert((s.account_id.clone(), s.group_id, s.topic_id)))
         .take(20)
         .collect();
     let mut seen_tgt = HashSet::new();
@@ -717,6 +768,7 @@ pub async fn create_relay_task(
         .filter(|t| {
             !t.account_id.is_empty()
                 && t.group_id != 0
+                && t.group_id != i64::MIN
                 && seen_tgt.insert((t.account_id.clone(), t.group_id, t.topic_id))
         })
         .take(50)
@@ -730,7 +782,11 @@ pub async fn create_relay_task(
         ));
     }
     if !publish_bot_targets.is_empty() {
-        let bot_loops = find_bot_relay_self_loop(&sources, &publish_bot_targets);
+        let bot_loops = find_bot_relay_self_loop_with_storage(
+            &state.storage,
+            &sources,
+            &publish_bot_targets,
+        );
         if !bot_loops.is_empty() {
             return Err(AppError::bad_request(format!(
                 "Bot 协同发布目标（{}）与监听源频道重叠，为防止 7×24 死循环自转发已拦截",
@@ -757,14 +813,6 @@ pub async fn create_relay_task(
         )));
     }
 
-    let raw_acc_ids: Vec<String> = sources
-        .iter()
-        .chain(targets.iter())
-        .map(|x| x.account_id.clone())
-        .collect();
-    let all_acc_ids = dedup_growth_account_ids(&raw_acc_ids);
-    principal.ensure_scoped_existing_account_ids_access(&state.storage, &all_acc_ids)?;
-
     let poll_interval_secs = req.poll_interval_secs.clamp(5, 3600);
     let send_interval = req.send_interval.min(3600);
     let send_interval_max = req
@@ -780,8 +828,16 @@ pub async fn create_relay_task(
         .trim_start_matches('#')
         .trim()
         .chars()
+        .filter(|c| !c.is_control())
         .take(40)
-        .collect();
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if !req.standby_tag.trim().is_empty() && standby_tag.is_empty() {
+        return Err(AppError::bad_request(
+            "热备替补标签池格式无效（请勿仅包含 # 或控制字符；不启用热备请留空）",
+        ));
+    }
     if !standby_tag.is_empty() && !principal.allows_tag(&standby_tag) {
         return Err(AppError::forbidden(format!(
             "当前账号无权绑定未授权的热备标签池「#{standby_tag}」"
@@ -827,9 +883,16 @@ pub async fn create_relay_task(
     let name = req
         .name
         .as_deref()
-        .map(str::trim)
+        .map(|s| {
+            s.trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(80)
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
         .filter(|s| !s.is_empty())
-        .map(|s| s.chars().take(80).collect::<String>())
         .unwrap_or_else(|| format!("频道搬运 ({src_cnt}源→{tgt_cnt}目标)"));
     let task = state.tasks.start_task(
         name.clone(),
@@ -1111,8 +1174,16 @@ pub async fn start_invite_task(
         .trim_start_matches('#')
         .trim()
         .chars()
+        .filter(|c| !c.is_control())
         .take(40)
-        .collect();
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if !req.standby_tag.trim().is_empty() && standby_tag.is_empty() {
+        return Err(AppError::bad_request(
+            "热备替补标签池格式无效（请勿仅包含 # 或控制字符；不启用热备请留空）",
+        ));
+    }
     if !standby_tag.is_empty() && !principal.allows_tag(&standby_tag) {
         return Err(AppError::forbidden(format!(
             "当前账号无权绑定未授权的热备标签池「#{standby_tag}」"
@@ -1132,9 +1203,16 @@ pub async fn start_invite_task(
     let name = req
         .name
         .as_deref()
-        .map(str::trim)
+        .map(|s| {
+            s.trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(80)
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
         .filter(|s| !s.is_empty())
-        .map(|s| s.chars().take(80).collect::<String>())
         .unwrap_or_else(|| format!("批量拉人进群 ({total}人)"));
     let task = state.tasks.start_task(
         name.clone(),
@@ -1202,6 +1280,9 @@ pub async fn start_engage_task(
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请至少选择一个参与互动的账号"));
     }
+    if req.post_links.len() > 200 {
+        return Err(AppError::bad_request("单次批量帖子氛围互动提交的链接过多（上限 200 条）"));
+    }
     let mut seen_links = HashSet::new();
     let mut post_links: Vec<String> = Vec::new();
     for raw in &req.post_links {
@@ -1267,7 +1348,15 @@ pub async fn start_engage_task(
     let cleaned_emojis: Vec<String> = req
         .reaction_emojis
         .into_iter()
-        .map(|s| s.trim().chars().take(16).collect::<String>())
+        .map(|s| {
+            s.trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(16)
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
         .filter(|s| !s.is_empty())
         .take(20)
         .collect();
@@ -1312,9 +1401,16 @@ pub async fn start_engage_task(
     let name = req
         .name
         .as_deref()
-        .map(str::trim)
+        .map(|s| {
+            s.trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(80)
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
         .filter(|s| !s.is_empty())
-        .map(|s| s.chars().take(80).collect::<String>())
         .unwrap_or_else(|| {
             if post_count > 1 {
                 format!("批量帖子氛围互动 ({acc_count}号×{post_count}帖)")

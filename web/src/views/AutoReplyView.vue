@@ -42,6 +42,7 @@ import {
   statusBadgeClass,
   type AutoReplyRule,
   type BroadcastTarget,
+  type ForumTopicInfo,
   type InboxAgentInfo,
 } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
@@ -208,6 +209,8 @@ let ruleTestSeq = 0
 
 onBeforeUnmount(() => {
   isUnmounted = true
+  ruleFormGen += 1
+  ruleTestSeq += 1
   document.removeEventListener('mousedown', onDocumentPointerDown)
 })
 const filteredListenAccounts = computed(() =>
@@ -274,16 +277,31 @@ const sortedAutoReplyRules = computed(() => {
   return filtered.sort((a, b) => a.priority - b.priority)
 })
 
-const enabledVisibleRules = computed(() => sortedAutoReplyRules.value.filter((r) => r.enabled))
-const disabledVisibleRules = computed(() => sortedAutoReplyRules.value.filter((r) => !r.enabled))
+const isAccountScoped = computed(
+  () => store.role !== 'admin' && store.allowedTags.length > 0,
+)
+const allowedTagSet = computed(
+  () => new Set(store.allowedTags.map((t) => t.trim().replace(/^#+/, '').toLowerCase()).filter(Boolean)),
+)
+function canManageRule(r: AutoReplyRule): boolean {
+  if (!isAccountScoped.value) return true
+  const tags = (r.account_tags || []).map((t) => t.trim().replace(/^#+/, '').toLowerCase()).filter(Boolean)
+  return tags.length > 0 && tags.every((t) => allowedTagSet.value.has(t))
+}
+
+const manageableVisibleRules = computed(() =>
+  sortedAutoReplyRules.value.filter((r) => canManageRule(r)),
+)
+const enabledVisibleRules = computed(() => manageableVisibleRules.value.filter((r) => r.enabled))
+const disabledVisibleRules = computed(() => manageableVisibleRules.value.filter((r) => !r.enabled))
 const checkedRuleIdSet = computed(() => new Set(checkedRuleIds.value))
 const visibleCheckedRules = computed(() =>
-  sortedAutoReplyRules.value.filter((r) => checkedRuleIdSet.value.has(r.id)),
+  manageableVisibleRules.value.filter((r) => checkedRuleIdSet.value.has(r.id)),
 )
 const allVisibleRulesChecked = computed(
   () =>
-    sortedAutoReplyRules.value.length > 0 &&
-    sortedAutoReplyRules.value.every((r) => checkedRuleIdSet.value.has(r.id)),
+    manageableVisibleRules.value.length > 0 &&
+    manageableVisibleRules.value.every((r) => checkedRuleIdSet.value.has(r.id)),
 )
 const hasRuleFilters = computed(
   () => Boolean(ruleSearchQuery.value.trim() || ruleStatusFilter.value !== 'all'),
@@ -298,7 +316,7 @@ function toggleCheckedRule(id: string) {
 }
 
 function toggleAllVisibleCheckedRules() {
-  const visIds = sortedAutoReplyRules.value.map((r) => r.id)
+  const visIds = manageableVisibleRules.value.map((r) => r.id)
   if (visIds.length === 0) return
   if (allVisibleRulesChecked.value) {
     const visSet = new Set(visIds)
@@ -319,15 +337,18 @@ async function batchToggleCheckedRules(enable: boolean) {
   batchTogglingRules.value = true
   try {
     const res = await api.batchToggleAutoReplyRules(enable, ids)
+    if (isUnmounted) return
     await refreshAutoReplyRules()
-    toast(
-      `已${enable ? '启用' : '停用'} ${res.updated} 条所选自动回复规则`,
-      res.updated > 0 ? 'success' : 'info',
-    )
+    if (!isUnmounted) {
+      toast(
+        `已${enable ? '启用' : '停用'} ${res.updated} 条所选自动回复规则`,
+        res.updated > 0 ? 'success' : 'info',
+      )
+    }
   } catch (e: any) {
-    toast(e.message || '批量切换规则状态失败', 'error')
+    if (!isUnmounted) toast(e?.message || '批量切换规则状态失败', 'error')
   } finally {
-    batchTogglingRules.value = false
+    if (!isUnmounted) batchTogglingRules.value = false
   }
 }
 
@@ -335,26 +356,29 @@ async function batchDeleteCheckedRules() {
   if (isRuleMutationBusy.value) return
   const targets = visibleCheckedRules.value
   if (targets.length === 0) return
-  const ok = await askConfirm({
-    title: `批量删除 ${targets.length} 条自动回复规则`,
-    message: `确定永久删除已勾选的 ${targets.length} 条自动回复规则及其命中统计？运行中的监听任务将自动热更新。`,
-    confirmText: `确认删除 (${targets.length})`,
-    danger: true,
-  })
-  if (!ok || isRuleMutationBusy.value) return
+  const ids = targets.map((r) => r.id)
   batchDeletingRules.value = true
   try {
-    const ids = targets.map((r) => r.id)
+    const ok = await askConfirm({
+      title: `批量删除 ${ids.length} 条自动回复规则`,
+      message: `确定永久删除已勾选的 ${ids.length} 条自动回复规则及其命中统计？运行中的监听任务将自动热更新。`,
+      confirmText: `确认删除 (${ids.length})`,
+      danger: true,
+    })
+    if (!ok || isUnmounted) return
     const res = await api.batchDeleteAutoReplyRules(ids)
-    if (editingId.value && ids.includes(editingId.value)) resetRuleForm()
+    if (isUnmounted) return
+    if (editingId.value && ids.includes(editingId.value)) resetRuleForm(true)
     const delSet = new Set(ids)
     checkedRuleIds.value = checkedRuleIds.value.filter((id) => !delSet.has(id))
     await refreshAutoReplyRules()
-    toast(`已批量删除 ${res.deleted} 条自动回复规则`, res.deleted > 0 ? 'success' : 'info')
+    if (!isUnmounted) {
+      toast(`已批量删除 ${res.deleted} 条自动回复规则`, res.deleted > 0 ? 'success' : 'info')
+    }
   } catch (e: any) {
-    toast(e.message || '批量删除规则失败', 'error')
+    if (!isUnmounted) toast(e?.message || '批量删除规则失败', 'error')
   } finally {
-    batchDeletingRules.value = false
+    if (!isUnmounted) batchDeletingRules.value = false
   }
 }
 
@@ -363,38 +387,36 @@ function resetRuleFilters() {
   ruleStatusFilter.value = 'all'
 }
 
-const isAccountScoped = computed(
-  () => store.role !== 'admin' && store.allowedTags.length > 0,
-)
-
 async function batchToggleVisibleRules(enable: boolean) {
   if (isRuleMutationBusy.value) return
   const targets = enable ? disabledVisibleRules.value : enabledVisibleRules.value
   if (targets.length === 0) return
-  const ok = await askConfirm({
-    title: enable ? `批量启用 ${targets.length} 条自动回复规则` : `批量停用 ${targets.length} 条自动回复规则`,
-    message: enable
-      ? `确定立即启用当前${hasRuleFilters.value ? '筛选范围内的' : '全部已停用的'} ${targets.length} 条规则？运行中的自动回复任务将即时热加载生效。`
-      : `确定立即停用当前${hasRuleFilters.value ? '筛选范围内的' : '全部启用中的'} ${targets.length} 条规则？（适用于活动切换、话术修改或维护止停，可随时一键恢复）`,
-    confirmText: enable ? '确认全部启用' : '确认全部停用',
-    danger: !enable,
-  })
-  if (!ok || isRuleMutationBusy.value) return
+  const targetIds = targets.map((r) => r.id)
+  const scopedFilter = hasRuleFilters.value || isAccountScoped.value
   batchTogglingRules.value = true
   try {
-    const res = await api.batchToggleAutoReplyRules(
-      enable,
-      hasRuleFilters.value || isAccountScoped.value ? targets.map((r) => r.id) : [],
-    )
+    const ok = await askConfirm({
+      title: enable ? `批量启用 ${targetIds.length} 条自动回复规则` : `批量停用 ${targetIds.length} 条自动回复规则`,
+      message: enable
+        ? `确定立即启用当前${hasRuleFilters.value ? '筛选范围内的' : '全部已停用的'} ${targetIds.length} 条规则？运行中的自动回复任务将即时热加载生效。`
+        : `确定立即停用当前${hasRuleFilters.value ? '筛选范围内的' : '全部启用中的'} ${targetIds.length} 条规则？（适用于活动切换、话术修改或维护止停，可随时一键恢复）`,
+      confirmText: enable ? '确认全部启用' : '确认全部停用',
+      danger: !enable,
+    })
+    if (!ok || isUnmounted) return
+    const res = await api.batchToggleAutoReplyRules(enable, scopedFilter ? targetIds : [])
+    if (isUnmounted) return
     await refreshAutoReplyRules()
-    toast(
-      `已${enable ? '启用' : '停用'} ${res.updated} 条自动回复规则`,
-      res.updated > 0 ? 'success' : 'info',
-    )
+    if (!isUnmounted) {
+      toast(
+        `已${enable ? '启用' : '停用'} ${res.updated} 条自动回复规则`,
+        res.updated > 0 ? 'success' : 'info',
+      )
+    }
   } catch (e: any) {
-    toast(e.message || '批量切换规则状态失败', 'error')
+    if (!isUnmounted) toast(e?.message || '批量切换规则状态失败', 'error')
   } finally {
-    batchTogglingRules.value = false
+    if (!isUnmounted) batchTogglingRules.value = false
   }
 }
 
@@ -476,6 +498,7 @@ async function onImportRulesJson(e: Event) {
     let firstErr = ''
     let strippedForeignAssign = 0
     for (const row of items) {
+      if (isUnmounted) break
       const name = String(row?.name ?? '').trim()
       const match_mode: 'contains' | 'regex' | 'any' =
         row?.match_mode === 'regex' || row?.match_mode === 'any' ? row.match_mode : 'contains'
@@ -551,20 +574,22 @@ async function onImportRulesJson(e: Event) {
     if (imported > 0) {
       await refreshAutoReplyRules()
     }
-    const notes: string[] = []
-    if (skipped > 0) notes.push(`跳过无效 ${skipped} 条`)
-    if (failed > 0) notes.push(`失败 ${failed} 条${firstErr ? `：${firstErr}` : ''}`)
-    if (strippedForeignAssign > 0) notes.push(`已剥离 ${strippedForeignAssign} 条跨实例无效坐席指派`)
-    if (truncated > 0) notes.push(`超出单次 50 条上限已截断 ${truncated} 条`)
-    const suffix = notes.length > 0 ? `（${notes.join('；')}）` : ''
-    toast(
-      `已导入 ${imported} 条自动回复规则${suffix}`,
-      imported > 0 ? 'success' : failed > 0 ? 'error' : 'info',
-    )
+    if (!isUnmounted) {
+      const notes: string[] = []
+      if (skipped > 0) notes.push(`跳过无效 ${skipped} 条`)
+      if (failed > 0) notes.push(`失败 ${failed} 条${firstErr ? `：${firstErr}` : ''}`)
+      if (strippedForeignAssign > 0) notes.push(`已剥离 ${strippedForeignAssign} 条跨实例无效坐席指派`)
+      if (truncated > 0) notes.push(`超出单次 50 条上限已截断 ${truncated} 条`)
+      const suffix = notes.length > 0 ? `（${notes.join('；')}）` : ''
+      toast(
+        `已导入 ${imported} 条自动回复规则${suffix}`,
+        imported > 0 ? 'success' : failed > 0 ? 'error' : 'info',
+      )
+    }
   } catch (err: any) {
-    toast(err?.message || '导入自动回复规则 JSON 失败', 'error')
+    if (!isUnmounted) toast(err?.message || '导入自动回复规则 JSON 失败', 'error')
   } finally {
-    importingRules.value = false
+    if (!isUnmounted) importingRules.value = false
     input.value = ''
   }
 }
@@ -572,23 +597,26 @@ async function onImportRulesJson(e: Event) {
 async function resetRuleHitStats(rule?: AutoReplyRule) {
   if (isRuleMutationBusy.value) return
   if (!rule && isAccountScoped.value) return
-  const ok = await askConfirm({
-    title: rule ? `清零规则「${rule.name}」命中统计` : '清零全部规则命中统计',
-    message: rule
-      ? `确定将规则「${rule.name}」的历史命中次数清零？不会影响规则本身。`
-      : '确定清零所有自动回复规则的累计命中统计，重新开始新周期效果对比？',
-    confirmText: '确认清零',
-  })
-  if (!ok || isRuleMutationBusy.value) return
   resettingRuleStats.value = true
   try {
+    const ok = await askConfirm({
+      title: rule ? `清零规则「${rule.name}」命中统计` : '清零全部规则命中统计',
+      message: rule
+        ? `确定将规则「${rule.name}」的历史命中次数清零？不会影响规则本身。`
+        : '确定清零所有自动回复规则的累计命中统计，重新开始新周期效果对比？',
+      confirmText: '确认清零',
+    })
+    if (!ok || isUnmounted) return
     await api.resetAutoReplyRuleStats(rule?.id)
+    if (isUnmounted) return
     await refreshAutoReplyRules()
-    toast(rule ? `已清零规则「${rule.name}」命中统计` : '已清零全部规则命中统计', 'success')
+    if (!isUnmounted) {
+      toast(rule ? `已清零规则「${rule.name}」命中统计` : '已清零全部规则命中统计', 'success')
+    }
   } catch (e: any) {
-    toast(e.message || '清零统计失败', 'error')
+    if (!isUnmounted) toast(e?.message || '清零统计失败', 'error')
   } finally {
-    resettingRuleStats.value = false
+    if (!isUnmounted) resettingRuleStats.value = false
   }
 }
 
@@ -626,7 +654,7 @@ async function runRuleTest() {
     }
   } catch (e: any) {
     if (!isUnmounted && reqSeq === ruleTestSeq) {
-      toast(e.message || '规则命中试测失败', 'error')
+      toast(e?.message || '规则命中试测失败', 'error')
     }
   } finally {
     if (reqSeq === ruleTestSeq) {
@@ -671,16 +699,63 @@ const autoSaveLead = ref(true)
 const autoLeadTag = ref('主动咨询')
 const dutyStart = ref('')
 const dutyEnd = ref('')
+const offHoursReplyText = ref('')
+const offHoursCooldownMins = ref(60)
 const simulateTyping = ref(true)
 const standbyTag = ref('')
 const groupTargets = ref<BroadcastTarget[]>([])
 const showGroupPicker = ref(false)
+const showArTopicEditor = ref(false)
+const arTopicsCache = ref<Record<string, { is_forum: boolean; topics: ForumTopicInfo[] }>>({})
+const loadingArTopicKey = ref('')
 const startingTask = ref(false)
 
-function removeGroupTarget(accountId: string, groupId: number) {
-  groupTargets.value = groupTargets.value.filter(
-    (g) => !(g.account_id === accountId && g.group_id === groupId),
-  )
+function arTopicKey(g: BroadcastTarget): string {
+  return `${g.account_id}:${g.group_id}`
+}
+
+async function fetchArTopicsForGroup(g: BroadcastTarget) {
+  const key = arTopicKey(g)
+  if (loadingArTopicKey.value === key) return
+  loadingArTopicKey.value = key
+  try {
+    const res = await api.listForumTopics(g.account_id, g.group_id, {
+      access_hash: g.access_hash,
+      limit: 100,
+    })
+    if (isUnmounted) return
+    arTopicsCache.value = {
+      ...arTopicsCache.value,
+      [key]: { is_forum: res.is_forum, topics: res.topics || [] },
+    }
+    if (!res.is_forum) {
+      toast(`「${g.group_title}」不是话题超级群（无需指定子话题）`, 'info')
+    } else if (res.topics.length === 0) {
+      toast(`「${g.group_title}」未读取到可用子话题`, 'info')
+    } else {
+      toast(`已读取「${g.group_title}」${res.topics.length} 个子话题`, 'success')
+    }
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '读取群子话题失败', 'error')
+  } finally {
+    if (!isUnmounted && loadingArTopicKey.value === key) loadingArTopicKey.value = ''
+  }
+}
+
+function arTopicOptionsFor(g: BroadcastTarget) {
+  const entry = arTopicsCache.value[arTopicKey(g)]
+  if (!entry || !entry.is_forum) return []
+  return [
+    { value: '', label: '全部话题（整群）' },
+    ...entry.topics.map((tp) => ({
+      value: String(tp.id),
+      label: `${tp.pinned ? '📌 ' : ''}${tp.closed ? '🔒 ' : ''}#${tp.id} ${tp.title}`,
+    })),
+  ]
+}
+
+function removeGroupTargetAt(idx: number) {
+  groupTargets.value.splice(idx, 1)
 }
 
 function onConfirmGroupTargets(targets: BroadcastTarget[]) {
@@ -745,11 +820,14 @@ watch(
       const nextChecked = checkedRuleIds.value.filter((id) => valid.has(id))
       if (nextChecked.length !== checkedRuleIds.value.length) checkedRuleIds.value = nextChecked
     }
-    // 列表启停变更后同步正在编辑规则的启用状态，避免保存表单时误覆盖刚切换的启停态
+    // 列表启停或外部删除变更后同步正在编辑规则的状态，防止保存表单时误覆盖刚切换的启停态或提交已删除的旧 ID
     if (editingId.value) {
       const latest = list.find((r) => r.id === editingId.value)
       if (latest) {
         ruleEnabled.value = latest.enabled
+      } else if (!savingRule.value) {
+        editingId.value = null
+        toast('正在编辑的规则已被移除，当前表单已自动转为新建模式', 'info')
       }
     }
   },
@@ -812,7 +890,7 @@ function resetRuleForm(force = false) {
   ruleAutoLeadStatus.value = ''
   ruleAutoAssignTo.value = ''
   ruleScene.value = 'all'
-  ruleAccountTags.value = []
+  ruleAccountTags.value = isAccountScoped.value ? [...store.allowedTags] : []
   ruleKbCategories.value = []
   ruleEnabled.value = true
   ruleEditorOpen.value = false
@@ -878,6 +956,12 @@ function cloneRule(r: AutoReplyRule) {
   editingId.value = null
   ruleEnabled.value = true
   ruleName.value = `${r.name} (副本)`.slice(0, 80)
+  if (isAccountScoped.value) {
+    const scopedTags = (r.account_tags || []).filter((t) =>
+      allowedTagSet.value.has(t.trim().replace(/^#+/, '').toLowerCase()),
+    )
+    ruleAccountTags.value = scopedTags.length > 0 ? scopedTags : [...store.allowedTags]
+  }
   toast(`已载入规则「${r.name}」的完整副本，微调后点击保存即可新建`, 'info')
   window.scrollTo({ top: 0, behavior: 'smooth' })
 }
@@ -914,7 +998,7 @@ async function onUploadRuleMedia(e: Event) {
     )
   } catch (err: any) {
     if (!isUnmounted && gen === ruleFormGen) {
-      toast(err.message || '附件上传失败', 'error')
+      toast(err?.message || '附件上传失败', 'error')
     }
   } finally {
     uploadingMedia.value = false
@@ -954,7 +1038,7 @@ async function onUploadRuleImage(e: Event) {
     )
   } catch (err: any) {
     if (!isUnmounted && gen === ruleFormGen) {
-      toast(err.message || '图片上传失败', 'error')
+      toast(err?.message || '图片上传失败', 'error')
     }
   } finally {
     uploadingImg.value = false
@@ -1013,6 +1097,10 @@ async function submitRule() {
   if (ruleScene.value === 'group' && ruleMatchMode.value === 'any') {
     return toast('「仅群答疑」场景不支持任意兜底欢迎语模式，请改用包含或正则关键词模式', 'error')
   }
+  const cleanLeadTag = ruleAutoLeadTag.value.trim().replace(/^#+/, '').trim()
+  if (ruleAutoLeadTag.value.trim() && !cleanLeadTag) {
+    return toast('自动线索标签不能仅包含 # 符号', 'error')
+  }
   const effectiveCooldown = Math.floor(parsedCooldown)
   const wasEditing = Boolean(editingId.value)
   savingRule.value = true
@@ -1034,20 +1122,21 @@ async function submitRule() {
       cooldown_minutes: effectiveCooldown,
       ai_enabled: ruleAiEnabled.value,
       ai_prompt: ruleAiPrompt.value.trim(),
-      auto_lead_tag: ruleAutoLeadTag.value.trim(),
+      auto_lead_tag: cleanLeadTag,
       auto_lead_status: ruleAutoLeadStatus.value,
       auto_assign_to: ruleAutoAssignTo.value,
       scene: ruleScene.value,
       account_tags: ruleAccountTags.value,
       kb_categories: ruleKbCategories.value,
     })
+    if (isUnmounted) return
     toast(wasEditing ? '自动回复规则已更新（运行中任务自动热加载）' : '自动回复规则已创建', 'success')
     resetRuleForm(true)
     await refreshAutoReplyRules()
   } catch (e: any) {
-    toast(e.message || '保存规则失败', 'error')
+    if (!isUnmounted) toast(e?.message || '保存规则失败', 'error')
   } finally {
-    savingRule.value = false
+    if (!isUnmounted) savingRule.value = false
   }
 }
 
@@ -1056,27 +1145,29 @@ async function toggleRule(r: AutoReplyRule) {
   togglingRuleId.value = r.id
   try {
     await api.toggleAutoReplyRule(r.id, !r.enabled)
+    if (isUnmounted) return
     await refreshAutoReplyRules()
-    toast(`规则「${r.name}」已${!r.enabled ? '启用' : '停用'}`, 'info')
+    if (!isUnmounted) toast(`规则「${r.name}」已${!r.enabled ? '启用' : '停用'}`, 'info')
   } catch (e: any) {
-    toast(e.message || '切换失败', 'error')
+    if (!isUnmounted) toast(e?.message || '切换失败', 'error')
   } finally {
-    togglingRuleId.value = ''
+    if (!isUnmounted) togglingRuleId.value = ''
   }
 }
 
 async function removeRule(r: AutoReplyRule) {
   if (isRuleMutationBusy.value) return
-  const ok = await askConfirm({
-    title: `删除规则「${r.name}」`,
-    message: '删除后运行中的自动回复任务将不再匹配此规则。确认删除？',
-    confirmText: '确认删除',
-    danger: true,
-  })
-  if (!ok || isRuleMutationBusy.value) return
   deletingRuleId.value = r.id
   try {
+    const ok = await askConfirm({
+      title: `删除规则「${r.name}」`,
+      message: '删除后运行中的自动回复任务将不再匹配此规则。确认删除？',
+      confirmText: '确认删除',
+      danger: true,
+    })
+    if (!ok || isUnmounted) return
     await api.deleteAutoReplyRule(r.id)
+    if (isUnmounted) return
     if (editingId.value === r.id) resetRuleForm(true)
     checkedRuleIds.value = checkedRuleIds.value.filter((id) => id !== r.id)
     if (selectedRuleIds.value.has(r.id)) {
@@ -1085,11 +1176,11 @@ async function removeRule(r: AutoReplyRule) {
       selectedRuleIds.value = next
     }
     await refreshAutoReplyRules()
-    toast('规则已删除', 'success')
+    if (!isUnmounted) toast('规则已删除', 'success')
   } catch (e: any) {
-    toast(e.message || '删除失败', 'error')
+    if (!isUnmounted) toast(e?.message || '删除失败', 'error')
   } finally {
-    deletingRuleId.value = ''
+    if (!isUnmounted) deletingRuleId.value = ''
   }
 }
 
@@ -1156,6 +1247,10 @@ async function startWatcherTask() {
       return toast('当前指定的规则均处于停用状态，请至少启用其中一条或清空指定范围', 'error')
     }
   }
+  const cleanTaskLeadTag = autoLeadTag.value.trim().replace(/^#+/, '').trim()
+  if (autoSaveLead.value && autoLeadTag.value.trim() && !cleanTaskLeadTag) {
+    return toast('自动入库线索标签不能仅包含 # 符号', 'error')
+  }
   startingTask.value = true
   try {
     const task = await api.startAutoReplyTask({
@@ -1167,13 +1262,23 @@ async function startWatcherTask() {
       reply_delay_max: maxDelay,
       skip_bots: skipBots.value,
       auto_save_lead: autoSaveLead.value,
-      lead_tag: autoLeadTag.value.trim(),
+      lead_tag: cleanTaskLeadTag,
       active_start: dutyStart.value.trim() || null,
       active_end: dutyEnd.value.trim() || null,
+      off_hours_reply_text:
+        dutyStart.value.trim() && dutyEnd.value.trim() ? offHoursReplyText.value.trim() : '',
+      off_hours_cooldown_mins: Math.min(
+        1440,
+        Math.max(0, Math.floor(Number(offHoursCooldownMins.value) || 0)),
+      ),
       simulate_typing: simulateTyping.value,
       standby_tag: standbyTag.value,
-      group_targets: groupTargets.value,
+      group_targets: groupTargets.value.map((g) => ({
+        ...g,
+        topic_id: g.topic_id && Number(g.topic_id) > 0 ? Math.floor(Number(g.topic_id)) : null,
+      })),
     })
+    if (isUnmounted) return
     toast(
       groupTargets.value.length > 0
         ? `已启动私聊 + ${groupTargets.value.length} 群自动答疑监听（${ids.length} 个账号）`
@@ -1183,9 +1288,9 @@ async function startWatcherTask() {
     taskName.value = ''
     store.detailTaskId = task.id
   } catch (e: any) {
-    toast(e.message || '启动失败', 'error')
+    if (!isUnmounted) toast(e?.message || '启动失败', 'error')
   } finally {
-    startingTask.value = false
+    if (!isUnmounted) startingTask.value = false
   }
 }
 
@@ -1194,11 +1299,11 @@ async function stopAutoReplyTask(id: string) {
   taskActionBusyId.value = id
   try {
     await api.stopTask(id)
-    toast('已发送停止指令', 'info')
+    if (!isUnmounted) toast('已发送停止指令', 'info')
   } catch (e: any) {
-    toast(e.message || '停止任务失败', 'error')
+    if (!isUnmounted) toast(e?.message || '停止任务失败', 'error')
   } finally {
-    taskActionBusyId.value = ''
+    if (!isUnmounted) taskActionBusyId.value = ''
   }
 }
 
@@ -1207,31 +1312,31 @@ async function resumeAutoReplyTask(id: string) {
   taskActionBusyId.value = id
   try {
     await api.resumeTask(id)
-    toast('已恢复自动回复监听任务', 'success')
+    if (!isUnmounted) toast('已恢复自动回复监听任务', 'success')
   } catch (e: any) {
-    toast(e.message || '恢复任务失败', 'error')
+    if (!isUnmounted) toast(e?.message || '恢复任务失败', 'error')
   } finally {
-    taskActionBusyId.value = ''
+    if (!isUnmounted) taskActionBusyId.value = ''
   }
 }
 
 async function deleteAutoReplyTask(id: string) {
   if (taskActionBusyId.value) return
-  const ok = await askConfirm({
-    title: '删除自动回复任务记录',
-    message: '确定删除此自动回复任务记录？不影响已保存的自动回复规则。',
-    confirmText: '确认删除',
-    danger: true,
-  })
-  if (!ok || taskActionBusyId.value) return
   taskActionBusyId.value = id
   try {
+    const ok = await askConfirm({
+      title: '删除自动回复任务记录',
+      message: '确定删除此自动回复任务记录？不影响已保存的自动回复规则。',
+      confirmText: '确认删除',
+      danger: true,
+    })
+    if (!ok || isUnmounted) return
     await api.deleteTask(id)
-    toast('任务记录已删除', 'success')
+    if (!isUnmounted) toast('任务记录已删除', 'success')
   } catch (e: any) {
-    toast(e.message || '删除任务失败', 'error')
+    if (!isUnmounted) toast(e?.message || '删除任务失败', 'error')
   } finally {
-    taskActionBusyId.value = ''
+    if (!isUnmounted) taskActionBusyId.value = ''
   }
 }
 
@@ -2036,11 +2141,19 @@ function crmStatusLabel(st?: string): string {
                   <input
                     type="checkbox"
                     :checked="checkedRuleIdSet.has(r.id)"
-                    title="勾选规则用于批量启停或删除"
+                    :disabled="!canManageRule(r)"
+                    :title="canManageRule(r) ? '勾选规则用于批量启停或删除' : '全局或跨分组共享规则仅限管理员操作'"
                     @change="toggleCheckedRule(r.id)"
                   />
                   <span class="badge badge-gray mono">P{{ r.priority }}</span>
                   <span class="font-semibold text-[var(--ink)]">{{ r.name }}</span>
+                  <span
+                    v-if="!canManageRule(r)"
+                    class="badge badge-gray"
+                    title="全局规则或跨分组共享规则对当前账号仅只读生效，可点击右侧「复制」派生本组规则"
+                  >
+                    {{ (r.account_tags || []).length === 0 ? '全局只读' : '共享只读' }}
+                  </span>
                   <span class="badge badge-blue">{{ matchModeLabel(r.match_mode) }}</span>
                   <span v-if="r.scene === 'dm'" class="badge badge-gray">仅私聊</span>
                   <span v-else-if="r.scene === 'group'" class="badge badge-amber">仅群答疑</span>
@@ -2097,7 +2210,8 @@ function crmStatusLabel(st?: string): string {
                   <button
                     type="button"
                     class="btn btn-xs"
-                    :disabled="isRuleMutationBusy"
+                    :disabled="isRuleMutationBusy || !canManageRule(r)"
+                    :title="canManageRule(r) ? '切换规则启停状态' : '全局或跨分组共享规则仅限管理员启停'"
                     :class="r.enabled ? '!bg-[#dcf2e7] !text-[#0a6b48] dark:!bg-emerald-500/20 dark:!text-emerald-200' : ''"
                     @click="toggleRule(r)"
                   >
@@ -2107,8 +2221,8 @@ function crmStatusLabel(st?: string): string {
                   <button
                     type="button"
                     class="btn btn-xs"
-                    :disabled="isRuleMutationBusy || uploadingImg || uploadingMedia"
-                    title="编辑规则"
+                    :disabled="isRuleMutationBusy || uploadingImg || uploadingMedia || !canManageRule(r)"
+                    :title="canManageRule(r) ? '编辑规则' : '全局或跨分组共享规则仅限管理员编辑，可点击右侧复制'"
                     @click="loadRuleForEdit(r)"
                   >
                     <Pencil class="h-3 w-3" />
@@ -2263,6 +2377,14 @@ function crmStatusLabel(st?: string): string {
               <button
                 v-if="groupTargets.length > 0"
                 type="button"
+                class="text-[11px] font-medium text-[var(--accent)] hover:underline"
+                @click="showArTopicEditor = !showArTopicEditor"
+              >
+                {{ showArTopicEditor ? '收起子话题' : 'Forum 子话题' }}
+              </button>
+              <button
+                v-if="groupTargets.length > 0"
+                type="button"
                 class="text-[11px] text-[var(--muted)] hover:text-rose-600 dark:hover:text-rose-400"
                 @click="groupTargets = []"
               >
@@ -2280,20 +2402,69 @@ function crmStatusLabel(st?: string): string {
           </div>
           <div v-if="groupTargets.length > 0" class="flex max-h-24 flex-wrap gap-1.5 overflow-y-auto">
             <span
-              v-for="g in groupTargets"
-              :key="`${g.account_id}:${g.group_id}`"
+              v-for="(g, idx) in groupTargets"
+              :key="`${g.account_id}:${g.group_id}:${g.topic_id || 0}:${idx}`"
               class="inline-flex items-center gap-1 rounded-[4px] bg-[var(--surface)] px-2 py-0.5 text-[11px] text-[var(--ink)]"
             >
-              <span class="max-w-[130px] truncate font-medium">{{ g.group_title }}</span>
+              <span class="max-w-[140px] truncate font-medium">
+                {{ g.group_title }}{{ g.topic_id ? ` #${g.topic_id}` : '' }}
+              </span>
               <span class="text-[10px] text-[var(--muted)]">({{ g.account_label }})</span>
               <button
                 type="button"
                 class="ml-0.5 text-[var(--muted)] hover:text-rose-600 dark:hover:text-rose-400"
-                @click="removeGroupTarget(g.account_id, g.group_id)"
+                @click="removeGroupTargetAt(idx)"
               >
                 <X class="h-3 w-3" />
               </button>
             </span>
+          </div>
+          <div
+            v-if="showArTopicEditor && groupTargets.length > 0"
+            class="max-h-44 space-y-1.5 overflow-y-auto border-t border-[var(--line-subtle)] pt-2"
+          >
+            <div
+              v-for="(g, idx) in groupTargets"
+              :key="`art-${g.account_id}-${g.group_id}-${idx}`"
+              class="flex flex-wrap items-center justify-between gap-1.5 rounded bg-[var(--surface)] px-2.5 py-1.5 text-xs"
+            >
+              <span class="min-w-0 flex-1 truncate text-[var(--ink)]">
+                {{ g.group_title || g.group_id }}
+              </span>
+              <div class="flex shrink-0 items-center gap-1.5">
+                <AppSelect
+                  v-if="arTopicsCache[arTopicKey(g)]?.is_forum && arTopicsCache[arTopicKey(g)].topics.length > 0"
+                  :model-value="g.topic_id && Number(g.topic_id) > 0 ? String(Math.floor(Number(g.topic_id))) : ''"
+                  :options="arTopicOptionsFor(g)"
+                  size="xs"
+                  fit
+                  :menu-min-width="180"
+                  @update:model-value="(val) => { g.topic_id = val ? Number(val) : null }"
+                />
+                <span
+                  v-else-if="arTopicsCache[arTopicKey(g)] && !arTopicsCache[arTopicKey(g)].is_forum"
+                  class="text-[10.5px] text-[var(--muted)]"
+                >
+                  普通群
+                </span>
+                <input
+                  v-else
+                  v-model.number="g.topic_id"
+                  type="number"
+                  min="1"
+                  class="input tabular-nums !w-20 !py-0.5 !text-xs"
+                  placeholder="全部话题"
+                />
+                <button
+                  type="button"
+                  class="btn btn-xs !px-2 !py-0.5 !text-[10.5px]"
+                  :disabled="loadingArTopicKey === arTopicKey(g)"
+                  @click="fetchArTopicsForGroup(g)"
+                >
+                  {{ loadingArTopicKey === arTopicKey(g) ? '读取中…' : '读取话题' }}
+                </button>
+              </div>
+            </div>
           </div>
           <p class="text-[11px] leading-relaxed text-[var(--muted)]">
             选填：留空则仅监听私聊。群聊场景自动跳过「兜底欢迎语」规则以防刷屏，仅在群成员触发关键词/正则时引用回复，并共享企业知识库 AI 与单群独立冷却。
@@ -2371,6 +2542,34 @@ function crmStatusLabel(st?: string): string {
             </label>
             <input v-model="dutyEnd" type="time" class="input text-xs" title="例如 08:30" />
           </div>
+        </div>
+
+        <div
+          v-if="dutyStart.trim() && dutyEnd.trim()"
+          class="space-y-2 rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-2.5"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <label class="text-xs font-medium text-[var(--ink-secondary)]">
+              非值守时段离岗自动回复（可选，支持 Spintax 与 <code class="mono">&#123;&#123;name&#125;&#125;</code>）
+            </label>
+            <label class="inline-flex items-center gap-1 text-[11px] text-[var(--muted)]">
+              <span>冷却</span>
+              <input
+                v-model.number="offHoursCooldownMins"
+                type="number"
+                min="0"
+                max="1440"
+                class="input tabular-nums !w-16 !px-1.5 !py-0.5 text-xs"
+              />
+              <span>分</span>
+            </label>
+          </div>
+          <textarea
+            v-model="offHoursReplyText"
+            rows="2"
+            class="textarea !bg-[var(--surface)] text-xs"
+            placeholder="留空则非值守时段静默；填写后在非值守时间自动回复客户（例如：{您好|嗨} {{name}}，当前为非值守时段，上班后第一时间联系您！）"
+          ></textarea>
         </div>
           </div>
         </div>

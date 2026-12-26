@@ -4,7 +4,7 @@
  *
  * 仅对超级管理员展示与挂载，内部自维护子账号与 API Key 的加载、签发、角色/标签隔离与撤销流程。
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Code2, Copy, Download, KeyRound, Plus, Power, RefreshCw, Trash2, UserPlus, Users } from 'lucide-vue-next'
 import { api, roleLabel, type ApiKeyRecord, type PanelUser, type UserRole } from '../../api/client'
 import { downloadAuthenticatedFile } from '../../api/http'
@@ -182,8 +182,10 @@ curl -N "${base}/api/events" \\
   -H "Authorization: Bearer tghub_YOUR_API_KEY"`
 })
 
-const webhookVerifyGuide = `# 支持的全部 6 类出站 JSON 业务事件：
-# inbound_dm | lead_created | lead_status_changed | task_finished | account_error | follow_up_due
+const webhookVerifyGuide = `# 支持的全部 16 类出站 JSON 业务事件：
+# 账号与 CRM：inbound_dm | lead_created | lead_status_changed | task_finished | account_error | follow_up_due
+# Bot 矩阵：bot_message | bot_callback | bot_join_request | bot_inline_query | bot_antispam |
+#           bot_force_sub_verified | bot_captcha_verified | bot_health_alert | bot_payment | bot_business_connection
 
 # Node.js (Express / n8n Code Node) 校验 X-TGHub-Signature-256
 const crypto = require('crypto');
@@ -245,13 +247,50 @@ async function copyDocSnippet(text: string, label: string) {
   }
 }
 
+let apiKeysSeq = 0
+let isUnmounted = false
+
 async function loadApiKeys() {
+  const seq = ++apiKeysSeq
   try {
-    apiKeys.value = await api.listApiKeys()
+    const rows = await api.listApiKeys()
+    if (isUnmounted || seq !== apiKeysSeq) return
+    apiKeys.value = rows
+    const liveIds = new Set(rows.map((k) => k.id))
+    if (editApiKeyScopeId.value && !liveIds.has(editApiKeyScopeId.value)) {
+      editApiKeyScopeId.value = null
+      editApiKeyScopeTagsText.value = ''
+    }
+    if (editApiKeyNameId.value && !liveIds.has(editApiKeyNameId.value)) {
+      editApiKeyNameId.value = null
+      editApiKeyNameValue.value = ''
+    }
+    if (revealedKeyId.value && !liveIds.has(revealedKeyId.value)) {
+      dismissRevealedKey()
+    }
   } catch {
     // ignore
   }
 }
+
+watch(
+  () => store.panelUsers,
+  (list) => {
+    const liveIds = new Set(list.map((u) => u.id))
+    if (editScopeTargetId.value && !liveIds.has(editScopeTargetId.value)) {
+      editScopeTargetId.value = null
+      editScopeTagsText.value = ''
+    }
+    if (editRemarkTargetId.value && !liveIds.has(editRemarkTargetId.value)) {
+      editRemarkTargetId.value = null
+      editRemarkValue.value = ''
+    }
+    if (resetPassTargetId.value && !liveIds.has(resetPassTargetId.value)) {
+      resetPassTargetId.value = null
+      resetPassValue.value = ''
+    }
+  },
+)
 
 defineExpose({ reloadApiKeys: loadApiKeys })
 
@@ -260,6 +299,11 @@ onMounted(() => {
     refreshPanelUsers()
     loadApiKeys()
   }
+})
+
+onBeforeUnmount(() => {
+  isUnmounted = true
+  apiKeysSeq += 1
 })
 
 async function submitCreateUser() {
@@ -273,22 +317,24 @@ async function submitCreateUser() {
     if (!parsed.ok) return toast(parsed.error, 'error')
     allowed_tags = parsed.tags
   }
+  const roleVal = newUserForm.value.role
   creatingUser.value = true
   try {
     await api.createUser({
       username: uname,
       password: newUserForm.value.password.trim(),
-      role: newUserForm.value.role,
+      role: roleVal,
       remark: newUserForm.value.remark.trim(),
       allowed_tags,
     })
-    toast(`已创建子账号 ${uname}（${roleLabel(newUserForm.value.role)}）`, 'success')
+    if (isUnmounted) return
+    toast(`已创建子账号 ${uname}（${roleLabel(roleVal)}）`, 'success')
     newUserForm.value = { username: '', password: '', role: 'operator', remark: '', allowedTagsText: '' }
     await refreshPanelUsers()
   } catch (e: any) {
-    toast(e.message || '创建子账号失败', 'error')
+    if (!isUnmounted) toast(e?.message || '创建子账号失败', 'error')
   } finally {
-    creatingUser.value = false
+    if (!isUnmounted) creatingUser.value = false
   }
 }
 
@@ -303,19 +349,22 @@ async function submitEditSubUserScope(u: PanelUser) {
   updatingUserId.value = u.id
   try {
     await api.updateUser(u.id, { allowed_tags })
+    if (isUnmounted) return
     toast(
       allowed_tags.length > 0
         ? `已将 ${u.username} 权限隔离至标签 [${allowed_tags.join(' / ')}]（超出范围的进行中会话将自动释放回未认领池）`
         : `已解除 ${u.username} 的账号分组限制（可访问全部账号）`,
       'success',
     )
-    editScopeTargetId.value = null
-    editScopeTagsText.value = ''
+    if (editScopeTargetId.value === u.id) {
+      editScopeTargetId.value = null
+      editScopeTagsText.value = ''
+    }
     await refreshPanelUsers()
   } catch (e: any) {
-    toast(e.message || '更新账号范围失败', 'error')
+    if (!isUnmounted) toast(e?.message || '更新账号范围失败', 'error')
   } finally {
-    updatingUserId.value = null
+    if (!isUnmounted) updatingUserId.value = null
   }
 }
 
@@ -329,12 +378,13 @@ async function toggleSubUserEnabled(u: PanelUser) {
   updatingUserId.value = u.id
   try {
     await api.updateUser(u.id, { enabled: !u.enabled })
+    if (isUnmounted) return
     toast(`${u.username} 已${!u.enabled ? '启用' : '禁用并强制下线'}`, 'success')
     await refreshPanelUsers()
   } catch (e: any) {
-    toast(e.message || '更新失败', 'error')
+    if (!isUnmounted) toast(e?.message || '更新失败', 'error')
   } finally {
-    updatingUserId.value = null
+    if (!isUnmounted) updatingUserId.value = null
   }
 }
 
@@ -343,6 +393,7 @@ async function changeSubUserRole(u: PanelUser, role: UserRole) {
   updatingUserId.value = u.id
   try {
     await api.updateUser(u.id, { role })
+    if (isUnmounted) return
     if (role === 'admin' && editScopeTargetId.value === u.id) {
       editScopeTargetId.value = null
       editScopeTagsText.value = ''
@@ -350,9 +401,9 @@ async function changeSubUserRole(u: PanelUser, role: UserRole) {
     toast(`${u.username} 角色已更新为 ${roleLabel(role)}`, 'success')
     await refreshPanelUsers()
   } catch (e: any) {
-    toast(e.message || '更新角色失败', 'error')
+    if (!isUnmounted) toast(e?.message || '更新角色失败', 'error')
   } finally {
-    updatingUserId.value = null
+    if (!isUnmounted) updatingUserId.value = null
   }
 }
 
@@ -364,13 +415,16 @@ async function submitResetSubUserPassword(u: PanelUser) {
   updatingUserId.value = u.id
   try {
     await api.updateUser(u.id, { password: resetPassValue.value.trim() })
+    if (isUnmounted) return
     toast(`已重置 ${u.username} 密码并作废其旧会话`, 'success')
-    resetPassTargetId.value = null
-    resetPassValue.value = ''
+    if (resetPassTargetId.value === u.id) {
+      resetPassTargetId.value = null
+      resetPassValue.value = ''
+    }
   } catch (e: any) {
-    toast(e.message || '重置密码失败', 'error')
+    if (!isUnmounted) toast(e?.message || '重置密码失败', 'error')
   } finally {
-    updatingUserId.value = null
+    if (!isUnmounted) updatingUserId.value = null
   }
 }
 
@@ -380,30 +434,34 @@ async function submitEditSubUserRemark(u: PanelUser) {
   try {
     const trimmed = editRemarkValue.value.trim()
     await api.updateUser(u.id, { remark: trimmed })
+    if (isUnmounted) return
     toast(trimmed ? `已更新 ${u.username} 备注为「${trimmed}」` : `已清空 ${u.username} 备注`, 'success')
-    editRemarkTargetId.value = null
-    editRemarkValue.value = ''
+    if (editRemarkTargetId.value === u.id) {
+      editRemarkTargetId.value = null
+      editRemarkValue.value = ''
+    }
     await refreshPanelUsers()
   } catch (e: any) {
-    toast(e.message || '更新备注失败', 'error')
+    if (!isUnmounted) toast(e?.message || '更新备注失败', 'error')
   } finally {
-    updatingUserId.value = null
+    if (!isUnmounted) updatingUserId.value = null
   }
 }
 
 async function removeSubUser(u: PanelUser) {
   if (updatingUserId.value) return
   if (isSelfUser(u)) return toast('不可删除当前登录账号', 'error')
-  const ok = await askConfirm({
-    title: `删除子账号「${u.username}」`,
-    message: '删除后该成员将立即无法登录控制台，其名下未结单的收件箱会话将自动释放回未认领池，此操作不可撤销。确认删除？',
-    confirmText: '确认删除',
-    danger: true,
-  })
-  if (!ok) return
   updatingUserId.value = u.id
   try {
+    const ok = await askConfirm({
+      title: `删除子账号「${u.username}」`,
+      message: '删除后该成员将立即无法登录控制台，其名下未结单的收件箱会话将自动释放回未认领池，此操作不可撤销。确认删除？',
+      confirmText: '确认删除',
+      danger: true,
+    })
+    if (!ok || isUnmounted) return
     const res = await api.deleteUser(u.id)
+    if (isUnmounted) return
     if (editScopeTargetId.value === u.id) {
       editScopeTargetId.value = null
       editScopeTagsText.value = ''
@@ -417,17 +475,27 @@ async function removeSubUser(u: PanelUser) {
       resetPassValue.value = ''
     }
     const released = res?.released_dialogs || 0
+    const reassigned = res?.reassigned_rules || 0
+    const notes: string[] = []
+    if (released > 0) notes.push(`自动释放 ${released} 条进行中会话回未认领池`)
+    if (reassigned > 0) notes.push(`已将 ${reassigned} 条专属派单自动回复规则切换为均衡轮询`)
     toast(
-      released > 0
-        ? `已删除子账号 ${u.username}（自动释放 ${released} 条进行中会话回未认领池）`
-        : `已删除子账号 ${u.username}`,
+      notes.length > 0 ? `已删除子账号 ${u.username}（${notes.join('，')}）` : `已删除子账号 ${u.username}`,
       'success',
     )
+    if (reassigned > 0) {
+      api
+        .listAutoReplyRules()
+        .then((rules) => {
+          store.autoReplyRules = rules
+        })
+        .catch(() => {})
+    }
     await refreshPanelUsers()
   } catch (e: any) {
-    toast(e.message || '删除失败', 'error')
+    if (!isUnmounted) toast(e?.message || '删除失败', 'error')
   } finally {
-    updatingUserId.value = null
+    if (!isUnmounted) updatingUserId.value = null
   }
 }
 
@@ -447,6 +515,7 @@ async function submitCreateApiKey() {
       role: newKeyRole.value,
       allowed_tags,
     })
+    if (isUnmounted) return
     revealedPlaintextKey.value = res.plaintext_key
     revealedKeyId.value = res.record.id
     revealedKeyName.value = res.record.name
@@ -456,9 +525,9 @@ async function submitCreateApiKey() {
     await loadApiKeys()
     toast(`API Key「${res.record.name}」已生成，请立即复制妥善保存（明文仅展示一次）`, 'success')
   } catch (e: any) {
-    toast(e.message || '创建 API Key 失败', 'error')
+    if (!isUnmounted) toast(e?.message || '创建 API Key 失败', 'error')
   } finally {
-    creatingApiKey.value = false
+    if (!isUnmounted) creatingApiKey.value = false
   }
 }
 
@@ -477,6 +546,7 @@ async function changeApiKeyRole(k: ApiKeyRecord, role: UserRole) {
   busyApiKeyId.value = k.id
   try {
     await api.updateApiKey(k.id, { role })
+    if (isUnmounted) return
     if (role === 'admin' && editApiKeyScopeId.value === k.id) {
       editApiKeyScopeId.value = null
       editApiKeyScopeTagsText.value = ''
@@ -484,9 +554,9 @@ async function changeApiKeyRole(k: ApiKeyRecord, role: UserRole) {
     await loadApiKeys()
     toast(`API Key「${k.name}」角色已平滑切换为 ${roleLabel(role)}（原密钥继续有效）`, 'success')
   } catch (e: any) {
-    toast(e.message || '更新 API Key 角色失败', 'error')
+    if (!isUnmounted) toast(e?.message || '更新 API Key 角色失败', 'error')
   } finally {
-    busyApiKeyId.value = null
+    if (!isUnmounted) busyApiKeyId.value = null
   }
 }
 
@@ -501,19 +571,22 @@ async function submitEditApiKeyScope(k: ApiKeyRecord) {
   busyApiKeyId.value = k.id
   try {
     await api.updateApiKey(k.id, { allowed_tags })
+    if (isUnmounted) return
     toast(
       allowed_tags.length > 0
         ? `已将 API Key「${k.name}」隔离至标签 [${allowed_tags.join(' / ')}]（原密钥零中断生效）`
         : `已解除 API Key「${k.name}」的账号分组限制（可访问全部账号）`,
       'success',
     )
-    editApiKeyScopeId.value = null
-    editApiKeyScopeTagsText.value = ''
+    if (editApiKeyScopeId.value === k.id) {
+      editApiKeyScopeId.value = null
+      editApiKeyScopeTagsText.value = ''
+    }
     await loadApiKeys()
   } catch (e: any) {
-    toast(e.message || '更新 API Key 标签范围失败', 'error')
+    if (!isUnmounted) toast(e?.message || '更新 API Key 标签范围失败', 'error')
   } finally {
-    busyApiKeyId.value = null
+    if (!isUnmounted) busyApiKeyId.value = null
   }
 }
 
@@ -524,15 +597,18 @@ async function submitRenameApiKey(k: ApiKeyRecord) {
   busyApiKeyId.value = k.id
   try {
     await api.updateApiKey(k.id, { name: trimmed })
+    if (isUnmounted) return
     if (revealedKeyId.value === k.id) revealedKeyName.value = trimmed
     toast(`已将 API Key 改名为「${trimmed}」`, 'success')
-    editApiKeyNameId.value = null
-    editApiKeyNameValue.value = ''
+    if (editApiKeyNameId.value === k.id) {
+      editApiKeyNameId.value = null
+      editApiKeyNameValue.value = ''
+    }
     await loadApiKeys()
   } catch (e: any) {
-    toast(e.message || '修改 API Key 名称失败', 'error')
+    if (!isUnmounted) toast(e?.message || '修改 API Key 名称失败', 'error')
   } finally {
-    busyApiKeyId.value = null
+    if (!isUnmounted) busyApiKeyId.value = null
   }
 }
 
@@ -544,17 +620,18 @@ function dismissRevealedKey() {
 
 async function rotateApiKeySecret(k: ApiKeyRecord) {
   if (busyApiKeyId.value) return
-  const ok = await askConfirm({
-    title: `轮换 API Key「${k.name}」密钥`,
-    message:
-      '轮换后将保留原名称、角色与标签范围，但旧密钥明文会立即失效，正在调用的 n8n / 脚本需同步替换为新密钥。确认立即轮换？',
-    confirmText: '确认轮换',
-    danger: true,
-  })
-  if (!ok) return
   busyApiKeyId.value = k.id
   try {
+    const ok = await askConfirm({
+      title: `轮换 API Key「${k.name}」密钥`,
+      message:
+        '轮换后将保留原名称、角色与标签范围，但旧密钥明文会立即失效，正在调用的 n8n / 脚本需同步替换为新密钥。确认立即轮换？',
+      confirmText: '确认轮换',
+      danger: true,
+    })
+    if (!ok || isUnmounted) return
     const res = await api.rotateApiKey(k.id)
+    if (isUnmounted) return
     revealedPlaintextKey.value = res.plaintext_key
     revealedKeyId.value = res.record.id
     revealedKeyName.value = res.record.name
@@ -562,9 +639,9 @@ async function rotateApiKeySecret(k: ApiKeyRecord) {
     await loadApiKeys()
     toast(`API Key「${res.record.name}」已轮换，请立即复制新密钥（旧密钥已作废）`, 'success')
   } catch (e: any) {
-    toast(e.message || '轮换 API Key 失败', 'error')
+    if (!isUnmounted) toast(e?.message || '轮换 API Key 失败', 'error')
   } finally {
-    busyApiKeyId.value = null
+    if (!isUnmounted) busyApiKeyId.value = null
   }
 }
 
@@ -573,40 +650,46 @@ async function toggleApiKeyStatus(k: ApiKeyRecord) {
   busyApiKeyId.value = k.id
   try {
     await api.toggleApiKey(k.id, !k.enabled)
+    if (isUnmounted) return
     await loadApiKeys()
     toast(`API Key「${k.name}」已${!k.enabled ? '启用' : '停用'}`, 'info')
   } catch (e: any) {
-    toast(e.message || '操作失败', 'error')
+    if (!isUnmounted) toast(e?.message || '操作失败', 'error')
   } finally {
-    busyApiKeyId.value = null
+    if (!isUnmounted) busyApiKeyId.value = null
   }
 }
 
 async function removeApiKey(k: ApiKeyRecord) {
   if (busyApiKeyId.value) return
-  const ok = await askConfirm({
-    title: `撤销并删除 API Key「${k.name}」`,
-    message: '删除后使用该 Key 调用 API 的外部脚本或系统（如 n8n / Zapier / CRM）将立即鉴权失败。确认删除？',
-    confirmText: '确认撤销',
-    danger: true,
-  })
-  if (!ok) return
   busyApiKeyId.value = k.id
   try {
+    const ok = await askConfirm({
+      title: `撤销并删除 API Key「${k.name}」`,
+      message: '删除后使用该 Key 调用 API 的外部脚本或系统（如 n8n / Zapier / CRM）将立即鉴权失败。确认删除？',
+      confirmText: '确认撤销',
+      danger: true,
+    })
+    if (!ok || isUnmounted) return
     await api.deleteApiKey(k.id)
+    if (isUnmounted) return
     if (revealedKeyId.value === k.id) {
-      revealedPlaintextKey.value = ''
-      revealedKeyId.value = ''
-      revealedKeyName.value = ''
+      dismissRevealedKey()
     }
-    if (editApiKeyScopeId.value === k.id) editApiKeyScopeId.value = null
-    if (editApiKeyNameId.value === k.id) editApiKeyNameId.value = null
+    if (editApiKeyScopeId.value === k.id) {
+      editApiKeyScopeId.value = null
+      editApiKeyScopeTagsText.value = ''
+    }
+    if (editApiKeyNameId.value === k.id) {
+      editApiKeyNameId.value = null
+      editApiKeyNameValue.value = ''
+    }
     await loadApiKeys()
     toast('API Key 已撤销删除', 'success')
   } catch (e: any) {
-    toast(e.message || '删除失败', 'error')
+    if (!isUnmounted) toast(e?.message || '删除失败', 'error')
   } finally {
-    busyApiKeyId.value = null
+    if (!isUnmounted) busyApiKeyId.value = null
   }
 }
 </script>
@@ -879,24 +962,24 @@ async function removeApiKey(k: ApiKeyRecord) {
               保存备注
             </button>
           </div>
-          <div v-if="resetPassTargetId === u.id" class="mt-2 flex items-center gap-1.5">
+          <form v-if="resetPassTargetId === u.id" class="mt-2 flex items-center gap-1.5" @submit.prevent="submitResetSubUserPassword(u)">
             <input
               v-model="resetPassValue"
               type="password"
+              autocomplete="new-password"
               class="input !h-7 !bg-[var(--surface)] text-xs"
               placeholder="输入新密码（至少 6 位）"
               @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); submitResetSubUserPassword(u) } }"
               @keydown.escape.stop="(e) => { if (!e.isComposing && updatingUserId !== u.id) { resetPassTargetId = null; resetPassValue = '' } }"
             />
             <button
-              type="button"
+              type="submit"
               class="btn btn-primary btn-xs shrink-0"
               :disabled="updatingUserId === u.id"
-              @click="submitResetSubUserPassword(u)"
             >
               保存
             </button>
-          </div>
+          </form>
         </div>
       </div>
     </div>

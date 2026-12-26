@@ -2,7 +2,7 @@
 /**
  * 通用话术模板与 Spintax 随机预览工具栏：支持一键插入模板、保存新模板及实时生成随机展开示例。
  */
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { BookmarkPlus, BookOpen, Copy, Download, Languages, Pencil, Search, Shuffle, Sparkles, Trash2, Upload, X } from 'lucide-vue-next'
 import { api, type MessageTemplate } from '../api/client'
 import { useEscapeKey } from '../composables/useEscapeKey'
@@ -22,9 +22,10 @@ const emit = defineEmits<{
 const showSaveModal = ref(false)
 const showManageModal = ref(false)
 useEscapeKey(
-  () => showSaveModal.value || showManageModal.value,
+  () => showSaveModal.value || showManageModal.value || translateMenuOpen.value,
   () => {
-    if (showSaveModal.value && !saving.value) showSaveModal.value = false
+    if (translateMenuOpen.value) translateMenuOpen.value = false
+    else if (showSaveModal.value && !saving.value) showSaveModal.value = false
     else if (
       showManageModal.value &&
       !importingTemplates.value &&
@@ -63,11 +64,20 @@ function canModifyTemplate(t: MessageTemplate): boolean {
 const previewing = ref(false)
 const previews = ref<string[]>([])
 let previewSeq = 0
+let translateSeq = 0
+let isUnmounted = false
+
+onBeforeUnmount(() => {
+  isUnmounted = true
+  previewSeq += 1
+  translateSeq += 1
+})
 
 watch(
   () => props.modelValue,
   () => {
     previewSeq += 1
+    translateSeq += 1
     previews.value = []
   },
 )
@@ -121,25 +131,26 @@ async function batchDeleteSelectedTemplates() {
   if (isManageMutationBusy.value) return
   const targets = visibleSelectedTemplates.value
   if (targets.length === 0) return
-  const ok = await askConfirm({
-    title: `批量删除 ${targets.length} 套话术模板`,
-    message: `确定永久删除已勾选的 ${targets.length} 套话术模板？删除后无法恢复。`,
-    confirmText: `确认删除 (${targets.length})`,
-    danger: true,
-  })
-  if (!ok) return
   batchDeletingTemplates.value = true
   try {
+    const ok = await askConfirm({
+      title: `批量删除 ${targets.length} 套话术模板`,
+      message: `确定永久删除已勾选的 ${targets.length} 套话术模板？删除后无法恢复。`,
+      confirmText: `确认删除 (${targets.length})`,
+      danger: true,
+    })
+    if (!ok || isUnmounted) return
     const ids = targets.map((t) => t.id)
     const res = await api.batchDeleteTemplates(ids)
+    if (isUnmounted) return
     const delSet = new Set(ids)
     selectedTemplateIds.value = selectedTemplateIds.value.filter((id) => !delSet.has(id))
     await refreshTemplates()
-    toast(`已批量删除 ${res.deleted} 套话术模板`, res.deleted > 0 ? 'success' : 'info')
+    if (!isUnmounted) toast(`已批量删除 ${res.deleted} 套话术模板`, res.deleted > 0 ? 'success' : 'info')
   } catch (e: any) {
-    toast(e.message || '批量删除话术模板失败', 'error')
+    if (!isUnmounted) toast(e?.message || '批量删除话术模板失败', 'error')
   } finally {
-    batchDeletingTemplates.value = false
+    if (!isUnmounted) batchDeletingTemplates.value = false
   }
 }
 
@@ -219,12 +230,13 @@ async function submitSave() {
       content: tplContent.value,
     })
     await refreshTemplates()
+    if (isUnmounted) return
     showSaveModal.value = false
     toast(editingTemplateId.value ? '话术模板已更新' : '话术模板已保存', 'success')
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '保存话术模板失败', 'error')
   } finally {
-    saving.value = false
+    if (!isUnmounted) saving.value = false
   }
 }
 
@@ -289,6 +301,7 @@ async function onImportTemplatesJson(e: Event) {
       imported++
     }
     await refreshTemplates()
+    if (isUnmounted) return
     const suffixParts: string[] = []
     if (skipped > 0) suffixParts.push(`跳过无效 ${skipped} 条`)
     if (truncatedCount > 0) suffixParts.push(`单次最多导入 50 条，已忽略超出部分 ${truncatedCount} 条`)
@@ -298,32 +311,33 @@ async function onImportTemplatesJson(e: Event) {
     )
   } catch (err: any) {
     if (imported > 0) await refreshTemplates().catch(() => {})
-    toast(err?.message || '导入模板 JSON 失败', 'error')
+    if (!isUnmounted) toast(err?.message || '导入模板 JSON 失败', 'error')
   } finally {
-    importingTemplates.value = false
+    if (!isUnmounted) importingTemplates.value = false
     input.value = ''
   }
 }
 
 async function removeTemplate(tpl: MessageTemplate) {
   if (isManageMutationBusy.value) return
-  const ok = await askConfirm({
-    title: '删除话术模板',
-    message: `确定删除模板「${tpl.name}」？删除后无法恢复。`,
-    confirmText: '确认删除',
-    danger: true,
-  })
-  if (!ok) return
   deletingTemplateId.value = tpl.id
   try {
+    const ok = await askConfirm({
+      title: '删除话术模板',
+      message: `确定删除模板「${tpl.name}」？删除后无法恢复。`,
+      confirmText: '确认删除',
+      danger: true,
+    })
+    if (!ok || isUnmounted) return
     await api.deleteTemplate(tpl.id)
+    if (isUnmounted) return
     selectedTemplateIds.value = selectedTemplateIds.value.filter((id) => id !== tpl.id)
     await refreshTemplates()
-    toast('模板已删除', 'success')
+    if (!isUnmounted) toast('模板已删除', 'success')
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '删除模板失败', 'error')
   } finally {
-    deletingTemplateId.value = null
+    if (!isUnmounted) deletingTemplateId.value = null
   }
 }
 
@@ -334,15 +348,15 @@ async function runPreview() {
   previewing.value = true
   try {
     const res = await api.previewSpintax(text, 3)
-    if (seq === previewSeq) {
+    if (!isUnmounted && seq === previewSeq) {
       previews.value = res.samples
     }
   } catch (e: any) {
-    if (seq === previewSeq) {
-      toast(e.message, 'error')
+    if (!isUnmounted && seq === previewSeq) {
+      toast(e?.message || '预览随机效果失败', 'error')
     }
   } finally {
-    if (seq === previewSeq) {
+    if (!isUnmounted && seq === previewSeq) {
       previewing.value = false
     }
   }
@@ -426,17 +440,21 @@ async function translateCampaignCopy(targetLang: string, label: string) {
   if (translating.value) return
   const src = (props.modelValue || '').trim()
   if (!src) return toast('请先输入需要翻译的文案内容', 'info')
+  const seq = ++translateSeq
   translating.value = true
   try {
     const res = await api.translateInboxText(src, targetLang)
+    if (isUnmounted || seq !== translateSeq) return
     if (res.translated?.trim()) {
       emit('update:modelValue', res.translated.trim())
       toast(`已将当前文案翻译为 ${label}`, 'success')
     }
   } catch (e: any) {
-    toast(e?.message || '翻译文案失败', 'error')
+    if (!isUnmounted && seq === translateSeq) {
+      toast(e?.message || '翻译文案失败', 'error')
+    }
   } finally {
-    translating.value = false
+    if (!isUnmounted) translating.value = false
   }
 }
 

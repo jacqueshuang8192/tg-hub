@@ -49,8 +49,16 @@ pub async fn save_template(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<SaveTemplateReq>,
 ) -> AppResult<Json<MessageTemplate>> {
-    let name = req.name.trim();
-    if name.is_empty() {
+    let clean_name: String = req
+        .name
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if clean_name.is_empty() {
         return Err(AppError::bad_request("请填写模板名称"));
     }
     if req.content.trim().is_empty() {
@@ -77,16 +85,17 @@ pub async fn save_template(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(128).collect());
-    // 编辑已有模板时严禁吞掉存储错误（防 fail-open 绕过原分类 RBAC 校验），新增 UUID 免查全表
-    let existing = if let Some(ref eid) = explicit_id {
-        state
-            .storage
-            .list_templates()?
-            .into_iter()
-            .find(|t| t.id == *eid)
-    } else {
-        None
-    };
+    // 编辑已有模板时严禁吞掉存储错误（防 fail-open 绕过原分类 RBAC 校验），新增时校验总条数上限防膨胀
+    const MAX_TEMPLATES: usize = 1_000;
+    let all_templates = state.storage.list_templates()?;
+    let existing = explicit_id
+        .as_ref()
+        .and_then(|eid| all_templates.iter().find(|t| t.id == *eid).cloned());
+    if existing.is_none() && all_templates.len() >= MAX_TEMPLATES {
+        return Err(AppError::bad_request(format!(
+            "话术模板数量已达上限（最多 {MAX_TEMPLATES} 条），请先清理闲置模板后再新增"
+        )));
+    }
     let tpl_id = explicit_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if let Some(ref prev) = existing {
         validate_template_access_for_role(&principal.role, &prev.category)?;
@@ -96,7 +105,7 @@ pub async fn save_template(
         .unwrap_or_else(|| now.clone());
     let tpl = MessageTemplate {
         id: tpl_id,
-        name: name.chars().take(80).collect(),
+        name: clean_name,
         category,
         content: req.content,
         created_at,
@@ -351,7 +360,7 @@ pub(crate) fn schedule_allowed_for_principal(
             };
             (ids, tags)
         }
-        "bot_broadcast" => {
+        "bot_broadcast" | "bot_sync" => {
             let Some(bot_ids) = strict_payload_string_array(payload.get("bot_ids"), false) else {
                 return false;
             };
@@ -408,7 +417,9 @@ pub(crate) fn schedule_allowed_for_principal(
     ids_ok && tags_ok && standby_ok && graduate_ok
 }
 
-/// 带持久化存储上下文的完整定时计划权限校验：额外支持 `bot_broadcast` 显式 `bot_ids` 的标签隔离归属校验。
+/// 带持久化存储上下文的完整定时计划权限校验：
+/// - 额外支持 `bot_broadcast` / `bot_sync` 显式 `bot_ids` 的标签隔离归属校验；
+/// - 额外支持 `warmup` 计划在启用自动毕业（`graduate_after_runs > 0`）时，阻止标签隔离角色通过 `graduate_remove_tag` 剥离其他租户的 RBAC 分组标签。
 pub(crate) fn schedule_allowed_for_principal_with_storage(
     storage: &crate::storage::Storage,
     job_type: &str,
@@ -420,7 +431,34 @@ pub(crate) fn schedule_allowed_for_principal_with_storage(
         return true;
     }
     if !matches!(job_type, "bot_broadcast" | "bot_sync") {
-        return schedule_allowed_for_principal(job_type, payload, principal, allowed_account_ids);
+        if !schedule_allowed_for_principal(job_type, payload, principal, allowed_account_ids) {
+            return false;
+        }
+        if job_type == "warmup"
+            && payload
+                .get("graduate_after_runs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+                > 0
+        {
+            let rm_tag = payload
+                .get("graduate_remove_tag")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().trim_start_matches('#').trim())
+                .unwrap_or("");
+            if !rm_tag.is_empty()
+                && crate::api::accounts::ensure_no_cross_tenant_tag_tampering(
+                    storage,
+                    principal,
+                    &[rm_tag.to_string()],
+                    &[],
+                )
+                .is_err()
+            {
+                return false;
+            }
+        }
+        return true;
     }
     let Some(bot_ids) = strict_payload_string_array(payload.get("bot_ids"), false) else {
         return false;
@@ -476,8 +514,16 @@ pub async fn save_preset(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<SavePresetReq>,
 ) -> AppResult<Json<TargetPreset>> {
-    let name = req.name.trim();
-    if name.is_empty() {
+    let clean_name: String = req
+        .name
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if clean_name.is_empty() {
         return Err(AppError::bad_request("请填写目标组方案名称"));
     }
     if req.targets.len() > 10_000 {
@@ -497,6 +543,7 @@ pub async fn save_preset(
         .filter(|t| {
             !t.account_id.is_empty()
                 && t.group_id != 0
+                && t.group_id != i64::MIN
                 && seen_targets.insert((t.account_id.clone(), t.group_id, t.topic_id))
         })
         .collect();
@@ -523,16 +570,17 @@ pub async fn save_preset(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(128).collect());
-    // 编辑已有目标预设时严格校验原预设是否越权（严禁 .ok() fail-open），并保留原创建时间
-    let existing = if let Some(ref eid) = explicit_id {
-        state
-            .storage
-            .list_target_presets()?
-            .into_iter()
-            .find(|p| p.id == *eid)
-    } else {
-        None
-    };
+    // 编辑已有目标预设时严格校验原预设是否越权（严禁 .ok() fail-open），并保留原创建时间；新增时校验总条数上限
+    const MAX_TARGET_PRESETS: usize = 500;
+    let all_presets = state.storage.list_target_presets()?;
+    let existing = explicit_id
+        .as_ref()
+        .and_then(|eid| all_presets.iter().find(|p| p.id == *eid).cloned());
+    if existing.is_none() && all_presets.len() >= MAX_TARGET_PRESETS {
+        return Err(AppError::bad_request(format!(
+            "目标组预设数量已达上限（最多 {MAX_TARGET_PRESETS} 条），请先清理闲置预设后再新增"
+        )));
+    }
     let preset_id = explicit_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if let Some(ref prev) = existing {
         if principal.is_account_scoped() {
@@ -547,7 +595,7 @@ pub async fn save_preset(
         .unwrap_or_else(|| now.clone());
     let preset = TargetPreset {
         id: preset_id,
-        name: name.chars().take(80).collect(),
+        name: clean_name,
         targets,
         created_at,
         updated_at: now,
@@ -690,8 +738,11 @@ pub async fn clean_dead_groups_from_presets(
     if req.group_ids.len().saturating_add(req.group_titles.len()) > 2_000 {
         return Err(AppError::bad_request("单次最多清理 2000 个死群条件"));
     }
-    let group_id_set: std::collections::HashSet<i64> =
-        req.group_ids.into_iter().filter(|id| *id != 0).collect();
+    let group_id_set: std::collections::HashSet<i64> = req
+        .group_ids
+        .into_iter()
+        .filter(|id| *id != 0 && *id != i64::MIN)
+        .collect();
     let title_set: std::collections::HashSet<String> = req
         .group_titles
         .into_iter()
@@ -799,7 +850,7 @@ pub async fn leave_dead_groups(
         .group_ids
         .iter()
         .copied()
-        .filter(|id| *id != 0)
+        .filter(|id| *id != 0 && *id != i64::MIN)
         .collect();
     if id_set.is_empty() && norm_titles.is_empty() {
         return Err(AppError::bad_request("请指定至少一个有效的死群 ID 或名称"));
@@ -1018,6 +1069,47 @@ pub(crate) fn validate_schedule_payload(
             && chrono::NaiveTime::parse_from_str(s, "%H:%M").is_ok()
     };
 
+    let ensure_non_blank_filter = |items: &[String], strip_hash: bool, label: &str| -> AppResult<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let has_valid = items.iter().any(|s| {
+            let t = if strip_hash {
+                s.trim().trim_start_matches('#').trim()
+            } else {
+                s.trim()
+            };
+            !t.is_empty()
+        });
+        if !has_valid {
+            return Err(AppError::bad_request(format!(
+                "{label}不能全为空白或 # 符号（如需不限范围请传空数组 []）"
+            )));
+        }
+        Ok(())
+    };
+
+    let ensure_optional_tag = |raw: &str, max_chars: usize, label: &str| -> AppResult<()> {
+        if raw.is_empty() {
+            return Ok(());
+        }
+        if raw.chars().any(|c| c.is_control()) {
+            return Err(AppError::bad_request(format!("{label}不能包含换行或控制字符")));
+        }
+        let cleaned = raw.trim().trim_start_matches('#').trim();
+        if !raw.trim().is_empty() && cleaned.is_empty() {
+            return Err(AppError::bad_request(format!(
+                "{label}不能仅包含空白或 # 符号（留空请传空字符串）"
+            )));
+        }
+        if cleaned.chars().count() > max_chars {
+            return Err(AppError::bad_request(format!(
+                "{label}长度不能超过 {max_chars} 字符"
+            )));
+        }
+        Ok(())
+    };
+
     if let Some(jv) = payload.get("jitter_minutes").filter(|v| !v.is_null()) {
         match jv.as_u64() {
             Some(j) if j <= 180 => {}
@@ -1057,7 +1149,7 @@ pub(crate) fn validate_schedule_payload(
             if !cfg
                 .targets
                 .iter()
-                .all(|t| !t.account_id.trim().is_empty() && t.group_id != 0)
+                .all(|t| !t.account_id.trim().is_empty() && t.group_id != 0 && t.group_id != i64::MIN)
             {
                 return Err(AppError::bad_request(
                     "定时群发计划中包含无效发送目标（账号 ID 不能为空且群组 ID 不能为 0）",
@@ -1104,6 +1196,7 @@ pub(crate) fn validate_schedule_payload(
             if cfg.daily_limit_per_account > 100_000 {
                 return Err(AppError::bad_request("定时群发单号日上限不能超过 100000 条"));
             }
+            ensure_optional_tag(&cfg.standby_tag, 40, "定时群发热备标签")?;
             let st = cfg.active_start.as_deref().map(str::trim).filter(|s| !s.is_empty());
             let ed = cfg.active_end.as_deref().map(str::trim).filter(|s| !s.is_empty());
             if st.is_some() != ed.is_some() {
@@ -1124,6 +1217,8 @@ pub(crate) fn validate_schedule_payload(
             if cfg.account_tags.len() > 50 {
                 return Err(AppError::bad_request("定时养号动态账号标签最多指定 50 个"));
             }
+            ensure_non_blank_filter(&cfg.account_ids, false, "定时养号账号列表")?;
+            ensure_non_blank_filter(&cfg.account_tags, true, "定时养号动态账号标签")?;
             if cfg.channel_links.len() > 500 {
                 return Err(AppError::bad_request("定时养号公开频道列表最多支持 500 条"));
             }
@@ -1192,7 +1287,7 @@ pub(crate) fn validate_schedule_payload(
             if cfg.account_interval > 86_400 {
                 return Err(AppError::bad_request("定时养号账号间隔不能超过 86400 秒"));
             }
-            if cfg.concurrency > 5 {
+            if cfg.concurrency == 0 || cfg.concurrency > 5 {
                 return Err(AppError::bad_request("定时养号并发数需在 1–5 之间"));
             }
             if cfg.reaction_probability > 100 {
@@ -1201,6 +1296,8 @@ pub(crate) fn validate_schedule_payload(
             if cfg.graduate_after_runs > 365 {
                 return Err(AppError::bad_request("定时养号自动毕业次数上限为 365 次"));
             }
+            ensure_optional_tag(&cfg.graduate_remove_tag, 32, "定时养号毕业移除标签")?;
+            ensure_optional_tag(&cfg.graduate_add_tag, 32, "定时养号毕业晋升标签")?;
         }
         "login_check" | "restriction_check" | "sync_groups" => {
             if let Some(raw_ids) = payload.get("account_ids").filter(|v| !v.is_null()) {
@@ -1213,6 +1310,11 @@ pub(crate) fn validate_schedule_payload(
                 if arr.iter().any(|item| !item.is_string()) {
                     return Err(AppError::bad_request("定时巡检 account_ids 仅允许字符串元素"));
                 }
+                let raw_strs: Vec<String> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect();
+                ensure_non_blank_filter(&raw_strs, false, "定时巡检账号列表")?;
             }
             if let Some(raw_tags) = payload.get("account_tags").filter(|v| !v.is_null()) {
                 let Some(arr) = raw_tags.as_array() else {
@@ -1224,6 +1326,11 @@ pub(crate) fn validate_schedule_payload(
                 if arr.iter().any(|item| !item.is_string()) {
                     return Err(AppError::bad_request("定时巡检 account_tags 仅允许字符串元素"));
                 }
+                let raw_strs: Vec<String> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect();
+                ensure_non_blank_filter(&raw_strs, true, "定时巡检动态标签")?;
             }
             if let Some(iv_val) = payload.get("interval").filter(|v| !v.is_null()) {
                 match iv_val.as_u64() {
@@ -1248,6 +1355,11 @@ pub(crate) fn validate_schedule_payload(
             if cfg.account_ids.len() > 5_000 {
                 return Err(AppError::bad_request("定时加群计划单次最多指定 5000 个账号"));
             }
+            if cfg.account_tags.len() > 50 {
+                return Err(AppError::bad_request("定时加群动态账号标签最多指定 50 个"));
+            }
+            ensure_non_blank_filter(&cfg.account_ids, false, "定时加群账号列表")?;
+            ensure_non_blank_filter(&cfg.account_tags, true, "定时加群动态账号标签")?;
             if cfg.targets.is_empty() {
                 if let Some(raw_text) = payload.get("text").and_then(|v| v.as_str()) {
                     if raw_text.len() > 2 * 1024 * 1024 {
@@ -1278,11 +1390,17 @@ pub(crate) fn validate_schedule_payload(
             if cfg.daily_limit_per_account > 1000 {
                 return Err(AppError::bad_request("定时加群单号日上限不能超过 1000 群"));
             }
-            if cfg.concurrency > 5 {
+            if cfg.concurrency == 0 || cfg.concurrency > 5 {
                 return Err(AppError::bad_request("定时加群并发数需在 1–5 之间"));
             }
         }
-        "proxy_check" => {}
+        "proxy_check" => {
+            if !payload.is_null() {
+                let _: crate::tasks::workers::ProxyCheckTaskConfig =
+                    serde_json::from_value(payload.clone())
+                        .map_err(|e| AppError::bad_request(format!("代理池巡检配置格式无效: {e}")))?;
+            }
+        }
         "lead_followup" => {
             let pl: crate::scheduler::LeadFollowupSchedulePayload =
                 serde_json::from_value(payload.clone())
@@ -1293,6 +1411,8 @@ pub(crate) fn validate_schedule_payload(
             if pl.account_tags.len() > 50 {
                 return Err(AppError::bad_request("定时追单动态账号标签最多指定 50 个"));
             }
+            ensure_non_blank_filter(&pl.sender_account_ids, false, "定时追单发送账号列表")?;
+            ensure_non_blank_filter(&pl.account_tags, true, "定时追单动态账号标签")?;
             if pl.alt_texts.len() > 50 {
                 return Err(AppError::bad_request("定时追单候选变体文案最多支持 50 条"));
             }
@@ -1308,6 +1428,8 @@ pub(crate) fn validate_schedule_payload(
             if pl.daily_limit_per_account > 5000 {
                 return Err(AppError::bad_request("追单单号日上限不能超过 5000 条"));
             }
+            ensure_optional_tag(&pl.tag_filter, 40, "定时追单线索标签筛选")?;
+            ensure_optional_tag(&pl.standby_tag, 40, "定时追单热备标签")?;
             if pl.content.kind == "poll" {
                 return Err(AppError::bad_request(
                     "沉默线索私信追单暂不支持原生投票，请选择文字/配图/附件/转发模式",
@@ -1378,21 +1500,23 @@ pub(crate) fn validate_schedule_payload(
             if pl.bot_tags.len() > 20 {
                 return Err(AppError::bad_request("定时 Bot 广播最多指定 20 个分组标签"));
             }
-            let has_photo = pl
-                .photo_url
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty());
-            if pl.text.trim().is_empty() && !has_photo {
-                return Err(AppError::bad_request("定时 Bot 广播请填写消息文案或配图 URL"));
+            ensure_non_blank_filter(&pl.bot_ids, false, "定时 Bot 广播 Bot ID 列表")?;
+            ensure_non_blank_filter(&pl.bot_tags, true, "定时 Bot 广播分组标签")?;
+            let _ = crate::api::bots::validate_bot_broadcast_filters(
+                &pl.scope,
+                pl.tag_filter.as_deref(),
+            )?;
+            let pm = pl.parse_mode.trim().to_ascii_lowercase();
+            if !pm.is_empty() && !matches!(pm.as_str(), "plain" | "markdown" | "markdownv2" | "html") {
+                return Err(AppError::bad_request(
+                    "定时 Bot 广播富文本解析模式无效（仅支持 plain / markdown / markdownv2 / html）",
+                ));
             }
-            if has_photo {
-                let purl = pl.photo_url.as_deref().unwrap_or("").trim();
-                let lower = purl.to_ascii_lowercase();
-                if !lower.starts_with("https://") && !lower.starts_with("http://") {
-                    return Err(AppError::bad_request("定时 Bot 广播配图地址需为 http(s):// 链接"));
-                }
-            }
+            crate::telegram::bot_ops::validate_bot_text_and_photo_url(
+                &pl.text,
+                pl.photo_url.as_deref(),
+                "定时 Bot 广播请填写消息文案或配图 URL",
+            )?;
             let clean_buttons =
                 crate::telegram::bot_ops::validate_inline_buttons(&pl.inline_buttons)?;
             let _ = crate::telegram::bot_ops::validate_bot_keyboard_mode_for_batch(
@@ -1417,6 +1541,9 @@ pub(crate) fn validate_schedule_payload(
                 }
             }
             if let Some(ref cf) = pl.campaign_filter {
+                if cf.chars().any(|c| c.is_control()) {
+                    return Err(AppError::bad_request("定时 Bot 广播深链渠道筛选参数不能包含控制字符"));
+                }
                 if cf.trim().chars().count() > 64 {
                     return Err(AppError::bad_request("定时 Bot 广播深链渠道筛选参数不能超过 64 字符"));
                 }
@@ -1424,6 +1551,16 @@ pub(crate) fn validate_schedule_payload(
             if let Some(ref tf) = pl.tag_filter {
                 if tf.trim().chars().count() > 32 {
                     return Err(AppError::bad_request("定时 Bot 广播订阅者标签筛选参数不能超过 32 字符"));
+                }
+            }
+            if let Some(ref eid) = pl.message_effect_id {
+                let raw = eid.trim();
+                if !raw.is_empty()
+                    && crate::telegram::bot_ops::normalize_bot_message_effect_id(raw).is_empty()
+                {
+                    return Err(AppError::bad_request(
+                        "定时 Bot 广播私聊动效 ID 无效（支持 fire / confetti / hearts / thumbs_up 或官方数字动效 ID）",
+                    ));
                 }
             }
         }
@@ -1437,6 +1574,8 @@ pub(crate) fn validate_schedule_payload(
             if pl.bot_tags.len() > 20 {
                 return Err(AppError::bad_request("定时 Bot 巡检最多指定 20 个分组标签"));
             }
+            ensure_non_blank_filter(&pl.bot_ids, false, "定时 Bot 巡检 Bot ID 列表")?;
+            ensure_non_blank_filter(&pl.bot_tags, true, "定时 Bot 巡检分组标签")?;
         }
         _ => return Err(AppError::bad_request("不支持的定时任务类型")),
     }
@@ -1498,8 +1637,16 @@ pub async fn save_schedule(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<SaveScheduleReq>,
 ) -> AppResult<Json<ScheduledJobView>> {
-    let name = req.name.trim();
-    if name.is_empty() {
+    let clean_name: String = req
+        .name
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if clean_name.is_empty() {
         return Err(AppError::bad_request("请填写定时任务名称"));
     }
     validate_schedule_payload(&state.config.uploads_dir(), &req.job_type, &req.payload)?;
@@ -1549,12 +1696,18 @@ pub async fn save_schedule(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(128).collect());
-    // 编辑既有定时计划时严格透传存储错误（严禁 .ok() fail-open 绕过跨组覆盖保护），并保留原创建时间及最近执行记录
+    // 编辑既有定时计划时严格透传存储错误（严禁 .ok() fail-open 绕过跨组覆盖保护），并保留原创建时间及最近执行记录；新增时校验总条数上限
+    const MAX_SCHEDULED_JOBS: usize = 500;
     let existing = if let Some(ref eid) = explicit_id {
         state.storage.get_scheduled_job(eid)?
     } else {
         None
     };
+    if existing.is_none() && state.storage.list_scheduled_jobs()?.len() >= MAX_SCHEDULED_JOBS {
+        return Err(AppError::bad_request(format!(
+            "定时计划数量已达上限（最多 {MAX_SCHEDULED_JOBS} 条），请先清理闲置计划后再新增"
+        )));
+    }
     let job_id = explicit_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     if let Some(ref prev) = existing {
         if principal.is_account_scoped() {
@@ -1594,7 +1747,7 @@ pub async fn save_schedule(
     };
     let job = ScheduledJob {
         id: job_id,
-        name: name.chars().take(80).collect(),
+        name: clean_name,
         job_type: req.job_type,
         schedule_kind: req.schedule_kind,
         run_at: norm_run_at,

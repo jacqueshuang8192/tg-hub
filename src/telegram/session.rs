@@ -52,6 +52,67 @@ pub fn is_disallowed_session_ip(ip: IpAddr) -> bool {
                 || a >= 240
         }
         IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            // 拦截 NAT64 知名合成前缀 (64:ff9b::/96) 与本地合成前缀 (64:ff9b:1::/48) 嵌入的禁连 IPv4
+            if seg[0] == 0x0064
+                && seg[1] == 0xff9b
+                && ((seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0)
+                    || seg[2] == 0x0001)
+            {
+                let embedded = Ipv4Addr::new(
+                    (seg[6] >> 8) as u8,
+                    (seg[6] & 0xff) as u8,
+                    (seg[7] >> 8) as u8,
+                    (seg[7] & 0xff) as u8,
+                );
+                if is_disallowed_session_ip(IpAddr::V4(embedded)) {
+                    return true;
+                }
+            }
+            // 拦截 6to4 (2002::/16) 中嵌入的禁连 IPv4
+            if seg[0] == 0x2002 {
+                let embedded = Ipv4Addr::new(
+                    (seg[1] >> 8) as u8,
+                    (seg[1] & 0xff) as u8,
+                    (seg[2] >> 8) as u8,
+                    (seg[2] & 0xff) as u8,
+                );
+                if is_disallowed_session_ip(IpAddr::V4(embedded)) {
+                    return true;
+                }
+            }
+            // 拦截 Teredo (2001:0000::/32) 中按位取反嵌入的禁连 IPv4
+            if seg[0] == 0x2001 && seg[1] == 0x0000 {
+                let s6 = !seg[6];
+                let s7 = !seg[7];
+                let embedded = Ipv4Addr::new(
+                    (s6 >> 8) as u8,
+                    (s6 & 0xff) as u8,
+                    (s7 >> 8) as u8,
+                    (s7 & 0xff) as u8,
+                );
+                if is_disallowed_session_ip(IpAddr::V4(embedded)) {
+                    return true;
+                }
+            }
+            // 拦截 IPv4-translated (::ffff:0:a.b.c.d, RFC 2765) 中嵌入的禁连 IPv4
+            if seg[0] == 0
+                && seg[1] == 0
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0xffff
+                && seg[5] == 0
+            {
+                let embedded = Ipv4Addr::new(
+                    (seg[6] >> 8) as u8,
+                    (seg[6] & 0xff) as u8,
+                    (seg[7] >> 8) as u8,
+                    (seg[7] & 0xff) as u8,
+                );
+                if is_disallowed_session_ip(IpAddr::V4(embedded)) {
+                    return true;
+                }
+            }
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_disallowed_session_ip(IpAddr::V4(mapped));
             }
@@ -60,7 +121,6 @@ pub fn is_disallowed_session_ip(ip: IpAddr) -> bool {
                     return is_disallowed_session_ip(IpAddr::V4(compat));
                 }
             }
-            let seg = v6.segments();
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
@@ -202,14 +262,15 @@ pub fn read_telethon_session(session_path: &Path) -> AppResult<TelethonSessionDa
         return Err(AppError::bad_request("不支持或已损坏的 session（缺少 dc_id 或 auth_key 列）"));
     }
 
-    // 预检 auth_key 与 server_address 的类型及字节长度，阻止超大 BLOB/TEXT 直接加载进内存触发 OOM
-    let (key_type, key_len): (String, i64) = conn
+    // 预检 auth_key 与 server_address 的类型及字节长度，阻止超大 BLOB/TEXT 直接加载进内存触发 OOM；
+    // 按 rowid 锁定同一条非空 auth_key 记录，兼容存在 NULL 占位行或 server_address/port 为 NULL 的合法 Telethon 会话。
+    let (target_rowid, key_type, key_len): (i64, String, i64) = conn
         .query_row(
-            "SELECT typeof(auth_key), COALESCE(length(auth_key), 0) FROM sessions LIMIT 1",
+            "SELECT rowid, typeof(auth_key), COALESCE(length(auth_key), 0) FROM sessions WHERE auth_key IS NOT NULL LIMIT 1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
-        .map_err(|_| AppError::bad_request("不支持或已损坏的 session（缺少 sessions 表或记录）"))?;
+        .map_err(|_| AppError::bad_request("session 缺少有效 256 字节登录密钥"))?;
     if key_type != "blob" || key_len != 256 {
         return Err(AppError::bad_request("session 缺少有效 256 字节登录密钥"));
     }
@@ -217,8 +278,8 @@ pub fn read_telethon_session(session_path: &Path) -> AppResult<TelethonSessionDa
     let (dc_id, server_address, port_raw, key_bytes) = if has_server_addr && has_port {
         let addr_len: i64 = conn
             .query_row(
-                "SELECT COALESCE(length(server_address), 0) FROM sessions LIMIT 1",
-                [],
+                "SELECT COALESCE(length(server_address), 0) FROM sessions WHERE rowid = ?1",
+                params![target_rowid],
                 |r| r.get(0),
             )
             .unwrap_or(0);
@@ -226,17 +287,19 @@ pub fn read_telethon_session(session_path: &Path) -> AppResult<TelethonSessionDa
             return Err(AppError::bad_request("session 中的服务器地址长度异常"));
         }
         conn.query_row(
-            "SELECT dc_id, server_address, port, auth_key FROM sessions LIMIT 1",
-            [],
+            "SELECT dc_id, COALESCE(server_address, ''), COALESCE(port, 443), auth_key FROM sessions WHERE rowid = ?1",
+            params![target_rowid],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .map_err(|_| AppError::bad_request("不支持或已损坏的 session（Telethon 记录字段损坏）"))?
     } else {
         // Fallback: Pyrogram SQLite schema (`dc_id, auth_key`)
         let pyro: (i32, Vec<u8>) = conn
-            .query_row("SELECT dc_id, auth_key FROM sessions LIMIT 1", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+            .query_row(
+                "SELECT dc_id, auth_key FROM sessions WHERE rowid = ?1",
+                params![target_rowid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .map_err(|_| {
                 AppError::bad_request("不支持或已损坏的 session（缺少 sessions 表或记录）")
             })?;
@@ -278,8 +341,11 @@ fn decode_flexible_base64(input: &str) -> Result<Vec<u8>, AppError> {
 }
 
 /// 尝试将 Base64 字节流解析为 Pyrogram v2 (`>BI?256sQ?`, 271B) 或 Pyrogram v1 (`>B?256sQ?` 267B / `>B?256sI?` 263B) StringSession。
-fn try_parse_pyrogram_string_session(raw: &str) -> Option<TelethonSessionData> {
-    let decoded = decode_flexible_base64(raw).ok()?;
+/// 明确拦截测试环境（`test_mode == 1`）与 Bot 账号（`is_bot == 1`）会话，防止导入后永久无法在生产 MTProto 协议号链路使用。
+fn try_parse_pyrogram_string_session(raw: &str) -> AppResult<Option<TelethonSessionData>> {
+    let Ok(decoded) = decode_flexible_base64(raw) else {
+        return Ok(None);
+    };
     let (dc_id, test_mode, key_slice, is_bot) = match decoded.len() {
         // Pyrogram v2: dc_id(1) + api_id(4) + test_mode(1) + auth_key(256) + user_id(8) + is_bot(1) = 271
         271 => (decoded[0] as i32, decoded[5], &decoded[6..262], decoded[270]),
@@ -287,19 +353,29 @@ fn try_parse_pyrogram_string_session(raw: &str) -> Option<TelethonSessionData> {
         267 => (decoded[0] as i32, decoded[1], &decoded[2..258], decoded[266]),
         // Pyrogram v1 (32-bit user_id): dc_id(1) + test_mode(1) + auth_key(256) + user_id(4) + is_bot(1) = 263
         263 => (decoded[0] as i32, decoded[1], &decoded[2..258], decoded[262]),
-        _ => return None,
+        _ => return Ok(None),
     };
     if !(1..=5).contains(&dc_id) || test_mode > 1 || is_bot > 1 || key_slice.iter().all(|&b| b == 0) {
-        return None;
+        return Ok(None);
+    }
+    if test_mode == 1 {
+        return Err(AppError::bad_request(
+            "不支持 Telegram 测试环境（Test DC）的 Pyrogram StringSession",
+        ));
+    }
+    if is_bot == 1 {
+        return Err(AppError::bad_request(
+            "检测到 Bot 类型的 Pyrogram StringSession，请使用 Bot Token 在「Bot 矩阵」中托管",
+        ));
     }
     let mut auth_key = [0u8; 256];
     auth_key.copy_from_slice(key_slice);
-    Some(TelethonSessionData {
+    Ok(Some(TelethonSessionData {
         dc_id,
         server_address: default_dc_ip(dc_id).to_string(),
         port: 443,
         auth_key,
-    })
+    }))
 }
 
 /// Parse a Telethon v1 OR Pyrogram v1/v2 StringSession (tolerating BOM, zero-width chars, and pasted line wraps).
@@ -357,7 +433,7 @@ pub fn parse_telethon_string_session(raw: &str) -> AppResult<TelethonSessionData
             }
         }
     }
-    if let Some(pyro) = try_parse_pyrogram_string_session(trimmed) {
+    if let Some(pyro) = try_parse_pyrogram_string_session(trimmed)? {
         return Ok(pyro);
     }
     if let Some(body) = trimmed.strip_prefix('1') {
@@ -509,21 +585,28 @@ fn tdata_decrypt_local(encrypted: &[u8], key: &[u8; 256]) -> Option<Vec<u8>> {
 
     let mut plain = encrypted[16..].to_vec();
     grammers_crypto::aes::ige_decrypt(&mut plain, &aes_key, &aes_iv);
+    crate::telegram::account_ops::zeroize_slice(&mut aes_key);
+    crate::telegram::account_ops::zeroize_slice(&mut aes_iv);
 
     let mut check = Sha1::new();
     check.update(&plain);
     let check_hash = check.finalize();
     if &check_hash[0..16] != msg_key {
+        crate::telegram::account_ops::zeroize_slice(&mut plain);
         return None;
     }
     if plain.len() < 4 {
+        crate::telegram::account_ops::zeroize_slice(&mut plain);
         return None;
     }
     let data_len = u32::from_le_bytes(plain[0..4].try_into().ok()?) as usize;
     if data_len < 4 || data_len > plain.len() {
+        crate::telegram::account_ops::zeroize_slice(&mut plain);
         return None;
     }
-    Some(plain[4..data_len].to_vec())
+    let out = plain[4..data_len].to_vec();
+    crate::telegram::account_ops::zeroize_slice(&mut plain);
+    Some(out)
 }
 
 fn parse_tdata_mtp_block(data: &[u8]) -> Option<TelethonSessionData> {
@@ -587,11 +670,17 @@ fn parse_tdata_mtp_block(data: &[u8]) -> Option<TelethonSessionData> {
         if let Some(&k) = keys.get(&main_dc_id) {
             (main_dc_id, k)
         } else {
-            let (&dc, &k) = keys.iter().find(|&(&dc, _)| (1..=5).contains(&dc))?;
+            let (&dc, &k) = keys
+                .iter()
+                .filter(|&(&dc, _)| (1..=5).contains(&dc))
+                .min_by_key(|&(&dc, _)| dc)?;
             (dc, k)
         }
     } else {
-        let (&dc, &k) = keys.iter().find(|&(&dc, _)| (1..=5).contains(&dc))?;
+        let (&dc, &k) = keys
+            .iter()
+            .filter(|&(&dc, _)| (1..=5).contains(&dc))
+            .min_by_key(|&(&dc, _)| dc)?;
         (dc, k)
     };
 
@@ -603,20 +692,22 @@ fn parse_tdata_mtp_block(data: &[u8]) -> Option<TelethonSessionData> {
     })
 }
 
-/// 判断文件名是否为 Telegram Desktop 本地主密钥文件（兼容双缓冲原子写出的 `key_datas` / `key_data` / `key_data0` / `key_data1`）。
+/// 判断文件名是否为 Telegram Desktop 本地主密钥文件（不区分大小写，兼容双缓冲原子写出的 `key_datas` / `key_data` / `key_data0` / `key_data1`）。
 pub(crate) fn is_tdata_key_data_file(fname: &str) -> bool {
-    matches!(fname, "key_datas" | "key_data" | "key_data0" | "key_data1")
+    fname.eq_ignore_ascii_case("key_datas")
+        || fname.eq_ignore_ascii_case("key_data")
+        || fname.eq_ignore_ascii_case("key_data0")
+        || fname.eq_ignore_ascii_case("key_data1")
 }
 
-/// 判断文件名是否为 Telegram Desktop 账号授权密钥文件（如 `D877F783D5D3EF8Cs` 或 16 位十六进制 + `s`/`0`/`1` 双缓冲后缀）。
+/// 判断文件名是否为 Telegram Desktop 账号授权密钥文件（不区分大小写，匹配 16 位十六进制 + `s`/`0`/`1` 双缓冲后缀，如 `D877F783D5D3EF8Cs`）。
 pub(crate) fn is_tdata_account_key_file(fname: &str) -> bool {
-    if fname.starts_with("key_data") {
+    if fname.len() >= 8 && fname[..8].eq_ignore_ascii_case("key_data") {
         return false;
     }
-    fname.starts_with("D877F783D5D3EF8C")
-        || (fname.len() == 17
-            && matches!(fname.as_bytes().last(), Some(b's' | b'0' | b'1'))
-            && fname[..16].chars().all(|c| c.is_ascii_hexdigit()))
+    fname.len() == 17
+        && matches!(fname.as_bytes().last(), Some(b's' | b'S' | b'0' | b'1'))
+        && fname[..16].chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// 真实 Telegram Desktop 设备指纹模板（分散导入/登录指纹，降低批量风控关联特征）。
@@ -662,55 +753,109 @@ pub fn pick_deterministic_device_profile(seed: &[u8]) -> DeviceProfile {
     DEVICE_PROFILES[n % DEVICE_PROFILES.len()]
 }
 
-/// 解析单个 `tdata` 目录中的 `key_datas` 与账号授权文件。
+/// 解析单个 `tdata` 目录中的 `key_datas` 与账号授权文件（支持双缓冲主密钥逐级降级容灾与确定性优先读取活跃 `*s` 密钥文件）。
 fn parse_single_tdata_dir(
     files: &HashMap<String, Vec<u8>>,
     passcode: &str,
 ) -> AppResult<Vec<TelethonSessionData>> {
-    let key_file = files
-        .get("key_datas")
-        .or_else(|| files.get("key_data"))
-        .or_else(|| files.get("key_data0"))
-        .or_else(|| files.get("key_data1"))
-        .ok_or_else(|| AppError::bad_request("tdata 目录中未找到 key_datas 文件"))?;
-    let payload = read_tdf_payload(key_file)
-        .ok_or_else(|| AppError::bad_request("tdata key_datas 文件头无效"))?;
-
-    let mut pos = 0usize;
-    let salt = read_qbytearray(payload, &mut pos)
-        .ok_or_else(|| AppError::bad_request("无法读取 tdata salt"))?;
-    let key_enc = read_qbytearray(payload, &mut pos)
-        .ok_or_else(|| AppError::bad_request("无法读取 tdata 加密密钥"))?;
-    // 在执行 100,000 轮 PBKDF2-HMAC-SHA512 前先校验 salt 与 AES-IGE 密文长度，拦截畸形数据导致的无谓 CPU 消耗
-    if salt.is_empty() || key_enc.len() < 32 || (key_enc.len() - 16) % 16 != 0 {
-        return Err(AppError::bad_request("tdata key_datas 密钥块格式无效"));
-    }
-
-    let pass_key = tdata_create_local_key(passcode.as_bytes(), salt);
-    let local_key_vec = tdata_decrypt_local(key_enc, &pass_key)
-        .ok_or_else(|| AppError::bad_request("tdata 解密失败（如设置了本地密码请先清除或提供密码）"))?;
-    if local_key_vec.len() < 256 {
-        return Err(AppError::bad_request("tdata 本地密钥长度不足 256 字节"));
-    }
-    let mut local_key = [0u8; 256];
-    local_key.copy_from_slice(&local_key_vec[0..256]);
-
-    let mut found = Vec::new();
-    let mut seen_fps = std::collections::HashSet::new();
-    for (fname, raw) in files {
-        if !is_tdata_account_key_file(fname) {
+    // 按优先级依次尝试双缓冲主密钥副本（若主文件断电截断损坏，自动降级尝试 `key_data` / `key_data0` / `key_data1`）
+    let mut local_key_opt: Option<[u8; 256]> = None;
+    let mut last_key_err: Option<AppError> = None;
+    let mut found_any_key_file = false;
+    for candidate in ["key_datas", "key_data", "key_data0", "key_data1"] {
+        let Some((_, key_file)) = files
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(candidate))
+        else {
+            continue;
+        };
+        found_any_key_file = true;
+        let Some(payload) = read_tdf_payload(key_file) else {
+            last_key_err = Some(AppError::bad_request("tdata key_datas 文件头无效"));
+            continue;
+        };
+        let mut pos = 0usize;
+        let Some(salt) = read_qbytearray(payload, &mut pos) else {
+            last_key_err = Some(AppError::bad_request("无法读取 tdata salt"));
+            continue;
+        };
+        let Some(key_enc) = read_qbytearray(payload, &mut pos) else {
+            last_key_err = Some(AppError::bad_request("无法读取 tdata 加密密钥"));
+            continue;
+        };
+        // 在执行 100,000 轮 PBKDF2-HMAC-SHA512 前先校验 salt 与 AES-IGE 密文长度，拦截畸形数据导致的无谓 CPU 消耗
+        if salt.is_empty() || key_enc.len() < 32 || (key_enc.len() - 16) % 16 != 0 {
+            last_key_err = Some(AppError::bad_request("tdata key_datas 密钥块格式无效"));
             continue;
         }
+        let mut pass_key = tdata_create_local_key(passcode.as_bytes(), salt);
+        let decrypted_lk = tdata_decrypt_local(key_enc, &pass_key);
+        crate::telegram::account_ops::zeroize_slice(&mut pass_key);
+        let Some(mut local_key_vec) = decrypted_lk else {
+            last_key_err = Some(AppError::bad_request(
+                "tdata 解密失败（如设置了本地密码请先清除或提供密码）",
+            ));
+            continue;
+        };
+        if local_key_vec.len() < 256 {
+            crate::telegram::account_ops::zeroize_slice(&mut local_key_vec);
+            last_key_err = Some(AppError::bad_request("tdata 本地密钥长度不足 256 字节"));
+            continue;
+        }
+        let mut lk = [0u8; 256];
+        lk.copy_from_slice(&local_key_vec[0..256]);
+        crate::telegram::account_ops::zeroize_slice(&mut local_key_vec);
+        local_key_opt = Some(lk);
+        break;
+    }
+
+    let mut local_key = match local_key_opt {
+        Some(k) => k,
+        None => {
+            if !found_any_key_file {
+                return Err(AppError::bad_request("tdata 目录中未找到 key_datas 文件"));
+            }
+            return Err(last_key_err
+                .unwrap_or_else(|| AppError::bad_request("tdata key_datas 解析失败")));
+        }
+    };
+
+    // 确定性排序账号密钥文件：活跃主文件 `*s` 优先于双缓冲备份 `*0`/`*1`
+    let mut account_files: Vec<(&String, &Vec<u8>)> = files
+        .iter()
+        .filter(|(fname, _)| is_tdata_account_key_file(fname))
+        .collect();
+    account_files.sort_by(|(a, _), (b, _)| {
+        let rank = |name: &str| -> u8 {
+            match name.as_bytes().last() {
+                Some(b's' | b'S') => 0,
+                Some(b'0') => 1,
+                _ => 2,
+            }
+        };
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()))
+    });
+
+    const MAX_TDATA_BLOCKS_PER_FILE: usize = 64;
+    let mut found = Vec::new();
+    let mut seen_fps = std::collections::HashSet::new();
+    for (_fname, raw) in account_files {
         let Some(tdf) = read_tdf_payload(raw) else {
             continue;
         };
         let mut p = 0usize;
-        while p < tdf.len() {
+        let mut scanned_blocks = 0usize;
+        while p < tdf.len() && scanned_blocks < MAX_TDATA_BLOCKS_PER_FILE {
+            scanned_blocks += 1;
             let Some(enc_block) = read_qbytearray(tdf, &mut p) else {
                 break;
             };
-            if let Some(plain_block) = tdata_decrypt_local(enc_block, &local_key) {
-                if let Some(sess) = parse_tdata_mtp_block(&plain_block) {
+            if let Some(mut plain_block) = tdata_decrypt_local(enc_block, &local_key) {
+                let parsed = parse_tdata_mtp_block(&plain_block);
+                crate::telegram::account_ops::zeroize_slice(&mut plain_block);
+                if let Some(sess) = parsed {
                     let fp = session_fingerprint(&sess.auth_key);
                     if seen_fps.insert(fp) {
                         found.push(sess);
@@ -720,11 +865,12 @@ fn parse_single_tdata_dir(
             }
         }
     }
+    crate::telegram::account_ops::zeroize_slice(&mut local_key);
     Ok(found)
 }
 
 /// Extract Telegram Desktop `tdata` accounts from a ZIP archive (supports empty passcode by default).
-/// 支持单包内包含多个独立子目录的 `tdata`（按父目录路径分组隔离，杜绝同名 `key_datas` 互相覆盖），
+/// 支持单包内包含多个独立子目录的 `tdata`（按父目录路径大小写不敏感分组隔离，杜绝同名 `key_datas` 互相覆盖与 Windows/FAT32 大小写差异失配），
 /// 同时仅解压关键密钥文件，自动跳过 `user_data/cache`、`emoji` 等大体积缓存。
 pub fn parse_tdata_zip(zip_bytes: &[u8], passcode: &str) -> AppResult<Vec<TelethonSessionData>> {
     let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
@@ -734,7 +880,7 @@ pub fn parse_tdata_zip(zip_bytes: &[u8], passcode: &str) -> AppResult<Vec<Teleth
     const MAX_TDATA_ENTRY_BYTES: u64 = 8 * 1024 * 1024;
     const MAX_TDATA_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
     let mut total_unpacked: u64 = 0;
-    // 按父目录分组存放关键文件，确保 `acc1/tdata/key_datas` 与 `acc2/tdata/key_datas` 互不覆盖
+    // 按归一化小写父目录分组存放关键文件，确保 `acc1/tdata/key_datas` 与 `acc2/tdata/key_datas` 互不覆盖，同时兼容 `Tdata/KEY_DATAS` 与 `tdata/D877...S`
     let mut dir_groups: HashMap<String, HashMap<String, Vec<u8>>> = HashMap::new();
     for i in 0..archive.len().min(MAX_TDATA_SCAN_ENTRIES) {
         let Ok(entry) = archive.by_index(i) else {
@@ -748,7 +894,10 @@ pub fn parse_tdata_zip(zip_bytes: &[u8], passcode: &str) -> AppResult<Vec<Teleth
             continue;
         }
         let (dir_prefix, base) = match norm.rsplit_once('/') {
-            Some((dir, fname)) => (dir.trim_matches('/').to_string(), fname.to_string()),
+            Some((dir, fname)) => (
+                dir.trim_matches('/').to_ascii_lowercase(),
+                fname.to_string(),
+            ),
             None => (String::new(), norm.clone()),
         };
         if base.is_empty() || base.starts_with("._") {
@@ -767,7 +916,10 @@ pub fn parse_tdata_zip(zip_bytes: &[u8], passcode: &str) -> AppResult<Vec<Teleth
         }
         let buf = crate::storage::read_zip_entry_limited(entry, limit, &base)?;
         total_unpacked = total_unpacked.saturating_add(buf.len() as u64);
-        dir_groups.entry(dir_prefix).or_default().insert(base, buf);
+        dir_groups
+            .entry(dir_prefix)
+            .or_default()
+            .insert(base.to_ascii_lowercase(), buf);
     }
 
     let mut tdata_dirs: Vec<(String, HashMap<String, Vec<u8>>)> = dir_groups
@@ -886,22 +1038,60 @@ pub fn read_account_metadata(json_path: &Path) -> AppResult<AccountMetadata> {
         fallback.to_string()
     };
 
-    let phone = get_str("phone");
-    let first = get_str("first_name");
-    let last = get_str("last_name");
+    let sanitize_meta_field = |raw: String, max_chars: usize| -> String {
+        raw.chars()
+            .filter(|c| !c.is_control())
+            .take(max_chars)
+            .collect::<String>()
+            .trim()
+            .to_string()
+    };
+
+    let phone = sanitize_meta_field(get_str("phone"), 64);
+    let first = sanitize_meta_field(get_str("first_name"), 128);
+    let last = sanitize_meta_field(get_str("last_name"), 128);
     let name = [first, last]
         .into_iter()
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
-    let username = get_str("username");
+    let username = sanitize_meta_field(get_str("username"), 64);
+    // 识别第三方 Telethon/TData 厂商 JSON 中的 MTProto 客户端包名（如 "tdesktop" / "android"），
+    // 防止误将其当作 ISO 语言码写入 initConnection.lang_code 触发风控异常。
+    let is_mtproto_client_lang_pack = |val: &str| -> bool {
+        matches!(
+            val.trim().to_ascii_lowercase().as_str(),
+            "tdesktop"
+                | "android"
+                | "android_x"
+                | "ios"
+                | "macos"
+                | "weba"
+                | "webk"
+                | "webz"
+                | "unigram"
+                | "tweb"
+        )
+    };
+    let get_first_lang = |keys: &[&str], fallback: &str| -> String {
+        for k in keys {
+            let v = sanitize_meta_field(get_str(k), 16);
+            if !v.is_empty() && !is_mtproto_client_lang_pack(&v) {
+                return v;
+            }
+        }
+        fallback.to_string()
+    };
 
     // 兼容 Telethon 厂商格式（device/sdk/lang_pack）与标准字段名（device_model/system_version/lang_code）
-    let device_model = get_first_str(&["device", "device_model"], "Desktop");
-    let system_version = get_first_str(&["sdk", "system_version"], "Windows 11");
-    let app_version = get_first_str(&["app_version"], "5.8.3");
-    let lang_code = get_first_str(&["lang_pack", "lang_code"], "en");
-    let system_lang_code = get_first_str(&["system_lang_pack", "system_lang_code"], &lang_code);
+    let device_model = sanitize_meta_field(get_first_str(&["device", "device_model"], "Desktop"), 128);
+    let device_model = if device_model.is_empty() { "Desktop".to_string() } else { device_model };
+    let system_version = sanitize_meta_field(get_first_str(&["sdk", "system_version"], "Windows 11"), 128);
+    let system_version = if system_version.is_empty() { "Windows 11".to_string() } else { system_version };
+    let app_version = sanitize_meta_field(get_first_str(&["app_version"], "5.8.3"), 64);
+    let app_version = if app_version.is_empty() { "5.8.3".to_string() } else { app_version };
+    let lang_code = get_first_lang(&["lang_code", "lang_pack"], "en");
+    let system_lang_code = get_first_lang(&["system_lang_code", "system_lang_pack"], &lang_code);
 
     Ok(AccountMetadata {
         api_id,

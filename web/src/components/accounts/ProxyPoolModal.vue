@@ -61,6 +61,7 @@ const showImport = ref(false)
 const showToolbarMenu = ref(false)
 const toolbarMenuRef = ref<HTMLElement | null>(null)
 let loadProxySeq = 0
+let isUnmounted = false
 
 function onToolbarDocClick(e: MouseEvent) {
   if (!showToolbarMenu.value) return
@@ -70,7 +71,11 @@ function onToolbarDocClick(e: MouseEvent) {
 }
 
 onMounted(() => document.addEventListener('click', onToolbarDocClick))
-onBeforeUnmount(() => document.removeEventListener('click', onToolbarDocClick))
+onBeforeUnmount(() => {
+  isUnmounted = true
+  document.removeEventListener('click', onToolbarDocClick)
+  loadProxySeq += 1
+})
 
 const proxies = ref<ProxyPoolItem[]>([])
 const summary = ref<{
@@ -110,7 +115,7 @@ const isAccountScoped = computed(
   () => store.role !== 'admin' && store.allowedTags.length > 0,
 )
 const unboundCount = computed(() => proxies.value.filter((p) => p.bound_accounts === 0).length)
-const overloadedCount = computed(() => proxies.value.filter((p) => p.bound_accounts >= 5).length)
+const overloadedCount = computed(() => proxies.value.filter((p) => p.bound_accounts >= 4).length)
 
 const hasProxyFilters = computed(
   () => Boolean(searchQuery.value.trim() || statusFilter.value !== 'all' || sortBy.value !== 'default'),
@@ -128,7 +133,7 @@ const filteredProxies = computed(() => {
     if (statusFilter.value === 'unbound') {
       if (p.bound_accounts !== 0) return false
     } else if (statusFilter.value === 'overloaded') {
-      if (p.bound_accounts < 5) return false
+      if (p.bound_accounts < 4) return false
     } else if (statusFilter.value !== 'all' && p.status !== statusFilter.value) {
       return false
     }
@@ -199,18 +204,21 @@ async function batchApplyProxyNote() {
   batchNoteBusy.value = true
   try {
     const res = await api.batchUpdateProxyNote(ids, batchNoteDraft.value.trim())
-    await loadProxies()
+    if (isUnmounted) return
+    if (props.open) {
+      batchNoteDraft.value = ''
+      await loadProxies()
+    }
     toast(
       res.note
         ? `已批量更新 ${res.updated} 条代理备注为「${res.note}」`
         : `已批量清空 ${res.updated} 条代理备注`,
       'success',
     )
-    batchNoteDraft.value = ''
   } catch (e: any) {
-    toast(e.message || '批量更新备注失败', 'error')
+    if (!isUnmounted) toast(e?.message || '批量更新备注失败', 'error')
   } finally {
-    batchNoteBusy.value = false
+    if (!isUnmounted) batchNoteBusy.value = false
   }
 }
 
@@ -219,33 +227,39 @@ async function batchDeleteSelectedProxies() {
   const targets = visibleSelectedProxies.value
   if (targets.length === 0) return
   const boundCount = targets.filter((p) => p.bound_accounts > 0).length
-  const ok = await askConfirm({
-    title: `批量删除 ${targets.length} 条代理节点`,
-    message:
-      boundCount > 0
-        ? `当前勾选包含 ${boundCount} 条仍绑定着账号的代理节点。确认强制从代理资产池移除这 ${targets.length} 条节点？（建议对已失效节点先执行「迁移」）`
-        : `确定从代理资产池永久删除已勾选的 ${targets.length} 条闲置代理节点？`,
-    confirmText: `确认删除 (${targets.length})`,
-    danger: true,
-  })
-  if (!ok) return
   batchDeleteBusy.value = true
   try {
+    const ok = await askConfirm({
+      title: `批量删除 ${targets.length} 条代理节点`,
+      message:
+        boundCount > 0
+          ? `当前勾选包含 ${boundCount} 条仍绑定着账号的代理节点。确认强制从代理资产池移除这 ${targets.length} 条节点？（建议对已失效节点先执行「迁移」）`
+          : `确定从代理资产池永久删除已勾选的 ${targets.length} 条闲置代理节点？`,
+      confirmText: `确认删除 (${targets.length})`,
+      danger: true,
+    })
+    if (!ok || isUnmounted) return
     const ids = targets.map((p) => p.id)
     const res = await api.batchDeleteProxies(ids, false)
+    if (isUnmounted) return
     const deletedSet = new Set(ids)
     selectedProxyIds.value = selectedProxyIds.value.filter((id) => !deletedSet.has(id))
-    await loadProxies()
+    if (editingNoteId.value && deletedSet.has(editingNoteId.value)) cancelEditNote()
+    if (props.open) await loadProxies()
     toast(`已批量删除 ${res.removed} 条代理节点`, res.removed > 0 ? 'success' : 'info')
   } catch (e: any) {
-    toast(e.message || '批量删除代理节点失败', 'error')
+    if (!isUnmounted) toast(e?.message || '批量删除代理节点失败', 'error')
   } finally {
-    batchDeleteBusy.value = false
+    if (!isUnmounted) batchDeleteBusy.value = false
   }
 }
 
 function onLoadProxyFile(e: Event) {
   const input = e.target as HTMLInputElement
+  if (importing.value) {
+    input.value = ''
+    return
+  }
   const file = input.files?.[0]
   if (!file) return
   if (file.size > 2 * 1024 * 1024) {
@@ -255,6 +269,7 @@ function onLoadProxyFile(e: Event) {
   }
   const reader = new FileReader()
   reader.onload = () => {
+    if (!props.open || importing.value) return
     const raw = String(reader.result || '')
     const lines = raw
       .split(/\r?\n/)
@@ -291,13 +306,14 @@ async function saveEditNote(p: ProxyPoolItem) {
   savingNote.value = true
   try {
     const res = await api.updateProxy(p.id, { note: editingNoteDraft.value.trim() })
+    if (isUnmounted) return
     p.note = res.note
-    editingNoteId.value = null
+    if (editingNoteId.value === p.id) cancelEditNote()
     toast('已更新代理节点备注', 'success')
   } catch (e: any) {
-    toast(e.message || '保存备注失败', 'error')
+    if (!isUnmounted) toast(e?.message || '保存备注失败', 'error')
   } finally {
-    savingNote.value = false
+    if (!isUnmounted) savingNote.value = false
   }
 }
 
@@ -364,10 +380,30 @@ async function loadProxies() {
     summary.value = res.summary
     const liveIds = new Set(res.proxies.map((p) => p.id))
     selectedProxyIds.value = selectedProxyIds.value.filter((id) => liveIds.has(id))
+    if (editingNoteId.value && !liveIds.has(editingNoteId.value)) cancelEditNote()
+    const prunedExitMap: typeof exitIpMap.value = {}
+    for (const [pid, info] of Object.entries(exitIpMap.value)) {
+      if (liveIds.has(pid)) prunedExitMap[pid] = info
+    }
+    exitIpMap.value = prunedExitMap
+    if (duplicateExitIpGroups.value.length > 0) {
+      const liveEndpointById = new Map(res.proxies.map((p) => [p.id, p.endpoint]))
+      duplicateExitIpGroups.value = duplicateExitIpGroups.value
+        .map((g) => {
+          const keptIds = g.proxy_ids.filter((id) => liveIds.has(id))
+          return {
+            exit_ip: g.exit_ip,
+            count: keptIds.length,
+            proxy_ids: keptIds,
+            endpoints: keptIds.map((id) => liveEndpointById.get(id) || id),
+          }
+        })
+        .filter((g) => g.count >= 2)
+    }
   } catch (e: any) {
-    if (props.open && seq === loadProxySeq) toast(e.message || '加载代理资产池失败', 'error')
+    if (!isUnmounted && props.open && seq === loadProxySeq) toast(e?.message || '加载代理资产池失败', 'error')
   } finally {
-    if (seq === loadProxySeq) loading.value = false
+    if (!isUnmounted && seq === loadProxySeq) loading.value = false
   }
 }
 
@@ -381,6 +417,7 @@ async function doImport() {
       default_proxy_type: importType.value,
       note: importNote.value.trim(),
     })
+    if (isUnmounted) return
     const updatedText = res.updated && res.updated > 0 ? `，更新密码 ${res.updated} 条` : ''
     const syncedText =
       res.synced_accounts && res.synced_accounts > 0
@@ -390,14 +427,16 @@ async function doImport() {
       `代理池导入完成：新增 ${res.added} 条${updatedText}${syncedText}，跳过重复 ${res.skipped} 条`,
       'success',
     )
-    importLines.value = ''
-    importNote.value = ''
-    showImport.value = false
-    await loadProxies()
+    if (props.open) {
+      importLines.value = ''
+      importNote.value = ''
+      showImport.value = false
+      await loadProxies()
+    }
   } catch (e: any) {
-    toast(e.message || '导入失败', 'error')
+    if (!isUnmounted) toast(e?.message || '导入失败', 'error')
   } finally {
-    importing.value = false
+    if (!isUnmounted) importing.value = false
   }
 }
 
@@ -406,17 +445,18 @@ async function syncFromAccounts() {
   syncingFromAccounts.value = true
   try {
     const res = await api.syncProxiesFromAccounts()
+    if (isUnmounted) return
     if (res.added === 0 && res.updated === 0) {
       toast('所有账号绑定的独立代理均已纳入代理资产池', 'info')
     } else {
       const updText = res.updated > 0 ? `，同步刷新密码 ${res.updated} 条` : ''
       toast(`已从账号反向纳管 ${res.added} 条代理入池${updText}（当前共 ${res.total} 条）`, 'success')
-      await loadProxies()
+      if (props.open) await loadProxies()
     }
   } catch (e: any) {
-    toast(e.message || '从账号反向纳管代理失败', 'error')
+    if (!isUnmounted) toast(e?.message || '从账号反向纳管代理失败', 'error')
   } finally {
-    syncingFromAccounts.value = false
+    if (!isUnmounted) syncingFromAccounts.value = false
   }
 }
 
@@ -425,12 +465,13 @@ async function testAll(ids: string[] = []) {
   testing.value = true
   try {
     const res = await api.testProxies(ids)
+    if (isUnmounted) return
     toast(`测速完成：可用 ${res.ok_count} 条，失效 ${res.fail_count} 条`, res.fail_count > 0 ? 'info' : 'success')
-    await loadProxies()
+    if (props.open) await loadProxies()
   } catch (e: any) {
-    toast(e.message || '代理测速失败', 'error')
+    if (!isUnmounted) toast(e?.message || '代理测速失败', 'error')
   } finally {
-    testing.value = false
+    if (!isUnmounted) testing.value = false
   }
 }
 
@@ -442,6 +483,7 @@ async function probeExitIps(ids: string[] = []) {
   probingExitIps.value = true
   try {
     const res = await api.probeProxyExitIps(ids)
+    if (isUnmounted) return
     const nextMap = { ...exitIpMap.value }
     for (const row of res.results || []) {
       nextMap[row.id] = {
@@ -465,9 +507,9 @@ async function probeExitIps(ids: string[] = []) {
       )
     }
   } catch (e: any) {
-    toast(e.message || '探测代理出口 IP 失败', 'error')
+    if (!isUnmounted) toast(e?.message || '探测代理出口 IP 失败', 'error')
   } finally {
-    probingExitIps.value = false
+    if (!isUnmounted) probingExitIps.value = false
   }
 }
 
@@ -492,57 +534,60 @@ async function assignSelectedAccounts(scopedProxyIds?: string[]) {
       true,
       scopedProxyIds && scopedProxyIds.length > 0 ? scopedProxyIds : undefined,
     )
+    if (isUnmounted) return
     toast(
       scopedProxyIds && scopedProxyIds.length > 0
         ? `已从所选 ${scopedProxyIds.length} 条代理节点中按最低负载均衡分配给 ${res.updated} 个账号`
         : `已按最少绑号 + 低延迟策略为 ${res.updated} 个账号分配健康代理`,
       'success',
     )
-    await loadProxies()
+    if (props.open) await loadProxies()
   } catch (e: any) {
-    toast(e.message || '分配失败', 'error')
+    if (!isUnmounted) toast(e?.message || '分配失败', 'error')
   } finally {
-    assigning.value = false
+    if (!isUnmounted) assigning.value = false
   }
 }
 
 async function replaceFailed(deadProxyId?: string) {
   if (replacing.value) return
-  const ok = await askConfirm({
-    title: deadProxyId ? '替换该代理上的全部绑定账号' : '坏代理一键故障迁移',
-    message: deadProxyId
-      ? '将该代理节点绑定的所有账号自动平滑迁移至池中负载最轻的健康代理，并立即断开旧连接。确认执行？'
-      : '自动找出所有绑定在失效（failed）代理节点上的账号，并迁移至池中负载最轻的健康备用代理。确认执行？',
-    confirmText: '立即切换',
-  })
-  if (!ok) return
   replacing.value = true
   try {
+    const ok = await askConfirm({
+      title: deadProxyId ? '替换该代理上的全部绑定账号' : '坏代理一键故障迁移',
+      message: deadProxyId
+        ? '将该代理节点绑定的所有账号自动平滑迁移至池中负载最轻的健康代理，并立即断开旧连接。确认执行？'
+        : '自动找出所有绑定在失效（failed）代理节点上的账号，并迁移至池中负载最轻的健康备用代理。确认执行？',
+      confirmText: '立即切换',
+    })
+    if (!ok || isUnmounted) return
     const res = await api.replaceFailedProxies(deadProxyId)
+    if (isUnmounted) return
     if (res.replaced === 0) {
       toast('没有发现绑定在失效代理上的账号需要迁移', 'info')
     } else {
       toast(`已平滑迁移 ${res.replaced} 个受影响账号至健康备用代理`, 'success')
-      await loadProxies()
+      if (props.open) await loadProxies()
     }
   } catch (e: any) {
-    toast(e.message || '切换失败', 'error')
+    if (!isUnmounted) toast(e?.message || '切换失败', 'error')
   } finally {
-    replacing.value = false
+    if (!isUnmounted) replacing.value = false
   }
 }
 
 async function rebalanceOverloaded() {
   if (rebalancing.value) return
-  const ok = await askConfirm({
-    title: '代理过载一键均衡分流',
-    message: `当前有 ${overloadedCount.value} 个代理节点绑定账号达到高密度（≥5 号/IP）。\n系统将把超额账号自动迁移至池内仍有余量（≤4 号/IP）的健康空闲代理并立即断开旧连接，严禁产生新的过载节点。确认执行？`,
-    confirmText: '立即分流',
-  })
-  if (!ok) return
   rebalancing.value = true
   try {
-    const res = await api.rebalanceOverloadedProxies(4)
+    const ok = await askConfirm({
+      title: '代理过载一键均衡分流',
+      message: `当前有 ${overloadedCount.value} 个代理节点绑定账号达到高密度（≥4 号/IP）。\n系统将把超额账号自动迁移至池内仍有余量（≤3 号/IP）的健康空闲代理并立即断开旧连接，严禁产生新的过载节点。确认执行？`,
+      confirmText: '立即分流',
+    })
+    if (!ok || isUnmounted) return
+    const res = await api.rebalanceOverloadedProxies(3)
+    if (isUnmounted) return
     if (res.rebalanced === 0) {
       toast(
         res.remaining_overloaded > 0
@@ -556,27 +601,28 @@ async function rebalanceOverloaded() {
           ? `（池余量不足，仍有 ${res.remaining_overloaded} 个节点超载，建议补充健康代理）`
           : '（所有超载节点已降至安全密度）'
       toast(`已将 ${res.rebalanced} 个超载账号分流至空闲健康代理${remNote}`, 'success')
-      await loadProxies()
+      if (props.open) await loadProxies()
     }
   } catch (e: any) {
-    toast(e.message || '代理过载均衡分流失败', 'error')
+    if (!isUnmounted) toast(e?.message || '代理过载均衡分流失败', 'error')
   } finally {
-    rebalancing.value = false
+    if (!isUnmounted) rebalancing.value = false
   }
 }
 
 async function pruneFailed() {
   if (pruning.value) return
-  const ok = await askConfirm({
-    title: '清理未绑号的失效代理',
-    message: '将永久删除所有状态为「已失效」且当前未绑定任何账号的代理节点（仍在绑号中的失效代理会受保护保留，建议先执行故障迁移）。确认清理？',
-    confirmText: '确认清理',
-    danger: true,
-  })
-  if (!ok) return
   pruning.value = true
   try {
+    const ok = await askConfirm({
+      title: '清理未绑号的失效代理',
+      message: '将永久删除所有状态为「已失效」且当前未绑定任何账号的代理节点（仍在绑号中的失效代理会受保护保留，建议先执行故障迁移）。确认清理？',
+      confirmText: '确认清理',
+      danger: true,
+    })
+    if (!ok || isUnmounted) return
     const res = await api.pruneFailedProxies()
+    if (isUnmounted) return
     if (res.removed === 0) {
       toast(
         res.skipped_bound > 0
@@ -589,12 +635,12 @@ async function pruneFailed() {
         `已清理 ${res.removed} 条闲置失效代理${res.skipped_bound > 0 ? `（保留 ${res.skipped_bound} 条仍绑号节点）` : ''}`,
         'success',
       )
-      await loadProxies()
+      if (props.open) await loadProxies()
     }
   } catch (e: any) {
-    toast(e.message || '清理失败', 'error')
+    if (!isUnmounted) toast(e?.message || '清理失败', 'error')
   } finally {
-    pruning.value = false
+    if (!isUnmounted) pruning.value = false
   }
 }
 
@@ -616,27 +662,29 @@ function exportHealthyProxies() {
 
 async function removeProxy(p: ProxyPoolItem) {
   if (deletingProxyId.value) return
-  const ok = await askConfirm({
-    title: '删除代理节点',
-    message:
-      p.bound_accounts > 0
-        ? `代理 ${p.endpoint} 当前仍绑定了 ${p.bound_accounts} 个账号（建议先点击「迁移」再删除）。确定仍要从代理池移除该节点？`
-        : `确定从代理资产池永久删除代理 ${p.endpoint}？`,
-    confirmText: '确认删除',
-    danger: true,
-  })
-  if (!ok) return
   deletingProxyId.value = p.id
   try {
+    const ok = await askConfirm({
+      title: '删除代理节点',
+      message:
+        p.bound_accounts > 0
+          ? `代理 ${p.endpoint} 当前仍绑定了 ${p.bound_accounts} 个账号（建议先点击「迁移」再删除）。确定仍要从代理池移除该节点？`
+          : `确定从代理资产池永久删除代理 ${p.endpoint}？`,
+      confirmText: '确认删除',
+      danger: true,
+    })
+    if (!ok || isUnmounted) return
     await api.deleteProxy(p.id)
+    if (isUnmounted) return
     proxies.value = proxies.value.filter((x) => x.id !== p.id)
     selectedProxyIds.value = selectedProxyIds.value.filter((id) => id !== p.id)
-    await loadProxies()
+    if (editingNoteId.value === p.id) cancelEditNote()
+    if (props.open) await loadProxies()
     toast(`已移除代理 ${p.endpoint}`, 'info')
   } catch (e: any) {
-    toast(e.message || '移除失败', 'error')
+    if (!isUnmounted) toast(e?.message || '移除失败', 'error')
   } finally {
-    deletingProxyId.value = null
+    if (!isUnmounted) deletingProxyId.value = null
   }
 }
 
@@ -749,7 +797,7 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
                 type="button"
                 class="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[5px] px-2.5 py-1.5 text-left text-amber-700 hover:bg-[var(--surface-hover)] disabled:opacity-45 dark:text-amber-300"
                 :disabled="rebalancing"
-                title="将高密度（≥5 号/IP）代理节点上的超额账号平滑分流至健康空闲代理（降至 ≤4 号/IP）"
+                title="将高密度（≥4 号/IP）代理节点上的超额账号平滑分流至健康空闲代理（降至 ≤3 号/IP）"
                 @click="showToolbarMenu = false; rebalanceOverloaded()"
               >
                 <span class="flex items-center gap-2">
@@ -857,7 +905,7 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
               { k: 'failed', l: `失效 (${summary.failed})` },
               { k: 'untested', l: `未测 (${summary.untested})` },
               { k: 'unbound', l: `闲置 (${unboundCount})` },
-              ...(overloadedCount > 0 ? [{ k: 'overloaded', l: `高密度≥5 (${overloadedCount})` }] : []),
+              ...(overloadedCount > 0 ? [{ k: 'overloaded', l: `高密度≥4 (${overloadedCount})` }] : []),
             ]"
             :key="tab.k"
             type="button"
@@ -1173,7 +1221,7 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
                   v-if="p.bound_accounts > 0"
                   type="button"
                   class="badge cursor-pointer tabular-nums transition hover:opacity-80 disabled:cursor-not-allowed disabled:opacity-50"
-                  :class="p.bound_accounts >= 5 ? 'badge-amber' : 'badge-blue'"
+                  :class="p.bound_accounts >= 4 ? 'badge-amber' : 'badge-blue'"
                   :disabled="isProxyModalBusy"
                   :title="`点击在账号列表中筛选绑定在 ${p.endpoint} 上的 ${p.bound_accounts} 个账号`"
                   @click="emit('filter-proxy', p.endpoint)"

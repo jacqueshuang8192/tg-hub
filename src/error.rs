@@ -145,6 +145,7 @@ pub fn is_definitive_send_error(err: &InvocationError) -> bool {
                 | "CHAT_SEND_PHOTOS_FORBIDDEN"
                 | "CHAT_SEND_VIDEOS_FORBIDDEN"
                 | "CHAT_SEND_DOCS_FORBIDDEN"
+                | "CHAT_SEND_AUDIOS_FORBIDDEN"
                 | "CHAT_SEND_STICKERS_FORBIDDEN"
                 | "CHAT_SEND_GIFS_FORBIDDEN"
                 | "CHAT_SEND_WEBPAGE_FORBIDDEN"
@@ -155,6 +156,7 @@ pub fn is_definitive_send_error(err: &InvocationError) -> bool {
                 | "CHAT_FORWARDS_RESTRICTED"
                 | "CHAT_ADMIN_REQUIRED"
                 | "USER_BANNED_IN_CHANNEL"
+                | "CHANNEL_BANNED"
                 | "CHANNEL_PRIVATE"
                 | "CHANNEL_INVALID"
                 | "CHAT_ID_INVALID"
@@ -172,15 +174,20 @@ pub fn is_definitive_send_error(err: &InvocationError) -> bool {
 }
 
 /// 判断确定性拒发错误是否属于「整群级不可发言」而允许触发自动退群：
-/// 论坛子话题级别的 `TOPIC_CLOSED` / `TOPIC_DELETED` 仅代表单个话题不可用，群内其他开放话题仍可正常群发，
-/// 绝不能因此误退整个论坛超级群。
+/// - 论坛子话题级别的 `TOPIC_CLOSED` / `TOPIC_DELETED` 仅代表单个话题不可用，群内其他开放话题仍可正常群发；
+/// - `CHAT_FORWARDS_RESTRICTED` 往往源于**来源频道/贴文开启禁止转发保护**而非目标群禁言，
+///   上述场景绝不能因此误退整个健康的已加群组。
 pub fn should_auto_leave_on_send_error(err: &InvocationError) -> bool {
     if !is_definitive_send_error(err) {
         return false;
     }
     !matches!(
         err,
-        InvocationError::Rpc(rpc) if matches!(rpc.name.as_str(), "TOPIC_CLOSED" | "TOPIC_DELETED")
+        InvocationError::Rpc(rpc)
+            if matches!(
+                rpc.name.as_str(),
+                "TOPIC_CLOSED" | "TOPIC_DELETED" | "CHAT_FORWARDS_RESTRICTED"
+            )
     )
 }
 
@@ -191,6 +198,7 @@ pub fn is_auth_invalid_error(err: &InvocationError) -> bool {
                 rpc.name.as_str(),
                 "AUTH_KEY_UNREGISTERED"
                     | "AUTH_KEY_INVALID"
+                    | "AUTH_KEY_NOT_FOUND"
                     | "AUTH_KEY_PERM_EMPTY"
                     | "SESSION_REVOKED"
                     | "AUTH_KEY_DUPLICATED"
@@ -240,10 +248,12 @@ pub fn safe_rpc_error(rpc: &RpcError) -> String {
         "CHAT_SEND_PLAIN_FORBIDDEN" => "该群组禁止发送纯文字".into(),
         "CHAT_ADMIN_REQUIRED" => "当前账号缺少所需管理员权限".into(),
         "USER_BANNED_IN_CHANNEL" => "当前账号被该群组或频道限制".into(),
+        "CHANNEL_BANNED" => "当前账号被该群组或频道限制访问".into(),
         "CHAT_SEND_MEDIA_FORBIDDEN" => "该目标禁止发送媒体".into(),
         "CHAT_SEND_PHOTOS_FORBIDDEN" => "该目标禁止发送图片".into(),
         "CHAT_SEND_VIDEOS_FORBIDDEN" => "该目标禁止发送视频".into(),
         "CHAT_SEND_DOCS_FORBIDDEN" => "该目标禁止发送文件/文档".into(),
+        "CHAT_SEND_AUDIOS_FORBIDDEN" => "该目标禁止发送音频".into(),
         "CHAT_SEND_STICKERS_FORBIDDEN" => "该目标禁止发送贴纸".into(),
         "CHAT_SEND_GIFS_FORBIDDEN" => "该目标禁止发送动图/GIF".into(),
         "CHAT_SEND_WEBPAGE_FORBIDDEN" => "该目标禁止发送网页链接预览".into(),
@@ -264,9 +274,11 @@ pub fn safe_rpc_error(rpc: &RpcError) -> String {
         "MESSAGE_ID_INVALID" | "MSG_ID_INVALID" => "转发或引用的消息不存在或已被删除".into(),
         "MEDIA_CAPTION_TOO_LONG" => "媒体配文超过 Telegram 1024 字符上限，请精简后再试".into(),
         "SESSION_PASSWORD_NEEDED" => "账号开启了两步验证，需要输入密码".into(),
-        "AUTH_KEY_UNREGISTERED" | "AUTH_KEY_INVALID" | "AUTH_KEY_PERM_EMPTY" => {
+        "AUTH_KEY_UNREGISTERED" | "AUTH_KEY_INVALID" | "AUTH_KEY_NOT_FOUND" | "AUTH_KEY_PERM_EMPTY" => {
             "登录已失效，请重新导入有效协议号".into()
         }
+        "MESSAGE_NOT_MODIFIED" => "消息内容未发生变化".into(),
+        "CHAT_NOT_MODIFIED" => "群组或频道设置未发生变化".into(),
         "SESSION_EXPIRED" => "登录会话已过期失效，请重新导入有效协议号".into(),
         "SESSION_REVOKED" => "登录已被撤销".into(),
         "AUTH_KEY_DUPLICATED" => "登录密钥被多处同时使用，请重新登录".into(),

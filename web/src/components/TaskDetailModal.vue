@@ -92,6 +92,7 @@ const canMutateTask = computed(
 
 let loadItemsSeq = 0
 let inFlightSseItems = new Map<string, TaskItemRecord>()
+let isUnmounted = false
 
 function upsertTaskInStore(record: typeof store.tasks[number]) {
   const idx = store.tasks.findIndex((t) => t.id === record.id)
@@ -129,8 +130,8 @@ async function loadItems(id: string) {
     }
     page.value = 1
   } catch (e: any) {
-    if (seq === loadItemsSeq && store.detailTaskId === id) {
-      toast(e.message || '加载明细失败', 'error')
+    if (!isUnmounted && seq === loadItemsSeq && store.detailTaskId === id) {
+      toast(e?.message || '加载明细失败', 'error')
       if (!task.value) {
         store.detailTaskId = null
       }
@@ -138,7 +139,7 @@ async function loadItems(id: string) {
   } finally {
     if (seq === loadItemsSeq) {
       inFlightSseItems.clear()
-      loading.value = false
+      if (!isUnmounted) loading.value = false
     }
   }
 }
@@ -173,6 +174,11 @@ const SENSITIVE_CFG_KEYS = new Set([
   'translate_api_key',
   'notify_tg_bot_token',
   'event_webhook_secret',
+  'token',
+  'bot_token',
+  'webhook_secret',
+  'database_url',
+  'mysql_url',
 ])
 
 function sanitizeConfigObject(val: unknown): unknown {
@@ -395,16 +401,18 @@ async function saveRename() {
   if (!task.value || savingName.value) return
   const next = nameDraft.value.trim()
   if (!next) return toast('任务名称不能为空', 'error')
+  const targetId = task.value.id
   savingName.value = true
   try {
-    const updated = await api.renameTask(task.value.id, next)
+    const updated = await api.renameTask(targetId, next)
+    if (isUnmounted) return
     upsertTaskInStore(updated)
-    editingName.value = false
+    if (store.detailTaskId === targetId) editingName.value = false
     toast('任务名称已更新', 'success')
   } catch (e: any) {
-    toast(e.message || '重命名失败', 'error')
+    if (!isUnmounted) toast(e?.message || '重命名失败', 'error')
   } finally {
-    savingName.value = false
+    if (!isUnmounted) savingName.value = false
   }
 }
 
@@ -453,6 +461,8 @@ const FAILURE_ITEM_STATES = new Set([
   '疑似冻结',
   '双向受限',
   '永久受限',
+  '受限',
+  '限时受限',
 ])
 
 const unsub = onTaskItemEvent((it) => {
@@ -464,7 +474,11 @@ const unsub = onTaskItemEvent((it) => {
   if (idx >= 0) items.value[idx] = it
   else items.value.push(it)
 })
-onBeforeUnmount(unsub)
+onBeforeUnmount(() => {
+  isUnmounted = true
+  loadItemsSeq += 1
+  unsub()
+})
 
 const filtered = computed(() => {
   const q = query.value.trim().toLowerCase()
@@ -571,6 +585,7 @@ const hasRetryableLoadedItem = computed(() => {
   if (!task.value || items.value.length === 0) return true
   return items.value.some((it) => {
     if (task.value?.kind === 'profile_edit' && !it.item_key.startsWith('acc:')) return false
+    if (it.item_key.includes(':failover:') || it.item_key.includes(':reader-failover:')) return false
     return isRetryableTaskItemState(it.state)
   })
 })
@@ -587,11 +602,11 @@ async function stop() {
   actionBusy.value = true
   try {
     await api.stopTask(task.value.id)
-    toast('已发送停止指令，等待当前请求结束', 'info')
+    if (!isUnmounted) toast('已发送停止指令，等待当前请求结束', 'info')
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '停止任务失败', 'error')
   } finally {
-    actionBusy.value = false
+    if (!isUnmounted) actionBusy.value = false
   }
 }
 
@@ -600,11 +615,11 @@ async function resume() {
   actionBusy.value = true
   try {
     await api.resumeTask(task.value.id)
-    toast('任务已恢复执行（自动跳过已完成与结果未知项）', 'success')
+    if (!isUnmounted) toast('任务已恢复执行（自动跳过已完成与结果未知项）', 'success')
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '恢复任务失败', 'error')
   } finally {
-    actionBusy.value = false
+    if (!isUnmounted) actionBusy.value = false
   }
 }
 
@@ -640,13 +655,14 @@ async function cloneCurrent() {
   actionBusy.value = true
   try {
     const next = await api.cloneTask(task.value.id)
+    if (isUnmounted) return
     upsertTaskInStore(next)
     toast('已复刻当前任务配置并启动新任务', 'success')
     store.detailTaskId = next.id
   } catch (e: any) {
-    toast(e.message || '克隆任务失败', 'error')
+    if (!isUnmounted) toast(e?.message || '克隆任务失败', 'error')
   } finally {
-    actionBusy.value = false
+    if (!isUnmounted) actionBusy.value = false
   }
 }
 
@@ -655,13 +671,14 @@ async function retryFailedCurrent() {
   actionBusy.value = true
   try {
     const next = await api.retryFailedTask(task.value.id)
+    if (isUnmounted) return
     upsertTaskInStore(next)
     toast('已启动「仅重跑失败项」任务', 'success')
     store.detailTaskId = next.id
   } catch (e: any) {
-    toast(e.message || '重跑失败项失败', 'error')
+    if (!isUnmounted) toast(e?.message || '重跑失败项失败', 'error')
   } finally {
-    actionBusy.value = false
+    if (!isUnmounted) actionBusy.value = false
   }
 }
 </script>

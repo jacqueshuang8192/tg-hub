@@ -19,18 +19,21 @@ mod warmup_tasks;
 
 #[cfg(test)]
 pub(crate) use account_tasks::{
-    apply_restriction_check_outcome, proxy_check_final_status, restriction_check_final_status,
-    run_security_harden, security_harden_item_outcome, seed_username_check_state,
+    apply_restriction_check_outcome, persist_restriction_check_outcome, proxy_check_final_status,
+    restriction_check_final_status, run_security_harden, security_harden_item_outcome,
+    seed_username_check_state, should_preserve_dead_status_on_login_check,
 };
 #[cfg(test)]
-pub(crate) use direct_tasks::select_followup_step_text;
+pub(crate) use direct_tasks::{extract_skipped_direct_list_usernames, select_followup_step_text};
 #[cfg(test)]
 pub(crate) use group_tasks::{
-    resolve_mute_archive_target_ids, run_join_groups, run_leave_groups, run_sync_groups,
-    sync_groups_item_outcome,
+    extract_mute_archive_skip_gids, resolve_mute_archive_target_ids, run_join_groups,
+    run_leave_groups, run_sync_groups, sync_groups_item_outcome,
 };
 #[cfg(test)]
-pub(crate) use profile_tasks::{profile_edit_summary_state, run_profile_edit};
+pub(crate) use profile_tasks::{
+    build_per_account_profile_plan, profile_edit_summary_state, run_profile_edit,
+};
 
 pub use auto_reply_tasks::{
     AutoReplyTaskConfig, load_auto_reply_rule_stats, match_group_auto_reply_rule,
@@ -38,22 +41,29 @@ pub use auto_reply_tasks::{
 };
 #[cfg(test)]
 pub(crate) use auto_reply_tasks::{
-    apply_rule_crm_and_assign_actions, compute_poll_flood_backoff_secs, is_fatal_auto_reply_error,
-    is_permanent_group_loss_note, is_pre_startup_dm_message, prune_cooldown_cache,
-    read_auto_reply_media_limited, record_auto_reply_rule_hit, run_auto_reply,
-    should_commit_group_auto_reply_poll, should_skip_auto_reply_user, should_stop_dm_backfill,
+    AUTO_REPLY_MAX_INLINE_WAIT_SECS, advance_dm_watermark, apply_rule_crm_and_assign_actions,
+    apply_rule_crm_and_assign_actions_with_admin, commit_dm_poll_watermarks,
+    compute_poll_flood_backoff_secs, effective_auto_reply_read_max_id,
+    group_auto_reply_cooldown_rule_key,
+    is_fatal_auto_reply_error, is_permanent_group_loss_note, is_pre_startup_dm_message,
+    is_topic_only_loss_note, message_matches_forum_topic, prune_cooldown_cache,
+    read_auto_reply_media_limited, record_auto_reply_rule_hit, render_auto_reply_static_text,
+    resolve_auto_reply_assignee_with_admin, run_auto_reply, should_commit_group_auto_reply_poll,
+    should_send_ar_off_hours_reply, should_skip_auto_reply_user, should_stop_dm_backfill,
 };
 #[cfg(test)]
 pub(crate) use broadcast_tasks::{
     RoundGroupClaimGuard, are_all_live_targets_excluded, classify_broadcast_stop_status,
-    is_broadcast_round_fully_skipped, is_target_assigned_in_round,
-    is_target_assigned_in_round_with_capped, is_target_assigned_in_round_with_exclusions,
-    quota_pause_item_state, run_broadcast,
+    collect_previous_msg_ids_to_delete, count_live_capped_accounts,
+    exclude_broadcast_target_after_failure, is_broadcast_round_fully_skipped,
+    is_target_assigned_in_round, is_target_assigned_in_round_with_capped,
+    is_target_assigned_in_round_with_exclusions, quota_pause_item_state, run_broadcast,
 };
+pub(crate) use direct_tasks::parse_direct_list_target;
 #[cfg(test)]
 pub(crate) use direct_tasks::{
     BoundedSeenSet, DirectSendGate, direct_task_final_status, evaluate_direct_send_gate,
-    parse_direct_list_target, precheck_direct_send_gate, run_direct,
+    is_own_direct_pool_uid, precheck_direct_send_gate, run_direct,
     should_release_dedup_on_direct_outcome, should_retry_direct_recipient_on_sender_failover,
 };
 pub use growth_ops_tasks::{
@@ -62,32 +72,42 @@ pub use growth_ops_tasks::{
 pub(crate) use growth_ops_tasks::{extract_clean_username, parse_invite_group_id};
 #[cfg(test)]
 pub(crate) use growth_ops_tasks::{
-    classify_post_engage_result, classify_post_engage_result_with_cancel,
-    classify_spam_appeal_outcome, is_invite_sender_retire_error, is_protected_clean_dialog_user,
-    is_spam_appeal_terminal_reply, lookup_dialog_peer_by_id, resolve_discussion_target,
-    resolve_engage_post_links, run_clean_dialogs, run_invite_group, run_post_engage,
-    run_spam_appeal,
+    classify_invite_target_skip_rpc, classify_post_engage_result,
+    classify_post_engage_result_with_cancel, classify_spam_appeal_outcome,
+    dedup_account_ids_ordered, is_invite_sender_retire_error, is_protected_clean_dialog_user,
+    is_spam_appeal_terminal_reply, lookup_dialog_peer_by_id, post_engage_item_key,
+    resolve_discussion_target, resolve_engage_post_links, run_clean_dialogs, run_invite_group,
+    run_post_engage, run_spam_appeal,
 };
 pub use relay_tasks::{
     ChannelRelayTaskConfig, TextReplacementRule, apply_relay_body_pipeline, combine_relay_affixes,
-    find_bot_relay_self_loop, fit_relay_text_with_affixes, normalize_bot_relay_targets,
+    find_bot_relay_self_loop, find_bot_relay_self_loop_with_storage, fit_relay_text_with_affixes,
+    normalize_bot_relay_targets,
     render_relay_footer, should_skip_relay_content_ext, validate_relay_replacements,
 };
 #[cfg(test)]
 pub(crate) use relay_tasks::{
     append_rendered_relay_footer, apply_relay_text_pipeline, compute_backfill_watermark,
     compute_relay_dedup_fingerprint, compute_relay_poll_sleep_secs,
-    fit_relay_text_to_telegram_limit, format_relay_item_key, group_relay_units,
-    resolve_standby_peer, run_channel_relay, sanitize_relay_document_filename,
-    should_commit_relay_poll, should_skip_empty_relay_unit, should_skip_relay_content,
+    compute_topic_backfill_watermark, fit_relay_text_to_telegram_limit, format_relay_item_key,
+    group_relay_units, has_deliverable_relay_target, has_live_cross_account_relay_target,
+    is_bot_token_unauthorized, load_watermarks,
+    parse_relay_watermark_key, rebind_and_prune_relay_reader_targets, relay_watermark_key,
+    render_relay_bot_buttons,
+    resolve_standby_peer, run_channel_relay, sanitize_relay_document_filename, save_watermarks,
+    should_commit_relay_poll, should_preload_relay_media_for_bot, should_skip_empty_relay_unit,
+    should_skip_relay_content,
 };
 pub use warmup_tasks::{WarmupTaskConfig, prune_warmup_runs_for_accounts};
 #[cfg(test)]
 pub(crate) use warmup_tasks::{
-    canonical_p2p_pair_key, extract_completed_p2p_state, record_warmup_success_and_maybe_graduate,
-    run_warmup, sanitize_non_empty_pool, should_count_warmup_account_success,
+    canonical_p2p_pair_key, extract_completed_p2p_state, p2p_succeeded_participant_indices,
+    record_warmup_success_and_maybe_graduate, should_graduate_in_warmup_phase1, run_warmup,
+    sanitize_non_empty_pool, should_count_warmup_account_success,
 };
-pub(crate) use warmup_tasks::{clean_channel_username, resolve_warmup_account_ids};
+pub(crate) use warmup_tasks::{
+    clean_channel_username, is_telegram_reserved_path_segment, resolve_warmup_account_ids,
+};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -496,7 +516,7 @@ pub(crate) fn pick_standby_account(
         .filter(|acc| {
             !exclude_ids.contains(&acc.id)
                 && acc.status == "可用"
-                && !matches!(acc.restriction_status.as_str(), "双向受限" | "永久受限")
+                && !crate::models::is_restricted_account_status(&acc.restriction_status)
                 && acc.tags.iter().any(|t| {
                     t.trim()
                         .trim_start_matches('#')

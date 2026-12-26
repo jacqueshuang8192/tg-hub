@@ -62,6 +62,98 @@ const pendingAsFile = ref(false)
 const pendingSpoiler = ref(false)
 const sendSilent = ref(false)
 const sendNoWebpage = ref(false)
+const sendParseMode = ref<'plain' | 'markdown' | 'html'>(loadSavedParseMode())
+
+function loadSavedParseMode(): 'plain' | 'markdown' | 'html' {
+  try {
+    const v = localStorage.getItem('tg_chat_parse_mode')
+    if (v === 'markdown' || v === 'html') return v
+  } catch {
+    // ignore storage errors
+  }
+  return 'plain'
+}
+
+function cycleParseMode() {
+  const next: 'plain' | 'markdown' | 'html' =
+    sendParseMode.value === 'plain'
+      ? 'markdown'
+      : sendParseMode.value === 'markdown'
+        ? 'html'
+        : 'plain'
+  sendParseMode.value = next
+  try {
+    localStorage.setItem('tg_chat_parse_mode', next)
+  } catch {
+    // ignore storage errors
+  }
+}
+
+/**
+ * 插入快捷话术模板时，按当前对话上下文安全展开随机码（`{{rand4}}` / `{{rand6}}` / `{{rand8}}`）、
+ * Spintax（`{你好|哈喽}`，兼容嵌套如 `{欢迎 {{name}}|您好 {{name}}}`）与常用变量
+ * （`{{name}}` / `{{first_name}}` / `{first_name}` / `{{username}}` / `{{group_title}}` / `{{date}}` / `{{time}}`），
+ * 先保护变量占位符再展开 Spintax，最后单遍替换变量，杜绝客户昵称含 `{`/`|` 触发二次注入。
+ */
+function hydrateTemplateForDialog(raw: string): string {
+  const randAlphabet = 'abcdefghjkmnpqrstuvwxyz23456789'
+  const genRand = (width: number) => {
+    let out = ''
+    for (let i = 0; i < width; i++) {
+      out += randAlphabet[Math.floor(Math.random() * randAlphabet.length)]
+    }
+    return out
+  }
+  const now = new Date()
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const dateStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`
+  const timeStr = `${pad(now.getHours())}:${pad(now.getMinutes())}`
+  const nameVal = (props.dialog.title || '').trim() || '朋友'
+  const unameRaw = (props.dialog.username || '').trim().replace(/^@/, '')
+  const unameVal = unameRaw ? `@${unameRaw}` : nameVal
+  const vars: Record<string, string> = {
+    name: nameVal,
+    first_name: nameVal,
+    username: unameVal,
+    group_title: nameVal,
+    group: nameVal,
+    chat_title: nameVal,
+    date: dateStr,
+    time: timeStr,
+  }
+
+  // 1. 先展开 {{rand4}} / {{rand6}} / {{rand8}}（与后端 render_spintax 对齐）
+  let work = raw
+    .replace(/\{\{rand4\}\}/g, () => genRand(4))
+    .replace(/\{\{rand6\}\}/g, () => genRand(6))
+    .replace(/\{\{rand8\}\}/g, () => genRand(8))
+
+  // 2. 用私用区哨兵临时保护已知变量占位符，使 `{欢迎 {{name}}|您好 {{name}}}` 能正确展开 Spintax 且客户名不会注入语法
+  const savedKeys: string[] = []
+  work = work.replace(/\{\{([a-z_]+)\}\}|\{([a-z_]+)\}/g, (match, k1?: string, k2?: string) => {
+    const key = k1 || k2 || ''
+    if (!Object.prototype.hasOwnProperty.call(vars, key)) return match
+    const idx = savedKeys.length
+    savedKeys.push(key)
+    return `\uE000${idx}\uE001`
+  })
+
+  // 3. 由内向外迭代展开 Spintax `{a|b|c}`（最多 128 次防异常输入死循环）
+  for (let i = 0; i < 128; i++) {
+    const next = work.replace(/\{([^{}\r\n]+\|[^{}\r\n]+)\}/g, (_m, inner: string) => {
+      const parts = inner.split('|')
+      return parts[Math.floor(Math.random() * parts.length)] ?? ''
+    })
+    if (next === work) break
+    work = next
+  }
+
+  // 4. 单遍回填受保护变量（不再二次扫描客户名内容）
+  return work.replace(/\uE000(\d+)\uE001/g, (_m, idxStr: string) => {
+    const key = savedKeys[Number(idxStr)]
+    return key ? vars[key] : ''
+  })
+}
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const docInputRef = ref<HTMLInputElement | null>(null)
 const showQuickTemplates = ref(false)
@@ -92,36 +184,39 @@ async function createQuickTemplate() {
   savingQuickTpl.value = true
   try {
     await api.saveTemplate({ name, category: 'direct', content })
+    if (isUnmounted) return
     await refreshTemplates()
+    if (isUnmounted) return
     newQuickTplName.value = ''
     newQuickTplContent.value = ''
     showAddQuickTpl.value = false
     toast(`快捷话术「/${name}」已保存`, 'success')
   } catch (e: any) {
-    toast(e.message || '保存快捷话术失败', 'error')
+    if (!isUnmounted) toast(e?.message || '保存快捷话术失败', 'error')
   } finally {
-    savingQuickTpl.value = false
+    if (!isUnmounted) savingQuickTpl.value = false
   }
 }
 
 async function removeQuickTemplate(tpl: MessageTemplate) {
   if (deletingQuickTplId.value) return
-  const ok = await askConfirm({
-    title: '删除团队快捷话术',
-    message: `确定永久删除快捷话术「/${tpl.name}」？删除后将从全部群发与私信模板列表中移除。`,
-    confirmText: '确认删除',
-    danger: true,
-  })
-  if (!ok) return
   deletingQuickTplId.value = tpl.id
   try {
+    const ok = await askConfirm({
+      title: '删除团队快捷话术',
+      message: `确定永久删除快捷话术「/${tpl.name}」？删除后将从全部群发与私信模板列表中移除。`,
+      confirmText: '确认删除',
+      danger: true,
+    })
+    if (!ok || isUnmounted) return
     await api.deleteTemplate(tpl.id)
+    if (isUnmounted) return
     await refreshTemplates()
     toast(`已删除话术「${tpl.name}」`, 'info')
   } catch (e: any) {
-    toast(e.message || '删除快捷话术失败', 'error')
+    if (!isUnmounted) toast(e?.message || '删除快捷话术失败', 'error')
   } finally {
-    deletingQuickTplId.value = null
+    if (!isUnmounted) deletingQuickTplId.value = null
   }
 }
 const sending = ref(false)
@@ -188,9 +283,13 @@ const selectedAiRuleId = ref('')
 const aiPromptRules = computed(() =>
   store.autoReplyRules.filter((r) => Boolean(r.ai_prompt?.trim() || r.reply_text?.trim())),
 )
+let isUnmounted = false
+let aiDraftSeq = 0
+let translateSeq = 0
 
 async function generateAiDraft() {
-  if (aiDrafting.value || !props.accountId) return
+  if (!props.accountId) return
+  const seq = ++aiDraftSeq
   const reqAccountId = props.accountId
   const reqDialogId = props.dialog.dialog_id
   const reqKey = `${reqAccountId}:${reqDialogId}`
@@ -209,7 +308,7 @@ async function generateAiDraft() {
       recent_messages: recent,
     })
     // 防快速切换对话时旧请求的 AI 拟稿覆盖新对话输入框（仅落盘至原对话草稿，不污染当前输入框）
-    if (`${props.accountId}:${props.dialog.dialog_id}` !== reqKey) {
+    if (isUnmounted || seq !== aiDraftSeq || `${props.accountId}:${props.dialog.dialog_id}` !== reqKey) {
       setChatDraft(reqAccountId, reqDialogId, res.draft)
       return
     }
@@ -220,39 +319,44 @@ async function generateAiDraft() {
         : ''
     toast(`AI 已根据最近对话起草回复${kbNote}，请审阅微调后按 Enter 发送`, 'success')
   } catch (e: any) {
-    if (`${props.accountId}:${props.dialog.dialog_id}` === reqKey) {
-      toast(e.message || 'AI 拟稿失败', 'error')
+    if (!isUnmounted && seq === aiDraftSeq && `${props.accountId}:${props.dialog.dialog_id}` === reqKey) {
+      toast(e?.message || 'AI 拟稿失败', 'error')
     }
   } finally {
-    aiDrafting.value = false
+    if (!isUnmounted && seq === aiDraftSeq) aiDrafting.value = false
   }
 }
 
 async function translateDraftText() {
   const raw = replyText.value.trim()
-  if (!raw || translatingDraft.value) return
+  if (!raw) return
+  const seq = ++translateSeq
   const reqKey = `${props.accountId}:${props.dialog.dialog_id}`
   const targetLang = translateTargetLang.value
   translatingDraft.value = true
   try {
     const res = await api.translateInboxText(raw, targetLang)
-    if (`${props.accountId}:${props.dialog.dialog_id}` !== reqKey) return
+    if (isUnmounted || seq !== translateSeq || `${props.accountId}:${props.dialog.dialog_id}` !== reqKey) return
     replyText.value = res.translated
     toast(`已译为 ${targetLang}，确认无误后按 Enter 发送`, 'success')
   } catch (e: any) {
-    if (`${props.accountId}:${props.dialog.dialog_id}` === reqKey) {
-      toast(e.message || '翻译失败', 'error')
+    if (!isUnmounted && seq === translateSeq && `${props.accountId}:${props.dialog.dialog_id}` === reqKey) {
+      toast(e?.message || '翻译失败', 'error')
     }
   } finally {
-    translatingDraft.value = false
+    if (!isUnmounted && seq === translateSeq) translatingDraft.value = false
   }
 }
 
-/** 切换对话或账号时自动恢复新对话未发草稿，同时重置待发送附件；搭配 `flush: 'sync'` 杜绝微任务延迟误写回旧/新草稿。 */
+/** 切换对话或账号时自动恢复新对话未发草稿，同时重置待发送附件与在途 AI/翻译态；搭配 `flush: 'sync'` 杜绝微任务延迟误写回旧/新草稿。 */
 let syncingDraft = false
 watch(
   () => `${props.accountId}:${props.dialog.dialog_id}`,
   (_next, _prev) => {
+    aiDraftSeq += 1
+    translateSeq += 1
+    aiDrafting.value = false
+    translatingDraft.value = false
     syncingDraft = true
     try {
       replyText.value = getChatDraft(props.accountId, props.dialog.dialog_id)
@@ -410,6 +514,9 @@ async function sendReply() {
       if (!wasAsFile && pendingSpoiler.value) {
         fd.append('spoiler', '1')
       }
+      if (sendParseMode.value !== 'plain') {
+        fd.append('parse_mode', sendParseMode.value)
+      }
       fd.append('text', body)
       fd.append('dialog_title', props.dialog.title)
       fd.append('file', pendingImage.value, pendingImage.value.name || 'attachment.bin')
@@ -428,6 +535,7 @@ async function sendReply() {
         schedule_date: schedSec,
         silent: sendSilent.value,
         no_webpage: sendNoWebpage.value,
+        parse_mode: sendParseMode.value,
       })
       sentMsg = res.message
       isScheduled = Boolean(res.scheduled)
@@ -437,7 +545,7 @@ async function sendReply() {
 
     const previewText = body ? body.slice(0, 120) : wasAsFile ? '[文件]' : '[图片]'
     clearChatDraft(reqAccountId, reqDialogId)
-    if (`${props.accountId}:${props.dialog.dialog_id}` === reqKey) {
+    if (!isUnmounted && `${props.accountId}:${props.dialog.dialog_id}` === reqKey) {
       replyText.value = ''
       scheduleLocal.value = ''
       showScheduleBar.value = false
@@ -449,9 +557,9 @@ async function sendReply() {
       }
     }
   } catch (e: any) {
-    toast(e.message || '发送失败', 'error')
+    if (!isUnmounted) toast(e?.message || '发送失败', 'error')
   } finally {
-    sending.value = false
+    if (!isUnmounted) sending.value = false
   }
 }
 
@@ -480,8 +588,14 @@ watch(slashMatches, () => {
 })
 
 function pickSlashTemplate(content: string) {
-  replyText.value = content
+  replyText.value = hydrateTemplateForDialog(content)
   slashActiveIdx.value = 0
+}
+
+function appendQuickTemplate(content: string) {
+  const hydrated = hydrateTemplateForDialog(content)
+  replyText.value = replyText.value ? `${replyText.value}\n${hydrated}` : hydrated
+  showQuickTemplates.value = false
 }
 
 function onComposerKeydown(e: KeyboardEvent) {
@@ -517,6 +631,9 @@ function onComposerKeydown(e: KeyboardEvent) {
 }
 
 onBeforeUnmount(() => {
+  isUnmounted = true
+  aiDraftSeq += 1
+  translateSeq += 1
   clearPendingAttachment()
 })
 </script>
@@ -724,12 +841,7 @@ onBeforeUnmount(() => {
               type="button"
               class="cursor-pointer px-2 py-1 text-[11.5px] font-medium text-[var(--ink)] hover:bg-[var(--surface-hover)]"
               :title="tpl.content"
-              @click="
-                () => {
-                  replyText = replyText ? `${replyText}\n${tpl.content}` : tpl.content
-                  showQuickTemplates = false
-                }
-              "
+              @click="appendQuickTemplate(tpl.content)"
             >
               /{{ tpl.name }}
             </button>
@@ -746,6 +858,25 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </template>
+    </div>
+
+    <div
+      v-if="dialog.can_send && sendParseMode !== 'plain'"
+      class="mb-1.5 flex flex-wrap items-center justify-between gap-2 rounded-[5px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-2.5 py-1 text-[11px] text-[var(--muted)]"
+    >
+      <span v-if="sendParseMode === 'markdown'">
+        <strong class="text-[var(--accent)]">Markdown 富文本模式</strong>：支持
+        <code class="mono">**粗体**</code> <code class="mono">*斜体*</code> <code class="mono">`代码`</code>
+        <code class="mono">[链接](https://...)</code>
+      </span>
+      <span v-else>
+        <strong class="text-[var(--accent)]">HTML 富文本模式</strong>：支持
+        <code class="mono">&lt;b&gt;粗体&lt;/b&gt;</code> <code class="mono">&lt;i&gt;斜体&lt;/i&gt;</code>
+        <code class="mono">&lt;code&gt;代码&lt;/code&gt;</code> <code class="mono">&lt;tg-spoiler&gt;防剧透&lt;/tg-spoiler&gt;</code>
+      </span>
+      <button type="button" class="text-[10.5px] text-[var(--accent)] hover:underline" @click="sendParseMode = 'plain'">
+        切回纯文本
+      </button>
     </div>
 
     <div
@@ -810,6 +941,20 @@ onBeforeUnmount(() => {
         @click="sendSilent = !sendSilent"
       >
         <BellOff class="h-4 w-4" />
+      </button>
+      <button
+        type="button"
+        class="btn h-10 shrink-0 px-2 text-[11px] font-semibold"
+        :class="sendParseMode !== 'plain' ? '!bg-[var(--accent)] !text-[var(--accent-ink)]' : ''"
+        :disabled="sending"
+        :title="
+          sendParseMode === 'plain'
+            ? '当前：纯文本模式（点击切换 Markdown / HTML 富文本发送，同时支持图片/附件配文）'
+            : `当前：${sendParseMode.toUpperCase()} 富文本模式（点击循环切换格式）`
+        "
+        @click="cycleParseMode"
+      >
+        {{ sendParseMode === 'plain' ? '纯' : sendParseMode === 'markdown' ? 'MD' : 'HTML' }}
       </button>
       <button
         v-if="!pendingImage"

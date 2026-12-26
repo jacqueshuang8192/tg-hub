@@ -2,10 +2,11 @@
 /**
  * 操作流水日志视图：支持按手机号、状态、日期区间与关键字组合查询，并提供 CSV / JSON 导出与清空。
  */
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ChevronDown, Copy, Download, FileSpreadsheet, RefreshCw, Search, Trash2, X } from 'lucide-vue-next'
 import { api, downloadAuthenticatedFile, statusBadgeClass } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
+import { useEscapeKey } from '../composables/useEscapeKey'
 import { askConfirm, store, toast } from '../stores/app'
 
 const search = ref('')
@@ -22,6 +23,19 @@ const clearing = ref(false)
 const exporting = ref<'csv' | 'json' | null>(null)
 const showLogExportMenu = ref(false)
 let logLoadSeq = 0
+let isUnmounted = false
+
+useEscapeKey(
+  () => showLogExportMenu.value,
+  () => {
+    showLogExportMenu.value = false
+  },
+)
+
+onBeforeUnmount(() => {
+  isUnmounted = true
+  logLoadSeq += 1
+})
 
 const serverRows = ref<typeof store.logs | null>(null)
 const failureCategoryFilter = ref('')
@@ -68,6 +82,8 @@ const ERROR_STATES = new Set([
   '结果未知',
   '双向受限',
   '永久受限',
+  '受限',
+  '限时受限',
   '登录失效',
   '疑似冻结',
   '连接失败',
@@ -99,7 +115,7 @@ const baseFiltered = computed(() => {
     if (
       quickPreset.value === 'audit' &&
       !l.operator &&
-      !AUDIT_OP_KEYWORDS.some((kw) => l.op.includes(kw))
+      !AUDIT_OP_KEYWORDS.some((kw) => (l.op || '').toLowerCase().includes(kw.toLowerCase()))
     ) {
       return false
     }
@@ -156,16 +172,27 @@ const filteredSummary = computed(() => {
 function normalizeLogFailureReason(note: string, state: string): { label: string; query: string } {
   const raw = (note || '').trim()
   if (!raw) return { label: state || '未知异常', query: state || '' }
-  if (/FLOOD_WAIT[_\s]?\d+/i.test(raw)) return { label: 'FLOOD_WAIT 频控限流', query: 'FLOOD_WAIT' }
-  if (/SLOWMODE_WAIT[_\s]?\d+/i.test(raw)) return { label: 'SLOWMODE_WAIT 慢速模式', query: 'SLOWMODE_WAIT' }
-  if (/PEER_FLOOD/i.test(raw)) return { label: 'PEER_FLOOD 陌生人风控', query: 'PEER_FLOOD' }
-  if (/USER_PRIVACY_RESTRICTED/i.test(raw)) {
-    return { label: 'USER_PRIVACY_RESTRICTED 隐私拦截', query: 'USER_PRIVACY_RESTRICTED' }
+  if (/SLOWMODE_WAIT[_\s]?\d+|慢速模式/i.test(raw)) {
+    return { label: 'SLOWMODE_WAIT 慢速模式', query: '慢速' }
+  }
+  if (/PEER_FLOOD|反垃圾限制/i.test(raw) || ['双向受限', '永久受限', '受限', '限时受限'].includes(state)) {
+    return { label: 'PEER_FLOOD 陌生人风控', query: '反垃圾' }
+  }
+  if (/FLOOD_WAIT[_\s]?\d+|平台限流|频控限流/i.test(raw)) {
+    return { label: 'FLOOD_WAIT 频控限流', query: '限流' }
+  }
+  if (/USER_PRIVACY_RESTRICTED|隐私设置|禁止被陌生人/i.test(raw)) {
+    return { label: 'USER_PRIVACY_RESTRICTED 隐私拦截', query: '隐私' }
   }
   const authHit = raw.match(/AUTH_KEY_UNREGISTERED|SESSION_REVOKED|USER_DEACTIVATED/i)
-  if (authHit) return { label: '会话失效 / 账号被封', query: authHit[0] }
-  if (/FROZEN_METHOD_INVALID|FROZEN_PARTICIPANT_MISSING|疑似冻结/i.test(raw)) {
-    return { label: '账号疑似受限 / 冻结', query: 'FROZEN' }
+  if (authHit || /登录已失效|登录失效|登录已被撤销|密钥被多处同时使用|账号已被停用|封禁/i.test(raw)) {
+    return { label: '会话失效 / 账号被封', query: authHit ? authHit[0] : '失效' }
+  }
+  if (/FROZEN_METHOD_INVALID|FROZEN_PARTICIPANT_MISSING|疑似冻结|冻结限制|已冻结/i.test(raw)) {
+    return { label: '账号疑似受限 / 冻结', query: '冻结' }
+  }
+  if (/CHAT_WRITE_FORBIDDEN|CHAT_SEND_PLAIN_FORBIDDEN|CHAT_RESTRICTED|禁言|不允许当前账号发送|禁止发送纯文字|无发言权/i.test(raw)) {
+    return { label: '群组禁言 / 无发言权限', query: '禁言' }
   }
   if (/超时|timeout|timed out/i.test(raw)) return { label: '网络 / 代理连接超时', query: '超时' }
   const label = raw.length > 30 ? `${raw.slice(0, 30)}…` : raw
@@ -268,6 +295,21 @@ function onOperatorSelectChange() {
   ) {
     quickPreset.value = 'all'
   }
+  if (serverRows.value !== null && !dateFrom.value && !dateTo.value) {
+    clearServerSnapshot()
+  }
+  page.value = 1
+}
+
+function onLocalDimensionSelectChange() {
+  if (serverRows.value !== null && !dateFrom.value && !dateTo.value) {
+    clearServerSnapshot()
+  }
+  page.value = 1
+}
+
+function clearSearchInput() {
+  search.value = ''
   if (serverRows.value !== null && !dateFrom.value && !dateTo.value) {
     clearServerSnapshot()
   }
@@ -390,7 +432,7 @@ async function reload() {
       date_to: dateTo.value || undefined,
       q: search.value.trim() || undefined,
     })
-    if (seq !== logLoadSeq) return
+    if (isUnmounted || seq !== logLoadSeq) return
     if (hasServerFilters.value) {
       serverRows.value = rows
     } else {
@@ -400,9 +442,9 @@ async function reload() {
     page.value = 1
     toast(`已从服务端查询 ${rows.length} 条记录`, 'info')
   } catch (e: any) {
-    if (seq === logLoadSeq) toast(e.message || '查询服务端日志失败', 'error')
+    if (!isUnmounted && seq === logLoadSeq) toast(e?.message || '查询服务端日志失败', 'error')
   } finally {
-    if (seq === logLoadSeq) reloading.value = false
+    if (!isUnmounted && seq === logLoadSeq) reloading.value = false
   }
 }
 
@@ -421,12 +463,12 @@ async function resetFilters() {
   reloading.value = true
   try {
     const rows = await api.listLogs(400)
-    if (seq !== logLoadSeq) return
+    if (isUnmounted || seq !== logLoadSeq) return
     store.logs = rows
   } catch (e: any) {
-    if (seq === logLoadSeq) toast(e.message || '重置加载日志失败', 'error')
+    if (!isUnmounted && seq === logLoadSeq) toast(e?.message || '重置加载日志失败', 'error')
   } finally {
-    if (seq === logLoadSeq) reloading.value = false
+    if (!isUnmounted && seq === logLoadSeq) reloading.value = false
   }
 }
 
@@ -440,8 +482,9 @@ async function clearLogs() {
       confirmText: '确认清除',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     await api.clearLogs()
+    if (isUnmounted) return
     ++logLoadSeq
     reloading.value = false
     serverRows.value = null
@@ -450,9 +493,9 @@ async function clearLogs() {
     page.value = 1
     toast('历史记录已清除', 'success')
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '清除历史记录失败', 'error')
   } finally {
-    clearing.value = false
+    if (!isUnmounted) clearing.value = false
   }
 }
 
@@ -534,7 +577,7 @@ async function exportCsv() {
             type="button"
             class="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--muted)] hover:text-[var(--ink)]"
             title="清除搜索词"
-            @click="search = ''; page = 1"
+            @click="clearSearchInput"
           >
             <X class="h-3.5 w-3.5" />
           </button>
@@ -604,7 +647,7 @@ async function exportCsv() {
           :options="phoneFilterOptions"
           size="xs"
           fit
-          @change="page = 1"
+          @change="onLocalDimensionSelectChange"
         />
         <AppSelect
           v-model="stateFilter"
@@ -617,12 +660,14 @@ async function exportCsv() {
             { value: '正常', label: '正常' },
             { value: '双向受限', label: '双向受限' },
             { value: '永久受限', label: '永久受限' },
+            { value: '限时受限', label: '限时受限' },
+            { value: '受限', label: '受限' },
             { value: '登录失效', label: '登录失效' },
             { value: '疑似冻结', label: '疑似冻结' },
           ]"
           size="xs"
           fit
-          @change="page = 1"
+          @change="onLocalDimensionSelectChange"
         />
         <AppSelect
           v-if="distinctOperators.length > 0 || Boolean(operatorFilter)"

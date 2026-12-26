@@ -1749,6 +1749,69 @@ impl SqliteStore {
         Self::get_account_on(&conn, id)
     }
 
+    /// 仅定向更新账号资料与状态列（姓名/用户名/手机号/简介/主状态），防止并发覆写标签/备注/代理连接/风控诊断或复活已删账号；
+    /// 当 `preserve_dead_status` 为 `true` 时，若库中已处于「登录失效」或「疑似冻结」则绝不被覆盖回「可用」。
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_account_profile_fields(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        username: Option<&str>,
+        phone: Option<&str>,
+        about: Option<Option<&str>>,
+        status: Option<&str>,
+        preserve_dead_status: bool,
+        updated_at: &str,
+    ) -> AppResult<Option<AccountRecord>> {
+        let mut set_clauses: Vec<String> = Vec::new();
+        let mut values: Vec<rusqlite::types::Value> = Vec::new();
+        values.push(rusqlite::types::Value::Text(id.to_string()));
+
+        let push_text = |col: &str, val: &str, clauses: &mut Vec<String>, vals: &mut Vec<rusqlite::types::Value>| {
+            vals.push(rusqlite::types::Value::Text(val.to_string()));
+            clauses.push(format!("{col} = ?{}", vals.len()));
+        };
+
+        if let Some(v) = name {
+            push_text("name", v, &mut set_clauses, &mut values);
+        }
+        if let Some(v) = username {
+            push_text("username", v, &mut set_clauses, &mut values);
+        }
+        if let Some(v) = phone {
+            push_text("phone", v, &mut set_clauses, &mut values);
+        }
+        if let Some(ab_opt) = about {
+            match ab_opt {
+                Some(s) => push_text("about", s, &mut set_clauses, &mut values),
+                None => {
+                    values.push(rusqlite::types::Value::Null);
+                    set_clauses.push(format!("about = ?{}", values.len()));
+                }
+            }
+        }
+        if let Some(st) = status {
+            values.push(rusqlite::types::Value::Text(st.to_string()));
+            if preserve_dead_status {
+                set_clauses.push(format!(
+                    "status = CASE WHEN status IN ('登录失效', '疑似冻结') THEN status ELSE ?{} END",
+                    values.len()
+                ));
+            } else {
+                set_clauses.push(format!("status = ?{}", values.len()));
+            }
+        }
+        if set_clauses.is_empty() {
+            let conn = self.db_conn();
+            return Self::get_account_on(&conn, id);
+        }
+        push_text("updated_at", updated_at, &mut set_clauses, &mut values);
+        let sql = format!("UPDATE accounts SET {} WHERE id = ?1", set_clauses.join(", "));
+        let conn = self.db_conn();
+        conn.execute(&sql, rusqlite::params_from_iter(values.iter()))?;
+        Self::get_account_on(&conn, id)
+    }
+
     pub fn delete_accounts(&self, ids: &[String]) -> AppResult<usize> {
         if ids.is_empty() {
             return Ok(0);
@@ -2439,8 +2502,13 @@ impl SqliteStore {
         let tx = conn.unchecked_transaction()?;
         let mut inserted = 0usize;
         {
+            // 备份恢复/迁移时若备份携带 blacklist 而现库仅记录 sent/sending，原子升级为 blacklist，同时绝不把 blacklist 降级为 sent
             let mut stmt = tx.prepare_cached(
-                "INSERT OR IGNORE INTO recipients(user_id, status, sender_id, updated) VALUES(?1, ?2, ?3, ?4)",
+                "INSERT INTO recipients(user_id, status, sender_id, updated) VALUES(?1, ?2, ?3, ?4)
+                 ON CONFLICT(user_id) DO UPDATE SET
+                     status = 'blacklist',
+                     updated = excluded.updated
+                 WHERE excluded.status = 'blacklist' AND recipients.status != 'blacklist'",
             )?;
             for entry in entries {
                 if entry.user_id <= 0 {
@@ -3241,13 +3309,24 @@ impl SqliteStore {
 
     /// 跨全表重命名/合并或清空 CRM 线索池分组标签（`to_tag = ""` 表示清空标签；忽略 `#` 前缀与 ASCII 大小写）。
     pub fn rewrite_lead_tag(&self, from_tag: &str, to_tag: &str) -> AppResult<usize> {
+        let norm_from = from_tag.trim().trim_start_matches('#').trim();
+        if norm_from.is_empty() {
+            return Ok(0);
+        }
+        let norm_to: String = to_tag
+            .trim()
+            .trim_start_matches('#')
+            .trim()
+            .chars()
+            .take(64)
+            .collect();
         let conn = self.db_conn();
         let n = conn.execute(
             "UPDATE lead_pool
              SET tag = ?2, updated_at = ?3
              WHERE LOWER(TRIM(LTRIM(TRIM(tag), '#'))) = LOWER(?1)
                AND tag != ?2",
-            params![from_tag, to_tag, now_str()],
+            params![norm_from, norm_to, now_str()],
         )?;
         Ok(n)
     }
@@ -3391,12 +3470,15 @@ impl SqliteStore {
                 } else {
                     dn.status
                 };
-                conn.execute(
+                let n = conn.execute(
                     "UPDATE dialog_notes
                      SET assignee = ?3, status = ?4, updated_at = ?5
                      WHERE account_id = ?1 AND dialog_id = ?2 AND TRIM(assignee) = ''",
                     params![account_id, dialog_id, clean_assignee, next_status, updated_at],
                 )?;
+                if n == 0 {
+                    return Ok(None);
+                }
                 Ok(Some(DialogNoteRecord {
                     account_id: account_id.to_string(),
                     dialog_id,
@@ -3408,11 +3490,14 @@ impl SqliteStore {
                 }))
             }
             None => {
-                conn.execute(
-                    "INSERT INTO dialog_notes(account_id, dialog_id, assignee, note, status, follow_up_at, updated_at)
+                let n = conn.execute(
+                    "INSERT OR IGNORE INTO dialog_notes(account_id, dialog_id, assignee, note, status, follow_up_at, updated_at)
                      VALUES(?1, ?2, ?3, '', 'following', '', ?4)",
                     params![account_id, dialog_id, clean_assignee, updated_at],
                 )?;
+                if n == 0 {
+                    return Ok(None);
+                }
                 Ok(Some(DialogNoteRecord {
                     account_id: account_id.to_string(),
                     dialog_id,

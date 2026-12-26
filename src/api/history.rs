@@ -1,6 +1,6 @@
 //! 账号对话与历史消息 HTTP 接口（对话列表、历史分页/筛选、Range 流式媒体代理、已读回执、在线回复/发图/撤回与导出）。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use axum::Json;
 use axum::extract::{Extension, Multipart, Path, Query, State};
@@ -16,13 +16,34 @@ use crate::telegram::history_ops::{
     HistoryQuery, delete_dialog_message, delete_scheduled_message, edit_dialog_message,
     fetch_account_otp_messages, fetch_all_dialogs, fetch_dialog_messages, fetch_message_media,
     fetch_scheduled_messages,
-    format_messages_as_txt, is_valid_dialog_action, lookup_cached_media_file, mark_dialog_read,
+    format_messages_as_csv, format_messages_as_markdown, format_messages_as_txt,
+    is_valid_dialog_action, lookup_cached_media_file,
+    mark_dialog_read_with_max_id,
     normalize_mark_all_read_scope, normalize_telegram_username_input, parse_access_hash_str,
     parse_valid_schedule_date, perform_dialog_action, pin_dialog_message, react_dialog_message,
     read_file_byte_range, resolve_peer_to_dialog, sanitize_upload_filename,
     select_unread_dialogs_for_scope, send_dialog_media, send_dialog_reply,
     send_scheduled_message_now,
 };
+
+/// 统一校验对话 ID 有效性：禁止 `0` 与会触发 `.abs()`/`PeerId` 溢出的 `i64::MIN`。
+#[inline]
+pub(crate) fn is_valid_dialog_id(dialog_id: i64) -> bool {
+    dialog_id != 0 && dialog_id != i64::MIN
+}
+
+/// 清洗写入审计日志的对话标题或消息预览，剔除换行与控制字符并按字符数截断，防止审计日志注入伪造行。
+pub(crate) fn sanitize_audit_snippet(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(max_chars)
+        .collect()
+}
 
 /// 持有并行后台子任务句柄并在 HTTP 请求取消或函数提前返回时自动中止全部未完成句柄，防止僵尸扫描堆积。
 struct AbortHandlesOnDrop<T>(Vec<tokio::task::JoinHandle<T>>);
@@ -82,12 +103,12 @@ pub(crate) fn agent_visible_to_principal(
     })
 }
 
-/// 判断启用子账号坐席是否有权访问指定 Telegram 账号（防止管理员或跨组操作把会话派发给看不到该账号的坐席）。
+/// 判断启用子账号坐席是否有权访问指定 Telegram 账号且具备客服/运营/管理员坐席角色（防止管理员或跨组操作把会话派发给看不到该账号的坐席或非坐席角色）。
 pub(crate) fn panel_user_can_access_account(
     user: &crate::models::PanelUser,
     acc: &crate::models::AccountRecord,
 ) -> bool {
-    if !user.enabled {
+    if !user.enabled || !matches!(user.role.as_str(), "admin" | "operator" | "support") {
         return false;
     }
     if user.role == "admin" || user.allowed_tags.is_empty() {
@@ -278,7 +299,7 @@ pub async fn list_messages(
     Path(account_id): Path<String>,
     Query(q): Query<ListMessagesQuery>,
 ) -> AppResult<Json<crate::telegram::history_ops::MessagesPage>> {
-    if q.dialog_id == 0 {
+    if !is_valid_dialog_id(q.dialog_id) {
         return Err(AppError::bad_request("缺少有效的对话 ID"));
     }
     if let (Some(from), Some(to)) = (q.date_from, q.date_to) {
@@ -330,6 +351,8 @@ pub async fn list_messages(
 pub struct MarkReadReq {
     pub dialog_id: i64,
     pub access_hash: Option<String>,
+    #[serde(default)]
+    pub max_id: Option<i32>,
 }
 
 pub async fn mark_read(
@@ -338,7 +361,7 @@ pub async fn mark_read(
     Path(account_id): Path<String>,
     Json(req): Json<MarkReadReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if req.dialog_id == 0 {
+    if !is_valid_dialog_id(req.dialog_id) {
         return Err(AppError::bad_request("缺少有效的对话 ID"));
     }
     let acc = state
@@ -359,7 +382,7 @@ pub async fn mark_read(
         .history_pool
         .resolve_peer_ref(&acc.id, req.dialog_id, access_hash)
         .await?;
-    if let Err(e) = mark_dialog_read(&managed.client, peer_ref).await {
+    if let Err(e) = mark_dialog_read_with_max_id(&managed.client, peer_ref, req.max_id).await {
         handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
         return Err(e);
     }
@@ -412,6 +435,11 @@ pub async fn mark_all_dialogs_read(
         .iter()
         .filter(|d| d.unread_count > 0 && (scope == "all" || d.dialog_type == scope))
         .count();
+    let max_id_by_dialog: HashMap<i64, i32> = dialogs
+        .iter()
+        .filter(|d| d.last_message_id > 0)
+        .map(|d| (d.dialog_id, d.last_message_id))
+        .collect();
     let target_ids = select_unread_dialogs_for_scope(&dialogs, scope, max_count);
     let mut marked_ids: Vec<i64> = Vec::new();
     let mut failed_count = 0usize;
@@ -431,7 +459,8 @@ pub async fn mark_all_dialogs_read(
             failed_count += 1;
             continue;
         };
-        match mark_dialog_read(&managed.client, pref).await {
+        let target_max_id = max_id_by_dialog.get(&did).copied();
+        match mark_dialog_read_with_max_id(&managed.client, pref, target_max_id).await {
             Ok(()) => marked_ids.push(did),
             Err(e) => {
                 failed_count += 1;
@@ -543,7 +572,7 @@ pub async fn delete_message(
     Path((account_id, msg_id)): Path<(String, i32)>,
     Query(q): Query<DeleteMsgQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if q.dialog_id == 0 || msg_id <= 0 {
+    if !is_valid_dialog_id(q.dialog_id) || msg_id <= 0 {
         return Err(AppError::bad_request("缺少有效的对话 ID 或消息 ID"));
     }
     let acc = state
@@ -588,7 +617,7 @@ pub async fn list_scheduled_messages(
     Path(account_id): Path<String>,
     Query(q): Query<DeleteMsgQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if q.dialog_id == 0 {
+    if !is_valid_dialog_id(q.dialog_id) {
         return Err(AppError::bad_request("缺少有效的对话 ID"));
     }
     let acc = state
@@ -626,7 +655,7 @@ pub async fn delete_scheduled_message_handler(
     Path((account_id, msg_id)): Path<(String, i32)>,
     Query(q): Query<DeleteMsgQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if q.dialog_id == 0 || msg_id <= 0 {
+    if !is_valid_dialog_id(q.dialog_id) || msg_id <= 0 {
         return Err(AppError::bad_request("缺少有效的对话 ID 或定时消息 ID"));
     }
     let acc = state
@@ -668,7 +697,7 @@ pub async fn send_scheduled_message_now_handler(
     Path((account_id, msg_id)): Path<(String, i32)>,
     Query(q): Query<DeleteMsgQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if q.dialog_id == 0 || msg_id <= 0 {
+    if !is_valid_dialog_id(q.dialog_id) || msg_id <= 0 {
         return Err(AppError::bad_request("缺少有效的对话 ID 或定时消息 ID"));
     }
     let acc = state
@@ -730,11 +759,11 @@ pub async fn get_account_otp_handler(
             return Err(e);
         }
     };
+    // 仅复用已缓存的真实 777000 PeerRef（绝不调用 resolve_peer_ref 合成 access_hash=0 兜底对象，以免跳过 iter_dialogs 真实探测导致 USER_ID_INVALID）
     let cached_peer = state
         .history_pool
-        .resolve_peer_ref(&acc.id, 777000, None)
-        .await
-        .ok();
+        .get_cached_peer_ref(&acc.id, 777000)
+        .await;
     let (discovered_peer, messages) = match fetch_account_otp_messages(
         &managed.client,
         cached_peer,
@@ -791,6 +820,8 @@ pub struct DialogActionReq {
     pub action: String,
     #[serde(default)]
     pub dialog_title: String,
+    #[serde(default)]
+    pub max_id: Option<i32>,
 }
 
 /// 对当前收件箱对话执行原生 Telegram 归档、静音或拉黑/解封操作，并记录审计日志。
@@ -800,7 +831,7 @@ pub async fn dialog_action_handler(
     Path(account_id): Path<String>,
     Json(req): Json<DialogActionReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if req.dialog_id == 0 {
+    if !is_valid_dialog_id(req.dialog_id) {
         return Err(AppError::bad_request("缺少有效的对话 ID"));
     }
     let action = req.action.trim().to_ascii_lowercase();
@@ -835,17 +866,18 @@ pub async fn dialog_action_handler(
         .history_pool
         .resolve_peer_ref(&acc.id, req.dialog_id, access_hash)
         .await?;
-    let label = match perform_dialog_action(&managed.client, peer_ref, &action).await {
+    let label = match perform_dialog_action(&managed.client, peer_ref, &action, req.max_id).await {
         Ok(lbl) => lbl,
         Err(e) => {
             handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
             return Err(e);
         }
     };
-    let target_desc = if req.dialog_title.trim().is_empty() {
+    let clean_title = sanitize_audit_snippet(&req.dialog_title, 60);
+    let target_desc = if clean_title.is_empty() {
         format!("对话 {}", req.dialog_id)
     } else {
-        format!("{} ({})", req.dialog_title.trim().chars().take(60).collect::<String>(), req.dialog_id)
+        format!("{clean_title} ({})", req.dialog_id)
     };
     state.tasks.append_audit_log(
         &acc.phone,
@@ -884,7 +916,7 @@ pub async fn send_poll_message_handler(
     Path(account_id): Path<String>,
     Json(req): Json<SendPollMsgReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if req.dialog_id >= 0 {
+    if req.dialog_id >= 0 || req.dialog_id == i64::MIN {
         return Err(AppError::bad_request(
             "Telegram 仅支持在群组、超级群或频道中发起原生投票（个人私聊不支持）",
         ));
@@ -941,14 +973,11 @@ pub async fn send_poll_message_handler(
         }
         Err(_) => return Err(AppError::bad_request("发送原生投票超时")),
     };
-    let target_desc = if req.dialog_title.trim().is_empty() {
+    let clean_title = sanitize_audit_snippet(&req.dialog_title, 60);
+    let target_desc = if clean_title.is_empty() {
         format!("对话 {}", req.dialog_id)
     } else {
-        format!(
-            "{} ({})",
-            req.dialog_title.trim().chars().take(60).collect::<String>(),
-            req.dialog_id
-        )
+        format!("{clean_title} ({})", req.dialog_id)
     };
     state.tasks.append_audit_log(
         &acc.phone,
@@ -960,7 +989,7 @@ pub async fn send_poll_message_handler(
         "成功",
         &format!(
             "{target_desc} · {}（{} 选项）",
-            req.poll.question.trim().chars().take(40).collect::<String>(),
+            sanitize_audit_snippet(&req.poll.question, 40),
             clean_opts.len()
         ),
         &principal.username,
@@ -979,19 +1008,23 @@ pub struct EditMsgReq {
     pub text: String,
     #[serde(default)]
     pub dialog_title: String,
+    /// 可选富文本解析模式：`plain` | `markdown` | `html`（默认 `plain`）
+    #[serde(default)]
+    pub parse_mode: String,
 }
 
-/// 编辑自己已发送的单条消息（客服发错字就地修正），并写入带 RBAC 操作人标识的审计日志。
+/// 编辑自己已发送的单条消息（客服发错字就地修正，支持 plain / markdown / html 富文本），并写入带 RBAC 操作人标识的审计日志。
 pub async fn edit_message(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
     Path((account_id, msg_id)): Path<(String, i32)>,
     Json(req): Json<EditMsgReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if req.dialog_id == 0 || msg_id <= 0 {
+    if !is_valid_dialog_id(req.dialog_id) || msg_id <= 0 {
         return Err(AppError::bad_request("缺少有效的对话 ID 或消息 ID"));
     }
     validate_telegram_utf16_text(&req.text, 4096, true, "编辑后的消息内容")?;
+    let parse_mode = normalize_inbox_batch_parse_mode(&req.parse_mode)?;
     let acc = state
         .storage
         .get_account(&account_id)?
@@ -1010,16 +1043,17 @@ pub async fn edit_message(
         .history_pool
         .resolve_peer_ref(&acc.id, req.dialog_id, access_hash)
         .await?;
-    if let Err(e) = edit_dialog_message(&managed.client, peer_ref, msg_id, &req.text).await {
+    if let Err(e) = edit_dialog_message(&managed.client, peer_ref, msg_id, &req.text, parse_mode).await {
         handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
         return Err(e);
     }
-    let target_desc = if req.dialog_title.trim().is_empty() {
+    let clean_title = sanitize_audit_snippet(&req.dialog_title, 80);
+    let target_desc = if clean_title.is_empty() {
         format!("对话 {}", req.dialog_id)
     } else {
-        req.dialog_title.trim().chars().take(80).collect()
+        clean_title
     };
-    let preview: String = req.text.trim().chars().take(60).collect();
+    let preview = sanitize_audit_snippet(&req.text, 60);
     state.tasks.append_audit_log(
         &acc.phone,
         &format!("编辑已发消息 · {target_desc}"),
@@ -1047,19 +1081,28 @@ pub struct SendReplyReq {
     /// 可选：关闭消息内链接的网页预览卡片
     #[serde(default)]
     pub no_webpage: bool,
+    /// 可选富文本解析模式：`plain` | `markdown` | `html`（默认 `plain`）
+    #[serde(default)]
+    pub parse_mode: String,
 }
 
-/// 在线回复文字消息，并记录具体操作人（便于多客服共用聚合收件箱时的审计追溯）。
+/// 在线回复文字消息（支持 plain / markdown / html 富文本），并记录具体操作人（便于多客服共用聚合收件箱时的审计追溯）。
 pub async fn send_message(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
     Path(account_id): Path<String>,
     Json(req): Json<SendReplyReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if req.dialog_id == 0 {
+    if !is_valid_dialog_id(req.dialog_id) {
         return Err(AppError::bad_request("缺少有效的对话 ID"));
     }
+    if req.dialog_id == 777000 {
+        return Err(AppError::bad_request(
+            "Telegram 777000 官方通知号为只读服务号，不支持发送回复",
+        ));
+    }
     validate_telegram_utf16_text(&req.text, 4096, true, "消息内容")?;
+    let parse_mode = normalize_inbox_batch_parse_mode(&req.parse_mode)?;
     let valid_sched = parse_valid_schedule_date(req.schedule_date)?;
     let scheduled_ts = valid_sched.and_then(|_| req.schedule_date.filter(|&v| v > 0));
     let acc = state
@@ -1086,7 +1129,8 @@ pub async fn send_message(
         &managed.client,
         peer_ref,
         &req.text,
-        req.reply_to_id,
+        parse_mode,
+        req.reply_to_id.filter(|&id| id > 0),
         scheduled_ts,
         req.silent,
         req.no_webpage,
@@ -1107,12 +1151,13 @@ pub async fn send_message(
         principal.api_key_id.is_none(),
     );
 
-    let target_desc = if req.dialog_title.trim().is_empty() {
+    let clean_title = sanitize_audit_snippet(&req.dialog_title, 80);
+    let target_desc = if clean_title.is_empty() {
         format!("对话 {}", req.dialog_id)
     } else {
-        req.dialog_title.trim().chars().take(80).collect()
+        clean_title
     };
-    let preview: String = req.text.trim().chars().take(60).collect();
+    let preview = sanitize_audit_snippet(&req.text, 60);
     let audit_action = if scheduled_ts.is_some() {
         format!("定时回复 · {target_desc}")
     } else {
@@ -1298,7 +1343,7 @@ pub async fn get_message_media(
     Query(q): Query<MediaQuery>,
     headers: HeaderMap,
 ) -> AppResult<Response> {
-    if q.dialog_id == 0 || msg_id <= 0 {
+    if !is_valid_dialog_id(q.dialog_id) || msg_id <= 0 {
         return Err(AppError::bad_request("缺少有效的对话 ID 或消息 ID"));
     }
     let acc = state
@@ -1480,81 +1525,156 @@ pub async fn send_media_message(
     let mut as_file = false;
     let mut silent = false;
     let mut spoiler = false;
+    let mut parse_mode_raw = String::new();
     let mut text = String::new();
     let mut dialog_title = String::new();
     let mut file_name = String::from("attachment.bin");
     let mut file_bytes: Vec<u8> = Vec::new();
+    let mut has_file = false;
+    let mut field_count: usize = 0;
 
     while let Some(field) = multipart
         .next_field()
         .await
         .map_err(|e| AppError::bad_request(format!("上传解析失败: {e}")))?
     {
+        field_count += 1;
+        if field_count > 32 {
+            return Err(AppError::bad_request("上传表单字段数量过多"));
+        }
         let name = field.name().unwrap_or("").to_string();
         match name.as_str() {
             "dialog_id" => {
-                if let Ok(v) = field.text().await {
-                    dialog_id = v.trim().parse::<i64>().ok();
+                let v = field
+                    .text()
+                    .await
+                    .map_err(|e| AppError::bad_request(format!("读取 dialog_id 失败: {e}")))?;
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    dialog_id = Some(
+                        trimmed
+                            .parse::<i64>()
+                            .map_err(|_| AppError::bad_request("目标对话 dialog_id 必须为整数"))?,
+                    );
                 }
             }
             "access_hash" => {
-                if let Ok(v) = field.text().await {
-                    access_hash = v.trim().parse::<i64>().ok();
+                let v = field
+                    .text()
+                    .await
+                    .map_err(|e| AppError::bad_request(format!("读取 access_hash 失败: {e}")))?;
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    access_hash = Some(
+                        trimmed
+                            .parse::<i64>()
+                            .map_err(|_| AppError::bad_request("access_hash 必须为整数"))?,
+                    );
                 }
             }
             "reply_to_id" => {
-                if let Ok(v) = field.text().await {
-                    reply_to_id = v.trim().parse::<i32>().ok();
+                let v = field
+                    .text()
+                    .await
+                    .map_err(|e| AppError::bad_request(format!("读取 reply_to_id 失败: {e}")))?;
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    let parsed = trimmed
+                        .parse::<i32>()
+                        .map_err(|_| AppError::bad_request("回复目标消息 reply_to_id 必须为整数"))?;
+                    if parsed < 0 {
+                        return Err(AppError::bad_request("回复目标消息 reply_to_id 不能为负数"));
+                    }
+                    reply_to_id = if parsed > 0 { Some(parsed) } else { None };
                 }
             }
             "schedule_date" => {
-                if let Ok(v) = field.text().await {
-                    schedule_date = v.trim().parse::<i64>().ok();
+                let v = field
+                    .text()
+                    .await
+                    .map_err(|e| AppError::bad_request(format!("读取 schedule_date 失败: {e}")))?;
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    schedule_date = Some(
+                        trimmed
+                            .parse::<i64>()
+                            .map_err(|_| AppError::bad_request("定时发送 schedule_date 必须为 Unix 秒级时间戳整数"))?,
+                    );
                 }
             }
             "as_file" => {
-                if let Ok(v) = field.text().await {
-                    as_file = matches!(v.trim(), "1" | "true" | "yes");
-                }
+                let v = field
+                    .text()
+                    .await
+                    .map_err(|e| AppError::bad_request(format!("读取 as_file 失败: {e}")))?;
+                let low = v.trim().to_ascii_lowercase();
+                as_file = matches!(low.as_str(), "1" | "true" | "yes" | "on");
             }
             "silent" => {
-                if let Ok(v) = field.text().await {
-                    silent = matches!(v.trim(), "1" | "true" | "yes");
-                }
+                let v = field
+                    .text()
+                    .await
+                    .map_err(|e| AppError::bad_request(format!("读取 silent 失败: {e}")))?;
+                let low = v.trim().to_ascii_lowercase();
+                silent = matches!(low.as_str(), "1" | "true" | "yes" | "on");
             }
             "spoiler" => {
-                if let Ok(v) = field.text().await {
-                    spoiler = matches!(v.trim(), "1" | "true" | "yes");
-                }
+                let v = field
+                    .text()
+                    .await
+                    .map_err(|e| AppError::bad_request(format!("读取 spoiler 失败: {e}")))?;
+                let low = v.trim().to_ascii_lowercase();
+                spoiler = matches!(low.as_str(), "1" | "true" | "yes" | "on");
+            }
+            "parse_mode" => {
+                parse_mode_raw = field
+                    .text()
+                    .await
+                    .map_err(|e| AppError::bad_request(format!("读取 parse_mode 失败: {e}")))?;
             }
             "text" => {
-                if let Ok(v) = field.text().await {
-                    text = v;
-                }
+                text = field
+                    .text()
+                    .await
+                    .map_err(|e| AppError::bad_request(format!("读取附件配文失败: {e}")))?;
             }
             "dialog_title" => {
-                if let Ok(v) = field.text().await {
-                    dialog_title = v;
-                }
+                dialog_title = field
+                    .text()
+                    .await
+                    .map_err(|e| AppError::bad_request(format!("读取 dialog_title 失败: {e}")))?;
             }
             "file" => {
+                if has_file {
+                    continue;
+                }
                 if let Some(fnm) = field.file_name() {
                     file_name = sanitize_upload_filename(fnm, "attachment.bin");
                 }
-                file_bytes = field
+                let bytes = field
                     .bytes()
                     .await
-                    .map_err(|e| AppError::bad_request(format!("读取附件失败: {e}")))?
-                    .to_vec();
+                    .map_err(|e| AppError::bad_request(format!("读取附件失败: {e}")))?;
+                if bytes.len() > 25 * 1024 * 1024 {
+                    return Err(AppError::bad_request("单次发送的聊天附件不能超过 25 MB"));
+                }
+                file_bytes = bytes.to_vec();
+                has_file = true;
             }
             _ => {}
         }
     }
 
     let did = dialog_id
-        .filter(|&v| v != 0)
+        .filter(|&v| is_valid_dialog_id(v))
         .ok_or_else(|| AppError::bad_request("缺少有效的目标对话 ID"))?;
+    if did == 777000 {
+        return Err(AppError::bad_request(
+            "Telegram 777000 官方通知号为只读服务号，不支持发送附件",
+        ));
+    }
     validate_telegram_utf16_text(&text, 1024, false, "附件配文")?;
+    let parse_mode = normalize_inbox_batch_parse_mode(&parse_mode_raw)?;
     let valid_sched = parse_valid_schedule_date(schedule_date)?;
     let scheduled_ts = valid_sched.and_then(|_| schedule_date.filter(|&v| v > 0));
     if file_bytes.is_empty() {
@@ -1579,7 +1699,8 @@ pub async fn send_media_message(
         &managed.client,
         peer_ref,
         &text,
-        reply_to_id,
+        parse_mode,
+        reply_to_id.filter(|&id| id > 0),
         &file_name,
         &file_bytes,
         as_file,
@@ -1603,16 +1724,17 @@ pub async fn send_media_message(
         principal.api_key_id.is_none(),
     );
 
-    let target_desc = if dialog_title.trim().is_empty() {
+    let clean_title = sanitize_audit_snippet(&dialog_title, 80);
+    let target_desc = if clean_title.is_empty() {
         format!("对话 {did}")
     } else {
-        dialog_title.trim().chars().take(80).collect()
+        clean_title
     };
     let tag = if as_file { "[文件]" } else { "[附件]" };
     let note = if text.trim().is_empty() {
         format!("{tag} {file_name}")
     } else {
-        let preview: String = text.trim().chars().take(50).collect();
+        let preview = sanitize_audit_snippet(&text, 50);
         format!("{tag} {preview}")
     };
     let audit_action = if scheduled_ts.is_some() {
@@ -1684,8 +1806,13 @@ pub async fn forward_message(
     Path(account_id): Path<String>,
     Json(req): Json<ForwardMessageReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if req.from_dialog_id == 0 || req.to_dialog_id == 0 {
+    if !is_valid_dialog_id(req.from_dialog_id) || !is_valid_dialog_id(req.to_dialog_id) {
         return Err(AppError::bad_request("缺少有效的来源会话或目标会话"));
+    }
+    if req.to_dialog_id == 777000 {
+        return Err(AppError::bad_request(
+            "Telegram 777000 官方通知号为只读服务号，不支持转发消息至该会话",
+        ));
     }
     let forward_ids = collect_forward_msg_ids(req.msg_id, &req.msg_ids)?;
     let acc = state
@@ -1737,10 +1864,11 @@ pub async fn forward_message(
         }
     };
 
-    let to_desc = if req.to_title.trim().is_empty() {
+    let clean_to = sanitize_audit_snippet(&req.to_title, 80);
+    let to_desc = if clean_to.is_empty() {
         format!("对话 {}", req.to_dialog_id)
     } else {
-        req.to_title.trim().chars().take(80).collect()
+        clean_to
     };
     let count_desc = if forward_ids.len() == 1 {
         format!("#{}", forward_ids[0])
@@ -1785,11 +1913,11 @@ pub async fn react_message(
     Path(account_id): Path<String>,
     Json(req): Json<ReactMessageReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if req.dialog_id == 0 || req.msg_id <= 0 {
+    if !is_valid_dialog_id(req.dialog_id) || req.msg_id <= 0 {
         return Err(AppError::bad_request("缺少有效的对话 ID 或消息 ID"));
     }
     let clean_emoji = req.emoji.trim();
-    if clean_emoji.chars().count() > 16 {
+    if clean_emoji.chars().count() > 16 || clean_emoji.chars().any(char::is_control) {
         return Err(AppError::bad_request("表态表情格式无效"));
     }
     let acc = state
@@ -1814,10 +1942,11 @@ pub async fn react_message(
         handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
         return Err(e);
     }
-    let target_desc = if req.dialog_title.trim().is_empty() {
+    let clean_title = sanitize_audit_snippet(&req.dialog_title, 80);
+    let target_desc = if clean_title.is_empty() {
         format!("对话 {}", req.dialog_id)
     } else {
-        req.dialog_title.trim().chars().take(80).collect()
+        clean_title
     };
     state.tasks.append_audit_log(
         &acc.phone,
@@ -1863,7 +1992,7 @@ pub async fn pin_message(
     Path(account_id): Path<String>,
     Json(req): Json<PinMessageReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if req.dialog_id == 0 || req.msg_id <= 0 {
+    if !is_valid_dialog_id(req.dialog_id) || req.msg_id <= 0 {
         return Err(AppError::bad_request("缺少有效的对话 ID 或消息 ID"));
     }
     let acc = state
@@ -1897,10 +2026,11 @@ pub async fn pin_message(
         handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
         return Err(e);
     }
-    let target_desc = if req.dialog_title.trim().is_empty() {
+    let clean_title = sanitize_audit_snippet(&req.dialog_title, 80);
+    let target_desc = if clean_title.is_empty() {
         format!("对话 {}", req.dialog_id)
     } else {
-        req.dialog_title.trim().chars().take(80).collect()
+        clean_title
     };
     state.tasks.append_audit_log(
         &acc.phone,
@@ -1944,9 +2074,20 @@ pub async fn export_messages(
     Path(account_id): Path<String>,
     Query(q): Query<ExportMessagesQuery>,
 ) -> AppResult<impl IntoResponse> {
-    if q.dialog_id == 0 {
+    if !is_valid_dialog_id(q.dialog_id) {
         return Err(AppError::bad_request("缺少有效的对话 ID"));
     }
+    let fmt_norm = match q.format.trim().to_ascii_lowercase().as_str() {
+        "" | "txt" => "txt",
+        "json" => "json",
+        "md" | "markdown" => "md",
+        "csv" => "csv",
+        other => {
+            return Err(AppError::bad_request(format!(
+                "不支持的聊天记录导出格式「{other}」，仅允许 txt / json / md / markdown / csv"
+            )));
+        }
+    };
     if let (Some(from), Some(to)) = (q.date_from, q.date_to) {
         if from > to {
             return Err(AppError::bad_request("开始时间不能晚于结束时间"));
@@ -2010,10 +2151,11 @@ pub async fn export_messages(
         clean_title.to_string()
     };
     let ts_tag = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let fmt_label = if q.format.eq_ignore_ascii_case("json") {
-        "JSON"
-    } else {
-        "TXT"
+    let fmt_label = match fmt_norm {
+        "json" => "JSON",
+        "md" => "Markdown",
+        "csv" => "CSV",
+        _ => "TXT",
     };
     state.tasks.append_audit_log(
         &acc.phone,
@@ -2029,7 +2171,7 @@ pub async fn export_messages(
         &principal.username,
     );
 
-    if q.format.eq_ignore_ascii_case("json") {
+    if fmt_norm == "json" {
         let payload = json!({
             "account_phone": acc.phone,
             "dialog_id": q.dialog_id,
@@ -2047,6 +2189,32 @@ pub async fn export_messages(
                     "application/json; charset=utf-8".to_string(),
                 ),
                 (header::CONTENT_DISPOSITION, disp),
+                (header::CACHE_CONTROL, "no-store".to_string()),
+            ],
+            body,
+        ))
+    } else if fmt_norm == "md" {
+        let body = format_messages_as_markdown(title, &acc.phone, &page.messages);
+        let disp = build_content_disposition(false, &format!("{export_base}-{ts_tag}.md"));
+        Ok((
+            [
+                (
+                    header::CONTENT_TYPE,
+                    "text/markdown; charset=utf-8".to_string(),
+                ),
+                (header::CONTENT_DISPOSITION, disp),
+                (header::CACHE_CONTROL, "no-store".to_string()),
+            ],
+            body,
+        ))
+    } else if fmt_norm == "csv" {
+        let body = format_messages_as_csv(&page.messages);
+        let disp = build_content_disposition(false, &format!("{export_base}-{ts_tag}.csv"));
+        Ok((
+            [
+                (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
+                (header::CONTENT_DISPOSITION, disp),
+                (header::CACHE_CONTROL, "no-store".to_string()),
             ],
             body,
         ))
@@ -2060,6 +2228,7 @@ pub async fn export_messages(
                     "text/plain; charset=utf-8".to_string(),
                 ),
                 (header::CONTENT_DISPOSITION, disp),
+                (header::CACHE_CONTROL, "no-store".to_string()),
             ],
             body,
         ))
@@ -2074,6 +2243,9 @@ pub struct UnifiedInboxQuery {
     pub unread_only: bool,
     #[serde(default = "default_true_inbox")]
     pub private_only: bool,
+    /// 是否包含 Telegram 已归档文件夹（folder_id=1）中的对话，默认 false 以免归档会话反复回流收件箱
+    #[serde(default)]
+    pub include_archived: bool,
     /// 可选按逗号分隔的账号 ID 子集；留空默认扫描全部状态非失效的账号（最多 48 号）
     pub account_ids: Option<String>,
     /// 可选按账号分组标签筛选扫描范围（突破大号池单次扫描限制）
@@ -2112,6 +2284,23 @@ pub fn extract_otp_from_text(text: &str) -> Option<String> {
 }
 
 /// 并发汇总多个账号的未读私聊与 777000 官方验证码，按最新消息时间倒序聚合返回。
+/// 判断聚合收件箱对话在 `unread_only` 模式下是否应当展示：
+/// 严格按有效未读数 `unread_count > 0` 过滤，避免已标已读的 777000 验证码会话永久滞留于「仅未读」列表。
+pub(crate) fn should_include_unified_inbox_dialog(unread_only: bool, unread_count: i32) -> bool {
+    !unread_only || unread_count > 0
+}
+
+/// 判断聚合收件箱对话是否应当展示（同时考量未读过滤与归档文件夹过滤）。
+pub(crate) fn should_include_unified_inbox_dialog_v2(
+    unread_only: bool,
+    include_archived: bool,
+    unread_count: i32,
+    archived: bool,
+) -> bool {
+    should_include_unified_inbox_dialog(unread_only, unread_count)
+        && (include_archived || !archived)
+}
+
 pub async fn unified_inbox(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
@@ -2140,12 +2329,26 @@ pub async fn unified_inbox(
         }
     };
 
-    let tag_filter = q
-        .tag
-        .as_deref()
-        .map(|s| s.trim().trim_start_matches('#').trim())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase());
+    let tag_filter: Option<String> = match q.tag.as_deref() {
+        None | Some("") => None,
+        Some(raw) => {
+            let clean: String = raw
+                .trim()
+                .trim_start_matches('#')
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .trim()
+                .to_ascii_lowercase();
+            if clean.is_empty() {
+                return Err(AppError::bad_request(
+                    "账号分组标签筛选参数无效（请勿仅包含空白、控制字符或 # 符号）",
+                ));
+            }
+            Some(clean)
+        }
+    };
 
     let eligible: Vec<crate::models::AccountRecord> = all_accounts
         .into_iter()
@@ -2181,6 +2384,7 @@ pub async fn unified_inbox(
         let sem_c = std::sync::Arc::clone(&sem);
         let unread_only = q.unread_only;
         let private_only = q.private_only;
+        let include_archived = q.include_archived;
         handles.0.push(tokio::spawn(async move {
             let _permit = tokio::select! {
                 biased;
@@ -2217,7 +2421,12 @@ pub async fn unified_inbox(
                         } else {
                             None
                         };
-                        if unread_only && d.unread_count <= 0 && otp.is_none() {
+                        if !should_include_unified_inbox_dialog_v2(
+                            unread_only,
+                            include_archived,
+                            d.unread_count,
+                            d.archived,
+                        ) {
                             continue;
                         }
                         items.push(crate::models::UnifiedInboxItem {
@@ -2232,6 +2441,7 @@ pub async fn unified_inbox(
                             username: d.username,
                             is_official: d.is_official,
                             unread_count: d.unread_count,
+                            archived: d.archived,
                             can_send: d.can_send,
                             last_message_id: d.last_message_id,
                             last_message_text: d.last_message_text,
@@ -2341,7 +2551,7 @@ pub async fn save_inbox_note(
     Json(req): Json<SaveInboxNoteReq>,
 ) -> AppResult<Json<crate::models::DialogNoteRecord>> {
     let aid = req.account_id.trim();
-    if aid.is_empty() || req.dialog_id == 0 {
+    if aid.is_empty() || !is_valid_dialog_id(req.dialog_id) {
         return Err(AppError::bad_request("缺少有效的账号 ID 或对话 ID"));
     }
     let acc = state
@@ -2362,14 +2572,21 @@ pub async fn save_inbox_note(
         }
         principal.username.clone()
     } else {
-        let raw_target: String = req
-            .assignee
-            .trim()
+        let raw_trimmed = req.assignee.trim();
+        let raw_target: String = raw_trimmed
             .trim_start_matches('@')
             .trim()
             .chars()
+            .filter(|c| !c.is_control())
             .take(60)
-            .collect();
+            .collect::<String>()
+            .trim()
+            .to_string();
+        if !raw_trimmed.is_empty() && raw_target.is_empty() {
+            return Err(AppError::bad_request(
+                "目标坐席用户名格式无效（如需取消认领请留空）",
+            ));
+        }
         if raw_target.is_empty() {
             String::new()
         } else if principal.api_key_id.is_none()
@@ -2393,6 +2610,12 @@ pub async fn save_inbox_note(
                     )));
                 }
                 Some(u) => {
+                    if !matches!(u.role.as_str(), "admin" | "operator" | "support") {
+                        return Err(AppError::bad_request(format!(
+                            "目标用户「{}」当前角色不具备客服/运营派单权限",
+                            u.username
+                        )));
+                    }
                     if !agent_visible_to_principal(&principal, u) {
                         return Err(AppError::forbidden(format!(
                             "无权将对话指派给其他分组坐席「{}」",
@@ -2418,12 +2641,18 @@ pub async fn save_inbox_note(
         }
     };
     let status = match req.status.trim().to_ascii_lowercase().as_str() {
+        "" | "open" => "open",
         "following" => "following",
         "resolved" => "resolved",
-        _ => "open",
+        other => {
+            return Err(AppError::bad_request(format!(
+                "不支持的收件箱协同状态「{other}」，仅允许 open / following / resolved"
+            )));
+        }
     };
     let follow_up_at: String = match req.follow_up_at {
         Some(raw) => normalize_follow_up_at(&raw)?,
+        None if status == "resolved" => String::new(),
         None => existing
             .as_ref()
             .map(|d| d.follow_up_at.clone())
@@ -2433,7 +2662,15 @@ pub async fn save_inbox_note(
         account_id: aid.to_string(),
         dialog_id: req.dialog_id,
         assignee: assignee.clone(),
-        note: req.note.trim().chars().take(480).collect(),
+        note: req
+            .note
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control() || *c == '\n')
+            .take(480)
+            .collect::<String>()
+            .trim()
+            .to_string(),
         status: status.to_string(),
         follow_up_at,
         updated_at: crate::storage::now_str(),
@@ -2489,6 +2726,11 @@ pub async fn auto_assign_inbox_dialogs(
         .map(|s| s.trim().trim_start_matches('@').trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+    if !req.agent_usernames.is_empty() && raw_explicit.is_empty() {
+        return Err(AppError::bad_request(
+            "请提供有效的参与派单坐席用户名（如需自动匹配全部活跃坐席请传空数组 []）",
+        ));
+    }
     let enabled_users = state.storage.list_panel_users()?;
     let mut explicit_agents: Vec<String> = Vec::new();
     let mut seen_explicit = std::collections::HashSet::new();
@@ -2502,6 +2744,7 @@ pub async fn auto_assign_inbox_dialogs(
         }
         let found = enabled_users.iter().find(|u| {
             u.enabled
+                && matches!(u.role.as_str(), "admin" | "operator" | "support")
                 && u.username.eq_ignore_ascii_case(candidate)
                 && agent_visible_to_principal(&principal, u)
         });
@@ -2525,7 +2768,9 @@ pub async fn auto_assign_inbox_dialogs(
     let mut seen = std::collections::HashSet::new();
     for item in &req.items {
         let aid = item.account_id.trim();
-        if aid.is_empty() || item.dialog_id == 0 || !seen.insert((aid.to_string(), item.dialog_id))
+        if aid.is_empty()
+            || !is_valid_dialog_id(item.dialog_id)
+            || !seen.insert((aid.to_string(), item.dialog_id))
         {
             continue;
         }
@@ -2709,6 +2954,7 @@ pub async fn handover_inbox_dialogs(
                 .into_iter()
                 .find(|u| {
                     u.enabled
+                        && matches!(u.role.as_str(), "admin" | "operator" | "support")
                         && u.username.eq_ignore_ascii_case(raw_to)
                         && agent_visible_to_principal(&principal, u)
                 });
@@ -2797,6 +3043,7 @@ pub async fn handover_inbox_dialogs(
         }
         if mode == "resolve" {
             dn.status = "resolved".to_string();
+            dn.follow_up_at.clear();
         } else {
             dn.assignee = to_agent.clone();
             if to_agent.is_empty() {
@@ -2849,50 +3096,154 @@ pub async fn handover_inbox_dialogs(
     })))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct InboxBatchActionItem {
     pub account_id: String,
     pub dialog_id: i64,
     #[serde(default)]
     pub access_hash: Option<String>,
+    #[serde(default)]
+    pub max_id: Option<i32>,
+    /// 可选：目标对话标题/客户姓名（供 `reply` 批量群回渲染 `{{name}}` / `{{first_name}}` / `{{group_title}}`）
+    #[serde(default)]
+    pub title: String,
+    /// 可选：目标用户名（供 `reply` 批量群回渲染 `{{username}}`）
+    #[serde(default)]
+    pub username: String,
 }
 
-#[derive(Debug, Deserialize)]
+fn default_inbox_batch_auto_read() -> bool {
+    true
+}
+
+#[derive(Debug, Default, Deserialize)]
 pub struct InboxBatchActionReq {
-    /// "mark_read" | "claim" | "resolve"
+    /// "mark_read" | "mark_unread" | "claim" | "resolve" | "archive" | "unarchive" | "mute" | "unmute" | "pin" | "unpin" | "reply"
     pub action: String,
     pub items: Vec<InboxBatchActionItem>,
+    /// `action == "reply"` 时必填的群回正文（支持 Spintax 与 `{{name}}`/`{{username}}`/`{{date}}`/`{{time}}`）
+    #[serde(default)]
+    pub text: String,
+    /// `action == "reply"` 时的解析模式：`plain` | `markdown` | `html`（留空默认 `plain`）
+    #[serde(default)]
+    pub parse_mode: String,
+    /// `action == "reply"` 时是否静默无声发送
+    #[serde(default)]
+    pub silent: bool,
+    /// `action == "reply"` 时是否关闭链接预览卡片
+    #[serde(default)]
+    pub no_webpage: bool,
+    /// `action == "reply"` 发送成功后是否顺带在 Telegram 标为已读（默认 true）
+    #[serde(default = "default_inbox_batch_auto_read")]
+    pub auto_mark_read: bool,
 }
 
-/// 聚合收件箱批量快捷操作：支持批量标记 Telegram 已读（`mark_read`）、批量认领给我（`claim`）与批量标已解决（`resolve`）。
+/// 判断聚合收件箱批量处理单账号遇到 RPC 错误后是否应当熔断该账号剩余待处理项：
+/// - `AuthInvalid` / `Frozen` / `FLOOD_WAIT`（官方限流冷却）：所有动作均立即熔断，避免同号连续撞限加重冷却；
+/// - `PeerFlood`：在批量群回（`reply`）动作下立即熔断，避免同号继续连续撞击 `PEER_FLOOD` 加重风控。
+pub(crate) fn should_abort_inbox_batch_account(action: &str, err_msg: &str) -> bool {
+    match crate::tasks::classify_runtime_issue_from_note(err_msg) {
+        Some(
+            crate::tasks::AccountRuntimeIssue::AuthInvalid
+            | crate::tasks::AccountRuntimeIssue::Frozen,
+        ) => return true,
+        Some(crate::tasks::AccountRuntimeIssue::PeerFlood) => return action == "reply",
+        _ => {}
+    }
+    let lower = err_msg.to_ascii_lowercase();
+    lower.contains("flood_wait")
+        || lower.contains("flood wait")
+        || err_msg.contains("触发官方限流")
+        || err_msg.contains("触发限流")
+}
+
+/// 规范化聚合收件箱批量操作类型：
+/// `mark_read` | `mark_unread` | `claim` | `resolve` | `archive` | `unarchive` | `mute` | `unmute` | `pin` | `unpin` | `reply`。
+pub(crate) fn normalize_inbox_batch_action(raw: &str) -> AppResult<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "mark_read" => Ok("mark_read"),
+        "mark_unread" => Ok("mark_unread"),
+        "claim" => Ok("claim"),
+        "resolve" => Ok("resolve"),
+        "archive" => Ok("archive"),
+        "unarchive" => Ok("unarchive"),
+        "mute" => Ok("mute"),
+        "unmute" => Ok("unmute"),
+        "pin" => Ok("pin"),
+        "unpin" => Ok("unpin"),
+        "reply" => Ok("reply"),
+        _ => Err(AppError::bad_request(
+            "不支持的批量操作类型，仅支持 mark_read、mark_unread、claim、resolve、archive、unarchive、mute、unmute、pin、unpin 或 reply",
+        )),
+    }
+}
+
+/// 规范化批量群回消息解析模式（空值回退 `plain`）。
+pub(crate) fn normalize_inbox_batch_parse_mode(raw: &str) -> AppResult<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "plain" => Ok("plain"),
+        "markdown" => Ok("markdown"),
+        "html" => Ok("html"),
+        _ => Err(AppError::bad_request(
+            "不支持的消息解析模式，仅支持 plain、markdown 或 html",
+        )),
+    }
+}
+
+fn inbox_batch_action_audit_label(action: &str) -> &'static str {
+    match action {
+        "mark_read" => "批量标已读收件箱对话",
+        "mark_unread" => "批量标未读收件箱对话",
+        "claim" => "批量认领收件箱对话",
+        "resolve" => "批量标已解决收件箱对话",
+        "archive" => "批量归档收件箱对话",
+        "unarchive" => "批量取消归档收件箱对话",
+        "mute" => "批量静音收件箱对话",
+        "unmute" => "批量取消静音收件箱对话",
+        "pin" => "批量置顶收件箱对话",
+        "unpin" => "批量取消置顶收件箱对话",
+        "reply" => "批量群回收件箱对话",
+        _ => "批量处理收件箱对话",
+    }
+}
+
+/// 聚合收件箱批量快捷操作：支持批量标已读/标未读、认领/标已解决、归档/静音/置顶及多号串行限速批量群回（`reply`）。
 pub async fn batch_inbox_action(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<InboxBatchActionReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let action = match req.action.trim().to_ascii_lowercase().as_str() {
-        "mark_read" => "mark_read",
-        "claim" => "claim",
-        "resolve" => "resolve",
-        _ => {
-            return Err(AppError::bad_request(
-                "不支持的批量操作类型，仅支持 mark_read、claim 或 resolve",
-            ));
-        }
-    };
+    let action = normalize_inbox_batch_action(&req.action)?;
     if req.items.is_empty() {
         return Err(AppError::bad_request("请至少勾选一条收件箱对话"));
     }
     if req.items.len() > 50 {
         return Err(AppError::bad_request("单次批量处理收件箱对话上限为 50 条"));
     }
+    let reply_parse_mode = if action == "reply" {
+        validate_telegram_utf16_text(&req.text, 4096, true, "批量回复正文")?;
+        normalize_inbox_batch_parse_mode(&req.parse_mode)?
+    } else {
+        "plain"
+    };
+
+    struct ValidatedBatchItem {
+        acc: crate::models::AccountRecord,
+        dialog_id: i64,
+        access_hash: Option<i64>,
+        max_id: Option<i32>,
+        title: String,
+        username: String,
+    }
 
     let mut seen = std::collections::HashSet::new();
-    let mut validated: Vec<(crate::models::AccountRecord, i64, Option<i64>)> =
-        Vec::with_capacity(req.items.len());
+    let mut validated: Vec<ValidatedBatchItem> = Vec::with_capacity(req.items.len());
     for item in &req.items {
         let aid = item.account_id.trim();
-        if aid.is_empty() || item.dialog_id == 0 || !seen.insert((aid.to_string(), item.dialog_id)) {
+        if aid.is_empty()
+            || !is_valid_dialog_id(item.dialog_id)
+            || !seen.insert((aid.to_string(), item.dialog_id))
+        {
             continue;
         }
         let acc = state
@@ -2900,13 +3251,36 @@ pub async fn batch_inbox_action(
             .get_account(aid)?
             .ok_or_else(|| AppError::not_found("账号不存在"))?;
         principal.ensure_account_access(&acc)?;
-        validated.push((acc, item.dialog_id, parse_access_hash_str(&item.access_hash)));
+        validated.push(ValidatedBatchItem {
+            acc,
+            dialog_id: item.dialog_id,
+            access_hash: parse_access_hash_str(&item.access_hash),
+            max_id: item.max_id,
+            title: item.title.trim().chars().take(128).collect(),
+            username: item
+                .username
+                .trim()
+                .trim_start_matches('@')
+                .chars()
+                .take(64)
+                .collect(),
+        });
     }
     if validated.is_empty() {
         return Err(AppError::bad_request("请至少传入一条有效的收件箱对话"));
     }
+    if action == "reply" && validated.len() > 30 {
+        return Err(AppError::bad_request(
+            "单次批量群回最多支持 30 条对话，如需大批量触达请使用「私信触达」任务队列",
+        ));
+    }
 
     if action == "claim" || action == "resolve" {
+        if action == "claim" && principal.api_key_id.is_some() {
+            return Err(AppError::bad_request(
+                "Open API Key 凭据不能批量认领会话，请使用真实客服账号或改用指派接口",
+            ));
+        }
         let existing_notes = state.storage.list_dialog_notes(None)?;
         let note_map: HashMap<(String, i64), crate::models::DialogNoteRecord> = existing_notes
             .into_iter()
@@ -2914,18 +3288,25 @@ pub async fn batch_inbox_action(
             .collect();
         let now = crate::storage::now_str();
         let mut updated_notes = Vec::with_capacity(validated.len());
-        for (acc, did, _) in &validated {
-            let prev = note_map.get(&(acc.id.clone(), *did));
+        let mut succeeded_items = Vec::with_capacity(validated.len());
+        for item in &validated {
+            let prev = note_map.get(&(item.acc.id.clone(), item.dialog_id));
             let next_assignee = if action == "claim" {
                 principal.username.clone()
             } else {
                 prev.map(|p| p.assignee.clone())
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| principal.username.clone())
+                    .unwrap_or_else(|| {
+                        if principal.api_key_id.is_none() {
+                            principal.username.clone()
+                        } else {
+                            String::new()
+                        }
+                    })
             };
             let rec = crate::models::DialogNoteRecord {
-                account_id: acc.id.clone(),
-                dialog_id: *did,
+                account_id: item.acc.id.clone(),
+                dialog_id: item.dialog_id,
                 assignee: next_assignee,
                 note: prev.map(|p| p.note.clone()).unwrap_or_default(),
                 status: if action == "claim" {
@@ -2941,16 +3322,15 @@ pub async fn batch_inbox_action(
                 updated_at: now.clone(),
             };
             state.storage.upsert_dialog_note(&rec)?;
+            succeeded_items.push(json!({
+                "account_id": item.acc.id,
+                "dialog_id": item.dialog_id,
+            }));
             updated_notes.push(rec);
         }
-        let label = if action == "claim" {
-            "批量认领收件箱对话"
-        } else {
-            "批量标已解决收件箱对话"
-        };
         state.tasks.append_audit_log(
             "-",
-            label,
+            inbox_batch_action_audit_label(action),
             "成功",
             &format!("共处理 {} 条对话", updated_notes.len()),
             &principal.username,
@@ -2959,76 +3339,276 @@ pub async fn batch_inbox_action(
             "action": action,
             "succeeded": updated_notes.len(),
             "failed": 0,
-            "succeeded_items": [],
+            "succeeded_items": succeeded_items,
             "errors": [],
             "updated_notes": updated_notes,
+            "crm_advanced_count": 0,
         })));
+    }
+
+    // 按账号分组：不同账号之间并发（上限 5），同一账号内串行并附带人性化间隔，防止同号突发并发触发 FLOOD_WAIT
+    let mut grouped: BTreeMap<String, Vec<ValidatedBatchItem>> = BTreeMap::new();
+    for item in validated {
+        grouped
+            .entry(item.acc.id.clone())
+            .or_default()
+            .push(item);
     }
 
     let settings = std::sync::Arc::new(state.storage.get_settings()?);
     let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(5));
-    let mut handles = Vec::with_capacity(validated.len());
-    for (acc, did, hash) in validated {
+    let text_tpl = std::sync::Arc::new(req.text.clone());
+    let operator_username = std::sync::Arc::new(principal.username.clone());
+    let allow_auto_claim = principal.api_key_id.is_none();
+    let silent = req.silent;
+    let no_webpage = req.no_webpage;
+    let auto_mark_read = req.auto_mark_read;
+
+    type BatchAccountOutcome = (
+        Vec<(String, i64)>,
+        Vec<(String, i64, String)>,
+        Vec<crate::models::DialogNoteRecord>,
+        usize,
+    );
+    let mut handles = AbortHandlesOnDrop(Vec::<tokio::task::JoinHandle<BatchAccountOutcome>>::with_capacity(
+        grouped.len(),
+    ));
+    for (_aid, items) in grouped {
         let state_c = state.clone();
         let settings_c = std::sync::Arc::clone(&settings);
         let sem_c = std::sync::Arc::clone(&sem);
-        handles.push(tokio::spawn(async move {
+        let text_tpl_c = std::sync::Arc::clone(&text_tpl);
+        let op_c = std::sync::Arc::clone(&operator_username);
+        handles.0.push(tokio::spawn(async move {
+            let mut ok_list = Vec::new();
+            let mut err_list = Vec::new();
+            let mut notes_out = Vec::new();
+            let mut crm_adv = 0usize;
             let Ok(_permit) = sem_c.acquire().await else {
-                return (acc.id, did, Err("并发调度取消".to_string()));
+                for it in items {
+                    err_list.push((it.acc.id, it.dialog_id, "并发调度取消".to_string()));
+                }
+                return (ok_list, err_list, notes_out, crm_adv);
             };
-            let managed = match state_c.history_pool.get_or_connect(&acc, &settings_c).await {
+            let first_acc = items[0].acc.clone();
+            let managed = match state_c
+                .history_pool
+                .get_or_connect(&first_acc, &settings_c)
+                .await
+            {
                 Ok(m) => m,
                 Err(e) => {
                     let msg = e.to_string();
-                    handle_history_rpc_err(&state_c, &acc.id, &msg).await;
-                    return (acc.id, did, Err(msg));
+                    handle_history_rpc_err(&state_c, &first_acc.id, &msg).await;
+                    for it in items {
+                        err_list.push((it.acc.id, it.dialog_id, msg.clone()));
+                    }
+                    return (ok_list, err_list, notes_out, crm_adv);
                 }
             };
-            let peer_ref = match state_c.history_pool.resolve_peer_ref(&acc.id, did, hash).await {
-                Ok(p) => p,
-                Err(e) => return (acc.id, did, Err(e.to_string())),
-            };
-            match mark_dialog_read(&managed.client, peer_ref).await {
-                Ok(()) => (acc.id, did, Ok(())),
-                Err(e) => {
-                    let msg = e.to_string();
-                    handle_history_rpc_err(&state_c, &acc.id, &msg).await;
-                    (acc.id, did, Err(msg))
+
+            let mut fatal_acc_err: Option<String> = None;
+            for (idx, it) in items.into_iter().enumerate() {
+                if state_c.shutdown_cancel.is_cancelled() {
+                    err_list.push((it.acc.id, it.dialog_id, "服务正在关闭，已中止".to_string()));
+                    continue;
+                }
+                if let Some(ref fatal) = fatal_acc_err {
+                    err_list.push((it.acc.id, it.dialog_id, fatal.clone()));
+                    continue;
+                }
+                if idx > 0 {
+                    let delay_ms: u64 = if action == "reply" {
+                        use rand::Rng;
+                        rand::rng().random_range(450..=850)
+                    } else {
+                        150
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = state_c.shutdown_cancel.cancelled() => {
+                            err_list.push((it.acc.id, it.dialog_id, "服务正在关闭，已中止".to_string()));
+                            continue;
+                        }
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
+                    }
+                }
+                let peer_ref = match state_c
+                    .history_pool
+                    .resolve_peer_ref(&it.acc.id, it.dialog_id, it.access_hash)
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(e) => {
+                        err_list.push((it.acc.id, it.dialog_id, e.to_string()));
+                        continue;
+                    }
+                };
+
+                if action == "reply" {
+                    if it.dialog_id == 777000 {
+                        err_list.push((
+                            it.acc.id,
+                            it.dialog_id,
+                            "Telegram 777000 官方通知号为只读服务号，不支持批量回复".to_string(),
+                        ));
+                        continue;
+                    }
+                    let ctx = crate::telegram::parser::TemplateContext {
+                        name: &it.title,
+                        username: &it.username,
+                        group_title: &it.title,
+                        keyword: "",
+                    };
+                    let rendered = crate::telegram::parser::render_message_template_for_mode(
+                        &text_tpl_c,
+                        &ctx,
+                        reply_parse_mode,
+                    );
+                    if rendered.trim().is_empty() {
+                        err_list.push((
+                            it.acc.id,
+                            it.dialog_id,
+                            "渲染后的回复正文为空，请检查模板或 Spintax 语法".to_string(),
+                        ));
+                        continue;
+                    }
+                    if rendered.encode_utf16().count() > 4096 {
+                        err_list.push((
+                            it.acc.id,
+                            it.dialog_id,
+                            "渲染后的回复正文超过 Telegram 4096 字符上限，请精简模板".to_string(),
+                        ));
+                        continue;
+                    }
+                    let input = crate::telegram::broadcast_ops::apply_message_options(
+                        crate::telegram::broadcast_ops::build_formatted_message(
+                            &rendered,
+                            reply_parse_mode,
+                        ),
+                        no_webpage,
+                        silent,
+                    );
+                    let send_step = tokio::time::timeout(
+                        std::time::Duration::from_secs(20),
+                        managed.client.send_message(peer_ref, input),
+                    )
+                    .await;
+                    let send_res = match send_step {
+                        Ok(Ok(_)) => Ok(()),
+                        Ok(Err(e)) => Err(crate::error::safe_invocation_error(&e)),
+                        Err(_) => Err("发送回复超时，请刷新聊天记录核验".to_string()),
+                    };
+                    match send_res {
+                        Ok(()) => {
+                            if auto_mark_read {
+                                let _ = mark_dialog_read_with_max_id(
+                                    &managed.client,
+                                    peer_ref,
+                                    it.max_id,
+                                )
+                                .await;
+                            }
+                            let (claimed_rec, advanced) = auto_claim_and_advance_crm(
+                                &state_c,
+                                &it.acc.id,
+                                it.dialog_id,
+                                &op_c,
+                                allow_auto_claim,
+                            );
+                            if let Some(rec) = claimed_rec {
+                                notes_out.push(rec);
+                            }
+                            if advanced {
+                                crm_adv += 1;
+                            }
+                            ok_list.push((it.acc.id, it.dialog_id));
+                        }
+                        Err(msg) => {
+                            handle_history_rpc_err(&state_c, &it.acc.id, &msg).await;
+                            if should_abort_inbox_batch_account(action, &msg) {
+                                fatal_acc_err = Some(msg.clone());
+                            }
+                            err_list.push((it.acc.id, it.dialog_id, msg));
+                        }
+                    }
+                    continue;
+                }
+
+                let rpc_res = if action == "mark_read" {
+                    mark_dialog_read_with_max_id(&managed.client, peer_ref, it.max_id).await
+                } else {
+                    perform_dialog_action(&managed.client, peer_ref, action, None)
+                        .await
+                        .map(|_| ())
+                };
+                match rpc_res {
+                    Ok(()) => ok_list.push((it.acc.id, it.dialog_id)),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        handle_history_rpc_err(&state_c, &it.acc.id, &msg).await;
+                        if should_abort_inbox_batch_account(action, &msg) {
+                            fatal_acc_err = Some(msg.clone());
+                        }
+                        err_list.push((it.acc.id, it.dialog_id, msg));
+                    }
                 }
             }
+            (ok_list, err_list, notes_out, crm_adv)
         }));
     }
 
     let mut succeeded = 0usize;
     let mut succeeded_items: Vec<serde_json::Value> = Vec::new();
     let mut errors: Vec<serde_json::Value> = Vec::new();
-    for h in handles {
-        if let Ok((aid, did, res)) = h.await {
-            match res {
-                Ok(()) => {
-                    succeeded += 1;
-                    succeeded_items.push(json!({ "account_id": aid, "dialog_id": did }));
-                }
-                Err(err) => {
-                    errors.push(json!({ "account_id": aid, "dialog_id": did, "error": err }));
-                }
+    let mut updated_notes: Vec<crate::models::DialogNoteRecord> = Vec::new();
+    let mut crm_advanced_count = 0usize;
+    while let Some(h) = handles.0.pop() {
+        let joined = tokio::select! {
+            biased;
+            _ = state.shutdown_cancel.cancelled() => break,
+            r = h => r,
+        };
+        if let Ok((oks, errs, notes, adv)) = joined {
+            for (aid, did) in oks {
+                succeeded += 1;
+                succeeded_items.push(json!({ "account_id": aid, "dialog_id": did }));
             }
+            for (aid, did, err) in errs {
+                errors.push(json!({ "account_id": aid, "dialog_id": did, "error": err }));
+            }
+            updated_notes.extend(notes);
+            crm_advanced_count += adv;
         }
     }
+    drop(handles);
+    let audit_detail = if action == "reply" {
+        let preview = sanitize_audit_snippet(&req.text, 48);
+        format!(
+            "成功 {} 条，失败 {} 条（CRM 推进 {} 条）· {}",
+            succeeded,
+            errors.len(),
+            crm_advanced_count,
+            preview
+        )
+    } else {
+        format!("成功 {} 条，失败 {} 条", succeeded, errors.len())
+    };
     state.tasks.append_audit_log(
         "-",
-        "批量标已读收件箱对话",
+        inbox_batch_action_audit_label(action),
         if errors.is_empty() { "成功" } else { "部分成功" },
-        &format!("成功 {} 条，失败 {} 条", succeeded, errors.len()),
+        &audit_detail,
         &principal.username,
     );
     Ok(Json(json!({
-        "action": "mark_read",
+        "action": action,
         "succeeded": succeeded,
         "failed": errors.len(),
         "succeeded_items": succeeded_items,
         "errors": errors,
-        "updated_notes": [],
+        "updated_notes": updated_notes,
+        "crm_advanced_count": crm_advanced_count,
     })))
 }
 
@@ -3044,7 +3624,7 @@ pub async fn delete_inbox_note(
     Query(q): Query<DeleteInboxNoteQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
     let aid = q.account_id.trim();
-    if aid.is_empty() || q.dialog_id == 0 {
+    if aid.is_empty() || !is_valid_dialog_id(q.dialog_id) {
         return Err(AppError::bad_request("缺少有效的账号 ID 或对话 ID"));
     }
     let acc = state
@@ -3070,12 +3650,11 @@ pub async fn get_inbox_lead(
     State(state): State<AppState>,
     Path(user_id): Path<i64>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if user_id <= 0 {
+        return Ok(Json(json!({ "lead": serde_json::Value::Null, "blacklisted": false })));
+    }
     let lead = state.storage.get_lead_by_user_id(user_id)?;
-    let blacklisted = if user_id > 0 {
-        state.storage.dedup_is_blacklisted(user_id)?
-    } else {
-        false
-    };
+    let blacklisted = state.storage.dedup_is_blacklisted(user_id)?;
     Ok(Json(json!({ "lead": lead, "blacklisted": blacklisted })))
 }
 
@@ -3091,7 +3670,7 @@ pub async fn list_inbox_agents(
         "allowed_tags": Vec::<String>::new(),
     })];
     for u in state.storage.list_panel_users()? {
-        if !u.enabled {
+        if !u.enabled || !matches!(u.role.as_str(), "admin" | "operator" | "support") {
             continue;
         }
         if u.username.eq_ignore_ascii_case(&state.config.admin_username) {
@@ -3155,24 +3734,60 @@ pub async fn quick_save_inbox_lead(
         .trim_start_matches('#')
         .trim()
         .chars()
+        .filter(|c| !c.is_control())
         .take(40)
-        .collect();
-    let clean_note: String = req.note.trim().chars().take(400).collect();
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if !req.tag.trim().is_empty() && clean_tag.is_empty() {
+        return Err(AppError::bad_request(
+            "线索分组标签无效（请勿仅包含 # 或控制字符；如需清空标签请传 clear_tag=true 与空标签）",
+        ));
+    }
+    let clean_note: String = req
+        .note
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .take(400)
+        .collect::<String>()
+        .trim()
+        .to_string();
     let clean_username: String = req
         .username
         .trim()
         .trim_start_matches('@')
         .chars()
+        .filter(|c| !c.is_control())
         .take(64)
-        .collect();
-    let clean_name: String = req.name.trim().chars().take(120).collect();
+        .collect::<String>()
+        .trim()
+        .to_string();
+    let clean_name: String = req
+        .name
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    let clean_phone: String = req
+        .phone
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(40)
+        .collect::<String>()
+        .trim()
+        .to_string();
     // 仅在首次建档时填充「收件箱建档」来源，更新已有采集/导入线索时留空以保留其原始来源群组与活跃度归因
     let is_new_lead = prev_lead.is_none();
     let entry = crate::models::LeadPoolEntry {
         user_id: req.user_id,
         username: clean_username.clone(),
         name: clean_name.clone(),
-        phone: req.phone.trim().chars().take(40).collect(),
+        phone: clean_phone,
         source_group: if is_new_lead {
             "收件箱建档".to_string()
         } else {
@@ -3296,7 +3911,7 @@ pub async fn quick_blacklist_inbox_user(
             }
         }
     }
-    let clean_title: String = req.title.trim().chars().take(120).collect();
+    let clean_title = sanitize_audit_snippet(&req.title, 120);
     state.tasks.append_audit_log(
         "-",
         "收件箱快捷拉黑",
@@ -3392,13 +4007,14 @@ pub async fn translate_inbox_text(
             "尚未开启翻译引擎，请管理员前往「系统设置」配置并启用翻译接口",
         ));
     }
-    if req.target_lang.trim().chars().count() > 32 {
-        return Err(AppError::bad_request("目标语言标识长度不能超过 32 字符"));
+    let clean_target_lang = req.target_lang.trim();
+    if clean_target_lang.chars().count() > 32 || clean_target_lang.chars().any(char::is_control) {
+        return Err(AppError::bad_request("目标语言标识格式无效（最多 32 字符且不得包含控制字符）"));
     }
-    let target = if req.target_lang.trim().is_empty() {
+    let target = if clean_target_lang.is_empty() {
         settings.translate_default_target.clone()
     } else {
-        req.target_lang.trim().to_string()
+        clean_target_lang.to_string()
     };
     let translated =
         crate::notify::translate_text_with_settings(&settings, &req.text, &target).await?;
@@ -3468,6 +4084,11 @@ pub async fn ai_draft_inbox_reply(
     if let Some(rid) = req.rule_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         if let Ok(rules) = state.storage.list_auto_reply_rules() {
             if let Some(r) = rules.into_iter().find(|x| x.id == rid) {
+                if !crate::api::direct::auto_reply_rule_visible_to_principal(&r, &principal) {
+                    return Err(AppError::forbidden(
+                        "无权引用其他标签分组的自动回复规则提示词或知识库范围",
+                    ));
+                }
                 rule_kb_categories = r.kb_categories;
                 if prompt.is_empty() {
                     if !r.ai_prompt.trim().is_empty() {
@@ -3498,7 +4119,7 @@ pub async fn ai_draft_inbox_reply(
     }
 
     // 若前端未传入上下文且指定了有效账号与对话，回退直连 Telegram 拉取最近 8 条消息
-    if history.is_empty() && !req.account_id.trim().is_empty() && req.dialog_id != 0 {
+    if history.is_empty() && !req.account_id.trim().is_empty() && is_valid_dialog_id(req.dialog_id) {
         if let Ok(Some(acc)) = state.storage.get_account(req.account_id.trim()) {
             match state.history_pool.get_or_connect(&acc, &settings).await {
                 Ok(managed) => {
@@ -3634,7 +4255,7 @@ pub async fn summarize_inbox_dialog(
         history = history.split_off(history.len() - 20);
     }
 
-    if history.is_empty() && !req.account_id.trim().is_empty() && req.dialog_id != 0 {
+    if history.is_empty() && !req.account_id.trim().is_empty() && is_valid_dialog_id(req.dialog_id) {
         if let Ok(Some(acc)) = state.storage.get_account(req.account_id.trim()) {
             match state.history_pool.get_or_connect(&acc, &settings).await {
                 Ok(managed) => {
@@ -3870,9 +4491,13 @@ pub async fn search_global_messages_handler(
     if clean_q.is_empty() {
         return Err(AppError::bad_request("请输入全局消息检索关键词"));
     }
+    if clean_q.chars().any(char::is_control) {
+        return Err(AppError::bad_request("全局检索关键词不能包含换行或控制字符"));
+    }
     if clean_q.chars().count() > 128 {
         return Err(AppError::bad_request("全局检索关键词长度不能超过 128 字符"));
     }
+    let norm_scope = crate::telegram::history_ops::normalize_global_search_scope(&q.scope)?;
     let acc = state
         .storage
         .get_account(account_id.trim())?
@@ -3892,7 +4517,7 @@ pub async fn search_global_messages_handler(
     let hits = match crate::telegram::history_ops::search_account_messages_global(
         &managed.client,
         clean_q,
-        &q.scope,
+        norm_scope,
         q.limit.unwrap_or(40),
         &state.shutdown_cancel,
     )
@@ -3927,7 +4552,7 @@ pub async fn batch_delete_messages_handler(
     Path(account_id): Path<String>,
     Json(req): Json<BatchDeleteMessagesReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if req.dialog_id == 0 {
+    if !is_valid_dialog_id(req.dialog_id) {
         return Err(AppError::bad_request("缺少有效的对话 ID"));
     }
     let clean_ids = crate::telegram::history_ops::sanitize_batch_delete_msg_ids(&req.msg_ids)?;
@@ -3994,7 +4619,7 @@ pub async fn unpin_all_messages_handler(
     Path(account_id): Path<String>,
     Json(req): Json<UnpinAllMessagesReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if req.dialog_id == 0 {
+    if !is_valid_dialog_id(req.dialog_id) {
         return Err(AppError::bad_request("缺少有效的对话 ID"));
     }
     let acc = state
@@ -4055,7 +4680,7 @@ pub async fn vote_poll_message_handler(
     Path(account_id): Path<String>,
     Json(req): Json<VotePollReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if req.dialog_id == 0 || req.msg_id <= 0 {
+    if !is_valid_dialog_id(req.dialog_id) || req.msg_id <= 0 {
         return Err(AppError::bad_request("缺少有效的对话 ID 或消息 ID"));
     }
     // 预校验投票选项编码
@@ -4136,8 +4761,8 @@ pub async fn list_post_comments_handler(
     Path(account_id): Path<String>,
     Query(q): Query<PostCommentsQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if q.dialog_id == 0 || q.msg_id <= 0 {
-        return Err(AppError::bad_request("缺少有效的频道对话 ID 或帖子消息 ID"));
+    if q.dialog_id >= 0 || q.dialog_id == i64::MIN || q.msg_id <= 0 {
+        return Err(AppError::bad_request("缺少有效的频道对话 ID（须为负数频道 ID）或帖子消息 ID"));
     }
     let acc = state
         .storage
@@ -4198,12 +4823,10 @@ pub async fn send_post_comment_handler(
     Path(account_id): Path<String>,
     Json(req): Json<SendPostCommentReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if req.dialog_id == 0 || req.msg_id <= 0 {
-        return Err(AppError::bad_request("缺少有效的频道对话 ID 或帖子消息 ID"));
+    if req.dialog_id >= 0 || req.dialog_id == i64::MIN || req.msg_id <= 0 {
+        return Err(AppError::bad_request("缺少有效的频道对话 ID（须为负数频道 ID）或帖子消息 ID"));
     }
-    if req.text.trim().is_empty() {
-        return Err(AppError::bad_request("请输入要发送的评论内容"));
-    }
+    validate_telegram_utf16_text(&req.text, 4096, true, "评论内容")?;
     let acc = state
         .storage
         .get_account(account_id.trim())?
@@ -4230,7 +4853,7 @@ pub async fn send_post_comment_handler(
         peer_ref,
         req.msg_id,
         &req.text,
-        req.reply_to_comment_id,
+        req.reply_to_comment_id.filter(|&id| id > 0),
     )
     .await
     {
@@ -4266,7 +4889,7 @@ pub async fn get_dialog_media_counts_handler(
     Path(account_id): Path<String>,
     Query(q): Query<DialogMediaCountsQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if q.dialog_id == 0 {
+    if !is_valid_dialog_id(q.dialog_id) {
         return Err(AppError::bad_request("缺少有效的对话 ID"));
     }
     let acc = state

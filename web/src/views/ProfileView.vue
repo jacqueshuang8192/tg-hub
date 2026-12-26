@@ -15,11 +15,19 @@ import {
 } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
 import AccountTagQuickSelect from '../components/accounts/AccountTagQuickSelect.vue'
+import { useEscapeKey } from '../composables/useEscapeKey'
 import { askConfirm, store, toast } from '../stores/app'
 
 const selectedIds = ref<Set<string>>(new Set())
 const search = ref('')
 const showPersonaMenu = ref(false)
+
+useEscapeKey(
+  () => showPersonaMenu.value,
+  () => {
+    showPersonaMenu.value = false
+  },
+)
 
 function consumePreselectedProfileAccounts() {
   const handoff = store.preselectedAccounts
@@ -123,9 +131,9 @@ async function runGenerateAiPersonas() {
       'success',
     )
   } catch (e: any) {
-    toast(e.message || 'AI 生成人设池失败', 'error')
+    if (!isUnmounted) toast(e?.message || 'AI 生成人设池失败', 'error')
   } finally {
-    aiPersonaBusy.value = false
+    if (!isUnmounted) aiPersonaBusy.value = false
   }
 }
 let generateSeq = 0
@@ -135,6 +143,7 @@ const poolGen = { name: 0, about: 0 }
 
 onBeforeUnmount(() => {
   isUnmounted = true
+  generateSeq += 1
   for (const r of activeReaders) {
     try {
       r.abort()
@@ -175,7 +184,7 @@ function exportPersonaPoolJson() {
   document.body.appendChild(a)
   a.click()
   document.body.removeChild(a)
-  URL.revokeObjectURL(url)
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
   toast(`已导出人设池（${nameLines.length} 条姓名 + ${aboutLines.length} 条简介）`, 'success')
 }
 
@@ -183,9 +192,13 @@ async function handleImportPersonaPoolJson(ev: Event) {
   const input = ev.target as HTMLInputElement
   const file = input.files?.[0]
   input.value = ''
-  if (!file) return
+  if (!file || aiPersonaBusy.value || applying.value) return
+  if (file.size > 2 * 1024 * 1024) {
+    return toast('人设池 JSON 文件不能超过 2 MB', 'error')
+  }
   try {
     const raw = JSON.parse(await file.text())
+    if (isUnmounted) return
     const names = Array.isArray(raw?.name_lines)
       ? raw.name_lines.map((s: any) => String(s ?? '').trim()).filter(Boolean)
       : []
@@ -385,13 +398,13 @@ async function onUploadAvatars(e: Event) {
   }
   const remaining = Math.max(0, 500 - uploadedAvatars.value.length)
   if (remaining === 0) {
-    ;(e.target as HTMLInputElement).value = ''
+    input.value = ''
     return toast('批量轮换头像库最多支持 500 张图片，请先移除旧图再上传', 'info')
   }
   const batch = files.slice(0, Math.min(20, remaining))
   const oversized = batch.find((f) => f.size > 20 * 1024 * 1024)
   if (oversized) {
-    ;(e.target as HTMLInputElement).value = ''
+    input.value = ''
     return toast(`头像文件「${oversized.name}」超过 20 MB 上限`, 'error')
   }
   uploadingAvatar.value = true
@@ -404,19 +417,19 @@ async function onUploadAvatars(e: Event) {
       const res = await api.uploadAvatar(fd)
       if (isUnmounted) break
       uploadedAvatars.value.push({ path: res.path, preview: res.preview_data_url })
+      enableAvatar.value = true
       uploadedCount++
     }
     if (isUnmounted) return
-    if (uploadedCount > 0) enableAvatar.value = true
     const clipped =
       files.length > batch.length ? `（单批最多 20 张且总库上限 500 张，已忽略其余 ${files.length - batch.length} 张）` : ''
     toast(`已上传 ${uploadedCount} 张头像（自动裁切为正方形 JPEG，多图自动分发防关联）${clipped}`, 'success')
   } catch (e: any) {
-    if (!isUnmounted) toast(e.message || '头像上传失败', 'error')
+    if (!isUnmounted) toast(e?.message || '头像上传失败', 'error')
   } finally {
+    input.value = ''
     if (!isUnmounted) {
       uploadingAvatar.value = false
-      ;(e.target as HTMLInputElement).value = ''
     }
   }
 }
@@ -451,7 +464,7 @@ async function generateAndCheck() {
     checkTaskId.value = task.id
     toast('已生成候选用户名并启动在线可用性检测', 'success')
   } catch (e: any) {
-    if (!isUnmounted && seq === generateSeq) toast(e.message, 'error')
+    if (!isUnmounted && seq === generateSeq) toast(e?.message || '生成或检测候选用户名失败', 'error')
   } finally {
     if (!isUnmounted && seq === generateSeq) generating.value = false
   }
@@ -493,6 +506,15 @@ async function startApply() {
     }
     if (namePoolMode.value && nameLines.some((s) => Array.from(s).length > 128)) {
       return toast('多行姓名库中存在超过 128 字符的条目，请精简后再提交', 'error')
+    }
+    if (
+      namePoolMode.value &&
+      nameLines.some((s) => {
+        const sep = s.indexOf('|')
+        return sep >= 0 && !s.slice(0, sep).trim()
+      })
+    ) {
+      return toast('多行姓名库存在仅含「| 姓氏」而名字为空的条目，请补全名字后再提交', 'error')
     }
     if (!namePoolMode.value && !firstName.value.trim()) {
       return toast('已勾选修改姓名，请填写名字（Telegram 不允许空名字）', 'error')
@@ -559,7 +581,7 @@ async function startApply() {
       message: `即将修改所选的 ${ids.length} 个 Telegram 账号资料（账号间隔 ${iv} 秒）。\n\n已启用的多行资料库/多头像池将按「${randomizeOrder.value ? '随机抽样' : '顺序轮换'}」分配给各账号防同质化，未勾选项目保持原样。${clearHint}`,
       confirmText: '确认执行修改',
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     const aliveIds = new Set(store.accounts.map((a) => a.id))
     const liveIds = ids.filter((id) => aliveIds.has(id))
     if (liveIds.length === 0) {
@@ -583,13 +605,14 @@ async function startApply() {
       }
     }
     const task = await api.applyProfile(liveIds, plan, iv, customName || undefined)
+    if (isUnmounted) return
     taskName.value = ''
     toast('已启动批量修改资料任务', 'success')
     store.detailTaskId = task.id
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '启动批量修改资料失败', 'error')
   } finally {
-    applying.value = false
+    if (!isUnmounted) applying.value = false
   }
 }
 
@@ -602,11 +625,11 @@ async function stopProfileTask(id: string) {
   taskActionBusyId.value = id
   try {
     await api.stopTask(id)
-    toast('已发送停止信号', 'info')
+    if (!isUnmounted) toast('已发送停止信号', 'info')
   } catch (e: any) {
-    toast(e.message || '停止任务失败', 'error')
+    if (!isUnmounted) toast(e?.message || '停止任务失败', 'error')
   } finally {
-    taskActionBusyId.value = ''
+    if (!isUnmounted) taskActionBusyId.value = ''
   }
 }
 
@@ -615,11 +638,11 @@ async function resumeProfileTask(id: string) {
   taskActionBusyId.value = id
   try {
     await api.resumeTask(id)
-    toast('任务已恢复执行（已处理项自动跳过）', 'success')
+    if (!isUnmounted) toast('任务已恢复执行（已处理项自动跳过）', 'success')
   } catch (e: any) {
-    toast(e.message || '恢复任务失败', 'error')
+    if (!isUnmounted) toast(e?.message || '恢复任务失败', 'error')
   } finally {
-    taskActionBusyId.value = ''
+    if (!isUnmounted) taskActionBusyId.value = ''
   }
 }
 
@@ -628,12 +651,13 @@ async function retryFailedProfileTask(id: string) {
   taskActionBusyId.value = id
   try {
     const t = await api.retryFailedTask(id)
+    if (isUnmounted) return
     toast('已启动仅重跑失败账号', 'success')
     store.detailTaskId = t.id
   } catch (e: any) {
-    toast(e.message || '重跑失败项失败', 'error')
+    if (!isUnmounted) toast(e?.message || '重跑失败项失败', 'error')
   } finally {
-    taskActionBusyId.value = ''
+    if (!isUnmounted) taskActionBusyId.value = ''
   }
 }
 
@@ -642,12 +666,13 @@ async function cloneProfileTask(id: string) {
   taskActionBusyId.value = id
   try {
     const t = await api.cloneTask(id)
+    if (isUnmounted) return
     toast('已复刻该资料任务并启动新批次', 'success')
     store.detailTaskId = t.id
   } catch (e: any) {
-    toast(e.message || '克隆任务失败', 'error')
+    if (!isUnmounted) toast(e?.message || '克隆任务失败', 'error')
   } finally {
-    taskActionBusyId.value = ''
+    if (!isUnmounted) taskActionBusyId.value = ''
   }
 }
 
@@ -661,12 +686,12 @@ async function deleteProfileTask(id: string) {
       confirmText: '确认删除',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     await api.deleteTask(id)
   } catch (e: any) {
-    toast(e.message || '删除任务失败', 'error')
+    if (!isUnmounted) toast(e?.message || '删除任务失败', 'error')
   } finally {
-    taskActionBusyId.value = ''
+    if (!isUnmounted) taskActionBusyId.value = ''
   }
 }
 </script>

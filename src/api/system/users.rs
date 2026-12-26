@@ -63,11 +63,39 @@ pub(crate) fn release_orphan_dialogs_for_user(
             continue;
         }
         dn.assignee.clear();
+        if dn.status.eq_ignore_ascii_case("following") {
+            dn.status = "open".to_string();
+        }
         dn.updated_at = now.clone();
         storage.upsert_dialog_note(&dn)?;
         released += 1;
     }
     Ok(released)
+}
+
+/// 当子账号被永久删除时，将所有显式指向该离职/删除坐席的自动回复规则 `auto_assign_to` 平滑改写为 `__round_robin__`
+/// （租户内最轻负载均衡轮询），彻底避免后续新客私信被指派给幽灵已删用户名导致客诉无人跟进。
+pub(crate) fn reassign_deleted_user_auto_reply_rules(
+    storage: &Storage,
+    deleted_username: &str,
+) -> AppResult<usize> {
+    let target = deleted_username.trim().trim_start_matches('@').trim();
+    if target.is_empty() {
+        return Ok(0);
+    }
+    let rules = storage.list_auto_reply_rules()?;
+    let now = now_str();
+    let mut updated = 0usize;
+    for mut rule in rules {
+        let cur = rule.auto_assign_to.trim().trim_start_matches('@').trim();
+        if !cur.is_empty() && cur.eq_ignore_ascii_case(target) {
+            rule.auto_assign_to = "__round_robin__".to_string();
+            rule.updated_at = now.clone();
+            storage.upsert_auto_reply_rule(&rule)?;
+            updated += 1;
+        }
+    }
+    Ok(updated)
 }
 
 fn validate_role(role: &str) -> AppResult<&'static str> {
@@ -106,8 +134,11 @@ fn normalize_allowed_tags(raw: &[String]) -> AppResult<Vec<String>> {
                 .trim_start_matches('#')
                 .trim()
                 .chars()
+                .filter(|c| !c.is_control())
                 .take(32)
-                .collect();
+                .collect::<String>()
+                .trim()
+                .to_string();
             if t.is_empty() {
                 continue;
             }
@@ -157,14 +188,31 @@ pub async fn create_user(
     if uname.eq_ignore_ascii_case(&state.config.admin_username) {
         return Err(AppError::bad_request("不能与主管理员用户名重名"));
     }
+    if matches!(
+        uname.to_ascii_lowercase().as_str(),
+        "__self__" | "__round_robin__" | "__unassigned__"
+    ) {
+        return Err(AppError::bad_request("该用户名为系统内部保留标识，请更换其他用户名"));
+    }
+    const MAX_PANEL_USERS: usize = 200;
     let st_check = state.storage.clone();
     let uname_check = uname.to_string();
-    let exists = tokio::task::spawn_blocking(move || st_check.get_panel_user_by_username(&uname_check))
-        .await
-        .map_err(|e| AppError::internal(format!("查重子账号用户名线程异常: {e}")))??
-        .is_some();
+    let (exists, total_users) = tokio::task::spawn_blocking(move || -> AppResult<(bool, usize)> {
+        let all = st_check.list_panel_users()?;
+        let exists = all
+            .iter()
+            .any(|u| u.username.eq_ignore_ascii_case(&uname_check));
+        Ok((exists, all.len()))
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("查重子账号用户名线程异常: {e}")))??;
     if exists {
         return Err(AppError::bad_request("该用户名已存在"));
+    }
+    if total_users >= MAX_PANEL_USERS {
+        return Err(AppError::bad_request(format!(
+            "单个面板最多创建 {MAX_PANEL_USERS} 个团队子账号，请先清理已离职或停用账号"
+        )));
     }
 
     if req.password.len() > 512 {
@@ -181,10 +229,19 @@ pub async fn create_user(
         normalize_allowed_tags(&req.allowed_tags)?
     };
 
-    // 将 100,000 轮 PBKDF2 密码哈希放入阻塞线程池，避免卡顿异步工作线程
-    let password_hash = tokio::task::spawn_blocking(move || hash_password(&pw))
-        .await
-        .map_err(|e| AppError::internal(format!("子账号密码哈希线程异常: {e}")))?;
+    // 将 100,000 轮 PBKDF2 密码哈希放入阻塞线程池，并在哈希后立刻清零内存中的明文密码字节
+    let password_hash = tokio::task::spawn_blocking(move || {
+        let mut pw_buf = pw;
+        let hash = hash_password(&pw_buf);
+        // SAFETY: 紧接着 clear() 并析构，不再作为 UTF-8 读取
+        unsafe {
+            crate::telegram::account_ops::zeroize_slice(pw_buf.as_bytes_mut());
+        }
+        pw_buf.clear();
+        hash
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("子账号密码哈希线程异常: {e}")))?;
 
     let now = now_str();
     let user = PanelUser {
@@ -193,7 +250,15 @@ pub async fn create_user(
         password_hash,
         role: role.to_string(),
         enabled: true,
-        remark: req.remark.trim().chars().take(100).collect(),
+        remark: req
+            .remark
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(100)
+            .collect::<String>()
+            .trim()
+            .to_string(),
         token_version: 1,
         allowed_tags,
         created_at: now.clone(),
@@ -290,7 +355,16 @@ pub async fn update_user(
         patch.enabled = Some(en);
     }
     if let Some(ref remark) = req.remark {
-        patch.remark = Some(remark.trim().chars().take(100).collect());
+        patch.remark = Some(
+            remark
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(100)
+                .collect::<String>()
+                .trim()
+                .to_string(),
+        );
     }
     if let Some(ref tags_raw) = req.allowed_tags {
         let next_tags = if next_role == "admin" {
@@ -313,9 +387,18 @@ pub async fn update_user(
             if pw.chars().count() < 6 || pw.chars().count() > 128 {
                 return Err(AppError::bad_request("重置密码长度需在 6–128 位之间"));
             }
-            let pw_hash = tokio::task::spawn_blocking(move || hash_password(&pw))
-                .await
-                .map_err(|e| AppError::internal(format!("重置密码哈希线程异常: {e}")))?;
+            let pw_hash = tokio::task::spawn_blocking(move || {
+                let mut pw_buf = pw;
+                let hash = hash_password(&pw_buf);
+                // SAFETY: 紧接着 clear() 并析构，不再作为 UTF-8 读取
+                unsafe {
+                    crate::telegram::account_ops::zeroize_slice(pw_buf.as_bytes_mut());
+                }
+                pw_buf.clear();
+                hash
+            })
+            .await
+            .map_err(|e| AppError::internal(format!("重置密码哈希线程异常: {e}")))?;
             patch.password_hash = Some(pw_hash);
             patch.bump_token_version = true;
         }
@@ -410,29 +493,49 @@ pub async fn delete_user(
     .await
     .map_err(|e| AppError::internal(format!("删除子账号线程异常: {e}")))??;
     let mut released_dialogs = 0usize;
+    let mut reassigned_rules = 0usize;
     if ok {
         if let Some(u) = existing {
             let st = state.storage.clone();
             let u_clone = u.clone();
-            released_dialogs = match tokio::task::spawn_blocking(move || {
-                release_orphan_dialogs_for_user(&st, &u_clone, true)
+            let (rel, reas) = match tokio::task::spawn_blocking(move || {
+                let rel = match release_orphan_dialogs_for_user(&st, &u_clone, true) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        tracing::warn!(user = %u_clone.username, error = %e, "删除子账号后回收进行中会话失败");
+                        0
+                    }
+                };
+                let reas = match reassign_deleted_user_auto_reply_rules(&st, &u_clone.username) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        tracing::warn!(user = %u_clone.username, error = %e, "删除子账号后切换自动回复派单规则失败");
+                        0
+                    }
+                };
+                (rel, reas)
             })
             .await
             {
-                Ok(Ok(n)) => n,
-                Ok(Err(e)) => {
-                    tracing::warn!(user = %u.username, error = %e, "删除子账号后回收进行中会话失败");
-                    0
-                }
+                Ok(pair) => pair,
                 Err(e) => {
-                    tracing::warn!(user = %u.username, error = %e, "删除子账号后回收会话线程异常");
-                    0
+                    tracing::warn!(user = %u.username, error = %e, "删除子账号后清理关联数据线程异常");
+                    (0, 0)
                 }
             };
-            let detail = if released_dialogs > 0 {
-                format!("{}（自动释放 {released_dialogs} 条进行中会话回未认领池）", u.username)
-            } else {
+            released_dialogs = rel;
+            reassigned_rules = reas;
+            let mut extras = Vec::new();
+            if released_dialogs > 0 {
+                extras.push(format!("自动释放 {released_dialogs} 条进行中会话回未认领池"));
+            }
+            if reassigned_rules > 0 {
+                extras.push(format!("已将 {reassigned_rules} 条专属派单自动回复规则切换为均衡轮询"));
+            }
+            let detail = if extras.is_empty() {
                 u.username
+            } else {
+                format!("{}（{}）", u.username, extras.join("，"))
             };
             state.tasks.append_audit_log(
                 "-",
@@ -443,5 +546,9 @@ pub async fn delete_user(
             );
         }
     }
-    Ok(Json(json!({ "ok": ok, "released_dialogs": released_dialogs })))
+    Ok(Json(json!({
+        "ok": ok,
+        "released_dialogs": released_dialogs,
+        "reassigned_rules": reassigned_rules,
+    })))
 }

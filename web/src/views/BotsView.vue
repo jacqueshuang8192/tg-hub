@@ -50,7 +50,9 @@ import {
   X,
 } from 'lucide-vue-next'
 import {
+  adjustQuizCorrectOnRemove,
   api,
+  remapQuizCorrectOption,
   type BotActivityEvent,
   type BotAntispamEvalOutcome,
   type BotAutoReplyMatchType,
@@ -106,7 +108,7 @@ const subGovMenuPos = ref<{ top: number; right: number; openUp: boolean }>({
   right: 24,
   openUp: false,
 })
-const eventDirectionFilter = ref<'all' | 'in' | 'out' | 'alerts'>('all')
+const eventDirectionFilter = ref<'all' | 'in' | 'out' | 'alerts' | 'business'>('all')
 const selectedBotId = ref('')
 const activeSubTab = ref<'profile' | 'config' | 'autoreply' | 'send' | 'subscribers' | 'events' | 'analytics'>('profile')
 
@@ -170,7 +172,20 @@ const editEventMsgId = ref<string | null>(null)
 const editEventText = ref('')
 const eventMsgActionBusy = ref('')
 let eventsTimer: ReturnType<typeof setInterval> | null = null
+let isUnmounted = false
+let botsLoadSeq = 0
 let eventsSeq = 0
+let defaultRightsSeq = 0
+let menuBtnSeq = 0
+let profileLangSeq = 0
+let cmdScopeSeq = 0
+let botAnalyticsSeq = 0
+let starsLedgerSeq = 0
+let auditGroupsSeq = 0
+let matrixSubSearchSeq = 0
+let matrixAnalyticsSeq = 0
+const clearingEvents = ref(false)
+const removingSubChatId = ref<number | null>(null)
 
 // 全矩阵多 Bot 聚合实时监控弹窗
 const globalFeedOpen = ref(false)
@@ -194,8 +209,24 @@ const localDocInput = ref<HTMLInputElement | null>(null)
 const sendProtectContent = ref(false)
 const sendPinAfter = ref(false)
 const sendHasSpoiler = ref(false)
+const sendMessageEffectId = ref('')
 const sendAutoDeleteMins = ref(0)
 const sendKeyboardMode = ref<'none' | 'persistent' | 'remove'>('none')
+const BOT_MESSAGE_EFFECT_OPTIONS = [
+  { value: '', label: '无私聊动效' },
+  { value: '5104841245755180586', label: '🔥 火焰动效' },
+  { value: '5046509860389126442', label: '🎉 礼花动效' },
+  { value: '5159385139981059251', label: '❤️ 爱心动效' },
+  { value: '5107584321108051014', label: '👍 点赞动效' },
+]
+function botMessageEffectShortLabel(id?: string): string {
+  const v = (id || '').trim()
+  if (v === '5104841245755180586' || v === 'fire') return '🔥动效'
+  if (v === '5046509860389126442' || v === 'confetti') return '🎉动效'
+  if (v === '5159385139981059251' || v === 'hearts') return '❤️动效'
+  if (v === '5107584321108051014' || v === 'thumbs_up') return '👍动效'
+  return v ? '✨动效' : ''
+}
 const SEND_KEYBOARD_MODE_OPTIONS = [
   { value: 'none', label: '键盘保持不变' },
   { value: 'persistent', label: '推送/刷新常驻底部菜单' },
@@ -287,6 +318,14 @@ const adminForwardMode = ref<'off' | 'unmatched' | 'all'>('off')
 const adminForwardChatId = ref('')
 const persistentKeyboardText = ref('')
 const persistentKeyboardPlaceholder = ref('')
+const channelAutoButtonsEnabled = ref(false)
+const channelAutoButtons = ref<BotInlineButton[][]>([])
+const channelAutoReactEmoji = ref('')
+const CHANNEL_REACT_EMOJIS = ['', '🔥', '👍', '❤', '🎉', '💯', '⚡', '👏', '🤩']
+const dutyActiveStart = ref('')
+const dutyActiveEnd = ref('')
+const offHoursReplyText = ref('')
+const offHoursCooldownMins = ref(30)
 function parseReplyKeyboardText(raw: string): string[][] {
   return raw
     .split(/\r?\n/)
@@ -438,32 +477,50 @@ async function submitCreateForumTopic(sub: BotSubscriberRecord) {
   const name = forumTopicName.value.trim()
   if (!bot || forumTopicBusy.value) return
   if (!name) return toast('请输入要新建的子话题名称（1–128 字）', 'error')
+  const reqBotId = bot.id
   forumTopicBusy.value = true
   try {
-    const res = await api.performBotChatAction(bot.id, {
+    const res = await api.performBotChatAction(reqBotId, {
       chat_id: sub.chat_id,
       action: 'create_forum_topic',
       topic_name: name,
       icon_color: forumTopicColor.value,
     })
+    if (isUnmounted) return
     const tid = res.result.forum_topic_id || 0
     const target = res.result.forum_target || (tid > 0 ? `${sub.chat_id}#${tid}` : '')
     if (tid > 0 && target) {
-      createdForumTopics.value = {
-        ...createdForumTopics.value,
-        [sub.chat_id]: { id: tid, name, target },
+      if (selectedBotId.value === reqBotId) {
+        createdForumTopics.value = {
+          ...createdForumTopics.value,
+          [sub.chat_id]: { id: tid, name, target },
+        }
+        forumTopicManageId.value = String(tid)
+        forumTopicName.value = ''
       }
-      forumTopicManageId.value = String(tid)
-      forumTopicName.value = ''
       await copyText(target, `新建话题目标 (${target})`)
     } else {
       toast(res.result.message || '已新建子话题', 'success')
     }
   } catch (e: any) {
-    toast(e?.message || '新建子话题失败（需开启论坛模式且 Bot 有管理话题权）', 'error')
+    if (!isUnmounted) toast(e?.message || '新建子话题失败（需开启论坛模式且 Bot 有管理话题权）', 'error')
   } finally {
-    forumTopicBusy.value = false
+    if (!isUnmounted) forumTopicBusy.value = false
   }
+}
+
+function clampBotInt(raw: unknown, fallback: number, min: number, max: number): number {
+  const n = Number(raw)
+  if (!Number.isFinite(n) || raw === '' || raw === null || raw === undefined) return fallback
+  return Math.min(max, Math.max(min, Math.floor(n)))
+}
+
+function sanitizeBotRulesForSubmit(rules: BotAutoReplyRule[]): BotAutoReplyRule[] {
+  return rules.map((r) => ({
+    ...r,
+    cooldown_secs: clampBotInt(r.cooldown_secs, 0, 0, 86400),
+    auto_delete_after_mins: clampBotInt(r.auto_delete_after_mins, 0, 0, 1440),
+  }))
 }
 
 async function submitManageForumTopic(
@@ -474,32 +531,38 @@ async function submitManageForumTopic(
   const tid = Math.floor(Number(forumTopicManageId.value) || 0)
   if (!bot || forumTopicBusy.value) return
   if (tid <= 0) return toast('请填写大于 0 的子话题 ID（message_thread_id）', 'error')
-  if (action === 'delete_forum_topic') {
-    const ok = await askConfirm({
-      title: `永久删除子话题 #${tid}？`,
-      message: `确定调用 deleteForumTopic 永久删除「${sub.title}」中的子话题 #${tid} 及其全部历史消息？此操作不可恢复！`,
-      confirmText: '确认永久删除',
-      danger: true,
-    })
-    if (!ok) return
-  }
+  const reqBotId = bot.id
   forumTopicBusy.value = true
   try {
-    const res = await api.performBotChatAction(bot.id, {
+    if (action === 'delete_forum_topic') {
+      const ok = await askConfirm({
+        title: `永久删除子话题 #${tid}？`,
+        message: `确定调用 deleteForumTopic 永久删除「${sub.title}」中的子话题 #${tid} 及其全部历史消息？此操作不可恢复！`,
+        confirmText: '确认永久删除',
+        danger: true,
+      })
+      if (!ok || isUnmounted) return
+    }
+    const res = await api.performBotChatAction(reqBotId, {
       chat_id: sub.chat_id,
       action,
       message_thread_id: tid,
     })
+    if (isUnmounted) return
     toast(res.result.message || '话题操作成功', 'success')
-    if (action === 'delete_forum_topic' && createdForumTopics.value[sub.chat_id]?.id === tid) {
+    if (
+      action === 'delete_forum_topic' &&
+      selectedBotId.value === reqBotId &&
+      createdForumTopics.value[sub.chat_id]?.id === tid
+    ) {
       const next = { ...createdForumTopics.value }
       delete next[sub.chat_id]
       createdForumTopics.value = next
     }
   } catch (e: any) {
-    toast(e?.message || '子话题操作失败', 'error')
+    if (!isUnmounted) toast(e?.message || '子话题操作失败', 'error')
   } finally {
-    forumTopicBusy.value = false
+    if (!isUnmounted) forumTopicBusy.value = false
   }
 }
 
@@ -551,22 +614,33 @@ function downloadQrSvg() {
   document.body.appendChild(a)
   a.click()
   document.body.removeChild(a)
-  URL.revokeObjectURL(href)
+  setTimeout(() => URL.revokeObjectURL(href), 1000)
   toast('已下载高清 SVG 二维码', 'success')
 }
 
 async function loadBotDefaultAdminRights(forChannels = defaultRightsForChannels.value) {
   const bot = selectedBot.value
-  if (!bot || loadingDefaultRights.value) return
+  if (!bot) return
+  const reqBotId = bot.id
+  const seq = ++defaultRightsSeq
   defaultRightsForChannels.value = forChannels
   loadingDefaultRights.value = true
   try {
-    const res = await api.getBotDefaultAdminRights(bot.id, forChannels)
+    const res = await api.getBotDefaultAdminRights(reqBotId, forChannels)
+    if (
+      seq !== defaultRightsSeq ||
+      selectedBotId.value !== reqBotId ||
+      defaultRightsForChannels.value !== forChannels
+    ) {
+      return
+    }
     defaultAdminRights.value = { ...res.rights, for_channels: forChannels }
   } catch (e: any) {
-    toast(e?.message || '读取默认推荐管理权限失败', 'error')
+    if (seq === defaultRightsSeq && selectedBotId.value === reqBotId) {
+      toast(e?.message || '读取默认推荐管理权限失败', 'error')
+    }
   } finally {
-    loadingDefaultRights.value = false
+    if (seq === defaultRightsSeq) loadingDefaultRights.value = false
   }
 }
 
@@ -640,25 +714,29 @@ async function submitRevokeInviteLink(sub: BotSubscriberRecord) {
   const link = revokeInviteUrl.value.trim()
   if (!bot || revokeInviteBusy.value) return
   if (!link) return toast('请粘贴要作废的 Telegram 邀请链接', 'error')
+  const reqBotId = bot.id
   revokeInviteBusy.value = true
   try {
-    const res = await api.performBotChatAction(bot.id, {
+    const res = await api.performBotChatAction(reqBotId, {
       chat_id: sub.chat_id,
       action: 'revoke_invite',
       invite_link: link,
     })
-    if (subInviteLinks.value[sub.chat_id]?.link === link) {
-      const next = { ...subInviteLinks.value }
-      delete next[sub.chat_id]
-      subInviteLinks.value = next
+    if (isUnmounted) return
+    if (selectedBotId.value === reqBotId) {
+      if (subInviteLinks.value[sub.chat_id]?.link === link) {
+        const next = { ...subInviteLinks.value }
+        delete next[sub.chat_id]
+        subInviteLinks.value = next
+      }
+      revokeInviteUrl.value = ''
+      revokeInviteChatId.value = null
     }
-    revokeInviteUrl.value = ''
-    revokeInviteChatId.value = null
     toast(res.result.message || '邀请链接已即时作废', 'success')
   } catch (e: any) {
-    toast(e?.message || '作废邀请链接失败', 'error')
+    if (!isUnmounted) toast(e?.message || '作废邀请链接失败', 'error')
   } finally {
-    revokeInviteBusy.value = false
+    if (!isUnmounted) revokeInviteBusy.value = false
   }
 }
 // Tab 6 实时消息流 1 键单人沉淀到 CRM
@@ -718,6 +796,8 @@ const broadcastResult = ref<{
   sent: number
   failed: number
   blocked_newly: number
+  failed_chat_ids?: number[]
+  kind?: 'send' | 'poll' | 'album' | 'relay'
   errors: string[]
 } | null>(null)
 
@@ -747,6 +827,8 @@ const matrixDelayMs = ref(80)
 const matrixMaxPerBot = ref(200)
 const matrixDisablePreview = ref(false)
 const matrixSilent = ref(false)
+const matrixHasSpoiler = ref(false)
+const matrixMessageEffectId = ref('')
 const matrixSending = ref(false)
 const matrixReport = ref<{
   bots_targeted: number
@@ -775,10 +857,10 @@ async function openMatrixSubSearchModal() {
 }
 
 async function runMatrixSubSearch() {
-  if (matrixSubSearchLoading.value) return
+  const seq = ++matrixSubSearchSeq
   matrixSubSearchLoading.value = true
   try {
-    matrixSubSearchResult.value = await api.searchMatrixBotSubscribers({
+    const res = await api.searchMatrixBotSubscribers({
       q: matrixSubSearchQuery.value.trim() || undefined,
       chat_type: matrixSubSearchType.value,
       status: matrixSubSearchStatus.value,
@@ -786,10 +868,14 @@ async function runMatrixSubSearch() {
       campaign: matrixSubSearchCampaign.value.trim() || undefined,
       limit: 300,
     })
+    if (seq !== matrixSubSearchSeq) return
+    matrixSubSearchResult.value = res
   } catch (e: any) {
-    toast(e?.message || '全矩阵受众检索失败', 'error')
+    if (seq === matrixSubSearchSeq) {
+      toast(e?.message || '全矩阵受众检索失败', 'error')
+    }
   } finally {
-    matrixSubSearchLoading.value = false
+    if (seq === matrixSubSearchSeq) matrixSubSearchLoading.value = false
   }
 }
 
@@ -858,9 +944,12 @@ const activeGroupSubsCount = computed(
 async function runAuditAllBotGroups() {
   const bot = selectedBot.value
   if (!bot || auditingBotGroups.value || activeGroupSubsCount.value === 0) return
+  const reqBotId = bot.id
+  const seq = ++auditGroupsSeq
   auditingBotGroups.value = true
   try {
-    const res = await api.auditBotGroups(bot.id)
+    const res = await api.auditBotGroups(reqBotId)
+    if (seq !== auditGroupsSeq || selectedBotId.value !== reqBotId) return
     const nextCounts = { ...subMemberCounts.value }
     const nextRights = { ...subChatRights.value }
     for (const item of res.items || []) {
@@ -877,11 +966,13 @@ async function runAuditAllBotGroups() {
       `全群体检完成（${res.total} 群）：管理正常 ${res.admin_ok} · 非管理 ${res.non_admin}${res.removed_newly > 0 ? ` · 新标移出 ${res.removed_newly}` : ''} · 覆盖 ${res.total_members.toLocaleString()} 人`,
       res.removed_newly > 0 || res.non_admin > 0 ? 'info' : 'success',
     )
-    await loadSubscribers(bot.id)
+    await loadSubscribers(reqBotId)
   } catch (e: any) {
-    toast(e?.message || '全群批量体检失败', 'error')
+    if (seq === auditGroupsSeq && selectedBotId.value === reqBotId) {
+      toast(e?.message || '全群批量体检失败', 'error')
+    }
   } finally {
-    auditingBotGroups.value = false
+    if (seq === auditGroupsSeq) auditingBotGroups.value = false
   }
 }
 const chatActionBusyKey = ref('')
@@ -984,33 +1075,36 @@ function openBatchWebhookModal() {
 async function submitBatchBotWebhook() {
   const ids = Array.from(checkedBotIds.value)
   if (ids.length === 0 || batchWebhookBusy.value) return
-  if (batchWebhookMode.value === 'self_hosted') {
-    const u = batchWebhookBaseUrl.value.trim()
-    if (!u.toLowerCase().startsWith('https://') || u.length <= 8) {
+  const mode = batchWebhookMode.value
+  const baseUrl = batchWebhookBaseUrl.value.trim()
+  if (mode === 'self_hosted') {
+    if (!baseUrl.toLowerCase().startsWith('https://') || baseUrl.length <= 8) {
       return toast('请填写有效的公网 https:// 面板域名', 'error')
     }
   }
-  const ok = await askConfirm({
-    title:
-      batchWebhookMode.value === 'self_hosted'
-        ? `批量切换 ${ids.length} 个 Bot 为自托管 Webhook`
-        : `批量清除 ${ids.length} 个 Bot 的 Webhook`,
-    message:
-      batchWebhookMode.value === 'self_hosted'
-        ? `将为选中的 ${ids.length} 个 Bot 各自生成独立 48 位随机 Secret Token、调用 Telegram setWebhook 并自动停止本地长轮询。确认继续？`
-        : `将对选中的 ${ids.length} 个 Bot 调用 Telegram deleteWebhook 清空当前 Webhook 绑定。确认继续？`,
-    confirmText: '确认批量执行',
-    danger: batchWebhookMode.value === 'delete',
-  })
-  if (!ok) return
+  const maxConn = clampBotInt(batchWebhookMaxConn.value, 40, 1, 100)
+  const dropPending = batchWebhookDropPending.value
   batchWebhookBusy.value = true
   try {
+    const ok = await askConfirm({
+      title:
+        mode === 'self_hosted'
+          ? `批量切换 ${ids.length} 个 Bot 为自托管 Webhook`
+          : `批量清除 ${ids.length} 个 Bot 的 Webhook`,
+      message:
+        mode === 'self_hosted'
+          ? `将为选中的 ${ids.length} 个 Bot 各自生成独立 48 位随机 Secret Token、调用 Telegram setWebhook 并自动停止本地长轮询。确认继续？`
+          : `将对选中的 ${ids.length} 个 Bot 调用 Telegram deleteWebhook 清空当前 Webhook 绑定。确认继续？`,
+      confirmText: '确认批量执行',
+      danger: mode === 'delete',
+    })
+    if (!ok) return
     const res = await api.batchConfigureBotWebhook({
       bot_ids: ids,
-      mode: batchWebhookMode.value,
-      base_url: batchWebhookMode.value === 'self_hosted' ? batchWebhookBaseUrl.value.trim() : undefined,
-      max_connections: batchWebhookMode.value === 'self_hosted' ? batchWebhookMaxConn.value : undefined,
-      drop_pending_updates: batchWebhookDropPending.value,
+      mode,
+      base_url: mode === 'self_hosted' ? baseUrl : undefined,
+      max_connections: mode === 'self_hosted' ? maxConn : undefined,
+      drop_pending_updates: dropPending,
     })
     batchWebhookResults.value = res.results || []
     toast(
@@ -1055,18 +1149,26 @@ async function runJoinRequestDecision(
 async function runBatchDeleteBots() {
   const ids = Array.from(checkedBotIds.value)
   if (ids.length === 0 || batchGovBusy.value) return
-  const ok = await askConfirm({
-    title: `批量删除 ${ids.length} 个托管 Bot`,
-    message: `确定停止并删除选中的 ${ids.length} 个托管 Bot 及其订阅者列表？（不会注销 Telegram 端 Bot 本身）`,
-    confirmText: `确认删除 ${ids.length} 个 Bot`,
-    danger: true,
-  })
-  if (!ok) return
   batchGovBusy.value = true
   try {
+    const ok = await askConfirm({
+      title: `批量删除 ${ids.length} 个托管 Bot`,
+      message: `确定停止并删除选中的 ${ids.length} 个托管 Bot 及其订阅者列表？（不会注销 Telegram 端 Bot 本身）`,
+      confirmText: `确认删除 ${ids.length} 个 Bot`,
+      danger: true,
+    })
+    if (!ok) return
     const res = await api.batchDeleteBots(ids)
     checkedBotIds.value = new Set()
-    toast(`已批量删除 ${res.deleted} 个托管 Bot`, 'success')
+    const notes: string[] = []
+    if ((res.cleaned_relay_presets || 0) > 0) notes.push(`解绑 ${res.cleaned_relay_presets} 条搬运预设`)
+    if ((res.paused_schedules || 0) > 0) notes.push(`自动暂停 ${res.paused_schedules} 条无目标计划`)
+    else if ((res.updated_schedules || 0) > 0) notes.push(`更新 ${res.updated_schedules} 条 Bot 计划`)
+    toast(
+      `已批量删除 ${res.deleted} 个托管 Bot${notes.length > 0 ? `（${notes.join('，')}）` : ''}`,
+      'success',
+    )
+    if ((res.updated_schedules || 0) > 0) void refreshSchedules()
     await loadBots(false)
   } catch (e: any) {
     toast(e?.message || '批量删除 Bot 失败', 'error')
@@ -1129,16 +1231,28 @@ const botErrorCount = computed(
   () => bots.value.filter((b) => b.status !== '正常' || Boolean(b.last_error)).length,
 )
 
+function botStatusBadgeClass(status: string): string {
+  if (status === '正常') return 'badge-green'
+  if (status === '连接异常') return 'badge-amber'
+  if (status === '待检测') return 'badge-gray'
+  return 'badge-red'
+}
+
 const activeAutoReplyRulesCount = computed(() => editRules.value.filter((r) => r.enabled).length)
 const aiHandoffActive = computed(
-  () => aiFallbackEnabled.value || adminForwardMode.value !== 'off',
+  () =>
+    aiFallbackEnabled.value ||
+    adminForwardMode.value !== 'off' ||
+    Boolean(dutyActiveStart.value.trim() && dutyActiveEnd.value.trim() && offHoursReplyText.value.trim()),
 )
 const groupGuardActive = computed(
   () =>
     groupAntispamEnabled.value ||
     autoApproveJoinRequests.value ||
     groupWelcomeEnabled.value ||
-    groupCaptchaEnabled.value,
+    groupCaptchaEnabled.value ||
+    channelAutoButtonsEnabled.value ||
+    Boolean(channelAutoReactEmoji.value),
 )
 const growthMonetizeActive = computed(
   () =>
@@ -1155,10 +1269,71 @@ const filteredBotEvents = computed(() => {
   if (eventDirectionFilter.value === 'out') {
     return botEvents.value.filter((ev) => ev.direction === 'out')
   }
+  if (eventDirectionFilter.value === 'business') {
+    return botEvents.value.filter(
+      (ev) =>
+        ev.kind === 'business' ||
+        ev.kind === 'business_owner' ||
+        Boolean(ev.business_connection_id),
+    )
+  }
   return botEvents.value.filter((ev) =>
     ['antispam', 'force_sub', 'join_request', 'captcha', 'payment'].includes(ev.kind),
   )
 })
+
+function formatBotEventKindLabel(
+  ev: Pick<BotActivityEvent, 'direction' | 'kind' | 'business_connection_id'>,
+): string {
+  if (ev.direction === 'out') {
+    switch (ev.kind) {
+      case 'antispam':
+        return '防广告拦截'
+      case 'force_sub':
+        return '强关门禁'
+      case 'ai_reply':
+        return 'AI 回复'
+      case 'manual':
+        return '手动推送'
+      case 'relay':
+        return '频道搬运'
+      case 'payment':
+        return 'Stars 发货'
+      case 'admin_reply':
+        return '客服代回'
+      case 'captcha':
+        return '入群验证'
+      case 'off_hours':
+        return '离岗值守'
+      case 'business_owner':
+        return '号主手回'
+      default:
+        return '规则回复'
+    }
+  }
+  switch (ev.kind) {
+    case 'callback':
+      return '按钮回调'
+    case 'join_request':
+      return '入群申请'
+    case 'inline_query':
+      return '内联查询'
+    case 'force_sub':
+      return '强关验证'
+    case 'payment':
+      return 'Stars 收款'
+    case 'captcha':
+      return '验证通过'
+    case 'channel_post':
+      return '频道新帖'
+    case 'member':
+      return '成员变更'
+    case 'business':
+      return '商业接入'
+    default:
+      return ev.business_connection_id ? '商业私聊' : '用户来信'
+  }
+}
 
 function toggleRuleAdvanced(ruleId: string) {
   const next = new Set(expandedRuleIds.value)
@@ -1177,6 +1352,9 @@ function ruleAdvancedBadges(rule: BotAutoReplyRule): string[] {
   if ((rule.cooldown_secs || 0) > 0) tags.push(`冷却 ${rule.cooldown_secs}s`)
   if (rule.reply_to_trigger) tags.push('引用触发')
   if ((rule.auto_delete_after_mins || 0) > 0) tags.push(`自毁 ${rule.auto_delete_after_mins}m`)
+  if (rule.match_type === 'callback' && rule.edit_in_place) tags.push('原位菜单')
+  if (rule.match_type === 'callback' && rule.callback_toast?.trim()) tags.push('Toast')
+  if (rule.message_effect_id?.trim()) tags.push(botMessageEffectShortLabel(rule.message_effect_id))
   if (rule.reply_keyboard && rule.reply_keyboard.length > 0) {
     tags.push(`子键盘 ${rule.reply_keyboard.length}行`)
   }
@@ -1350,6 +1528,13 @@ function hydrateEditorFromBot(bot: ManagedBotView | null) {
     adminForwardChatId.value = ''
     persistentKeyboardText.value = ''
     persistentKeyboardPlaceholder.value = ''
+    channelAutoButtonsEnabled.value = false
+    channelAutoButtons.value = []
+    channelAutoReactEmoji.value = ''
+    dutyActiveStart.value = ''
+    dutyActiveEnd.value = ''
+    offHoursReplyText.value = ''
+    offHoursCooldownMins.value = 30
     starsGeneratedLink.value = ''
     starsLedger.value = null
     sandboxOutcome.value = null
@@ -1381,6 +1566,9 @@ function hydrateEditorFromBot(bot: ManagedBotView | null) {
     cooldown_secs: Math.max(0, Math.min(86400, Number(r.cooldown_secs || 0))),
     reply_to_trigger: Boolean(r.reply_to_trigger),
     auto_delete_after_mins: Math.max(0, Math.min(60, Number(r.auto_delete_after_mins || 0))),
+    edit_in_place: Boolean(r.edit_in_place),
+    callback_toast: r.callback_toast || '',
+    message_effect_id: r.message_effect_id || '',
   }))
   editInlineArticles.value = (bot.inline_articles || []).map((a) => ({
     ...a,
@@ -1437,6 +1625,21 @@ function hydrateEditorFromBot(bot: ManagedBotView | null) {
   adminForwardChatId.value = bot.admin_forward_chat_id || ''
   persistentKeyboardText.value = formatReplyKeyboardText(bot.persistent_keyboard)
   persistentKeyboardPlaceholder.value = bot.persistent_keyboard_placeholder || ''
+  channelAutoButtonsEnabled.value = Boolean(bot.channel_auto_buttons_enabled)
+  channelAutoButtons.value = (bot.channel_auto_buttons || []).map((row) =>
+    row.map((b) => ({
+      text: b.text || '',
+      url: b.url || '',
+      callback_data: b.callback_data || '',
+      web_app_url: b.web_app_url || '',
+      copy_text: b.copy_text || '',
+    })),
+  )
+  channelAutoReactEmoji.value = bot.channel_auto_react_emoji || ''
+  dutyActiveStart.value = bot.duty_active_start || ''
+  dutyActiveEnd.value = bot.duty_active_end || ''
+  offHoursReplyText.value = bot.off_hours_reply_text || ''
+  offHoursCooldownMins.value = Math.min(1440, Math.max(0, Number(bot.off_hours_cooldown_mins ?? 30)))
   showPersistentKeyboardEditor.value = Boolean(persistentKeyboardText.value.trim())
   expandedRuleIds.value = new Set()
   openSubGovMenuChatId.value = null
@@ -1470,10 +1673,12 @@ function recomputeSummary() {
   }
 }
 
-async function loadBots(preserveSelection = true) {
+async function loadBots(preserveSelection = true, rehydrateEditor = true) {
+  const seq = ++botsLoadSeq
   loading.value = true
   try {
     const res = await api.listBots()
+    if (seq !== botsLoadSeq) return
     bots.value = res.bots || []
     store.managedBots = [...bots.value]
     summary.value = res.summary || {
@@ -1484,14 +1689,14 @@ async function loadBots(preserveSelection = true) {
     }
     if (!preserveSelection || !bots.value.some((b) => b.id === selectedBotId.value)) {
       selectedBotId.value = bots.value[0]?.id || ''
-    } else if (selectedBot.value) {
+    } else if (rehydrateEditor && selectedBot.value) {
       hydrateEditorFromBot(selectedBot.value)
     }
     consumeBotsPresetAction()
   } catch (e: any) {
-    toast(e?.message || '加载 Bot 列表失败', 'error')
+    if (seq === botsLoadSeq) toast(e?.message || '加载 Bot 列表失败', 'error')
   } finally {
-    loading.value = false
+    if (seq === botsLoadSeq) loading.value = false
   }
 }
 
@@ -1515,6 +1720,13 @@ async function loadSubscribers(botId: string) {
     if (seq !== subLoadSeq || selectedBotId.value !== botId) return
     subscribers.value = res.subscribers || []
     campaigns.value = res.campaigns || []
+    if (selectedSubChatIds.value.size > 0) {
+      const activeIds = new Set(subscribers.value.filter((s) => !s.blocked).map((s) => s.chat_id))
+      const pruned = new Set(Array.from(selectedSubChatIds.value).filter((cid) => activeIds.has(cid)))
+      if (pruned.size !== selectedSubChatIds.value.size) {
+        selectedSubChatIds.value = pruned
+      }
+    }
     if (
       campaignFilter.value &&
       !campaigns.value.some((c) => c.campaign.toLowerCase() === campaignFilter.value.toLowerCase())
@@ -1531,14 +1743,61 @@ async function loadSubscribers(botId: string) {
 watch(
   selectedBotId,
   (id) => {
+    subLoadSeq += 1
+    eventsSeq += 1
+    defaultRightsSeq += 1
+    menuBtnSeq += 1
+    profileLangSeq += 1
+    cmdScopeSeq += 1
+    botAnalyticsSeq += 1
+    starsLedgerSeq += 1
+    auditGroupsSeq += 1
+    loadingSubscribers.value = false
+    loadingEvents.value = false
+    loadingDefaultRights.value = false
+    loadingMenuBtn.value = false
+    loadingLocalizedProfile.value = false
+    loadingScopedCommands.value = false
+    loadingBotAnalytics.value = false
+    loadingStarsLedger.value = false
+    auditingBotGroups.value = false
     hydrateEditorFromBot(selectedBot.value)
     localPhotoFile.value = null
     localDocFile.value = null
+    albumLocalFiles.value = []
     quickReplyEventId.value = null
     quickReplyText.value = ''
+    quickTagEventId.value = null
+    quickTagInput.value = ''
+    editEventMsgId.value = null
+    editEventText.value = ''
+    botEventTranslations.value = {}
+    pendingBotAutoDeletes.value = []
+    subMemberCounts.value = {}
+    subChatRights.value = {}
+    subChatAdmins.value = {}
+    expandedAdminsChatId.value = null
+    subInviteLinks.value = {}
+    createdForumTopics.value = {}
+    editingGroupChatId.value = null
+    subInviteChatId.value = null
+    revokeInviteChatId.value = null
+    forumTopicChatId.value = null
+    selectedSubChatIds.value = new Set()
+    broadcastSelectedChatIds.value = []
+    subImportReport.value = null
     if (id) {
       void loadSubscribers(id)
       void loadBotEvents(id, true)
+      if (activeSubTab.value === 'analytics') {
+        void loadBotAnalytics(id)
+      } else if (activeSubTab.value === 'config' && configSection.value === 'menu') {
+        void loadBotMenuButton()
+      } else if (activeSubTab.value === 'config' && configSection.value === 'rights') {
+        void loadBotDefaultAdminRights(defaultRightsForChannels.value)
+      } else if (activeSubTab.value === 'send' && sendMode.value === 'stars') {
+        void loadStarsLedger()
+      }
     } else {
       subscribers.value = []
       botEvents.value = []
@@ -1555,11 +1814,11 @@ function consumeBotsPresetAction() {
     selectedBotId.value = act.botId
   }
   if (act.openGlobalFeed) {
-    void openGlobalBotFeed()
+    void openGlobalBotFeedModal()
   } else if (act.openMatrixAnalytics) {
-    void openMatrixAnalytics()
+    void openMatrixAnalyticsModal()
   } else if (act.openSubSearch) {
-    void openMatrixSubSearch()
+    void openMatrixSubSearchModal()
   }
 }
 
@@ -1585,6 +1844,20 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  isUnmounted = true
+  botsLoadSeq += 1
+  subLoadSeq += 1
+  eventsSeq += 1
+  globalFeedSeq += 1
+  defaultRightsSeq += 1
+  menuBtnSeq += 1
+  profileLangSeq += 1
+  cmdScopeSeq += 1
+  botAnalyticsSeq += 1
+  starsLedgerSeq += 1
+  auditGroupsSeq += 1
+  matrixSubSearchSeq += 1
+  matrixAnalyticsSeq += 1
   if (eventsTimer) {
     clearInterval(eventsTimer)
     eventsTimer = null
@@ -1593,6 +1866,7 @@ onBeforeUnmount(() => {
 
 useEscapeKey(
   () =>
+    Boolean(qrModal.value) ||
     showMatrixOpsMenu.value ||
     showBlueprintMenu.value ||
     showSubToolsMenu.value ||
@@ -1600,17 +1874,18 @@ useEscapeKey(
     (addModalOpen.value && !creatingBot.value) ||
     (cloneModalOpen.value && !cloningConfig.value) ||
     (matrixModalOpen.value && !matrixSending.value) ||
-    globalFeedOpen.value ||
+    (globalFeedOpen.value && !globalQuickReplyBusy.value) ||
     matrixAnalyticsOpen.value ||
     matrixSubSearchOpen.value,
   () => {
-    if (openSubGovMenuChatId.value !== null) openSubGovMenuChatId.value = null
+    if (qrModal.value) qrModal.value = null
+    else if (openSubGovMenuChatId.value !== null) openSubGovMenuChatId.value = null
     else if (showMatrixOpsMenu.value) showMatrixOpsMenu.value = false
     else if (showBlueprintMenu.value) showBlueprintMenu.value = false
     else if (showSubToolsMenu.value) showSubToolsMenu.value = false
     else if (matrixSubSearchOpen.value) matrixSubSearchOpen.value = false
     else if (matrixAnalyticsOpen.value) matrixAnalyticsOpen.value = false
-    else if (globalFeedOpen.value) globalFeedOpen.value = false
+    else if (globalFeedOpen.value && !globalQuickReplyBusy.value) globalFeedOpen.value = false
     else if (matrixModalOpen.value && !matrixSending.value) matrixModalOpen.value = false
     else if (cloneModalOpen.value && !cloningConfig.value) cloneModalOpen.value = false
     else if (addModalOpen.value && !creatingBot.value) addModalOpen.value = false
@@ -1621,23 +1896,23 @@ async function runBatchPolling(enabled: boolean) {
   if (busyAction.value || bots.value.length === 0) return
   const targetIds = filteredBots.value.map((b) => b.id)
   if (targetIds.length === 0) return toast('当前筛选下没有可操作的 Bot', 'info')
-  const ok = await askConfirm({
-    title: enabled ? `一键启动 ${targetIds.length} 个 Bot 7×24 托管` : `一键停止 ${targetIds.length} 个 Bot 托管`,
-    message: enabled
-      ? `即将批量启动当前列表中的 ${targetIds.length} 个 Bot 长轮询引擎（已绑定 Webhook 的 Bot 将自动跳过以防冲突）。`
-      : `即将批量停止当前列表中的 ${targetIds.length} 个 Bot 长轮询引擎。`,
-    confirmText: enabled ? '全部启动' : '全部停止',
-    danger: !enabled,
-  })
-  if (!ok) return
   busyAction.value = 'batch_poll'
   try {
+    const ok = await askConfirm({
+      title: enabled ? `一键启动 ${targetIds.length} 个 Bot 7×24 托管` : `一键停止 ${targetIds.length} 个 Bot 托管`,
+      message: enabled
+        ? `即将批量启动当前列表中的 ${targetIds.length} 个 Bot 长轮询引擎（已绑定 Webhook 的 Bot 将自动跳过以防冲突）。`
+        : `即将批量停止当前列表中的 ${targetIds.length} 个 Bot 长轮询引擎。`,
+      confirmText: enabled ? '全部启动' : '全部停止',
+      danger: !enabled,
+    })
+    if (!ok) return
     const res = await api.batchToggleBotPolling({
       enabled,
       bot_ids: targetIds,
       drop_webhook: false,
     })
-    await loadBots(true)
+    await loadBots(true, false)
     toast(
       `${enabled ? '批量启动' : '批量停止'}完成：成功 ${res.updated_count} 个${res.skipped_webhook ? `，跳过已绑 Webhook ${res.skipped_webhook} 个` : ''}`,
       'success',
@@ -1683,7 +1958,7 @@ async function submitCloneConfig() {
       copy_commands: cloneCopyCommands.value,
     })
     cloneModalOpen.value = false
-    await loadBots(true)
+    await loadBots(true, false)
     toast(
       res.warnings?.length
         ? `${res.message}（部分命令同步告警：${res.warnings[0]}）`
@@ -1699,19 +1974,24 @@ async function submitCloneConfig() {
 
 async function loadBotMenuButton() {
   const bot = selectedBot.value
-  if (!bot || loadingMenuBtn.value) return
+  if (!bot) return
+  const reqBotId = bot.id
+  const seq = ++menuBtnSeq
   loadingMenuBtn.value = true
   try {
-    const res = await api.getBotMenuButton(bot.id)
+    const res = await api.getBotMenuButton(reqBotId)
+    if (seq !== menuBtnSeq || selectedBotId.value !== reqBotId) return
     const mb = res.menu_button
     menuBtnKind.value =
       mb.kind === 'web_app' || mb.kind === 'commands' ? mb.kind : 'default'
     menuBtnText.value = mb.text || ''
     menuBtnUrl.value = mb.web_app_url || ''
   } catch (e: any) {
-    toast(e?.message || '读取菜单按钮配置失败', 'error')
+    if (seq === menuBtnSeq && selectedBotId.value === reqBotId) {
+      toast(e?.message || '读取菜单按钮配置失败', 'error')
+    }
   } finally {
-    loadingMenuBtn.value = false
+    if (seq === menuBtnSeq) loadingMenuBtn.value = false
   }
 }
 
@@ -1755,16 +2035,17 @@ async function loadBotEvents(botId: string, silent = false) {
 
 async function cancelPendingBotAutoDeleteItem(item?: PendingBotAutoDeleteItem) {
   const bot = selectedBot.value
-  if (!bot) return
-  if (!item) {
-    const ok = await askConfirm({
-      title: `取消全部待定时撤回 (${pendingBotAutoDeletes.value.length} 条)`,
-      message: `确定取消 @${bot.username || bot.name} 当前排队的全部定时自毁任务？已发送的消息将保留在群/频道中不再自动删除。`,
-      confirmText: '全部取消',
-    })
-    if (!ok) return
-  }
+  if (!bot || busyAction.value) return
+  busyAction.value = 'cancel_autodel'
   try {
+    if (!item) {
+      const ok = await askConfirm({
+        title: `取消全部待定时撤回 (${pendingBotAutoDeletes.value.length} 条)`,
+        message: `确定取消 @${bot.username || bot.name} 当前排队的全部定时自毁任务？已发送的消息将保留在群/频道中不再自动删除。`,
+        confirmText: '全部取消',
+      })
+      if (!ok) return
+    }
     const res = await api.cancelBotAutoDeletes(
       bot.id,
       item ? { chat_target: item.chat_target, message_id: item.message_id } : undefined,
@@ -1773,6 +2054,8 @@ async function cancelPendingBotAutoDeleteItem(item?: PendingBotAutoDeleteItem) {
     await loadBotEvents(bot.id, true)
   } catch (e: any) {
     toast(e?.message || '取消定时撤回失败', 'error')
+  } finally {
+    busyAction.value = ''
   }
 }
 
@@ -1811,23 +2094,29 @@ async function openMatrixAnalyticsModal() {
 }
 
 async function loadMatrixAnalytics() {
-  if (loadingMatrixAnalytics.value) return
+  const seq = ++matrixAnalyticsSeq
   loadingMatrixAnalytics.value = true
   try {
     const res = await api.getBotMatrixAnalytics()
+    if (seq !== matrixAnalyticsSeq) return
     matrixAnalytics.value = res.matrix
   } catch (e: any) {
-    toast(e?.message || '拉取全矩阵 Bot 运营排行失败', 'error')
+    if (seq === matrixAnalyticsSeq) {
+      toast(e?.message || '拉取全矩阵 Bot 运营排行失败', 'error')
+    }
   } finally {
-    loadingMatrixAnalytics.value = false
+    if (seq === matrixAnalyticsSeq) loadingMatrixAnalytics.value = false
   }
 }
 
 function jumpToBotAnalyticsFromMatrix(botId: string) {
-  selectedBotId.value = botId
+  const changed = selectedBotId.value !== botId
   activeSubTab.value = 'analytics'
+  selectedBotId.value = botId
   matrixAnalyticsOpen.value = false
-  void loadBotAnalytics(botId)
+  if (!changed) {
+    void loadBotAnalytics(botId)
+  }
 }
 
 async function submitQuickTagFromEvent(ev: BotActivityEvent) {
@@ -1934,26 +2223,30 @@ async function submitCreateSubscriptionInvite(sub: BotSubscriberRecord) {
   if (price < 1 || price > 10000) {
     return toast('包月订阅 Stars 价格需在 1–10000 之间', 'error')
   }
+  const reqBotId = bot.id
   subInviteBusy.value = true
   try {
-    const res = await api.performBotChatAction(bot.id, {
+    const res = await api.performBotChatAction(reqBotId, {
       chat_id: sub.chat_id,
       action: 'create_subscription_invite',
       invite_name: subInviteName.value.trim() || undefined,
       subscription_price: price,
       subscription_period: 2592000,
     })
+    if (isUnmounted) return
     const link = res.result.invite_link || ''
     if (link) {
-      subInviteLinks.value = { ...subInviteLinks.value, [sub.chat_id]: { link, price } }
+      if (selectedBotId.value === reqBotId) {
+        subInviteLinks.value = { ...subInviteLinks.value, [sub.chat_id]: { link, price } }
+      }
       await copyText(link, `包月 ${price} ⭐ 付费订阅邀请链接`)
     } else {
       toast(res.result.message || '已生成订阅邀请链接', 'success')
     }
   } catch (e: any) {
-    toast(e?.message || '生成 Stars 包月订阅邀请链接失败', 'error')
+    if (!isUnmounted) toast(e?.message || '生成 Stars 包月订阅邀请链接失败', 'error')
   } finally {
-    subInviteBusy.value = false
+    if (!isUnmounted) subInviteBusy.value = false
   }
 }
 
@@ -1968,15 +2261,15 @@ async function applyBotGroupPermissionsPreset(
     text_only: '仅限纯文字（禁止媒体/贴纸/外链预览）',
     allow_all: '恢复全员自由发言与媒体权限',
   }
-  const ok = await askConfirm({
-    title: `切换「${sub.title}」全群发言权限？`,
-    message: `确定调用 setChatPermissions 将该群默认成员权限切换为「${labelMap[preset]}」？`,
-    confirmText: '确认切换',
-    danger: preset === 'mute_all',
-  })
-  if (!ok) return
   savingGroupGov.value = true
   try {
+    const ok = await askConfirm({
+      title: `切换「${sub.title}」全群发言权限？`,
+      message: `确定调用 setChatPermissions 将该群默认成员权限切换为「${labelMap[preset]}」？`,
+      confirmText: '确认切换',
+      danger: preset === 'mute_all',
+    })
+    if (!ok) return
     const res = await api.performBotChatAction(bot.id, {
       chat_id: sub.chat_id,
       action: 'set_permissions',
@@ -1996,17 +2289,17 @@ async function submitGroupGov(sub: BotSubscriberRecord, action: 'set_title' | 's
   if (action === 'set_title' && !editGroupTitleText.value.trim()) {
     return toast('请输入新的群组/频道名称（1–128 字）', 'error')
   }
-  if (action === 'delete_photo') {
-    const ok = await askConfirm({
-      title: `清除「${sub.title}」的头像？`,
-      message: '确定调用 deleteChatPhoto 清除该群组/频道当前的头像？',
-      confirmText: '确认清除',
-      danger: true,
-    })
-    if (!ok) return
-  }
   savingGroupGov.value = true
   try {
+    if (action === 'delete_photo') {
+      const ok = await askConfirm({
+        title: `清除「${sub.title}」的头像？`,
+        message: '确定调用 deleteChatPhoto 清除该群组/频道当前的头像？',
+        confirmText: '确认清除',
+        danger: true,
+      })
+      if (!ok) return
+    }
     const res = await api.performBotChatAction(bot.id, {
       chat_id: sub.chat_id,
       action,
@@ -2102,6 +2395,7 @@ async function submitGlobalQuickReply(ev: GlobalBotActivityEvent) {
       text: txt,
       parse_mode: 'plain',
       reply_to_message_id: ev.message_id && ev.message_id > 0 ? ev.message_id : undefined,
+      business_connection_id: ev.business_connection_id || undefined,
     })
     globalQuickReplyKey.value = null
     globalQuickReplyText.value = ''
@@ -2126,15 +2420,15 @@ async function runGlobalEventMemberModeration(
       : action === 'unmute_member'
         ? '解除群内禁言'
         : '踢出并封禁'
-  const ok = await askConfirm({
-    title: `全矩阵群管操作：${label}`,
-    message: `确定由 ${ev.bot_label} 在群 ${ev.chat_id} 中对「${ev.sender_name || uid}」执行「${label}」？`,
-    confirmText: `确认${label}`,
-    danger: action === 'ban_member',
-  })
-  if (!ok) return
   globalQuickReplyBusy.value = true
   try {
+    const ok = await askConfirm({
+      title: `全矩阵群管操作：${label}`,
+      message: `确定由 ${ev.bot_label} 在群 ${ev.chat_id} 中对「${ev.sender_name || uid}」执行「${label}」？`,
+      confirmText: `确认${label}`,
+      danger: action === 'ban_member',
+    })
+    if (!ok) return
     const res = await api.performBotChatAction(ev.bot_id, {
       chat_id: ev.chat_id,
       action,
@@ -2157,13 +2451,19 @@ function jumpToBotFromGlobalFeed(botId: string) {
 
 async function clearSelectedBotEvents() {
   const bot = selectedBot.value
-  if (!bot) return
+  if (!bot || clearingEvents.value) return
+  const reqBotId = bot.id
+  clearingEvents.value = true
   try {
-    await api.clearBotEvents(bot.id)
-    botEvents.value = []
+    await api.clearBotEvents(reqBotId)
+    if (selectedBotId.value === reqBotId) {
+      botEvents.value = []
+    }
     toast('已清空当前 Bot 内存实时流水', 'info')
   } catch (e: any) {
     toast(e?.message || '清空失败', 'error')
+  } finally {
+    clearingEvents.value = false
   }
 }
 
@@ -2171,18 +2471,22 @@ async function submitQuickReplyFromEvent(ev: BotActivityEvent) {
   const bot = selectedBot.value
   const text = quickReplyText.value.trim()
   if (!bot || !text || !ev.chat_id || sendingQuickReply.value) return
+  const reqBotId = bot.id
   sendingQuickReply.value = true
   try {
-    await api.sendBotMessage(bot.id, {
+    await api.sendBotMessage(reqBotId, {
       chat_id: buildBotEventReplyTarget(ev),
       text,
       parse_mode: 'plain',
       reply_to_message_id: ev.message_id && ev.message_id > 0 ? ev.message_id : undefined,
+      business_connection_id: ev.business_connection_id || undefined,
     })
-    quickReplyText.value = ''
-    quickReplyEventId.value = null
+    if (selectedBotId.value === reqBotId) {
+      quickReplyText.value = ''
+      quickReplyEventId.value = null
+      await loadBotEvents(reqBotId, true)
+    }
     toast('已快速回复该消息', 'success')
-    await loadBotEvents(bot.id, true)
   } catch (e: any) {
     toast(e?.message || '快速回复失败', 'error')
   } finally {
@@ -2240,7 +2544,7 @@ async function submitCreateOrImportBot() {
         polling_enabled: batchPolling.value,
       })
       batchImportErrors.value = res.errors || []
-      await loadBots(true)
+      await loadBots(true, false)
       if (res.added?.length) {
         selectedBotId.value = res.added[0].id
       }
@@ -2292,17 +2596,17 @@ async function runSyncSingleBot(bot: ManagedBotView) {
 
 async function togglePollingForBot(bot: ManagedBotView, nextEnabled: boolean, dropWebhook = false) {
   if (busyAction.value) return
-  if (nextEnabled && bot.webhook_url && !dropWebhook) {
-    const ok = await askConfirm({
-      title: '自动清除 Webhook 并启动长轮询？',
-      message: `Bot @${bot.username || bot.name} 当前绑定了 Webhook (${bot.webhook_url})。启用内置 7×24 长轮询自动回复前需先清除 Webhook，是否自动清除并立即启动？`,
-      confirmText: '清除 Webhook 并启动',
-    })
-    if (!ok) return
-    dropWebhook = true
-  }
   busyAction.value = `poll:${bot.id}`
   try {
+    if (nextEnabled && bot.webhook_url && !dropWebhook) {
+      const ok = await askConfirm({
+        title: '自动清除 Webhook 并启动长轮询？',
+        message: `Bot @${bot.username || bot.name} 当前绑定了 Webhook (${bot.webhook_url})。启用内置 7×24 长轮询自动回复前需先清除 Webhook，是否自动清除并立即启动？`,
+        confirmText: '清除 Webhook 并启动',
+      })
+      if (!ok) return
+      dropWebhook = true
+    }
     const res = await api.toggleBotPolling(bot.id, nextEnabled, dropWebhook)
     replaceBotInList(res.bot)
     if (selectedBotId.value === res.bot.id) hydrateEditorFromBot(res.bot)
@@ -2317,23 +2621,38 @@ async function togglePollingForBot(bot: ManagedBotView, nextEnabled: boolean, dr
 async function switchProfileLanguage(lang: string) {
   const bot = selectedBot.value
   profileLanguageCode.value = lang
-  if (!bot) return
+  const seq = ++profileLangSeq
+  if (!bot) {
+    loadingLocalizedProfile.value = false
+    return
+  }
   if (!lang) {
+    loadingLocalizedProfile.value = false
     profName.value = bot.name || ''
     profShortDesc.value = bot.short_description || ''
     profDesc.value = bot.description || ''
     return
   }
+  const reqBotId = bot.id
   loadingLocalizedProfile.value = true
   try {
-    const res = await api.getBotProfile(bot.id, lang)
+    const res = await api.getBotProfile(reqBotId, lang)
+    if (
+      seq !== profileLangSeq ||
+      selectedBotId.value !== reqBotId ||
+      profileLanguageCode.value !== lang
+    ) {
+      return
+    }
     profName.value = res.name || ''
     profShortDesc.value = res.short_description || ''
     profDesc.value = res.description || ''
   } catch (e: any) {
-    toast(e?.message || '读取该语种 Bot 资料失败', 'error')
+    if (seq === profileLangSeq && selectedBotId.value === reqBotId) {
+      toast(e?.message || '读取该语种 Bot 资料失败', 'error')
+    }
   } finally {
-    loadingLocalizedProfile.value = false
+    if (seq === profileLangSeq) loadingLocalizedProfile.value = false
   }
 }
 
@@ -2366,7 +2685,7 @@ async function saveBotProfileToTg() {
   try {
     const res = await api.updateBotProfile(bot.id, payload)
     replaceBotInList(res.bot)
-    if (!lang) hydrateEditorFromBot(res.bot)
+    if (!lang && selectedBotId.value === res.bot.id) hydrateEditorFromBot(res.bot)
     toast(res.message || '已同步 Bot 在线资料', 'success')
   } catch (e: any) {
     toast(e?.message || '更新 Bot 在线资料失败', 'error')
@@ -2378,35 +2697,41 @@ async function saveBotProfileToTg() {
 async function saveBotMeta() {
   const bot = selectedBot.value
   if (!bot || busyAction.value) return
+  const parsedTags = parseTagsCsv(metaTagsText.value)
+  if (metaTagsText.value.trim() && parsedTags.length === 0) {
+    return toast('标签不能仅包含 # 或分隔符号；如需清空全部标签请直接留空', 'error')
+  }
   busyAction.value = 'meta'
   try {
     const res = await api.updateBot(bot.id, {
       remark: metaRemark.value.trim(),
-      tags: parseTagsCsv(metaTagsText.value),
+      tags: parsedTags,
       token: rotateToken.value.trim() || undefined,
     })
+    if (isUnmounted) return
     replaceBotInList(res.bot)
-    hydrateEditorFromBot(res.bot)
+    if (selectedBotId.value === res.bot.id) hydrateEditorFromBot(res.bot)
     toast('已保存 Bot 标签、备注与凭据配置', 'success')
   } catch (e: any) {
-    toast(e?.message || '保存配置失败', 'error')
+    if (!isUnmounted) toast(e?.message || '保存配置失败', 'error')
   } finally {
-    busyAction.value = ''
+    if (!isUnmounted) busyAction.value = ''
   }
 }
 
 async function promoteAsAlertBot() {
   const bot = selectedBot.value
   if (!bot || busyAction.value) return
-  const ok = await askConfirm({
-    title: '设为全局系统告警 Bot',
-    message: `确定将 @${bot.username || bot.name} 的 Token 设为 TG-Hub 系统告警通知 Bot（用于推送账号掉线、任务完成与回访预警）？`,
-    confirmText: '确认设为告警 Bot',
-  })
-  if (!ok) return
+  const chatIdOverride = alertChatIdOverride.value.trim() || undefined
   busyAction.value = 'alert'
   try {
-    const res = await api.setAlertBot(bot.id, alertChatIdOverride.value.trim() || undefined)
+    const ok = await askConfirm({
+      title: '设为全局系统告警 Bot',
+      message: `确定将 @${bot.username || bot.name} 的 Token 设为 TG-Hub 系统告警通知 Bot（用于推送账号掉线、任务完成与回访预警）？`,
+      confirmText: '确认设为告警 Bot',
+    })
+    if (!ok) return
+    const res = await api.setAlertBot(bot.id, chatIdOverride)
     toast(res.message || '已设为系统告警 Bot', 'success')
   } catch (e: any) {
     toast(e?.message || '设置系统告警 Bot 失败', 'error')
@@ -2418,20 +2743,29 @@ async function promoteAsAlertBot() {
 async function removeSelectedBot() {
   const bot = selectedBot.value
   if (!bot || busyAction.value) return
-  const ok = await askConfirm({
-    title: `删除托管 Bot · @${bot.username || bot.name}`,
-    message: '删除后将立即停止该 Bot 的长轮询托管并清除其已收集的订阅者与自动回复规则（不会注销 Telegram 上的 Bot 本身）。确定继续？',
-    confirmText: '确认删除',
-    danger: true,
-  })
-  if (!ok) return
   busyAction.value = 'delete'
   try {
-    await api.deleteBot(bot.id)
+    const ok = await askConfirm({
+      title: `删除托管 Bot · @${bot.username || bot.name}`,
+      message: '删除后将立即停止该 Bot 的长轮询托管并清除其已收集的订阅者与自动回复规则（不会注销 Telegram 上的 Bot 本身）。确定继续？',
+      confirmText: '确认删除',
+      danger: true,
+    })
+    if (!ok) return
+    const res = await api.deleteBot(bot.id)
     bots.value = bots.value.filter((b) => b.id !== bot.id)
     recomputeSummary()
+    store.managedBots = [...bots.value]
     selectedBotId.value = bots.value[0]?.id || ''
-    toast('已删除该 Bot 托管记录', 'success')
+    const notes: string[] = []
+    if ((res.cleaned_relay_presets || 0) > 0) notes.push(`解绑 ${res.cleaned_relay_presets} 条搬运预设`)
+    if ((res.paused_schedules || 0) > 0) notes.push(`自动暂停 ${res.paused_schedules} 条无目标计划`)
+    else if ((res.updated_schedules || 0) > 0) notes.push(`更新 ${res.updated_schedules} 条 Bot 计划`)
+    toast(
+      `已删除该 Bot 托管记录${notes.length > 0 ? `（${notes.join('，')}）` : ''}`,
+      'success',
+    )
+    if ((res.updated_schedules || 0) > 0) void refreshSchedules()
   } catch (e: any) {
     toast(e?.message || '删除 Bot 失败', 'error')
   } finally {
@@ -2458,15 +2792,30 @@ async function switchCommandScope(scope: BotCommandScope, lang = commandLanguage
   const bot = selectedBot.value
   commandScope.value = scope
   commandLanguageCode.value = lang
-  if (!bot) return
+  const seq = ++cmdScopeSeq
+  if (!bot) {
+    loadingScopedCommands.value = false
+    return
+  }
+  const reqBotId = bot.id
   loadingScopedCommands.value = true
   try {
-    const res = await api.getBotCommands(bot.id, scope, lang)
+    const res = await api.getBotCommands(reqBotId, scope, lang)
+    if (
+      seq !== cmdScopeSeq ||
+      selectedBotId.value !== reqBotId ||
+      commandScope.value !== scope ||
+      commandLanguageCode.value !== lang
+    ) {
+      return
+    }
     editCommands.value = (res.commands || []).map((c) => ({ ...c }))
   } catch (e: any) {
-    toast(e?.message || '在线读取该作用域命令菜单失败', 'error')
+    if (seq === cmdScopeSeq && selectedBotId.value === reqBotId) {
+      toast(e?.message || '在线读取该作用域命令菜单失败', 'error')
+    }
   } finally {
-    loadingScopedCommands.value = false
+    if (seq === cmdScopeSeq) loadingScopedCommands.value = false
   }
 }
 
@@ -2522,11 +2871,11 @@ async function submitSetWebhook() {
     const res = await api.setBotWebhook(bot.id, {
       url,
       secret_token: webhookSecretInput.value.trim() || undefined,
-      max_connections: Number(webhookMaxConn.value) || 40,
+      max_connections: clampBotInt(webhookMaxConn.value, 40, 1, 100),
       drop_pending_updates: webhookDropPending.value,
     })
     replaceBotInList(res.bot)
-    hydrateEditorFromBot(res.bot)
+    if (selectedBotId.value === res.bot.id) hydrateEditorFromBot(res.bot)
     toast(res.message || 'Webhook 已绑定', 'success')
   } catch (e: any) {
     toast(e?.message || '绑定 Webhook 失败', 'error')
@@ -2542,7 +2891,7 @@ async function submitDeleteWebhook() {
   try {
     const res = await api.deleteBotWebhook(bot.id, webhookDropPending.value)
     replaceBotInList(res.bot)
-    hydrateEditorFromBot(res.bot)
+    if (selectedBotId.value === res.bot.id) hydrateEditorFromBot(res.bot)
     toast(res.message || '已清除 Webhook', 'success')
   } catch (e: any) {
     toast(e?.message || '清除 Webhook 失败', 'error')
@@ -2554,19 +2903,23 @@ async function submitDeleteWebhook() {
 async function runTestBotWebhook() {
   const bot = selectedBot.value
   if (!bot || webhookProbeBusy.value) return
+  const reqBotId = bot.id
   const candidateUrl = webhookUrlInput.value.trim() || bot.webhook_url || ''
   if (!candidateUrl) return toast('请先填入或绑定 HTTPS Webhook URL', 'error')
   webhookProbeBusy.value = true
   webhookProbeResult.value = null
   try {
-    const res = await api.testBotWebhook(bot.id, {
+    const res = await api.testBotWebhook(reqBotId, {
       url: candidateUrl,
       secret_token: webhookSecretInput.value.trim() || undefined,
     })
+    if (selectedBotId.value !== reqBotId) return
     webhookProbeResult.value = res.probe
     toast(res.probe.message, res.probe.reachable ? 'success' : 'error')
   } catch (e: any) {
-    toast(e?.message || '探测 Webhook 连通性失败', 'error')
+    if (selectedBotId.value === reqBotId) {
+      toast(e?.message || '探测 Webhook 连通性失败', 'error')
+    }
   } finally {
     webhookProbeBusy.value = false
   }
@@ -2589,6 +2942,9 @@ function addAutoReplyRule() {
     cooldown_secs: 0,
     reply_to_trigger: false,
     auto_delete_after_mins: 0,
+    edit_in_place: false,
+    callback_toast: '',
+    message_effect_id: '',
     enabled: true,
     hit_count: 0,
   })
@@ -2608,6 +2964,7 @@ function addStarterMenuRules() {
           { text: '💬 联系客服', url: 'https://t.me/telegram', callback_data: '' },
         ],
       ],
+      message_effect_id: '5046509860389126442',
       enabled: true,
       hit_count: 0,
     },
@@ -2618,6 +2975,8 @@ function addStarterMenuRules() {
       reply_text: '<b>💎 套餐报价说明</b>\n• 标准版：请按需填写\n• 企业版：支持多账号与专属支持\n\n如需开通请直接回复您的需求！',
       parse_mode: 'html',
       inline_buttons: [],
+      edit_in_place: true,
+      callback_toast: '✅ 已切换至套餐报价说明',
       enabled: true,
       hit_count: 0,
     },
@@ -2625,14 +2984,129 @@ function addStarterMenuRules() {
   toast('已追加 /start 欢迎菜单与按钮回调示例规则，点击「保存全部规则」生效', 'info')
 }
 
+function createDeepLinkWelcomeRule() {
+  const payload = cleanDeepLinkPayload.value || 'promo'
+  const pattern = `/start ${payload}`
+  const existing = editRules.value.find(
+    (r) => r.match_type === 'command' && r.pattern.trim().toLowerCase() === pattern.toLowerCase(),
+  )
+  activeSubTab.value = 'autoreply'
+  autoReplySection.value = 'rules'
+  if (existing) {
+    expandedRuleIds.value = new Set([...expandedRuleIds.value, existing.id])
+    toast(`已存在渠道规则「${pattern}」，已为您定位到自动回复规则页`, 'info')
+    return
+  }
+  const newId = `rule_dl_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+  editRules.value.push({
+    id: newId,
+    match_type: 'command',
+    pattern,
+    reply_text: `🎉 <b>欢迎 {first_name}！</b>\n您已通过专属渠道 <code>#{start_param}</code> 进入 <b>{bot_name}</b>，请领取您的专属福利：`,
+    photo_url: '',
+    auto_tag: payload.slice(0, 24),
+    react_emoji: '',
+    parse_mode: 'html',
+    inline_buttons: [
+      [
+        {
+          text: '📋 一键复制专属优惠码',
+          url: '',
+          callback_data: '',
+          web_app_url: '',
+          copy_text: 'VIP-{start_param}',
+        },
+      ],
+    ],
+    reply_keyboard: [],
+    chat_scope: 'private',
+    cooldown_secs: 0,
+    reply_to_trigger: false,
+    auto_delete_after_mins: 0,
+    edit_in_place: false,
+    callback_toast: '',
+    message_effect_id: '5046509860389126442',
+    enabled: true,
+    hit_count: 0,
+  })
+  expandedRuleIds.value = new Set([...expandedRuleIds.value, newId])
+  toast(`已生成深链渠道规则「${pattern}」（含自动打标与动态复制码），点击「保存全部规则」生效`, 'success')
+}
+
+type BotInlineBtnKind = 'url' | 'callback' | 'web_app' | 'copy_text'
+const botBtnKindOverride = new WeakMap<BotInlineButton, BotInlineBtnKind>()
+const botBtnUiTick = ref(0)
+const BOT_INLINE_BTN_KIND_OPTIONS: { value: BotInlineBtnKind; label: string }[] = [
+  { value: 'url', label: '外链 URL' },
+  { value: 'callback', label: '回调触发' },
+  { value: 'web_app', label: 'Mini App' },
+  { value: 'copy_text', label: '一键复制' },
+]
+
+function botBtnKind(btn: BotInlineButton): BotInlineBtnKind {
+  void botBtnUiTick.value
+  if (btn.web_app_url?.trim()) return 'web_app'
+  if (btn.copy_text?.trim()) return 'copy_text'
+  if (btn.callback_data?.trim()) return 'callback'
+  if (btn.url?.trim()) return 'url'
+  return botBtnKindOverride.get(btn) || 'url'
+}
+
+function setBotBtnKind(btn: BotInlineButton, kind: BotInlineBtnKind) {
+  const prevVal = botBtnValue(btn)
+  btn.url = ''
+  btn.callback_data = ''
+  btn.web_app_url = ''
+  btn.copy_text = ''
+  botBtnKindOverride.set(btn, kind)
+  if (kind === 'url' && /^https?:\/\/|^tg:\/\//i.test(prevVal)) btn.url = prevVal
+  else if (kind === 'web_app' && /^https:\/\//i.test(prevVal)) btn.web_app_url = prevVal
+  botBtnUiTick.value += 1
+}
+
+function botBtnValue(btn: BotInlineButton): string {
+  const k = botBtnKind(btn)
+  if (k === 'web_app') return btn.web_app_url || ''
+  if (k === 'copy_text') return btn.copy_text || ''
+  if (k === 'callback') return btn.callback_data || ''
+  return btn.url || ''
+}
+
+function setBotBtnValue(btn: BotInlineButton, val: string) {
+  const k = botBtnKind(btn)
+  btn.url = ''
+  btn.callback_data = ''
+  btn.web_app_url = ''
+  btn.copy_text = ''
+  if (k === 'web_app') btn.web_app_url = val
+  else if (k === 'copy_text') btn.copy_text = val
+  else if (k === 'callback') btn.callback_data = val
+  else btn.url = val
+}
+
+function botBtnPlaceholder(btn: BotInlineButton): string {
+  const k = botBtnKind(btn)
+  if (k === 'web_app') return 'Mini App 链接 https://...'
+  if (k === 'copy_text') return '点击一键复制的文本（如优惠码 / 钱包地址）'
+  if (k === 'callback') return '回调 ID（匹配 callback 自动回复规则）'
+  return '跳转链接 https://... 或 tg://...'
+}
+
+function formatBotBtnBadge(btn: BotInlineButton): string {
+  if (btn.web_app_url?.trim()) return `${btn.text} [App]`
+  if (btn.copy_text?.trim()) return `${btn.text} [复制]`
+  if (btn.url?.trim()) return `${btn.text} ↗`
+  return `${btn.text} [${btn.callback_data}]`
+}
+
 function addButtonRowTo(rows: BotInlineButton[][]) {
   if (rows.length >= 8) return
-  rows.push([{ text: '', url: '', callback_data: '' }])
+  rows.push([{ text: '', url: '', callback_data: '', web_app_url: '', copy_text: '' }])
 }
 
 function addButtonToRow(row: BotInlineButton[]) {
   if (row.length >= 4) return
-  row.push({ text: '', url: '', callback_data: '' })
+  row.push({ text: '', url: '', callback_data: '', web_app_url: '', copy_text: '' })
 }
 
 function addInlineArticle() {
@@ -2671,7 +3145,7 @@ async function saveAutoReplyConfig() {
   busyAction.value = 'autoreply'
   try {
     const res = await api.updateBot(bot.id, {
-      auto_replies: editRules.value,
+      auto_replies: sanitizeBotRulesForSubmit(editRules.value),
       inline_articles: editInlineArticles.value,
       ai_fallback_enabled: aiFallbackEnabled.value,
       ai_prompt: aiPromptInput.value.trim(),
@@ -2710,9 +3184,16 @@ async function saveAutoReplyConfig() {
       admin_forward_chat_id: adminForwardChatId.value.trim(),
       persistent_keyboard: parseReplyKeyboardText(persistentKeyboardText.value),
       persistent_keyboard_placeholder: persistentKeyboardPlaceholder.value.trim(),
+      channel_auto_buttons_enabled: channelAutoButtonsEnabled.value,
+      channel_auto_buttons: channelAutoButtons.value,
+      channel_auto_react_emoji: channelAutoReactEmoji.value.trim(),
+      duty_active_start: dutyActiveStart.value.trim(),
+      duty_active_end: dutyActiveEnd.value.trim(),
+      off_hours_reply_text: offHoursReplyText.value.trim(),
+      off_hours_cooldown_mins: Math.min(1440, Math.max(0, Math.floor(Number(offHoursCooldownMins.value) || 0))),
     })
     replaceBotInList(res.bot)
-    hydrateEditorFromBot(res.bot)
+    if (selectedBotId.value === res.bot.id) hydrateEditorFromBot(res.bot)
     toast(
       bot.polling_running
         ? '已保存全部自动化规则、入群漏斗与内联卡片并实时热生效'
@@ -2731,10 +3212,11 @@ async function runRuleSandboxTest() {
   const input = sandboxText.value.trim()
   if (!bot || sandboxTesting.value) return
   if (sandboxMode.value !== 'inline' && sandboxMode.value !== 'antispam' && !input) return
+  const reqBotId = bot.id
   sandboxTesting.value = true
   try {
     if (sandboxMode.value === 'antispam') {
-      const res = await api.testBotRule(bot.id, {
+      const res = await api.testBotRule(reqBotId, {
         text: input,
         is_antispam: true,
         is_forwarded: sandboxIsForwarded.value,
@@ -2746,32 +3228,37 @@ async function runRuleSandboxTest() {
         antispam_action_override: groupAntispamAction.value,
         antispam_warn_text_override: groupAntispamWarnText.value.trim(),
       })
+      if (selectedBotId.value !== reqBotId) return
       sandboxOutcome.value = null
       sandboxInlineResults.value = null
       sandboxAntispamResult.value = res.antispam_result || null
     } else if (sandboxMode.value === 'inline') {
-      const res = await api.testBotRule(bot.id, {
+      const res = await api.testBotRule(reqBotId, {
         text: input,
         is_inline_query: true,
         inline_articles_override: editInlineArticles.value,
       })
+      if (selectedBotId.value !== reqBotId) return
       sandboxOutcome.value = null
       sandboxAntispamResult.value = null
       sandboxInlineResults.value = res.inline_results || []
     } else {
-      const res = await api.testBotRule(bot.id, {
+      const res = await api.testBotRule(reqBotId, {
         text: input,
         is_callback: sandboxMode.value === 'callback',
         chat_type: sandboxChatType.value,
-        rules_override: editRules.value,
+        rules_override: sanitizeBotRulesForSubmit(editRules.value),
         ai_fallback_override: aiFallbackEnabled.value,
       })
+      if (selectedBotId.value !== reqBotId) return
       sandboxInlineResults.value = null
       sandboxAntispamResult.value = null
       sandboxOutcome.value = res.result || null
     }
   } catch (e: any) {
-    toast(e?.message || '模拟测试失败', 'error')
+    if (selectedBotId.value === reqBotId) {
+      toast(e?.message || '模拟测试失败', 'error')
+    }
   } finally {
     sandboxTesting.value = false
   }
@@ -2801,7 +3288,7 @@ function exportBotBlueprintJson() {
     group_welcome_text: groupWelcomeText.value,
     group_welcome_photo_url: groupWelcomePhotoUrl.value,
     group_welcome_buttons: groupWelcomeButtons.value,
-    group_welcome_auto_delete_mins: groupWelcomeAutoDeleteMins.value,
+    group_welcome_auto_delete_mins: clampBotInt(groupWelcomeAutoDeleteMins.value, 0, 0, 60),
     group_delete_service_messages: groupDeleteServiceMessages.value,
     group_antispam_enabled: groupAntispamEnabled.value,
     group_antispam_block_links: groupAntispamBlockLinks.value,
@@ -2810,10 +3297,10 @@ function exportBotBlueprintJson() {
     group_antispam_keywords: parseAntispamKeywords(),
     group_antispam_action: groupAntispamAction.value,
     group_antispam_warn_text: groupAntispamWarnText.value,
-    group_antispam_warn_auto_delete_mins: groupAntispamWarnAutoDeleteMins.value,
-    group_antiflood_max_msgs: groupAntifloodMaxMsgs.value,
+    group_antispam_warn_auto_delete_mins: clampBotInt(groupAntispamWarnAutoDeleteMins.value, 0, 0, 60),
+    group_antiflood_max_msgs: clampBotInt(groupAntifloodMaxMsgs.value, 0, 0, 30),
     group_captcha_enabled: groupCaptchaEnabled.value,
-    group_captcha_timeout_mins: groupCaptchaTimeoutMins.value,
+    group_captcha_timeout_mins: clampBotInt(groupCaptchaTimeoutMins.value, 5, 1, 15),
     group_captcha_prompt: groupCaptchaPrompt.value,
     force_sub_enabled: forceSubEnabled.value,
     force_sub_chat_id: forceSubChatId.value,
@@ -2826,6 +3313,13 @@ function exportBotBlueprintJson() {
     admin_forward_chat_id: adminForwardChatId.value,
     persistent_keyboard: parseReplyKeyboardText(persistentKeyboardText.value),
     persistent_keyboard_placeholder: persistentKeyboardPlaceholder.value.trim(),
+    channel_auto_buttons_enabled: channelAutoButtonsEnabled.value,
+    channel_auto_buttons: channelAutoButtons.value,
+    channel_auto_react_emoji: channelAutoReactEmoji.value.trim(),
+    duty_active_start: dutyActiveStart.value.trim(),
+    duty_active_end: dutyActiveEnd.value.trim(),
+    off_hours_reply_text: offHoursReplyText.value.trim(),
+    off_hours_cooldown_mins: Math.min(1440, Math.max(0, Math.floor(Number(offHoursCooldownMins.value) || 0))),
   }
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' })
   const url = URL.createObjectURL(blob)
@@ -2835,7 +3329,7 @@ function exportBotBlueprintJson() {
   document.body.appendChild(a)
   a.click()
   document.body.removeChild(a)
-  URL.revokeObjectURL(url)
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
   toast('已导出 Bot 自动化蓝图 JSON（含命令、自动回复规则与 AI 设定）', 'success')
 }
 
@@ -2871,6 +3365,9 @@ async function onImportBotBlueprintJson(ev: Event) {
         cooldown_secs: Math.max(0, Math.min(86400, Math.floor(Number(r?.cooldown_secs || 0)))),
         reply_to_trigger: Boolean(r?.reply_to_trigger),
         auto_delete_after_mins: Math.max(0, Math.min(60, Math.floor(Number(r?.auto_delete_after_mins || 0)))),
+        edit_in_place: Boolean(r?.edit_in_place),
+        callback_toast: String(r?.callback_toast ?? ''),
+        message_effect_id: String(r?.message_effect_id ?? ''),
         enabled: r?.enabled !== false,
         hit_count: 0,
       }))
@@ -3006,6 +3503,27 @@ async function onImportBotBlueprintJson(ev: Event) {
     if (typeof parsed.persistent_keyboard_placeholder === 'string') {
       persistentKeyboardPlaceholder.value = parsed.persistent_keyboard_placeholder
     }
+    if (typeof parsed.channel_auto_buttons_enabled === 'boolean') {
+      channelAutoButtonsEnabled.value = parsed.channel_auto_buttons_enabled
+    }
+    if (Array.isArray(parsed.channel_auto_buttons)) {
+      channelAutoButtons.value = parsed.channel_auto_buttons
+    }
+    if (typeof parsed.channel_auto_react_emoji === 'string') {
+      channelAutoReactEmoji.value = parsed.channel_auto_react_emoji
+    }
+    if (typeof parsed.duty_active_start === 'string') {
+      dutyActiveStart.value = parsed.duty_active_start
+    }
+    if (typeof parsed.duty_active_end === 'string') {
+      dutyActiveEnd.value = parsed.duty_active_end
+    }
+    if (typeof parsed.off_hours_reply_text === 'string') {
+      offHoursReplyText.value = parsed.off_hours_reply_text
+    }
+    if (typeof parsed.off_hours_cooldown_mins === 'number') {
+      offHoursCooldownMins.value = Math.min(1440, Math.max(0, Math.floor(parsed.off_hours_cooldown_mins)))
+    }
     let importedCmds = 0
     if (Array.isArray(parsed.commands)) {
       editCommands.value = parsed.commands
@@ -3060,15 +3578,18 @@ async function submitMatrixBroadcast() {
   if (!matrixText.value.trim() && !matrixPhotoUrl.value.trim()) {
     return toast('请输入协同广播文案或配图 URL', 'error')
   }
-  const ok = await askConfirm({
-    title: `确认启动 ${ids.length} 个 Bot 协同广播`,
-    message: `即将向所选 ${ids.length} 个 Bot 下的活跃目标统一推送活动消息（每 Bot 最多 ${matrixMaxPerBot.value} 个目标，间隔 ${matrixDelayMs.value}ms）。确定执行？`,
-    confirmText: `立即协同广播 (${ids.length} Bot)`,
-  })
-  if (!ok) return
+  const delayMs = clampBotInt(matrixDelayMs.value, 80, 50, 5000)
+  const maxPerBot = clampBotInt(matrixMaxPerBot.value, 200, 1, 5000)
+  const autoDelMins = clampBotInt(matrixAutoDeleteMins.value, 0, 0, 1440)
   matrixSending.value = true
-  matrixReport.value = null
   try {
+    const ok = await askConfirm({
+      title: `确认启动 ${ids.length} 个 Bot 协同广播`,
+      message: `即将向所选 ${ids.length} 个 Bot 下的活跃目标统一推送活动消息（每 Bot 最多 ${maxPerBot} 个目标，间隔 ${delayMs}ms）。确定执行？`,
+      confirmText: `立即协同广播 (${ids.length} Bot)`,
+    })
+    if (!ok) return
+    matrixReport.value = null
     const res = await api.matrixBroadcastBots({
       bot_ids: ids,
       scope: matrixScope.value,
@@ -3082,10 +3603,12 @@ async function submitMatrixBroadcast() {
       disable_web_page_preview: matrixDisablePreview.value,
       disable_notification: matrixSilent.value,
       protect_content: matrixProtectContent.value,
+      has_spoiler: matrixPhotoUrl.value.trim() ? matrixHasSpoiler.value : false,
+      message_effect_id: matrixMessageEffectId.value || undefined,
       pin_after_send: matrixPinAfter.value,
-      auto_delete_after_mins: matrixAutoDeleteMins.value || undefined,
-      delay_ms: Number(matrixDelayMs.value) || 80,
-      max_targets_per_bot: Number(matrixMaxPerBot.value) || 200,
+      auto_delete_after_mins: autoDelMins || undefined,
+      delay_ms: delayMs,
+      max_targets_per_bot: maxPerBot,
       dedup_across_bots: matrixDedupAcrossBots.value,
     })
     matrixReport.value = res
@@ -3093,7 +3616,7 @@ async function submitMatrixBroadcast() {
       `多 Bot 协同广播完成：${res.bots_targeted} 个 Bot · 成功 ${res.sent} / 失败 ${res.failed}`,
       res.sent > 0 ? 'success' : 'error',
     )
-    await loadBots(true)
+    await loadBots(true, false)
     if (selectedBotId.value) void loadSubscribers(selectedBotId.value)
   } catch (e: any) {
     toast(e?.message || '跨 Bot 协同广播失败', 'error')
@@ -3114,8 +3637,14 @@ async function saveSingleBotBroadcastAsSchedule() {
   if (singleSchedKind.value === 'daily' && !singleSchedDailyTime.value.trim()) {
     return toast('请选择每日执行时刻', 'error')
   }
-  if (singleSchedKind.value === 'once' && !singleSchedRunAt.value.trim()) {
-    return toast('请选择单次执行时间', 'error')
+  if (singleSchedKind.value === 'once') {
+    if (!singleSchedRunAt.value.trim()) {
+      return toast('请选择单次执行时间', 'error')
+    }
+    const ts = new Date(singleSchedRunAt.value).getTime()
+    if (!Number.isFinite(ts) || ts <= Date.now()) {
+      return toast('单次定时广播的执行时间必须晚于当前时间', 'error')
+    }
   }
   const planName =
     singleSchedName.value.trim() ||
@@ -3143,9 +3672,11 @@ async function saveSingleBotBroadcastAsSchedule() {
         disable_web_page_preview: sendDisablePreview.value,
         disable_notification: sendSilent.value,
         protect_content: sendProtectContent.value,
+        has_spoiler: sendPhotoUrl.value.trim() ? sendHasSpoiler.value : false,
+        message_effect_id: sendMessageEffectId.value || null,
         pin_after_send: sendPinAfter.value,
-        auto_delete_after_mins: sendAutoDeleteMins.value || null,
-        delay_ms: Number(broadcastDelayMs.value) || 80,
+        auto_delete_after_mins: clampBotInt(sendAutoDeleteMins.value, 0, 0, 1440) || null,
+        delay_ms: clampBotInt(broadcastDelayMs.value, 80, 50, 5000),
         max_targets_per_bot: 5000,
       },
     })
@@ -3170,8 +3701,14 @@ async function saveMatrixBroadcastAsSchedule() {
   if (matrixSchedKind.value === 'daily' && !matrixSchedDailyTime.value.trim()) {
     return toast('请选择每日触发时刻', 'error')
   }
-  if (matrixSchedKind.value === 'once' && !matrixSchedRunAt.value.trim()) {
-    return toast('请选择单次执行时间', 'error')
+  if (matrixSchedKind.value === 'once') {
+    if (!matrixSchedRunAt.value.trim()) {
+      return toast('请选择单次执行时间', 'error')
+    }
+    const ts = new Date(matrixSchedRunAt.value).getTime()
+    if (!Number.isFinite(ts) || ts <= Date.now()) {
+      return toast('单次定时广播的执行时间必须晚于当前时间', 'error')
+    }
   }
   const planName =
     matrixSchedName.value.trim() ||
@@ -3199,10 +3736,12 @@ async function saveMatrixBroadcastAsSchedule() {
         disable_web_page_preview: matrixDisablePreview.value,
         disable_notification: matrixSilent.value,
         protect_content: matrixProtectContent.value,
+        has_spoiler: matrixPhotoUrl.value.trim() ? matrixHasSpoiler.value : false,
+        message_effect_id: matrixMessageEffectId.value || null,
         pin_after_send: matrixPinAfter.value,
-        auto_delete_after_mins: matrixAutoDeleteMins.value || null,
-        delay_ms: Number(matrixDelayMs.value) || 80,
-        max_targets_per_bot: Number(matrixMaxPerBot.value) || 200,
+        auto_delete_after_mins: clampBotInt(matrixAutoDeleteMins.value, 0, 0, 1440) || null,
+        delay_ms: clampBotInt(matrixDelayMs.value, 80, 50, 5000),
+        max_targets_per_bot: clampBotInt(matrixMaxPerBot.value, 200, 1, 5000),
         dedup_across_bots: matrixDedupAcrossBots.value,
       },
     })
@@ -3238,14 +3777,14 @@ async function syncSubscribersToCrm() {
       ? `src_${cf}`.slice(0, 32)
       : `bot:${bot.username || bot.name}`.slice(0, 32)
   const filterDesc = [cf ? `渠道 #${cf}` : '', tf ? `分群 #${tf}` : ''].filter(Boolean).join(' · ')
-  const ok = await askConfirm({
-    title: `同步 ${activePrivate} 位私聊订阅者至 CRM 线索池`,
-    message: `将把 @${bot.username || bot.name}${filterDesc ? `（${filterDesc}）` : ''} 的 ${activePrivate} 位活跃私聊订阅者一键沉淀到统一 CRM 线索池（自动打标签 #${defaultTag}、同步 Bot 标签/备注与渠道归因、初始阶段为「已回复」且不降级已有高意向线索）。确定同步？`,
-    confirmText: `同步 ${activePrivate} 人到 CRM`,
-  })
-  if (!ok) return
   syncingCrm.value = true
   try {
+    const ok = await askConfirm({
+      title: `同步 ${activePrivate} 位私聊订阅者至 CRM 线索池`,
+      message: `将把 @${bot.username || bot.name}${filterDesc ? `（${filterDesc}）` : ''} 的 ${activePrivate} 位活跃私聊订阅者一键沉淀到统一 CRM 线索池（自动打标签 #${defaultTag}、同步 Bot 标签/备注与渠道归因、初始阶段为「已回复」且不降级已有高意向线索）。确定同步？`,
+      confirmText: `同步 ${activePrivate} 人到 CRM`,
+    })
+    if (!ok) return
     const res = await api.syncBotSubscribersToCrm(bot.id, {
       tag: defaultTag,
       initial_status: 'replied',
@@ -3269,47 +3808,73 @@ function addPollOption() {
   pollOptions.value.push('')
 }
 
+function removePollOption(idx: number) {
+  if (pollOptions.value.length <= 2) return
+  pollOptions.value.splice(idx, 1)
+  pollCorrectOptionIdx.value = adjustQuizCorrectOnRemove(
+    pollCorrectOptionIdx.value,
+    idx,
+    pollOptions.value.length,
+  )
+}
+
 async function submitSendPoll() {
   const bot = selectedBot.value
   if (!bot || busyAction.value) return
   const question = pollQuestion.value.trim()
-  const opts = pollOptions.value.map((o) => o.trim()).filter(Boolean)
   if (!question) return toast('请输入投票问题', 'error')
+  if (question.length > 300) return toast('投票问题不能超过 300 个 UTF-16 字符单位', 'error')
+  const { options: opts, correctIndex } = remapQuizCorrectOption(
+    pollOptions.value,
+    pollCorrectOptionIdx.value,
+  )
   if (opts.length < 2) return toast('请至少填写 2 个有效选项', 'error')
+  if (opts.some((o) => o.length > 100)) {
+    return toast('单个投票选项不能超过 100 个 UTF-16 字符单位', 'error')
+  }
+  if (new Set(opts.map((o) => o.toLowerCase())).size !== opts.length) {
+    return toast('投票选项不能重复，请修改后再发送', 'error')
+  }
+  if (pollType.value === 'quiz') {
+    if (correctIndex === null) return toast('测验模式请选择一个非空的正确答案选项', 'error')
+    if (pollExplanation.value.trim().length > 200) {
+      return toast('测验答案解析不能超过 200 个 UTF-16 字符单位', 'error')
+    }
+  }
   if (pollDeliverMode.value === 'single' && !sendChatTarget.value.trim()) {
     return toast('请输入目标 Chat ID 或公开 @频道名', 'error')
   }
-  if (pollDeliverMode.value === 'broadcast') {
-    const ok = await askConfirm({
-      title: `通过 @${bot.username || bot.name} 批量广播投票`,
-      message: `即将向当前范围下的全部活跃目标群发投票「${question.slice(0, 40)}」，确定立即发起？`,
-      confirmText: '立即广播投票',
-    })
-    if (!ok) return
-  }
+  const pollMode = pollDeliverMode.value
   busyAction.value = 'poll_send'
-  broadcastResult.value = null
   try {
+    if (pollMode === 'broadcast') {
+      const ok = await askConfirm({
+        title: `通过 @${bot.username || bot.name} 批量广播投票`,
+        message: `即将向当前范围下的全部活跃目标群发投票「${question.slice(0, 40)}」，确定立即发起？`,
+        confirmText: '立即广播投票',
+      })
+      if (!ok) return
+    }
+    broadcastResult.value = null
     const res = await api.sendBotPoll(bot.id, {
-      mode: pollDeliverMode.value,
-      chat_id: pollDeliverMode.value === 'single' ? sendChatTarget.value.trim() : undefined,
-      scope: pollDeliverMode.value === 'broadcast' ? broadcastScope.value : undefined,
+      mode: pollMode,
+      chat_id: pollMode === 'single' ? sendChatTarget.value.trim() : undefined,
+      scope: pollMode === 'broadcast' ? broadcastScope.value : undefined,
       campaign_filter:
-        pollDeliverMode.value === 'broadcast' ? broadcastCampaignFilter.value.trim() || undefined : undefined,
+        pollMode === 'broadcast' ? broadcastCampaignFilter.value.trim() || undefined : undefined,
       tag_filter:
-        pollDeliverMode.value === 'broadcast' ? broadcastTagFilter.value.trim() || undefined : undefined,
+        pollMode === 'broadcast' ? broadcastTagFilter.value.trim() || undefined : undefined,
       chat_ids:
-        pollDeliverMode.value === 'broadcast' && broadcastSelectedChatIds.value.length > 0
+        pollMode === 'broadcast' && broadcastSelectedChatIds.value.length > 0
           ? broadcastSelectedChatIds.value
           : undefined,
-      delay_ms: Number(broadcastDelayMs.value) || 100,
+      delay_ms: clampBotInt(broadcastDelayMs.value, 100, 50, 5000),
       question,
       options: opts,
       is_anonymous: pollIsAnonymous.value,
       poll_type: pollType.value,
       allows_multiple_answers: pollType.value === 'regular' ? pollAllowsMultiple.value : false,
-      correct_option_id:
-        pollType.value === 'quiz' ? Math.min(pollCorrectOptionIdx.value, opts.length - 1) : undefined,
+      correct_option_id: pollType.value === 'quiz' ? (correctIndex ?? 0) : undefined,
       explanation: pollType.value === 'quiz' ? pollExplanation.value.trim() : '',
       disable_notification: sendSilent.value,
       protect_content: pollProtectContent.value,
@@ -3320,13 +3885,15 @@ async function submitSendPoll() {
         sent: res.sent || 0,
         failed: res.failed || 0,
         blocked_newly: res.blocked_newly || 0,
+        failed_chat_ids: res.failed_chat_ids || [],
+        kind: 'poll',
         errors: res.errors || [],
       }
       toast(`投票广播完成：成功 ${res.sent || 0} / 失败 ${res.failed || 0}`, (res.sent || 0) > 0 ? 'success' : 'error')
     } else {
       toast(`原生投票已发送成功（消息 #${res.message_id || 0}）`, 'success')
     }
-    await Promise.all([loadBots(true), loadBotEvents(bot.id, true)])
+    await Promise.all([loadBots(true, false), loadBotEvents(bot.id, true)])
   } catch (e: any) {
     toast(e?.message || '发起原生投票失败', 'error')
   } finally {
@@ -3345,39 +3912,43 @@ async function runBotChatAction(
     expandedAdminsChatId.value = null
     return
   }
-  if (action === 'leave') {
-    const ok = await askConfirm({
-      title: `让 Bot 退出「${sub.title}」？`,
-      message: `确定让 @${bot.username || bot.name} 主动调用 leaveChat 退出该群组/频道（Chat ID: ${sub.chat_id}）？退出后将自动标记为已移出。`,
-      confirmText: '确认退出',
-      danger: true,
-    })
-    if (!ok) return
-  } else if (action === 'unpin_all') {
-    const ok = await askConfirm({
-      title: `清空「${sub.title}」全部置顶公告？`,
-      message: `确定由 @${bot.username || bot.name} 调用 unpinAllChatMessages 清空该群组/频道中的全部历史置顶消息？`,
-      confirmText: '清空全部置顶',
-      danger: true,
-    })
-    if (!ok) return
-  }
+  const reqBotId = bot.id
   chatActionBusyKey.value = `${sub.chat_id}:${action}`
   try {
-    const res = await api.performBotChatAction(bot.id, {
+    if (action === 'leave') {
+      const ok = await askConfirm({
+        title: `让 Bot 退出「${sub.title}」？`,
+        message: `确定让 @${bot.username || bot.name} 主动调用 leaveChat 退出该群组/频道（Chat ID: ${sub.chat_id}）？退出后将自动标记为已移出。`,
+        confirmText: '确认退出',
+        danger: true,
+      })
+      if (!ok || isUnmounted) return
+    } else if (action === 'unpin_all') {
+      const ok = await askConfirm({
+        title: `清空「${sub.title}」全部置顶公告？`,
+        message: `确定由 @${bot.username || bot.name} 调用 unpinAllChatMessages 清空该群组/频道中的全部历史置顶消息？`,
+        confirmText: '清空全部置顶',
+        danger: true,
+      })
+      if (!ok || isUnmounted) return
+    }
+    const res = await api.performBotChatAction(reqBotId, {
       chat_id: sub.chat_id,
       action,
     })
+    if (isUnmounted) return
     const out = res.result
-    if (typeof out.member_count === 'number') {
-      subMemberCounts.value = { ...subMemberCounts.value, [sub.chat_id]: out.member_count }
-    }
-    if (out.rights) {
-      subChatRights.value = { ...subChatRights.value, [sub.chat_id]: out.rights }
-    }
-    if (Array.isArray(out.admins)) {
-      subChatAdmins.value = { ...subChatAdmins.value, [sub.chat_id]: out.admins }
-      expandedAdminsChatId.value = sub.chat_id
+    if (selectedBotId.value === reqBotId) {
+      if (typeof out.member_count === 'number') {
+        subMemberCounts.value = { ...subMemberCounts.value, [sub.chat_id]: out.member_count }
+      }
+      if (out.rights) {
+        subChatRights.value = { ...subChatRights.value, [sub.chat_id]: out.rights }
+      }
+      if (Array.isArray(out.admins)) {
+        subChatAdmins.value = { ...subChatAdmins.value, [sub.chat_id]: out.admins }
+        expandedAdminsChatId.value = sub.chat_id
+      }
     }
     if (out.invite_link) {
       await copyText(out.invite_link, '群组邀请链接')
@@ -3385,12 +3956,14 @@ async function runBotChatAction(
       toast(out.message || '操作已完成', 'success')
     }
     if (action === 'leave' || action === 'refresh') {
-      await Promise.all([loadSubscribers(bot.id), loadBots(true)])
+      const reloads: Promise<unknown>[] = [loadBots(true, false)]
+      if (selectedBotId.value === reqBotId) reloads.push(loadSubscribers(reqBotId))
+      await Promise.all(reloads)
     }
   } catch (e: any) {
-    toast(e?.message || '群组管理操作失败', 'error')
+    if (!isUnmounted) toast(e?.message || '群组管理操作失败', 'error')
   } finally {
-    chatActionBusyKey.value = ''
+    if (!isUnmounted) chatActionBusyKey.value = ''
   }
 }
 
@@ -3453,13 +4026,14 @@ async function submitSendOrBroadcast() {
           pin_after_send: sendPinAfter.value,
           auto_delete_after_mins: sendAutoDeleteMins.value || undefined,
           has_spoiler: sendPhotoUrl.value.trim() ? sendHasSpoiler.value : undefined,
+          message_effect_id: sendMessageEffectId.value || undefined,
         })
         toast(
           `消息已成功推送（消息 #${res.message_id}${res.pinned ? '，已置顶' : ''}${sendAutoDeleteMins.value > 0 ? `，${sendAutoDeleteMins.value} 分钟后自动撤回` : ''}）`,
           'success',
         )
       }
-      await Promise.all([loadBots(true), loadBotEvents(bot.id, true)])
+      await Promise.all([loadBots(true, false), loadBotEvents(bot.id, true)])
     } catch (e: any) {
       toast(e?.message || '推送消息失败', 'error')
     } finally {
@@ -3479,15 +4053,17 @@ async function submitSendOrBroadcast() {
       : localPhotoFile.value
         ? '本地图文（自动复用 Telegram file_id 加速）'
         : '消息'
-    const ok = await askConfirm({
-      title: `确认通过 @${bot.username || bot.name} 广播推送`,
-      message: `即将向 ${activeCnt} 个活跃目标批量推送${mediaLabel}（单条间隔 ${broadcastDelayMs.value}ms），遇到拉黑用户将自动标记跳过。确定立即推送？`,
-      confirmText: `立即广播 (${activeCnt})`,
-    })
-    if (!ok) return
+    const delayMs = clampBotInt(broadcastDelayMs.value, 80, 50, 5000)
+    const autoDelMins = clampBotInt(sendAutoDeleteMins.value, 0, 0, 1440)
     busyAction.value = 'broadcast'
-    broadcastResult.value = null
     try {
+      const ok = await askConfirm({
+        title: `确认通过 @${bot.username || bot.name} 广播推送`,
+        message: `即将向 ${activeCnt} 个活跃目标批量推送${mediaLabel}（单条间隔 ${delayMs}ms），遇到拉黑用户将自动标记跳过。确定立即推送？`,
+        confirmText: `立即广播 (${activeCnt})`,
+      })
+      if (!ok) return
+      broadcastResult.value = null
       if (localDocFile.value) {
         const res = await api.sendBotDocument(bot.id, localDocFile.value, {
           mode: 'broadcast',
@@ -3501,14 +4077,16 @@ async function submitSendOrBroadcast() {
           disable_notification: sendSilent.value,
           protect_content: sendProtectContent.value,
           pin_after_send: sendPinAfter.value,
-          auto_delete_after_mins: sendAutoDeleteMins.value || undefined,
-          delay_ms: Number(broadcastDelayMs.value) || 100,
+          auto_delete_after_mins: autoDelMins || undefined,
+          delay_ms: clampBotInt(broadcastDelayMs.value, 100, 50, 5000),
         })
         broadcastResult.value = {
           total: res.total || activeCnt,
           sent: res.sent || 0,
           failed: res.failed || 0,
           blocked_newly: res.blocked_newly || 0,
+          failed_chat_ids: res.failed_chat_ids || [],
+          kind: 'send',
           errors: res.errors || [],
         }
         toast(
@@ -3529,14 +4107,16 @@ async function submitSendOrBroadcast() {
           protect_content: sendProtectContent.value,
           pin_after_send: sendPinAfter.value,
           has_spoiler: sendHasSpoiler.value,
-          auto_delete_after_mins: sendAutoDeleteMins.value || undefined,
-          delay_ms: Number(broadcastDelayMs.value) || 80,
+          auto_delete_after_mins: autoDelMins || undefined,
+          delay_ms: delayMs,
         })
         broadcastResult.value = {
           total: res.total || activeCnt,
           sent: res.sent || 0,
           failed: res.failed || 0,
           blocked_newly: res.blocked_newly || 0,
+          failed_chat_ids: res.failed_chat_ids || [],
+          kind: 'send',
           errors: res.errors || [],
         }
         toast(
@@ -3558,14 +4138,19 @@ async function submitSendOrBroadcast() {
           disable_notification: sendSilent.value,
           protect_content: sendProtectContent.value,
           pin_after_send: sendPinAfter.value,
-          auto_delete_after_mins: sendAutoDeleteMins.value || undefined,
-          delay_ms: Number(broadcastDelayMs.value) || 80,
+          auto_delete_after_mins: autoDelMins || undefined,
+          delay_ms: delayMs,
           has_spoiler: sendPhotoUrl.value.trim() ? sendHasSpoiler.value : undefined,
+          message_effect_id: sendMessageEffectId.value || undefined,
         })
-        broadcastResult.value = res
+        broadcastResult.value = {
+          ...res,
+          failed_chat_ids: res.failed_chat_ids || [],
+          kind: 'send',
+        }
         toast(`广播完成：成功 ${res.sent} / 失败 ${res.failed}`, res.sent > 0 ? 'success' : 'error')
       }
-      await Promise.all([loadBots(true), loadSubscribers(bot.id)])
+      await Promise.all([loadBots(true, false), loadSubscribers(bot.id)])
     } catch (e: any) {
       toast(e?.message || '广播推送失败', 'error')
     } finally {
@@ -3585,7 +4170,7 @@ async function submitAddSubscriber() {
     const res = await api.addBotSubscriber(bot.id, target)
     addSubChatInput.value = ''
     toast(`已验证并登记目标：${res.subscriber.title} (${res.subscriber.chat_id})`, 'success')
-    await Promise.all([loadSubscribers(bot.id), loadBots(true)])
+    await Promise.all([loadSubscribers(bot.id), loadBots(true, false)])
   } catch (e: any) {
     toast(e?.message || '登记目标失败（请确认该 Bot 已加入目标群/频道）', 'error')
   } finally {
@@ -3595,14 +4180,25 @@ async function submitAddSubscriber() {
 
 async function removeSubscriber(sub: BotSubscriberRecord) {
   const bot = selectedBot.value
-  if (!bot) return
+  if (!bot || removingSubChatId.value !== null) return
+  const reqBotId = bot.id
+  removingSubChatId.value = sub.chat_id
   try {
-    await api.deleteBotSubscriber(bot.id, sub.chat_id)
-    subscribers.value = subscribers.value.filter((s) => s.chat_id !== sub.chat_id)
-    await loadBots(true)
+    await api.deleteBotSubscriber(reqBotId, sub.chat_id)
+    if (selectedBotId.value === reqBotId) {
+      subscribers.value = subscribers.value.filter((s) => s.chat_id !== sub.chat_id)
+      if (selectedSubChatIds.value.has(sub.chat_id)) {
+        const nextSel = new Set(selectedSubChatIds.value)
+        nextSel.delete(sub.chat_id)
+        selectedSubChatIds.value = nextSel
+      }
+    }
+    await loadBots(true, false)
     toast(`已移除目标 ${sub.title}`, 'info')
   } catch (e: any) {
     toast(e?.message || '移除失败', 'error')
+  } finally {
+    if (removingSubChatId.value === sub.chat_id) removingSubChatId.value = null
   }
 }
 
@@ -3621,18 +4217,18 @@ async function handlePruneBlockedSubscribers() {
   const bot = selectedBot.value
   const cnt = blockedSubscribersCount.value
   if (!bot || pruningBlockedSubs.value || cnt === 0) return
-  const ok = await askConfirm({
-    title: `一键清理 ${cnt} 条失效/拉黑订阅者？`,
-    message: `确定从 @${bot.username || bot.name} 的订阅者目录中移除全部 ${cnt} 条已拉黑 (403) 或已移出群组的失效记录？清理后可瘦身数据并提高留存与广播统计精度。`,
-    confirmText: `确认清理 (${cnt})`,
-    danger: true,
-  })
-  if (!ok) return
   pruningBlockedSubs.value = true
   try {
+    const ok = await askConfirm({
+      title: `一键清理 ${cnt} 条失效/拉黑订阅者？`,
+      message: `确定从 @${bot.username || bot.name} 的订阅者目录中移除全部 ${cnt} 条已拉黑 (403) 或已移出群组的失效记录？清理后可瘦身数据并提高留存与广播统计精度。`,
+      confirmText: `确认清理 (${cnt})`,
+      danger: true,
+    })
+    if (!ok) return
     const res = await api.pruneBlockedBotSubscribers(bot.id, 'all')
     toast(res.message || `已清理 ${res.pruned_count} 条失效订阅者`, 'success')
-    await Promise.all([loadSubscribers(bot.id), loadBots(true)])
+    await Promise.all([loadSubscribers(bot.id), loadBots(true, false)])
   } catch (e: any) {
     toast(e?.message || '清理失效订阅者失败', 'error')
   } finally {
@@ -3656,7 +4252,7 @@ function downloadCsvFile(filename: string, lines: string[]) {
   document.body.appendChild(a)
   a.click()
   document.body.removeChild(a)
-  URL.revokeObjectURL(url)
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
 function exportSubscribersCsv() {
@@ -3684,6 +4280,92 @@ function exportSubscribersCsv() {
   ]
   downloadCsvFile(`tg-bot-${selectedBot.value?.username || 'subscribers'}-${rows.length}.csv`, lines)
   toast(`已导出 ${rows.length} 条订阅者/目标 CSV`, 'success')
+}
+
+function exportBotEventsCsv() {
+  const rows = filteredBotEvents.value
+  if (rows.length === 0) return toast('当前筛选下没有可导出的实时事件', 'info')
+  const lines = [
+    [
+      'created_at',
+      'direction',
+      'kind',
+      'kind_label',
+      'chat_type',
+      'chat_id',
+      'thread_id',
+      'sender_name',
+      'username',
+      'business_connection_id',
+      'text',
+      'note',
+    ].join(','),
+    ...rows.map((ev) =>
+      [
+        ev.created_at,
+        ev.direction,
+        ev.kind,
+        formatBotEventKindLabel(ev),
+        ev.chat_type || '',
+        ev.chat_id || '',
+        ev.thread_id || '',
+        ev.sender_name || '',
+        ev.username ? `@${ev.username}` : '',
+        ev.business_connection_id || '',
+        ev.text || '',
+        ev.note || '',
+      ]
+        .map(csvSafeCell)
+        .join(','),
+    ),
+  ]
+  downloadCsvFile(`tg-bot-events-${selectedBot.value?.username || 'bot'}-${rows.length}.csv`, lines)
+  toast(`已导出 ${rows.length} 条 Bot 实时事件 CSV`, 'success')
+}
+
+function exportGlobalBotEventsCsv() {
+  const rows = globalEvents.value
+  if (rows.length === 0) return toast('当前全矩阵监控流下没有可导出的事件', 'info')
+  const lines = [
+    [
+      'created_at',
+      'bot_label',
+      'bot_username',
+      'direction',
+      'kind',
+      'kind_label',
+      'chat_type',
+      'chat_id',
+      'thread_id',
+      'sender_name',
+      'username',
+      'business_connection_id',
+      'text',
+      'note',
+    ].join(','),
+    ...rows.map((ev) =>
+      [
+        ev.created_at,
+        ev.bot_label || ev.bot_id,
+        ev.bot_username ? `@${ev.bot_username}` : '',
+        ev.direction,
+        ev.kind,
+        formatBotEventKindLabel(ev),
+        ev.chat_type || '',
+        ev.chat_id || '',
+        ev.thread_id || '',
+        ev.sender_name || '',
+        ev.username ? `@${ev.username}` : '',
+        ev.business_connection_id || '',
+        ev.text || '',
+        ev.note || '',
+      ]
+        .map(csvSafeCell)
+        .join(','),
+    ),
+  ]
+  downloadCsvFile(`tg-bot-matrix-events-${rows.length}.csv`, lines)
+  toast(`已导出 ${rows.length} 条全矩阵事件 CSV`, 'success')
 }
 
 function exportMatrixAnalyticsCsv() {
@@ -3779,19 +4461,19 @@ async function runEventMessageAction(ev: BotActivityEvent, action: 'edit' | 'del
   const target = resolveEventChatTarget(ev)
   const mid = ev.message_id || 0
   if (!bot || !target || mid <= 0 || eventMsgActionBusy.value) return
-  if (action === 'delete') {
-    const ok = await askConfirm({
-      title: `远程撤回消息 #${mid}`,
-      message: `确定从目标聊天「${ev.sender_name || target}」立即删除 Bot 发出的消息 #${mid}？`,
-      confirmText: '立即撤回',
-      danger: true,
-    })
-    if (!ok) return
-  }
   const newText = action === 'edit' ? editEventText.value.trim() : undefined
   if (action === 'edit' && !newText) return toast('新消息内容不能为空', 'error')
   eventMsgActionBusy.value = `${ev.id}:${action}`
   try {
+    if (action === 'delete') {
+      const ok = await askConfirm({
+        title: `远程撤回消息 #${mid}`,
+        message: `确定从目标聊天「${ev.sender_name || target}」立即删除 Bot 发出的消息 #${mid}？`,
+        confirmText: '立即撤回',
+        danger: true,
+      })
+      if (!ok) return
+    }
     const res = await api.performBotMessageAction(bot.id, {
       chat_id: target,
       message_id: mid,
@@ -3827,15 +4509,15 @@ async function runEventMemberModeration(
         : action === 'unmute_member'
           ? '解除群内禁言'
           : '踢出并封禁'
-  const ok = await askConfirm({
-    title: `确认群管操作：${label}`,
-    message: `确定由 @${bot.username || bot.name} 在群 ${ev.chat_id} 中对「${ev.sender_name || uid}」(${ev.username ? `@${ev.username}` : `ID:${uid}`}) 执行「${label}」？（需 Bot 具备群管理员限制/封禁权限）`,
-    confirmText: `确认${label}`,
-    danger: action === 'ban_member',
-  })
-  if (!ok) return
   eventMsgActionBusy.value = `${ev.id}:${action}`
   try {
+    const ok = await askConfirm({
+      title: `确认群管操作：${label}`,
+      message: `确定由 @${bot.username || bot.name} 在群 ${ev.chat_id} 中对「${ev.sender_name || uid}」(${ev.username ? `@${ev.username}` : `ID:${uid}`}) 执行「${label}」？（需 Bot 具备群管理员限制/封禁权限）`,
+      confirmText: `确认${label}`,
+      danger: action === 'ban_member',
+    })
+    if (!ok) return
     const res = await api.performBotChatAction(bot.id, {
       chat_id: ev.chat_id,
       action,
@@ -3864,6 +4546,7 @@ function onAlbumLocalFilesChange(ev: Event) {
   const picked = Array.from(input.files || [])
   input.value = ''
   if (picked.length === 0) return
+  const prevLen = albumLocalFiles.value.length
   const merged = [...albumLocalFiles.value, ...picked].slice(0, 10)
   const totalMb = merged.reduce((s, f) => s + f.size, 0) / (1024 * 1024)
   if (totalMb > 25) {
@@ -3871,7 +4554,7 @@ function onAlbumLocalFilesChange(ev: Event) {
     return
   }
   albumLocalFiles.value = merged
-  if (albumLocalFiles.value.length + picked.length > 10 && merged.length === 10) {
+  if (prevLen + picked.length > 10) {
     toast('Telegram 单组相册最多支持 10 张图片，已自动截断至前 10 张', 'info')
   }
 }
@@ -3883,17 +4566,19 @@ const maxAnalyticsDailyGrowth = computed(() => {
 
 async function loadBotAnalytics(botId?: string) {
   const id = botId || selectedBotId.value
-  if (!id || loadingBotAnalytics.value) return
+  if (!id) return
+  const seq = ++botAnalyticsSeq
   loadingBotAnalytics.value = true
   try {
     const res = await api.getBotAnalytics(id)
-    if (selectedBotId.value === id) {
-      botAnalytics.value = res.analytics
-    }
+    if (seq !== botAnalyticsSeq || selectedBotId.value !== id) return
+    botAnalytics.value = res.analytics
   } catch (e: any) {
-    toast(e?.message || '拉取 Bot 运营数据分析失败', 'error')
+    if (seq === botAnalyticsSeq && selectedBotId.value === id) {
+      toast(e?.message || '拉取 Bot 运营数据分析失败', 'error')
+    }
   } finally {
-    loadingBotAnalytics.value = false
+    if (seq === botAnalyticsSeq) loadingBotAnalytics.value = false
   }
 }
 
@@ -3913,34 +4598,39 @@ async function submitSendMediaGroup() {
   if (albumDeliverMode.value === 'single' && !sendChatTarget.value.trim()) {
     return toast('请输入目标 Chat ID 或公开 @频道名', 'error')
   }
-  if (albumDeliverMode.value === 'broadcast') {
-    const cnt = matchedBroadcastTargetCount.value
-    if (cnt === 0) return toast('当前范围/渠道/标签筛选下暂无活跃目标', 'error')
-    const ok = await askConfirm({
-      title: `通过 @${bot.username || bot.name} 广播 ${count} 图原生相册`,
-      message: `即将向 ${cnt} 个活跃目标批量推送 ${count} 张${isLocal ? '本地直传' : '图'}组成的原生 Telegram 相册（首条完成后自动复用 file_id 加速）。确定执行？`,
-      confirmText: `立即广播相册 (${cnt})`,
-    })
-    if (!ok) return
+  const deliverMode = albumDeliverMode.value
+  const delayMs = clampBotInt(broadcastDelayMs.value, 120, 50, 5000)
+  const autoDelMins = clampBotInt(sendAutoDeleteMins.value, 0, 0, 1440)
+  if (deliverMode === 'broadcast' && matchedBroadcastTargetCount.value === 0) {
+    return toast('当前范围/渠道/标签筛选下暂无活跃目标', 'error')
   }
   busyAction.value = 'album_send'
-  broadcastResult.value = null
   try {
+    if (deliverMode === 'broadcast') {
+      const cnt = matchedBroadcastTargetCount.value
+      const ok = await askConfirm({
+        title: `通过 @${bot.username || bot.name} 广播 ${count} 图原生相册`,
+        message: `即将向 ${cnt} 个活跃目标批量推送 ${count} 张${isLocal ? '本地直传' : '图'}组成的原生 Telegram 相册（首条完成后自动复用 file_id 加速）。确定执行？`,
+        confirmText: `立即广播相册 (${cnt})`,
+      })
+      if (!ok) return
+    }
+    broadcastResult.value = null
     const res = isLocal
       ? await api.sendBotMediaGroupUpload(bot.id, albumLocalFiles.value, {
-          mode: albumDeliverMode.value,
-          chat_id: albumDeliverMode.value === 'single' ? sendChatTarget.value.trim() : undefined,
-          scope: albumDeliverMode.value === 'broadcast' ? broadcastScope.value : undefined,
+          mode: deliverMode,
+          chat_id: deliverMode === 'single' ? sendChatTarget.value.trim() : undefined,
+          scope: deliverMode === 'broadcast' ? broadcastScope.value : undefined,
           campaign_filter:
-            albumDeliverMode.value === 'broadcast'
+            deliverMode === 'broadcast'
               ? broadcastCampaignFilter.value.trim() || undefined
               : undefined,
           tag_filter:
-            albumDeliverMode.value === 'broadcast'
+            deliverMode === 'broadcast'
               ? broadcastTagFilter.value.trim() || undefined
               : undefined,
           chat_ids:
-            albumDeliverMode.value === 'broadcast' && broadcastSelectedChatIds.value.length > 0
+            deliverMode === 'broadcast' && broadcastSelectedChatIds.value.length > 0
               ? broadcastSelectedChatIds.value
               : undefined,
           caption: sendText.value,
@@ -3948,23 +4638,23 @@ async function submitSendMediaGroup() {
           disable_notification: sendSilent.value,
           protect_content: sendProtectContent.value,
           has_spoiler: sendHasSpoiler.value,
-          auto_delete_after_mins: sendAutoDeleteMins.value || undefined,
-          delay_ms: Number(broadcastDelayMs.value) || 120,
+          auto_delete_after_mins: autoDelMins || undefined,
+          delay_ms: delayMs,
         })
       : await api.sendBotMediaGroup(bot.id, {
-          mode: albumDeliverMode.value,
-          chat_id: albumDeliverMode.value === 'single' ? sendChatTarget.value.trim() : undefined,
-          scope: albumDeliverMode.value === 'broadcast' ? broadcastScope.value : undefined,
+          mode: deliverMode,
+          chat_id: deliverMode === 'single' ? sendChatTarget.value.trim() : undefined,
+          scope: deliverMode === 'broadcast' ? broadcastScope.value : undefined,
           campaign_filter:
-            albumDeliverMode.value === 'broadcast'
+            deliverMode === 'broadcast'
               ? broadcastCampaignFilter.value.trim() || undefined
               : undefined,
           tag_filter:
-            albumDeliverMode.value === 'broadcast'
+            deliverMode === 'broadcast'
               ? broadcastTagFilter.value.trim() || undefined
               : undefined,
           chat_ids:
-            albumDeliverMode.value === 'broadcast' && broadcastSelectedChatIds.value.length > 0
+            deliverMode === 'broadcast' && broadcastSelectedChatIds.value.length > 0
               ? broadcastSelectedChatIds.value
               : undefined,
           photo_urls: parsedAlbumPhotoUrls.value,
@@ -3973,8 +4663,8 @@ async function submitSendMediaGroup() {
           disable_notification: sendSilent.value,
           protect_content: sendProtectContent.value,
           has_spoiler: sendHasSpoiler.value,
-          auto_delete_after_mins: sendAutoDeleteMins.value || undefined,
-          delay_ms: Number(broadcastDelayMs.value) || 120,
+          auto_delete_after_mins: autoDelMins || undefined,
+          delay_ms: delayMs,
         })
     if (res.mode === 'broadcast') {
       broadcastResult.value = {
@@ -3982,6 +4672,8 @@ async function submitSendMediaGroup() {
         sent: res.sent || 0,
         failed: res.failed || 0,
         blocked_newly: res.blocked_newly || 0,
+        failed_chat_ids: res.failed_chat_ids || [],
+        kind: 'album',
         errors: res.errors || [],
       }
       toast(
@@ -3994,7 +4686,7 @@ async function submitSendMediaGroup() {
         'success',
       )
     }
-    await Promise.all([loadBots(true), loadBotEvents(bot.id, true)])
+    await Promise.all([loadBots(true, false), loadBotEvents(bot.id, true)])
   } catch (e: any) {
     toast(e?.message || '推送多图相册失败', 'error')
   } finally {
@@ -4010,39 +4702,44 @@ async function submitRelayBotPost() {
   if (relayDeliverMode.value === 'single' && !sendChatTarget.value.trim()) {
     return toast('请输入目标 Chat ID 或公开 @频道名', 'error')
   }
-  if (relayDeliverMode.value === 'broadcast') {
-    const cnt = matchedBroadcastTargetCount.value
-    if (cnt === 0) return toast('当前范围/渠道/标签筛选下暂无活跃目标', 'error')
-    const ok = await askConfirm({
-      title: `通过 @${bot.username || bot.name} 广播转推贴文`,
-      message: `即将把贴文「${link}」以「${relayDropAuthor.value ? '无痕复制 copyMessage' : '保留频道来源 forwardMessage'}」方式批量推送给 ${cnt} 个活跃目标。确定执行？`,
-      confirmText: `立即转推广播 (${cnt})`,
-    })
-    if (!ok) return
+  const deliverMode = relayDeliverMode.value
+  const delayMs = clampBotInt(broadcastDelayMs.value, 80, 50, 5000)
+  const autoDelMins = clampBotInt(sendAutoDeleteMins.value, 0, 0, 1440)
+  if (deliverMode === 'broadcast' && matchedBroadcastTargetCount.value === 0) {
+    return toast('当前范围/渠道/标签筛选下暂无活跃目标', 'error')
   }
   busyAction.value = 'relay_send'
-  broadcastResult.value = null
   try {
+    if (deliverMode === 'broadcast') {
+      const cnt = matchedBroadcastTargetCount.value
+      const ok = await askConfirm({
+        title: `通过 @${bot.username || bot.name} 广播转推贴文`,
+        message: `即将把贴文「${link}」以「${relayDropAuthor.value ? '无痕复制 copyMessage' : '保留频道来源 forwardMessage'}」方式批量推送给 ${cnt} 个活跃目标。确定执行？`,
+        confirmText: `立即转推广播 (${cnt})`,
+      })
+      if (!ok) return
+    }
+    broadcastResult.value = null
     const res = await api.relayBotMessage(bot.id, {
-      mode: relayDeliverMode.value,
-      chat_id: relayDeliverMode.value === 'single' ? sendChatTarget.value.trim() : undefined,
+      mode: deliverMode,
+      chat_id: deliverMode === 'single' ? sendChatTarget.value.trim() : undefined,
       post_link: link,
       drop_author: relayDropAuthor.value,
       inline_buttons: relayDropAuthor.value ? sendButtons.value : undefined,
-      scope: relayDeliverMode.value === 'broadcast' ? broadcastScope.value : undefined,
+      scope: deliverMode === 'broadcast' ? broadcastScope.value : undefined,
       campaign_filter:
-        relayDeliverMode.value === 'broadcast' ? broadcastCampaignFilter.value.trim() || undefined : undefined,
+        deliverMode === 'broadcast' ? broadcastCampaignFilter.value.trim() || undefined : undefined,
       tag_filter:
-        relayDeliverMode.value === 'broadcast' ? broadcastTagFilter.value.trim() || undefined : undefined,
+        deliverMode === 'broadcast' ? broadcastTagFilter.value.trim() || undefined : undefined,
       chat_ids:
-        relayDeliverMode.value === 'broadcast' && broadcastSelectedChatIds.value.length > 0
+        deliverMode === 'broadcast' && broadcastSelectedChatIds.value.length > 0
           ? broadcastSelectedChatIds.value
           : undefined,
       disable_notification: sendSilent.value,
       protect_content: sendProtectContent.value,
       pin_after_send: sendPinAfter.value,
-      auto_delete_after_mins: sendAutoDeleteMins.value || undefined,
-      delay_ms: Number(broadcastDelayMs.value) || 80,
+      auto_delete_after_mins: autoDelMins || undefined,
+      delay_ms: delayMs,
     })
     if (res.mode === 'broadcast') {
       broadcastResult.value = {
@@ -4050,6 +4747,8 @@ async function submitRelayBotPost() {
         sent: res.sent || 0,
         failed: res.failed || 0,
         blocked_newly: res.blocked_newly || 0,
+        failed_chat_ids: res.failed_chat_ids || [],
+        kind: 'relay',
         errors: res.errors || [],
       }
       toast(
@@ -4062,11 +4761,31 @@ async function submitRelayBotPost() {
         'success',
       )
     }
-    await Promise.all([loadBots(true), loadBotEvents(bot.id, true)])
+    await Promise.all([loadBots(true, false), loadBotEvents(bot.id, true)])
   } catch (e: any) {
     toast(e?.message || '转推贴文失败（请确认 Bot 已加入来源频道/群组且具备访问权限）', 'error')
   } finally {
     busyAction.value = ''
+  }
+}
+
+async function retryFailedBroadcastTargets() {
+  const r = broadcastResult.value
+  const ids = r?.failed_chat_ids || []
+  if (!ids.length || busyAction.value) return
+  broadcastSelectedChatIds.value = [...ids]
+  if (r?.kind === 'poll') {
+    pollDeliverMode.value = 'broadcast'
+    await submitSendPoll()
+  } else if (r?.kind === 'album') {
+    albumDeliverMode.value = 'broadcast'
+    await submitSendMediaGroup()
+  } else if (r?.kind === 'relay') {
+    relayDeliverMode.value = 'broadcast'
+    await submitRelayBotPost()
+  } else {
+    sendMode.value = 'broadcast'
+    await submitSendOrBroadcast()
   }
 }
 
@@ -4102,7 +4821,7 @@ async function submitStarsInvoice() {
       toast(res.message || '已生成 Telegram Stars 收款直链', 'success')
     } else {
       toast(res.message || `已发送 Stars 付款卡片 (#${res.message_id || 0})`, 'success')
-      await Promise.all([loadBots(true), loadBotEvents(bot.id, true)])
+      await Promise.all([loadBots(true, false), loadBotEvents(bot.id, true)])
     }
   } catch (e: any) {
     toast(e?.message || '操作 Telegram Stars 账单失败', 'error')
@@ -4113,15 +4832,20 @@ async function submitStarsInvoice() {
 
 async function loadStarsLedger() {
   const bot = selectedBot.value
-  if (!bot || loadingStarsLedger.value) return
+  if (!bot) return
+  const reqBotId = bot.id
+  const seq = ++starsLedgerSeq
   loadingStarsLedger.value = true
   try {
-    const res = await api.listBotStarTransactions(bot.id, 0, 50)
+    const res = await api.listBotStarTransactions(reqBotId, 0, 50)
+    if (seq !== starsLedgerSeq || selectedBotId.value !== reqBotId) return
     starsLedger.value = res.ledger
   } catch (e: any) {
-    toast(e?.message || '拉取 Telegram Stars 账单流水失败', 'error')
+    if (seq === starsLedgerSeq && selectedBotId.value === reqBotId) {
+      toast(e?.message || '拉取 Telegram Stars 账单流水失败', 'error')
+    }
   } finally {
-    loadingStarsLedger.value = false
+    if (seq === starsLedgerSeq) loadingStarsLedger.value = false
   }
 }
 
@@ -4134,15 +4858,15 @@ async function handleRefundStarTransaction(tx: {
   const bot = selectedBot.value
   const uid = tx.user_id || 0
   if (!bot || uid <= 0 || !tx.id || refundingStarTxId.value) return
-  const ok = await askConfirm({
-    title: `确认原路退还 ${tx.amount} Telegram Stars`,
-    message: `确定由 @${bot.username || bot.name} 向买家「${tx.peer_label}」(UID: ${uid}) 退还订单 #${tx.id.slice(0, 18)}… 的全部 ${tx.amount} Stars？此操作不可撤销！`,
-    confirmText: `确认退款 ${tx.amount} ⭐`,
-    danger: true,
-  })
-  if (!ok) return
   refundingStarTxId.value = tx.id
   try {
+    const ok = await askConfirm({
+      title: `确认原路退还 ${tx.amount} Telegram Stars`,
+      message: `确定由 @${bot.username || bot.name} 向买家「${tx.peer_label}」(UID: ${uid}) 退还订单 #${tx.id.slice(0, 18)}… 的全部 ${tx.amount} Stars？此操作不可撤销！`,
+      confirmText: `确认退款 ${tx.amount} ⭐`,
+      danger: true,
+    })
+    if (!ok) return
     const res = await api.refundBotStarPayment(bot.id, {
       user_id: uid,
       telegram_payment_charge_id: tx.id,
@@ -4223,21 +4947,28 @@ function openSubMetaEditor(sub: BotSubscriberRecord) {
 async function saveSubMeta(sub: BotSubscriberRecord) {
   const bot = selectedBot.value
   if (!bot || savingSubMeta.value) return
+  const tags = parseTagsCsv(editSubTagsText.value)
+  if (editSubTagsText.value.trim() && tags.length === 0) {
+    return toast('标签不能仅包含 # 或分隔符号；如需清空全部标签请直接留空', 'error')
+  }
+  const reqBotId = bot.id
   savingSubMeta.value = true
   try {
-    const tags = parseTagsCsv(editSubTagsText.value)
-    const res = await api.updateBotSubscriberMeta(bot.id, sub.chat_id, {
+    const res = await api.updateBotSubscriberMeta(reqBotId, sub.chat_id, {
       tags,
       note: editSubNoteText.value.trim(),
     })
-    const idx = subscribers.value.findIndex((x) => x.chat_id === sub.chat_id)
-    if (idx >= 0) subscribers.value[idx] = res.subscriber
-    editingSubChatId.value = null
+    if (isUnmounted) return
+    if (selectedBotId.value === reqBotId) {
+      const idx = subscribers.value.findIndex((x) => x.chat_id === sub.chat_id)
+      if (idx >= 0) subscribers.value[idx] = res.subscriber
+      editingSubChatId.value = null
+    }
     toast(`已更新 ${sub.title} 的分群标签与备注`, 'success')
   } catch (e: any) {
-    toast(e?.message || '更新订阅者标签失败', 'error')
+    if (!isUnmounted) toast(e?.message || '更新订阅者标签失败', 'error')
   } finally {
-    savingSubMeta.value = false
+    if (!isUnmounted) savingSubMeta.value = false
   }
 }
 
@@ -4308,7 +5039,7 @@ async function submitImportSubscribers() {
       errors: res.errors || [],
     }
     toast(res.message, 'success')
-    await Promise.all([loadSubscribers(bot.id), loadBots(true)])
+    await Promise.all([loadSubscribers(bot.id), loadBots(true, false)])
   } catch (e: any) {
     toast(e?.message || '批量导入订阅者失败', 'error')
   } finally {
@@ -4432,7 +5163,7 @@ function exportBotsMatrixCsv() {
   document.body.appendChild(a)
   a.click()
   document.body.removeChild(a)
-  URL.revokeObjectURL(url)
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
   toast(`已安全导出 ${rows.length} 个 Bot 资产台账 CSV（不含任何明文 Token/密钥）`, 'success')
 }
 
@@ -4882,14 +5613,17 @@ async function copyText(val: string, label = '内容') {
                 <span
                   class="h-2 w-2 shrink-0 rounded-full"
                   :class="
-                    b.last_error || b.status !== '正常'
+                    b.status === 'Token异常'
                       ? 'bg-rose-500'
-                      : b.polling_running
-                        ? 'animate-pulse bg-emerald-500'
-                        : b.webhook_url
-                          ? 'bg-sky-500'
-                          : 'bg-zinc-400'
+                      : b.status === '连接异常' || b.last_error
+                        ? 'bg-amber-500'
+                        : b.polling_running
+                          ? 'animate-pulse bg-emerald-500'
+                          : b.webhook_url
+                            ? 'bg-sky-500'
+                            : 'bg-zinc-400'
                   "
+                  :title="b.last_error ? `${b.status}：${b.last_error}` : b.status"
                 ></span>
                 <span class="truncate text-[13px] font-semibold text-[var(--ink)]">
                   {{ b.name || '未命名 Bot' }}
@@ -4912,7 +5646,7 @@ async function copyText(val: string, label = '内容') {
             <div class="mt-1 flex items-center justify-between gap-2 pl-4 text-[11px] text-[var(--muted)]">
               <span v-if="b.username" class="mono truncate text-[var(--accent)]">@{{ b.username }}</span>
               <span v-else class="mono truncate">ID {{ b.bot_user_id }}</span>
-              <span class="shrink-0 tabular-nums">{{ b.subscriber_count }} 目标 · {{ b.auto_replies.length }} 规则</span>
+              <span class="shrink-0 tabular-nums">{{ b.subscriber_count }} 目标 · {{ b.auto_replies?.length ?? 0 }} 规则</span>
             </div>
 
             <div
@@ -4996,6 +5730,14 @@ async function copyText(val: string, label = '内容') {
                           : '待机未启动'
                     }}
                   </span>
+                  <span
+                    v-if="selectedBot.status && selectedBot.status !== '正常'"
+                    class="badge !py-0.5 !text-[10.5px]"
+                    :class="botStatusBadgeClass(selectedBot.status)"
+                    :title="selectedBot.last_error || selectedBot.status"
+                  >
+                    {{ selectedBot.status }}
+                  </span>
                 </div>
                 <div class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--muted)]">
                   <span class="mono">ID {{ selectedBot.bot_user_id }}</span>
@@ -5073,7 +5815,11 @@ async function copyText(val: string, label = '内容') {
                   ? 'border-[var(--accent)] text-[var(--accent)]'
                   : 'border-transparent text-[var(--muted)] hover:text-[var(--ink)]'
               "
-              @click="activeSubTab = 'config'; if (configSection === 'menu') loadBotMenuButton()"
+              @click="
+                activeSubTab = 'config';
+                if (configSection === 'menu') loadBotMenuButton();
+                else if (configSection === 'rights') loadBotDefaultAdminRights(defaultRightsForChannels)
+              "
             >
               <Terminal class="h-3.5 w-3.5" />
               <span>接入与菜单</span>
@@ -5091,7 +5837,7 @@ async function copyText(val: string, label = '内容') {
               <MessageSquare class="h-3.5 w-3.5" />
               <span>自动化引擎</span>
               <span class="rounded-full bg-[var(--surface-alt)] px-1.5 py-0 text-[10.5px] tabular-nums text-[var(--muted)]">
-                {{ selectedBot.auto_replies.length }}
+                {{ selectedBot.auto_replies?.length ?? 0 }}
               </span>
             </button>
             <button
@@ -5275,7 +6021,7 @@ async function copyText(val: string, label = '内容') {
                     通过私聊深链进来的用户将自动记录首触渠道（<code class="mono">start_param</code>）并在「受众与群管」统计留存
                   </div>
                 </div>
-                <div class="flex items-center gap-1.5">
+                <div class="flex flex-wrap items-center gap-1.5">
                   <span class="text-[11px] text-[var(--muted)]">渠道参数：</span>
                   <input
                     v-model="deepLinkCampaign"
@@ -5283,6 +6029,15 @@ async function copyText(val: string, label = '内容') {
                     class="input mono !w-36 !bg-[var(--surface)] !py-1 text-xs"
                     placeholder="kol_alice"
                   />
+                  <button
+                    type="button"
+                    class="btn btn-xs !border-[var(--accent-ring)] !text-[var(--accent)]"
+                    title="一键创建该渠道专属的 /start <渠道参数> 差异化欢迎规则（支持自动打标与动态优惠码）"
+                    @click="createDeepLinkWelcomeRule"
+                  >
+                    <Plus class="h-3 w-3" />
+                    创建渠道欢迎规则
+                  </button>
                 </div>
               </div>
               <div class="grid gap-2 md:grid-cols-3">
@@ -5857,7 +6612,7 @@ async function copyText(val: string, label = '内容') {
                     }}
                   </div>
                   <div class="text-[11px] text-[var(--muted)]">
-                    切换下方模块不会丢失未保存修改，编辑完成后点右侧「保存全部配置」一次提交；模板变量：<code class="mono">{first_name}</code> <code class="mono">{username}</code> <code class="mono">{bot_name}</code>
+                    切换下方模块不会丢失未保存修改，编辑完成后点右侧「保存全部配置」一次提交；模板变量：<code class="mono">{first_name}</code> <code class="mono">{username}</code> <code class="mono">{bot_name}</code> <code class="mono">{date}</code> <code class="mono">{time}</code>
                   </div>
                 </div>
               </div>
@@ -5987,7 +6742,7 @@ async function copyText(val: string, label = '内容') {
                   <span>
                     <span class="font-semibold text-[var(--ink)]">启用 AI 大模型 + 企业知识库私聊兜底回复</span>
                     <span class="block text-[11px] text-[var(--muted)]">
-                      当私聊消息未命中下方任何静态规则时，自动调用系统设置中的 AI 引擎并检索企业 FAQ 知识库回答客户
+                      当私聊消息未命中下方任何静态规则时，自动带最近 6 轮多轮对话记忆调用 AI 引擎并检索企业 FAQ 知识库回答客户
                     </span>
                   </span>
                 </span>
@@ -6013,7 +6768,7 @@ async function copyText(val: string, label = '内容') {
                   <div>
                     <div class="font-semibold text-[var(--ink)]">客户私聊实时抄送 / 客服通知群转接（Admin Handoff）</div>
                     <div class="text-[11px] text-[var(--muted)]">
-                      双向工单模式：客户来信实时推送到你的 Telegram 客服群/个人号；客服在群内直接<strong>引用回复 (Reply)</strong> Bot 的通知卡片（支持文字/图片/PDF/语音），Bot 自动匿名代回原客户并贴 👍 确认送达！
+                      双向工单模式：客户来信（含无文字的付款截图/PDF/语音/名片原件）实时转发到你的 Telegram 客服群/个人号；客服直接<strong>引用回复 (Reply)</strong> 通知卡片或转发原件（支持文字/图片/PDF/语音），Bot 自动匿名代回原客户并贴 👍 确认送达！
                     </div>
                   </div>
                 </div>
@@ -6030,7 +6785,7 @@ async function copyText(val: string, label = '内容') {
                   <input
                     v-model="adminForwardChatId"
                     class="input mono !py-1 text-xs"
-                    placeholder="-1001987654321 或 管理员数字ID"
+                    placeholder="-1001987654321、-1001987654321#话题ID 或 管理员数字ID"
                   />
                 </div>
                 <div class="sm:col-span-3">
@@ -6042,6 +6797,58 @@ async function copyText(val: string, label = '内容') {
                     @update:model-value="(v) => { if (v) adminForwardChatId = String(v) }"
                   />
                 </div>
+              </div>
+            </div>
+
+            <!-- 工作时段与非工作时间自动值守回复 -->
+            <div v-if="autoReplySection === 'ai_handoff'" class="space-y-2.5 rounded-[10px] border border-[var(--line-subtle)] p-4">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div class="font-semibold text-[var(--ink)]">人工值班时段 & 非工作时间自动值守回复</div>
+                  <div class="text-[11px] text-[var(--muted)]">
+                    超出工作时段（支持跨午夜，留空表示 7×24 值班）时，未命中静态规则的私聊优先发送离岗提示并按单用户冷却防刷屏；<code class="mono">/start</code> 与自助按钮菜单全天候不受影响。
+                  </div>
+                </div>
+                <button
+                  v-if="dutyActiveStart || dutyActiveEnd || offHoursReplyText"
+                  type="button"
+                  class="btn btn-ghost btn-xs text-rose-500"
+                  @click="dutyActiveStart = ''; dutyActiveEnd = ''; offHoursReplyText = ''"
+                >
+                  重置为 7×24
+                </button>
+              </div>
+              <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-12">
+                <div class="sm:col-span-4">
+                  <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">工作开始时间 (HH:MM)</label>
+                  <input v-model="dutyActiveStart" type="time" class="input mono !py-1 text-xs" />
+                </div>
+                <div class="sm:col-span-4">
+                  <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">工作结束时间 (HH:MM)</label>
+                  <input v-model="dutyActiveEnd" type="time" class="input mono !py-1 text-xs" />
+                </div>
+                <div class="sm:col-span-4">
+                  <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">同用户冷却（分钟，0–1440）</label>
+                  <input
+                    v-model.number="offHoursCooldownMins"
+                    type="number"
+                    min="0"
+                    max="1440"
+                    class="input tabular-nums !py-1 text-xs"
+                    placeholder="30"
+                  />
+                </div>
+              </div>
+              <div>
+                <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">
+                  非工作时段自动值守文案（HTML，支持 <code class="mono">{first_name}</code> / <code class="mono">{bot_name}</code> 与 <code class="mono">{您好|嗨}</code> Spintax）
+                </label>
+                <textarea
+                  v-model="offHoursReplyText"
+                  rows="2"
+                  class="textarea text-xs"
+                  placeholder="🌙 {您好|嗨} {first_name}，当前为非人工值班时段（工作时间 09:00–22:00），您的留言已登记，上班后优先回复您！"
+                ></textarea>
               </div>
             </div>
 
@@ -6177,9 +6984,22 @@ async function copyText(val: string, label = '内容') {
                   </div>
                   <div v-for="(row, rIdx) in joinRequestWelcomeButtons" :key="rIdx" class="space-y-1 rounded border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-1.5">
                     <div v-for="(btn, bIdx) in row" :key="bIdx" class="grid grid-cols-12 gap-1">
-                      <input v-model="btn.text" class="input col-span-4 !py-0.5 text-[11px]" placeholder="按钮文字" />
-                      <input v-model="btn.url" class="input mono col-span-4 !py-0.5 text-[11px]" placeholder="https://..." />
-                      <input v-model="btn.callback_data" class="input mono col-span-3 !py-0.5 text-[11px]" placeholder="回调ID" />
+                      <input v-model="btn.text" class="input col-span-3 !py-0.5 text-[11px]" placeholder="按钮文字" />
+                      <select
+                        :value="botBtnKind(btn)"
+                        class="input col-span-3 !py-0.5 text-[11px]"
+                        @change="setBotBtnKind(btn, ($event.target as HTMLSelectElement).value as any)"
+                      >
+                        <option v-for="opt in BOT_INLINE_BTN_KIND_OPTIONS" :key="opt.value" :value="opt.value">
+                          {{ opt.label }}
+                        </option>
+                      </select>
+                      <input
+                        :value="botBtnValue(btn)"
+                        class="input mono col-span-5 !py-0.5 text-[11px]"
+                        :placeholder="botBtnPlaceholder(btn)"
+                        @input="setBotBtnValue(btn, ($event.target as HTMLInputElement).value)"
+                      />
                       <button type="button" class="btn btn-ghost btn-xs col-span-1 text-rose-500" @click="row.splice(bIdx, 1)">
                         <X class="h-3 w-3" />
                       </button>
@@ -6270,9 +7090,22 @@ async function copyText(val: string, label = '内容') {
                   </div>
                   <div v-for="(row, rIdx) in groupWelcomeButtons" :key="rIdx" class="space-y-1 rounded border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-1.5">
                     <div v-for="(btn, bIdx) in row" :key="bIdx" class="grid grid-cols-12 gap-1">
-                      <input v-model="btn.text" class="input col-span-4 !py-0.5 text-[11px]" placeholder="按钮文字" />
-                      <input v-model="btn.url" class="input mono col-span-4 !py-0.5 text-[11px]" placeholder="https://..." />
-                      <input v-model="btn.callback_data" class="input mono col-span-3 !py-0.5 text-[11px]" placeholder="回调ID" />
+                      <input v-model="btn.text" class="input col-span-3 !py-0.5 text-[11px]" placeholder="按钮文字" />
+                      <select
+                        :value="botBtnKind(btn)"
+                        class="input col-span-3 !py-0.5 text-[11px]"
+                        @change="setBotBtnKind(btn, ($event.target as HTMLSelectElement).value as any)"
+                      >
+                        <option v-for="opt in BOT_INLINE_BTN_KIND_OPTIONS" :key="opt.value" :value="opt.value">
+                          {{ opt.label }}
+                        </option>
+                      </select>
+                      <input
+                        :value="botBtnValue(btn)"
+                        class="input mono col-span-5 !py-0.5 text-[11px]"
+                        :placeholder="botBtnPlaceholder(btn)"
+                        @input="setBotBtnValue(btn, ($event.target as HTMLInputElement).value)"
+                      />
                       <button type="button" class="btn btn-ghost btn-xs col-span-1 text-rose-500" @click="row.splice(bIdx, 1)">
                         <X class="h-3 w-3" />
                       </button>
@@ -6393,9 +7226,22 @@ async function copyText(val: string, label = '内容') {
                       class="space-y-1 rounded border border-[var(--line-subtle)] bg-[var(--surface)] p-1.5"
                     >
                       <div v-for="(btn, bIdx) in row" :key="bIdx" class="grid grid-cols-12 gap-1">
-                        <input v-model="btn.text" class="input col-span-4 !py-0.5 text-[11px]" placeholder="按钮文字" />
-                        <input v-model="btn.url" class="input mono col-span-4 !py-0.5 text-[11px]" placeholder="https://..." />
-                        <input v-model="btn.callback_data" class="input mono col-span-3 !py-0.5 text-[11px]" placeholder="回调ID" />
+                        <input v-model="btn.text" class="input col-span-3 !py-0.5 text-[11px]" placeholder="按钮文字" />
+                        <select
+                          :value="botBtnKind(btn)"
+                          class="input col-span-3 !py-0.5 text-[11px]"
+                          @change="setBotBtnKind(btn, ($event.target as HTMLSelectElement).value as any)"
+                        >
+                          <option v-for="opt in BOT_INLINE_BTN_KIND_OPTIONS" :key="opt.value" :value="opt.value">
+                            {{ opt.label }}
+                          </option>
+                        </select>
+                        <input
+                          :value="botBtnValue(btn)"
+                          class="input mono col-span-5 !py-0.5 text-[11px]"
+                          :placeholder="botBtnPlaceholder(btn)"
+                          @input="setBotBtnValue(btn, ($event.target as HTMLInputElement).value)"
+                        />
                         <button type="button" class="btn btn-ghost btn-xs col-span-1 text-rose-500" @click="row.splice(bIdx, 1)">
                           <X class="h-3 w-3" />
                         </button>
@@ -6488,11 +7334,11 @@ async function copyText(val: string, label = '内容') {
               </div>
               <div class="space-y-1.5">
                 <div class="flex items-center justify-between">
-                  <span class="text-[11px] font-medium text-[var(--ink-secondary)]">自动发货附带按钮（可选，如 VIP 邀请链接 / 下载地址）</span>
+                  <span class="text-[11px] font-medium text-[var(--ink-secondary)]">自动发货附带按钮（支持 VIP 链接、Mini App 或一键复制 <code class="mono">{charge_id}</code> / <code class="mono">{payload}</code> 卡密）</span>
                   <button
                     type="button"
                     class="btn btn-xs"
-                    @click="starsFulfillmentButtons.push([{ text: '进入 VIP 频道', url: 'https://t.me/+...', callback_data: '' }])"
+                    @click="starsFulfillmentButtons.push([{ text: '进入 VIP 频道', url: 'https://t.me/+...', callback_data: '', web_app_url: '', copy_text: '' }])"
                   >
                     + 添加发货按钮行
                   </button>
@@ -6503,8 +7349,22 @@ async function copyText(val: string, label = '内容') {
                   class="space-y-1.5 rounded border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-2"
                 >
                   <div v-for="(btn, bIdx) in row" :key="bIdx" class="grid grid-cols-1 gap-1.5 sm:grid-cols-12">
-                    <input v-model="btn.text" class="input !py-1 text-xs sm:col-span-4" placeholder="按钮文字" />
-                    <input v-model="btn.url" class="input mono !py-1 text-xs sm:col-span-7" placeholder="跳转链接 https://..." />
+                    <input v-model="btn.text" class="input !py-1 text-xs sm:col-span-3" placeholder="按钮文字（如 复制订单号）" />
+                    <select
+                      :value="botBtnKind(btn)"
+                      class="input !py-1 text-xs sm:col-span-3"
+                      @change="setBotBtnKind(btn, ($event.target as HTMLSelectElement).value as any)"
+                    >
+                      <option v-for="opt in BOT_INLINE_BTN_KIND_OPTIONS" :key="opt.value" :value="opt.value">
+                        {{ opt.label }}
+                      </option>
+                    </select>
+                    <input
+                      :value="botBtnValue(btn)"
+                      class="input mono !py-1 text-xs sm:col-span-5"
+                      :placeholder="botBtnKind(btn) === 'copy_text' ? '支持 {charge_id} / {payload} / 固定卡密' : botBtnPlaceholder(btn)"
+                      @input="setBotBtnValue(btn, ($event.target as HTMLInputElement).value)"
+                    />
                     <button
                       type="button"
                       class="btn btn-ghost btn-xs text-rose-500 sm:col-span-1"
@@ -6537,9 +7397,12 @@ async function copyText(val: string, label = '内容') {
               <div class="grid gap-3 md:grid-cols-2">
                 <div class="space-y-2">
                   <div class="flex flex-wrap items-center gap-4">
-                    <label class="inline-flex cursor-pointer items-center gap-1.5 text-[11.5px] text-[var(--ink-secondary)]">
+                    <label
+                      class="inline-flex cursor-pointer items-center gap-1.5 text-[11.5px] text-[var(--ink-secondary)]"
+                      title="同步审计正文链接、隐藏超链接、引用链接、Inline Bot 按钮外链、发帖后二次编辑夹带广告（edited_message）及外部马甲频道（Send as Channel）广告帖；自动豁免群管与本群关联官频"
+                    >
                       <input v-model="groupAntispamBlockLinks" type="checkbox" class="rounded" />
-                      <span>拦截外链网址 (<code class="mono">http/t.me/www</code>) 与 <code class="mono">@引流</code></span>
+                      <span>拦截外链网址 (<code class="mono">http/t.me/按钮外链</code>) 与 <code class="mono">@引流</code></span>
                     </label>
                     <label class="inline-flex cursor-pointer items-center gap-1.5 text-[11.5px] text-[var(--ink-secondary)]">
                       <input v-model="groupAntispamBlockForwards" type="checkbox" class="rounded" />
@@ -6620,6 +7483,78 @@ async function copyText(val: string, label = '内容') {
                     <p class="mt-0.5 text-[10.5px] text-[var(--muted)]">
                       严格按域/路径边界匹配并校验隐藏超链接目标（<code class="mono">text_link</code>），防仿冒域名与混发广告链接绕过。
                     </p>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 频道新帖自动化（channel_post）：自动挂载 CTA 内联按钮与互动表情反应 -->
+            <div v-if="autoReplySection === 'group_guard'" class="space-y-3 rounded-[10px] border border-[var(--line-subtle)] p-4">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div class="font-semibold text-[var(--ink)]">频道新帖自动化（channel_post）</div>
+                  <p class="text-[11px] text-[var(--muted)]">
+                    将 Bot 设为频道管理员（授予编辑消息权限）后，每发布新帖自动登记该频道、为无自定义按钮的贴文挂载下方官方 CTA 按钮，并自动贴上首赞互动表情。
+                  </p>
+                </div>
+                <label class="inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium text-[var(--ink)]">
+                  <input v-model="channelAutoButtonsEnabled" type="checkbox" class="h-4 w-4 rounded" />
+                  <span>开启自动挂载 CTA 按钮</span>
+                </label>
+              </div>
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="text-[11px] font-medium text-[var(--ink-secondary)]">新帖自动贴表情反应：</span>
+                <button
+                  v-for="em in CHANNEL_REACT_EMOJIS"
+                  :key="em || 'none'"
+                  type="button"
+                  class="btn btn-xs"
+                  :class="channelAutoReactEmoji === em ? '!bg-[var(--accent)] !text-[var(--accent-ink)]' : ''"
+                  @click="channelAutoReactEmoji = em"
+                >
+                  {{ em || '关闭' }}
+                </button>
+              </div>
+              <div v-if="channelAutoButtonsEnabled" class="space-y-1.5">
+                <div class="flex items-center justify-between">
+                  <span class="text-[11px] font-medium text-[var(--ink-secondary)]">频道新帖自动附带内联按钮（仅对无自定义按钮的新帖生效，不覆盖广播专用按钮）</span>
+                  <button
+                    type="button"
+                    class="btn btn-xs"
+                    @click="channelAutoButtons.push([{ text: '联系客服', url: 'https://t.me/...', callback_data: '' }])"
+                  >
+                    + 添加按钮行
+                  </button>
+                </div>
+                <div
+                  v-for="(row, rIdx) in channelAutoButtons"
+                  :key="rIdx"
+                  class="space-y-1.5 rounded border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-2"
+                >
+                  <div v-for="(btn, bIdx) in row" :key="bIdx" class="grid grid-cols-1 gap-1.5 sm:grid-cols-12">
+                    <input v-model="btn.text" class="input !py-1 text-xs sm:col-span-3" placeholder="按钮文字（如 联系客服）" />
+                    <select
+                      :value="botBtnKind(btn)"
+                      class="input !py-1 text-xs sm:col-span-3"
+                      @change="setBotBtnKind(btn, ($event.target as HTMLSelectElement).value as any)"
+                    >
+                      <option v-for="opt in BOT_INLINE_BTN_KIND_OPTIONS" :key="opt.value" :value="opt.value">
+                        {{ opt.label }}
+                      </option>
+                    </select>
+                    <input
+                      :value="botBtnValue(btn)"
+                      class="input mono !py-1 text-xs sm:col-span-5"
+                      :placeholder="botBtnPlaceholder(btn)"
+                      @input="setBotBtnValue(btn, ($event.target as HTMLInputElement).value)"
+                    />
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-xs text-rose-500 sm:col-span-1"
+                      @click="row.splice(bIdx, 1); if (row.length === 0) channelAutoButtons.splice(rIdx, 1)"
+                    >
+                      <Trash2 class="h-3.5 w-3.5" />
+                    </button>
                   </div>
                 </div>
               </div>
@@ -6763,14 +7698,14 @@ async function copyText(val: string, label = '内容') {
                     <div class="whitespace-pre-wrap rounded bg-[var(--surface)] p-1.5 text-[11.5px] text-[var(--ink)]">
                       {{ item.rendered_text }}
                     </div>
-                    <div v-if="item.inline_buttons.length > 0" class="flex flex-wrap gap-1">
-                      <template v-for="(row, rIdx) in item.inline_buttons" :key="rIdx">
+                    <div v-if="(item.inline_buttons?.length ?? 0) > 0" class="flex flex-wrap gap-1">
+                      <template v-for="(row, rIdx) in (item.inline_buttons || [])" :key="rIdx">
                         <span
                           v-for="(btn, bIdx) in row"
                           :key="`${rIdx}_${bIdx}`"
                           class="badge badge-blue !py-0 !text-[10px]"
                         >
-                          {{ btn.text }}{{ btn.url ? ' ↗' : ` [${btn.callback_data}]` }}
+                          {{ formatBotBtnBadge(btn) }}
                         </span>
                       </template>
                     </div>
@@ -6814,14 +7749,14 @@ async function copyText(val: string, label = '内容') {
                 >
                   {{ sandboxOutcome.rendered_reply }}
                 </div>
-                <div v-if="sandboxOutcome.inline_buttons.length > 0" class="flex flex-wrap gap-1 pt-0.5">
-                  <template v-for="(row, rIdx) in sandboxOutcome.inline_buttons" :key="rIdx">
+                <div v-if="(sandboxOutcome.inline_buttons?.length ?? 0) > 0" class="flex flex-wrap gap-1 pt-0.5">
+                  <template v-for="(row, rIdx) in (sandboxOutcome.inline_buttons || [])" :key="rIdx">
                     <span
                       v-for="(btn, bIdx) in row"
                       :key="`${rIdx}_${bIdx}`"
                       class="badge badge-blue !py-0.5 !text-[10.5px]"
                     >
-                      {{ btn.text }}{{ btn.url ? ' ↗' : ` [${btn.callback_data}]` }}
+                      {{ formatBotBtnBadge(btn) }}
                     </span>
                   </template>
                 </div>
@@ -6868,13 +7803,18 @@ async function copyText(val: string, label = '内容') {
                     <input
                       v-if="rule.match_type !== 'fallback'"
                       v-model="rule.pattern"
-                      class="input mono !w-44 !py-1 text-xs"
+                      class="input mono !w-52 !py-1 text-xs"
                       :placeholder="
                         rule.match_type === 'command'
-                          ? '/start'
+                          ? '/start 或 /start vip 或 /start kol_*'
                           : rule.match_type === 'callback'
                             ? 'menu_price'
                             : '关键词1|关键词2'
+                      "
+                      :title="
+                        rule.match_type === 'command'
+                          ? '支持裸命令（/start）或带参深链分流（/start vip、/start kol_*、/start a|b），带参规则自动优先于裸 /start；正文中可用 {start_param} 与 {args}'
+                          : undefined
                       "
                     />
                     <div class="w-36">
@@ -7006,6 +7946,34 @@ async function copyText(val: string, label = '内容') {
                         />
                         <span class="text-[10.5px] text-[var(--muted)]">0=不删 · 1–60分</span>
                       </label>
+                      <div
+                        class="inline-flex items-center gap-1.5"
+                        title="Telegram Bot API 7.4+ 私聊全屏动效（仅在私聊生效，群组与频道自动忽略）"
+                      >
+                        <span class="text-[var(--muted)]">私聊动效:</span>
+                        <div class="w-32">
+                          <AppSelect v-model="rule.message_effect_id" :options="BOT_MESSAGE_EFFECT_OPTIONS" size="sm" />
+                        </div>
+                      </div>
+                    </div>
+                    <!-- 按钮回调（callback）专属交互：原位编辑多级菜单 + 顶部 Toast 气泡 -->
+                    <div
+                      v-if="rule.match_type === 'callback'"
+                      class="grid grid-cols-1 gap-2 rounded-[6px] border border-[var(--accent-ring)] bg-[var(--accent-soft)]/30 p-2 sm:grid-cols-12 sm:items-center"
+                    >
+                      <label
+                        class="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-[var(--ink-secondary)] sm:col-span-5"
+                        title="点击按钮时直接原位编辑原菜单消息文案与按钮（无新配图时生效），构建丝滑多级菜单，编辑失败自动降级补发新消息"
+                      >
+                        <input v-model="rule.edit_in_place" type="checkbox" class="rounded" />
+                        <span>原位编辑原菜单消息（多级菜单不刷屏）</span>
+                      </label>
+                      <input
+                        v-model="rule.callback_toast"
+                        maxlength="200"
+                        class="input !py-1 text-xs sm:col-span-7"
+                        placeholder="可选：点击后顶部 Toast 反馈提示（≤200字，支持 {first_name} 与 Spintax）"
+                      />
                     </div>
                     <!-- 可选：命中本规则时切换私聊底部子菜单键盘 -->
                     <div class="space-y-1">
@@ -7027,7 +7995,7 @@ async function copyText(val: string, label = '内容') {
                 <div class="space-y-1.5 rounded-[6px] bg-[var(--surface-alt)] p-2.5">
                   <div class="flex items-center justify-between">
                     <span class="text-[11px] font-medium text-[var(--ink-secondary)]">
-                      附带内联键盘按钮（URL 链接或 callback_data 二选一）
+                      附带内联键盘按钮（支持外链 URL / 回调触发 / Mini App / 一键复制）
                     </span>
                     <button
                       type="button"
@@ -7071,15 +8039,20 @@ async function copyText(val: string, label = '内容') {
                         class="input !py-1 text-xs sm:col-span-3"
                         placeholder="按钮文字"
                       />
+                      <select
+                        :value="botBtnKind(btn)"
+                        class="input !py-1 text-xs sm:col-span-3"
+                        @change="setBotBtnKind(btn, ($event.target as HTMLSelectElement).value as any)"
+                      >
+                        <option v-for="opt in BOT_INLINE_BTN_KIND_OPTIONS" :key="opt.value" :value="opt.value">
+                          {{ opt.label }}
+                        </option>
+                      </select>
                       <input
-                        v-model="btn.url"
+                        :value="botBtnValue(btn)"
                         class="input mono !py-1 text-xs sm:col-span-5"
-                        placeholder="跳转链接 https://... (可选)"
-                      />
-                      <input
-                        v-model="btn.callback_data"
-                        class="input mono !py-1 text-xs sm:col-span-3"
-                        placeholder="回调 ID (无链接时填)"
+                        :placeholder="botBtnPlaceholder(btn)"
+                        @input="setBotBtnValue(btn, ($event.target as HTMLInputElement).value)"
                       />
                       <button
                         type="button"
@@ -7272,7 +8245,7 @@ async function copyText(val: string, label = '内容') {
                     type="button"
                     class="btn btn-ghost btn-xs text-rose-500"
                     :disabled="pollOptions.length <= 2"
-                    @click="pollOptions.splice(oIdx, 1)"
+                    @click="removePollOption(oIdx)"
                   >
                     <X class="h-3.5 w-3.5" />
                   </button>
@@ -7842,8 +8815,21 @@ async function copyText(val: string, label = '内容') {
                 >
                   <div v-for="(btn, bIdx) in row" :key="bIdx" class="grid grid-cols-1 gap-1.5 sm:grid-cols-12">
                     <input v-model="btn.text" class="input !py-1 text-xs sm:col-span-3" placeholder="按钮标题" />
-                    <input v-model="btn.url" class="input mono !py-1 text-xs sm:col-span-5" placeholder="跳转链接 https://..." />
-                    <input v-model="btn.callback_data" class="input mono !py-1 text-xs sm:col-span-3" placeholder="回调 ID (无链接时)" />
+                    <select
+                      :value="botBtnKind(btn)"
+                      class="input !py-1 text-xs sm:col-span-3"
+                      @change="setBotBtnKind(btn, ($event.target as HTMLSelectElement).value as any)"
+                    >
+                      <option v-for="opt in BOT_INLINE_BTN_KIND_OPTIONS" :key="opt.value" :value="opt.value">
+                        {{ opt.label }}
+                      </option>
+                    </select>
+                    <input
+                      :value="botBtnValue(btn)"
+                      class="input mono !py-1 text-xs sm:col-span-5"
+                      :placeholder="botBtnPlaceholder(btn)"
+                      @input="setBotBtnValue(btn, ($event.target as HTMLInputElement).value)"
+                    />
                     <button type="button" class="btn btn-ghost btn-xs text-rose-500 sm:col-span-1" @click="row.splice(bIdx, 1); if (row.length === 0) sendButtons.splice(rowIdx, 1)">
                       <X class="h-3 w-3" />
                     </button>
@@ -8046,7 +9032,7 @@ async function copyText(val: string, label = '内容') {
             <div class="space-y-1.5">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <label class="block font-medium text-[var(--ink-secondary)]">
-                  消息正文（广播支持 <code class="mono">{first_name}</code> / <code class="mono">{username}</code> 变量替换）
+                  消息正文（支持 <code class="mono">{first_name}</code> / <code class="mono">{username}</code> 变量与 <code class="mono">{你好|哈喽}</code> Spintax 变体）
                 </label>
               </div>
               <MessageTemplateBar
@@ -8096,8 +9082,21 @@ async function copyText(val: string, label = '内容') {
                   class="grid grid-cols-1 gap-1.5 sm:grid-cols-12"
                 >
                   <input v-model="btn.text" class="input !py-1 text-xs sm:col-span-3" placeholder="按钮标题" />
-                  <input v-model="btn.url" class="input mono !py-1 text-xs sm:col-span-5" placeholder="跳转链接 https://..." />
-                  <input v-model="btn.callback_data" class="input mono !py-1 text-xs sm:col-span-3" placeholder="回调 ID (无链接时)" />
+                  <select
+                    :value="botBtnKind(btn)"
+                    class="input !py-1 text-xs sm:col-span-3"
+                    @change="setBotBtnKind(btn, ($event.target as HTMLSelectElement).value as any)"
+                  >
+                    <option v-for="opt in BOT_INLINE_BTN_KIND_OPTIONS" :key="opt.value" :value="opt.value">
+                      {{ opt.label }}
+                    </option>
+                  </select>
+                  <input
+                    :value="botBtnValue(btn)"
+                    class="input mono !py-1 text-xs sm:col-span-5"
+                    :placeholder="botBtnPlaceholder(btn)"
+                    @input="setBotBtnValue(btn, ($event.target as HTMLInputElement).value)"
+                  />
                   <button type="button" class="btn btn-ghost btn-xs text-rose-500 sm:col-span-1" @click="row.splice(bIdx, 1)">
                     <X class="h-3 w-3" />
                   </button>
@@ -8145,6 +9144,16 @@ async function copyText(val: string, label = '内容') {
                   <span class="text-[var(--muted)]">底部键盘:</span>
                   <div class="w-44">
                     <AppSelect v-model="sendKeyboardMode" :options="SEND_KEYBOARD_MODE_OPTIONS" size="sm" />
+                  </div>
+                </div>
+                <div
+                  v-if="!localPhotoFile && !localDocFile"
+                  class="inline-flex items-center gap-1.5"
+                  title="Telegram Bot API 7.4+ 私聊全屏动效（群组/频道目标自动忽略防止报错）"
+                >
+                  <span class="text-[var(--muted)]">私聊动效:</span>
+                  <div class="w-32">
+                    <AppSelect v-model="sendMessageEffectId" :options="BOT_MESSAGE_EFFECT_OPTIONS" size="sm" />
                   </div>
                 </div>
               </div>
@@ -8236,17 +9245,30 @@ async function copyText(val: string, label = '内容') {
               v-if="broadcastResult"
               class="space-y-1.5 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-3.5 text-xs"
             >
-              <div class="flex flex-wrap items-center gap-2 font-semibold text-[var(--ink)]">
-                <CheckCircle2 class="h-4 w-4 text-emerald-600" />
-                <span>
-                  广播报告：总计 {{ broadcastResult.total }} · 成功 {{ broadcastResult.sent }} · 失败 {{ broadcastResult.failed }}
-                  <template v-if="broadcastResult.blocked_newly > 0">
-                    （自动标记拉黑 {{ broadcastResult.blocked_newly }}）
-                  </template>
-                </span>
+              <div class="flex flex-wrap items-center justify-between gap-2 font-semibold text-[var(--ink)]">
+                <div class="flex flex-wrap items-center gap-2">
+                  <CheckCircle2 class="h-4 w-4 text-emerald-600" />
+                  <span>
+                    广播报告：总计 {{ broadcastResult.total }} · 成功 {{ broadcastResult.sent }} · 失败 {{ broadcastResult.failed }}
+                    <template v-if="broadcastResult.blocked_newly > 0">
+                      （自动标记拉黑 {{ broadcastResult.blocked_newly }}）
+                    </template>
+                  </span>
+                </div>
+                <button
+                  v-if="broadcastResult.failed_chat_ids && broadcastResult.failed_chat_ids.length > 0"
+                  type="button"
+                  class="btn btn-xs !border-amber-500/40 !bg-amber-500/10 !text-amber-700 dark:!text-amber-300"
+                  :disabled="Boolean(busyAction)"
+                  title="仅针对非 403 拉黑的瞬时失败目标重新推送，绝不重复打扰已送达用户"
+                  @click="retryFailedBroadcastTargets"
+                >
+                  <RefreshCw class="h-3 w-3" />
+                  重试失败项 ({{ broadcastResult.failed_chat_ids.length }})
+                </button>
               </div>
-              <ul v-if="broadcastResult.errors.length > 0" class="list-disc space-y-0.5 pl-5 text-[11px] text-rose-600 dark:text-rose-400">
-                <li v-for="(err, ei) in broadcastResult.errors" :key="ei">{{ err }}</li>
+              <ul v-if="(broadcastResult.errors?.length || 0) > 0" class="list-disc space-y-0.5 pl-5 text-[11px] text-rose-600 dark:text-rose-400">
+                <li v-for="(err, ei) in (broadcastResult.errors || [])" :key="ei">{{ err }}</li>
               </ul>
             </div>
           </div>
@@ -8475,8 +9497,8 @@ async function copyText(val: string, label = '内容') {
                   class="rounded border border-emerald-300/70 bg-emerald-50/70 px-2.5 py-1.5 text-[11px] text-emerald-900 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-200"
                 >
                   导入完成：有效 {{ subImportReport.imported }} 条（新增 {{ subImportReport.added }} · 合并 {{ subImportReport.updated }} · 跳过 {{ subImportReport.skipped }}）
-                  <ul v-if="subImportReport.errors.length > 0" class="mt-1 list-disc pl-4 text-rose-600 dark:text-rose-400">
-                    <li v-for="(err, idx) in subImportReport.errors" :key="idx">{{ err }}</li>
+                  <ul v-if="(subImportReport.errors?.length || 0) > 0" class="mt-1 list-disc pl-4 text-rose-600 dark:text-rose-400">
+                    <li v-for="(err, idx) in (subImportReport.errors || [])" :key="idx">{{ err }}</li>
                   </ul>
                 </div>
               </div>
@@ -9320,6 +10342,14 @@ async function copyText(val: string, label = '内容') {
                   >
                     风控 / 入群 / 成交
                   </button>
+                  <button
+                    type="button"
+                    class="segmented-btn !py-0.5 !text-[11px]"
+                    :class="eventDirectionFilter === 'business' ? 'segmented-btn-active' : ''"
+                    @click="eventDirectionFilter = 'business'"
+                  >
+                    商业号
+                  </button>
                 </div>
                 <label class="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-[var(--ink-secondary)]">
                   <input v-model="autoRefreshEvents" type="checkbox" class="rounded" />
@@ -9327,6 +10357,16 @@ async function copyText(val: string, label = '内容') {
                 </label>
               </div>
               <div class="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  :disabled="filteredBotEvents.length === 0"
+                  title="导出当前筛选结果（防 Excel 公式注入 UTF-8 CSV）"
+                  @click="exportBotEventsCsv"
+                >
+                  <Download class="h-3 w-3" />
+                  导出 CSV
+                </button>
                 <button
                   type="button"
                   class="btn btn-xs"
@@ -9419,39 +10459,14 @@ async function copyText(val: string, label = '内容') {
                             : 'badge-green'
                       "
                     >
-                      {{
-                        ev.direction === 'out'
-                          ? ev.kind === 'antispam'
-                            ? '防广告拦截'
-                            : ev.kind === 'force_sub'
-                              ? '强关门禁'
-                              : ev.kind === 'ai_reply'
-                                ? 'AI 回复'
-                                : ev.kind === 'manual'
-                                  ? '手动推送'
-                                  : ev.kind === 'relay'
-                                    ? '频道搬运'
-                                    : ev.kind === 'payment'
-                                      ? 'Stars 发货'
-                                      : ev.kind === 'admin_reply'
-                                        ? '客服代回'
-                                        : ev.kind === 'captcha'
-                                          ? '入群验证'
-                                          : '规则回复'
-                          : ev.kind === 'callback'
-                            ? '按钮回调'
-                            : ev.kind === 'join_request'
-                              ? '入群申请'
-                              : ev.kind === 'inline_query'
-                                ? '内联查询'
-                                : ev.kind === 'force_sub'
-                                  ? '强关验证'
-                                  : ev.kind === 'payment'
-                                    ? 'Stars 收款'
-                                    : ev.kind === 'captcha'
-                                      ? '验证通过'
-                                      : '用户来信'
-                      }}
+                      {{ formatBotEventKindLabel(ev) }}
+                    </span>
+                    <span
+                      v-if="ev.business_connection_id && ev.kind !== 'business'"
+                      class="badge badge-amber !px-1.5 !py-0 !text-[10px]"
+                      title="来自 Telegram Business 商业号托管会话，快捷回复将自动以商业号身份发出"
+                    >
+                      Business
                     </span>
                     <span class="font-semibold text-[var(--ink)]">{{ ev.sender_name || `Chat ${ev.chat_id}` }}</span>
                     <span v-if="ev.username" class="mono text-[11px] text-[var(--accent)]">@{{ ev.username }}</span>
@@ -9592,7 +10607,7 @@ async function copyText(val: string, label = '内容') {
                       +打标
                     </button>
                     <button
-                      v-if="ev.direction === 'in' && ev.text.trim()"
+                      v-if="ev.direction === 'in' && (ev.text || '').trim()"
                       type="button"
                       class="btn btn-xs !px-1.5 !py-0.5 !text-[10.5px]"
                       :disabled="translatingBotEventId === ev.id"
@@ -9800,7 +10815,7 @@ async function copyText(val: string, label = '内容') {
                     {{ botAnalytics.total_rule_hits }}
                   </div>
                   <div class="text-[10.5px] text-[var(--muted)]">
-                    当前配置 {{ selectedBot.auto_replies.length }} 条规则
+                    当前配置 {{ selectedBot.auto_replies?.length ?? 0 }} 条规则
                   </div>
                 </div>
               </div>
@@ -9810,7 +10825,7 @@ async function copyText(val: string, label = '内容') {
                 <div class="mb-3 flex items-center justify-between">
                   <span class="font-semibold text-[var(--ink)]">近 14 天每日新增订阅者趋势</span>
                   <span class="text-[11px] text-[var(--muted)] tabular-nums">
-                    14 天合计新增 {{ botAnalytics.daily_growth_14d.reduce((a, b) => a + b.new_subscribers, 0) }} 个目标
+                    14 天合计新增 {{ (botAnalytics.daily_growth_14d || []).reduce((a, b) => a + b.new_subscribers, 0) }} 个目标
                   </span>
                 </div>
                 <div class="grid h-36 grid-cols-14 items-end gap-1.5 pt-4">
@@ -10094,8 +11109,21 @@ async function copyText(val: string, label = '内容') {
               </div>
               <div v-for="(btn, bIdx) in row" :key="bIdx" class="grid grid-cols-1 gap-1.5 sm:grid-cols-12">
                 <input v-model="btn.text" class="input !py-1 text-xs sm:col-span-3" placeholder="按钮文字" />
-                <input v-model="btn.url" class="input mono !py-1 text-xs sm:col-span-5" placeholder="跳转链接 https://..." />
-                <input v-model="btn.callback_data" class="input mono !py-1 text-xs sm:col-span-3" placeholder="回调 ID" />
+                <select
+                  :value="botBtnKind(btn)"
+                  class="input !py-1 text-xs sm:col-span-3"
+                  @change="setBotBtnKind(btn, ($event.target as HTMLSelectElement).value as any)"
+                >
+                  <option v-for="opt in BOT_INLINE_BTN_KIND_OPTIONS" :key="opt.value" :value="opt.value">
+                    {{ opt.label }}
+                  </option>
+                </select>
+                <input
+                  :value="botBtnValue(btn)"
+                  class="input mono !py-1 text-xs sm:col-span-5"
+                  :placeholder="botBtnPlaceholder(btn)"
+                  @input="setBotBtnValue(btn, ($event.target as HTMLInputElement).value)"
+                />
                 <button type="button" class="btn btn-ghost btn-xs text-rose-500 sm:col-span-1" @click="row.splice(bIdx, 1)">
                   <X class="h-3 w-3" />
                 </button>
@@ -10117,6 +11145,14 @@ async function copyText(val: string, label = '内容') {
                 <input v-model="matrixProtectContent" type="checkbox" class="rounded" />
                 <span>禁止转发/保存</span>
               </label>
+              <label
+                v-if="matrixPhotoUrl.trim()"
+                class="inline-flex cursor-pointer items-center gap-1.5"
+                title="以 Telegram 剧透遮罩发送配图，用户点击图片后才清晰显示"
+              >
+                <input v-model="matrixHasSpoiler" type="checkbox" class="rounded" />
+                <span>剧透模糊配图</span>
+              </label>
               <label class="inline-flex cursor-pointer items-center gap-1.5">
                 <input v-model="matrixPinAfter" type="checkbox" class="rounded" />
                 <span>群/频道自动置顶</span>
@@ -10132,6 +11168,15 @@ async function copyText(val: string, label = '内容') {
                 <span class="text-[var(--muted)]">发后自毁:</span>
                 <div class="w-40">
                   <AppSelect v-model="matrixAutoDeleteMins" :options="BOT_AUTO_DELETE_OPTIONS" size="sm" />
+                </div>
+              </div>
+              <div
+                class="inline-flex items-center gap-1.5"
+                title="Telegram Bot API 7.4+ 私聊全屏动效（群组/频道目标自动忽略防止报错）"
+              >
+                <span class="text-[var(--muted)]">私聊动效:</span>
+                <div class="w-32">
+                  <AppSelect v-model="matrixMessageEffectId" :options="BOT_MESSAGE_EFFECT_OPTIONS" size="sm" />
                 </div>
               </div>
             </div>
@@ -10274,7 +11319,7 @@ async function copyText(val: string, label = '内容') {
             <div class="font-medium text-[var(--ink-secondary)]">选择要克隆的配置项</div>
             <label class="flex cursor-pointer items-center gap-2 text-[var(--ink)]">
               <input v-model="cloneCopyReplies" type="checkbox" class="rounded" />
-              <span>自动回复与内联菜单规则（当前 {{ selectedBot.auto_replies.length }} 条，覆盖目标规则）</span>
+              <span>自动回复与内联菜单规则（当前 {{ selectedBot.auto_replies?.length ?? 0 }} 条，覆盖目标规则）</span>
             </label>
             <label class="flex cursor-pointer items-center gap-2 text-[var(--ink)]">
               <input v-model="cloneCopyAi" type="checkbox" class="rounded" />
@@ -10282,7 +11327,7 @@ async function copyText(val: string, label = '内容') {
             </label>
             <label class="flex cursor-pointer items-center gap-2 text-[var(--ink)]">
               <input v-model="cloneCopyCommands" type="checkbox" class="rounded" />
-              <span>斜杠命令菜单（{{ selectedBot.commands.length }} 条，并实时调用 setMyCommands 同步至 Telegram）</span>
+              <span>斜杠命令菜单（{{ selectedBot.commands?.length ?? 0 }} 条，并实时调用 setMyCommands 同步至 Telegram）</span>
             </label>
           </div>
           <div class="space-y-1.5">
@@ -10320,7 +11365,7 @@ async function copyText(val: string, label = '内容') {
                   <span class="font-medium text-[var(--ink)]">{{ b.name }}</span>
                   <span v-if="b.username" class="mono text-[11px] text-[var(--accent)]">@{{ b.username }}</span>
                 </span>
-                <span class="badge !py-0 !text-[10px]" :class="b.status === '正常' ? 'badge-green' : 'badge-red'">
+                <span class="badge !py-0 !text-[10px]" :class="botStatusBadgeClass(b.status)">
                   {{ b.status }}
                 </span>
               </label>
@@ -10462,7 +11507,7 @@ async function copyText(val: string, label = '内容') {
       class="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      @click.self="globalFeedOpen = false"
+      @click.self="!globalQuickReplyBusy && (globalFeedOpen = false)"
     >
       <div class="modal-panel flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden">
         <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] px-6 py-4">
@@ -10491,11 +11536,14 @@ async function copyText(val: string, label = '内容') {
                 { k: 'all', l: '全部事件' },
                 { k: 'message', l: '用户来信' },
                 { k: 'callback', l: '按钮回调' },
+                { k: 'business', l: '商业号' },
+                { k: 'channel_post', l: '频道新帖' },
                 { k: 'join_request', l: '入群申请' },
                 { k: 'antispam', l: '防广告拦截' },
                 { k: 'force_sub', l: '强关门禁' },
                 { k: 'payment', l: 'Stars 收款' },
                 { k: 'inline_query', l: '内联查询' },
+                { k: 'off_hours', l: '离岗值守' },
                 { k: 'ai_reply', l: 'AI 回复' },
               ]"
               :key="opt.k"
@@ -10521,6 +11569,16 @@ async function copyText(val: string, label = '内容') {
               <input v-model="globalFeedAutoRefresh" type="checkbox" class="rounded" />
               <span>5s 自动刷新</span>
             </label>
+            <button
+              type="button"
+              class="btn btn-xs"
+              :disabled="globalEvents.length === 0"
+              title="导出当前全矩阵实时事件（防 Excel 公式注入 UTF-8 CSV）"
+              @click="exportGlobalBotEventsCsv"
+            >
+              <Download class="h-3 w-3" />
+              导出 CSV
+            </button>
             <button
               type="button"
               class="btn btn-xs"
@@ -10563,33 +11621,14 @@ async function copyText(val: string, label = '内容') {
                         : 'badge-green'
                   "
                 >
-                  {{
-                    ev.kind === 'antispam'
-                      ? '防广告拦截'
-                      : ev.kind === 'force_sub'
-                        ? '强关门禁'
-                        : ev.kind === 'join_request'
-                          ? '入群申请'
-                          : ev.kind === 'payment'
-                            ? ev.direction === 'out'
-                              ? 'Stars 发货'
-                              : 'Stars 收款'
-                            : ev.kind === 'admin_reply'
-                              ? '客服代回'
-                              : ev.kind === 'captcha'
-                                ? ev.direction === 'out'
-                                  ? '入群验证'
-                                  : '验证通过'
-                                : ev.kind === 'inline_query'
-                            ? '内联查询'
-                            : ev.kind === 'ai_reply'
-                              ? 'AI 回复'
-                              : ev.kind === 'callback'
-                                ? '按钮回调'
-                                : ev.direction === 'out'
-                                  ? 'Bot 发出'
-                                  : '用户来信'
-                  }}
+                  {{ formatBotEventKindLabel(ev) }}
+                </span>
+                <span
+                  v-if="ev.business_connection_id && ev.kind !== 'business'"
+                  class="badge badge-amber !px-1.5 !py-0 !text-[10px]"
+                  title="来自 Telegram Business 商业号托管会话，快捷回复将自动以商业号身份发出"
+                >
+                  Business
                 </span>
                 <span class="font-semibold text-[var(--ink)]">{{ ev.sender_name || `Chat ${ev.chat_id}` }}</span>
                 <span v-if="ev.username" class="mono text-[11px] text-[var(--accent)]">@{{ ev.username }}</span>
@@ -10674,7 +11713,7 @@ async function copyText(val: string, label = '内容') {
                   </template>
                 </template>
                 <button
-                  v-if="ev.direction === 'in' && ev.text.trim()"
+                  v-if="ev.direction === 'in' && (ev.text || '').trim()"
                   type="button"
                   class="btn btn-xs !px-1.5 !py-0.5 !text-[10.5px]"
                   :disabled="translatingBotEventId === ev.id"
@@ -10926,7 +11965,7 @@ async function copyText(val: string, label = '内容') {
             <button
               type="button"
               class="btn btn-xs"
-              :disabled="!matrixSubSearchResult || matrixSubSearchResult.items.length === 0"
+              :disabled="!matrixSubSearchResult || !(matrixSubSearchResult.items?.length)"
               @click="exportMatrixSubSearchCsv"
             >
               <Download class="h-3 w-3" />
@@ -11023,7 +12062,7 @@ async function copyText(val: string, label = '内容') {
             正在检索全矩阵受众目录…
           </div>
           <div
-            v-else-if="!matrixSubSearchResult || matrixSubSearchResult.items.length === 0"
+            v-else-if="!matrixSubSearchResult || !(matrixSubSearchResult.items?.length)"
             class="py-12 text-center text-[var(--muted)]"
           >
             当前筛选条件下暂无匹配的订阅者或群组

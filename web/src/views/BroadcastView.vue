@@ -6,12 +6,14 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { CalendarClock, ChevronDown, ChevronUp, Copy, Eye, FileUp, FolderOpen, ImagePlus, RotateCcw, Send, SlidersHorizontal, Sparkles, X } from 'lucide-vue-next'
 import {
   accountLabel,
+  adjustQuizCorrectOnRemove,
   api,
   buildStandbyTagOptions,
   canResumeTask,
   canRetryFailedTask,
   isAccountUnavailable,
   isTaskRunning,
+  remapQuizCorrectOption,
   statusBadgeClass,
   type BroadcastTarget,
   type ForumTopicInfo,
@@ -77,9 +79,11 @@ function addPollOption() {
 function removePollOption(idx: number) {
   if (pollOptions.value.length <= 2) return
   pollOptions.value.splice(idx, 1)
-  if (pollCorrectOption.value >= pollOptions.value.length) {
-    pollCorrectOption.value = 0
-  }
+  pollCorrectOption.value = adjustQuizCorrectOnRemove(
+    pollCorrectOption.value,
+    idx,
+    pollOptions.value.length,
+  )
 }
 
 watch(pollQuiz, (isQuiz) => {
@@ -185,9 +189,9 @@ async function fetchTopicsForTarget(t: BroadcastTarget) {
       toast(`已读取「${t.group_title}」${res.topics.length} 个子话题，可直接下拉选择`, 'success')
     }
   } catch (e: any) {
-    if (!isUnmounted) toast(e.message || '读取群子话题失败', 'error')
+    if (!isUnmounted) toast(e?.message || '读取群子话题失败', 'error')
   } finally {
-    if (loadingTopicsKey.value === key) loadingTopicsKey.value = ''
+    if (!isUnmounted && loadingTopicsKey.value === key) loadingTopicsKey.value = ''
   }
 }
 
@@ -250,10 +254,10 @@ async function generateAiAltVariants() {
     toast(`AI 已生成 ${res.count} 套防重群发变体并填入轮播池`, 'success')
   } catch (e: any) {
     if (!isUnmounted && gen === draftResetSeq) {
-      toast(e.message || 'AI 扩写失败', 'error')
+      toast(e?.message || 'AI 扩写失败', 'error')
     }
   } finally {
-    aiGeneratingVariants.value = false
+    if (!isUnmounted) aiGeneratingVariants.value = false
   }
 }
 
@@ -621,12 +625,13 @@ async function submitTestSend() {
       content: payload.content,
       sample_group_title: targets.value[0]?.group_title || '示例群组',
     })
+    if (isUnmounted) return
     showTestSend.value = false
     toast(res.message || '预览消息已发往收藏夹', 'success')
   } catch (e: any) {
-    toast(e.message || '收藏夹预览发送失败', 'error')
+    if (!isUnmounted) toast(e?.message || '收藏夹预览发送失败', 'error')
   } finally {
-    testSending.value = false
+    if (!isUnmounted) testSending.value = false
   }
 }
 
@@ -665,9 +670,9 @@ async function onUploadPhotos(e: Event) {
     const clipped = files.length > batch.length ? `（已达 12 张上限，忽略其余 ${files.length - batch.length} 张）` : ''
     toast(`已添加 ${added} 张群发配图${clipped}`, 'success')
   } catch (e: any) {
-    if (!isUnmounted && gen === draftResetSeq) toast(e.message, 'error')
+    if (!isUnmounted && gen === draftResetSeq) toast(e?.message || '上传配图失败', 'error')
   } finally {
-    uploadingImg.value = false
+    if (!isUnmounted) uploadingImg.value = false
     input.value = ''
   }
 }
@@ -698,9 +703,9 @@ async function onUploadMedia(e: Event) {
     uploadedMedia.value = res
     toast(`已上传${res.is_video ? '视频' : '文档'}「${res.filename}」`, 'success')
   } catch (err: any) {
-    if (!isUnmounted && gen === draftResetSeq) toast(err.message || '附件上传失败', 'error')
+    if (!isUnmounted && gen === draftResetSeq) toast(err?.message || '附件上传失败', 'error')
   } finally {
-    uploadingMedia.value = false
+    if (!isUnmounted) uploadingMedia.value = false
     input.value = ''
   }
 }
@@ -733,15 +738,18 @@ function buildBroadcastPayload() {
       spoiler: (mode.value === 'photo' || mode.value === 'document') && mediaSpoiler.value,
       poll:
         mode.value === 'poll'
-          ? {
-              question: pollQuestion.value.trim(),
-              options: pollOptions.value.map((s) => s.trim()).filter(Boolean),
-              public_voters: pollPublicVoters.value,
-              multiple_choice: pollQuiz.value ? false : pollMultipleChoice.value,
-              quiz: pollQuiz.value,
-              correct_option: pollQuiz.value ? pollCorrectOption.value : null,
-              solution: pollQuiz.value ? pollSolution.value.trim() : '',
-            }
+          ? (() => {
+              const remapped = remapQuizCorrectOption(pollOptions.value, pollCorrectOption.value)
+              return {
+                question: pollQuestion.value.trim(),
+                options: remapped.options,
+                public_voters: pollPublicVoters.value,
+                multiple_choice: pollQuiz.value ? false : pollMultipleChoice.value,
+                quiz: pollQuiz.value,
+                correct_option: pollQuiz.value ? remapped.correctIndex : null,
+                solution: pollQuiz.value ? pollSolution.value.trim() : '',
+              }
+            })()
           : null,
     },
     interval: Math.max(1, Math.min(86400, Math.floor(Number(sendInterval.value) || 1))),
@@ -842,7 +850,10 @@ function validateBroadcastContentClient(): string | null {
     const q = pollQuestion.value.trim()
     if (!q) return '请填写投票问题标题'
     if (q.length > 255) return '投票问题长度不能超过 255 个字符单位'
-    const cleanOpts = pollOptions.value.map((s) => s.trim()).filter(Boolean)
+    const { options: cleanOpts, correctIndex } = remapQuizCorrectOption(
+      pollOptions.value,
+      pollCorrectOption.value,
+    )
     if (cleanOpts.length < 2) return '原生投票至少需要 2 个非空选项'
     if (cleanOpts.length > 10) return 'Telegram 原生投票最多支持 10 个选项'
     if (cleanOpts.some((o) => o.length > 100)) return '单个投票选项不能超过 100 个字符单位'
@@ -850,8 +861,8 @@ function validateBroadcastContentClient(): string | null {
       return '投票选项存在重复内容，请修改后再发送'
     }
     if (pollQuiz.value) {
-      if (pollCorrectOption.value < 0 || pollCorrectOption.value >= cleanOpts.length) {
-        return '知识问答模式请先指定一个有效的正确答案选项'
+      if (correctIndex === null || correctIndex < 0 || correctIndex >= cleanOpts.length) {
+        return '知识问答模式请先指定一个非空的正确答案选项'
       }
       if (pollSolution.value.trim().length > 200) {
         return '知识问答解析说明不能超过 200 个字符单位'
@@ -928,18 +939,25 @@ async function createTask() {
       message: `目标：${targetAccountsCount.value} 个账号、${payload.targets.length} 个群组/频道（并发 ${payload.concurrency} 号，单号故障自动隔离）\n轮数：${roundText}\n间隔：单条 ${intervalText} / 轮次 ${payload.round_interval} 秒\n活跃时段：${windowText}\n长慢速群处理：${slowText}\n失败自动退群：${payload.auto_leave ? '开启' : '关闭'}${extraFlags.length ? `\n增强策略：${extraFlags.join(' · ')}` : ''}`,
       confirmText: '立即启动群发',
     })
-    if (!ok) return
-    const task = await api.createBroadcastTask(payload)
+    if (!ok || isUnmounted) return
+    const aliveIds = new Set(store.accounts.map((a) => a.id))
+    const liveTargets = payload.targets.filter((t) => aliveIds.has(t.account_id))
+    if (liveTargets.length === 0) {
+      toast('所选群发目标对应的账号均已被移除，任务已取消', 'info')
+      return
+    }
+    const task = await api.createBroadcastTask({ ...payload, targets: liveTargets })
+    removeSessionDraft(DRAFT_KEY)
+    if (isUnmounted) return
     draftCtrl.runSilently(() => {
       taskName.value = ''
-      removeSessionDraft(DRAFT_KEY)
     })
     toast('群发任务已创建并在后台运行', 'success')
     store.detailTaskId = task.id
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '创建群发任务失败', 'error')
   } finally {
-    creatingTask.value = false
+    if (!isUnmounted) creatingTask.value = false
   }
 }
 
@@ -967,8 +985,14 @@ async function submitSchedule() {
   if (targets.value.length === 0) {
     return toast('发送目标已清空，请先选择发送目标后再保存定时计划', 'error')
   }
-  if (schedKind.value === 'once' && !schedRunAt.value.trim()) {
-    return toast('请选择计划启动时间', 'error')
+  if (schedKind.value === 'once') {
+    if (!schedRunAt.value.trim()) {
+      return toast('请选择计划启动时间', 'error')
+    }
+    const runTs = new Date(schedRunAt.value).getTime()
+    if (!Number.isFinite(runTs) || runTs <= Date.now()) {
+      return toast('单次计划启动时间需晚于当前时刻，请重新选择', 'error')
+    }
   }
   if (schedKind.value === 'daily' && !schedDailyTime.value.trim()) {
     return toast('请选择每日启动时刻', 'error')
@@ -1003,12 +1027,13 @@ async function submitSchedule() {
       payload,
     })
     await refreshSchedules()
+    if (isUnmounted) return
     showSchedule.value = false
     toast('定时群发计划已保存，可在「任务恢复与定时」页面管理', 'success')
   } catch (e: any) {
-    toast(e.message || '保存定时计划失败', 'error')
+    if (!isUnmounted) toast(e?.message || '保存定时计划失败', 'error')
   } finally {
-    schedBusy.value = false
+    if (!isUnmounted) schedBusy.value = false
   }
 }
 
@@ -1036,12 +1061,13 @@ async function submitRename() {
   renamingTask.value = true
   try {
     await api.renameTask(renameTarget.value.id, cleanName)
+    if (isUnmounted) return
     renameTarget.value = null
     toast('任务名称已修改', 'success')
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '重命名失败', 'error')
   } finally {
-    renamingTask.value = false
+    if (!isUnmounted) renamingTask.value = false
   }
 }
 
@@ -1051,9 +1077,9 @@ async function stop(id: string) {
   try {
     await api.stopTask(id)
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '停止任务失败', 'error')
   } finally {
-    taskActionBusy.value = false
+    if (!isUnmounted) taskActionBusy.value = false
   }
 }
 async function resume(id: string) {
@@ -1062,9 +1088,9 @@ async function resume(id: string) {
   try {
     await api.resumeTask(id)
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '恢复任务失败', 'error')
   } finally {
-    taskActionBusy.value = false
+    if (!isUnmounted) taskActionBusy.value = false
   }
 }
 async function cloneTask(id: string) {
@@ -1072,12 +1098,13 @@ async function cloneTask(id: string) {
   taskActionBusy.value = true
   try {
     const t = await api.cloneTask(id)
+    if (isUnmounted) return
     toast('已克隆原任务参数并重新启动', 'success')
     store.detailTaskId = t.id
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '克隆任务失败', 'error')
   } finally {
-    taskActionBusy.value = false
+    if (!isUnmounted) taskActionBusy.value = false
   }
 }
 async function retryFailed(id: string) {
@@ -1085,12 +1112,13 @@ async function retryFailed(id: string) {
   taskActionBusy.value = true
   try {
     const t = await api.retryFailedTask(id)
+    if (isUnmounted) return
     toast('已启动仅重试失败项（成功项自动跳过）', 'success')
     store.detailTaskId = t.id
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '重试失败项失败', 'error')
   } finally {
-    taskActionBusy.value = false
+    if (!isUnmounted) taskActionBusy.value = false
   }
 }
 async function del(id: string) {
@@ -1103,12 +1131,12 @@ async function del(id: string) {
       confirmText: '确认删除',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     await api.deleteTask(id)
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '删除任务失败', 'error')
   } finally {
-    taskActionBusy.value = false
+    if (!isUnmounted) taskActionBusy.value = false
   }
 }
 </script>
@@ -1722,7 +1750,7 @@ async function del(id: string) {
             </label>
             <label
               class="flex cursor-pointer items-center gap-1.5"
-              title="开启后新一轮发送前自动删除本账号上一轮发在该群的旧消息，防止刷屏被踢"
+              title="开启后新一轮发送成功后自动撤回本账号上一轮发在该群的旧消息（多图相册自动整组撤回），防止刷屏被踢"
             >
               <input type="checkbox" v-model="deletePrevious" />
               <span>覆盖式群发（发新删旧）</span>

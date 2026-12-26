@@ -4,7 +4,7 @@
  *
  * 支持按用户 ID / 状态检索防重记录、导出 CSV、手动粘贴或从 TXT/CSV 文件批量载入黑名单（支持 @用户名自动解析），以及逐条移除记录。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { Ban, Copy, Download, Search, Trash2, Upload, X } from 'lucide-vue-next'
 import { api, downloadAuthenticatedFile, type DedupEntry } from '../../api/client'
 import { askConfirm, refreshDashboard, store, toast } from '../../stores/app'
@@ -34,6 +34,21 @@ const selectedUserIds = ref<number[]>([])
 const batchRemoving = ref(false)
 const exportingCsv = ref(false)
 let dedupLoadSeq = 0
+let isUnmounted = false
+let activeBlacklistReader: FileReader | null = null
+
+onBeforeUnmount(() => {
+  isUnmounted = true
+  dedupLoadSeq += 1
+  if (activeBlacklistReader) {
+    try {
+      activeBlacklistReader.abort()
+    } catch {
+      // ignore
+    }
+    activeBlacklistReader = null
+  }
+})
 
 const isAccountScoped = computed(
   () => store.role !== 'admin' && store.allowedTags.length > 0,
@@ -78,18 +93,25 @@ const hasActiveDedupFilter = computed(
 )
 
 async function loadDedupList() {
+  if (isAccountScoped.value) {
+    dedupEntries.value = []
+    dedupLoading.value = false
+    return
+  }
   const seq = ++dedupLoadSeq
   dedupLoading.value = true
   try {
     const res = await api.dedupList(dedupSearch.value.trim(), 200, dedupStatusFilter.value)
-    if (!props.open || seq !== dedupLoadSeq) return
+    if (isUnmounted || !props.open || seq !== dedupLoadSeq) return
     dedupEntries.value = res.entries
     const liveIds = new Set(res.entries.map((e) => e.user_id))
     selectedUserIds.value = selectedUserIds.value.filter((id) => liveIds.has(id))
   } catch (e: any) {
-    if (props.open && seq === dedupLoadSeq) toast(e.message || '读取去重账本失败', 'error')
+    if (!isUnmounted && props.open && seq === dedupLoadSeq) {
+      toast(e?.message || '读取去重账本失败', 'error')
+    }
   } finally {
-    if (seq === dedupLoadSeq) dedupLoading.value = false
+    if (!isUnmounted && seq === dedupLoadSeq) dedupLoading.value = false
   }
 }
 
@@ -125,6 +147,14 @@ watch(
     } else {
       dedupLoadSeq += 1
       dedupLoading.value = false
+      if (activeBlacklistReader) {
+        try {
+          activeBlacklistReader.abort()
+        } catch {
+          // ignore
+        }
+        activeBlacklistReader = null
+      }
     }
   },
 )
@@ -137,8 +167,18 @@ function onLoadBlacklistFile(e: Event) {
     input.value = ''
     return toast('黑名单文件不能超过 2 MB，请分批导入', 'error')
   }
+  if (activeBlacklistReader) {
+    try {
+      activeBlacklistReader.abort()
+    } catch {
+      // ignore
+    }
+  }
   const reader = new FileReader()
+  activeBlacklistReader = reader
   reader.onload = () => {
+    if (activeBlacklistReader === reader) activeBlacklistReader = null
+    if (isUnmounted || !props.open) return
     const content = typeof reader.result === 'string' ? reader.result : ''
     blacklistInput.value = blacklistInput.value.trim()
       ? `${blacklistInput.value.trim()}\n${content}`
@@ -146,7 +186,13 @@ function onLoadBlacklistFile(e: Event) {
     toast(`已载入黑名单文件 ${f.name}，点击「加入黑名单」确认导入`, 'info')
   }
   reader.onerror = () => {
-    toast('读取黑名单文件失败，请确认文件编码为 UTF-8', 'error')
+    if (activeBlacklistReader === reader) activeBlacklistReader = null
+    if (!isUnmounted && props.open) {
+      toast('读取黑名单文件失败，请确认文件编码为 UTF-8', 'error')
+    }
+  }
+  reader.onabort = () => {
+    if (activeBlacklistReader === reader) activeBlacklistReader = null
   }
   reader.readAsText(f)
   input.value = ''
@@ -158,8 +204,13 @@ async function addBlacklist() {
   blacklistBusy.value = true
   try {
     const res = await api.dedupAddBlacklist(blacklistInput.value)
+    if (isUnmounted) return
     blacklistInput.value = ''
-    await Promise.all([loadDedupList(), refreshDashboard()])
+    await Promise.all([
+      isAccountScoped.value ? Promise.resolve() : loadDedupList(),
+      refreshDashboard(),
+    ])
+    if (isUnmounted) return
     const resolvedNote =
       res.resolved_usernames && res.resolved_usernames > 0
         ? `（含自动解析 @用户名 ${res.resolved_usernames} 个）`
@@ -173,65 +224,69 @@ async function addBlacklist() {
       res.failed_usernames && res.failed_usernames.length > 0 ? 'info' : 'success',
     )
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '加入黑名单失败', 'error')
   } finally {
-    blacklistBusy.value = false
+    if (!isUnmounted) blacklistBusy.value = false
   }
 }
 
 async function removeDedupItem(entry: DedupEntry) {
-  if (removingUserId.value !== null) return
-  if (entry.status === 'blacklist') {
-    const ok = await askConfirm({
-      title: '移出全局黑名单',
-      message: `确定将用户 ${entry.user_id} 移出全局黑名单？移出后后续私信任务可能重新触达该用户。`,
-      confirmText: '确认移出',
-      danger: true,
-    })
-    if (!ok) return
-  }
+  if (isAccountScoped.value || removingUserId.value !== null || batchRemoving.value) return
   removingUserId.value = entry.user_id
   try {
+    if (entry.status === 'blacklist') {
+      const ok = await askConfirm({
+        title: '移出全局黑名单',
+        message: `确定将用户 ${entry.user_id} 移出全局黑名单？移出后后续私信任务可能重新触达该用户。`,
+        confirmText: '确认移出',
+        danger: true,
+      })
+      if (!ok) return
+    }
     await api.dedupRemove(entry.user_id)
+    if (isUnmounted) return
     dedupEntries.value = dedupEntries.value.filter((e) => e.user_id !== entry.user_id)
     selectedUserIds.value = selectedUserIds.value.filter((id) => id !== entry.user_id)
     await refreshDashboard()
-    toast(`已移除记录 ${entry.user_id}`, 'info')
+    if (!isUnmounted) toast(`已移除记录 ${entry.user_id}`, 'info')
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '移除去重记录失败', 'error')
   } finally {
-    removingUserId.value = null
+    if (!isUnmounted) removingUserId.value = null
   }
 }
 
 async function batchRemoveSelectedDedup() {
-  if (isAccountScoped.value || batchRemoving.value) return
-  const targets = visibleSelectedEntries.value
+  if (isAccountScoped.value || batchRemoving.value || removingUserId.value !== null) return
+  const targets = [...visibleSelectedEntries.value]
   if (targets.length === 0) return
   const blacklistCount = targets.filter((e) => e.status === 'blacklist').length
-  const ok = await askConfirm({
-    title: `批量移出 ${targets.length} 条防重/黑名单记录`,
-    message:
-      blacklistCount > 0
-        ? `当前勾选包含 ${blacklistCount} 条全局黑名单记录。移出后后续私信任务可能重新触达这些用户，确认批量移出？`
-        : `确定将已勾选的 ${targets.length} 条去重记录从账本中移除？移出后这些用户可被后续私信任务重新触达。`,
-    confirmText: `确认移出 (${targets.length})`,
-    danger: true,
-  })
-  if (!ok) return
   batchRemoving.value = true
   try {
+    const ok = await askConfirm({
+      title: `批量移出 ${targets.length} 条防重/黑名单记录`,
+      message:
+        blacklistCount > 0
+          ? `当前勾选包含 ${blacklistCount} 条全局黑名单记录。移出后后续私信任务可能重新触达这些用户，确认批量移出？`
+          : `确定将已勾选的 ${targets.length} 条去重记录从账本中移除？移出后这些用户可被后续私信任务重新触达。`,
+      confirmText: `确认移出 (${targets.length})`,
+      danger: true,
+    })
+    if (!ok) return
     const ids = targets.map((e) => e.user_id)
     const res = await api.dedupBatchRemove(ids)
+    if (isUnmounted) return
     const removedSet = new Set(ids)
     dedupEntries.value = dedupEntries.value.filter((e) => !removedSet.has(e.user_id))
     selectedUserIds.value = selectedUserIds.value.filter((id) => !removedSet.has(id))
     await refreshDashboard()
-    toast(`已批量移出 ${res.removed} 条防重/黑名单记录`, res.removed > 0 ? 'success' : 'info')
+    if (!isUnmounted) {
+      toast(`已批量移出 ${res.removed} 条防重/黑名单记录`, res.removed > 0 ? 'success' : 'info')
+    }
   } catch (e: any) {
-    toast(e.message || '批量移出失败', 'error')
+    if (!isUnmounted) toast(e?.message || '批量移出失败', 'error')
   } finally {
-    batchRemoving.value = false
+    if (!isUnmounted) batchRemoving.value = false
   }
 }
 
@@ -276,13 +331,18 @@ async function exportDedupCsv() {
     <div class="modal-panel flex max-h-[88dvh] w-full max-w-3xl flex-col overflow-hidden">
       <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] px-6 py-4">
         <div>
-          <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">私信去重账本与黑名单管理</h3>
-          <p class="tabular-nums mt-0.5 text-xs text-[var(--muted)]">
+          <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">
+            {{ isAccountScoped ? '私信黑名单批量添加' : '私信去重账本与黑名单管理' }}
+          </h3>
+          <p v-if="!isAccountScoped" class="tabular-nums mt-0.5 text-xs text-[var(--muted)]">
             总记录 {{ store.dedup.total }} 条（已发送 {{ store.dedup.sent }} / 黑名单或待确认 {{ store.dedup.pending }}）
+          </p>
+          <p v-else class="mt-0.5 text-xs text-[var(--muted)]">
+            标签隔离模式下可批量追加私信黑名单；跨分组的全局触达明细与导出仅对全局运营员/管理员开放。
           </p>
         </div>
         <div class="flex items-center gap-2">
-          <button class="btn btn-primary btn-xs" :disabled="exportingCsv" @click="exportDedupCsv">
+          <button v-if="!isAccountScoped" class="btn btn-primary btn-xs" :disabled="exportingCsv" @click="exportDedupCsv">
             <Download class="h-3 w-3" />
             {{ exportingCsv ? '导出中…' : hasActiveDedupFilter ? '导出筛选 CSV' : '导出 CSV' }}
           </button>
@@ -291,7 +351,7 @@ async function exportDedupCsv() {
       </div>
 
       <div class="space-y-3 border-b border-[var(--line-subtle)] bg-[var(--surface-alt)] px-6 py-3">
-        <div class="flex flex-wrap items-center gap-2">
+        <div v-if="!isAccountScoped" class="flex flex-wrap items-center gap-2">
           <div class="flex items-center gap-1 rounded-[6px] bg-[var(--surface)] p-0.5">
             <button
               v-for="tab in [
@@ -392,7 +452,10 @@ async function exportDedupCsv() {
         </div>
       </div>
 
-      <div class="table-wrap flex-1 overflow-y-auto px-2 py-2">
+      <div v-if="isAccountScoped" class="px-6 py-6 text-xs leading-relaxed text-[var(--muted)]">
+        当前子账号处于账号标签分组隔离模式（限 {{ store.allowedTags.map((t) => `#${t}`).join('、') }}）。为保护其他业务组客户隐私，全局防重明细浏览、导出及移出操作已自动隔离；您在上方加入的黑名单将立即在后续全部私信与监控任务中生效。
+      </div>
+      <div v-else class="table-wrap flex-1 overflow-y-auto px-2 py-2">
         <div v-if="dedupLoading" class="py-10 text-center text-xs text-[var(--muted)]">加载去重记录中…</div>
         <table v-else class="data-table">
           <thead>

@@ -9,7 +9,9 @@ use crate::api::AppState;
 use crate::auth::{AuthPrincipal, generate_api_key};
 use crate::error::{AppError, AppResult};
 use crate::models::{ApiKeyRecord, KnowledgeBaseEntry};
-use crate::notify::{format_kb_context, generate_ai_auto_reply, select_relevant_kb_entries};
+use crate::notify::{
+    format_kb_context, generate_ai_auto_reply, select_relevant_kb_entries_for_categories,
+};
 use crate::storage::now_str;
 
 // ---------- AI Knowledge Base (FAQ) ----------
@@ -57,17 +59,45 @@ fn ensure_unscoped_kb_mutation(principal: &AuthPrincipal) -> AppResult<()> {
     Ok(())
 }
 
+fn normalize_kb_category(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('#')
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(40)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 pub async fn save_kb(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<SaveKbReq>,
 ) -> AppResult<Json<KnowledgeBaseEntry>> {
     ensure_unscoped_kb_mutation(&principal)?;
-    let title: String = req.title.trim().chars().take(120).collect();
+    let title: String = req
+        .title
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect::<String>()
+        .trim()
+        .to_string();
     if title.is_empty() {
         return Err(AppError::bad_request("请填写知识库条目标题"));
     }
-    let content: String = req.content.trim().chars().take(4000).collect();
+    let content: String = req
+        .content
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .take(4000)
+        .collect::<String>()
+        .trim()
+        .to_string();
     if content.is_empty() {
         return Err(AppError::bad_request("请填写知识库标准解答或业务口径内容"));
     }
@@ -78,7 +108,15 @@ pub async fn save_kb(
     let keywords: Vec<String> = req
         .keywords
         .into_iter()
-        .map(|s| s.trim().chars().take(60).collect::<String>())
+        .map(|s| {
+            s.trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(60)
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
         .filter(|s| !s.is_empty() && seen_kw.insert(s.to_lowercase()))
         .take(30)
         .collect();
@@ -89,7 +127,7 @@ pub async fn save_kb(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(128).collect());
-    let category: String = req.category.trim().chars().take(40).collect();
+    let category = normalize_kb_category(&req.category);
     let always_include = req.always_include;
     let enabled = req.enabled;
     let priority = req.priority.clamp(1, 999);
@@ -226,21 +264,23 @@ pub async fn batch_toggle_kb(
     .await
     .map_err(|e| AppError::internal(format!("批量切换知识库线程异常: {e}")))??;
 
-    let action = if enabled {
-        "批量启用 AI 知识库"
-    } else {
-        "批量停用 AI 知识库"
-    };
-    state.tasks.append_audit_log(
-        "-",
-        action,
-        "成功",
-        &format!(
-            "已{} {updated} 条知识库条目（无需变更 {skipped} 条）",
-            if enabled { "启用" } else { "停用" }
-        ),
-        &principal.username,
-    );
+    if updated > 0 {
+        let action = if enabled {
+            "批量启用 AI 知识库"
+        } else {
+            "批量停用 AI 知识库"
+        };
+        state.tasks.append_audit_log(
+            "-",
+            action,
+            "成功",
+            &format!(
+                "已{} {updated} 条知识库条目（无需变更 {skipped} 条）",
+                if enabled { "启用" } else { "停用" }
+            ),
+            &principal.username,
+        );
+    }
     Ok(Json(json!({
         "ok": true,
         "enabled": enabled,
@@ -324,12 +364,12 @@ pub async fn manage_kb_category(
             ));
         }
     };
-    let from_clean: String = req.from_category.trim().chars().take(40).collect();
+    let from_clean = normalize_kb_category(&req.from_category);
     if from_clean.is_empty() {
         return Err(AppError::bad_request("请指定要操作的原知识库分类"));
     }
     let to_clean: String = if action == "rename" {
-        let t: String = req.to_category.trim().chars().take(40).collect();
+        let t = normalize_kb_category(&req.to_category);
         if t.is_empty() {
             return Err(AppError::bad_request("请输入改名或合并后的目标分类名称"));
         }
@@ -344,28 +384,27 @@ pub async fn manage_kb_category(
     let storage = state.storage.clone();
     let from_b = from_clean.clone();
     let to_b = to_clean.clone();
-    let updated = tokio::task::spawn_blocking(move || -> AppResult<usize> {
+    let (updated, updated_rules, updated_bots) = tokio::task::spawn_blocking(move || -> AppResult<(usize, usize, usize)> {
         let entries = storage.list_kb_entries()?;
         let now = now_str();
         let mut count = 0usize;
         for mut entry in entries {
-            let cur = entry.category.trim();
-            if cur.eq_ignore_ascii_case(&from_b) && cur != to_b {
+            let cur_norm = normalize_kb_category(&entry.category);
+            if cur_norm.eq_ignore_ascii_case(&from_b) && entry.category.trim() != to_b {
                 entry.category = to_b.clone();
                 entry.updated_at = now.clone();
                 storage.upsert_kb_entry(&entry)?;
                 count += 1;
             }
         }
-        // 同步联动自动回复规则中绑定的知识库分类白名单，防止改名或清空分类后规则检索断链
-        for mut rule in storage.list_auto_reply_rules()? {
-            if rule.kb_categories.is_empty() {
-                continue;
+        let rewrite_cats = |cats: &[String]| -> Option<Vec<String>> {
+            if cats.is_empty() {
+                return None;
             }
             let mut matched = false;
-            let mut next_cats: Vec<String> = Vec::with_capacity(rule.kb_categories.len());
-            for c in &rule.kb_categories {
-                let ct = c.trim();
+            let mut next_cats: Vec<String> = Vec::with_capacity(cats.len());
+            for c in cats {
+                let ct = normalize_kb_category(c);
                 if ct.is_empty() {
                     continue;
                 }
@@ -376,31 +415,71 @@ pub async fn manage_kb_category(
                     {
                         next_cats.push(to_b.clone());
                     }
-                } else if !next_cats.iter().any(|x| x.eq_ignore_ascii_case(ct)) {
-                    next_cats.push(ct.to_string());
+                } else if !next_cats.iter().any(|x| x.eq_ignore_ascii_case(&ct)) {
+                    next_cats.push(ct);
                 }
             }
-            if matched && next_cats != rule.kb_categories {
+            if matched && next_cats != cats {
+                Some(next_cats)
+            } else {
+                None
+            }
+        };
+        // 同步联动自动回复规则中绑定的知识库分类白名单，防止改名或清空分类后规则检索断链
+        let mut rule_count = 0usize;
+        for mut rule in storage.list_auto_reply_rules()? {
+            if let Some(next_cats) = rewrite_cats(&rule.kb_categories) {
                 rule.kb_categories = next_cats;
                 rule.updated_at = now.clone();
                 storage.upsert_auto_reply_rule(&rule)?;
+                rule_count += 1;
             }
         }
-        Ok(count)
+        // 同步联动多 Bot 矩阵中绑定的知识库分类白名单（使用原子原位更新，避免覆盖运行中 Bot 的游标与收发计数）
+        let mut bot_count = 0usize;
+        for bot in storage.list_managed_bots()? {
+            if rewrite_cats(&bot.kb_categories).is_some() {
+                let mut mutated = false;
+                let now_c = now.clone();
+                storage.update_managed_bot_in_place(&bot.id, |fresh| {
+                    if let Some(next_cats) = rewrite_cats(&fresh.kb_categories) {
+                        fresh.kb_categories = next_cats;
+                        fresh.updated_at = now_c.clone();
+                        mutated = true;
+                    }
+                })?;
+                if mutated {
+                    bot_count += 1;
+                }
+            }
+        }
+        Ok((count, rule_count, bot_count))
     })
     .await
     .map_err(|e| AppError::internal(format!("知识库分类治理线程异常: {e}")))??;
 
-    if updated > 0 {
+    if updated > 0 || updated_rules > 0 || updated_bots > 0 {
+        let mut extras = Vec::new();
+        if updated_rules > 0 {
+            extras.push(format!("{updated_rules} 条自动回复规则"));
+        }
+        if updated_bots > 0 {
+            extras.push(format!("{updated_bots} 个 Bot"));
+        }
+        let extra_suffix = if extras.is_empty() {
+            String::new()
+        } else {
+            format!("，同步联动 {} 分类白名单", extras.join("、"))
+        };
         let (op_label, detail) = if action == "rename" {
             (
                 "全局知识库分类改名/合并",
-                format!("「{from_clean}」→「{to_clean}」，更新 {updated} 条知识条目"),
+                format!("「{from_clean}」→「{to_clean}」，更新 {updated} 条知识条目{extra_suffix}"),
             )
         } else {
             (
                 "全局清空知识库分类",
-                format!("已从 {updated} 条知识条目清除分类「{from_clean}」"),
+                format!("已从 {updated} 条知识条目清除分类「{from_clean}」{extra_suffix}"),
             )
         };
         state.tasks.append_audit_log(
@@ -417,6 +496,8 @@ pub async fn manage_kb_category(
         "from_category": from_clean,
         "to_category": to_clean,
         "updated": updated,
+        "updated_rules": updated_rules,
+        "updated_bots": updated_bots,
     })))
 }
 
@@ -448,29 +529,53 @@ pub fn parse_kb_bulk_import(
         return Err(AppError::bad_request("请粘贴 JSON 数组或 Markdown 分段 FAQ 内容"));
     }
     let now = now_str();
-    let fallback_cat: String = default_category.trim().chars().take(40).collect();
+    let fallback_cat = normalize_kb_category(default_category);
     let mut entries = Vec::new();
 
     if trimmed.starts_with('[') {
         let items: Vec<BulkKbJsonItem> = serde_json::from_str(trimmed)
             .map_err(|e| AppError::bad_request(format!("知识库 JSON 格式无效: {e}")))?;
         for it in items.into_iter().take(200) {
-            let title: String = it.title.trim().chars().take(120).collect();
-            let content: String = it.content.trim().chars().take(4000).collect();
+            let title: String = it
+                .title
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(120)
+                .collect::<String>()
+                .trim()
+                .to_string();
+            let content: String = it
+                .content
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control() || *c == '\n')
+                .take(4000)
+                .collect::<String>()
+                .trim()
+                .to_string();
             if title.is_empty() || content.is_empty() {
                 continue;
             }
-            let cat_raw = it.category.trim();
-            let category = if cat_raw.is_empty() {
+            let cat_norm = normalize_kb_category(&it.category);
+            let category = if cat_norm.is_empty() {
                 fallback_cat.clone()
             } else {
-                cat_raw.chars().take(40).collect()
+                cat_norm
             };
             let mut seen_kw = std::collections::HashSet::new();
             let keywords: Vec<String> = it
                 .keywords
                 .into_iter()
-                .map(|s| s.trim().chars().take(60).collect::<String>())
+                .map(|s| {
+                    s.trim()
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(60)
+                        .collect::<String>()
+                        .trim()
+                        .to_string()
+                })
                 .filter(|s| !s.is_empty() && seen_kw.insert(s.to_lowercase()))
                 .take(30)
                 .collect();
@@ -500,13 +605,29 @@ pub fn parse_kb_bulk_import(
                      kws: &mut Vec<String>,
                      kw_seen: &mut std::collections::HashSet<String>,
                      lines: &mut Vec<String>| {
-            let t: String = title.trim().chars().take(120).collect();
-            let body: String = lines.join("\n").trim().chars().take(4000).collect();
+            let t: String = title
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(120)
+                .collect::<String>()
+                .trim()
+                .to_string();
+            let body: String = lines
+                .join("\n")
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control() || *c == '\n')
+                .take(4000)
+                .collect::<String>()
+                .trim()
+                .to_string();
             if !t.is_empty() && !body.is_empty() && entries.len() < 200 {
-                let entry_cat: String = if cat.trim().is_empty() {
+                let norm_cat = normalize_kb_category(cat);
+                let entry_cat: String = if norm_cat.is_empty() {
                     fallback_cat.clone()
                 } else {
-                    cat.trim().chars().take(40).collect()
+                    norm_cat
                 };
                 entries.push(KnowledgeBaseEntry {
                     id: uuid::Uuid::new_v4().to_string(),
@@ -563,9 +684,9 @@ pub fn parse_kb_bulk_import(
                     }
                 });
             if let Some(rest) = cat_rest {
-                let c = rest.trim();
+                let c = normalize_kb_category(rest);
                 if !c.is_empty() {
-                    cur_category = c.chars().take(40).collect();
+                    cur_category = c;
                 }
                 continue;
             }
@@ -586,7 +707,14 @@ pub fn parse_kb_bulk_import(
                     if cur_keywords.len() >= 30 {
                         break;
                     }
-                    let clean: String = part.trim().chars().take(60).collect();
+                    let clean: String = part
+                        .trim()
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(60)
+                        .collect::<String>()
+                        .trim()
+                        .to_string();
                     if !clean.is_empty() && cur_kw_seen.insert(clean.to_lowercase()) {
                         cur_keywords.push(clean);
                     }
@@ -716,9 +844,12 @@ pub struct TestKbReq {
     pub with_ai: bool,
     #[serde(default)]
     pub rule_prompt: String,
+    /// 可选：模拟限定检索的知识库分类白名单（留空表示全库检索，与自动回复规则 / 多 Bot 矩阵分类隔离完全一致）
+    #[serde(default)]
+    pub categories: Vec<String>,
 }
 
-/// 在线模拟客户提问：即时预览命中的企业知识库 FAQ 条目，并可选调用大模型试生成真实回复效果。
+/// 在线模拟客户提问：即时预览命中的企业知识库 FAQ 条目（支持分类白名单隔离模拟），并可选调用大模型试生成真实回复效果。
 pub async fn test_kb(
     State(state): State<AppState>,
     Json(req): Json<TestKbReq>,
@@ -733,13 +864,28 @@ pub async fn test_kb(
     if req.rule_prompt.chars().count() > 8000 {
         return Err(AppError::bad_request("规则提示词长度不能超过 8000 字符"));
     }
+    if req.categories.len() > 200 {
+        return Err(AppError::bad_request("知识库分类筛选输入项过多（上限 200 项）"));
+    }
+    let clean_cats: Vec<String> = req
+        .categories
+        .iter()
+        .map(|c| normalize_kb_category(c))
+        .filter(|c| !c.is_empty())
+        .take(30)
+        .collect();
+    if !req.categories.is_empty() && clean_cats.is_empty() {
+        return Err(AppError::bad_request(
+            "知识库分类筛选参数无效（请勿全为空白、# 或控制字符；如需全库检索请传空数组 []）",
+        ));
+    }
     let storage = state.storage.clone();
     let q_owned = q.to_string();
     let with_ai = req.with_ai;
     let (matched, context, settings_opt) = tokio::task::spawn_blocking(
         move || -> AppResult<(Vec<KnowledgeBaseEntry>, String, Option<crate::models::AppSettings>)> {
             let all = storage.list_kb_entries()?;
-            let matched = select_relevant_kb_entries(&all, &q_owned, 6);
+            let matched = select_relevant_kb_entries_for_categories(&all, &q_owned, &clean_cats, 6);
             let context = format_kb_context(&matched);
             let settings = if with_ai {
                 Some(storage.get_settings()?)
@@ -823,8 +969,11 @@ fn normalize_api_key_tags(raw: &[String]) -> AppResult<Vec<String>> {
                 .trim_start_matches('#')
                 .trim()
                 .chars()
+                .filter(|c| !c.is_control())
                 .take(32)
-                .collect();
+                .collect::<String>()
+                .trim()
+                .to_string();
             if !clean.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&clean)) {
                 if out.len() >= 20 {
                     return Err(AppError::bad_request("API Key 授权标签最多配置 20 个"));
@@ -846,7 +995,15 @@ pub async fn create_api_key(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<CreateApiKeyReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let name: String = req.name.trim().chars().take(80).collect();
+    let name: String = req
+        .name
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect::<String>()
+        .trim()
+        .to_string();
     if name.is_empty() {
         return Err(AppError::bad_request("请填写 API Key 名称（例如：n8n 线索对接）"));
     }
@@ -868,11 +1025,20 @@ pub async fn create_api_key(
         last_used_at: String::new(),
         created_at: now_str(),
     };
+    const MAX_API_KEYS: usize = 200;
     let st = state.storage.clone();
     let rec_save = rec.clone();
-    tokio::task::spawn_blocking(move || st.upsert_api_key(&rec_save))
-        .await
-        .map_err(|e| AppError::internal(format!("创建 API Key 线程异常: {e}")))??;
+    tokio::task::spawn_blocking(move || -> AppResult<()> {
+        let all = st.list_api_keys()?;
+        if all.len() >= MAX_API_KEYS {
+            return Err(AppError::bad_request(format!(
+                "单个面板最多签发 {MAX_API_KEYS} 个开放 API Key，请先吊销不再使用的旧密钥"
+            )));
+        }
+        st.upsert_api_key(&rec_save)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("创建 API Key 线程异常: {e}")))??;
     state.tasks.append_audit_log(
         "-",
         "签发开放 API Key",
@@ -910,7 +1076,14 @@ pub async fn update_api_key(
     }
     let is_self_key = principal.api_key_id.as_deref() == Some(id.as_str());
     let next_name: Option<String> = if let Some(ref raw_name) = req.name {
-        let cleaned: String = raw_name.trim().chars().take(80).collect();
+        let cleaned: String = raw_name
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(80)
+            .collect::<String>()
+            .trim()
+            .to_string();
         if cleaned.is_empty() {
             return Err(AppError::bad_request("API Key 名称不能为空"));
         }

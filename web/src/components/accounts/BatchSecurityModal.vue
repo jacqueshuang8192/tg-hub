@@ -4,7 +4,7 @@
  *
  * 2FA 密码仅提交至后端短期进程内存令牌，绝不写入数据库、任务配置或操作日志。
  */
-import { ref, watch } from 'vue'
+import { onBeforeUnmount, ref, watch } from 'vue'
 import { KeyRound, Laptop, ShieldCheck, ShieldOff } from 'lucide-vue-next'
 import { api } from '../../api/client'
 import { useEscapeKey } from '../../composables/useEscapeKey'
@@ -55,6 +55,10 @@ const twofaHint = ref('')
 const interval = ref(3)
 const concurrency = ref(2)
 const submitting = ref(false)
+let isUnmounted = false
+onBeforeUnmount(() => {
+  isUnmounted = true
+})
 
 watch(
   () => props.open,
@@ -115,20 +119,22 @@ async function submitHarden() {
   if (kickOtherDevices.value) actions.push('踢出其他所有设备')
   if (setTwofa.value) actions.push('统一更新 2FA 云密码')
 
-  const ok = await askConfirm({
-    title: `确认批量安全加固（${props.accountIds.length} 个账号）`,
-    message: `即将对所选 ${props.accountIds.length} 个账号执行：${actions.join('、')}。\n${kickOtherDevices.value ? '注意：踢出其他设备会立即下线该号在其他终端的登录态。\n' : ''}${setTwofa.value ? '请务必妥善记下您输入的新 2FA 云密码，系统出于安全考虑不会在数据库中保存明文密码。' : ''}`,
-    confirmText: '开始执行加固',
-    danger: kickOtherDevices.value || setTwofa.value,
-  })
-  if (!ok) return
-  const targetIds = [...props.accountIds]
-  if (targetIds.length === 0) {
-    return toast('所选账号已失效，请重新勾选', 'error')
-  }
-
+  const snapshotIds = [...props.accountIds]
   submitting.value = true
   try {
+    const ok = await askConfirm({
+      title: `确认批量安全加固（${snapshotIds.length} 个账号）`,
+      message: `即将对所选 ${snapshotIds.length} 个账号执行：${actions.join('、')}。\n${kickOtherDevices.value ? '注意：踢出其他设备会立即下线该号在其他终端的登录态。\n' : ''}${setTwofa.value ? '请务必妥善记下您输入的新 2FA 云密码，系统出于安全考虑不会在数据库中保存明文密码。' : ''}`,
+      confirmText: '开始执行加固',
+      danger: kickOtherDevices.value || setTwofa.value,
+    })
+    if (!ok || isUnmounted) return
+    const aliveIds = new Set(store.accounts.map((a) => a.id))
+    const targetIds = aliveIds.size > 0 ? snapshotIds.filter((id) => aliveIds.has(id)) : snapshotIds
+    if (targetIds.length === 0) {
+      toast('所选账号已失效，请重新勾选', 'error')
+      return
+    }
     const task = await api.startBatchSecurityHarden({
       account_ids: targetIds,
       hide_phone: hidePhone.value,
@@ -146,18 +152,19 @@ async function submitHarden() {
       current_twofa_password: setTwofa.value ? currentTwofaPass.value : '',
       new_twofa_password: setTwofa.value ? newTwofaPass.value : '',
       twofa_hint: setTwofa.value ? twofaHint.value.trim() : '',
-      interval: Math.max(0, Number(interval.value) || 0),
+      interval: Math.floor(Math.max(0, Math.min(600, Number(interval.value) || 0))),
       concurrency: concurrency.value,
     })
-    toast(`已启动批量安全加固任务（${props.accountIds.length} 个账号）`, 'success')
+    if (isUnmounted) return
+    toast(`已启动批量安全加固任务（${targetIds.length} 个账号）`, 'success')
     currentTwofaPass.value = ''
     newTwofaPass.value = ''
     emit('close')
     store.detailTaskId = task.id
   } catch (e: any) {
-    toast(e.message || '启动批量安全加固失败', 'error')
+    if (!isUnmounted) toast(e?.message || '启动批量安全加固失败', 'error')
   } finally {
-    submitting.value = false
+    if (!isUnmounted) submitting.value = false
   }
 }
 
@@ -318,7 +325,7 @@ useEscapeKey(
                 </div>
               </div>
             </label>
-            <div v-if="setTwofa" class="grid grid-cols-1 gap-2 pt-1 sm:grid-cols-2">
+            <form v-if="setTwofa" class="grid grid-cols-1 gap-2 pt-1 sm:grid-cols-2" @submit.prevent>
               <div>
                 <label class="mb-1 block text-[11px] text-[var(--muted)]">原 2FA 密码（未开启过可留空）</label>
                 <input
@@ -347,7 +354,7 @@ useEscapeKey(
                   placeholder="如：团队统一密码"
                 />
               </div>
-            </div>
+            </form>
           </div>
         </div>
 

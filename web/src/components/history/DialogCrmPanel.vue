@@ -7,7 +7,7 @@
  * 2. AI 对话洞察与意向评级卡片（支持一键将摘要与标签写入 CRM）；
  * 3. 可展开的客服协同备注、定时回访提醒（+2h / 明早 10:00 / 24h）与拉黑防重栏。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   Ban,
   CheckCircle2,
@@ -75,6 +75,11 @@ const savingSummaryToCrm = ref(false)
 const editingLeadProfile = ref(false)
 const leadTagDraft = ref('')
 const leadNoteDraft = ref('')
+let isUnmounted = false
+
+onBeforeUnmount(() => {
+  isUnmounted = true
+})
 
 function openLeadProfileEditor() {
   if (!props.activeLead) return
@@ -91,7 +96,11 @@ async function saveLeadProfileInline() {
   if (!props.isPrivateCustomer || !props.activeLead || quickSavingLead.value) return
   const reqDialogId = props.dialog.dialog_id
   const reqKey = `${props.accountId}:${reqDialogId}`
-  const cleanTag = leadTagDraft.value.trim().replace(/^#+/, '').trim()
+  const rawTag = leadTagDraft.value.trim()
+  const cleanTag = rawTag.replace(/^#+/, '').replace(/[\u0000-\u001F\u007F]/g, '').trim()
+  if (rawTag && !cleanTag) {
+    return toast('CRM 标签格式无效（请勿仅包含 # 或控制字符；如需清空标签请留空）', 'error')
+  }
   const cleanNote = leadNoteDraft.value.trim()
   quickSavingLead.value = true
   try {
@@ -106,16 +115,16 @@ async function saveLeadProfileInline() {
       clear_tag: !cleanTag,
       clear_note: !cleanNote,
     })
-    if (`${props.accountId}:${props.dialog.dialog_id}` === reqKey) {
+    if (!isUnmounted && `${props.accountId}:${props.dialog.dialog_id}` === reqKey) {
       editingLeadProfile.value = false
       if (res.lead) emit('lead-updated', res.lead)
       else emit('reload-lead', reqDialogId)
     }
-    toast('已更新该客户的 CRM 标签与档案备注', 'success')
+    if (!isUnmounted) toast('已更新该客户的 CRM 标签与档案备注', 'success')
   } catch (e: any) {
-    toast(e.message || '保存 CRM 档案失败', 'error')
+    if (!isUnmounted) toast(e?.message || '保存 CRM 档案失败', 'error')
   } finally {
-    quickSavingLead.value = false
+    if (!isUnmounted) quickSavingLead.value = false
   }
 }
 
@@ -187,15 +196,16 @@ async function saveDialogFollowUp(value: string) {
       status: cur?.status || 'following',
       follow_up_at: cleaned,
     })
+    if (isUnmounted) return
     emit('note-saved', saved)
     if (`${props.accountId}:${props.dialog.dialog_id}` === reqKey) {
       crmFollowUpDraft.value = toLocalDatetimeInputValue(saved.follow_up_at)
     }
     toast(cleaned ? `已设定回访提醒：${cleaned}` : '已清除该对话回访提醒', 'success')
   } catch (e: any) {
-    toast(e.message || '保存回访提醒失败', 'error')
+    if (!isUnmounted) toast(e?.message || '保存回访提醒失败', 'error')
   } finally {
-    crmSaving.value = false
+    if (!isUnmounted) crmSaving.value = false
   }
 }
 
@@ -218,23 +228,34 @@ function applyQuickFollowUp(preset: '2h' | 'tomorrow10' | '24h' | 'clear') {
 
 async function saveDialogCrmNote() {
   if (!props.accountId || isNoteSaving.value) return
+  const reqAccountId = props.accountId
+  const reqDialogId = props.dialog.dialog_id
+  const reqKey = `${reqAccountId}:${reqDialogId}`
   crmSaving.value = true
   try {
     const cur = props.dialogNote
+    const followUpChanged = crmFollowUpDraft.value !== lastSyncedFollowUp
+    const followUpVal = followUpChanged
+      ? crmFollowUpDraft.value.trim().replace('T', ' ').slice(0, 16)
+      : cur?.follow_up_at || undefined
     const saved = await api.saveInboxNote({
-      account_id: props.accountId,
-      dialog_id: props.dialog.dialog_id,
+      account_id: reqAccountId,
+      dialog_id: reqDialogId,
       assignee: cur?.assignee || '__self__',
       note: crmNoteDraft.value.trim(),
       status: cur?.status || 'following',
-      follow_up_at: cur?.follow_up_at || undefined,
+      follow_up_at: followUpVal,
     })
+    if (isUnmounted) return
     emit('note-saved', saved)
+    if (`${props.accountId}:${props.dialog.dialog_id}` === reqKey) {
+      crmFollowUpDraft.value = toLocalDatetimeInputValue(saved.follow_up_at)
+    }
     toast('客服会话备注已保存', 'success')
   } catch (e: any) {
-    toast(e.message || '保存备注失败', 'error')
+    if (!isUnmounted) toast(e?.message || '保存备注失败', 'error')
   } finally {
-    crmSaving.value = false
+    if (!isUnmounted) crmSaving.value = false
   }
 }
 
@@ -242,17 +263,19 @@ async function clearDialogCrmNote() {
   if (!props.accountId || isNoteSaving.value) return
   const reqAccountId = props.accountId
   const reqDialogId = props.dialog.dialog_id
+  const reqTitle = props.dialog.title
   const reqKey = `${reqAccountId}:${reqDialogId}`
-  const ok = await askConfirm({
-    title: '清空会话协同备注与认领',
-    message: `确定清空与「${props.dialog.title}」的客服协同备注、认领人与定时回访提醒？清空后不可恢复。`,
-    confirmText: '确认清空',
-    danger: true,
-  })
-  if (!ok || isNoteSaving.value) return
   crmSaving.value = true
   try {
+    const ok = await askConfirm({
+      title: '清空会话协同备注与认领',
+      message: `确定清空与「${reqTitle}」的客服协同备注、认领人与定时回访提醒？清空后不可恢复。`,
+      confirmText: '确认清空',
+      danger: true,
+    })
+    if (!ok || isUnmounted) return
     await api.deleteInboxNote(reqAccountId, reqDialogId)
+    if (isUnmounted) return
     emit('note-cleared', { accountId: reqAccountId, dialogId: reqDialogId })
     if (`${props.accountId}:${props.dialog.dialog_id}` === reqKey) {
       crmNoteDraft.value = ''
@@ -260,9 +283,9 @@ async function clearDialogCrmNote() {
     }
     toast('已清空该会话的协同备注与认领记录', 'info')
   } catch (e: any) {
-    toast(e.message || '清空备注失败', 'error')
+    if (!isUnmounted) toast(e?.message || '清空备注失败', 'error')
   } finally {
-    crmSaving.value = false
+    if (!isUnmounted) crmSaving.value = false
   }
 }
 
@@ -270,6 +293,11 @@ async function quickSaveCustomerToPool(status: LeadCrmStatus, preserveExistingNo
   if (!props.isPrivateCustomer || quickSavingLead.value) return
   const reqDialogId = props.dialog.dialog_id
   const reqKey = `${props.accountId}:${reqDialogId}`
+  const rawQuickTag = crmQuickTagDraft.value.trim()
+  const cleanQuickTag = rawQuickTag.replace(/^#+/, '').replace(/[\u0000-\u001F\u007F]/g, '').trim()
+  if (rawQuickTag && !cleanQuickTag) {
+    return toast('客户标签格式无效（请勿仅包含 # 或控制字符；不打标签请留空）', 'error')
+  }
   quickSavingLead.value = true
   try {
     const res = await api.quickSaveInboxLead({
@@ -278,9 +306,10 @@ async function quickSaveCustomerToPool(status: LeadCrmStatus, preserveExistingNo
       name: props.dialog.title || '',
       phone: props.dialog.phone || '',
       status,
-      tag: crmQuickTagDraft.value.trim() || undefined,
+      tag: cleanQuickTag || undefined,
       note: preserveExistingNote ? '' : crmNoteDraft.value.trim(),
     })
+    if (isUnmounted) return
     if (`${props.accountId}:${props.dialog.dialog_id}` === reqKey) {
       crmQuickTagDraft.value = ''
       if (res.lead) {
@@ -298,9 +327,9 @@ async function quickSaveCustomerToPool(status: LeadCrmStatus, preserveExistingNo
     }
     toast(`已更新客户 CRM 状态为「${labelMap[status]}」`, 'success')
   } catch (e: any) {
-    toast(e.message || '线索建档失败', 'error')
+    if (!isUnmounted) toast(e?.message || '线索建档失败', 'error')
   } finally {
-    quickSavingLead.value = false
+    if (!isUnmounted) quickSavingLead.value = false
   }
 }
 
@@ -308,16 +337,17 @@ async function quickBlacklistCustomer() {
   if (!props.isPrivateCustomer || blacklisting.value) return
   const reqDialogId = props.dialog.dialog_id
   const reqTitle = props.dialog.title
-  const ok = await askConfirm({
-    title: '一键拉黑该客户（加入私信防重黑名单）',
-    message: `确定将「${reqTitle}」(${reqDialogId}) 加入全局私信黑名单？后续监控与私信任务将永久跳过该用户。`,
-    confirmText: '确认拉黑',
-    danger: true,
-  })
-  if (!ok) return
   blacklisting.value = true
   try {
+    const ok = await askConfirm({
+      title: '一键拉黑该客户（加入私信防重黑名单）',
+      message: `确定将「${reqTitle}」(${reqDialogId}) 加入全局私信黑名单？后续监控与私信任务将永久跳过该用户。`,
+      confirmText: '确认拉黑',
+      danger: true,
+    })
+    if (!ok || isUnmounted) return
     const res = await api.quickBlacklistInboxUser(reqDialogId, reqTitle)
+    if (isUnmounted) return
     if (props.dialog.dialog_id === reqDialogId) {
       emit('blacklisted-changed', true)
       if (res.lead) emit('lead-updated', res.lead)
@@ -325,9 +355,9 @@ async function quickBlacklistCustomer() {
     }
     toast('已加入全局私信黑名单并同步标记 CRM 为「已忽略」', 'success')
   } catch (e: any) {
-    toast(e.message || '拉黑失败', 'error')
+    if (!isUnmounted) toast(e?.message || '拉黑失败', 'error')
   } finally {
-    blacklisting.value = false
+    if (!isUnmounted) blacklisting.value = false
   }
 }
 
@@ -335,15 +365,16 @@ async function quickUnblacklistCustomer() {
   if (!props.isPrivateCustomer || !canUnblacklist.value || blacklisting.value) return
   const reqDialogId = props.dialog.dialog_id
   const reqTitle = props.dialog.title
-  const ok = await askConfirm({
-    title: '将客户移出全局私信黑名单',
-    message: `确定将「${reqTitle}」(${reqDialogId}) 移出全局私信黑名单？移出后若需恢复跟进，可在上方调整其 CRM 跟进阶段。`,
-    confirmText: '确认移出',
-  })
-  if (!ok) return
   blacklisting.value = true
   try {
+    const ok = await askConfirm({
+      title: '将客户移出全局私信黑名单',
+      message: `确定将「${reqTitle}」(${reqDialogId}) 移出全局私信黑名单？移出后若需恢复跟进，可在上方调整其 CRM 跟进阶段。`,
+      confirmText: '确认移出',
+    })
+    if (!ok || isUnmounted) return
     const res = await api.quickUnblacklistInboxUser(reqDialogId)
+    if (isUnmounted) return
     if (props.dialog.dialog_id === reqDialogId) {
       emit('blacklisted-changed', false)
       if (res.lead) emit('lead-updated', res.lead)
@@ -351,9 +382,9 @@ async function quickUnblacklistCustomer() {
     }
     toast(res.removed ? '已将该客户移出全局私信黑名单' : '该客户当前不在全局黑名单中', 'success')
   } catch (e: any) {
-    toast(e.message || '移出黑名单失败', 'error')
+    if (!isUnmounted) toast(e?.message || '移出黑名单失败', 'error')
   } finally {
-    blacklisting.value = false
+    if (!isUnmounted) blacklisting.value = false
   }
 }
 
@@ -375,15 +406,16 @@ async function applyAiSummaryToCrm() {
       tag: primaryTag || undefined,
       note: noteText,
     })
+    if (isUnmounted) return
     if (`${props.accountId}:${props.dialog.dialog_id}` === reqKey) {
       if (res.lead) emit('lead-updated', res.lead)
       else emit('reload-lead', reqDialogId)
     }
     toast('已将 AI 对话摘要、意向标签与建议阶段写入 CRM 档案', 'success')
   } catch (e: any) {
-    toast(e.message || '写入 CRM 失败', 'error')
+    if (!isUnmounted) toast(e?.message || '写入 CRM 失败', 'error')
   } finally {
-    savingSummaryToCrm.value = false
+    if (!isUnmounted) savingSummaryToCrm.value = false
   }
 }
 

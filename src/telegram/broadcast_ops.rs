@@ -98,26 +98,47 @@ pub fn apply_message_options(mut msg: InputMessage, no_webpage: bool, silent: bo
     msg
 }
 
-/// 从 Telegram `Updates` 响应中提取新发出消息的 `msg_id`（用于发新删旧覆盖模式）。
-fn extract_sent_msg_id_from_updates(updates: &tl::enums::Updates) -> Option<i32> {
-    let inspect_update = |u: &tl::enums::Update| -> Option<i32> {
-        match u {
+/// 从 Telegram `Updates` 响应中精准提取本端新发出消息的 `msg_id`（用于发新删旧覆盖模式与定时自毁）。
+/// 优先按 `random_ids` 精确匹配 `Update::MessageId`，其次仅接受己方发出的（`msg.out == true`）新消息事件，
+/// 杜绝活跃大群并发推送他人的入站消息时误把他人消息 ID 当作己方消息撤回。
+pub(crate) fn extract_sent_msg_id_from_updates(
+    updates: &tl::enums::Updates,
+    random_ids: &[i64],
+) -> Option<i32> {
+    let inspect_list = |list: &[tl::enums::Update]| -> Option<i32> {
+        // 1. 最精确：命中本次请求携带的 random_id 对应的 Update::MessageId
+        if !random_ids.is_empty() {
+            if let Some(id) = list.iter().find_map(|u| match u {
+                tl::enums::Update::MessageId(m) if random_ids.contains(&m.random_id) => Some(m.id),
+                _ => None,
+            }) {
+                return Some(id);
+            }
+        }
+        // 2. 次优：未传 random_id 时匹配首个 Update::MessageId
+        if let Some(id) = list.iter().find_map(|u| match u {
             tl::enums::Update::MessageId(m) => Some(m.id),
+            _ => None,
+        }) {
+            return Some(id);
+        }
+        // 3. 兜底：仅接受己方发出的 NewMessage / NewChannelMessage（msg.out == true）
+        list.iter().find_map(|u| match u {
             tl::enums::Update::NewMessage(m) => match &m.message {
-                tl::enums::Message::Message(msg) => Some(msg.id),
+                tl::enums::Message::Message(msg) if msg.out => Some(msg.id),
                 _ => None,
             },
             tl::enums::Update::NewChannelMessage(m) => match &m.message {
-                tl::enums::Message::Message(msg) => Some(msg.id),
+                tl::enums::Message::Message(msg) if msg.out => Some(msg.id),
                 _ => None,
             },
             _ => None,
-        }
+        })
     };
     match updates {
         tl::enums::Updates::UpdateShortSentMessage(s) => Some(s.id),
-        tl::enums::Updates::Updates(u) => u.updates.iter().find_map(inspect_update),
-        tl::enums::Updates::Combined(u) => u.updates.iter().find_map(inspect_update),
+        tl::enums::Updates::Updates(u) => inspect_list(&u.updates),
+        tl::enums::Updates::Combined(u) => inspect_list(&u.updates),
         _ => None,
     }
 }
@@ -177,7 +198,7 @@ pub async fn forward_messages_batch_with_options(
         from_ephemeral: false,
         from_peer: source_peer.into(),
         id: msg_ids.to_vec(),
-        random_id,
+        random_id: random_id.clone(),
         to_peer: target_peer.into(),
         top_msg_id,
         reply_to: None,
@@ -191,7 +212,7 @@ pub async fn forward_messages_batch_with_options(
         suggested_post: None,
     };
     let updates = client.invoke(&req).await?;
-    Ok(extract_sent_msg_id_from_updates(&updates))
+    Ok(extract_sent_msg_id_from_updates(&updates, &random_id))
 }
 
 /// 清洗待发送附件文件名：仅保留安全基名、去除路径分隔符与控制字符并限制在 128 字符以内。
@@ -372,6 +393,11 @@ pub async fn resolve_forward_source(
         tl::enums::Message::Empty(_) => {
             return Err(AppError::bad_request("频道消息不存在或不可访问"));
         }
+        tl::enums::Message::Service(_) => {
+            return Err(AppError::bad_request(
+                "该编号对应的是系统服务消息（如修改群名、置顶等通知），Telegram 不支持转发，请选择普通内容消息",
+            ));
+        }
         tl::enums::Message::Message(m) if m.noforwards => {
             return Err(AppError::bad_request("该频道消息禁止转发"));
         }
@@ -387,7 +413,8 @@ pub async fn resolve_forward_source(
 pub enum SendOutcome {
     Sent {
         note: String,
-        msg_id: Option<i32>,
+        /// 已发送成功的全部消息 ID（单条消息为 1 项，多图相册为完整相册全部消息 ID，确保覆盖撤回与定时自毁全量清理不残留）
+        msg_ids: Vec<i32>,
     },
     Stopped,
     /// 该群触发长时慢速模式（超过内联等待阈值），本条延后/跳过以防阻塞该账号其余目标群
@@ -554,8 +581,187 @@ pub async fn send_photo_with_cache_opts(
     Ok((sent.id(), sent.media()))
 }
 
+/// 渲染并校验广播/试投投票的动态变量与 Spintax 结果：
+/// - 严格按 Telegram 协议 UTF-16 码元上限裁剪问题（255）与选项（100），避免含代理对表情时触发 `POLL_QUESTION_INVALID` / `POLL_OPTION_INVALID`；
+/// - 知识问答模式（Quiz）严格保留非空选项索引，拦截渲染为空或渲染后重名的选项，杜绝 `correct_option` 静默偏移错指答案；
+/// - 普通投票模式自动对大小写无关的重复渲染选项保序去重（避免 Spintax 碰撞触发 `POLL_OPTION_DUPLICATE`），去重后少于 2 项时明确报错。
+pub fn render_validated_poll_content(
+    poll: &crate::models::BroadcastPollConfig,
+    ctx: &TemplateContext<'_>,
+) -> AppResult<(String, Vec<String>)> {
+    let raw_q = render_message_template_for_mode(&poll.question, ctx, "plain");
+    let q = truncate_telegram_text(raw_q.trim(), 255).trim().to_string();
+    if q.is_empty() {
+        return Err(AppError::bad_request(
+            "渲染后的投票问题为空（请检查动态变量或 Spintax 模板）",
+        ));
+    }
+    let configured_opts: Vec<&str> = poll
+        .options
+        .iter()
+        .map(|o| o.trim())
+        .filter(|o| !o.is_empty())
+        .take(10)
+        .collect();
+    let mut opts: Vec<String> = Vec::with_capacity(configured_opts.len());
+    let mut seen_lower = std::collections::HashSet::new();
+    for raw_opt in configured_opts {
+        let rendered = render_message_template_for_mode(raw_opt, ctx, "plain");
+        let clean = truncate_telegram_text(rendered.trim(), 100)
+            .trim()
+            .to_string();
+        if clean.is_empty() {
+            if poll.quiz {
+                return Err(AppError::bad_request(
+                    "知识问答模式下有选项渲染结果为空（请检查动态变量或 Spintax 模板）",
+                ));
+            }
+            continue;
+        }
+        let key = clean.to_lowercase();
+        if !seen_lower.insert(key) {
+            if poll.quiz {
+                return Err(AppError::bad_request(format!(
+                    "知识问答模式下渲染后的选项存在重复内容：「{clean}」"
+                )));
+            }
+            continue;
+        }
+        opts.push(clean);
+    }
+    if opts.len() < 2 {
+        return Err(AppError::bad_request(
+            "渲染后的有效且不重复投票选项不足 2 个（请检查选项模板或 Spintax 语法）",
+        ));
+    }
+    if poll.quiz && poll.correct_option.is_none_or(|idx| idx >= opts.len()) {
+        return Err(AppError::bad_request(
+            "知识问答模式（Quiz）的正确答案索引超出有效选项范围",
+        ));
+    }
+    Ok((q, opts))
+}
+
+/// 渲染知识问答（Quiz）的答案解析说明中的动态变量与 Spintax，并按 Telegram 200 UTF-16 码元上限安全裁剪。
+pub fn render_poll_solution(
+    poll: &crate::models::BroadcastPollConfig,
+    ctx: &TemplateContext<'_>,
+) -> String {
+    if !poll.quiz {
+        return String::new();
+    }
+    let raw = poll.solution.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    let rendered = render_message_template_for_mode(raw, ctx, "plain");
+    truncate_telegram_text(rendered.trim(), 200)
+        .trim()
+        .to_string()
+}
+
+/// 按 Telegram 1024 UTF-16 配文上限解析相册首图富文本配文及实体（防畸形 Markdown/HTML 触发 panic，并过滤无法本地补齐 access_hash 的 `MentionName` 实体）。
+pub(crate) fn parse_album_caption_entities(
+    text: &str,
+    parse_mode: &str,
+) -> (String, Option<Vec<tl::enums::MessageEntity>>) {
+    let safe = truncate_telegram_text(text, TELEGRAM_MAX_CAPTION_UTF16);
+    let effective_mode = if matches!(safe, Cow::Owned(_)) {
+        String::from("plain")
+    } else {
+        parse_mode.trim().to_ascii_lowercase()
+    };
+    let s = safe.as_ref();
+    let (plain, entities) = match effective_mode.as_str() {
+        "markdown" => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            grammers_client::parsers::parse_markdown_message(s)
+        }))
+        .unwrap_or_else(|_| (s.to_string(), Vec::new())),
+        "html" => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            grammers_client::parsers::parse_html_message(s)
+        }))
+        .unwrap_or_else(|_| (s.to_string(), Vec::new())),
+        _ => (s.to_string(), Vec::new()),
+    };
+    let filtered: Vec<tl::enums::MessageEntity> = entities
+        .into_iter()
+        .filter(|e| !matches!(e, tl::enums::MessageEntity::MentionName(_)))
+        .collect();
+    let ents = if filtered.is_empty() {
+        None
+    } else {
+        Some(filtered)
+    };
+    (plain, ents)
+}
+
+/// 从 `messages.SendMultiMedia` 返回的 `Updates`（兼容 `Updates` 与 `Combined`）中提取全部相册消息 ID 与最新 `Media` 句柄。
+pub(crate) fn extract_album_sent_from_updates(
+    random_ids: &[i64],
+    updates: &tl::enums::Updates,
+) -> (Vec<i32>, Vec<(usize, Media)>) {
+    let update_list: &[tl::enums::Update] = match updates {
+        tl::enums::Updates::Updates(u) => &u.updates,
+        tl::enums::Updates::Combined(u) => &u.updates,
+        _ => &[],
+    };
+    let mut rnd_to_id: HashMap<i64, i32> = HashMap::new();
+    let mut id_to_media: HashMap<i32, Option<Media>> = HashMap::new();
+    let mut outgoing_ids: std::collections::HashSet<i32> = std::collections::HashSet::new();
+    for u in update_list {
+        match u {
+            tl::enums::Update::MessageId(m) => {
+                rnd_to_id.insert(m.random_id, m.id);
+            }
+            tl::enums::Update::NewMessage(m) => {
+                if let tl::enums::Message::Message(msg) = &m.message {
+                    let med = msg.media.clone().and_then(Media::from_raw);
+                    id_to_media.insert(msg.id, med);
+                    if msg.out {
+                        outgoing_ids.insert(msg.id);
+                    }
+                }
+            }
+            tl::enums::Update::NewChannelMessage(m) => {
+                if let tl::enums::Message::Message(msg) = &m.message {
+                    let med = msg.media.clone().and_then(Media::from_raw);
+                    id_to_media.insert(msg.id, med);
+                    if msg.out {
+                        outgoing_ids.insert(msg.id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut sent_ids = Vec::with_capacity(random_ids.len());
+    let mut fresh_media = Vec::new();
+    for (idx, rnd) in random_ids.iter().enumerate() {
+        if let Some(&mid) = rnd_to_id.get(rnd) {
+            sent_ids.push(mid);
+            if let Some(Some(med)) = id_to_media.remove(&mid) {
+                fresh_media.push((idx, med));
+            }
+        }
+    }
+    if sent_ids.is_empty() && !outgoing_ids.is_empty() {
+        let mut fallback: Vec<(i32, Option<Media>)> = id_to_media
+            .into_iter()
+            .filter(|(id, _)| outgoing_ids.contains(id))
+            .collect();
+        fallback.sort_by_key(|(id, _)| *id);
+        for (idx, (mid, med)) in fallback.into_iter().enumerate() {
+            sent_ids.push(mid);
+            if let Some(m) = med {
+                fresh_media.push((idx, m));
+            }
+        }
+    }
+    (sent_ids, fresh_media)
+}
+
 /// 将 2–10 张配图合并为单条 Telegram 原生相册组（`SendMultiMedia`）发出，支持按账号索引复用已上传 `Media` 缓存、
-/// 仅首图附带富文本配文、论坛子话题 `reply_to_id` 与可选剧透遮罩（`spoiler`），遇到 `FILE_REFERENCE` 过期自动重传。
+/// 仅首图附带富文本配文、论坛子话题 `reply_to_id`、静默无声（`silent`）与可选剧透遮罩（`spoiler`，首传即生效），遇到 `FILE_REFERENCE` 过期自动重传。
 #[allow(clippy::too_many_arguments)]
 pub async fn send_photo_album_with_cache(
     client: &Client,
@@ -565,8 +771,9 @@ pub async fn send_photo_album_with_cache(
     images: &[(String, Vec<u8>)],
     cached_map: &HashMap<usize, Media>,
     reply_to_id: Option<i32>,
+    silent: bool,
     spoiler: bool,
-) -> Result<(Option<i32>, Vec<(usize, Media)>), InvocationError> {
+) -> Result<(Vec<i32>, Vec<(usize, Media)>), InvocationError> {
     let slice = if images.len() > 10 {
         &images[..10]
     } else {
@@ -578,18 +785,10 @@ pub async fn send_photo_album_with_cache(
 
     for attempt in 0..2 {
         let use_cache = attempt == 0;
-        let mut items: Vec<InputMedia> = Vec::with_capacity(slice.len());
+        let mut resolved_raws: Vec<(usize, tl::enums::InputMedia)> = Vec::with_capacity(slice.len());
+        let mut uploaded_cache: HashMap<usize, Media> = HashMap::new();
         let mut used_any_cache = false;
         for (idx, (fname, bytes)) in slice.iter().enumerate() {
-            let mut item = if idx == 0 {
-                let mut first = build_formatted_album_item(rendered_text, parse_mode);
-                if reply_to_id.is_some() {
-                    first = first.reply_to(reply_to_id);
-                }
-                first
-            } else {
-                InputMedia::new()
-            };
             let cached_raw = if use_cache {
                 cached_map.get(&idx).and_then(|m| m.to_raw_input_media())
             } else {
@@ -597,7 +796,7 @@ pub async fn send_photo_album_with_cache(
             };
             if let Some(raw) = cached_raw {
                 used_any_cache = true;
-                item = item.media(apply_input_media_spoiler(raw, spoiler));
+                resolved_raws.push((idx, apply_input_media_spoiler(raw, spoiler)));
             } else {
                 let mut cursor = Cursor::new(bytes.as_slice());
                 let uploaded = client
@@ -614,27 +813,127 @@ pub async fn send_photo_album_with_cache(
                         video: None,
                     },
                 );
-                item = item.media(raw_uploaded);
+                // 先通过 `client.upload_media` 解析为 `InputMedia::Photo` 再重新施加 `spoiler` 标志：
+                // 修复 grammers-client `send_album` 内部调用 `Media::to_raw_input_media()` 硬编码 `spoiler: false` 导致首传剧透遮罩丢失的问题，
+                // 同时为 `SendMultiMedia`（silent 模式）准备好已解析媒体句柄。
+                let final_raw = if let Some(med) = client.upload_media(target_peer, raw_uploaded.clone()).await? {
+                    let raw_photo = med
+                        .to_raw_input_media()
+                        .map(|r| apply_input_media_spoiler(r, spoiler))
+                        .unwrap_or(raw_uploaded);
+                    uploaded_cache.insert(idx, med);
+                    raw_photo
+                } else {
+                    raw_uploaded
+                };
+                resolved_raws.push((idx, final_raw));
             }
-            items.push(item);
         }
 
-        match client.send_album(target_peer, items).await {
-            Ok(sent_msgs) => {
-                let mut first_msg_id = None;
+        let send_res: Result<(Vec<i32>, Vec<(usize, Media)>), InvocationError> = if silent {
+            let (first_caption, first_entities) =
+                parse_album_caption_entities(rendered_text, parse_mode);
+            let mut random_ids = Vec::with_capacity(resolved_raws.len());
+            let mut multi_media = Vec::with_capacity(resolved_raws.len());
+            for (pos, (_idx, raw_media)) in resolved_raws.into_iter().enumerate() {
+                let rid: i64 = rand::rng().random();
+                random_ids.push(rid);
+                let (message, entities) = if pos == 0 {
+                    (first_caption.clone(), first_entities.clone())
+                } else {
+                    (String::new(), None)
+                };
+                multi_media.push(tl::enums::InputSingleMedia::Media(
+                    tl::types::InputSingleMedia {
+                        media: raw_media,
+                        random_id: rid,
+                        message,
+                        entities,
+                    },
+                ));
+            }
+            let reply_to = reply_to_id.map(|reply_to_msg_id| {
+                tl::enums::InputReplyTo::Message(tl::types::InputReplyToMessage {
+                    reply_to_msg_id,
+                    top_msg_id: None,
+                    reply_to_peer_id: None,
+                    quote_text: None,
+                    quote_entities: None,
+                    quote_offset: None,
+                    monoforum_peer_id: None,
+                    todo_item_id: None,
+                    poll_option: None,
+                    quote_rich: None,
+                })
+            });
+            let req = tl::functions::messages::SendMultiMedia {
+                silent: true,
+                background: false,
+                clear_draft: false,
+                peer: target_peer.into(),
+                reply_to,
+                schedule_date: None,
+                multi_media,
+                send_as: None,
+                noforwards: false,
+                update_stickersets_order: false,
+                invert_media: false,
+                quick_reply_shortcut: None,
+                effect: None,
+                allow_paid_floodskip: false,
+                allow_paid_stars: None,
+            };
+            client.invoke(&req).await.map(|updates| {
+                let (sent_ids, mut fresh_media) =
+                    extract_album_sent_from_updates(&random_ids, &updates);
+                let covered: std::collections::HashSet<usize> =
+                    fresh_media.iter().map(|(i, _)| *i).collect();
+                for (idx, med) in uploaded_cache {
+                    if !covered.contains(&idx) {
+                        fresh_media.push((idx, med));
+                    }
+                }
+                (sent_ids, fresh_media)
+            })
+        } else {
+            let mut items: Vec<InputMedia> = Vec::with_capacity(resolved_raws.len());
+            for (pos, (_idx, raw_media)) in resolved_raws.into_iter().enumerate() {
+                let mut item = if pos == 0 {
+                    let mut first = build_formatted_album_item(rendered_text, parse_mode);
+                    if reply_to_id.is_some() {
+                        first = first.reply_to(reply_to_id);
+                    }
+                    first
+                } else {
+                    InputMedia::new()
+                };
+                item = item.media(raw_media);
+                items.push(item);
+            }
+            client.send_album(target_peer, items).await.map(|sent_msgs| {
+                let mut sent_ids = Vec::with_capacity(sent_msgs.len());
                 let mut fresh_media = Vec::new();
+                let mut covered = std::collections::HashSet::new();
                 for (idx, maybe_msg) in sent_msgs.into_iter().enumerate() {
                     if let Some(m) = maybe_msg {
-                        if first_msg_id.is_none() {
-                            first_msg_id = Some(m.id());
-                        }
+                        sent_ids.push(m.id());
                         if let Some(med) = m.media() {
+                            covered.insert(idx);
                             fresh_media.push((idx, med));
                         }
                     }
                 }
-                return Ok((first_msg_id, fresh_media));
-            }
+                for (idx, med) in uploaded_cache {
+                    if !covered.contains(&idx) {
+                        fresh_media.push((idx, med));
+                    }
+                }
+                (sent_ids, fresh_media)
+            })
+        };
+
+        match send_res {
+            Ok(res) => return Ok(res),
             Err(InvocationError::Rpc(ref rpc))
                 if used_any_cache
                     && (rpc.name.contains("FILE_REFERENCE")
@@ -770,7 +1069,9 @@ pub(crate) fn build_input_media_poll(
     rendered_options: &[String],
     force_anonymous: bool,
 ) -> tl::enums::InputMedia {
-    let q_text: String = rendered_question.trim().chars().take(255).collect();
+    let q_text = truncate_telegram_text(rendered_question.trim(), 255)
+        .trim()
+        .to_string();
     let answers: Vec<tl::enums::PollAnswer> = rendered_options
         .iter()
         .enumerate()
@@ -778,7 +1079,7 @@ pub(crate) fn build_input_media_poll(
         .map(|(idx, opt)| {
             tl::enums::PollAnswer::Answer(tl::types::PollAnswer {
                 text: tl::enums::TextWithEntities::Entities(tl::types::TextWithEntities {
-                    text: opt.trim().chars().take(100).collect(),
+                    text: truncate_telegram_text(opt.trim(), 100).trim().to_string(),
                     entities: Vec::new(),
                 }),
                 option: idx.to_string().into_bytes(),
@@ -806,7 +1107,7 @@ pub(crate) fn build_input_media_poll(
         if s.is_empty() {
             None
         } else {
-            Some(s.chars().take(200).collect())
+            Some(truncate_telegram_text(s, 200).trim().to_string())
         }
     } else {
         None
@@ -964,25 +1265,22 @@ where
             auto_left: false,
         };
     }
-    let rendered_poll: Option<(String, Vec<String>)> = if content.kind == "poll" {
+    let rendered_poll: Option<(String, Vec<String>, String)> = if content.kind == "poll" {
         let Some(ref poll) = content.poll else {
             return SendOutcome::FatalStop("投票内容配置缺失".into());
         };
-        let q = render_message_template_for_mode(&poll.question, &tpl_ctx, "plain");
-        let opts: Vec<String> = poll
-            .options
-            .iter()
-            .map(|o| render_message_template_for_mode(o, &tpl_ctx, "plain").trim().to_string())
-            .filter(|o| !o.is_empty())
-            .take(10)
-            .collect();
-        if q.trim().is_empty() || opts.len() < 2 {
-            return SendOutcome::DefinitiveFailure {
-                note: "渲染后的投票问题为空或有效选项不足 2 个".into(),
-                auto_left: false,
-            };
+        match render_validated_poll_content(poll, &tpl_ctx) {
+            Ok((q, opts)) => {
+                let sol = render_poll_solution(poll, &tpl_ctx);
+                Some((q, opts, sol))
+            }
+            Err(err) => {
+                return SendOutcome::DefinitiveFailure {
+                    note: err.to_string(),
+                    auto_left: false,
+                };
+            }
         }
-        Some((q, opts))
     } else {
         None
     };
@@ -1021,7 +1319,7 @@ where
                     client
                         .send_message(target_peer, msg_req)
                         .await
-                        .map(|m| (Some(m.id()), Vec::new()))
+                        .map(|m| (vec![m.id()], Vec::new()))
                 }
                 "photo" if is_album => send_photo_album_with_cache(
                     client,
@@ -1031,6 +1329,7 @@ where
                     preloaded_images,
                     &album_cache_snapshot,
                     topic_id,
+                    silent,
                     spoiler,
                 )
                 .await,
@@ -1050,7 +1349,7 @@ where
                         spoiler,
                     )
                     .await
-                    .map(|(mid, med)| (Some(mid), med.map(|m| vec![(idx, m)]).unwrap_or_default()))
+                    .map(|(mid, med)| (vec![mid], med.map(|m| vec![(idx, m)]).unwrap_or_default()))
                 }
                 "document" => {
                     let (idx, fname, bytes) = chosen_photo.unwrap_or((0, "attachment.bin", &[]));
@@ -1068,7 +1367,7 @@ where
                         spoiler,
                     )
                     .await
-                    .map(|(mid, med)| (Some(mid), med.map(|m| vec![(idx, m)]).unwrap_or_default()))
+                    .map(|(mid, med)| (vec![mid], med.map(|m| vec![(idx, m)]).unwrap_or_default()))
                 }
                 "forward" => {
                     // 安全判空，避免异常配置下 unwrap/expect 引发工作线程 panic
@@ -1084,19 +1383,23 @@ where
                         silent,
                     )
                     .await
-                    .map(|mid| (mid, Vec::new()))
+                    .map(|mid| (mid.into_iter().collect(), Vec::new()))
                 }
                 "poll" => {
                     let Some(ref poll) = content.poll else {
                         return Err(InvocationError::Dropped("投票配置缺失"));
                     };
-                    let Some((ref q, ref opts)) = rendered_poll else {
+                    let Some((ref q, ref opts, ref sol)) = rendered_poll else {
                         return Err(InvocationError::Dropped("投票渲染内容缺失"));
                     };
+                    let mut effective_poll = poll.clone();
+                    if effective_poll.quiz {
+                        effective_poll.solution = sol.clone();
+                    }
                     send_poll_message(
                         client,
                         target_peer,
-                        poll,
+                        &effective_poll,
                         q,
                         opts,
                         is_broadcast_channel,
@@ -1105,7 +1408,7 @@ where
                         None,
                     )
                     .await
-                    .map(|mid| (Some(mid), Vec::new()))
+                    .map(|mid| (vec![mid], Vec::new()))
                 }
                 _ => Err(InvocationError::Dropped("unsupported content mode")),
             }
@@ -1114,7 +1417,7 @@ where
     .await;
 
     match send_res {
-        Ok((sent_msg_id, fresh_media_list)) => {
+        Ok((sent_msg_ids, fresh_media_list)) => {
             for (idx, m) in fresh_media_list {
                 photo_cache.insert(idx, m);
             }
@@ -1124,7 +1427,7 @@ where
                 } else {
                     "Telegram 已确认发送".into()
                 },
-                msg_id: sent_msg_id,
+                msg_ids: sent_msg_ids,
             }
         }
         Err(PolicyWaitOutcome::Stopped) | Err(PolicyWaitOutcome::FloodDeferred(_)) => {

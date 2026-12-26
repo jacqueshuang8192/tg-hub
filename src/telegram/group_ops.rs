@@ -361,6 +361,36 @@ pub async fn mute_and_archive_account<F>(
     history_pool: &std::sync::Arc<HistoryClientPool>,
     limiter: &BroadcastLimiter,
     cancel: &CancellationToken,
+    on_item: F,
+) -> AppResult<String>
+where
+    F: FnMut(i64, &str, &str, &str),
+{
+    let empty_skip = HashSet::new();
+    mute_and_archive_account_with_skip(
+        account,
+        exclusions,
+        &empty_skip,
+        settings,
+        history_pool,
+        limiter,
+        cancel,
+        on_item,
+    )
+    .await
+}
+
+/// Mute all joined groups/channels and archive them, skipping `skip_gids` (already finished on resume)
+/// and keeping excluded links unarchived (still muted).
+#[allow(clippy::too_many_arguments)]
+pub async fn mute_and_archive_account_with_skip<F>(
+    account: &AccountRecord,
+    exclusions: &[String],
+    skip_gids: &HashSet<i64>,
+    settings: &AppSettings,
+    history_pool: &std::sync::Arc<HistoryClientPool>,
+    limiter: &BroadcastLimiter,
+    cancel: &CancellationToken,
     mut on_item: F,
 ) -> AppResult<String>
 where
@@ -406,7 +436,14 @@ where
                     let res = match res {
                         Ok(Ok(r)) => r,
                         Ok(Err(e)) => {
-                            if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                            if is_auth_invalid_error(&e)
+                                || is_account_frozen_error(&e)
+                                || matches!(
+                                    e,
+                                    grammers_mtsender::InvocationError::Dropped(_)
+                                        | grammers_mtsender::InvocationError::Transport(_)
+                                )
+                            {
                                 lease.invalidate().await;
                             }
                             return Err(AppError::bad_request(format!(
@@ -456,7 +493,14 @@ where
                     let res = match res {
                         Ok(Ok(r)) => r,
                         Ok(Err(e)) => {
-                            if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                            if is_auth_invalid_error(&e)
+                                || is_account_frozen_error(&e)
+                                || matches!(
+                                    e,
+                                    grammers_mtsender::InvocationError::Dropped(_)
+                                        | grammers_mtsender::InvocationError::Transport(_)
+                                )
+                            {
                                 lease.invalidate().await;
                             }
                             return Err(AppError::bad_request(format!(
@@ -510,6 +554,9 @@ where
         if cancel.is_cancelled() {
             return Ok("已停止".into());
         }
+        if skip_gids.contains(&gid) {
+            continue;
+        }
         let tkey = gid.to_string();
         let mute_req = tl::functions::account::UpdateNotifySettings {
             peer: tl::enums::InputNotifyPeer::Peer(tl::types::InputNotifyPeer {
@@ -542,7 +589,14 @@ where
             Err(WaitOutcome::Stopped) => return Ok("已停止".into()),
             Err(WaitOutcome::Error(e)) => {
                 let err_msg = safe_invocation_error(&e);
-                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                if is_auth_invalid_error(&e)
+                    || is_account_frozen_error(&e)
+                    || matches!(
+                        e,
+                        grammers_mtsender::InvocationError::Dropped(_)
+                            | grammers_mtsender::InvocationError::Transport(_)
+                    )
+                {
                     lease.invalidate().await;
                     on_item(gid, &info.title, "失败", &format!("静音失败：{err_msg}"));
                     return Err(AppError::bad_request(err_msg));
@@ -588,7 +642,14 @@ where
             }
             Err(WaitOutcome::Error(e)) => {
                 let err_msg = safe_invocation_error(&e);
-                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                if is_auth_invalid_error(&e)
+                    || is_account_frozen_error(&e)
+                    || matches!(
+                        e,
+                        grammers_mtsender::InvocationError::Dropped(_)
+                            | grammers_mtsender::InvocationError::Transport(_)
+                    )
+                {
                     lease.invalidate().await;
                     on_item(
                         gid,
@@ -693,7 +754,13 @@ pub async fn mute_and_archive_peers(
                 break;
             }
             Err(WaitOutcome::Error(e))
-                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) =>
+                if is_auth_invalid_error(&e)
+                    || is_account_frozen_error(&e)
+                    || matches!(
+                        e,
+                        grammers_mtsender::InvocationError::Dropped(_)
+                            | grammers_mtsender::InvocationError::Transport(_)
+                    ) =>
             {
                 fatal_abort = true;
                 break;
@@ -929,17 +996,17 @@ where
                 return ("跳过".into(), "共享文件夹内目标已全部加入".into(), Vec::new());
             }
 
-            // Build lookup from bare id -> InputPeer & title
+            // Build lookup from (is_channel, bare_id) -> Chat to avoid Channel vs Chat bare ID collisions
             let mut input_peers: Vec<tl::enums::InputPeer> = Vec::new();
             let mut titles: Vec<String> = Vec::new();
-            let mut chat_map: HashMap<i64, &tl::enums::Chat> = HashMap::new();
+            let mut chat_map: HashMap<(bool, i64), &tl::enums::Chat> = HashMap::new();
             for c in &chats {
                 match c {
                     tl::enums::Chat::Channel(ch) => {
-                        chat_map.insert(ch.id, c);
+                        chat_map.insert((true, ch.id), c);
                     }
                     tl::enums::Chat::Chat(ch) => {
-                        chat_map.insert(ch.id, c);
+                        chat_map.insert((false, ch.id), c);
                     }
                     _ => {}
                 }
@@ -948,7 +1015,9 @@ where
             for p in &peers_to_join {
                 match p {
                     tl::enums::Peer::Channel(pc) => {
-                        if let Some(tl::enums::Chat::Channel(ch)) = chat_map.get(&pc.channel_id) {
+                        if let Some(tl::enums::Chat::Channel(ch)) =
+                            chat_map.get(&(true, pc.channel_id))
+                        {
                             if let Some(ah) = ch.access_hash {
                                 input_peers.push(tl::enums::InputPeer::Channel(
                                     tl::types::InputPeerChannel {
@@ -962,7 +1031,8 @@ where
                         }
                     }
                     tl::enums::Peer::Chat(pc) => {
-                        if let Some(tl::enums::Chat::Chat(ch)) = chat_map.get(&pc.chat_id) {
+                        if let Some(tl::enums::Chat::Chat(ch)) = chat_map.get(&(false, pc.chat_id))
+                        {
                             if !ch.deactivated {
                                 input_peers.push(tl::enums::InputPeer::Chat(
                                     tl::types::InputPeerChat { chat_id: ch.id },
@@ -1179,6 +1249,9 @@ where
 /// - 传统普通群（`Chat`）无需 `access_hash`，允许 `None`。
 #[allow(dead_code)]
 pub fn peer_ref_from_parts(id: i64, access_hash: Option<i64>) -> Option<PeerRef> {
+    if id == 0 || id == i64::MIN {
+        return None;
+    }
     let pid = PeerId::from_bot_api_dialog_id(id)?;
     let auth = match pid.kind() {
         PeerKind::Chat => PeerAuth::default(),
@@ -1850,10 +1923,21 @@ pub async fn export_group_invite_link(
     subscription_pricing: Option<tl::enums::StarsSubscriptionPricing>,
     cancel: &CancellationToken,
 ) -> AppResult<ExportedGroupInviteInfo> {
+    if let Some(lim) = usage_limit {
+        if !(1..=99_999).contains(&lim) {
+            return Err(AppError::bad_request("邀请链接使用人数上限需在 1–99999 之间"));
+        }
+    }
+    if let Some(exp) = expire_date {
+        if exp <= 0 {
+            return Err(AppError::bad_request("邀请链接过期时间无效"));
+        }
+    }
     let clean_title = title
-        .map(str::trim)
+        .map(|s| s.chars().filter(|c| !c.is_control()).collect::<String>())
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .map(|s| s.chars().take(32).collect::<String>());
+        .map(|s| crate::telegram::parser::truncate_telegram_text(&s, 32).into_owned());
     let is_paid_sub = subscription_pricing.is_some();
     let req = tl::functions::messages::ExportChatInvite {
         legacy_revoke_permanent: false,
@@ -1902,7 +1986,7 @@ pub async fn export_group_invite_link(
 /// 从 `channels.createChannel` 返回的 `Updates` 中提取新建的 `Channel` 元数据并组装 `JoinedGroupInfo`。
 pub(crate) fn extract_created_channel_from_updates(
     updates: &tl::enums::Updates,
-) -> Option<(i64, i64, crate::models::JoinedGroupInfo)> {
+) -> Option<(i64, Option<i64>, crate::models::JoinedGroupInfo)> {
     let chats = match updates {
         tl::enums::Updates::Updates(u) => u.chats.as_slice(),
         tl::enums::Updates::Combined(u) => u.chats.as_slice(),
@@ -1911,8 +1995,8 @@ pub(crate) fn extract_created_channel_from_updates(
     for chat in chats {
         if let tl::enums::Chat::Channel(ch) = chat {
             let raw_id = ch.id;
-            let ah = ch.access_hash.unwrap_or(0);
-            let bot_id = -1_000_000_000_000i64 - raw_id;
+            let ah = ch.access_hash;
+            let bot_id = (-1_000_000_000_000i64).saturating_sub(raw_id);
             let username = ch.username.clone().unwrap_or_default();
             let link = if username.is_empty() {
                 String::new()
@@ -1965,8 +2049,8 @@ pub async fn create_telegram_group_or_channel(
         megagroup,
         for_import: false,
         forum,
-        title: title.trim().chars().take(128).collect(),
-        about: about.trim().chars().take(255).collect(),
+        title: crate::telegram::parser::truncate_telegram_text(title.trim(), 128).into_owned(),
+        about: crate::telegram::parser::truncate_telegram_text(about.trim(), 255).into_owned(),
         geo_point: None,
         address: None,
         ttl_period: None,
@@ -1984,12 +2068,15 @@ pub async fn create_telegram_group_or_channel(
     let (raw_id, access_hash, mut info) = extract_created_channel_from_updates(&updates)
         .ok_or_else(|| AppError::bad_request("Telegram 已响应但未返回新建群组/频道元数据，请刷新群组缓存确认"))?;
     let mut username_warning: Option<String> = None;
-    if let Some(uname) = username.map(str::trim).filter(|s| !s.is_empty()) {
-        if access_hash != 0 {
+    if let Some(uname) = username
+        .map(|s| s.trim().trim_start_matches('@').trim())
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(ah) = access_hash {
             let ureq = tl::functions::channels::UpdateUsername {
                 channel: tl::enums::InputChannel::Channel(tl::types::InputChannel {
                     channel_id: raw_id,
-                    access_hash,
+                    access_hash: ah,
                 }),
                 username: uname.to_string(),
             };
@@ -2019,34 +2106,76 @@ pub async fn create_telegram_group_or_channel(
                     username_warning = Some("服务正在关闭，未完成公开用户名绑定".into());
                 }
             }
+        } else {
+            username_warning = Some(format!(
+                "群组已创建，但服务端未返回访问哈希，未能自动绑定 @{uname}"
+            ));
         }
     }
     Ok((info, username_warning))
 }
 
-/// 从 `messages.createForumTopic` 返回的 `Updates` 中提取新建子话题 ID。
-pub(crate) fn extract_created_topic_id_from_updates(updates: &tl::enums::Updates) -> Option<i32> {
-    let inspect = |u: &tl::enums::Update| -> Option<i32> {
-        match u {
-            tl::enums::Update::MessageId(m) => Some(m.id),
-            tl::enums::Update::NewChannelMessage(m) => match &m.message {
-                tl::enums::Message::Service(s) => Some(s.id),
-                tl::enums::Message::Message(msg) => Some(msg.id),
-                _ => None,
-            },
-            tl::enums::Update::NewMessage(m) => match &m.message {
-                tl::enums::Message::Service(s) => Some(s.id),
-                tl::enums::Message::Message(msg) => Some(msg.id),
-                _ => None,
-            },
+/// 从 `messages.createForumTopic` 返回的 `Updates` 中精确提取新建子话题 ID：
+/// 优先按本次请求 `random_id` 匹配 `Update::MessageId`，其次仅匹配 `MessageAction::TopicCreate` 服务消息，
+/// 杜绝活跃论坛大群并发推送他人的普通入站消息时误把他人消息 ID 当作新建子话题 ID。
+pub(crate) fn extract_created_topic_id_from_updates_with_random_id(
+    updates: &tl::enums::Updates,
+    expected_random_id: Option<i64>,
+) -> Option<i32> {
+    let list: &[tl::enums::Update] = match updates {
+        tl::enums::Updates::Updates(u) => &u.updates,
+        tl::enums::Updates::Combined(u) => &u.updates,
+        _ => return None,
+    };
+    if let Some(rid) = expected_random_id {
+        if let Some(id) = list.iter().find_map(|u| match u {
+            tl::enums::Update::MessageId(m) if m.random_id == rid => Some(m.id),
+            _ => None,
+        }) {
+            return Some(id);
+        }
+    } else if let Some(id) = list.iter().find_map(|u| match u {
+        tl::enums::Update::MessageId(m) => Some(m.id),
+        _ => None,
+    }) {
+        return Some(id);
+    }
+    let find_topic_service = |u: &tl::enums::Update| -> Option<i32> {
+        let msg = match u {
+            tl::enums::Update::NewChannelMessage(m) => &m.message,
+            tl::enums::Update::NewMessage(m) => &m.message,
+            _ => return None,
+        };
+        match msg {
+            tl::enums::Message::Service(s)
+                if matches!(s.action, tl::enums::MessageAction::TopicCreate(_)) =>
+            {
+                Some(s.id)
+            }
             _ => None,
         }
     };
-    match updates {
-        tl::enums::Updates::Updates(u) => u.updates.iter().find_map(inspect),
-        tl::enums::Updates::Combined(u) => u.updates.iter().find_map(inspect),
-        _ => None,
+    if let Some(id) = list.iter().find_map(find_topic_service) {
+        return Some(id);
     }
+    list.iter().find_map(|u| {
+        let msg = match u {
+            tl::enums::Update::NewChannelMessage(m) => &m.message,
+            tl::enums::Update::NewMessage(m) => &m.message,
+            _ => return None,
+        };
+        match msg {
+            tl::enums::Message::Service(s) if s.out => Some(s.id),
+            tl::enums::Message::Message(m) if m.out => Some(m.id),
+            _ => None,
+        }
+    })
+}
+
+/// 从 `messages.createForumTopic` 返回的 `Updates` 中提取新建子话题 ID（兼容未传 `random_id` 的旧调用）。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn extract_created_topic_id_from_updates(updates: &tl::enums::Updates) -> Option<i32> {
+    extract_created_topic_id_from_updates_with_random_id(updates, None)
 }
 
 /// 在话题超级群（Forum Supergroup）中原生新建一个子话题（`messages.createForumTopic`）。
@@ -2057,17 +2186,20 @@ pub async fn create_forum_topic(
     icon_color: Option<i32>,
     cancel: &CancellationToken,
 ) -> AppResult<crate::models::ForumTopicInfo> {
-    let clean_title: String = title.trim().chars().take(128).collect();
+    let title_no_ctrl: String = title.chars().filter(|c| !c.is_control()).collect();
+    let clean_title =
+        crate::telegram::parser::truncate_telegram_text(title_no_ctrl.trim(), 128).into_owned();
     if clean_title.is_empty() {
         return Err(AppError::bad_request("请填写子话题名称"));
     }
+    let random_id = rand::random::<i64>();
     let req = tl::functions::messages::CreateForumTopic {
         title_missing: false,
         peer: peer.into(),
         title: clean_title.clone(),
         icon_color,
         icon_emoji_id: None,
-        random_id: rand::random::<i64>(),
+        random_id,
         send_as: None,
     };
     let res = tokio::select! {
@@ -2080,7 +2212,8 @@ pub async fn create_forum_topic(
         Ok(Err(e)) => return Err(AppError::bad_request(safe_invocation_error(&e))),
         Err(_) => return Err(AppError::bad_request("创建子话题超时")),
     };
-    let id = extract_created_topic_id_from_updates(&updates).unwrap_or(0);
+    let id = extract_created_topic_id_from_updates_with_random_id(&updates, Some(random_id))
+        .unwrap_or(0);
     Ok(crate::models::ForumTopicInfo {
         id,
         title: clean_title,
@@ -2092,6 +2225,22 @@ pub async fn create_forum_topic(
     })
 }
 
+/// 判断 Telegram RPC 错误是否属于幂等「内容/状态未变更」（如 `CHAT_NOT_MODIFIED` / `CHAT_ABOUT_NOT_MODIFIED` / `USERNAME_NOT_MODIFIED` / `TOPIC_NOT_MODIFIED`）。
+pub(crate) fn is_telegram_not_modified_error(err: &grammers_mtsender::InvocationError) -> bool {
+    matches!(
+        err,
+        grammers_mtsender::InvocationError::Rpc(rpc)
+            if matches!(
+                rpc.name.as_str(),
+                "CHAT_NOT_MODIFIED"
+                    | "CHAT_ABOUT_NOT_MODIFIED"
+                    | "USERNAME_NOT_MODIFIED"
+                    | "TOPIC_NOT_MODIFIED"
+                    | "MESSAGE_NOT_MODIFIED"
+            )
+    )
+}
+
 /// 修改话题超级群中已有子话题的名称或开关状态（`messages.editForumTopic`）。
 pub async fn edit_forum_topic(
     client: &Client,
@@ -2101,10 +2250,14 @@ pub async fn edit_forum_topic(
     closed: Option<bool>,
     cancel: &CancellationToken,
 ) -> AppResult<()> {
+    if topic_id <= 0 {
+        return Err(AppError::bad_request("无效的子话题 ID"));
+    }
     let clean_title = title
-        .map(str::trim)
+        .map(|s| s.chars().filter(|c| !c.is_control()).collect::<String>())
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .map(|s| s.chars().take(128).collect::<String>());
+        .map(|s| crate::telegram::parser::truncate_telegram_text(&s, 128).into_owned());
     let req = tl::functions::messages::EditForumTopic {
         peer: peer.into(),
         topic_id,
@@ -2120,13 +2273,23 @@ pub async fn edit_forum_topic(
     };
     match res {
         Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) if is_telegram_not_modified_error(&e) => Ok(()),
         Ok(Err(e)) => Err(AppError::bad_request(safe_invocation_error(&e))),
         Err(_) => Err(AppError::bad_request("编辑子话题超时")),
     }
 }
 
-/// 原生修改 Telegram 群组/超级群/频道的名称、简介（`about`）、公开 `@username`（空串转为私有）及超级群慢速模式间隔秒数。
-pub async fn edit_telegram_group_info(
+/// 多步骤修改群组/频道资料的执行结果（支持在后续步骤失败时仍精确上报已落盘到 Telegram 的标题与用户名变更）。
+pub struct EditGroupInfoOutcome {
+    pub updated_parts: Vec<&'static str>,
+    pub title_applied: bool,
+    pub username_applied: bool,
+    pub error: Option<AppError>,
+}
+
+/// 原生修改 Telegram 群组/超级群/频道的名称、简介（`about`）、公开 `@username`（空串转为私有）及超级群慢速模式间隔秒数；
+/// 幂等吞并 Telegram `*_NOT_MODIFIED`，并在中途步骤失败时返回已生效字段以便调用方同步本地缓存。
+pub async fn edit_telegram_group_info_detailed(
     client: &Client,
     peer: PeerRef,
     title: Option<&str>,
@@ -2134,12 +2297,17 @@ pub async fn edit_telegram_group_info(
     slowmode_seconds: Option<i32>,
     username: Option<&str>,
     cancel: &CancellationToken,
-) -> AppResult<Vec<&'static str>> {
+) -> EditGroupInfoOutcome {
     let input_peer: tl::enums::InputPeer = peer.into();
-    let mut updated_parts: Vec<&'static str> = Vec::new();
+    let mut out = EditGroupInfoOutcome {
+        updated_parts: Vec::new(),
+        title_applied: false,
+        username_applied: false,
+        error: None,
+    };
 
     if let Some(new_title) = title.map(str::trim).filter(|s| !s.is_empty()) {
-        let title_str: String = new_title.chars().take(128).collect();
+        let title_str = crate::telegram::parser::truncate_telegram_text(new_title, 128).into_owned();
         match &input_peer {
             tl::enums::InputPeer::Channel(ch) => {
                 let req = tl::functions::channels::EditTitle {
@@ -2151,13 +2319,29 @@ pub async fn edit_telegram_group_info(
                 };
                 let res = tokio::select! {
                     biased;
-                    _ = cancel.cancelled() => return Err(AppError::bad_request("服务正在关闭，已中断修改群名称")),
+                    _ = cancel.cancelled() => {
+                        out.error = Some(AppError::bad_request("服务正在关闭，已中断修改群名称"));
+                        return out;
+                    }
                     r = tokio::time::timeout(Duration::from_secs(15), client.invoke(&req)) => r,
                 };
                 match res {
-                    Ok(Ok(_)) => updated_parts.push("名称"),
-                    Ok(Err(e)) => return Err(AppError::bad_request(safe_invocation_error(&e))),
-                    Err(_) => return Err(AppError::bad_request("修改群名称超时")),
+                    Ok(Ok(_)) => {
+                        out.updated_parts.push("名称");
+                        out.title_applied = true;
+                    }
+                    Ok(Err(e)) if is_telegram_not_modified_error(&e) => {
+                        out.updated_parts.push("名称");
+                        out.title_applied = true;
+                    }
+                    Ok(Err(e)) => {
+                        out.error = Some(AppError::bad_request(safe_invocation_error(&e)));
+                        return out;
+                    }
+                    Err(_) => {
+                        out.error = Some(AppError::bad_request("修改群名称超时"));
+                        return out;
+                    }
                 }
             }
             tl::enums::InputPeer::Chat(chat) => {
@@ -2167,34 +2351,63 @@ pub async fn edit_telegram_group_info(
                 };
                 let res = tokio::select! {
                     biased;
-                    _ = cancel.cancelled() => return Err(AppError::bad_request("服务正在关闭，已中断修改群名称")),
+                    _ = cancel.cancelled() => {
+                        out.error = Some(AppError::bad_request("服务正在关闭，已中断修改群名称"));
+                        return out;
+                    }
                     r = tokio::time::timeout(Duration::from_secs(15), client.invoke(&req)) => r,
                 };
                 match res {
-                    Ok(Ok(_)) => updated_parts.push("名称"),
-                    Ok(Err(e)) => return Err(AppError::bad_request(safe_invocation_error(&e))),
-                    Err(_) => return Err(AppError::bad_request("修改群名称超时")),
+                    Ok(Ok(_)) => {
+                        out.updated_parts.push("名称");
+                        out.title_applied = true;
+                    }
+                    Ok(Err(e)) if is_telegram_not_modified_error(&e) => {
+                        out.updated_parts.push("名称");
+                        out.title_applied = true;
+                    }
+                    Ok(Err(e)) => {
+                        out.error = Some(AppError::bad_request(safe_invocation_error(&e)));
+                        return out;
+                    }
+                    Err(_) => {
+                        out.error = Some(AppError::bad_request("修改群名称超时"));
+                        return out;
+                    }
                 }
             }
-            _ => return Err(AppError::bad_request("目标不是有效的群组或频道")),
+            _ => {
+                out.error = Some(AppError::bad_request("目标不是有效的群组或频道"));
+                return out;
+            }
         }
     }
 
     if let Some(new_about) = about {
-        let about_str: String = new_about.trim().chars().take(255).collect();
+        let about_str = crate::telegram::parser::truncate_telegram_text(new_about.trim(), 255).into_owned();
         let req = tl::functions::messages::EditChatAbout {
             peer: input_peer.clone(),
             about: about_str,
         };
         let res = tokio::select! {
             biased;
-            _ = cancel.cancelled() => return Err(AppError::bad_request("服务正在关闭，已中断修改群简介")),
+            _ = cancel.cancelled() => {
+                out.error = Some(AppError::bad_request("服务正在关闭，已中断修改群简介"));
+                return out;
+            }
             r = tokio::time::timeout(Duration::from_secs(15), client.invoke(&req)) => r,
         };
         match res {
-            Ok(Ok(_)) => updated_parts.push("简介"),
-            Ok(Err(e)) => return Err(AppError::bad_request(safe_invocation_error(&e))),
-            Err(_) => return Err(AppError::bad_request("修改群简介超时")),
+            Ok(Ok(_)) => out.updated_parts.push("简介"),
+            Ok(Err(e)) if is_telegram_not_modified_error(&e) => out.updated_parts.push("简介"),
+            Ok(Err(e)) => {
+                out.error = Some(AppError::bad_request(safe_invocation_error(&e)));
+                return out;
+            }
+            Err(_) => {
+                out.error = Some(AppError::bad_request("修改群简介超时"));
+                return out;
+            }
         }
     }
 
@@ -2210,17 +2423,30 @@ pub async fn edit_telegram_group_info(
                 };
                 let res = tokio::select! {
                     biased;
-                    _ = cancel.cancelled() => return Err(AppError::bad_request("服务正在关闭，已中断设置慢速模式")),
+                    _ = cancel.cancelled() => {
+                        out.error = Some(AppError::bad_request("服务正在关闭，已中断设置慢速模式"));
+                        return out;
+                    }
                     r = tokio::time::timeout(Duration::from_secs(15), client.invoke(&req)) => r,
                 };
                 match res {
-                    Ok(Ok(_)) => updated_parts.push("慢速模式"),
-                    Ok(Err(e)) => return Err(AppError::bad_request(safe_invocation_error(&e))),
-                    Err(_) => return Err(AppError::bad_request("设置慢速模式超时")),
+                    Ok(Ok(_)) => out.updated_parts.push("慢速模式"),
+                    Ok(Err(e)) if is_telegram_not_modified_error(&e) => {
+                        out.updated_parts.push("慢速模式");
+                    }
+                    Ok(Err(e)) => {
+                        out.error = Some(AppError::bad_request(safe_invocation_error(&e)));
+                        return out;
+                    }
+                    Err(_) => {
+                        out.error = Some(AppError::bad_request("设置慢速模式超时"));
+                        return out;
+                    }
                 }
             }
             _ => {
-                return Err(AppError::bad_request("仅超级群组支持设置慢速模式（SlowMode）"));
+                out.error = Some(AppError::bad_request("仅超级群组支持设置慢速模式（SlowMode）"));
+                return out;
             }
         }
     }
@@ -2238,26 +2464,73 @@ pub async fn edit_telegram_group_info(
                 };
                 let res = tokio::select! {
                     biased;
-                    _ = cancel.cancelled() => return Err(AppError::bad_request("服务正在关闭，已中断修改公开用户名")),
+                    _ = cancel.cancelled() => {
+                        out.error = Some(AppError::bad_request("服务正在关闭，已中断修改公开用户名"));
+                        return out;
+                    }
                     r = tokio::time::timeout(Duration::from_secs(15), client.invoke(&req)) => r,
                 };
                 match res {
-                    Ok(Ok(_)) => updated_parts.push(if clean_u.is_empty() {
-                        "已转为私有群/频道"
-                    } else {
-                        "公开用户名"
-                    }),
-                    Ok(Err(e)) => return Err(AppError::bad_request(safe_invocation_error(&e))),
-                    Err(_) => return Err(AppError::bad_request("修改公开用户名超时")),
+                    Ok(Ok(_)) => {
+                        out.updated_parts.push(if clean_u.is_empty() {
+                            "已转为私有群/频道"
+                        } else {
+                            "公开用户名"
+                        });
+                        out.username_applied = true;
+                    }
+                    Ok(Err(e)) if is_telegram_not_modified_error(&e) => {
+                        out.updated_parts.push(if clean_u.is_empty() {
+                            "已转为私有群/频道"
+                        } else {
+                            "公开用户名"
+                        });
+                        out.username_applied = true;
+                    }
+                    Ok(Err(e)) => {
+                        out.error = Some(AppError::bad_request(safe_invocation_error(&e)));
+                        return out;
+                    }
+                    Err(_) => {
+                        out.error = Some(AppError::bad_request("修改公开用户名超时"));
+                        return out;
+                    }
                 }
             }
             _ => {
-                return Err(AppError::bad_request("仅超级群组或频道支持设置公开 @username"));
+                out.error = Some(AppError::bad_request("仅超级群组或频道支持设置公开 @username"));
+                return out;
             }
         }
     }
 
-    Ok(updated_parts)
+    out
+}
+
+/// 原生修改 Telegram 群组/超级群/频道的名称、简介（`about`）、公开 `@username`（空串转为私有）及超级群慢速模式间隔秒数。
+pub async fn edit_telegram_group_info(
+    client: &Client,
+    peer: PeerRef,
+    title: Option<&str>,
+    about: Option<&str>,
+    slowmode_seconds: Option<i32>,
+    username: Option<&str>,
+    cancel: &CancellationToken,
+) -> AppResult<Vec<&'static str>> {
+    let outcome = edit_telegram_group_info_detailed(
+        client,
+        peer,
+        title,
+        about,
+        slowmode_seconds,
+        username,
+        cancel,
+    )
+    .await;
+    if let Some(err) = outcome.error {
+        return Err(err);
+    }
+    Ok(outcome.updated_parts)
 }
 
 /// 解析 `messages.getExportedChatInvites` 返回的邀请链接列表（含进群人数与待审批数归因）。
@@ -2403,7 +2676,7 @@ pub(crate) fn extract_public_groups_from_chats(
             if uname.is_empty() || !seen.insert(c.id) {
                 continue;
             }
-            let bot_id = -1_000_000_000_000i64 - c.id;
+            let bot_id = (-1_000_000_000_000i64).saturating_sub(c.id);
             let is_bc = c.broadcast;
             items.push(PublicGroupSearchItem {
                 id: bot_id,
@@ -2436,29 +2709,27 @@ pub(crate) fn extract_public_groups_from_contacts_found(
     extract_public_groups_from_chats(found.chats)
 }
 
-/// 标准化相似频道推荐种子输入（支持 `@username`、`username`、`https://t.me/username`）。
+/// 标准化相似频道推荐种子输入（支持 `@username`、`username`、`t.me/s/username`、`telegram.me`、`telegram.dog`、`tg://resolve?domain=` 等全形态，同时拦截私有邀请链接与官方保留路径）。
 pub(crate) fn normalize_seed_channel_username(raw: &str) -> Option<String> {
-    let s = raw.trim();
-    if s.is_empty() {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("/+")
+        || lower.contains("joinchat/")
+        || lower.contains("addlist/")
+        || lower.contains("/share/")
+        || lower.contains("/proxy?")
+        || lower.contains("/socks?")
+    {
         return None;
     }
-    let stripped = s
-        .strip_prefix("https://t.me/")
-        .or_else(|| s.strip_prefix("http://t.me/"))
-        .or_else(|| s.strip_prefix("t.me/"))
-        .or_else(|| s.strip_prefix("https://telegram.me/"))
-        .unwrap_or(s);
-    let clean = stripped
-        .trim_start_matches('@')
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .trim();
+    let clean = crate::telegram::history_ops::normalize_telegram_username_input(trimmed);
     if clean.len() >= 3
         && clean.len() <= 64
+        && !clean.starts_with('+')
+        && !crate::tasks::workers::is_telegram_reserved_path_segment(&clean)
         && clean.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
     {
-        Some(clean.to_string())
+        Some(clean)
     } else {
         None
     }
@@ -2504,12 +2775,12 @@ pub async fn fetch_channel_recommendations(
             Err(_) => return Err(AppError::bad_request("解析种子频道超时")),
         };
         let found_ch = rp.chats.into_iter().find_map(|c| match c {
-            tl::enums::Chat::Channel(ch) => Some(tl::enums::InputChannel::Channel(
-                tl::types::InputChannel {
+            tl::enums::Chat::Channel(ch) => ch.access_hash.map(|ah| {
+                tl::enums::InputChannel::Channel(tl::types::InputChannel {
                     channel_id: ch.id,
-                    access_hash: ch.access_hash.unwrap_or(0),
-                },
-            )),
+                    access_hash: ah,
+                })
+            }),
             _ => None,
         });
         Some(found_ch.ok_or_else(|| AppError::bad_request("目标用户名不是公开频道，无法查找相似频道"))?)
@@ -2621,6 +2892,9 @@ pub async fn moderate_supergroup_member(
     action: &str,
     cancel: &CancellationToken,
 ) -> AppResult<&'static str> {
+    if user_id <= 0 {
+        return Err(AppError::bad_request("无效的成员用户 ID"));
+    }
     let tl::enums::InputPeer::Channel(ch) = tl::enums::InputPeer::from(group_peer) else {
         return Err(AppError::bad_request("仅超级群组或频道支持成员封禁/禁言管理"));
     };
@@ -2629,13 +2903,15 @@ pub async fn moderate_supergroup_member(
         access_hash: ch.access_hash,
     });
 
-    // 解析目标成员 InputPeer（优先使用显式 access_hash，其次从所在群消息的 users 表或 @username 解析）
+    // 解析目标成员 InputPeer（优先使用显式 access_hash，其次从所在群消息的 users 表或 @username 解析；
+    // 若消息返回的是 min 构造体则优先尝试 resolve_username 补全非 min 凭据，避免 USER_ID_INVALID）
     let mut participant_peer: Option<tl::enums::InputPeer> = user_access_hash.map(|ah| {
         tl::enums::InputPeer::User(tl::types::InputPeerUser {
             user_id,
             access_hash: ah,
         })
     });
+    let mut min_fallback_peer: Option<tl::enums::InputPeer> = None;
     if participant_peer.is_none() {
         if let Some(mid) = msg_id.filter(|&id| id > 0) {
             let gm_req = tl::functions::channels::GetMessages {
@@ -2644,12 +2920,12 @@ pub async fn moderate_supergroup_member(
                     id: mid,
                 })],
             };
-            if let Ok(Ok(msgs_resp)) = tokio::time::timeout(
-                Duration::from_secs(12),
-                client.invoke(&gm_req),
-            )
-            .await
-            {
+            let gm_outcome = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(AppError::bad_request("服务正在关闭，已中断群管操作")),
+                r = tokio::time::timeout(Duration::from_secs(12), client.invoke(&gm_req)) => r,
+            };
+            if let Ok(Ok(msgs_resp)) = gm_outcome {
                 let users = match msgs_resp {
                     tl::enums::messages::Messages::ChannelMessages(cm) => cm.users,
                     tl::enums::messages::Messages::Messages(m) => m.users,
@@ -2660,11 +2936,15 @@ pub async fn moderate_supergroup_member(
                     if let tl::enums::User::User(usr) = u {
                         if usr.id == user_id {
                             if let Some(ah) = usr.access_hash {
-                                participant_peer =
-                                    Some(tl::enums::InputPeer::User(tl::types::InputPeerUser {
-                                        user_id: usr.id,
-                                        access_hash: ah,
-                                    }));
+                                let p = tl::enums::InputPeer::User(tl::types::InputPeerUser {
+                                    user_id: usr.id,
+                                    access_hash: ah,
+                                });
+                                if usr.min {
+                                    min_fallback_peer = Some(p);
+                                } else {
+                                    participant_peer = Some(p);
+                                }
                                 break;
                             }
                         }
@@ -2678,22 +2958,27 @@ pub async fn moderate_supergroup_member(
             .map(|s| s.trim().trim_start_matches('@'))
             .filter(|s| !s.is_empty())
         {
-            if let Ok(Ok(Some(Peer::User(u)))) =
-                tokio::time::timeout(Duration::from_secs(12), client.resolve_username(uname)).await
-            {
+            let resolve_outcome = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(AppError::bad_request("服务正在关闭，已中断群管操作")),
+                r = tokio::time::timeout(Duration::from_secs(12), client.resolve_username(uname)) => r,
+            };
+            if let Ok(Ok(Some(Peer::User(u)))) = resolve_outcome {
                 if let tl::enums::User::User(raw_u) = u.raw {
-                    if let Some(ah) = raw_u.access_hash {
-                        participant_peer =
-                            Some(tl::enums::InputPeer::User(tl::types::InputPeerUser {
-                                user_id: raw_u.id,
-                                access_hash: ah,
-                            }));
+                    if raw_u.id == user_id {
+                        if let Some(ah) = raw_u.access_hash {
+                            participant_peer =
+                                Some(tl::enums::InputPeer::User(tl::types::InputPeerUser {
+                                    user_id: raw_u.id,
+                                    access_hash: ah,
+                                }));
+                        }
                     }
                 }
             }
         }
     }
-    let participant = participant_peer.ok_or_else(|| {
+    let participant = participant_peer.or(min_fallback_peer).ok_or_else(|| {
         AppError::bad_request("未能解析该成员的 Telegram 访问哈希（请确认源消息未被删除或该成员存在公开用户名）")
     })?;
 
@@ -2792,10 +3077,10 @@ pub(crate) fn extract_group_full_telemetry(resp: tl::enums::messages::ChatFull) 
             _ => None,
         }
     };
-    let find_channel_flags = |target_id: i64| -> (bool, bool, bool, bool, bool) {
+    let find_channel_flags = |want_channel: bool, target_id: i64| -> (bool, bool, bool, bool, bool) {
         for c in &wrapper.chats {
             match c {
-                tl::enums::Chat::Channel(ch) if ch.id == target_id => {
+                tl::enums::Chat::Channel(ch) if want_channel && ch.id == target_id => {
                     return (
                         ch.noforwards,
                         ch.forum,
@@ -2804,7 +3089,7 @@ pub(crate) fn extract_group_full_telemetry(resp: tl::enums::messages::ChatFull) 
                         ch.join_request,
                     );
                 }
-                tl::enums::Chat::Chat(ch) if ch.id == target_id => {
+                tl::enums::Chat::Chat(ch) if !want_channel && ch.id == target_id => {
                     return (ch.noforwards, false, false, false, false);
                 }
                 _ => {}
@@ -2814,7 +3099,8 @@ pub(crate) fn extract_group_full_telemetry(resp: tl::enums::messages::ChatFull) 
     };
     match wrapper.full_chat {
         tl::enums::ChatFull::ChannelFull(cf) => {
-            let (nf, forum, signatures, join_to_send, join_request) = find_channel_flags(cf.id);
+            let (nf, forum, signatures, join_to_send, join_request) =
+                find_channel_flags(true, cf.id);
             GroupFullTelemetry {
                 about: cf.about,
                 participants_count: cf.participants_count,
@@ -2824,7 +3110,9 @@ pub(crate) fn extract_group_full_telemetry(resp: tl::enums::messages::ChatFull) 
                 kicked_count: cf.kicked_count,
                 slowmode_seconds: cf.slowmode_seconds,
                 requests_pending: cf.requests_pending,
-                linked_chat_id: cf.linked_chat_id.map(|id| -1_000_000_000_000i64 - id),
+                linked_chat_id: cf
+                    .linked_chat_id
+                    .map(|id| (-1_000_000_000_000i64).saturating_sub(id)),
                 antispam: cf.antispam,
                 participants_hidden: cf.participants_hidden,
                 noforwards: nf,
@@ -2840,7 +3128,7 @@ pub(crate) fn extract_group_full_telemetry(resp: tl::enums::messages::ChatFull) 
             }
         }
         tl::enums::ChatFull::Full(chat) => {
-            let (nf, _, _, _, _) = find_channel_flags(chat.id);
+            let (nf, _, _, _, _) = find_channel_flags(false, chat.id);
             let p_count = match chat.participants {
                 tl::enums::ChatParticipants::Participants(p) => {
                     Some(i32::try_from(p.participants.len()).unwrap_or(i32::MAX))
@@ -3174,6 +3462,7 @@ pub async fn set_group_default_permissions(
     };
     match res {
         Ok(Ok(_)) => Ok(label),
+        Ok(Err(e)) if is_telegram_not_modified_error(&e) => Ok(label),
         Ok(Err(e)) => Err(AppError::bad_request(safe_invocation_error(&e))),
         Err(_) => Err(AppError::bad_request("修改群组全员发言权限超时")),
     }
@@ -3279,15 +3568,22 @@ pub async fn edit_supergroup_admin(
             .map(|s| s.trim().trim_start_matches('@'))
             .filter(|s| !s.is_empty())
         {
-            if let Ok(Ok(Some(Peer::User(u)))) =
-                tokio::time::timeout(Duration::from_secs(12), client.resolve_username(uname)).await
-            {
+            let resolve_outcome = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(AppError::bad_request("服务正在关闭，已中断管理员设置")),
+                r = tokio::time::timeout(Duration::from_secs(12), client.resolve_username(uname)) => r,
+            };
+            if let Ok(Ok(Some(Peer::User(u)))) = resolve_outcome {
                 if let tl::enums::User::User(raw_u) = u.raw {
-                    if let Some(ah) = raw_u.access_hash {
-                        target_user = Some(tl::enums::InputUser::User(tl::types::InputUser {
-                            user_id: raw_u.id,
-                            access_hash: ah,
-                        }));
+                    // 若调用方同时显式指定了 user_id，必须校验解析出的用户名归属同一用户，杜绝更名/改绑误提拔他人为管理员
+                    let id_matches = user_id.filter(|&uid| uid > 0).is_none_or(|uid| uid == raw_u.id);
+                    if id_matches {
+                        if let Some(ah) = raw_u.access_hash {
+                            target_user = Some(tl::enums::InputUser::User(tl::types::InputUser {
+                                user_id: raw_u.id,
+                                access_hash: ah,
+                            }));
+                        }
                     }
                 }
             }
@@ -3300,7 +3596,8 @@ pub async fn edit_supergroup_admin(
     let clean_rank = if role.trim().eq_ignore_ascii_case("demote") {
         None
     } else {
-        rank.map(|s| s.trim().chars().take(16).collect::<String>())
+        rank.map(|s| s.chars().filter(|c| !c.is_control()).collect::<String>())
+            .map(|s| crate::telegram::parser::truncate_telegram_text(s.trim(), 16).into_owned())
             .filter(|s| !s.is_empty())
     };
     let req = tl::functions::channels::EditAdmin {
@@ -3347,7 +3644,13 @@ pub async fn update_group_photo(
                     client.upload_stream(&mut cursor, jpeg.len(), "group_photo.jpg".to_string()),
                 ) => r
                     .map_err(|_| AppError::bad_request("上传群头像图片超时"))?
-                    .map_err(|e| AppError::bad_request(format!("上传群头像图片失败: {e}")))?,
+                    .map_err(|e| {
+                        let inv = crate::telegram::broadcast_ops::unwrap_upload_stream_error(e);
+                        AppError::bad_request(format!(
+                            "上传群头像图片失败: {}",
+                            safe_invocation_error(&inv)
+                        ))
+                    })?,
             };
             (
                 tl::enums::InputChatPhoto::InputChatUploadedPhoto(
@@ -3528,11 +3831,29 @@ pub async fn resolve_one_group_join_request(
     approved: bool,
     cancel: &CancellationToken,
 ) -> AppResult<()> {
+    if user_id <= 0 {
+        return Err(AppError::bad_request("无效的申请者用户 ID"));
+    }
     let mut resolved_ah = user_access_hash;
     if resolved_ah.is_none() {
-        if let Ok((_, rows)) = list_group_join_requests(client, peer, None, 50, cancel).await {
-            if let Some(hit) = rows.into_iter().find(|r| r.user_id == user_id) {
-                resolved_ah = hit.access_hash.and_then(|s| s.parse::<i64>().ok());
+        match list_group_join_requests(client, peer, None, 50, cancel).await {
+            Ok((_, rows)) => {
+                if let Some(hit) = rows.into_iter().find(|r| r.user_id == user_id) {
+                    resolved_ah = hit.access_hash.and_then(|s| s.parse::<i64>().ok());
+                }
+            }
+            Err(e) => {
+                if cancel.is_cancelled()
+                    || matches!(
+                        crate::tasks::classify_runtime_issue_from_note(&e.to_string()),
+                        Some(
+                            crate::tasks::AccountRuntimeIssue::AuthInvalid
+                                | crate::tasks::AccountRuntimeIssue::Frozen
+                        )
+                    )
+                {
+                    return Err(e);
+                }
             }
         }
     }
@@ -3772,7 +4093,15 @@ pub async fn fetch_group_admin_log(
             access_hash: ch.access_hash,
         }),
         q: query
-            .map(|s| s.trim().chars().take(64).collect::<String>())
+            .map(|s| {
+                s.chars()
+                    .filter(|c| !c.is_control())
+                    .collect::<String>()
+                    .trim()
+                    .chars()
+                    .take(64)
+                    .collect::<String>()
+            })
             .unwrap_or_default(),
         events_filter: None,
         admins: None,
@@ -3959,6 +4288,7 @@ pub async fn toggle_group_security_setting(
     };
     match res {
         Ok(Ok(_)) => Ok(label),
+        Ok(Err(e)) if is_telegram_not_modified_error(&e) => Ok(label),
         Ok(Err(e)) => Err(AppError::bad_request(safe_invocation_error(&e))),
         Err(_) => Err(AppError::bad_request("切换群组保护开关超时")),
     }
@@ -4013,17 +4343,20 @@ fn build_stat_metric(
     val: tl::enums::StatsAbsValueAndPrev,
 ) -> GroupStatMetricItem {
     let tl::enums::StatsAbsValueAndPrev::Prev(v) = val;
-    let delta = v.current - v.previous;
-    let delta_pct = if v.previous.abs() > f64::EPSILON {
-        Some(((delta / v.previous) * 1000.0).round() / 10.0)
+    let cur = if v.current.is_finite() { v.current } else { 0.0 };
+    let prev = if v.previous.is_finite() { v.previous } else { 0.0 };
+    let delta = cur - prev;
+    let delta_pct = if prev.abs() > f64::EPSILON {
+        let pct = ((delta / prev) * 1000.0).round() / 10.0;
+        if pct.is_finite() { Some(pct) } else { None }
     } else {
         None
     };
     GroupStatMetricItem {
         key: key.to_string(),
         label: label.to_string(),
-        current: (v.current * 10.0).round() / 10.0,
-        previous: (v.previous * 10.0).round() / 10.0,
+        current: (cur * 10.0).round() / 10.0,
+        previous: (prev * 10.0).round() / 10.0,
         delta: (delta * 10.0).round() / 10.0,
         delta_pct,
     }
@@ -4042,11 +4375,12 @@ pub(crate) fn extract_broadcast_stats_from_tl(
     let tl::enums::stats::BroadcastStats::Stats(s) = resp;
     let tl::enums::StatsDateRangeDays::Days(period) = s.period;
     let tl::enums::StatsPercentValue::Value(notif) = s.enabled_notifications;
-    let enabled_notifications_pct = if notif.total > f64::EPSILON {
-        Some(((notif.part / notif.total) * 1000.0).round() / 10.0)
-    } else {
-        None
-    };
+    let enabled_notifications_pct =
+        if notif.total > f64::EPSILON && notif.part.is_finite() && notif.total.is_finite() {
+            Some((((notif.part / notif.total) * 1000.0).round() / 10.0).clamp(0.0, 100.0))
+        } else {
+            None
+        };
     let mut recent_posts: Vec<GroupStatPostItem> = s
         .recent_posts_interactions
         .into_iter()
@@ -4238,15 +4572,18 @@ pub(crate) fn pick_next_dialog_filter_id(existing_ids: &[i32]) -> AppResult<i32>
     Err(AppError::bad_request("该账号已达 Telegram 文件夹数量上限，请先清理闲置文件夹"))
 }
 
-/// 校验并规整 Telegram 共享文件夹标题（Telegram 服务端限制 1–12 字符）。
+/// 校验并规整 Telegram 共享文件夹标题（Telegram 服务端限制 1–12 UTF-16 字符单位）。
 pub(crate) fn validate_share_folder_title(raw: &str) -> AppResult<String> {
     let trimmed = raw.trim();
-    let len = trimmed.chars().count();
+    let len = trimmed.encode_utf16().count();
     if len == 0 {
-        return Err(AppError::bad_request("请填写共享文件夹名称（1–12 字符）"));
+        return Err(AppError::bad_request("请填写共享文件夹名称（1–12 字符单位）"));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(AppError::bad_request("共享文件夹名称不能包含换行或控制字符"));
     }
     if len > 12 {
-        return Err(AppError::bad_request("Telegram 文件夹名称最长 12 个字符"));
+        return Err(AppError::bad_request("Telegram 文件夹名称最长 12 个字符单位"));
     }
     Ok(trimmed.to_string())
 }
@@ -4325,7 +4662,7 @@ pub async fn create_and_export_shareable_folder(
         Err(_) => return Err(AppError::bad_request("创建 Telegram 文件夹超时")),
     }
 
-    // 3. 导出官方可分享文件夹邀请链接（t.me/addlist/...）
+    // 3. 导出官方可分享文件夹邀请链接（t.me/addlist/...）；若导出失败/超时/中断，自动回滚刚创建的临时文件夹防孤儿堆积
     let export_req = tl::functions::chatlists::ExportChatlistInvite {
         chatlist: tl::enums::InputChatlist::DialogFilter(tl::types::InputChatlistDialogFilter {
             filter_id,
@@ -4333,15 +4670,25 @@ pub async fn create_and_export_shareable_folder(
         title: clean_title.clone(),
         peers: input_peers,
     };
-    let exp_res = tokio::select! {
+    let exp_outcome = tokio::select! {
         biased;
-        _ = cancel.cancelled() => return Err(AppError::bad_request("服务正在关闭，已中断导出共享文件夹链接")),
-        r = tokio::time::timeout(Duration::from_secs(20), client.invoke(&export_req)) => r,
+        _ = cancel.cancelled() => Err(AppError::bad_request("服务正在关闭，已中断导出共享文件夹链接")),
+        r = tokio::time::timeout(Duration::from_secs(20), client.invoke(&export_req)) => match r {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(e)) => Err(AppError::bad_request(safe_invocation_error(&e))),
+            Err(_) => Err(AppError::bad_request("导出共享文件夹邀请链接超时")),
+        },
     };
-    let tl::enums::chatlists::ExportedChatlistInvite::Invite(exported) = match exp_res {
-        Ok(Ok(v)) => v,
-        Ok(Err(e)) => return Err(AppError::bad_request(safe_invocation_error(&e))),
-        Err(_) => return Err(AppError::bad_request("导出共享文件夹邀请链接超时")),
+    let tl::enums::chatlists::ExportedChatlistInvite::Invite(exported) = match exp_outcome {
+        Ok(v) => v,
+        Err(err) => {
+            let rollback_req = tl::functions::messages::UpdateDialogFilter {
+                id: filter_id,
+                filter: None,
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(5), client.invoke(&rollback_req)).await;
+            return Err(err);
+        }
     };
     let tl::enums::ExportedChatlistInvite::Invite(inv) = exported.invite;
     Ok(ExportedShareFolderInfo {
@@ -4407,6 +4754,7 @@ pub async fn set_channel_discussion_group(
     };
     match res {
         Ok(Ok(_)) => Ok(linked),
+        Ok(Err(e)) if is_telegram_not_modified_error(&e) => Ok(linked),
         Ok(Err(e)) => Err(AppError::bad_request(safe_invocation_error(&e))),
         Err(_) => Err(AppError::bad_request("绑定/解绑频道评论讨论群超时")),
     }

@@ -47,7 +47,10 @@ pub(crate) fn resolve_login_connection_and_proxy(
         };
         return Ok((conn, Some(cfg)));
     }
-    let conn = connection.unwrap_or_default();
+    let mut conn = connection.unwrap_or_default();
+    conn.addr = conn.addr.trim().to_string();
+    conn.username = conn.username.trim().to_string();
+    conn.password_required = false;
     let proxy = match conn.mode {
         ConnectionMode::Global => global_proxy_from_settings(settings)?,
         _ => resolve_account_proxy(&conn, settings)?,
@@ -131,6 +134,34 @@ pub struct PhoneLoginSubmitReq {
     pub tags: Vec<String>,
 }
 
+impl Drop for PhoneLoginSubmitReq {
+    fn drop(&mut self) {
+        unsafe {
+            crate::telegram::account_ops::zeroize_slice(self.secret.as_bytes_mut());
+        }
+    }
+}
+
+pub(crate) fn validate_login_tags_for_principal(
+    storage: &Storage,
+    principal: &AuthPrincipal,
+    raw: &[String],
+) -> AppResult<()> {
+    if raw.len() > 100 {
+        return Err(AppError::bad_request("登录附加初始标签不能超过 100 项"));
+    }
+    let cleaned = super::import_export::sanitize_import_tags(raw);
+    if !raw.is_empty() && cleaned.is_empty() {
+        return Err(AppError::bad_request(
+            "登录附加标签格式无效（请勿仅包含空白、控制字符或 # 符号；不附加标签请传空数组 []）",
+        ));
+    }
+    if !cleaned.is_empty() {
+        super::ensure_no_cross_tenant_tag_tampering(storage, principal, &[], &cleaned)?;
+    }
+    Ok(())
+}
+
 fn merge_login_tags(target: &mut Vec<String>, raw_extra: &[String]) {
     let extra = super::import_export::sanitize_import_tags(raw_extra);
     for t in extra {
@@ -196,7 +227,14 @@ pub(crate) async fn persist_logged_in_account(
         existing.restriction_note.clear();
         existing.restriction_raw.clear();
         existing.restriction_until.clear();
-        let clean_remark: String = remark.trim().chars().take(100).collect();
+        let clean_remark: String = remark
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(100)
+            .collect::<String>()
+            .trim()
+            .to_string();
         if !clean_remark.is_empty() {
             existing.remark = clean_remark;
         }
@@ -205,12 +243,20 @@ pub(crate) async fn persist_logged_in_account(
         }
         let old_tags = existing.tags.clone();
         merge_login_tags(&mut existing.tags, tags);
-        super::ensure_no_cross_tenant_tag_tampering(
+        if let Err(err) = super::ensure_no_cross_tenant_tag_tampering(
             &state.storage,
             principal,
             &old_tags,
             &existing.tags,
-        )?;
+        ) {
+            if existing.session_path != old_sess {
+                let _ = tokio::fs::remove_file(PathBuf::from(&existing.session_path)).await;
+            }
+            if existing.json_path != old_json {
+                let _ = tokio::fs::remove_file(PathBuf::from(&existing.json_path)).await;
+            }
+            return Err(err);
+        }
         existing.updated_at = now_str();
         if let Err(err) = state.storage.upsert_account(&existing) {
             if existing.session_path != old_sess {
@@ -264,13 +310,25 @@ pub(crate) async fn persist_logged_in_account(
                 }
             }
         }
-        super::ensure_no_cross_tenant_tag_tampering(
+        if let Err(err) = super::ensure_no_cross_tenant_tag_tampering(
             &state.storage,
             principal,
             &[],
             &new_acc.tags,
-        )?;
-        let clean_remark: String = new_acc.remark.trim().chars().take(100).collect();
+        ) {
+            let _ = tokio::fs::remove_file(PathBuf::from(&new_acc.session_path)).await;
+            let _ = tokio::fs::remove_file(PathBuf::from(&new_acc.json_path)).await;
+            return Err(err);
+        }
+        let clean_remark: String = new_acc
+            .remark
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(100)
+            .collect::<String>()
+            .trim()
+            .to_string();
         new_acc.remark = clean_remark;
         if let Err(err) = state.storage.upsert_account(&new_acc) {
             let _ = tokio::fs::remove_file(PathBuf::from(&new_acc.session_path)).await;
@@ -300,6 +358,7 @@ pub async fn phone_login_submit(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<PhoneLoginSubmitReq>,
 ) -> AppResult<Json<crate::telegram::account_ops::PhoneLoginStepResult>> {
+    validate_login_tags_for_principal(&state.storage, &principal, &req.tags)?;
     let masters_dir = state.config.manual_masters_dir();
     let mut res = state
         .phone_logins
@@ -392,6 +451,7 @@ pub async fn qr_login_poll(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<QrLoginPollReq>,
 ) -> AppResult<Json<crate::telegram::account_ops::QrLoginStepResult>> {
+    validate_login_tags_for_principal(&state.storage, &principal, &req.tags)?;
     let masters_dir = state.config.manual_masters_dir();
     let mut res = state
         .phone_logins
@@ -428,12 +488,21 @@ pub struct QrLoginPasswordReq {
     pub tags: Vec<String>,
 }
 
+impl Drop for QrLoginPasswordReq {
+    fn drop(&mut self) {
+        unsafe {
+            crate::telegram::account_ops::zeroize_slice(self.password.as_bytes_mut());
+        }
+    }
+}
+
 /// 扫码确认后提交账号的 2FA 两步验证云密码。
 pub async fn qr_login_password(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<QrLoginPasswordReq>,
 ) -> AppResult<Json<crate::telegram::account_ops::QrLoginStepResult>> {
+    validate_login_tags_for_principal(&state.storage, &principal, &req.tags)?;
     let masters_dir = state.config.manual_masters_dir();
     let mut res = state
         .phone_logins

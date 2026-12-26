@@ -2,7 +2,7 @@
 /**
  * 批量加群视图：支持公开链接、私有邀请码、共享文件夹与主号群组同步，自动暂存草稿至 sessionStorage。
  */
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { CalendarClock, ChevronDown, Copy, FolderSync, RotateCcw, Search, SearchCheck, Sparkles, Trash2, Upload, UserPlus, Users, X } from 'lucide-vue-next'
 import {
   accountLabel,
@@ -231,7 +231,7 @@ async function createInviteTask() {
       message: `拉人号池：${ids.length} 个账号（遇 PEER_FLOOD 自动轮转下一健康号）\n目标群组：${inviteGroupLink.value.trim()}\n待邀请名单：${parsedInviteTargets.value.length} 人（用户隐私限制或已在群自动跳过）\n单号日拉人上限：${safeDailyLimit > 0 ? `${safeDailyLimit} 人` : '沿用全局护栏'}`,
       confirmText: '开始拉人进群',
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     const aliveIds = new Set(store.accounts.map((a) => a.id))
     const liveIds = ids.filter((id) => aliveIds.has(id))
     if (liveIds.length === 0) {
@@ -248,13 +248,14 @@ async function createInviteTask() {
       daily_limit_per_account: safeDailyLimit,
       standby_tag: inviteStandbyTag.value,
     })
+    if (isUnmounted) return
     inviteTaskName.value = ''
     toast('批量拉人进群任务已启动', 'success')
     store.detailTaskId = task.id
   } catch (e: any) {
-    toast(e.message || '创建拉人任务失败', 'error')
+    if (!isUnmounted) toast(e?.message || '创建拉人任务失败', 'error')
   } finally {
-    creatingInvite.value = false
+    if (!isUnmounted) creatingInvite.value = false
   }
 }
 
@@ -359,6 +360,23 @@ const prechecking = ref(false)
 const showDiscoverPanel = ref(false)
 const discoverQuery = ref('')
 const discoverBusy = ref(false)
+let discoverSeq = 0
+let isUnmounted = false
+const activeReaders = new Set<FileReader>()
+
+onBeforeUnmount(() => {
+  isUnmounted = true
+  discoverSeq += 1
+  precheckSeq += 1
+  for (const r of activeReaders) {
+    try {
+      r.abort()
+    } catch {
+      /* ignore */
+    }
+  }
+  activeReaders.clear()
+})
 const discoverItems = ref<
   {
     id: number
@@ -389,9 +407,11 @@ async function runDiscoverPublicGroups() {
   const probeAcc =
     healthyAccounts.value.find((a) => selectedIds.value.has(a.id)) || healthyAccounts.value[0]
   if (!probeAcc) return toast('请先导入或修复至少一个可用健康账号作为探测号', 'error')
+  const seq = ++discoverSeq
   discoverBusy.value = true
   try {
     const res = await api.searchPublicGroups(probeAcc.id, q, 30)
+    if (isUnmounted || seq !== discoverSeq) return
     discoverItems.value = res.items || []
     discoverChecked.value = new Set(
       discoverItems.value.filter((i) => !i.already_joined).map((i) => i.link),
@@ -402,9 +422,9 @@ async function runDiscoverPublicGroups() {
       toast(`已通过 ${res.account_label} 发现 ${discoverItems.value.length} 个公开群/频道`, 'success')
     }
   } catch (e: any) {
-    toast(e.message || '全网公开群检索失败', 'error')
+    if (!isUnmounted && seq === discoverSeq) toast(e?.message || '全网公开群检索失败', 'error')
   } finally {
-    discoverBusy.value = false
+    if (!isUnmounted && seq === discoverSeq) discoverBusy.value = false
   }
 }
 
@@ -414,12 +434,14 @@ async function runDiscoverSimilarChannels() {
     healthyAccounts.value.find((a) => selectedIds.value.has(a.id)) || healthyAccounts.value[0]
   if (!probeAcc) return toast('请先导入或修复至少一个可用健康账号作为探测号', 'error')
   const seed = discoverQuery.value.trim()
+  const seq = ++discoverSeq
   discoverBusy.value = true
   try {
     const res = await api.getChannelRecommendations(
       probeAcc.id,
       seed ? { username: seed } : undefined,
     )
+    if (isUnmounted || seq !== discoverSeq) return
     discoverItems.value = res.items || []
     discoverChecked.value = new Set(
       discoverItems.value.filter((i) => !i.already_joined).map((i) => i.link),
@@ -438,9 +460,9 @@ async function runDiscoverSimilarChannels() {
       )
     }
   } catch (e: any) {
-    toast(e.message || '获取相似频道推荐失败', 'error')
+    if (!isUnmounted && seq === discoverSeq) toast(e?.message || '获取相似频道推荐失败', 'error')
   } finally {
-    discoverBusy.value = false
+    if (!isUnmounted && seq === discoverSeq) discoverBusy.value = false
   }
 }
 
@@ -491,9 +513,10 @@ const savingSched = ref(false)
 const healthyAccounts = computed(() => store.accounts.filter((a) => !isAccountUnavailable(a.status)))
 
 useEscapeKey(
-  () => Boolean(showSyncModal.value || showSchedModal.value),
+  () => Boolean(showJoinToolsMenu.value || showSyncModal.value || showSchedModal.value),
   () => {
-    if (showSyncModal.value && !syncLoading.value) showSyncModal.value = false
+    if (showJoinToolsMenu.value) showJoinToolsMenu.value = false
+    else if (showSyncModal.value && !syncLoading.value) showSyncModal.value = false
     else if (showSchedModal.value && !savingSched.value) showSchedModal.value = false
   },
 )
@@ -565,14 +588,18 @@ function selectAllInviteHealthyAccounts() {
 }
 
 function onLoadLinksFile(e: Event) {
-  const f = (e.target as HTMLInputElement).files?.[0]
-  if (!f) return
+  const input = e.target as HTMLInputElement
+  const f = input.files?.[0]
+  input.value = ''
+  if (!f || organizing.value || prechecking.value || creating.value) return
   if (f.size > 2 * 1024 * 1024) {
-    ;(e.target as HTMLInputElement).value = ''
     return toast('群链接文件不能超过 2 MB', 'error')
   }
   const reader = new FileReader()
+  activeReaders.add(reader)
   reader.onload = () => {
+    activeReaders.delete(reader)
+    if (isUnmounted) return
     const content = typeof reader.result === 'string' ? reader.result : ''
     linksText.value = linksText.value.trim()
       ? `${linksText.value.trim()}\n${content}`
@@ -581,21 +608,28 @@ function onLoadLinksFile(e: Event) {
     toast(`已载入群链接文件 ${f.name}，可点击「整理去重」标准化`, 'info')
   }
   reader.onerror = () => {
-    toast(`读取群链接文件「${f.name}」失败，请确认文件可读`, 'error')
+    activeReaders.delete(reader)
+    if (!isUnmounted) toast(`读取群链接文件「${f.name}」失败，请确认文件可读`, 'error')
+  }
+  reader.onabort = () => {
+    activeReaders.delete(reader)
   }
   reader.readAsText(f)
-  ;(e.target as HTMLInputElement).value = ''
 }
 
 function onLoadInviteFile(e: Event) {
-  const f = (e.target as HTMLInputElement).files?.[0]
-  if (!f) return
+  const input = e.target as HTMLInputElement
+  const f = input.files?.[0]
+  input.value = ''
+  if (!f || creatingInvite.value) return
   if (f.size > 2 * 1024 * 1024) {
-    ;(e.target as HTMLInputElement).value = ''
     return toast('拉人名单文件不能超过 2 MB', 'error')
   }
   const reader = new FileReader()
+  activeReaders.add(reader)
   reader.onload = () => {
+    activeReaders.delete(reader)
+    if (isUnmounted) return
     const content = typeof reader.result === 'string' ? reader.result : ''
     inviteTargetsText.value = inviteTargetsText.value.trim()
       ? `${inviteTargetsText.value.trim()}\n${content}`
@@ -603,26 +637,31 @@ function onLoadInviteFile(e: Event) {
     toast(`已载入待拉人名单 ${f.name}（已识别 ${parsedInviteTargets.value.length} 人）`, 'info')
   }
   reader.onerror = () => {
-    toast(`读取拉人名单文件「${f.name}」失败，请确认文件可读`, 'error')
+    activeReaders.delete(reader)
+    if (!isUnmounted) toast(`读取拉人名单文件「${f.name}」失败，请确认文件可读`, 'error')
+  }
+  reader.onabort = () => {
+    activeReaders.delete(reader)
   }
   reader.readAsText(f)
-  ;(e.target as HTMLInputElement).value = ''
 }
 
 async function organizeLinks() {
   if (organizing.value) return
   if (!linksText.value.trim()) return toast('请先粘贴群组或频道链接', 'error')
+  const reqVersion = linksVersion
   organizing.value = true
   try {
     const res = await api.parseLinks(linksText.value)
+    if (isUnmounted || reqVersion !== linksVersion) return
     linksText.value = res.formatted
     markLinksMutated()
     parseInfo.value = { count: res.count, folder_count: res.folder_count }
     toast(`整理完成：共 ${res.count} 个去重目标（含 ${res.folder_count} 个共享文件夹）`, 'success')
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '整理链接失败', 'error')
   } finally {
-    organizing.value = false
+    if (!isUnmounted) organizing.value = false
   }
 }
 
@@ -644,16 +683,16 @@ async function runPrecheckLinks() {
   prechecking.value = true
   try {
     const res = await api.precheckGroupLinks(probeId, snapshot)
-    if (reqSeq !== precheckSeq || reqVersion !== linksVersion) return
+    if (isUnmounted || reqSeq !== precheckSeq || reqVersion !== linksVersion) return
     precheckResult.value = res
     toast(
       `验活完成：有效 ${res.valid_count} / 总 ${res.total}（失效 ${res.invalid_count}，频道 ${res.channel_count}，需审批 ${res.approval_count}）`,
       res.invalid_count > 0 ? 'info' : 'success',
     )
   } catch (e: any) {
-    if (reqSeq === precheckSeq) toast(e.message || '批量验活失败', 'error')
+    if (!isUnmounted && reqSeq === precheckSeq) toast(e?.message || '批量验活失败', 'error')
   } finally {
-    if (reqSeq === precheckSeq) prechecking.value = false
+    if (!isUnmounted && reqSeq === precheckSeq) prechecking.value = false
   }
 }
 
@@ -814,7 +853,9 @@ async function saveJoinSchedule() {
   savingSched.value = true
   try {
     const parsed = await api.parseLinks(linksText.value)
+    if (isUnmounted) return
     linksText.value = parsed.formatted
+    markLinksMutated()
     const jitter =
       schedKind.value === 'daily'
         ? Math.max(0, Math.min(180, Math.floor(Number(schedJitter.value) || 0)))
@@ -841,13 +882,15 @@ async function saveJoinSchedule() {
         weekdays: schedKind.value === 'daily' ? [...schedWeekdays.value] : [],
       },
     })
+    if (isUnmounted) return
     await refreshSchedules()
+    if (isUnmounted) return
     showSchedModal.value = false
     toast('已加入定时加群计划（可在「任务与恢复」页面随时管理或试跑）', 'success')
   } catch (e: any) {
-    toast(e.message || '保存定时加群计划失败', 'error')
+    if (!isUnmounted) toast(e?.message || '保存定时加群计划失败', 'error')
   } finally {
-    savingSched.value = false
+    if (!isUnmounted) savingSched.value = false
   }
 }
 
@@ -859,7 +902,9 @@ async function refreshAndSyncMaster() {
   syncLoading.value = true
   try {
     await api.refreshJoinedGroups(masterId)
+    if (isUnmounted) return
     const res = await api.syncFromMaster(masterId, includeChannels)
+    if (isUnmounted) return
     if (res.syncable_count === 0) {
       toast(`主号中未找到可同步的有效公开链接（缺少链接跳过 ${res.skipped_no_link} 个）`, 'info')
     } else {
@@ -880,7 +925,7 @@ async function refreshAndSyncMaster() {
       showSyncModal.value = false
     }
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '同步主号群组失败', 'error')
   } finally {
     syncLoading.value = false
   }
@@ -898,7 +943,9 @@ async function createJoinTask() {
   creating.value = true
   try {
     const parsed = await api.parseLinks(linksText.value)
+    if (isUnmounted) return
     linksText.value = parsed.formatted
+    markLinksMutated()
     const giText =
       checked.groupIvMax && checked.groupIvMax > checked.groupIv
         ? `${checked.groupIv} ~ ${checked.groupIvMax} 秒随机`
@@ -912,7 +959,7 @@ async function createJoinTask() {
       message: `${ids.length} 个账号 × ${parsed.count} 个链接（含 ${parsed.folder_count} 个共享文件夹）\n单群间隔 ${giText}，切换账号间隔 ${checked.accIv} 秒（${extraNotes.join(' · ')}）。\n加群成功后将自动刷新本地已加群缓存，方便直接勾选群发。\n\n停止任务不会退群或撤回已提交的入群申请。`,
       confirmText: '确认加群',
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     const aliveIds = new Set(store.accounts.map((a) => a.id))
     const liveIds = ids.filter((id) => aliveIds.has(id))
     if (liveIds.length === 0) {
@@ -931,6 +978,7 @@ async function createJoinTask() {
       shuffle_targets: shuffleTargets.value,
       auto_mute_archive: autoMuteArchive.value,
     })
+    if (isUnmounted) return
     draftCtrl.runSilently(() => {
       taskName.value = ''
       removeSessionDraft(DRAFT_KEY)
@@ -938,9 +986,9 @@ async function createJoinTask() {
     toast('批量加群任务已创建并启动', 'success')
     store.detailTaskId = task.id
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '创建批量加群任务失败', 'error')
   } finally {
-    creating.value = false
+    if (!isUnmounted) creating.value = false
   }
 }
 
@@ -953,9 +1001,9 @@ async function stop(id: string) {
   try {
     await api.stopTask(id)
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '停止任务失败', 'error')
   } finally {
-    taskActionBusy.value = false
+    if (!isUnmounted) taskActionBusy.value = false
   }
 }
 async function resume(id: string) {
@@ -963,11 +1011,11 @@ async function resume(id: string) {
   taskActionBusy.value = true
   try {
     await api.resumeTask(id)
-    toast('任务已恢复执行（已处理项自动跳过）', 'success')
+    if (!isUnmounted) toast('任务已恢复执行（已处理项自动跳过）', 'success')
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '恢复任务失败', 'error')
   } finally {
-    taskActionBusy.value = false
+    if (!isUnmounted) taskActionBusy.value = false
   }
 }
 async function cloneTask(id: string) {
@@ -975,12 +1023,13 @@ async function cloneTask(id: string) {
   taskActionBusy.value = true
   try {
     const t = await api.cloneTask(id)
+    if (isUnmounted) return
     toast('已复用该任务参数并启动新任务', 'success')
     store.detailTaskId = t.id
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '克隆任务失败', 'error')
   } finally {
-    taskActionBusy.value = false
+    if (!isUnmounted) taskActionBusy.value = false
   }
 }
 async function retryFailed(id: string) {
@@ -988,12 +1037,13 @@ async function retryFailed(id: string) {
   taskActionBusy.value = true
   try {
     const t = await api.retryFailedTask(id)
+    if (isUnmounted) return
     toast('已启动仅重跑失败项任务', 'success')
     store.detailTaskId = t.id
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '重跑失败项失败', 'error')
   } finally {
-    taskActionBusy.value = false
+    if (!isUnmounted) taskActionBusy.value = false
   }
 }
 async function del(id: string) {
@@ -1006,12 +1056,12 @@ async function del(id: string) {
       confirmText: '确认删除',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     await api.deleteTask(id)
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '删除任务失败', 'error')
   } finally {
-    taskActionBusy.value = false
+    if (!isUnmounted) taskActionBusy.value = false
   }
 }
 </script>

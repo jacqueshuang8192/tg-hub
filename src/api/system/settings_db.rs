@@ -79,6 +79,65 @@ pub(crate) fn preserve_masked_secret_on_save(incoming: &mut String, persisted: &
     }
 }
 
+/// 校验全局设置中的 Telegram 告警接收目标 Chat ID：
+/// - 留空表示未配置；
+/// - 支持非零数字 Chat ID（如 `-1001234567890` / `123456789`）或公开频道 `@username`；
+/// - 支持可选论坛超级群子话题后缀 `#topic_id`（必须为正整数，拒绝 `#0`、`#abc` 或缺失主目标的 `#42`）。
+pub(crate) fn validate_notify_tg_chat_id(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) || trimmed.chars().count() > 64
+    {
+        return Err(AppError::bad_request(
+            "Telegram 告警 Chat ID 不能包含空格或控制字符，且长度不超过 64 字符",
+        ));
+    }
+    let (base, topic_opt) = match trimmed.split_once('#') {
+        Some((b, t)) => {
+            if t.is_empty() || !t.bytes().all(|ch| ch.is_ascii_digit()) {
+                return Err(AppError::bad_request(
+                    "Telegram 告警论坛话题 ID 格式无效，请使用 -100...#正整数话题ID",
+                ));
+            }
+            let tid = t.parse::<i64>().unwrap_or(0);
+            if tid <= 0 {
+                return Err(AppError::bad_request(
+                    "Telegram 告警论坛话题 ID 必须为正整数（如 -1001234567890#42）",
+                ));
+            }
+            (b, Some(tid))
+        }
+        None => (trimmed, None),
+    };
+    if base.is_empty() {
+        return Err(AppError::bad_request(
+            "Telegram 告警 Chat ID 缺少主群/频道标识（如 -1001234567890#42）",
+        ));
+    }
+    let valid_base = if let Ok(num) = base.parse::<i64>() {
+        num != 0 && num != i64::MIN
+    } else if let Some(uname) = base.strip_prefix('@') {
+        (3..=64).contains(&uname.len())
+            && !crate::tasks::workers::is_telegram_reserved_path_segment(uname)
+            && uname
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    } else {
+        false
+    };
+    if !valid_base {
+        return Err(AppError::bad_request(
+            "Telegram 告警 Chat ID 格式无效（请填写非零数字 Chat ID 如 -100...、公开频道 @username，或带话题后缀 -100...#话题ID）",
+        ));
+    }
+    Ok(match topic_opt {
+        Some(tid) => format!("{base}#{tid}"),
+        None => base.to_string(),
+    })
+}
+
 pub async fn save_settings(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
@@ -99,16 +158,23 @@ pub async fn save_settings(
     };
     settings.proxy_host = settings.proxy_host.trim().to_string();
     settings.proxy_user = settings.proxy_user.trim().to_string();
-    settings.notify_webhook_url = settings.notify_webhook_url.trim().to_string();
-    settings.notify_tg_bot_token = settings.notify_tg_bot_token.trim().to_string();
-    settings.notify_tg_chat_id = settings.notify_tg_chat_id.trim().to_string();
-    if settings.notify_tg_chat_id.chars().any(|c| c.is_control())
-        || settings.notify_tg_chat_id.chars().count() > 64
-    {
+    if settings.proxy_host.chars().any(|c| c.is_control()) || settings.proxy_host.len() > 255 {
         return Err(AppError::bad_request(
-            "Telegram 告警 Chat ID 不能包含控制字符且长度不超过 64 字符",
+            "全局代理地址不能包含换行或控制字符，且长度不超过 255 字符",
         ));
     }
+    if settings.proxy_user.chars().any(|c| c.is_control())
+        || settings.proxy_pass.chars().any(|c| c.is_control())
+        || settings.proxy_user.len() > 512
+        || settings.proxy_pass.len() > 512
+    {
+        return Err(AppError::bad_request(
+            "全局代理用户名或密码不能包含换行或控制字符，且长度不超过 512 字节",
+        ));
+    }
+    settings.notify_webhook_url = settings.notify_webhook_url.trim().to_string();
+    settings.notify_tg_bot_token = settings.notify_tg_bot_token.trim().to_string();
+    settings.notify_tg_chat_id = validate_notify_tg_chat_id(&settings.notify_tg_chat_id)?;
     settings.translate_provider = match settings.translate_provider.trim().to_ascii_lowercase().as_str() {
         "" | "openai" => "openai".to_string(),
         "deepl" => "deepl".to_string(),
@@ -158,18 +224,30 @@ pub async fn save_settings(
     if settings.notify_events.len() > 50 || settings.event_webhook_events.len() > 50 {
         return Err(AppError::bad_request("订阅事件类型数量不能超过 50 项"));
     }
-    for ev in &mut settings.notify_events {
-        *ev = ev.trim().to_string();
-        if ev.chars().any(|c| c.is_control()) || ev.chars().count() > 64 {
+    let mut seen_notify_ev = std::collections::HashSet::new();
+    let mut clean_notify_ev = Vec::with_capacity(settings.notify_events.len());
+    for ev in settings.notify_events {
+        let trimmed = ev.trim().to_string();
+        if trimmed.chars().any(|c| c.is_control()) || trimmed.chars().count() > 64 {
             return Err(AppError::bad_request("告警事件标识不能包含控制字符且长度不超过 64 字符"));
         }
-    }
-    for ev in &mut settings.event_webhook_events {
-        *ev = ev.trim().to_string();
-        if ev.chars().any(|c| c.is_control()) || ev.chars().count() > 64 {
-            return Err(AppError::bad_request("Webhook 事件标识不能包含控制字符且长度不超过 64 字符"));
+        if !trimmed.is_empty() && seen_notify_ev.insert(trimmed.clone()) {
+            clean_notify_ev.push(trimmed);
         }
     }
+    settings.notify_events = clean_notify_ev;
+    let mut seen_wh_ev = std::collections::HashSet::new();
+    let mut clean_wh_ev = Vec::with_capacity(settings.event_webhook_events.len());
+    for ev in settings.event_webhook_events {
+        let trimmed = ev.trim().to_string();
+        if trimmed.chars().any(|c| c.is_control()) || trimmed.chars().count() > 64 {
+            return Err(AppError::bad_request("Webhook 事件标识不能包含控制字符且长度不超过 64 字符"));
+        }
+        if !trimmed.is_empty() && seen_wh_ev.insert(trimmed.clone()) {
+            clean_wh_ev.push(trimmed);
+        }
+    }
+    settings.event_webhook_events = clean_wh_ev;
     settings.auto_backup_time = settings.auto_backup_time.trim().to_string();
     settings.daily_digest_time = settings.daily_digest_time.trim().to_string();
     if settings.archive_exclusions.len() > 2_000 {
@@ -182,6 +260,19 @@ pub async fn save_settings(
     {
         return Err(AppError::bad_request("静音归档白名单单条长度不能超过 128 字符"));
     }
+    settings.archive_exclusions = settings
+        .archive_exclusions
+        .into_iter()
+        .map(|s| {
+            s.trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
 
     // 保存前统一校验全局代理、Webhook SSRF 安全、Telegram Bot Token 格式及各任务默认参数边界
     let _ = global_proxy_from_settings(&settings)?;
@@ -193,7 +284,7 @@ pub async fn save_settings(
     if !settings.event_webhook_url.trim().is_empty() {
         validate_webhook_url(&settings.event_webhook_url)?;
     }
-    if settings.auto_backup_enabled {
+    if settings.auto_backup_enabled || !settings.auto_backup_time.is_empty() {
         settings.auto_backup_time = parse_strict_hhmm(
             &settings.auto_backup_time,
             "每日自动备份时间格式无效，请使用 HH:MM",
@@ -202,7 +293,7 @@ pub async fn save_settings(
     if settings.auto_backup_keep == 0 || settings.auto_backup_keep > 30 {
         return Err(AppError::bad_request("本地滚动备份保留份数需在 1–30 份之间"));
     }
-    if settings.daily_digest_enabled {
+    if settings.daily_digest_enabled || !settings.daily_digest_time.is_empty() {
         settings.daily_digest_time = parse_strict_hhmm(
             &settings.daily_digest_time,
             "每日运营战报推送时间格式无效，请使用 HH:MM",
@@ -301,7 +392,7 @@ pub async fn test_proxy_handler(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<TestProxyReq>,
 ) -> AppResult<Json<ProxyTestResult>> {
-    match req.mode.as_str() {
+    match req.mode.trim().to_ascii_lowercase().as_str() {
         "direct" => Ok(Json(test_direct_connectivity().await)),
         "global" => {
             let settings = state.storage.get_settings()?;
@@ -388,7 +479,7 @@ pub async fn test_notification(
     apply_optional_notify_secret(&mut settings.notify_webhook_url, req.notify_webhook_url);
     apply_optional_notify_secret(&mut settings.notify_tg_bot_token, req.notify_tg_bot_token);
     if let Some(c) = req.notify_tg_chat_id {
-        settings.notify_tg_chat_id = c;
+        settings.notify_tg_chat_id = validate_notify_tg_chat_id(&c)?;
     }
     let msg = send_notification(
         &settings,
@@ -410,7 +501,7 @@ pub async fn send_daily_digest_handler(
     apply_optional_notify_secret(&mut settings.notify_webhook_url, req.notify_webhook_url);
     apply_optional_notify_secret(&mut settings.notify_tg_bot_token, req.notify_tg_bot_token);
     if let Some(c) = req.notify_tg_chat_id {
-        settings.notify_tg_chat_id = c;
+        settings.notify_tg_chat_id = validate_notify_tg_chat_id(&c)?;
     }
     let storage = state.storage.clone();
     let (title, body) = tokio::task::spawn_blocking(move || {
@@ -666,14 +757,32 @@ pub async fn test_translate_handler(
 ) -> AppResult<Json<serde_json::Value>> {
     let mut settings = state.storage.get_settings()?;
     if let Some(p) = req.translate_provider {
-        settings.translate_provider = p.trim().to_string();
+        settings.translate_provider = match p.trim().to_ascii_lowercase().as_str() {
+            "" | "openai" => "openai".to_string(),
+            "deepl" => "deepl".to_string(),
+            _ => return Err(AppError::bad_request("AI / 翻译引擎类型仅支持 openai 或 deepl")),
+        };
     }
     if let Some(u) = req.translate_api_url {
         settings.translate_api_url = u.trim().to_string();
     }
     apply_optional_notify_secret(&mut settings.translate_api_key, req.translate_api_key);
+    settings.translate_api_key = settings.translate_api_key.trim().to_string();
+    if settings.translate_api_key.chars().any(|c| c.is_control())
+        || settings.translate_api_key.len() > 512
+    {
+        return Err(AppError::bad_request(
+            "AI / 翻译 API Key 不能包含换行或控制字符，且长度不超过 512 字节",
+        ));
+    }
     if let Some(m) = req.translate_model {
-        settings.translate_model = m.trim().to_string();
+        let model = m.trim().to_string();
+        if model.chars().any(|c| c.is_control()) || model.chars().count() > 128 {
+            return Err(AppError::bad_request(
+                "AI / 翻译模型名不能包含控制字符且长度不超过 128 字符",
+            ));
+        }
+        settings.translate_model = model;
     }
     let sample = req
         .sample_text
@@ -690,8 +799,8 @@ pub async fn test_translate_handler(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("zh-CN");
-    if target.chars().count() > 32 {
-        return Err(AppError::bad_request("目标语种标识长度不能超过 32 字符"));
+    if target.chars().any(|c| c.is_control()) || target.chars().count() > 32 {
+        return Err(AppError::bad_request("目标语种标识不能包含控制字符且长度不超过 32 字符"));
     }
     let translated = translate_text_with_settings(&settings, sample, target).await?;
     Ok(Json(json!({
@@ -732,10 +841,10 @@ pub(crate) fn build_dsn_from_test_req(req: &TestMysqlReq) -> AppResult<String> {
     }
     if host
         .chars()
-        .any(|c| c.is_whitespace() || matches!(c, '@' | '/' | '?' | '#'))
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '@' | '/' | '?' | '#'))
     {
         return Err(AppError::bad_request(
-            "MySQL 主机地址不能包含空白或 @/?# 特殊字符",
+            "MySQL 主机地址不能包含空白、控制字符或 @/?# 特殊字符",
         ));
     }
     let port = if req.port == 0 { 3306 } else { req.port };
@@ -747,10 +856,10 @@ pub(crate) fn build_dsn_from_test_req(req: &TestMysqlReq) -> AppResult<String> {
     let db = req.database.trim().trim_start_matches('/');
     if db
         .chars()
-        .any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#'))
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#'))
     {
         return Err(AppError::bad_request(
-            "MySQL 数据库名称不能包含空白或 /?# 特殊字符",
+            "MySQL 数据库名称不能包含空白、控制字符或 /?# 特殊字符",
         ));
     }
     let host_part = if host.contains(':') && !host.starts_with('[') {
@@ -821,9 +930,31 @@ pub async fn migrate_from_sqlite_handler(
             let _ = state.history_pool.evict(&acc.id).await;
         }
     }
+    if report.managed_bots > 0 {
+        let st_rec = state.storage.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::telegram::bot_ops::BotRunnerManager::global().reconcile_with_storage(&st_rec);
+        })
+        .await;
+    }
 
+    let mut bot_parts: Vec<String> = Vec::new();
+    if report.managed_bots > 0 {
+        bot_parts.push(format!("托管 Bot {} 个", report.managed_bots));
+    }
+    if report.bot_subscribers > 0 {
+        bot_parts.push(format!("Bot 订阅者 {} 条", report.bot_subscribers));
+    }
+    if report.pending_bot_auto_deletes > 0 {
+        bot_parts.push(format!("Bot 待自毁 {} 条", report.pending_bot_auto_deletes));
+    }
+    let bot_suffix = if bot_parts.is_empty() {
+        String::new()
+    } else {
+        format!("、{}", bot_parts.join("、"))
+    };
     let msg = format!(
-        "迁移完成：账号 {} 条、群缓存 {} 条、群资产标注 {} 条、模板 {} 条、目标组 {} 条、搬运预设 {} 条、定时任务 {} 条、自动回复规则 {} 条、知识库 {} 条、API Key {} 个、团队子账号 {} 个、任务 {} 条（明细 {} 条）、防重记录 {} 条、线索池 {} 条、会话备注 {} 条、代理池 {} 条、待自毁队列 {} 条、日志 {} 条",
+        "迁移完成：账号 {} 条、群缓存 {} 条、群资产标注 {} 条、模板 {} 条、目标组 {} 条、搬运预设 {} 条、定时任务 {} 条、自动回复规则 {} 条、知识库 {} 条、API Key {} 个、团队子账号 {} 个、任务 {} 条（明细 {} 条）、防重记录 {} 条、线索池 {} 条、会话备注 {} 条、代理池 {} 条、待自毁队列 {} 条{bot_suffix}、日志 {} 条",
         report.accounts,
         report.joined_groups_caches,
         report.group_annotations,

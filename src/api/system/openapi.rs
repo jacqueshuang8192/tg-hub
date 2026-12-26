@@ -1201,7 +1201,24 @@ const OPENAPI_TEMPLATE: &str = r##"{
     "/kb/test": {
       "post": {
         "tags": ["Auto-Reply & AI KB"],
-        "summary": "Test AI KB retrieval and optional LLM draft generation",
+        "summary": "Test AI KB retrieval (optionally scoped by category whitelist) and optional LLM draft generation",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                  "query": { "type": "string" },
+                  "with_ai": { "type": "boolean" },
+                  "rule_prompt": { "type": "string" },
+                  "categories": { "type": "array", "items": { "type": "string" } }
+                }
+              }
+            }
+          }
+        },
         "responses": { "200": { "$ref": "#/components/responses/OkJson" } }
       }
     },
@@ -1238,7 +1255,7 @@ const OPENAPI_TEMPLATE: &str = r##"{
     "/inbox/batch-action": {
       "post": {
         "tags": ["Unified Inbox"],
-        "summary": "Batch mark_read, claim, or resolve up to 50 unified inbox dialogs",
+        "summary": "Batch mark_read, mark_unread, claim, resolve, archive/unarchive, mute/unmute, pin/unpin (up to 50) or personalized Spintax quick-reply (up to 30) across unified inbox dialogs",
         "requestBody": {
           "required": true,
           "content": {
@@ -1247,7 +1264,12 @@ const OPENAPI_TEMPLATE: &str = r##"{
                 "type": "object",
                 "required": ["action", "items"],
                 "properties": {
-                  "action": { "type": "string", "enum": ["mark_read", "claim", "resolve"] },
+                  "action": { "type": "string", "enum": ["mark_read", "mark_unread", "claim", "resolve", "archive", "unarchive", "mute", "unmute", "pin", "unpin", "reply"] },
+                  "text": { "type": "string", "description": "Required when action=reply; supports Spintax and {{name}}/{{username}}/{{date}}/{{time}}" },
+                  "parse_mode": { "type": "string", "enum": ["plain", "markdown", "html"] },
+                  "silent": { "type": "boolean" },
+                  "no_webpage": { "type": "boolean" },
+                  "auto_mark_read": { "type": "boolean", "default": true },
                   "items": {
                     "type": "array",
                     "maxItems": 50,
@@ -1257,7 +1279,10 @@ const OPENAPI_TEMPLATE: &str = r##"{
                       "properties": {
                         "account_id": { "type": "string" },
                         "dialog_id": { "type": "integer", "format": "int64" },
-                        "access_hash": { "type": "string" }
+                        "access_hash": { "type": "string" },
+                        "max_id": { "type": "integer" },
+                        "title": { "type": "string" },
+                        "username": { "type": "string" }
                       }
                     }
                   }
@@ -1333,6 +1358,9 @@ const OPENAPI_TEMPLATE: &str = r##"{
                   "text": { "type": "string" },
                   "reply_to_id": { "type": "integer" },
                   "dialog_title": { "type": "string" },
+                  "parse_mode": { "type": "string", "enum": ["plain", "markdown", "html"], "default": "plain" },
+                  "silent": { "type": "boolean" },
+                  "no_webpage": { "type": "boolean" },
                   "schedule_date": { "type": "integer", "format": "int64", "description": "Optional Unix timestamp (60s..365d in the future) for Telegram native scheduled send" }
                 }
               }

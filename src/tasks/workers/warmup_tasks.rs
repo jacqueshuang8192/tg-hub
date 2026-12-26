@@ -26,7 +26,7 @@ use crate::models::{AccountRecord, TaskRecord};
 use crate::tasks::TaskManager;
 use crate::telegram::broadcast_ops::build_formatted_message;
 use crate::telegram::group_ops::load_dialog_map;
-use crate::telegram::history_ops::mark_dialog_read;
+use crate::telegram::history_ops::{mark_dialog_read, mark_dialog_read_with_max_id};
 use crate::telegram::limiter::{pick_interval, sleep_with_countdown};
 use crate::telegram::parser::render_spintax;
 
@@ -125,8 +125,26 @@ pub fn record_warmup_success_and_maybe_graduate(
         let _ = storage.set_meta_value("account_warmup_runs_json", &serialized);
     }
 
-    let rm = remove_tag.trim().trim_start_matches('#').trim();
-    let ad = add_tag.trim().trim_start_matches('#').trim();
+    let rm_clean: String = remove_tag
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string();
+    let ad_clean: String = add_tag
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string();
+    let rm = rm_clean.as_str();
+    let ad = ad_clean.as_str();
     if graduate_after_runs == 0 || next_count < graduate_after_runs || (rm.is_empty() && ad.is_empty()) {
         return (next_count, None);
     }
@@ -224,20 +242,57 @@ fn default_p2p_messages() -> Vec<String> {
     ]
 }
 
+/// 识别 Telegram 官方保留的非公开频道/用户名 URL 路径前缀，防止将分享、代理、贴纸包、助力等系统链接误当成频道用户名。
+pub(crate) fn is_telegram_reserved_path_segment(seg: &str) -> bool {
+    matches!(
+        seg.to_ascii_lowercase().as_str(),
+        "joinchat"
+            | "addlist"
+            | "share"
+            | "proxy"
+            | "socks"
+            | "iv"
+            | "addstickers"
+            | "addemoji"
+            | "setlanguage"
+            | "boost"
+            | "login"
+            | "contact"
+            | "confirmphone"
+            | "giftcode"
+            | "addtheme"
+            | "invoice"
+            | "nft"
+            | "bg"
+    )
+}
+
 pub(crate) fn clean_channel_username(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("/+") || lower.contains("joinchat/") || lower.contains("addlist/") {
+    if lower.contains("/+")
+        || lower.contains("joinchat/")
+        || lower.contains("addlist/")
+        || lower.contains("/share/")
+        || lower.contains("/proxy?")
+        || lower.contains("/socks?")
+        || lower.contains("/addstickers/")
+        || lower.contains("/addemoji/")
+        || lower.contains("/boost/")
+    {
         return None;
     }
     let uname = crate::telegram::history_ops::normalize_telegram_username_input(trimmed);
     if uname.len() < 4
+        || uname.len() > 32
         || uname.starts_with('+')
-        || uname.eq_ignore_ascii_case("joinchat")
-        || uname.eq_ignore_ascii_case("addlist")
+        || !uname.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        || uname.ends_with('_')
+        || uname.contains("__")
+        || is_telegram_reserved_path_segment(&uname)
         || !uname.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     {
         return None;
@@ -355,6 +410,52 @@ pub fn should_count_warmup_account_success(
     actions_done > 0 || (enable_p2p_chat && !has_errors)
 }
 
+/// 判断单账号养号是否应在 Phase 1 立刻累加毕业次数：
+/// 仅当账号在 Phase 1 实际完成了至少一项保活动作（频道/已加群/收藏夹）且未失效时立刻累加；
+/// 纯池内 P2P 互聊账号（`actions_done == 0`）必须延迟到 Phase 4 实际完成消息往返后再累加，杜绝未配对或互聊失败时白嫖毕业次数。
+pub fn should_graduate_in_warmup_phase1(actions_done: usize, hit_auth_invalid: bool) -> bool {
+    !hit_auth_invalid && actions_done > 0
+}
+
+/// 累计单账号养号成功次数并在达到阈值时自动执行标签毕业、SSE 推送与审计告警，返回附加展示后缀。
+fn apply_warmup_graduation_with_audit(
+    mgr: &TaskManager,
+    account_id: &str,
+    cfg: &WarmupTaskConfig,
+) -> String {
+    let (run_cnt, graduated_acc) = record_warmup_success_and_maybe_graduate(
+        &mgr.storage,
+        account_id,
+        cfg.graduate_after_runs.min(365),
+        &cfg.graduate_remove_tag,
+        &cfg.graduate_add_tag,
+    );
+    if let Some(updated_acc) = graduated_acc {
+        mgr.emit_account(&updated_acc);
+        let rm_hint = cfg.graduate_remove_tag.trim().trim_start_matches('#').trim();
+        let ad_hint = cfg.graduate_add_tag.trim().trim_start_matches('#').trim();
+        let trans_desc = match (!rm_hint.is_empty(), !ad_hint.is_empty()) {
+            (true, true) => format!("#{rm_hint} → #{ad_hint}"),
+            (true, false) => format!("移除 #{rm_hint}"),
+            (false, true) => format!("晋升 #{ad_hint}"),
+            (false, false) => String::new(),
+        };
+        let grad_note = format!(
+            "账号 {} 累计成功养号 {run_cnt} 次，已自动毕业流转标签（{trans_desc}）",
+            updated_acc.display_label()
+        );
+        mgr.append_log(&updated_acc.phone, "养号自动毕业", "成功", &grad_note);
+        crate::notify::emit_alert_async(
+            Arc::clone(&mgr.storage),
+            "task_done",
+            "新号养号自动毕业晋升".to_string(),
+            grad_note,
+        );
+        return format!(" · 自动毕业({trans_desc})");
+    }
+    String::new()
+}
+
 /// 执行批量自动化养号任务（支持多号并发、随机频道抽样、概率点赞、浏览已加群、P2P 互聊、断点续跑与每日定时调度）。
 pub(crate) async fn run_warmup(
     mgr: &Arc<TaskManager>,
@@ -426,6 +527,9 @@ pub(crate) async fn run_warmup(
     let skip_arc = Arc::new(skip_keys.clone());
     let discovered_usernames: Arc<StdMutex<HashMap<String, String>>> =
         Arc::new(StdMutex::new(HashMap::new()));
+    // 纯 P2P 互聊模式（Phase 1 零保活动作）下延迟到 Phase 4 实际完成互聊后再结转成功与毕业次数的账号登记表
+    let deferred_p2p_accounts: Arc<StdMutex<HashMap<String, (i64, String, String)>>> =
+        Arc::new(StdMutex::new(HashMap::new()));
 
     let mut handles = Vec::with_capacity(account_ids.len());
     let mut spawned_idx = 0usize;
@@ -452,6 +556,7 @@ pub(crate) async fn run_warmup(
         let emojis = Arc::clone(&emojis);
         let cfg_arc = Arc::clone(&cfg_arc);
         let discovered_usernames = Arc::clone(&discovered_usernames);
+        let deferred_p2p_accounts = Arc::clone(&deferred_p2p_accounts);
         let cancel = cancel.clone();
 
         handles.push(tokio::spawn(async move {
@@ -546,6 +651,14 @@ pub(crate) async fn run_warmup(
             };
             let client = lease.client().clone();
 
+            let mut read_ok = 0usize;
+            let mut react_ok = 0usize;
+            let mut group_read_ok = 0usize;
+            let mut note_ok = false;
+            let mut notes: Vec<String> = Vec::new();
+            let mut hit_flood_wait = false;
+            let mut hit_auth_invalid = false;
+
             if !acc.username.trim().is_empty() {
                 lock_or_recover(&discovered_usernames)
                     .insert(acc.id.clone(), acc.username.trim().trim_start_matches('@').to_string());
@@ -555,23 +668,32 @@ pub(crate) async fn run_warmup(
                     _ = cancel.cancelled() => None,
                     r = tokio::time::timeout(Duration::from_secs(10), client.get_me()) => Some(r),
                 };
-                if let Some(Ok(Ok(me))) = me_res {
-                    if let Some(u) = me.username() {
-                        if !u.trim().is_empty() {
-                            lock_or_recover(&discovered_usernames)
-                                .insert(acc.id.clone(), u.trim().to_string());
+                match me_res {
+                    Some(Ok(Ok(me))) => {
+                        if let Some(u) = me.username() {
+                            if !u.trim().is_empty() {
+                                lock_or_recover(&discovered_usernames)
+                                    .insert(acc.id.clone(), u.trim().to_string());
+                            }
                         }
                     }
+                    Some(Ok(Err(e))) => {
+                        let msg = safe_invocation_error(&e);
+                        if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                            lease.invalidate().await;
+                            mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
+                            hit_auth_invalid = true;
+                            hit_flood_wait = true;
+                            notes.push(format!("校验身份: {msg}"));
+                        } else if let Some(wk) = extract_wait_error(&e) {
+                            mgr.limiter.defer(&acc.id, "warmup_me", wk);
+                            hit_flood_wait = true;
+                            notes.push(format!("校验身份: {msg}"));
+                        }
+                    }
+                    _ => {}
                 }
             }
-
-            let mut read_ok = 0usize;
-            let mut react_ok = 0usize;
-            let mut group_read_ok = 0usize;
-            let mut note_ok = false;
-            let mut notes: Vec<String> = Vec::new();
-            let mut hit_flood_wait = false;
-            let mut hit_auth_invalid = false;
 
             // 1. 公开频道随机打乱 + 可选随机抽样浏览与概率点赞
             let mut acc_channels = (*channels_arc).clone();
@@ -672,10 +794,11 @@ pub(crate) async fn run_warmup(
                 }
 
                 if cfg_arc.read_messages && !recent_ids.is_empty() {
+                    let top_mid = recent_ids.iter().copied().max();
                     let read_res = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => break,
-                        r = mark_dialog_read(&client, peer_ref) => r,
+                        r = mark_dialog_read_with_max_id(&client, peer_ref, top_mid) => r,
                     };
                     if read_res.is_ok() {
                         read_ok += 1;
@@ -755,6 +878,7 @@ pub(crate) async fn run_warmup(
                             }
                             let mut iter = client.iter_messages(pref).limit(3);
                             let mut saw = false;
+                            let mut max_seen_id: i32 = 0;
                             loop {
                                 if cancel.is_cancelled() {
                                     break;
@@ -765,7 +889,10 @@ pub(crate) async fn run_warmup(
                                     res = tokio::time::timeout(Duration::from_secs(10), iter.next()) => res,
                                 };
                                 match next_m {
-                                    Ok(Ok(Some(_))) => saw = true,
+                                    Ok(Ok(Some(m))) => {
+                                        saw = true;
+                                        max_seen_id = max_seen_id.max(m.id());
+                                    }
                                     Ok(Ok(None)) => break,
                                     Ok(Err(e)) => {
                                         let msg = safe_invocation_error(&e);
@@ -795,7 +922,11 @@ pub(crate) async fn run_warmup(
                                 let g_read = tokio::select! {
                                     biased;
                                     _ = cancel.cancelled() => break,
-                                    r = mark_dialog_read(&client, pref) => r,
+                                    r = mark_dialog_read_with_max_id(
+                                        &client,
+                                        pref,
+                                        (max_seen_id > 0).then_some(max_seen_id),
+                                    ) => r,
                                 };
                                 if g_read.is_ok() {
                                     group_read_ok += 1;
@@ -950,43 +1081,28 @@ pub(crate) async fn run_warmup(
                 hit_auth_invalid,
                 !notes.is_empty(),
             ) {
-                let mut summary_item = if parts.is_empty() {
-                    "基础连接就绪，等待进入池内互聊".to_string()
+                if should_graduate_in_warmup_phase1(actions_done, hit_auth_invalid) {
+                    let mut summary_item = parts.join(" · ");
+                    let grad_suffix = apply_warmup_graduation_with_audit(&mgr, &acc.id, &cfg_arc);
+                    summary_item.push_str(&grad_suffix);
+                    mgr.record_item(&task_id, &key, idx as i64, &label, "养号保活", "成功", &summary_item);
+                    mgr.append_log(&acc.phone, "自动养号", "成功", &summary_item);
                 } else {
-                    parts.join(" · ")
-                };
-                let (run_cnt, graduated_acc) = record_warmup_success_and_maybe_graduate(
-                    &mgr.storage,
-                    &acc.id,
-                    cfg_arc.graduate_after_runs.min(365),
-                    &cfg_arc.graduate_remove_tag,
-                    &cfg_arc.graduate_add_tag,
-                );
-                if let Some(updated_acc) = graduated_acc {
-                    mgr.emit_account(&updated_acc);
-                    let rm_hint = cfg_arc.graduate_remove_tag.trim().trim_start_matches('#').trim();
-                    let ad_hint = cfg_arc.graduate_add_tag.trim().trim_start_matches('#').trim();
-                    let trans_desc = match (!rm_hint.is_empty(), !ad_hint.is_empty()) {
-                        (true, true) => format!("#{rm_hint} → #{ad_hint}"),
-                        (true, false) => format!("移除 #{rm_hint}"),
-                        (false, true) => format!("晋升 #{ad_hint}"),
-                        (false, false) => String::new(),
-                    };
-                    let grad_note = format!(
-                        "账号 {} 累计成功养号 {run_cnt} 次，已自动毕业流转标签（{trans_desc}）",
-                        updated_acc.display_label()
+                    // 纯 P2P 互聊账号暂不提前记成功或累加毕业次数，待 Phase 4 实际完成互聊往返后再结算
+                    lock_or_recover(&deferred_p2p_accounts).insert(
+                        acc.id.clone(),
+                        (idx as i64, label.clone(), acc.phone.clone()),
                     );
-                    summary_item.push_str(&format!(" · 自动毕业({trans_desc})"));
-                    mgr.append_log(&updated_acc.phone, "养号自动毕业", "成功", &grad_note);
-                    crate::notify::emit_alert_async(
-                        Arc::clone(&mgr.storage),
-                        "task_done",
-                        "新号养号自动毕业晋升".to_string(),
-                        grad_note,
+                    mgr.record_item(
+                        &task_id,
+                        &key,
+                        idx as i64,
+                        &label,
+                        "养号保活",
+                        "执行中",
+                        "基础连接就绪，等待进入池内互聊结算",
                     );
                 }
-                mgr.record_item(&task_id, &key, idx as i64, &label, "养号保活", "成功", &summary_item);
-                mgr.append_log(&acc.phone, "自动养号", "成功", &summary_item);
             } else {
                 let err_note = if notes.is_empty() {
                     "未能完成任何频道浏览或互动".to_string()
@@ -1020,6 +1136,11 @@ pub(crate) async fn run_warmup(
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         let pairs = build_p2p_pairs(eligible);
+        let mut paired_account_ids: HashSet<String> = HashSet::with_capacity(pairs.len() * 2);
+        for ((a_id, _), (b_id, _)) in &pairs {
+            paired_account_ids.insert(a_id.clone());
+            paired_account_ids.insert(b_id.clone());
+        }
         // 校准任务总数为实际账号数 + 已跳过互聊组数 + 本次待执行互聊组数，防止进度条溢出或卡在 < 100%
         {
             let mut t = lock_or_recover(&task_lock);
@@ -1029,6 +1150,7 @@ pub(crate) async fn run_warmup(
         let p2p_pool = sanitize_non_empty_pool(&cfg.p2p_messages, default_p2p_messages());
         let base_seq = account_ids.len() as i64;
         let task_id = lock_or_recover(&task_lock).id.clone();
+        let mut deferred_p2p_failure_reasons: HashMap<String, String> = HashMap::new();
 
         for (p_idx, ((aid_a, uname_a), (aid_b, uname_b))) in pairs.into_iter().enumerate() {
             if cancel.is_cancelled() {
@@ -1144,6 +1266,8 @@ pub(crate) async fn run_warmup(
                     } else {
                         format!("配对账号连接失败（{}），跳过本组互聊", errs.join("；"))
                     };
+                    deferred_p2p_failure_reasons.insert(aid_a.clone(), note.clone());
+                    deferred_p2p_failure_reasons.insert(aid_b.clone(), note.clone());
                     mgr.record_item(
                         &task_id,
                         &pkey,
@@ -1164,6 +1288,7 @@ pub(crate) async fn run_warmup(
             let client_b = lease_b.client().clone();
             let mut exchanged = 0usize;
             let mut err_detail = String::new();
+            let mut reply_err_detail = String::new();
             let mut cached_ref_b: Option<grammers_session::types::PeerRef> = None;
 
             let mut p2p_cancelled = false;
@@ -1177,7 +1302,9 @@ pub(crate) async fn run_warmup(
                 ) => Some(r),
             };
             match resolve_b_opt {
-                Some(Ok(Ok(Some(peer_b)))) => {
+                Some(Ok(Ok(Some(grammers_client::peer::Peer::User(peer_b)))))
+                    if !peer_b.is_self() && !peer_b.is_bot() && !peer_b.deleted() =>
+                {
                     let ref_b_opt = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => { p2p_cancelled = true; None }
@@ -1270,7 +1397,9 @@ pub(crate) async fn run_warmup(
                         ) => Some(r),
                     };
                     match resolve_a_opt {
-                        Some(Ok(Ok(Some(peer_a)))) => {
+                        Some(Ok(Ok(Some(grammers_client::peer::Peer::User(peer_a)))))
+                            if !peer_a.is_self() && !peer_a.is_bot() && !peer_a.deleted() =>
+                        {
                             let ref_a_opt = tokio::select! {
                                 biased;
                                 _ = cancel.cancelled() => { p2p_cancelled = true; None }
@@ -1341,6 +1470,10 @@ pub(crate) async fn run_warmup(
                                             } else if let Some(wk) = extract_wait_error(&e) {
                                                 mgr.limiter.defer(&acc_b.id, &uname_a, wk);
                                             }
+                                            reply_err_detail = err_msg;
+                                        }
+                                        Some(Err(_)) => {
+                                            reply_err_detail = "回复发送超时".to_string();
                                         }
                                         _ => {}
                                     }
@@ -1355,6 +1488,10 @@ pub(crate) async fn run_warmup(
                             } else if let Some(wk) = extract_wait_error(&e) {
                                 mgr.limiter.defer(&acc_b.id, &uname_a, wk);
                             }
+                            reply_err_detail = err_msg;
+                        }
+                        Some(Err(_)) => {
+                            reply_err_detail = "解析对方用户名超时".to_string();
                         }
                         _ => {}
                     }
@@ -1380,6 +1517,8 @@ pub(crate) async fn run_warmup(
             if exchanged >= 1 {
                 let note = if exchanged >= 2 {
                     format!("双向自然互聊完成（往返 {exchanged} 条 · 已标已读）")
+                } else if !reply_err_detail.is_empty() {
+                    format!("单向问候已发出（对方回复失败：{reply_err_detail}）")
                 } else {
                     "单向问候已发出（对方回复未送达）".to_string()
                 };
@@ -1393,12 +1532,49 @@ pub(crate) async fn run_warmup(
                     &note,
                 );
                 mgr.append_log(&acc_a.phone, "互聊养号", "成功", &format!("与 {} {note}", acc_b.phone));
+                if exchanged == 1 && !reply_err_detail.is_empty() {
+                    mgr.append_log(
+                        &acc_b.phone,
+                        "互聊养号",
+                        "失败",
+                        &format!("回复 {} 失败：{reply_err_detail}", acc_a.phone),
+                    );
+                    deferred_p2p_failure_reasons.insert(
+                        aid_b.clone(),
+                        format!("池内互聊回复失败（{reply_err_detail}），未计入养号毕业次数"),
+                    );
+                }
+                // 延迟结算纯 P2P 互聊账号的养号成功与自动毕业：仅真实完成发消息的参与方才计入成功/毕业
+                // （exchanged == 1 时仅结算发起方 A，回复失败的 B 交由下方 leftover 记为失败，杜绝故障号白嫖毕业）
+                let pair_ids = [&aid_a, &aid_b];
+                for &idx in p2p_succeeded_participant_indices(exchanged) {
+                    let participant_id = pair_ids[idx];
+                    let deferred_entry = lock_or_recover(&deferred_p2p_accounts).remove(participant_id);
+                    if let Some((acc_seq, acc_lbl, acc_phone)) = deferred_entry {
+                        let grad_suffix = apply_warmup_graduation_with_audit(mgr, participant_id, &cfg);
+                        let acc_note = format!("池内互聊养号完成（{note}）{grad_suffix}");
+                        mgr.record_item(
+                            &task_id,
+                            &format!("warmup:{participant_id}"),
+                            acc_seq,
+                            &acc_lbl,
+                            "养号保活",
+                            "成功",
+                            &acc_note,
+                        );
+                        mgr.append_log(&acc_phone, "自动养号", "成功", &acc_note);
+                    }
+                }
             } else {
                 let note = if err_detail.is_empty() {
                     "未完成互聊（请确认配对账号均已设置公开 @username）".to_string()
                 } else {
                     err_detail
                 };
+                deferred_p2p_failure_reasons
+                    .insert(aid_a.clone(), format!("池内互聊发起失败：{note}"));
+                deferred_p2p_failure_reasons
+                    .insert(aid_b.clone(), format!("池内互聊未能完成：{note}"));
                 mgr.record_item(
                     &task_id,
                     &pkey,
@@ -1417,6 +1593,71 @@ pub(crate) async fn run_warmup(
             );
             mgr.save_task_snapshot(&mut t);
         }
+
+        // 结算未在 P2P 阶段完成互聊的延迟账号（轮空记跳过、互聊失败记失败、取消记未完成，绝不白嫖成功/毕业次数）
+        let leftover: Vec<(String, (i64, String, String))> = lock_or_recover(&deferred_p2p_accounts)
+            .drain()
+            .collect();
+        if !leftover.is_empty() {
+            for (aid, (acc_seq, acc_lbl, acc_phone)) in leftover {
+                let (st, msg) = if cancel.is_cancelled() {
+                    (
+                        "未完成",
+                        "互聊阶段已手动停止，可后续断点续跑".to_string(),
+                    )
+                } else if paired_account_ids.contains(&aid) {
+                    (
+                        "失败",
+                        deferred_p2p_failure_reasons
+                            .remove(&aid)
+                            .unwrap_or_else(|| "池内互聊未能完成，未计入养号毕业次数".to_string()),
+                    )
+                } else {
+                    (
+                        "跳过",
+                        "具备 @username 的健康账号不足或轮空，未能配对池内互聊".to_string(),
+                    )
+                };
+                mgr.record_item(
+                    &task_id,
+                    &format!("warmup:{aid}"),
+                    acc_seq,
+                    &acc_lbl,
+                    "养号保活",
+                    st,
+                    &msg,
+                );
+                if st != "未完成" {
+                    mgr.append_log(&acc_phone, "自动养号", st, &msg);
+                }
+            }
+            let mut t = lock_or_recover(&task_lock);
+            mgr.recount_task_from_items(&mut t);
+            t.summary = format!(
+                "养号进度 {}/{} · 成功 {} · 失败 {}",
+                t.processed, t.total, t.succeeded, t.failed
+            );
+            mgr.save_task_snapshot(&mut t);
+        }
+    } else {
+        // 若在进入 Phase 4 前即被手动停止，确保 Phase 1 中等待 P2P 结算的账号转为可续跑「未完成」而非悬挂在「执行中」
+        let leftover: Vec<(String, (i64, String, String))> = lock_or_recover(&deferred_p2p_accounts)
+            .drain()
+            .collect();
+        if !leftover.is_empty() {
+            let task_id = lock_or_recover(&task_lock).id.clone();
+            for (aid, (acc_seq, acc_lbl, _)) in leftover {
+                mgr.record_item(
+                    &task_id,
+                    &format!("warmup:{aid}"),
+                    acc_seq,
+                    &acc_lbl,
+                    "养号保活",
+                    "未完成",
+                    "养号在进入互聊阶段前已手动停止，可后续断点续跑",
+                );
+            }
+        }
     }
 
     let mut final_t = lock_or_recover(&task_lock).clone();
@@ -1434,4 +1675,15 @@ pub(crate) async fn run_warmup(
     );
     mgr.finish_worker(&mut final_t, status, &summary);
     *task = final_t;
+}
+
+/// 判定 P2P 互聊组内哪些参与方真实完成了消息发送（0=发起方 A，1=回复方 B）。
+/// 仅当双方均完成发消息（`exchanged >= 2`）时双方均计入养号成功与毕业；
+/// 单向问候（`exchanged == 1`）仅结算发起方 A，未成功回复的 B 落入失败避免故障号白嫖毕业。
+pub(crate) fn p2p_succeeded_participant_indices(exchanged: usize) -> &'static [usize] {
+    match exchanged {
+        0 => &[],
+        1 => &[0],
+        _ => &[0, 1],
+    }
 }

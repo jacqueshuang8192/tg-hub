@@ -6,6 +6,7 @@ import type {
   AccountConnection,
   AccountDailyQuotaSummary,
   AccountRecord,
+  AppSettings,
   TaskKind,
   TaskRecord,
   UserRole,
@@ -31,11 +32,59 @@ export function connectionLabel(c: AccountConnection): string {
  * 构造与后端 `format_proxy_endpoint_key` 严格一致的独立代理出口键（不含密码）。
  * - 区分同网关不同用户名的住宅/粘性会话出口，避免驾驶舱与账号页误判多号共 IP 扣分。
  */
-export function formatProxyEndpointKey(c: AccountConnection): string {
-  if (c.mode !== 'proxy' || !c.addr?.trim()) return ''
+export function formatProxyEndpointKey(
+  c: Pick<AccountConnection, 'mode' | 'proxy_type' | 'addr' | 'port' | 'username'>,
+): string {
+  if (c.mode !== 'proxy' || !c.addr?.trim() || !c.port || c.port <= 0) return ''
   const host = c.addr.trim().toLowerCase()
   const user = (c.username || '').trim()
   return user ? `${c.proxy_type}://${user}@${host}:${c.port}` : `${c.proxy_type}://${host}:${c.port}`
+}
+
+/**
+ * 解析账号当前实际生效的代理出口键（与后端 `proxy_overloads` / `count_overloaded_proxy_endpoints` 100% 同口径）：
+ * - 独立代理：返回 `formatProxyEndpointKey(c)`；
+ * - 跟随全局且全局代理模式启用时：返回 `${global_key} (全局)`；
+ * - 直连或代理配置不完整时返回空字符串。
+ */
+export function resolveAccountProxyEndpointKey(
+  c: AccountConnection,
+  settings?: AppSettings | null,
+): string {
+  if (c.mode === 'proxy') return formatProxyEndpointKey(c)
+  if (
+    c.mode === 'global' &&
+    settings?.proxy_mode === 'proxy' &&
+    settings.proxy_host?.trim() &&
+    settings.proxy_port > 0
+  ) {
+    const base = formatProxyEndpointKey({
+      mode: 'proxy',
+      proxy_type: settings.proxy_type,
+      addr: settings.proxy_host,
+      port: settings.proxy_port,
+      username: settings.proxy_user || '',
+    })
+    return base ? `${base} (全局)` : ''
+  }
+  return ''
+}
+
+/**
+ * 统计活跃账号（自动排除「登录失效」「疑似冻结」）在各代理出口上的共享密度，
+ * 与后端驾驶舱超载 IP 统计及一键体检保持严格同口径。
+ */
+export function computeActiveProxyDensity(
+  accounts: AccountRecord[],
+  settings?: AppSettings | null,
+): Map<string, number> {
+  const counts = new Map<string, number>()
+  for (const a of accounts) {
+    if (isAccountUnavailable(a.status)) continue
+    const ep = resolveAccountProxyEndpointKey(a.connection, settings)
+    if (ep) counts.set(ep, (counts.get(ep) || 0) + 1)
+  }
+  return counts
 }
 
 /** 将后端任务类型枚举转换为中文展示名称。 */
@@ -77,6 +126,18 @@ export function roleLabel(role?: UserRole | string | null): string {
 /** 判断账号是否处于登录失效或疑似冻结状态（不可用于发送、抓取、收件箱扫描或定时调度）。 */
 export function isAccountUnavailable(status?: string | null): boolean {
   return status === '登录失效' || status === '疑似冻结'
+}
+
+/** 统一判定账号受限状态（与后端 `is_restricted_account_status` 100% 同口径）。 */
+export function isAccountRestricted(status?: string | null): boolean {
+  const s = (status || '').trim()
+  return s === '双向受限' || s === '永久受限' || s === '受限' || s === '限时受限'
+}
+
+/** 判断账号是否处于可到期自动复检的临时受限状态（排除永久受限）。 */
+export function isAccountTempRestricted(status?: string | null): boolean {
+  const s = (status || '').trim()
+  return s === '双向受限' || s === '受限' || s === '限时受限'
 }
 
 /** 统一前端账号关键词匹配（覆盖手机号、姓名、@用户名、备注与分组标签，兼容 `#标签` 前缀）。 */
@@ -126,16 +187,15 @@ export function isRetryableTaskItemState(state?: string | null): boolean {
   return Boolean(state && RETRYABLE_TASK_ITEM_STATES.has(state))
 }
 
-/** 判断任务是否具备「仅重跑失败项」条件（需已停止/有失败、非已完成且任务类型支持分项重试）。 */
+/** 判断任务是否具备「仅重跑失败项」条件（严格对齐后端 retry_failed_task：仅「完成（有失败）」、含失败项、排除常驻监听/无限循环群发与全量扫描任务）。 */
 export function canRetryFailedTask(
-  task: Pick<TaskRecord, 'kind' | 'status' | 'failed'>,
+  task: Pick<TaskRecord, 'kind' | 'status' | 'failed'> & { config?: Record<string, any> },
 ): boolean {
-  return (
-    !isTaskRunning(task.status) &&
-    task.status !== '已完成' &&
-    (task.failed ?? 0) > 0 &&
-    !NON_RETRYABLE_TASK_KINDS.has(task.kind)
-  )
+  if (task.status !== '完成（有失败）') return false
+  if ((task.failed ?? 0) <= 0) return false
+  if (NON_RETRYABLE_TASK_KINDS.has(task.kind)) return false
+  if (task.kind === 'broadcast' && Number(task.config?.rounds ?? 1) === 0) return false
+  return true
 }
 
 /** 根据任务或账号中文状态文本返回对应的语义徽章样式类。 */
@@ -166,6 +226,8 @@ export function statusBadgeClass(status: string): string {
       '失败',
       '双向受限',
       '永久受限',
+      '受限',
+      '限时受限',
       '登录失效',
       '疑似冻结',
       '连接失败',
@@ -175,6 +237,7 @@ export function statusBadgeClass(status: string): string {
       '未通过',
       '限流停止',
       '账号异常停止',
+      'Token异常',
       '连接异常',
       '连接异常停止',
       '失败停止',
@@ -182,6 +245,40 @@ export function statusBadgeClass(status: string): string {
   )
     return 'badge-red'
   return 'badge-gray'
+}
+
+/**
+ * 清洗投票选项列表并精准重映射 Quiz 正确答案索引：
+ * 若用户在中间留空了选项输入框，保证 `correctIndex` 仍指向用户实际勾选的那条非空选项（若勾选的是空行则返回 `null`），
+ * 彻底杜绝过滤空选项后正确答案静默偏移到下一项或触发后端 400。
+ */
+export function remapQuizCorrectOption(
+  rawOptions: string[],
+  selectedRawIndex: number,
+): { options: string[]; correctIndex: number | null } {
+  const options: string[] = []
+  let correctIndex: number | null = null
+  for (let i = 0; i < rawOptions.length; i += 1) {
+    const trimmed = String(rawOptions[i] ?? '').trim()
+    if (!trimmed) continue
+    if (i === selectedRawIndex) {
+      correctIndex = options.length
+    }
+    options.push(trimmed)
+  }
+  return { options, correctIndex }
+}
+
+/** 删除第 `removedIndex` 个投票选项输入框后，同步修正 Quiz 选中索引（前项删除时自动前移，删中本身则归零）。 */
+export function adjustQuizCorrectOnRemove(
+  currentIndex: number,
+  removedIndex: number,
+  nextLength: number,
+): number {
+  if (nextLength <= 0) return 0
+  if (removedIndex < currentIndex) return Math.max(0, currentIndex - 1)
+  if (removedIndex === currentIndex || currentIndex >= nextLength) return 0
+  return currentIndex
 }
 
 export interface AccountHealthAssessment {
@@ -220,9 +317,9 @@ export function computeAccountHealthScore(
   if (a.restriction_status === '永久受限') {
     score -= 55
     reasons.push('永久受限 (-55)')
-  } else if (a.restriction_status === '双向受限') {
+  } else if (isAccountTempRestricted(a.restriction_status)) {
     score -= 35
-    reasons.push('双向受限 (-35)')
+    reasons.push(`${a.restriction_status} (-35)`)
   } else if (!a.restriction_status || a.restriction_status === '未检测') {
     score -= 5
     reasons.push('未检测双向状态 (-5)')

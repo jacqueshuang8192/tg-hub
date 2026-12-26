@@ -1073,6 +1073,65 @@ impl MysqlStore {
         Self::get_account_on_conn(&mut conn, &safe_id)
     }
 
+    /// 仅定向更新账号资料与状态列（姓名/用户名/手机号/简介/主状态），防止并发覆写标签/备注/代理连接/风控诊断或复活已删账号；
+    /// 当 `preserve_dead_status` 为 `true` 时，若库中已处于「登录失效」或「疑似冻结」则绝不被覆盖回「可用」。
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_account_profile_fields(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        username: Option<&str>,
+        phone: Option<&str>,
+        about: Option<Option<&str>>,
+        status: Option<&str>,
+        preserve_dead_status: bool,
+        updated_at: &str,
+    ) -> AppResult<Option<AccountRecord>> {
+        let safe_id = truncate_chars(id, 191);
+        let mut set_clauses: Vec<&'static str> = Vec::new();
+        let mut params: Vec<Value> = Vec::new();
+
+        if let Some(v) = name {
+            set_clauses.push("name = ?");
+            params.push(truncate_chars(v, 255).into());
+        }
+        if let Some(v) = username {
+            set_clauses.push("username = ?");
+            params.push(truncate_chars(v, 255).into());
+        }
+        if let Some(v) = phone {
+            set_clauses.push("phone = ?");
+            params.push(truncate_chars(v, 64).into());
+        }
+        if let Some(ab_opt) = about {
+            set_clauses.push("about = ?");
+            params.push(match ab_opt {
+                Some(s) => s.to_string().into(),
+                None => Value::NULL,
+            });
+        }
+        if let Some(st) = status {
+            if preserve_dead_status {
+                set_clauses.push(
+                    "status = CASE WHEN status IN ('登录失效', '疑似冻结') THEN status ELSE ? END",
+                );
+            } else {
+                set_clauses.push("status = ?");
+            }
+            params.push(truncate_chars(st, 64).into());
+        }
+        let mut conn = self.conn()?;
+        if set_clauses.is_empty() {
+            return Self::get_account_on_conn(&mut conn, &safe_id);
+        }
+        set_clauses.push("updated_at = ?");
+        params.push(truncate_chars(updated_at, 32).into());
+        params.push(safe_id.clone().into());
+        let sql = format!("UPDATE accounts SET {} WHERE id = ?", set_clauses.join(", "));
+        conn.exec_drop(&sql, mysql::Params::Positional(params))?;
+        Self::get_account_on_conn(&mut conn, &safe_id)
+    }
+
     pub fn find_account_by_phone_or_path(
         &self,
         phone: &str,
@@ -1860,10 +1919,10 @@ impl MysqlStore {
                 )?
             }
             (Some(kw), None) => {
-                let pat = escape_like_pattern(kw);
+                let pat = escape_like_pattern(&kw.to_lowercase());
                 conn.exec_map(
                     "SELECT user_id, status, sender_id, updated FROM dedup_recipients
-                     WHERE CAST(user_id AS CHAR) LIKE ? ESCAPE '!' OR status LIKE ? ESCAPE '!' OR CAST(sender_id AS CHAR) LIKE ? ESCAPE '!'
+                     WHERE LOWER(CAST(user_id AS CHAR)) LIKE ? ESCAPE '!' OR LOWER(status) LIKE ? ESCAPE '!' OR LOWER(CAST(sender_id AS CHAR)) LIKE ? ESCAPE '!'
                      ORDER BY updated DESC LIMIT ?",
                     (&pat, &pat, &pat, cap),
                     map_row,
@@ -2000,8 +2059,15 @@ impl MysqlStore {
         let mut inserted = 0usize;
         for chunk in entries.chunks(1000) {
             let mut tx = conn.start_transaction(TxOpts::default())?;
-            let stmt = tx.prep(
+            let stmt_ignore = tx.prep(
                 "INSERT IGNORE INTO dedup_recipients(user_id, status, sender_id, updated) VALUES(?, ?, ?, ?)",
+            )?;
+            // 备份恢复/迁移时若备份携带 blacklist 而现库仅记录 sent/sending，原子升级为 blacklist 防后续误触达拉黑用户
+            let stmt_blacklist = tx.prep(
+                "INSERT INTO dedup_recipients(user_id, status, sender_id, updated) VALUES(?, 'blacklist', ?, ?)
+                 ON DUPLICATE KEY UPDATE
+                   updated = IF(status != 'blacklist', ?, updated),
+                   status = IF(status != 'blacklist', 'blacklist', status)",
             )?;
             for entry in chunk {
                 if entry.user_id <= 0 {
@@ -2013,7 +2079,14 @@ impl MysqlStore {
                     "sent"
                 };
                 let safe_updated = truncate_chars(&entry.updated, 32);
-                tx.exec_drop(&stmt, (entry.user_id, st, entry.sender_id, &safe_updated))?;
+                if st == "blacklist" {
+                    tx.exec_drop(
+                        &stmt_blacklist,
+                        (entry.user_id, entry.sender_id, &safe_updated, &safe_updated),
+                    )?;
+                } else {
+                    tx.exec_drop(&stmt_ignore, (entry.user_id, st, entry.sender_id, &safe_updated))?;
+                }
                 if tx.affected_rows() > 0 {
                     inserted += 1;
                 }
@@ -2445,6 +2518,15 @@ impl MysqlStore {
         Ok(())
     }
 
+    pub fn list_all_auto_reply_cooldowns(&self) -> AppResult<Vec<(String, i64, String, i64)>> {
+        let mut conn = self.conn()?;
+        let rows: Vec<(String, i64, String, i64)> = conn.query_map(
+            "SELECT account_id, user_id, rule_id, last_replied_at_ts FROM auto_reply_cooldowns",
+            |mut r: Row| (col_str(&mut r, 0), col_i64(&mut r, 1), col_str(&mut r, 2), col_i64(&mut r, 3)),
+        )?;
+        Ok(rows)
+    }
+
     pub fn prune_old_auto_reply_cooldowns(&self, cutoff_ts: i64) -> AppResult<usize> {
         let mut conn = self.conn()?;
         conn.exec_drop(
@@ -2610,9 +2692,9 @@ impl MysqlStore {
             params.push(st.to_string().into());
         }
         if let Some(kw) = q.map(str::trim).filter(|s| !s.is_empty()) {
-            let pat = escape_like_pattern(kw);
+            let pat = escape_like_pattern(&kw.to_lowercase());
             sql.push_str(
-                " AND (CAST(user_id AS CHAR) LIKE ? ESCAPE '!' OR username LIKE ? ESCAPE '!' OR name LIKE ? ESCAPE '!' OR phone LIKE ? ESCAPE '!' OR source_group LIKE ? ESCAPE '!' OR tag LIKE ? ESCAPE '!' OR note LIKE ? ESCAPE '!' OR last_variant LIKE ? ESCAPE '!')",
+                " AND (LOWER(CAST(user_id AS CHAR)) LIKE ? ESCAPE '!' OR LOWER(username) LIKE ? ESCAPE '!' OR LOWER(name) LIKE ? ESCAPE '!' OR LOWER(phone) LIKE ? ESCAPE '!' OR LOWER(source_group) LIKE ? ESCAPE '!' OR LOWER(tag) LIKE ? ESCAPE '!' OR LOWER(note) LIKE ? ESCAPE '!' OR LOWER(last_variant) LIKE ? ESCAPE '!')",
             );
             for _ in 0..8 {
                 params.push(pat.clone().into());
@@ -2900,14 +2982,18 @@ impl MysqlStore {
 
     /// 跨全表重命名/合并或清空 CRM 线索池分组标签（使用 `BINARY` 比较确保纯大小写规范化如 `vip` -> `VIP` 在 ci 排序规则下也能落库）。
     pub fn rewrite_lead_tag(&self, from_tag: &str, to_tag: &str) -> AppResult<usize> {
+        let norm_from = from_tag.trim().trim_start_matches('#').trim();
+        if norm_from.is_empty() {
+            return Ok(0);
+        }
         let mut conn = self.conn()?;
-        let safe_to = truncate_chars(to_tag, 64);
+        let safe_to = truncate_chars(to_tag.trim().trim_start_matches('#').trim(), 64);
         conn.exec_drop(
             "UPDATE lead_pool
              SET tag = ?, updated_at = ?
              WHERE LOWER(TRIM(TRIM(LEADING '#' FROM TRIM(tag)))) = LOWER(?)
                AND CAST(tag AS BINARY) != CAST(? AS BINARY)",
-            (&safe_to, now_str(), from_tag, &safe_to),
+            (&safe_to, now_str(), norm_from, &safe_to),
         )?;
         Ok(conn.affected_rows() as usize)
     }
@@ -3077,32 +3163,41 @@ impl MysqlStore {
                          WHERE account_id = ? AND dialog_id = ? AND TRIM(assignee) = ''",
                         (&safe_assignee, &next_status, &safe_updated, &safe_aid, dialog_id),
                     )?;
+                    if tx.affected_rows() == 0 {
+                        None
+                    } else {
+                        Some(DialogNoteRecord {
+                            account_id: safe_aid.clone(),
+                            dialog_id,
+                            assignee: safe_assignee.clone(),
+                            note: dn.note,
+                            status: next_status,
+                            follow_up_at: dn.follow_up_at,
+                            updated_at: safe_updated.clone(),
+                        })
+                    }
+                }
+            }
+            None => {
+                // 使用 INSERT IGNORE 避免多坐席并发抢占同一新对话时在 READ COMMITTED 下触发 1062 主键冲突或 1213 间隙死锁
+                tx.exec_drop(
+                    "INSERT IGNORE INTO dialog_notes(account_id, dialog_id, assignee, note, status, follow_up_at, updated_at)
+                     VALUES(?, ?, ?, '', 'following', '', ?)",
+                    (&safe_aid, dialog_id, &safe_assignee, &safe_updated),
+                )?;
+                if tx.affected_rows() == 0 {
+                    None
+                } else {
                     Some(DialogNoteRecord {
                         account_id: safe_aid.clone(),
                         dialog_id,
                         assignee: safe_assignee.clone(),
-                        note: dn.note,
-                        status: next_status,
-                        follow_up_at: dn.follow_up_at,
+                        note: String::new(),
+                        status: "following".to_string(),
+                        follow_up_at: String::new(),
                         updated_at: safe_updated.clone(),
                     })
                 }
-            }
-            None => {
-                tx.exec_drop(
-                    "INSERT INTO dialog_notes(account_id, dialog_id, assignee, note, status, follow_up_at, updated_at)
-                     VALUES(?, ?, ?, '', 'following', '', ?)",
-                    (&safe_aid, dialog_id, &safe_assignee, &safe_updated),
-                )?;
-                Some(DialogNoteRecord {
-                    account_id: safe_aid.clone(),
-                    dialog_id,
-                    assignee: safe_assignee.clone(),
-                    note: String::new(),
-                    status: "following".to_string(),
-                    follow_up_at: String::new(),
-                    updated_at: safe_updated.clone(),
-                })
             }
         };
         tx.commit()?;
@@ -3273,9 +3368,14 @@ impl MysqlStore {
             }
             (None, None) => return Ok(None),
         }
-        // MySQL 未启用 CLIENT_FOUND_ROWS 时同秒相同内容写回 affected_rows 为 0，直接查行返回真实存在性
-        drop(conn);
-        self.get_proxy_pool_entry(id)
+        // MySQL 未启用 CLIENT_FOUND_ROWS 时同秒相同内容写回 affected_rows 为 0，直接在当前连接查行返回真实存在性，避免二次借用连接池
+        let row: Option<Row> = conn.exec_first(
+            "SELECT id, name, proxy_type, addr, port, username, password,
+                    status, latency_ms, last_checked_at, last_error, note, created_at, updated_at
+             FROM proxy_pool WHERE id = ?",
+            (id,),
+        )?;
+        Ok(row.map(map_proxy_pool_row))
     }
 
     /// 事务化批量仅更新代理节点备注与 `updated_at`，不影响并发测速状态与延迟。
@@ -3494,13 +3594,14 @@ impl MysqlStore {
                     }
                 }
                 "audit" => {
-                    let kw_clauses = vec!["op LIKE ? ESCAPE '!'"; super::LOG_AUDIT_OP_KEYWORDS.len()]
-                        .join(" OR ");
+                    let kw_clauses =
+                        vec!["LOWER(op) LIKE ? ESCAPE '!'"; super::LOG_AUDIT_OP_KEYWORDS.len()]
+                            .join(" OR ");
                     sql.push_str(&format!(
                         " AND (TRIM(COALESCE(operator, '')) <> '' OR {kw_clauses})"
                     ));
                     for kw in super::LOG_AUDIT_OP_KEYWORDS {
-                        params.push(escape_like_pattern(kw).into());
+                        params.push(escape_like_pattern(&kw.to_ascii_lowercase()).into());
                     }
                 }
                 "bot" => {
@@ -3519,8 +3620,8 @@ impl MysqlStore {
             if p == "-" {
                 sql.push_str(" AND (TRIM(COALESCE(phone, '')) = '' OR TRIM(phone) = '-')");
             } else {
-                sql.push_str(" AND phone LIKE ? ESCAPE '!'");
-                params.push(escape_like_pattern(p).into());
+                sql.push_str(" AND LOWER(phone) LIKE ? ESCAPE '!'");
+                params.push(escape_like_pattern(&p.to_ascii_lowercase()).into());
             }
         }
         if let Some(st) = filter.state.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -3536,28 +3637,19 @@ impl MysqlStore {
             sql.push_str(" AND LOWER(TRIM(COALESCE(operator, ''))) = LOWER(?)");
             params.push(op.to_string().into());
         }
-        if let Some(df) = filter
-            .date_from
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        if let Some(bound_from) = super::normalize_log_date_bound(filter.date_from.as_deref(), false)
         {
             sql.push_str(" AND time >= ?");
-            params.push(format!("{df} 00:00:00").into());
+            params.push(bound_from.into());
         }
-        if let Some(dt) = filter
-            .date_to
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(bound_to) = super::normalize_log_date_bound(filter.date_to.as_deref(), true) {
             sql.push_str(" AND time <= ?");
-            params.push(format!("{dt} 23:59:59").into());
+            params.push(bound_to.into());
         }
         if let Some(kw) = filter.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let pat = escape_like_pattern(kw);
+            let pat = escape_like_pattern(&kw.to_lowercase());
             sql.push_str(
-                " AND (phone LIKE ? ESCAPE '!' OR op LIKE ? ESCAPE '!' OR state LIKE ? ESCAPE '!' OR note LIKE ? ESCAPE '!' OR operator LIKE ? ESCAPE '!')",
+                " AND (LOWER(phone) LIKE ? ESCAPE '!' OR LOWER(op) LIKE ? ESCAPE '!' OR LOWER(state) LIKE ? ESCAPE '!' OR LOWER(note) LIKE ? ESCAPE '!' OR LOWER(operator) LIKE ? ESCAPE '!')",
             );
             params.push(pat.clone().into());
             params.push(pat.clone().into());
@@ -3622,7 +3714,16 @@ impl MysqlStore {
         }
 
         {
-            let mut conn = self.conn()?;
+            // 一次性拉取现有 session_path -> id 映射并立即归还连接，消除 N 次循环查库与嵌套双连接占用
+            let mut existing_sessions: HashMap<String, String> = {
+                let mut conn = self.conn()?;
+                conn.query_map(
+                    "SELECT session_path, id FROM accounts",
+                    |mut r: Row| (col_str(&mut r, 0), col_str(&mut r, 1)),
+                )?
+                .into_iter()
+                .collect()
+            };
             for acc in &snap.accounts {
                 let safe_id = truncate_chars(&acc.id, 191);
                 let safe_session = truncate_chars(&acc.session_path, 512);
@@ -3630,16 +3731,13 @@ impl MysqlStore {
                     continue;
                 }
                 // 防 uk_accounts_session_path 次级唯一键碰撞：若目标 MySQL 已有异 ID 同 session_path 账号则跳过，避免错位覆写产生孤儿子记录
-                let existing_id: Option<String> = conn.exec_first(
-                    "SELECT id FROM accounts WHERE session_path = ?",
-                    (&safe_session,),
-                )?;
-                if let Some(eid) = existing_id {
-                    if eid != safe_id {
+                if let Some(eid) = existing_sessions.get(&safe_session) {
+                    if eid != &safe_id {
                         continue;
                     }
                 }
                 self.upsert_account(acc)?;
+                existing_sessions.insert(safe_session, safe_id);
                 report.accounts += 1;
             }
         }
@@ -3670,8 +3768,35 @@ impl MysqlStore {
             report.target_presets += 1;
         }
 
+        // 先合并托管 Bot 并记录身份去重映射（旧 ID → 规范 ID），供定时计划、历史搬运任务、搬运预设、订阅者及待撤回队列联动重写
+        let mut bot_id_remap: HashMap<String, String> = HashMap::new();
+        if !snap.managed_bots.is_empty() {
+            let _guard = Storage::managed_bots_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut merged: Vec<crate::models::ManagedBotRecord> = self
+                .get_meta_value("managed_bots_json")?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            let valid_bots: Vec<_> = snap
+                .managed_bots
+                .into_iter()
+                .filter_map(Storage::sanitize_restored_managed_bot)
+                .collect();
+            let (added_bots, remap) =
+                Storage::merge_managed_bots_into_list(&mut merged, valid_bots);
+            bot_id_remap = remap;
+            if added_bots > 0 {
+                let raw = serde_json::to_string(&merged)
+                    .map_err(|e| AppError::internal(format!("序列化 Bot 列表失败: {e}")))?;
+                self.set_meta_value("managed_bots_json", &raw)?;
+                report.managed_bots += added_bots;
+            }
+        }
+
         for job in snap.scheduled_jobs {
-            if let Some(safe_job) = Storage::sanitize_restored_job(job, uploads_dir) {
+            if let Some(mut safe_job) = Storage::sanitize_restored_job(job, uploads_dir) {
+                Storage::remap_scheduled_job_bot_ids(&mut safe_job, &bot_id_remap);
                 self.upsert_scheduled_job(&safe_job)?;
                 report.scheduled_jobs += 1;
             }
@@ -3710,7 +3835,13 @@ impl MysqlStore {
             if task.id.trim().is_empty() {
                 continue;
             }
-            self.upsert_task_for_migration(task)?;
+            if bot_id_remap.is_empty() {
+                self.upsert_task_for_migration(task)?;
+            } else {
+                let mut remapped = task.clone();
+                Storage::remap_task_config_bot_id(&mut remapped, &bot_id_remap);
+                self.upsert_task_for_migration(&remapped)?;
+            }
             migrated_task_ids.insert(truncate_chars(&task.id, 191));
             report.tasks += 1;
         }
@@ -3860,11 +3991,12 @@ impl MysqlStore {
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default();
             let mut added_presets = 0usize;
-            for p in snap
+            for mut p in snap
                 .relay_presets
                 .into_iter()
                 .filter_map(Storage::sanitize_restored_relay_preset)
             {
+                Storage::remap_relay_preset_bot_id(&mut p, &bot_id_remap);
                 if let Some(pos) = merged.iter().position(|x| x.id == p.id) {
                     merged[pos] = p;
                 } else {
@@ -3883,36 +4015,6 @@ impl MysqlStore {
                 report.relay_presets += added_presets;
             }
         }
-        if !snap.managed_bots.is_empty() {
-            let _guard = Storage::managed_bots_lock()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let mut merged: Vec<crate::models::ManagedBotRecord> = self
-                .get_meta_value("managed_bots_json")?
-                .and_then(|s| serde_json::from_str(&s).ok())
-                .unwrap_or_default();
-            let mut added_bots = 0usize;
-            for b in snap
-                .managed_bots
-                .into_iter()
-                .filter_map(Storage::sanitize_restored_managed_bot)
-            {
-                if let Some(pos) = merged.iter().position(|x| x.id == b.id) {
-                    merged[pos] = b;
-                } else if merged.len() < 200 {
-                    merged.push(b);
-                } else {
-                    continue;
-                }
-                added_bots += 1;
-            }
-            if added_bots > 0 {
-                let raw = serde_json::to_string(&merged)
-                    .map_err(|e| AppError::internal(format!("序列化 Bot 列表失败: {e}")))?;
-                self.set_meta_value("managed_bots_json", &raw)?;
-                report.managed_bots += added_bots;
-            }
-        }
         if !snap.bot_subscribers.is_empty() {
             let _guard = Storage::bot_subscribers_lock()
                 .lock()
@@ -3921,12 +4023,20 @@ impl MysqlStore {
                 .get_meta_value("bot_subscribers_json")?
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default();
-            let added_subs =
-                Storage::merge_bot_subscribers_into_list(&mut merged, snap.bot_subscribers);
+            let mut incoming_subs = snap.bot_subscribers;
+            if !bot_id_remap.is_empty() {
+                for sub in &mut incoming_subs {
+                    if let Some(canonical) = bot_id_remap.get(sub.bot_id.trim()) {
+                        sub.bot_id = canonical.clone();
+                    }
+                }
+            }
+            let added_subs = Storage::merge_bot_subscribers_into_list(&mut merged, incoming_subs);
             if added_subs > 0 {
                 let raw = serde_json::to_string(&merged)
                     .map_err(|e| AppError::internal(format!("序列化 Bot 订阅者失败: {e}")))?;
                 self.set_meta_value("bot_subscribers_json", &raw)?;
+                report.bot_subscribers += added_subs;
             }
         }
         if !snap.group_annotations.is_empty() {
@@ -4033,10 +4143,16 @@ impl MysqlStore {
                 .get_meta_value(crate::scheduler::PENDING_BOT_AUTO_DELETES_META_KEY)?
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default();
-            let (merged, valid_count) = crate::scheduler::merge_pending_bot_auto_deletes_list(
-                cur,
-                &snap.pending_bot_auto_deletes,
-            );
+            let mut incoming_bot_del = snap.pending_bot_auto_deletes;
+            if !bot_id_remap.is_empty() {
+                for item in &mut incoming_bot_del {
+                    if let Some(canonical) = bot_id_remap.get(item.bot_id.trim()) {
+                        item.bot_id = canonical.clone();
+                    }
+                }
+            }
+            let (merged, valid_count) =
+                crate::scheduler::merge_pending_bot_auto_deletes_list(cur, &incoming_bot_del);
             if valid_count > 0 {
                 let raw = serde_json::to_string(&merged)
                     .map_err(|e| AppError::internal(format!("序列化 Bot 待撤回队列失败: {e}")))?;
@@ -4106,7 +4222,8 @@ impl MysqlStore {
                 for (aid, uid, rid, ts) in chunk {
                     let clean_aid = aid.trim();
                     let clean_rid = rid.trim();
-                    if clean_aid.is_empty() || clean_rid.is_empty() || *uid <= 0 || *ts <= 0 {
+                    if !Storage::is_valid_auto_reply_cooldown_entry(clean_aid, *uid, clean_rid, *ts)
+                    {
                         continue;
                     }
                     let safe_aid = truncate_chars(clean_aid, 191);

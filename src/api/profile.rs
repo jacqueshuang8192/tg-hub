@@ -95,7 +95,7 @@ pub(crate) fn is_valid_telegram_username(raw: &str) -> bool {
     if !bytes[0].is_ascii_alphabetic() || bytes[bytes.len() - 1] == b'_' {
         return false;
     }
-    if raw.contains("__") {
+    if raw.contains("__") || crate::tasks::workers::is_telegram_reserved_path_segment(raw) {
         return false;
     }
     bytes
@@ -240,6 +240,99 @@ pub(crate) fn sanitize_and_validate_profile_usernames(
     Ok(cleaned)
 }
 
+/// 清理多行资料素材池中的纯空白行并做首尾裁剪，避免末尾空行触发「缺少名字」误拦截或污染任务配置。
+pub(crate) fn sanitize_profile_plan_pools(plan: &mut ProfilePlan) {
+    plan.first_names = plan
+        .first_names
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    plan.abouts = plan
+        .abouts
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    plan.avatar_paths = plan
+        .avatar_paths
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+}
+
+/// 校验规范化后的批量资料修改文本字段（名字/姓氏/简介及多行库长度与必填约束）。
+pub(crate) fn validate_profile_plan_text_fields(plan: &ProfilePlan) -> AppResult<()> {
+    let has_name_pool = !plan.first_names.is_empty();
+    if let Some(ref fnm) = plan.first_name {
+        if fnm.chars().any(char::is_control) {
+            return Err(AppError::bad_request("名字不能包含换行或控制字符。"));
+        }
+        let trimmed = fnm.trim();
+        if !has_name_pool && trimmed.is_empty() {
+            return Err(AppError::bad_request("已勾选姓名，请输入名字或姓名库。"));
+        }
+        if fnm.chars().count() > 128 {
+            return Err(AppError::bad_request("名字长度不能超过 128 字符。"));
+        }
+    }
+    if plan.first_names.iter().any(|s| s.chars().any(|c| c.is_control())) {
+        return Err(AppError::bad_request("多行姓名库条目不能包含换行或控制字符。"));
+    }
+    if plan.first_names.iter().any(|s| {
+        let left = s.split_once('|').map(|(l, _)| l).unwrap_or(s.as_str());
+        left.trim().is_empty()
+            && plan
+                .first_name
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+    }) {
+        return Err(AppError::bad_request(
+            "多行姓名库存在仅含「| 姓氏」而名字为空的条目，请补全名字或填写统一兜底名字。",
+        ));
+    }
+    if plan.last_name.chars().any(char::is_control) {
+        return Err(AppError::bad_request("姓氏不能包含换行或控制字符。"));
+    }
+    if plan.last_name.chars().count() > 128 {
+        return Err(AppError::bad_request("姓氏长度不能超过 128 字符。"));
+    }
+    // 校验统一简介与多行简介池中每一条的长度上限及非法控制字符，避免超长或异常模板入库
+    if let Some(ref about) = plan.about {
+        if about
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\r')
+        {
+            return Err(AppError::bad_request("简介不能包含非法控制字符。"));
+        }
+        if about.chars().count() > 200 {
+            return Err(AppError::bad_request(
+                "简介模板请控制在合理长度内（渲染后普通号限 70 字，大会员 140 字）。",
+            ));
+        }
+    }
+    if plan.abouts.iter().any(|s| {
+        s.chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\r')
+    }) {
+        return Err(AppError::bad_request("多行简介库中存在包含非法控制字符的条目，请检查后重试。"));
+    }
+    if plan.abouts.iter().any(|s| s.chars().count() > 200) {
+        return Err(AppError::bad_request(
+            "多行简介库中存在超过 200 字的条目，请精简后再提交。",
+        ));
+    }
+    if plan.first_names.iter().any(|s| s.chars().count() > 128) {
+        return Err(AppError::bad_request(
+            "多行姓名库中存在超过 128 字符的条目，请检查后重试。",
+        ));
+    }
+    Ok(())
+}
+
 /// 启动批量资料修改任务，并写入带 RBAC 操作人的审计记录。
 pub async fn apply_profile(
     State(state): State<AppState>,
@@ -259,15 +352,19 @@ pub async fn apply_profile(
     if req.plan.avatar_paths.len() > 500 {
         return Err(AppError::bad_request("批量轮换头像库单次最多包含 500 张图片。"));
     }
+    if req.plan.usernames.len() > 2_000 {
+        return Err(AppError::bad_request("目标用户名映射单次最多提交 2000 项。"));
+    }
     principal.ensure_scoped_existing_account_ids_access(&state.storage, &account_ids)?;
-    // 先按已勾选账号集合裁剪并规范化候选用户名（去除前导 @ 与空白），再校验跨号重名及是否至少存在一项有效修改，
-    // 防止因前端遗留其他账号的候选用户名而误创建空跑或注定冲突的任务。
+    // 先按已勾选账号集合裁剪并规范化候选用户名（去除前导 @ 与空白），并清理多行素材池中的空白行，
+    // 再校验跨号重名及是否至少存在一项有效修改，防止因遗留候选用户名或末尾空行导致误报 400 或空跑。
     let allowed_set: HashSet<&str> = account_ids.iter().map(String::as_str).collect();
     let mut plan = req.plan;
+    sanitize_profile_plan_pools(&mut plan);
     plan.usernames = sanitize_and_validate_profile_usernames(&allowed_set, plan.usernames)?;
-    let has_name_pool = plan.first_names.iter().any(|s| !s.trim().is_empty());
-    let has_about_pool = plan.abouts.iter().any(|s| !s.trim().is_empty());
-    let has_avatar_pool = plan.avatar_paths.iter().any(|s| !s.trim().is_empty());
+    let has_name_pool = !plan.first_names.is_empty();
+    let has_about_pool = !plan.abouts.is_empty();
+    let has_avatar_pool = !plan.avatar_paths.is_empty();
     let has_any = plan.first_name.is_some()
         || has_name_pool
         || plan.about.is_some()
@@ -285,49 +382,10 @@ pub async fn apply_profile(
             "请至少勾选一个有效修改项目（若仅修改用户名，请先为当前所选账号生成候选用户名）。",
         ));
     }
-    if let Some(ref fnm) = plan.first_name {
-        if !has_name_pool && fnm.trim().is_empty() {
-            return Err(AppError::bad_request("已勾选姓名，请输入名字或姓名库。"));
-        }
-        if fnm.chars().count() > 128 {
-            return Err(AppError::bad_request("名字长度不能超过 128 字符。"));
-        }
-    }
-    if plan.first_names.iter().any(|s| {
-        let left = s.split_once('|').map(|(l, _)| l).unwrap_or(s.as_str());
-        left.trim().is_empty()
-            && plan
-                .first_name
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("")
-                .is_empty()
-    }) {
-        return Err(AppError::bad_request(
-            "多行姓名库存在仅含「| 姓氏」而名字为空的条目，请补全名字或填写统一兜底名字。",
-        ));
-    }
-    if plan.last_name.chars().count() > 128 {
-        return Err(AppError::bad_request("姓氏长度不能超过 128 字符。"));
-    }
-    // 校验统一简介与多行简介池中每一条的长度上限，避免超长模板入库
-    if let Some(ref about) = plan.about {
-        if about.chars().count() > 200 {
-            return Err(AppError::bad_request(
-                "简介模板请控制在合理长度内（渲染后普通号限 70 字，大会员 140 字）。",
-            ));
-        }
-    }
-    if plan.abouts.iter().any(|s| s.chars().count() > 200) {
-        return Err(AppError::bad_request(
-            "多行简介库中存在超过 200 字的条目，请精简后再提交。",
-        ));
-    }
-    if plan.first_names.iter().any(|s| s.chars().count() > 128) {
-        return Err(AppError::bad_request(
-            "多行姓名库中存在超过 128 字符的条目，请检查后重试。",
-        ));
-    }
+    validate_profile_plan_text_fields(&plan)?;
+    plan.first_name = plan.first_name.map(|s| s.trim().to_string());
+    plan.last_name = plan.last_name.trim().to_string();
+    plan.about = plan.about.map(|s| s.trim().to_string());
     crate::config::validate_profile_upload_paths(&state.config.uploads_dir(), &plan)?;
 
     let settings = state.storage.get_settings()?;
@@ -344,9 +402,16 @@ pub async fn apply_profile(
     let name = req
         .name
         .as_deref()
-        .map(str::trim)
+        .map(|s| {
+            s.trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(80)
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
         .filter(|s| !s.is_empty())
-        .map(|s| s.chars().take(80).collect::<String>())
         .unwrap_or_else(|| format!("批量修改资料 {}", chrono::Local::now().format("%H:%M:%S")));
     let task = state.tasks.start_task(
         name.clone(),

@@ -399,7 +399,7 @@ async function handleRefresh() {
     await refreshAll()
     toast('已同步最新运行态', 'info')
   } catch (e: any) {
-    toast(e.message || '刷新失败', 'error')
+    toast(e?.message || '刷新失败', 'error')
   } finally {
     refreshing.value = false
   }
@@ -423,7 +423,7 @@ async function stopAll() {
     const res = await api.stopAllTasks()
     toast(`正在停止 ${res.stopping} 个任务`, 'info')
   } catch (e: any) {
-    toast(e.message, 'error')
+    toast(e?.message || '停止全部任务失败', 'error')
   } finally {
     stoppingAll.value = false
   }

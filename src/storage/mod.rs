@@ -96,6 +96,8 @@ pub struct SqliteMigrationReport {
     pub pending_bot_auto_deletes: usize,
     #[serde(default)]
     pub managed_bots: usize,
+    #[serde(default)]
+    pub bot_subscribers: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -132,6 +134,8 @@ pub struct BackupRestoreReport {
     pub pending_bot_auto_deletes: usize,
     #[serde(default)]
     pub managed_bots: usize,
+    #[serde(default)]
+    pub bot_subscribers: usize,
 }
 
 /// 数据库在线整理与碎片压缩报告（SQLite 执行 WAL 截断 + VACUUM + optimize；MySQL 执行核心表 ANALYZE TABLE）。
@@ -175,6 +179,8 @@ pub struct BackupInspectReport {
     pub pending_bot_auto_deletes: usize,
     #[serde(default)]
     pub managed_bots: usize,
+    #[serde(default)]
+    pub bot_subscribers: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -285,6 +291,8 @@ pub const LOG_ERROR_STATES: &[&str] = &[
     "结果未知",
     "双向受限",
     "永久受限",
+    "受限",
+    "限时受限",
     "登录失效",
     "疑似冻结",
     "连接失败",
@@ -312,6 +320,34 @@ pub struct LogFilter {
     pub q: Option<String>,
 }
 
+/// 归一化日志筛选起止日期/时间戳边界，同时兼容 `YYYY-MM-DD`、`YYYY-MM-DD HH:MM`、`YYYY-MM-DDTHH:MM` 与完整 `YYYY-MM-DD HH:MM:SS`，
+/// 确保 SQLite 内存匹配与 MySQL SQL 范围过滤行为 100% 一致。
+pub(crate) fn normalize_log_date_bound(raw: Option<&str>, is_end: bool) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.replace('T', " ");
+    let out = match normalized.len() {
+        10 => {
+            if is_end {
+                format!("{normalized} 23:59:59")
+            } else {
+                format!("{normalized} 00:00:00")
+            }
+        }
+        16 => {
+            if is_end {
+                format!("{normalized}:59")
+            } else {
+                format!("{normalized}:00")
+            }
+        }
+        _ => normalized,
+    };
+    Some(out)
+}
+
 impl LogFilter {
     pub fn matches(&self, l: &LogEntry) -> bool {
         if let Some(preset) = self
@@ -328,7 +364,10 @@ impl LogFilter {
                 }
                 "audit" => {
                     let has_op = !l.operator.trim().is_empty();
-                    let kw_hit = LOG_AUDIT_OP_KEYWORDS.iter().any(|kw| l.op.contains(kw));
+                    let op_lower = l.op.to_ascii_lowercase();
+                    let kw_hit = LOG_AUDIT_OP_KEYWORDS
+                        .iter()
+                        .any(|kw| op_lower.contains(&kw.to_ascii_lowercase()));
                     if !has_op && !kw_hit {
                         return false;
                     }
@@ -348,7 +387,7 @@ impl LogFilter {
                 if !lp.is_empty() && lp != "-" {
                     return false;
                 }
-            } else if !l.phone.contains(p) {
+            } else if !l.phone.to_ascii_lowercase().contains(&p.to_ascii_lowercase()) {
                 return false;
             }
         }
@@ -367,25 +406,13 @@ impl LogFilter {
                 return false;
             }
         }
-        if let Some(df) = self
-            .date_from
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let day = l.time.get(0..10).unwrap_or("");
-            if day < df {
+        if let Some(bound_from) = normalize_log_date_bound(self.date_from.as_deref(), false) {
+            if l.time.as_str() < bound_from.as_str() {
                 return false;
             }
         }
-        if let Some(dt) = self
-            .date_to
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let day = l.time.get(0..10).unwrap_or("");
-            if day > dt {
+        if let Some(bound_to) = normalize_log_date_bound(self.date_to.as_deref(), true) {
+            if l.time.as_str() > bound_to.as_str() {
                 return false;
             }
         }
@@ -693,6 +720,7 @@ impl Storage {
                         .get_meta_value("auto_reply_rule_stats_json")?
                         .and_then(|s| serde_json::from_str(&s).ok())
                         .unwrap_or_default();
+                let auto_reply_cooldowns = mysql.list_all_auto_reply_cooldowns()?;
                 let pending_auto_deletes: Vec<crate::scheduler::PendingAutoDelete> = mysql
                     .get_meta_value(crate::scheduler::PENDING_AUTO_DELETES_META_KEY)?
                     .and_then(|s| serde_json::from_str(&s).ok())
@@ -732,6 +760,7 @@ impl Storage {
                         "api_keys": api_keys.len(),
                         "relay_presets": relay_presets.len(),
                         "group_annotations": group_annotations.len(),
+                        "auto_reply_cooldowns": auto_reply_cooldowns.len(),
                         "pending_auto_deletes": pending_auto_deletes.len(),
                         "pending_bot_auto_deletes": pending_bot_auto_deletes.len(),
                         "managed_bots": managed_bots.len(),
@@ -790,6 +819,12 @@ impl Storage {
                         opts,
                         "auto_reply_rule_stats.json",
                         &auto_reply_rule_stats,
+                    )?;
+                    write_json(
+                        &mut zw,
+                        opts,
+                        "auto_reply_cooldowns.json",
+                        &auto_reply_cooldowns,
                     )?;
                     write_json(
                         &mut zw,
@@ -1073,6 +1108,42 @@ impl Storage {
                 restriction_note,
                 restriction_raw,
                 restriction_until,
+                updated_at,
+            ),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_account_profile_fields(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        username: Option<&str>,
+        phone: Option<&str>,
+        about: Option<Option<&str>>,
+        status: Option<&str>,
+        preserve_dead_status: bool,
+        updated_at: &str,
+    ) -> AppResult<Option<AccountRecord>> {
+        match &self.backend {
+            DbBackend::Sqlite(s) => s.update_account_profile_fields(
+                id,
+                name,
+                username,
+                phone,
+                about,
+                status,
+                preserve_dead_status,
+                updated_at,
+            ),
+            DbBackend::Mysql(m) => m.update_account_profile_fields(
+                id,
+                name,
+                username,
+                phone,
+                about,
+                status,
+                preserve_dead_status,
                 updated_at,
             ),
         }
@@ -1424,6 +1495,8 @@ impl Storage {
                 | "sync_groups"
                 | "proxy_check"
                 | "lead_followup"
+                | "bot_broadcast"
+                | "bot_sync"
         ) || !matches!(job.schedule_kind.as_str(), "once" | "daily")
         {
             return None;
@@ -1441,6 +1514,36 @@ impl Storage {
                         .is_ok();
             if !valid_once {
                 return None;
+            }
+        }
+        if job.job_type == "bot_broadcast" {
+            if let Some(obj) = job.payload.as_object_mut() {
+                if let Some(raw_url) = obj.get("photo_url").and_then(|v| v.as_str()) {
+                    let trimmed = raw_url.trim();
+                    if !trimmed.is_empty() && crate::notify::validate_webhook_url(trimmed).is_err()
+                    {
+                        obj.insert("photo_url".into(), serde_json::Value::Null);
+                    }
+                }
+                if let Some(raw_btns) = obj.get("inline_buttons").cloned() {
+                    if let Ok(parsed_btns) = serde_json::from_value::<
+                        Vec<Vec<crate::models::BotInlineButton>>,
+                    >(raw_btns)
+                    {
+                        let clean_btns = Self::sanitize_restored_inline_buttons(parsed_btns);
+                        if let Ok(v) = serde_json::to_value(clean_btns) {
+                            obj.insert("inline_buttons".into(), v);
+                        }
+                    } else {
+                        obj.insert("inline_buttons".into(), serde_json::json!([]));
+                    }
+                }
+                // 拦截备份中被篡改的非法 scope 或仅含 `#`/控制字符的 tag_filter，避免恢复后静默扩大成全量群发
+                let raw_scope = obj.get("scope").and_then(|v| v.as_str()).unwrap_or("");
+                let raw_tag = obj.get("tag_filter").and_then(|v| v.as_str());
+                if crate::api::bots::validate_bot_broadcast_filters(raw_scope, raw_tag).is_err() {
+                    return None;
+                }
             }
         }
         if matches!(job.job_type.as_str(), "broadcast" | "lead_followup") {
@@ -1598,14 +1701,24 @@ impl Storage {
         rule.kb_categories = rule
             .kb_categories
             .into_iter()
-            .map(|c| c.trim().chars().take(40).collect::<String>())
+            .map(|c| {
+                c.trim()
+                    .trim_start_matches('#')
+                    .trim()
+                    .chars()
+                    .filter(|ch| !ch.is_control())
+                    .take(40)
+                    .collect::<String>()
+                    .trim()
+                    .to_string()
+            })
             .filter(|c| !c.is_empty() && seen_kb_cats.insert(c.to_ascii_lowercase()))
             .take(20)
             .collect();
         Some(rule)
     }
 
-    /// 规范化恢复出的标签列表（去前导 `#`、去重、单条截断 32 字符，上限 20 条）。
+    /// 规范化恢复出的标签列表（去前导 `#`、去控制字符、去重、单条截断 32 字符，上限 20 条）。
     pub(crate) fn normalize_restored_tags(tags: Vec<String>) -> Vec<String> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
@@ -1615,8 +1728,11 @@ impl Storage {
                 .trim_start_matches('#')
                 .trim()
                 .chars()
+                .filter(|c| !c.is_control())
                 .take(32)
-                .collect();
+                .collect::<String>()
+                .trim()
+                .to_string();
             if !clean.is_empty() && seen.insert(clean.to_ascii_lowercase()) {
                 out.push(clean);
                 if out.len() >= 20 {
@@ -1668,6 +1784,12 @@ impl Storage {
         if !admin_username.is_empty() && uname.eq_ignore_ascii_case(admin_username.trim()) {
             return false;
         }
+        if matches!(
+            uname.to_ascii_lowercase().as_str(),
+            "__self__" | "__round_robin__" | "__unassigned__"
+        ) {
+            return false;
+        }
         if !matches!(user.role.as_str(), "admin" | "operator" | "support") {
             return false;
         }
@@ -1711,7 +1833,7 @@ impl Storage {
     /// 规范化待恢复的客服会话备注（要求 `account_id` 非空且 `dialog_id != 0`，清洗坐席/备注长度，约束状态枚举）。
     pub(crate) fn sanitize_restored_dialog_note(mut dn: DialogNoteRecord) -> Option<DialogNoteRecord> {
         dn.account_id = dn.account_id.trim().to_string();
-        if dn.account_id.is_empty() || dn.dialog_id == 0 {
+        if dn.account_id.is_empty() || dn.dialog_id == 0 || dn.dialog_id == i64::MIN {
             return None;
         }
         dn.assignee = dn
@@ -1774,7 +1896,7 @@ impl Storage {
         let mut clean_targets = Vec::with_capacity(preset.targets.len().min(10_000));
         for mut t in preset.targets {
             t.account_id = t.account_id.trim().to_string();
-            if t.account_id.is_empty() || t.group_id == 0 {
+            if t.account_id.is_empty() || t.group_id == 0 || t.group_id == i64::MIN {
                 continue;
             }
             if matches!(t.topic_id, Some(tid) if tid <= 0) {
@@ -1815,7 +1937,8 @@ impl Storage {
             .filter(|s| {
                 !s.account_id.is_empty()
                     && s.group_id != 0
-                    && seen_src.insert((s.account_id.clone(), s.group_id))
+                    && s.group_id != i64::MIN
+                    && seen_src.insert((s.account_id.clone(), s.group_id, s.topic_id))
             })
             .take(20)
             .collect();
@@ -1833,6 +1956,7 @@ impl Storage {
             .filter(|t| {
                 !t.account_id.is_empty()
                     && t.group_id != 0
+                    && t.group_id != i64::MIN
                     && seen_tgt.insert((t.account_id.clone(), t.group_id, t.topic_id))
             })
             .take(50)
@@ -1881,6 +2005,23 @@ impl Storage {
         preset.backfill_count = preset.backfill_count.min(30);
         preset.dedup_window_mins = preset.dedup_window_mins.min(10_080);
         preset.min_text_len = preset.min_text_len.min(2_000);
+        preset.publish_bot_id = preset.publish_bot_id.trim().chars().take(64).collect();
+        preset.publish_bot_targets =
+            crate::tasks::workers::normalize_bot_relay_targets(&preset.publish_bot_targets);
+        if !preset.sources.is_empty()
+            && !preset.publish_bot_targets.is_empty()
+            && !crate::tasks::workers::find_bot_relay_self_loop(
+                &preset.sources,
+                &preset.publish_bot_targets,
+            )
+            .is_empty()
+        {
+            return None;
+        }
+        let raw_bot_btns = std::mem::take(&mut preset.publish_bot_buttons);
+        preset.publish_bot_buttons = Self::sanitize_restored_inline_buttons(raw_bot_btns);
+        preset.publish_bot_auto_delete_after_mins =
+            preset.publish_bot_auto_delete_after_mins.min(1_440);
         Some(preset)
     }
 
@@ -1888,7 +2029,7 @@ impl Storage {
     pub(crate) fn sanitize_restored_group_annotation(
         mut ann: crate::models::GroupAnnotation,
     ) -> Option<crate::models::GroupAnnotation> {
-        if ann.group_id == 0 {
+        if ann.group_id == 0 || ann.group_id == i64::MIN {
             return None;
         }
         let mut tags = Self::normalize_restored_tags(ann.tags);
@@ -2002,6 +2143,8 @@ impl Storage {
                 count_json_array(read_entry(&mut archive, "pending_bot_auto_deletes.json")?);
             report.managed_bots =
                 count_json_array(read_entry(&mut archive, "managed_bots.json")?);
+            report.bot_subscribers =
+                count_json_array(read_entry(&mut archive, "bot_subscribers.json")?);
             report.total_uncompressed_bytes = total_extracted;
             return Ok(report);
         }
@@ -2060,6 +2203,7 @@ impl Storage {
         report.pending_auto_deletes = snap.pending_auto_deletes.len();
         report.pending_bot_auto_deletes = snap.pending_bot_auto_deletes.len();
         report.managed_bots = snap.managed_bots.len();
+        report.bot_subscribers = snap.bot_subscribers.len();
         Ok(report)
     }
 
@@ -2132,10 +2276,27 @@ impl Storage {
                     }
                 }
             }
+            // 先合并托管 Bot 并记录身份去重映射（旧 ID → 规范 ID），供定时计划、频道搬运预设、订阅者及待撤回队列联动重写
+            let mut bot_id_remap: HashMap<String, String> = HashMap::new();
+            if let Some(bytes) = read_entry(&mut archive, "managed_bots.json")? {
+                if let Ok(list) =
+                    serde_json::from_slice::<Vec<crate::models::ManagedBotRecord>>(&bytes)
+                {
+                    let valid: Vec<_> = list
+                        .into_iter()
+                        .filter_map(Self::sanitize_restored_managed_bot)
+                        .collect();
+                    if let Ok((added, remap)) = self.merge_managed_bots_with_remap(valid) {
+                        report.managed_bots += added;
+                        bot_id_remap = remap;
+                    }
+                }
+            }
             if let Some(bytes) = read_entry(&mut archive, "scheduled_jobs.json")? {
                 if let Ok(list) = serde_json::from_slice::<Vec<ScheduledJob>>(&bytes) {
                     for job in list {
-                        if let Some(safe_job) = Self::sanitize_restored_job(job, uploads_dir) {
+                        if let Some(mut safe_job) = Self::sanitize_restored_job(job, uploads_dir) {
+                            Self::remap_scheduled_job_bot_ids(&mut safe_job, &bot_id_remap);
                             self.upsert_scheduled_job(&safe_job)?;
                             report.scheduled_jobs += 1;
                         }
@@ -2261,6 +2422,10 @@ impl Storage {
                     let valid: Vec<_> = list
                         .into_iter()
                         .filter_map(Self::sanitize_restored_relay_preset)
+                        .map(|mut p| {
+                            Self::remap_relay_preset_bot_id(&mut p, &bot_id_remap);
+                            p
+                        })
                         .collect();
                     report.relay_presets += self.merge_relay_presets(valid).unwrap_or(0);
                 }
@@ -2274,22 +2439,18 @@ impl Storage {
                     report.group_annotations += self.merge_group_annotations(valid).unwrap_or(0);
                 }
             }
-            if let Some(bytes) = read_entry(&mut archive, "managed_bots.json")? {
-                if let Ok(list) =
-                    serde_json::from_slice::<Vec<crate::models::ManagedBotRecord>>(&bytes)
-                {
-                    let valid: Vec<_> = list
-                        .into_iter()
-                        .filter_map(Self::sanitize_restored_managed_bot)
-                        .collect();
-                    report.managed_bots += self.merge_managed_bots(valid).unwrap_or(0);
-                }
-            }
             if let Some(bytes) = read_entry(&mut archive, "bot_subscribers.json")? {
-                if let Ok(list) =
+                if let Ok(mut list) =
                     serde_json::from_slice::<Vec<crate::models::BotSubscriberRecord>>(&bytes)
                 {
-                    let _ = self.merge_bot_subscribers(list);
+                    if !bot_id_remap.is_empty() {
+                        for sub in &mut list {
+                            if let Some(canonical) = bot_id_remap.get(sub.bot_id.trim()) {
+                                sub.bot_id = canonical.clone();
+                            }
+                        }
+                    }
+                    report.bot_subscribers += self.merge_bot_subscribers(list).unwrap_or(0);
                 }
             }
             if let Some(bytes) = read_entry(&mut archive, "warmup_runs.json")? {
@@ -2305,6 +2466,29 @@ impl Storage {
                     let _ = self.merge_auto_reply_rule_stats(&map);
                 }
             }
+            if let Some(bytes) = read_entry(&mut archive, "auto_reply_cooldowns.json")? {
+                if let Ok(list) = serde_json::from_slice::<Vec<(String, i64, String, i64)>>(&bytes)
+                {
+                    for (aid, peer_id, rid, ts) in &list {
+                        let clean_aid = aid.trim();
+                        let clean_rid = rid.trim();
+                        if !Self::is_valid_auto_reply_cooldown_entry(
+                            clean_aid, *peer_id, clean_rid, *ts,
+                        ) {
+                            continue;
+                        }
+                        let existing = self
+                            .get_auto_reply_cooldown(clean_aid, *peer_id, clean_rid)
+                            .ok()
+                            .flatten()
+                            .unwrap_or(0);
+                        if *ts > existing {
+                            let _ =
+                                self.set_auto_reply_cooldown(clean_aid, *peer_id, clean_rid, *ts);
+                        }
+                    }
+                }
+            }
             if let Some(bytes) = read_entry(&mut archive, "pending_auto_deletes.json")? {
                 if let Ok(list) =
                     serde_json::from_slice::<Vec<crate::scheduler::PendingAutoDelete>>(&bytes)
@@ -2314,9 +2498,16 @@ impl Storage {
                 }
             }
             if let Some(bytes) = read_entry(&mut archive, "pending_bot_auto_deletes.json")? {
-                if let Ok(list) =
+                if let Ok(mut list) =
                     serde_json::from_slice::<Vec<crate::scheduler::PendingBotAutoDelete>>(&bytes)
                 {
+                    if !bot_id_remap.is_empty() {
+                        for item in &mut list {
+                            if let Some(canonical) = bot_id_remap.get(item.bot_id.trim()) {
+                                item.bot_id = canonical.clone();
+                            }
+                        }
+                    }
                     report.pending_bot_auto_deletes +=
                         crate::scheduler::merge_pending_bot_auto_deletes(self, &list);
                 }
@@ -2381,8 +2572,22 @@ impl Storage {
             self.upsert_target_preset(&preset)?;
             report.target_presets += 1;
         }
+        // 先合并托管 Bot 并记录身份去重映射（旧 ID → 规范 ID），确保定时计划、频道搬运预设、订阅者及待撤回队列均指向规范 Bot ID
+        let mut bot_id_remap: HashMap<String, String> = HashMap::new();
+        if !snap.managed_bots.is_empty() {
+            let valid_bots: Vec<_> = snap
+                .managed_bots
+                .into_iter()
+                .filter_map(Self::sanitize_restored_managed_bot)
+                .collect();
+            if let Ok((added, remap)) = self.merge_managed_bots_with_remap(valid_bots) {
+                report.managed_bots += added;
+                bot_id_remap = remap;
+            }
+        }
         for job in snap.scheduled_jobs {
-            if let Some(safe_job) = Self::sanitize_restored_job(job, uploads_dir) {
+            if let Some(mut safe_job) = Self::sanitize_restored_job(job, uploads_dir) {
+                Self::remap_scheduled_job_bot_ids(&mut safe_job, &bot_id_remap);
                 self.upsert_scheduled_job(&safe_job)?;
                 report.scheduled_jobs += 1;
             }
@@ -2473,6 +2678,10 @@ impl Storage {
             .relay_presets
             .into_iter()
             .filter_map(Self::sanitize_restored_relay_preset)
+            .map(|mut p| {
+                Self::remap_relay_preset_bot_id(&mut p, &bot_id_remap);
+                p
+            })
             .collect();
         report.relay_presets += self.merge_relay_presets(valid_relay_presets).unwrap_or(0);
         let valid_group_anns: Vec<_> = snap
@@ -2487,26 +2696,48 @@ impl Storage {
         if !snap.auto_reply_rule_stats.is_empty() {
             let _ = self.merge_auto_reply_rule_stats(&snap.auto_reply_rule_stats);
         }
+        // 单调恢复有效自动回复冷却记录（与 MySQL 迁移保持一致，仅保留更大时间戳防止恢复后立即重复触达）
+        for (aid, peer_id, rid, ts) in &snap.auto_reply_cooldowns {
+            let clean_aid = aid.trim();
+            let clean_rid = rid.trim();
+            if !Self::is_valid_auto_reply_cooldown_entry(clean_aid, *peer_id, clean_rid, *ts) {
+                continue;
+            }
+            let existing = self
+                .get_auto_reply_cooldown(clean_aid, *peer_id, clean_rid)
+                .ok()
+                .flatten()
+                .unwrap_or(0);
+            if *ts > existing {
+                let _ = self.set_auto_reply_cooldown(clean_aid, *peer_id, clean_rid, *ts);
+            }
+        }
         if !snap.pending_auto_deletes.is_empty() {
             report.pending_auto_deletes +=
                 crate::scheduler::merge_pending_auto_deletes(self, &snap.pending_auto_deletes);
         }
-        if !snap.pending_bot_auto_deletes.is_empty() {
-            report.pending_bot_auto_deletes += crate::scheduler::merge_pending_bot_auto_deletes(
-                self,
-                &snap.pending_bot_auto_deletes,
-            );
-        }
-        if !snap.managed_bots.is_empty() {
-            let valid_bots: Vec<_> = snap
-                .managed_bots
-                .into_iter()
-                .filter_map(Self::sanitize_restored_managed_bot)
-                .collect();
-            report.managed_bots += self.merge_managed_bots(valid_bots).unwrap_or(0);
-        }
         if !snap.bot_subscribers.is_empty() {
-            let _ = self.merge_bot_subscribers(snap.bot_subscribers);
+            let mut subs = snap.bot_subscribers;
+            if !bot_id_remap.is_empty() {
+                for sub in &mut subs {
+                    if let Some(canonical) = bot_id_remap.get(sub.bot_id.trim()) {
+                        sub.bot_id = canonical.clone();
+                    }
+                }
+            }
+            report.bot_subscribers += self.merge_bot_subscribers(subs).unwrap_or(0);
+        }
+        if !snap.pending_bot_auto_deletes.is_empty() {
+            let mut pending_bot = snap.pending_bot_auto_deletes;
+            if !bot_id_remap.is_empty() {
+                for item in &mut pending_bot {
+                    if let Some(canonical) = bot_id_remap.get(item.bot_id.trim()) {
+                        item.bot_id = canonical.clone();
+                    }
+                }
+            }
+            report.pending_bot_auto_deletes +=
+                crate::scheduler::merge_pending_bot_auto_deletes(self, &pending_bot);
         }
         Ok(report)
     }
@@ -2696,33 +2927,88 @@ impl Storage {
         LOCK.get_or_init(|| std::sync::Mutex::new(()))
     }
 
-    fn sanitize_restored_inline_buttons(
+    pub(crate) fn sanitize_restored_inline_buttons(
         rows: Vec<Vec<crate::models::BotInlineButton>>,
     ) -> Vec<Vec<crate::models::BotInlineButton>> {
         let mut out = Vec::new();
         for row in rows.into_iter().take(8) {
             let mut clean_row = Vec::new();
-            for mut b in row.into_iter().take(6) {
-                b.text = b.text.trim().chars().take(64).collect();
+            for mut b in row.into_iter().take(8) {
+                b.text = b
+                    .text
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect::<String>()
+                    .trim()
+                    .chars()
+                    .take(64)
+                    .collect();
                 b.url = b.url.trim().to_string();
-                b.callback_data = b.callback_data.trim().chars().take(64).collect();
+                b.callback_data = b
+                    .callback_data
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect::<String>()
+                    .trim()
+                    .chars()
+                    .take(64)
+                    .collect();
+                b.web_app_url = b.web_app_url.trim().to_string();
+                b.copy_text = b
+                    .copy_text
+                    .chars()
+                    .filter(|c| !c.is_control() || *c == '\n')
+                    .collect::<String>()
+                    .trim()
+                    .chars()
+                    .take(256)
+                    .collect();
                 if b.text.is_empty() {
                     continue;
                 }
                 if !b.url.is_empty() {
                     let lower = b.url.to_ascii_lowercase();
-                    let safe_url = if lower.starts_with("tg://") {
-                        b.url.len() <= 512
-                    } else if lower.starts_with("https://") || lower.starts_with("http://") {
-                        crate::notify::validate_webhook_url(&b.url).is_ok()
-                    } else {
-                        false
-                    };
+                    let no_ws_ctrl = !b.url.chars().any(|c| c.is_control() || c.is_whitespace());
+                    let safe_url = no_ws_ctrl
+                        && if lower.starts_with("tg://") {
+                            b.url.len() <= 512
+                        } else if lower.starts_with("https://") || lower.starts_with("http://") {
+                            crate::notify::validate_webhook_url(&b.url).is_ok()
+                        } else {
+                            false
+                        };
                     if !safe_url {
                         b.url.clear();
                     }
                 }
-                if !b.url.is_empty() || !b.callback_data.is_empty() {
+                if !b.web_app_url.is_empty() {
+                    let lower = b.web_app_url.to_ascii_lowercase();
+                    let no_ws_ctrl = !b
+                        .web_app_url
+                        .chars()
+                        .any(|c| c.is_control() || c.is_whitespace());
+                    let safe_wa = no_ws_ctrl
+                        && lower.starts_with("https://")
+                        && b.web_app_url.len() <= 1024
+                        && crate::notify::validate_webhook_url(&b.web_app_url).is_ok();
+                    if !safe_wa {
+                        b.web_app_url.clear();
+                    }
+                }
+                // Telegram InlineKeyboardButton 严格限定单按钮仅允许携带一种动作，互斥清理防恢复后发送报 400
+                if !b.url.is_empty() {
+                    b.web_app_url.clear();
+                    b.copy_text.clear();
+                    b.callback_data.clear();
+                    clean_row.push(b);
+                } else if !b.web_app_url.is_empty() {
+                    b.copy_text.clear();
+                    b.callback_data.clear();
+                    clean_row.push(b);
+                } else if !b.copy_text.is_empty() {
+                    b.callback_data.clear();
+                    clean_row.push(b);
+                } else if !b.callback_data.is_empty() {
                     clean_row.push(b);
                 }
             }
@@ -2744,8 +3030,74 @@ impl Storage {
         if crate::notify::validate_telegram_bot_token(&bot.token).is_err() {
             return None;
         }
+        bot.bot_user_id =
+            crate::telegram::bot_ops::resolve_bot_user_id(bot.bot_user_id, &bot.token);
+        let strip_line_ctrl = |raw: &str, max_chars: usize| -> String {
+            raw.chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .trim()
+                .chars()
+                .take(max_chars)
+                .collect()
+        };
+        let strip_multiline_ctrl = |raw: &str, max_chars: usize| -> String {
+            raw.chars()
+                .filter(|c| !c.is_control() || *c == '\n')
+                .collect::<String>()
+                .trim()
+                .chars()
+                .take(max_chars)
+                .collect()
+        };
+        bot.name = strip_line_ctrl(&bot.name, 128);
+        bot.username = bot
+            .username
+            .trim()
+            .trim_start_matches('@')
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .take(64)
+            .collect();
+        bot.remark = strip_line_ctrl(&bot.remark, 200);
+        bot.short_description = strip_line_ctrl(&bot.short_description, 256);
+        bot.description = strip_multiline_ctrl(&bot.description, 1024);
+        bot.ai_prompt = strip_multiline_ctrl(&bot.ai_prompt, 4096);
+        bot.join_request_welcome_text = strip_multiline_ctrl(&bot.join_request_welcome_text, 4096);
+        bot.group_welcome_text = strip_multiline_ctrl(&bot.group_welcome_text, 4096);
+        bot.group_antispam_warn_text = strip_multiline_ctrl(&bot.group_antispam_warn_text, 1024);
+        bot.force_sub_chat_id = strip_line_ctrl(&bot.force_sub_chat_id, 128);
+        bot.force_sub_prompt = strip_multiline_ctrl(&bot.force_sub_prompt, 2048);
+        bot.stars_fulfillment_text = strip_multiline_ctrl(&bot.stars_fulfillment_text, 4096);
+        bot.last_error = strip_line_ctrl(&bot.last_error, 500);
+        if !matches!(
+            bot.status.trim(),
+            "正常" | "Token异常" | "连接异常" | "待检测"
+        ) {
+            bot.status = "待检测".to_string();
+        }
+        {
+            let mut seen_kb = std::collections::HashSet::new();
+            let mut clean_kb = Vec::new();
+            for raw_cat in std::mem::take(&mut bot.kb_categories) {
+                let c: String = raw_cat
+                    .trim()
+                    .trim_start_matches('#')
+                    .trim()
+                    .chars()
+                    .take(32)
+                    .collect();
+                if !c.is_empty() && seen_kb.insert(c.to_ascii_lowercase()) {
+                    clean_kb.push(c);
+                    if clean_kb.len() >= 30 {
+                        break;
+                    }
+                }
+            }
+            bot.kb_categories = clean_kb;
+        }
         bot.tags = Self::normalize_restored_tags(bot.tags);
-        // 清理备份中携带的非法或 SSRF 风险 Webhook URL / 密钥
+        // 清理备份中携带的非法或 SSRF 风险 Webhook URL / 密钥（无有效 Webhook URL 时同步清空陈旧密钥）
         bot.webhook_url = bot.webhook_url.trim().to_string();
         if !bot.webhook_url.is_empty() {
             let lower = bot.webhook_url.to_ascii_lowercase();
@@ -2756,10 +3108,67 @@ impl Storage {
                 bot.webhook_secret.clear();
             }
         }
-        bot.webhook_secret = bot.webhook_secret.trim().chars().take(256).collect();
-        bot.commands.truncate(100);
+        if bot.webhook_url.is_empty() {
+            bot.webhook_secret.clear();
+        } else {
+            bot.webhook_secret = bot.webhook_secret.trim().chars().take(256).collect();
+        }
+        {
+            let mut seen_cmds = HashSet::new();
+            let mut clean_cmds = Vec::new();
+            for mut cmd in std::mem::take(&mut bot.commands) {
+                let norm = cmd
+                    .command
+                    .trim()
+                    .trim_start_matches('/')
+                    .to_ascii_lowercase();
+                if norm.is_empty()
+                    || norm.len() > 32
+                    || !norm
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                {
+                    continue;
+                }
+                if !seen_cmds.insert(norm.clone()) {
+                    continue;
+                }
+                cmd.command = norm;
+                cmd.description = strip_line_ctrl(&cmd.description, 256);
+                if cmd.description.is_empty() {
+                    continue;
+                }
+                clean_cmds.push(cmd);
+                if clean_cmds.len() >= 100 {
+                    break;
+                }
+            }
+            bot.commands = clean_cmds;
+        }
         bot.auto_replies.truncate(200);
         for r in &mut bot.auto_replies {
+            let norm_mt = r.match_type.trim().to_ascii_lowercase();
+            r.match_type = if matches!(
+                norm_mt.as_str(),
+                "command" | "callback" | "contains" | "exact" | "regex" | "fallback"
+            ) {
+                norm_mt
+            } else {
+                "contains".to_string()
+            };
+            r.pattern = strip_line_ctrl(&r.pattern, 256);
+            if r.match_type == "regex"
+                && crate::telegram::bot_ops::compile_bot_regex_cached(&r.pattern).is_err()
+            {
+                r.match_type = "contains".to_string();
+            }
+            let norm_pm = r.parse_mode.trim().to_ascii_lowercase();
+            r.parse_mode = if matches!(norm_pm.as_str(), "markdown" | "html") {
+                norm_pm
+            } else {
+                "plain".to_string()
+            };
+            r.reply_text = strip_multiline_ctrl(&r.reply_text, 4096);
             r.photo_url = r.photo_url.trim().to_string();
             if !r.photo_url.is_empty()
                 && (!r.photo_url.to_ascii_lowercase().starts_with("https://")
@@ -2767,20 +3176,25 @@ impl Storage {
             {
                 r.photo_url.clear();
             }
-            r.auto_tag = r
-                .auto_tag
-                .trim()
-                .trim_start_matches('#')
-                .trim()
-                .chars()
-                .take(24)
-                .collect();
+            r.auto_tag = strip_line_ctrl(r.auto_tag.trim().trim_start_matches('#'), 24);
             r.react_emoji = crate::telegram::bot_ops::normalize_bot_react_emoji(&r.react_emoji);
             r.reply_keyboard =
                 crate::telegram::bot_ops::sanitize_bot_reply_keyboard(&r.reply_keyboard);
             r.chat_scope = crate::telegram::bot_ops::normalize_bot_rule_chat_scope(&r.chat_scope);
             r.cooldown_secs = r.cooldown_secs.min(86_400);
             r.auto_delete_after_mins = r.auto_delete_after_mins.min(60);
+            let is_cb = r.match_type.trim().eq_ignore_ascii_case("callback");
+            r.edit_in_place = is_cb && r.edit_in_place;
+            r.callback_toast = if is_cb {
+                crate::telegram::bot_ops::clip_bot_callback_toast(&strip_line_ctrl(
+                    &r.callback_toast,
+                    200,
+                ))
+            } else {
+                String::new()
+            };
+            r.message_effect_id =
+                crate::telegram::bot_ops::normalize_bot_message_effect_id(&r.message_effect_id);
             let btns = std::mem::take(&mut r.inline_buttons);
             r.inline_buttons = Self::sanitize_restored_inline_buttons(btns);
         }
@@ -2807,6 +3221,17 @@ impl Storage {
         }
         bot.inline_articles.truncate(50);
         for a in &mut bot.inline_articles {
+            a.id = strip_line_ctrl(&a.id, 64);
+            a.title = strip_line_ctrl(&a.title, 128);
+            a.description = strip_line_ctrl(&a.description, 256);
+            a.keywords = strip_multiline_ctrl(&a.keywords, 256);
+            a.message_text = strip_multiline_ctrl(&a.message_text, 4096);
+            let norm_pm = a.parse_mode.trim().to_ascii_lowercase();
+            a.parse_mode = if matches!(norm_pm.as_str(), "markdown" | "html") {
+                norm_pm
+            } else {
+                "plain".to_string()
+            };
             a.thumb_url = a.thumb_url.trim().to_string();
             if !a.thumb_url.is_empty()
                 && (!a.thumb_url.to_ascii_lowercase().starts_with("https://")
@@ -2823,6 +3248,22 @@ impl Storage {
         bot.group_welcome_buttons = Self::sanitize_restored_inline_buttons(gw_btns);
         let st_btns = std::mem::take(&mut bot.stars_fulfillment_buttons);
         bot.stars_fulfillment_buttons = Self::sanitize_restored_inline_buttons(st_btns);
+        let ch_btns = std::mem::take(&mut bot.channel_auto_buttons);
+        bot.channel_auto_buttons = Self::sanitize_restored_inline_buttons(ch_btns);
+        bot.channel_auto_react_emoji =
+            crate::telegram::bot_ops::normalize_bot_react_emoji(&bot.channel_auto_react_emoji);
+        if let Ok((ds, de)) = crate::telegram::bot_ops::normalize_bot_duty_window(
+            &bot.duty_active_start,
+            &bot.duty_active_end,
+        ) {
+            bot.duty_active_start = ds;
+            bot.duty_active_end = de;
+        } else {
+            bot.duty_active_start.clear();
+            bot.duty_active_end.clear();
+        }
+        bot.off_hours_reply_text = strip_multiline_ctrl(&bot.off_hours_reply_text, 2048);
+        bot.off_hours_cooldown_mins = bot.off_hours_cooldown_mins.min(1440);
 
         bot.force_sub_invite_url = bot.force_sub_invite_url.trim().to_string();
         if !bot.force_sub_invite_url.is_empty()
@@ -2833,6 +3274,14 @@ impl Storage {
                 || crate::notify::validate_webhook_url(&bot.force_sub_invite_url).is_err())
         {
             bot.force_sub_invite_url.clear();
+        }
+        // 若被清理后缺少目标频道，或私有数字频道缺失可点击的 HTTPS 邀请链接，自动关闭强关门禁防锁死全部私聊用户
+        if bot.force_sub_enabled
+            && (bot.force_sub_chat_id.is_empty()
+                || (!bot.force_sub_chat_id.starts_with('@')
+                    && bot.force_sub_invite_url.is_empty()))
+        {
+            bot.force_sub_enabled = false;
         }
         bot.group_antispam_keywords = bot
             .group_antispam_keywords
@@ -2863,7 +3312,7 @@ impl Storage {
             crate::telegram::bot_ops::normalize_group_captcha_timeout_mins(
                 bot.group_captcha_timeout_mins,
             );
-        bot.group_captcha_prompt = bot.group_captcha_prompt.trim().chars().take(1024).collect();
+        bot.group_captcha_prompt = strip_multiline_ctrl(&bot.group_captcha_prompt, 1024);
         if let Ok((clean_mode, clean_cid)) =
             crate::telegram::bot_ops::normalize_admin_forward_config(
                 &bot.admin_forward_mode,
@@ -2878,12 +3327,8 @@ impl Storage {
         }
         bot.persistent_keyboard =
             crate::telegram::bot_ops::sanitize_bot_reply_keyboard(&bot.persistent_keyboard);
-        bot.persistent_keyboard_placeholder = bot
-            .persistent_keyboard_placeholder
-            .trim()
-            .chars()
-            .take(64)
-            .collect();
+        bot.persistent_keyboard_placeholder =
+            strip_line_ctrl(&bot.persistent_keyboard_placeholder, 64);
         // 恢复备份时默认暂停自动轮询，防止旧环境恢复后意外争抢正在运行的实例
         bot.polling_enabled = false;
         Some(bot)
@@ -2968,24 +3413,40 @@ impl Storage {
         };
         if removed {
             let _ = self.delete_bot_subscribers_for_bot(id);
+            let _ = crate::scheduler::prune_pending_bot_auto_deletes_for_bot(self, id);
         }
         Ok(removed)
     }
 
-    pub fn merge_managed_bots(
-        &self,
+    /// 内存级 Bot 身份去重合并（供 SQLite / MySQL 恢复与迁移共用）：
+    /// - 优先按 `id` 匹配，其次按 Telegram Bot 唯一身份（相同 `token` 或相同非零 `bot_user_id`）归并，杜绝双实例 `409 Conflict` 轮询冲突；
+    /// - 归并时保留既有规范 `id`、单调不回退 `total_sent`/`total_received`/`last_update_id`，并返回 `(合入条数, 旧ID→规范ID映射)` 供定时计划、频道搬运预设/任务、订阅者与待撤回队列重映射。
+    pub(crate) fn merge_managed_bots_into_list(
+        list: &mut Vec<crate::models::ManagedBotRecord>,
         incoming: Vec<crate::models::ManagedBotRecord>,
-    ) -> AppResult<usize> {
-        if incoming.is_empty() {
-            return Ok(0);
-        }
-        let _guard = Self::managed_bots_lock()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut list = self.list_managed_bots()?;
+    ) -> (usize, HashMap<String, String>) {
         let mut applied = 0usize;
-        for bot in incoming {
-            if let Some(pos) = list.iter().position(|x| x.id == bot.id) {
+        let mut id_remap: HashMap<String, String> = HashMap::new();
+        for mut bot in incoming {
+            bot.bot_user_id =
+                crate::telegram::bot_ops::resolve_bot_user_id(bot.bot_user_id, &bot.token);
+            let matched_pos = list.iter().position(|x| x.id == bot.id).or_else(|| {
+                list.iter().position(|x| {
+                    let ex_uid =
+                        crate::telegram::bot_ops::resolve_bot_user_id(x.bot_user_id, &x.token);
+                    x.token == bot.token || (bot.bot_user_id > 0 && ex_uid == bot.bot_user_id)
+                })
+            });
+            if let Some(pos) = matched_pos {
+                let canonical_id = list[pos].id.clone();
+                let incoming_id = bot.id.clone();
+                bot.id = canonical_id.clone();
+                bot.total_sent = bot.total_sent.max(list[pos].total_sent);
+                bot.total_received = bot.total_received.max(list[pos].total_received);
+                bot.last_update_id = bot.last_update_id.max(list[pos].last_update_id);
+                if incoming_id != canonical_id {
+                    id_remap.insert(incoming_id, canonical_id);
+                }
                 list[pos] = bot;
             } else if list.len() < 200 {
                 list.push(bot);
@@ -2994,9 +3455,136 @@ impl Storage {
             }
             applied += 1;
         }
-        let raw = serde_json::to_string(&list)
-            .map_err(|e| AppError::internal(format!("序列化 Bot 列表失败: {e}")))?;
-        self.set_meta_value("managed_bots_json", &raw)?;
+        (applied, id_remap)
+    }
+
+    /// 备份恢复或 SQLite → MySQL 迁移发生 `旧 Bot ID → 规范 Bot ID` 去重重映射时，
+    /// 同步改写定时计划（`bot_broadcast` / `bot_sync` 的 `bot_ids` / `bot_id` 及可选 `publish_bot_id`）并按规范 ID 去重，
+    /// 防止产生悬空引用或重复推送同一 Bot。
+    pub(crate) fn remap_scheduled_job_bot_ids(
+        job: &mut ScheduledJob,
+        bot_id_remap: &HashMap<String, String>,
+    ) {
+        if bot_id_remap.is_empty() {
+            return;
+        }
+        let Some(obj) = job.payload.as_object_mut() else {
+            return;
+        };
+        if matches!(job.job_type.as_str(), "bot_broadcast" | "bot_sync") {
+            if let Some(arr) = obj.get_mut("bot_ids").and_then(|v| v.as_array_mut()) {
+                let mut seen = HashSet::new();
+                let mut next: Vec<serde_json::Value> = Vec::with_capacity(arr.len());
+                for item in arr.iter() {
+                    if let Some(s) = item.as_str() {
+                        let trimmed = s.trim();
+                        let mapped = bot_id_remap
+                            .get(trimmed)
+                            .map(String::as_str)
+                            .unwrap_or(trimmed);
+                        if !mapped.is_empty() && seen.insert(mapped.to_string()) {
+                            next.push(serde_json::Value::String(mapped.to_string()));
+                        }
+                    }
+                }
+                *arr = next;
+            }
+            if let Some(single) = obj
+                .get("bot_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(canonical) = bot_id_remap.get(single) {
+                    obj.insert(
+                        "bot_id".to_string(),
+                        serde_json::Value::String(canonical.clone()),
+                    );
+                }
+            }
+        }
+        if let Some(pub_id) = obj
+            .get("publish_bot_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(canonical) = bot_id_remap.get(pub_id) {
+                obj.insert(
+                    "publish_bot_id".to_string(),
+                    serde_json::Value::String(canonical.clone()),
+                );
+            }
+        }
+    }
+
+    /// 备份恢复或迁移发生 Bot ID 去重重映射时，同步改写频道搬运预设的协同发布 Bot ID。
+    pub(crate) fn remap_relay_preset_bot_id(
+        preset: &mut crate::models::RelayPreset,
+        bot_id_remap: &HashMap<String, String>,
+    ) {
+        if bot_id_remap.is_empty() {
+            return;
+        }
+        let cur = preset.publish_bot_id.trim();
+        if !cur.is_empty() {
+            if let Some(canonical) = bot_id_remap.get(cur) {
+                preset.publish_bot_id = canonical.clone();
+            }
+        }
+    }
+
+    /// SQLite → MySQL 迁移发生 Bot ID 去重重映射时，同步改写历史搬运任务配置中的 `publish_bot_id`。
+    pub(crate) fn remap_task_config_bot_id(
+        task: &mut TaskRecord,
+        bot_id_remap: &HashMap<String, String>,
+    ) {
+        if bot_id_remap.is_empty() {
+            return;
+        }
+        if let Some(obj) = task.config.as_object_mut() {
+            if let Some(pub_id) = obj
+                .get("publish_bot_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if let Some(canonical) = bot_id_remap.get(pub_id) {
+                    obj.insert(
+                        "publish_bot_id".to_string(),
+                        serde_json::Value::String(canonical.clone()),
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn merge_managed_bots_with_remap(
+        &self,
+        incoming: Vec<crate::models::ManagedBotRecord>,
+    ) -> AppResult<(usize, HashMap<String, String>)> {
+        if incoming.is_empty() {
+            return Ok((0, HashMap::new()));
+        }
+        let _guard = Self::managed_bots_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut list = self.list_managed_bots()?;
+        let (applied, id_remap) = Self::merge_managed_bots_into_list(&mut list, incoming);
+        if applied > 0 {
+            let raw = serde_json::to_string(&list)
+                .map_err(|e| AppError::internal(format!("序列化 Bot 列表失败: {e}")))?;
+            self.set_meta_value("managed_bots_json", &raw)?;
+        }
+        Ok((applied, id_remap))
+    }
+
+    #[allow(dead_code)]
+    pub fn merge_managed_bots(
+        &self,
+        incoming: Vec<crate::models::ManagedBotRecord>,
+    ) -> AppResult<usize> {
+        let (applied, _) = self.merge_managed_bots_with_remap(incoming)?;
         Ok(applied)
     }
 
@@ -3020,7 +3608,7 @@ impl Storage {
         Ok(list)
     }
 
-    fn normalize_bot_subscriber_tags(tags: Vec<String>) -> Vec<String> {
+    pub(crate) fn normalize_bot_subscriber_tags(tags: Vec<String>) -> Vec<String> {
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
         for raw in tags {
@@ -3029,8 +3617,11 @@ impl Storage {
                 .trim_start_matches('#')
                 .trim()
                 .chars()
+                .filter(|c| !c.is_control())
                 .take(24)
-                .collect();
+                .collect::<String>()
+                .trim()
+                .to_string();
             if !clean.is_empty() && seen.insert(clean.to_ascii_lowercase()) {
                 out.push(clean);
                 if out.len() >= 10 {
@@ -3081,6 +3672,43 @@ impl Storage {
         }
     }
 
+    /// 规范化单条导入/恢复的 Bot 订阅者字段长度与会话类型，防止篡改备份包或异常 CSV 注入超长垃圾字段。
+    fn sanitize_bot_subscriber_record(
+        mut sub: crate::models::BotSubscriberRecord,
+    ) -> Option<crate::models::BotSubscriberRecord> {
+        sub.bot_id = sub.bot_id.trim().chars().take(128).collect();
+        if sub.bot_id.is_empty() || sub.chat_id == 0 || sub.chat_id == i64::MIN {
+            return None;
+        }
+        let ct_norm = sub.chat_type.trim().to_ascii_lowercase();
+        sub.chat_type = match ct_norm.as_str() {
+            "private" | "group" | "supergroup" | "channel" => ct_norm,
+            _ => {
+                if sub.chat_id < 0 {
+                    "group".to_string()
+                } else {
+                    "private".to_string()
+                }
+            }
+        };
+        sub.title = sub.title.trim().chars().take(128).collect();
+        sub.username = sub
+            .username
+            .trim()
+            .trim_start_matches('@')
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .take(64)
+            .collect();
+        sub.last_text = sub.last_text.trim().chars().take(400).collect();
+        sub.start_param = Self::sanitize_bot_start_param(&sub.start_param);
+        sub.tags = Self::normalize_bot_subscriber_tags(sub.tags);
+        sub.note = sub.note.trim().chars().take(300).collect();
+        sub.first_seen_at = sub.first_seen_at.trim().chars().take(32).collect();
+        sub.last_seen_at = sub.last_seen_at.trim().chars().take(32).collect();
+        Some(sub)
+    }
+
     /// 内存级 O(N) 智能合并 Bot 订阅者集合（供 SQLite / MySQL 迁移、备份恢复与批量 CSV 导入共享）：
     /// 严格保留首触归因 `start_param`、`first_seen_at`、人工备注（300 字上限）与历史标签并集，并按单 Bot 5,000 上限执行失效优先淘汰。
     pub(crate) fn merge_bot_subscribers_into_list(
@@ -3097,10 +3725,10 @@ impl Storage {
             .collect();
         let mut touched_bots: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut applied = 0usize;
-        for sub in incoming {
-            if sub.bot_id.trim().is_empty() || sub.chat_id == 0 {
+        for raw_sub in incoming {
+            let Some(sub) = Self::sanitize_bot_subscriber_record(raw_sub) else {
                 continue;
-            }
+            };
             let bid = sub.bot_id.clone();
             let key = (bid.clone(), sub.chat_id);
             if let Some(&pos) = index_map.get(&key) {
@@ -3108,8 +3736,6 @@ impl Storage {
                 // 首触归因（First-Touch Attribution）：已有渠道来源非空时严格保留，不被迁移/后续导入覆盖
                 if !list[pos].start_param.trim().is_empty() {
                     merged.start_param = list[pos].start_param.clone();
-                } else {
-                    merged.start_param = Self::sanitize_bot_start_param(&merged.start_param);
                 }
                 if !list[pos].first_seen_at.trim().is_empty() {
                     if merged.first_seen_at.trim().is_empty()
@@ -3136,17 +3762,11 @@ impl Storage {
                 // 已有非空人工客户备注优先保留，避免导入覆盖
                 if !list[pos].note.trim().is_empty() {
                     merged.note = list[pos].note.clone();
-                } else {
-                    merged.note = merged.note.trim().chars().take(300).collect();
                 }
                 list[pos] = merged;
             } else {
-                let mut clean_new = sub;
-                clean_new.start_param = Self::sanitize_bot_start_param(&clean_new.start_param);
-                clean_new.tags = Self::normalize_bot_subscriber_tags(clean_new.tags);
-                clean_new.note = clean_new.note.trim().chars().take(300).collect();
                 let new_pos = list.len();
-                list.push(clean_new);
+                list.push(sub);
                 index_map.insert(key, new_pos);
             }
             touched_bots.insert(bid);
@@ -3162,11 +3782,10 @@ impl Storage {
         let _guard = Self::bot_subscribers_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let Some(clean_sub) = Self::sanitize_bot_subscriber_record(sub) else {
+            return Ok(());
+        };
         let mut list = self.list_all_bot_subscribers()?;
-        let mut clean_sub = sub;
-        clean_sub.start_param = Self::sanitize_bot_start_param(&clean_sub.start_param);
-        clean_sub.tags = Self::normalize_bot_subscriber_tags(clean_sub.tags);
-        clean_sub.note = clean_sub.note.trim().chars().take(300).collect();
         if let Some(existing) = list
             .iter_mut()
             .find(|s| s.bot_id == clean_sub.bot_id && s.chat_id == clean_sub.chat_id)
@@ -3376,7 +3995,14 @@ impl Storage {
                 sub.tags = Self::normalize_bot_subscriber_tags(t);
             }
             if let Some(n) = note {
-                sub.note = n.trim().chars().take(200).collect();
+                sub.note = n
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control() || *c == '\n')
+                    .take(300)
+                    .collect::<String>()
+                    .trim()
+                    .to_string();
             }
             out = Some(sub.clone());
         }
@@ -3731,6 +4357,68 @@ impl Storage {
             DbBackend::Sqlite(s) => s.set_auto_reply_cooldown(account_id, user_id, rule_id, ts),
             DbBackend::Mysql(m) => m.set_auto_reply_cooldown(account_id, user_id, rule_id, ts),
         }
+    }
+
+    /// 校验单条持久化自动回复冷却记录是否有效：
+    /// 允许正数私聊 `user_id` 与负数群聊 `group_id`（群聊自动答疑使用负向 `group_id` 与私聊隔离），仅拒绝 `0`、空键或非法时间戳。
+    pub(crate) fn is_valid_auto_reply_cooldown_entry(
+        account_id: &str,
+        peer_id: i64,
+        rule_id: &str,
+        ts: i64,
+    ) -> bool {
+        !account_id.trim().is_empty()
+            && !rule_id.trim().is_empty()
+            && peer_id != 0
+            && peer_id != i64::MIN
+            && ts > 0
+    }
+
+    /// 统计活跃账号（排除登录失效/疑似冻结）中单代理出口绑定 >= 4 个账号的过载节点数：
+    /// 统一使用 `format_proxy_endpoint_key(proxy_type, addr, port, username)` 与全局代理口径，
+    /// 兼容动态住宅代理网关（同 host:port 但按不同 sticky session 用户名区分出口），与首页报表保持 100% 一致。
+    pub(crate) fn count_overloaded_proxy_endpoints(
+        accounts: &[AccountRecord],
+        settings: &AppSettings,
+    ) -> usize {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for acc in accounts {
+            if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+                continue;
+            }
+            let ep_opt = match acc.connection.mode {
+                ConnectionMode::Proxy
+                    if !acc.connection.addr.trim().is_empty() && acc.connection.port > 0 =>
+                {
+                    Some(crate::models::format_proxy_endpoint_key(
+                        acc.connection.proxy_type,
+                        &acc.connection.addr,
+                        acc.connection.port,
+                        &acc.connection.username,
+                    ))
+                }
+                ConnectionMode::Global
+                    if settings.proxy_mode == "proxy"
+                        && !settings.proxy_host.trim().is_empty()
+                        && settings.proxy_port > 0 =>
+                {
+                    Some(format!(
+                        "{} (全局)",
+                        crate::models::format_proxy_endpoint_key(
+                            settings.proxy_type,
+                            &settings.proxy_host,
+                            settings.proxy_port,
+                            &settings.proxy_user,
+                        )
+                    ))
+                }
+                _ => None,
+            };
+            if let Some(ep) = ep_opt {
+                *counts.entry(ep).or_insert(0) += 1;
+            }
+        }
+        counts.values().filter(|&&c| c >= 4).count()
     }
 
     pub fn prune_old_auto_reply_cooldowns(&self, cutoff_ts: i64) -> AppResult<usize> {
@@ -4299,6 +4987,8 @@ impl Storage {
                     | "疑似冻结"
                     | "双向受限"
                     | "永久受限"
+                    | "受限"
+                    | "限时受限"
                     | "检测失败"
                     | "连接失败"
                     | "连接超时"
@@ -4435,6 +5125,8 @@ impl Storage {
                     | "疑似冻结"
                     | "双向受限"
                     | "永久受限"
+                    | "受限"
+                    | "限时受限"
                     | "检测失败"
                     | "连接失败"
                     | "连接超时"
@@ -4640,8 +5332,8 @@ impl Storage {
         let mut by_tag: HashMap<String, (usize, usize, usize)> = HashMap::new();
         for acc in accounts {
             let is_valid = acc.status == "可用";
-            let is_restricted =
-                acc.restriction_status == "双向受限" || acc.restriction_status == "永久受限";
+            let is_restricted = !matches!(acc.status.as_str(), "登录失效" | "疑似冻结")
+                && crate::models::is_restricted_account_status(&acc.restriction_status);
             if acc.tags.is_empty() {
                 let slot = by_tag.entry("未分组".to_string()).or_insert((0, 0, 0));
                 slot.0 += 1;
@@ -5037,6 +5729,8 @@ pub fn classify_failure_reason(state: &str, note: &str) -> &'static str {
     if combined.contains("peer_flood")
         || combined.contains("双向")
         || combined.contains("永久受限")
+        || combined.contains("限时受限")
+        || state.trim() == "受限"
         || combined.contains("spam")
         || combined.contains("反垃圾限制")
     {

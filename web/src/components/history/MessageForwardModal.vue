@@ -5,7 +5,7 @@
  * 允许客服将当前对话中的任意一条消息（文本/图片/视频/文件）直接转发至
  * 同一账号下的另一对话（如内部核对群、主管私聊或收藏夹），支持无痕去来源与静默发送。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { Bookmark, Forward, RefreshCw, Search, Shield, X } from 'lucide-vue-next'
 import { api, type ChatMessageItem, type DialogSummary } from '../../api/client'
 import { toast } from '../../stores/app'
@@ -37,6 +37,12 @@ const loadingDialogs = ref(false)
 const forwardingId = ref<number | null>(null)
 const localDialogs = ref<DialogSummary[]>([])
 let loadDialogSeq = 0
+let isUnmounted = false
+
+onBeforeUnmount(() => {
+  isUnmounted = true
+  loadDialogSeq += 1
+})
 
 useEscapeKey(
   () => props.open && hasForwardTarget.value && forwardingId.value === null,
@@ -59,10 +65,12 @@ async function ensureDialogsLoaded() {
   loadingDialogs.value = true
   try {
     const res = await api.listAccountDialogs(reqAccId, { limit: 150 })
-    if (!props.open || seq !== loadDialogSeq || props.accountId !== reqAccId) return
+    if (isUnmounted || !props.open || seq !== loadDialogSeq || props.accountId !== reqAccId) return
     localDialogs.value = res.dialogs || []
   } catch (e: any) {
-    if (props.open && seq === loadDialogSeq) toast(e.message || '加载目标对话列表失败', 'error')
+    if (!isUnmounted && props.open && seq === loadDialogSeq) {
+      toast(e?.message || '加载目标对话列表失败', 'error')
+    }
   } finally {
     if (seq === loadDialogSeq) loadingDialogs.value = false
   }
@@ -87,7 +95,7 @@ watch(
 const candidateDialogs = computed(() => {
   const q = search.value.trim().toLowerCase()
   return localDialogs.value
-    .filter((d) => d.can_send)
+    .filter((d) => d.can_send && d.dialog_id !== 777000)
     .filter((d) => {
       if (!q) return true
       return (
@@ -125,6 +133,7 @@ async function forwardTo(target: DialogSummary) {
       silent: silent.value,
       to_title: target.title,
     })
+    if (isUnmounted) return
     toast(
       isBatchMode.value
         ? `已将 ${effectiveBatchIds.value.length} 条消息批量转发至「${target.title}」`
@@ -134,9 +143,9 @@ async function forwardTo(target: DialogSummary) {
     emit('forwarded')
     emit('close')
   } catch (e: any) {
-    toast(e.message || '转发消息失败', 'error')
+    if (!isUnmounted) toast(e?.message || '转发消息失败', 'error')
   } finally {
-    forwardingId.value = null
+    if (!isUnmounted) forwardingId.value = null
   }
 }
 </script>

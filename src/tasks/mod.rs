@@ -97,6 +97,8 @@ pub(crate) fn is_resume_skipped_item_state(state: &str) -> bool {
             | "正常"
             | "双向受限"
             | "永久受限"
+            | "受限"
+            | "限时受限"
             | "登录失效"
             | "疑似冻结"
     )
@@ -147,12 +149,16 @@ pub struct TaskManager {
     next_run_id: AtomicU64,
     /// 优雅停机门闩：进入停机阶段后禁止接受新任务/恢复/重试，杜绝停机间隙漏网启动未取消任务
     shutting_down: AtomicBool,
+    /// 全局优雅停机取消令牌：供定时任务等异步后台循环实时响应停机并中止等待睡眠
+    shutdown_token: CancellationToken,
     /// 当全部运行中任务退出时唤醒优雅停机等待者
     idle_notify: Notify,
     /// 批量安全加固 2FA 密码短期内存暂存池（绝不落盘，任务结束或超时自动易失擦除）
     twofa_secrets: Mutex<HashMap<String, EphemeralTwoFaSecret>>,
     /// 启动期错峰自动续跑中尚未拉起的常驻任务 ID（防止容器启动数秒内连续重启丢失续跑名单）
     pending_boot_resume: Mutex<Vec<String>>,
+    /// 当前面板主管理员用户名（供后台常驻执行器识别主管理员并拒绝不存在的幽灵坐席派单）
+    admin_username: std::sync::RwLock<String>,
 }
 
 /// RAII 守卫：确保后台任务无论正常结束、取消还是异常退出，在完全退栈释放所有连接租约后精确释放自身 `run_id` 对应的运行槽。
@@ -184,20 +190,46 @@ impl TaskManager {
             running: Mutex::new(HashMap::new()),
             next_run_id: AtomicU64::new(1),
             shutting_down: AtomicBool::new(false),
+            shutdown_token: CancellationToken::new(),
             idle_notify: Notify::new(),
             twofa_secrets: Mutex::new(HashMap::new()),
             pending_boot_resume: Mutex::new(Vec::new()),
+            admin_username: std::sync::RwLock::new("admin".to_string()),
         })
+    }
+
+    /// 同步配置中的主管理员用户名，供自动回复派单等后台任务识别主管理员并拦截幽灵坐席。
+    pub fn set_admin_username(&self, name: &str) {
+        let clean = name.trim();
+        if !clean.is_empty() {
+            if let Ok(mut guard) = self.admin_username.write() {
+                *guard = clean.to_string();
+            }
+        }
+    }
+
+    /// 返回当前生效的主管理员用户名。
+    pub fn admin_username(&self) -> String {
+        self.admin_username
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
     }
 
     /// 标记任务调度中心进入优雅停机状态，拒绝后续任何新启动、恢复或重试请求。
     pub fn begin_shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
+        self.shutdown_token.cancel();
     }
 
     /// 返回当前任务调度中心是否已进入优雅停机阶段。
     pub fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(Ordering::Acquire)
+    }
+
+    /// 返回与 `begin_shutdown` 联动的全局取消令牌（供后台定时任务可取消退避睡眠使用）。
+    pub fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown_token.clone()
     }
 
     /// 将批量安全加固使用的 2FA 密码暂存于进程内存并返回短期随机令牌（绝不写入数据库，上限 64 条，到期或移除时自动清零）。
@@ -226,13 +258,17 @@ impl TaskManager {
         token
     }
 
-    /// 读取批量 2FA 短期内存密码（不删除，供同批多号复用；超过 1 小时视作过期返回 `None`）。
+    /// 读取批量 2FA 短期内存密码（不删除，供同批多号复用；超过 1 小时立即移除并易失清零后返回 `None`）。
     pub fn get_ephemeral_twofa_secret(&self, token: &str) -> Option<(String, String)> {
-        let map = self.twofa_secrets.lock().unwrap_or_else(|e| e.into_inner());
-        let sec = map.get(token)?;
-        if sec.created_at.elapsed() >= Duration::from_secs(3600) {
+        let mut map = self.twofa_secrets.lock().unwrap_or_else(|e| e.into_inner());
+        let expired = map
+            .get(token)
+            .is_some_and(|sec| sec.created_at.elapsed() >= Duration::from_secs(3600));
+        if expired {
+            map.remove(token);
             return None;
         }
+        let sec = map.get(token)?;
         Some((
             String::from_utf8_lossy(&sec.current_pw).into_owned(),
             String::from_utf8_lossy(&sec.new_pw).into_owned(),
@@ -500,6 +536,7 @@ impl TaskManager {
                 if acc.restriction_status != "双向受限" && acc.restriction_status != "永久受限" {
                     acc.restriction_status = "双向受限".into();
                 }
+                acc.restriction_until.clear();
                 acc.restriction_checked_at = now.clone();
                 acc.restriction_note = format!("运行时触发反垃圾限制：{brief}");
                 changed = true;
@@ -723,6 +760,38 @@ impl TaskManager {
         Ok(task)
     }
 
+    /// 计算克隆任务启动时的初始 `total`：
+    /// - 常驻流式监听 / 动态扫描类任务（AutoReply / DirectWatch / DirectKeyword / DirectBatch / ChannelRelay）
+    ///   在运行中会不断累积或按实时成员数覆盖 `total`，克隆时必须重置为 `0`，避免新任务从 `0 / 历史累计值` 起步；
+    /// - 无限循环群发（`rounds == 0`）在运行中 `total` 会随轮次递增，克隆时重置为单轮目标数 `targets.len()`；
+    /// - 固定批次任务保留原 `orig_total`。
+    pub(crate) fn cloned_task_initial_total(
+        kind: TaskKind,
+        orig_total: usize,
+        config: &serde_json::Value,
+    ) -> usize {
+        match kind {
+            TaskKind::AutoReply
+            | TaskKind::DirectWatch
+            | TaskKind::DirectKeyword
+            | TaskKind::DirectBatch
+            | TaskKind::ChannelRelay => 0,
+            TaskKind::Broadcast => {
+                let rounds = config.get("rounds").and_then(|v| v.as_u64()).unwrap_or(1);
+                if rounds == 0 {
+                    config
+                        .get("targets")
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.len())
+                        .unwrap_or(orig_total)
+                } else {
+                    orig_total
+                }
+            }
+            _ => orig_total,
+        }
+    }
+
     /// 克隆已有任务配置为新任务并立即启动（自动剥离 `_scheduled_job_id`，避免手动克隆阻塞原定时计划触发）。
     pub fn clone_task(self: &Arc<Self>, task_id: &str) -> AppResult<TaskRecord> {
         let mut orig = self
@@ -746,7 +815,8 @@ impl TaskManager {
             "{base_name} (复刻 {})",
             chrono::Local::now().format("%H:%M")
         );
-        self.start_task(new_name, orig.kind, orig.config, orig.total)
+        let init_total = Self::cloned_task_initial_total(orig.kind, orig.total, &orig.config);
+        self.start_task(new_name, orig.kind, orig.config, init_total)
     }
 
     /// Re-run ONLY definitively failed items of a stopped/finished task (never re-runs succeeded, skipped, or uncertain items).
@@ -888,7 +958,14 @@ impl TaskManager {
     }
 
     pub fn rename_task(&self, task_id: &str, name: &str) -> AppResult<TaskRecord> {
-        let trimmed = name.trim();
+        let cleaned: String = name
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .trim()
+            .to_string();
+        let trimmed = cleaned.as_str();
         if trimmed.is_empty() {
             return Err(AppError::bad_request("请输入任务名称"));
         }
@@ -1001,7 +1078,7 @@ impl TaskManager {
                         skipped += 1;
                     }
                     "失败" | "结果未知" | "未完成" | "未通过" | "登录失效" | "疑似冻结"
-                    | "双向受限" | "永久受限" | "检测失败" | "连接失败" | "连接超时" => {
+                    | "双向受限" | "永久受限" | "受限" | "限时受限" | "检测失败" | "连接失败" | "连接超时" => {
                         processed += 1;
                         failed += 1;
                     }

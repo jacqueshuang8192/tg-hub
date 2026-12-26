@@ -91,7 +91,14 @@ pub async fn dashboard_handler(
             storage.list_tasks(None)?
         }
         .into_iter()
-        .filter(|t| task_allowed_for_principal(t, &principal_for_dash, &allowed_account_ids))
+        .filter(|t| {
+            task_allowed_for_principal_with_storage(
+                &storage,
+                t,
+                &principal_for_dash,
+                &allowed_account_ids,
+            )
+        })
         .collect();
         let scoped_running_count = if principal_for_dash.role != "admin" {
             tasks
@@ -153,7 +160,8 @@ pub async fn dashboard_handler(
                 .into_iter()
                 .filter(|j| {
                     j.enabled
-                        && templates_schedules::schedule_allowed_for_principal(
+                        && templates_schedules::schedule_allowed_for_principal_with_storage(
+                            &storage,
                             &j.job_type,
                             &j.payload,
                             &principal_for_dash,
@@ -162,13 +170,22 @@ pub async fn dashboard_handler(
                 })
                 .count()
         };
-        let auto_reply_rules = storage.list_auto_reply_rules()?;
+        let auto_reply_rules: Vec<crate::models::AutoReplyRule> = storage
+            .list_auto_reply_rules()?
+            .into_iter()
+            .filter(|r| {
+                crate::api::direct::auto_reply_rule_visible_to_principal(r, &principal_for_dash)
+            })
+            .collect();
         let active_auto_reply_rules = auto_reply_rules.iter().filter(|r| r.enabled).count();
 
         let valid_accounts = accounts.iter().filter(|a| a.status == "可用").count();
         let restricted_accounts = accounts
             .iter()
-            .filter(|a| a.restriction_status == "双向受限" || a.restriction_status == "永久受限")
+            .filter(|a| {
+                !matches!(a.status.as_str(), "登录失效" | "疑似冻结")
+                    && crate::models::is_restricted_account_status(&a.restriction_status)
+            })
             .count();
         let invalid_accounts = accounts
             .iter()
@@ -266,26 +283,91 @@ pub async fn dashboard_handler(
                 scoped_bots.iter().map(|b| b.id.as_str()).collect();
             let runner = crate::telegram::bot_ops::BotRunnerManager::global();
             let online = scoped_bots.iter().filter(|b| b.status == "正常").count();
+            let error_bots = scoped_bots
+                .iter()
+                .filter(|b| b.status != "正常" || !b.last_error.trim().is_empty())
+                .count();
             let polling = scoped_bots
                 .iter()
                 .filter(|b| runner.is_running(&b.id))
                 .count();
             let webhook_hosted = scoped_bots
                 .iter()
-                .filter(|b| !runner.is_running(&b.id) && !b.webhook_url.trim().is_empty())
+                .filter(|b| {
+                    b.status != "Token异常"
+                        && !runner.is_running(&b.id)
+                        && !b.webhook_url.trim().is_empty()
+                })
                 .count();
-            let subscribers = storage
-                .list_all_bot_subscribers()
-                .unwrap_or_default()
+            let total_received: u64 = scoped_bots.iter().map(|b| b.total_received).sum();
+            let total_sent: u64 = scoped_bots.iter().map(|b| b.total_sent).sum();
+            let mut per_bot_sub_counts: std::collections::HashMap<String, (usize, usize)> =
+                std::collections::HashMap::new();
+            let mut subscribers = 0usize;
+            let mut active_subscribers = 0usize;
+            let mut blocked_subscribers = 0usize;
+            for s in storage.list_all_bot_subscribers().unwrap_or_default() {
+                if !scoped_bot_ids.contains(s.bot_id.as_str()) {
+                    continue;
+                }
+                subscribers += 1;
+                let entry = per_bot_sub_counts.entry(s.bot_id).or_insert((0, 0));
+                if s.blocked {
+                    blocked_subscribers += 1;
+                    entry.1 += 1;
+                } else {
+                    active_subscribers += 1;
+                    entry.0 += 1;
+                }
+            }
+            let mut ranked_bots: Vec<_> = scoped_bots
+                .iter()
+                .map(|b| {
+                    let (act, blk) = per_bot_sub_counts.get(&b.id).copied().unwrap_or((0, 0));
+                    let mode = if runner.is_running(&b.id) {
+                        "polling"
+                    } else if !b.webhook_url.trim().is_empty() {
+                        "webhook"
+                    } else {
+                        "idle"
+                    };
+                    (b, act, blk, mode)
+                })
+                .collect();
+            ranked_bots.sort_by(|a, b| {
+                b.1.cmp(&a.1)
+                    .then_with(|| (b.0.total_received + b.0.total_sent).cmp(&(a.0.total_received + a.0.total_sent)))
+                    .then_with(|| a.0.username.cmp(&b.0.username))
+            });
+            let top_bots: Vec<serde_json::Value> = ranked_bots
                 .into_iter()
-                .filter(|s| scoped_bot_ids.contains(s.bot_id.as_str()))
-                .count();
+                .take(5)
+                .map(|(b, act, blk, mode)| {
+                    json!({
+                        "id": b.id,
+                        "label": b.display_label(),
+                        "username": b.username,
+                        "status": b.status,
+                        "mode": mode,
+                        "active_subscribers": act,
+                        "blocked_subscribers": blk,
+                        "received_count": b.total_received,
+                        "sent_count": b.total_sent,
+                    })
+                })
+                .collect();
             Some(json!({
                 "total": scoped_bots.len(),
                 "online": online,
+                "error_bots": error_bots,
                 "polling": polling,
                 "webhook_hosted": webhook_hosted,
                 "subscribers": subscribers,
+                "active_subscribers": active_subscribers,
+                "blocked_subscribers": blocked_subscribers,
+                "total_received": total_received,
+                "total_sent": total_sent,
+                "top_bots": top_bots,
             }))
         };
         let warmup_summary = if is_support {
@@ -417,7 +499,9 @@ pub async fn list_tasks(
     };
     let filtered = tasks
         .into_iter()
-        .filter(|t| task_allowed_for_principal(t, &principal, &allowed_ids))
+        .filter(|t| {
+            task_allowed_for_principal_with_storage(&state.storage, t, &principal, &allowed_ids)
+        })
         .collect();
     Ok(Json(filtered))
 }
@@ -577,6 +661,74 @@ pub(crate) fn task_allowed_for_principal(
     refs.iter().all(|id| allowed_account_ids.contains(id))
 }
 
+/// 仅校验依赖持久化存储上下文的任务多租户隔离约束（供 `task_allowed_for_principal_with_storage` 与 SSE 实时推送流共用单一权威来源）：
+/// - `Warmup` 启用自动毕业移除标签（`graduate_after_runs > 0` 且 `graduate_remove_tag` 非空）时，阻止访问触碰外组受保护标签的任务；
+/// - `ChannelRelay` 协同发布绑定 `publish_bot_id` 时，校验目标 Bot 归属分组权限，防止跨租户泄露外组 Bot 搬运任务。
+pub(crate) fn task_storage_constraints_allowed(
+    storage: &crate::storage::Storage,
+    task: &TaskRecord,
+    principal: &AuthPrincipal,
+) -> bool {
+    if !principal.is_account_scoped() {
+        return true;
+    }
+    if task.kind == TaskKind::Warmup
+        && task
+            .config
+            .get("graduate_after_runs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            > 0
+    {
+        if let Some(rm_tag) = task
+            .config
+            .get("graduate_remove_tag")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().trim_start_matches('#').trim())
+            .filter(|s| !s.is_empty())
+        {
+            if crate::api::accounts::ensure_no_cross_tenant_tag_tampering(
+                storage,
+                principal,
+                &[rm_tag.to_string()],
+                &[],
+            )
+            .is_err()
+            {
+                return false;
+            }
+        }
+    }
+    if task.kind == TaskKind::ChannelRelay {
+        if let Some(bot_id) = task
+            .config
+            .get("publish_bot_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match storage.get_managed_bot(bot_id) {
+                Ok(Some(bot)) => return crate::api::bots::principal_allows_bot(principal, &bot),
+                Ok(None) => return true,
+                Err(_) => return false,
+            }
+        }
+    }
+    true
+}
+
+/// 带持久化存储上下文的任务多租户隔离校验：在 [`task_allowed_for_principal`] 基础上额外复核
+/// `Warmup` 毕业删标与 `ChannelRelay` 协同发布绑定 `publish_bot_id` 的跨租户权限。
+pub(crate) fn task_allowed_for_principal_with_storage(
+    storage: &crate::storage::Storage,
+    task: &TaskRecord,
+    principal: &AuthPrincipal,
+    allowed_account_ids: &std::collections::HashSet<String>,
+) -> bool {
+    task_allowed_for_principal(task, principal, allowed_account_ids)
+        && task_storage_constraints_allowed(storage, task, principal)
+}
+
 fn allowed_account_id_set(
     state: &AppState,
     principal: &AuthPrincipal,
@@ -618,7 +770,7 @@ fn ensure_task_record_allowed(
     ensure_task_mutation_allowed(&principal.role, task.kind)?;
     if principal.is_account_scoped() {
         let allowed_ids = allowed_account_id_set(state, principal)?;
-        if !task_allowed_for_principal(task, principal, &allowed_ids) {
+        if !task_allowed_for_principal_with_storage(&state.storage, task, principal, &allowed_ids) {
             return Err(AppError::forbidden(format!(
                 "当前子账号仅授权访问标签 [{}] 下的任务，无权查看或操作此任务",
                 principal.allowed_tags.join(" / ")
@@ -772,8 +924,12 @@ pub async fn stop_all_tasks(
         let mut stopped = 0usize;
         for tid in running {
             if let Ok(Some(task)) = state.storage.get_task(&tid) {
-                if task_allowed_for_principal(&task, &principal, &allowed_ids)
-                    && state.tasks.stop_task(&tid).unwrap_or(false)
+                if task_allowed_for_principal_with_storage(
+                    &state.storage,
+                    &task,
+                    &principal,
+                    &allowed_ids,
+                ) && state.tasks.stop_task(&tid).unwrap_or(false)
                 {
                     stopped += 1;
                 }
@@ -820,7 +976,12 @@ pub async fn purge_finished_tasks(
                 if state_b.tasks.is_running(&t.id) {
                     continue;
                 }
-                if !task_allowed_for_principal(&t, &principal_b, &allowed_ids) {
+                if !task_allowed_for_principal_with_storage(
+                    &state_b.storage,
+                    &t,
+                    &principal_b,
+                    &allowed_ids,
+                ) {
                     continue;
                 }
                 match state_b.tasks.delete_task(&t.id) {
@@ -908,7 +1069,12 @@ pub async fn batch_tasks(
                     Some(task) => {
                         ensure_task_mutation_allowed(&principal_b.role, task.kind)?;
                         if let Some(ref allow) = allowed_ids {
-                            if !task_allowed_for_principal(&task, &principal_b, allow) {
+                            if !task_allowed_for_principal_with_storage(
+                                &state_b.storage,
+                                &task,
+                                &principal_b,
+                                allow,
+                            ) {
                                 return Err(AppError::forbidden(format!(
                                     "当前子账号仅授权访问标签 [{}] 下的任务，无权批量操作「{}」",
                                     principal_b.allowed_tags.join(" / "),
@@ -1271,9 +1437,13 @@ pub fn evaluate_system_diagnostics(input: &SystemDiagnosticsInput) -> SystemDiag
             title: "AI 大模型与跨境翻译".into(),
             level: "warn".into(),
             summary: "已开启 AI 翻译/回复开关，但尚未填写有效的 API Key".into(),
-            suggestion: "前往系统设置补全 OpenAI 兼容接口 Key 并测试连通性".into(),
-            action_tab: "settings".into(),
-            action_label: "配置 AI".into(),
+            suggestion: if input.is_admin {
+                "前往系统设置补全 OpenAI 兼容接口 Key 并测试连通性".into()
+            } else {
+                "请联系超级管理员前往系统设置补全 OpenAI 兼容接口 Key".into()
+            },
+            action_tab: if input.is_admin { "settings" } else { "" }.into(),
+            action_label: if input.is_admin { "配置 AI" } else { "" }.into(),
         });
     } else {
         checks.push(DiagnosticCheckItem {
@@ -1286,8 +1456,8 @@ pub fn evaluate_system_diagnostics(input: &SystemDiagnosticsInput) -> SystemDiag
                 "AI 引擎当前关闭（开启后可解锁 AI 客服知识库、洗稿、拟稿与 11 语种翻译）".into()
             },
             suggestion: "支持任意 OpenAI 兼容中转与本地 Ollama 模型".into(),
-            action_tab: "settings".into(),
-            action_label: "AI 设置".into(),
+            action_tab: if input.is_admin { "settings" } else { "" }.into(),
+            action_label: if input.is_admin { "AI 设置" } else { "" }.into(),
         });
     }
 
@@ -1387,12 +1557,45 @@ pub fn evaluate_system_diagnostics(input: &SystemDiagnosticsInput) -> SystemDiag
     }
 }
 
+/// 判断定时计划最近一次执行状态文本是否代表真实失败/异常：
+/// - 自动排除 `"失败 0"` / `"异常 0"` / `"失败:0"` 等健康统计摘要，防止正常完成的 `bot_broadcast` / `bot_sync` 被误报；
+/// - 精准捕获 `"失败 1"`、`"异常 2"`、`"启动失败"`、`"触发失败"`、`"Token异常"`、`"连接异常"` 等真实故障。
+pub(crate) fn is_scheduled_job_last_status_failed(last_status: &str) -> bool {
+    let s = last_status.trim();
+    if s.is_empty() {
+        return false;
+    }
+    for kw in ["失败", "异常"] {
+        let mut rest = s;
+        while let Some(idx) = rest.find(kw) {
+            let after = &rest[idx + kw.len()..];
+            let trimmed = after.trim_start_matches(|c: char| {
+                c.is_whitespace() || c == ':' || c == '：' || c == '='
+            });
+            let digits_len = trimmed
+                .bytes()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            if digits_len > 0 {
+                let num = trimmed[..digits_len].parse::<u64>().unwrap_or(1);
+                if num > 0 {
+                    return true;
+                }
+            } else {
+                return true;
+            }
+            rest = after;
+        }
+    }
+    false
+}
+
 /// 全站 8 维一键运维健康体检接口（`GET /api/system/diagnostics`，严格遵守 RBAC 与账号标签多租户隔离）。
 pub async fn system_diagnostics_handler(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
 ) -> AppResult<Json<SystemDiagnosticsReport>> {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashSet;
     let storage = state.storage.clone();
     let cfg = state.config.clone();
     let principal_b = principal.clone();
@@ -1413,38 +1616,60 @@ pub async fn system_diagnostics_handler(
         let mut frozen_accounts = 0usize;
         let mut restricted_accounts = 0usize;
         let mut direct_no_proxy_accounts = 0usize;
-        let mut proxy_counts: HashMap<String, usize> = HashMap::new();
         for a in &scoped_accounts {
-            match a.status.as_str() {
-                "登录失效" => invalid_accounts += 1,
-                "疑似冻结" => frozen_accounts += 1,
-                _ => healthy_accounts += 1,
-            }
-            if matches!(a.restriction_status.as_str(), "受限" | "永久受限" | "限时受限") {
+            let is_dead = match a.status.as_str() {
+                "登录失效" => {
+                    invalid_accounts += 1;
+                    true
+                }
+                "疑似冻结" => {
+                    frozen_accounts += 1;
+                    true
+                }
+                _ => {
+                    healthy_accounts += 1;
+                    false
+                }
+            };
+            if !is_dead
+                && crate::models::is_restricted_account_status(&a.restriction_status)
+            {
                 restricted_accounts += 1;
             }
-            if a.connection.mode == crate::models::ConnectionMode::Proxy
-                && !a.connection.addr.trim().is_empty()
-            {
-                let ep = format!(
-                    "{}:{}",
-                    a.connection.addr.trim().to_ascii_lowercase(),
-                    a.connection.port
-                );
-                *proxy_counts.entry(ep).or_insert(0) += 1;
-            } else if a.connection.mode == crate::models::ConnectionMode::Direct
-                || settings.proxy_host.trim().is_empty()
+            if !is_dead
+                && (a.connection.mode == crate::models::ConnectionMode::Direct
+                    || (a.connection.mode == crate::models::ConnectionMode::Global
+                        && (!settings.proxy_mode.eq_ignore_ascii_case("proxy")
+                            || settings.proxy_host.trim().is_empty()
+                            || settings.proxy_port == 0))
+                    || (a.connection.mode == crate::models::ConnectionMode::Proxy
+                        && (a.connection.addr.trim().is_empty() || a.connection.port == 0)))
             {
                 direct_no_proxy_accounts += 1;
             }
         }
-        let overloaded_proxy_endpoints = proxy_counts.values().filter(|&&c| c > 5).count();
-        let failed_proxies = storage
-            .list_proxy_pool()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|p| p.status == "failed")
-            .count();
+        let overloaded_proxy_endpoints =
+            crate::storage::Storage::count_overloaded_proxy_endpoints(&scoped_accounts, &settings);
+        let failed_proxies = if principal_b.is_account_scoped() {
+            let scoped_active_eps: HashSet<String> = scoped_accounts
+                .iter()
+                .filter(|a| proxies::is_account_active_for_proxy_routing(a))
+                .filter_map(|a| proxies::account_proxy_endpoint_key(&a.connection))
+                .collect();
+            storage
+                .list_proxy_pool()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| p.status == "failed" && scoped_active_eps.contains(&p.endpoint_key()))
+                .count()
+        } else {
+            storage
+                .list_proxy_pool()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| p.status == "failed")
+                .count()
+        };
 
         let scoped_bots: Vec<crate::models::ManagedBotRecord> = storage
             .list_managed_bots()
@@ -1455,7 +1680,7 @@ pub async fn system_diagnostics_handler(
         let total_bots = scoped_bots.len();
         let error_bots = scoped_bots
             .iter()
-            .filter(|b| b.status == "Token异常")
+            .filter(|b| matches!(b.status.as_str(), "Token异常" | "连接异常"))
             .count();
         let webhook_backlog_bots = scoped_bots
             .iter()
@@ -1463,7 +1688,7 @@ pub async fn system_diagnostics_handler(
             .count();
         let webhook_hosted_bots = scoped_bots
             .iter()
-            .filter(|b| !b.webhook_url.trim().is_empty())
+            .filter(|b| b.status != "Token异常" && !b.webhook_url.trim().is_empty())
             .count();
         let allowed_bot_ids: HashSet<String> = scoped_bots.iter().map(|b| b.id.clone()).collect();
         let scoped_bot_subs: Vec<crate::models::BotSubscriberRecord> = storage
@@ -1490,11 +1715,15 @@ pub async fn system_diagnostics_handler(
             .list_tasks(None)
             .unwrap_or_default()
             .into_iter()
+            .filter(|t| {
+                task_allowed_for_principal_with_storage(&storage, t, &principal_b, &allowed_acc_ids)
+            })
             .take(200)
             .filter(|t| {
-                task_allowed_for_principal(t, &principal_b, &allowed_acc_ids)
-                    && matches!(t.status.as_str(), "异常结束" | "失败")
-                    && t.updated_at >= cutoff_24h
+                matches!(
+                    t.status.as_str(),
+                    "异常结束" | "账号异常停止" | "连接异常停止" | "限流停止" | "失败" | "失败停止"
+                ) && t.updated_at >= cutoff_24h
             })
             .count();
         let failed_schedules = storage
@@ -1510,7 +1739,7 @@ pub async fn system_diagnostics_handler(
                         &principal_b,
                         &allowed_acc_ids,
                     )
-                    && (j.last_status.contains("失败") || j.last_status.contains("异常"))
+                    && is_scheduled_job_last_status_failed(&j.last_status)
             })
             .count();
 
@@ -1521,19 +1750,20 @@ pub async fn system_diagnostics_handler(
         };
         let recent_20: Vec<_> = webhook_logs.into_iter().take(20).collect();
         let webhook_recent_total = recent_20.len();
-        let webhook_recent_failed = recent_20.iter().filter(|w| !w.ok).count();
+        // 已成功自动重试或手动重放补发（replayed == true）的旧失败流水不再重复触发告警扣分
+        let webhook_recent_failed = recent_20.iter().filter(|w| !w.ok && !w.replayed).count();
 
         let local_backup_count = if is_admin {
-            let bdir = cfg.data_dir.join("backups");
+            let bdir = cfg.backups_dir();
             std::fs::read_dir(bdir)
                 .ok()
                 .map(|rd| {
                     rd.filter_map(Result::ok)
                         .filter(|e| {
-                            e.file_name()
-                                .to_string_lossy()
-                                .to_ascii_lowercase()
-                                .ends_with(".zip")
+                            e.file_type().map(|ft| ft.is_file()).unwrap_or(false)
+                                && e.file_name()
+                                    .to_str()
+                                    .is_some_and(|n| logs_backup::validate_backup_filename(n).is_ok())
                         })
                         .count()
                 })

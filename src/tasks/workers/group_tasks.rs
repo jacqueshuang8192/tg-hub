@@ -13,7 +13,8 @@ use crate::models::{BroadcastTarget, DailyQuotaKind, GroupTarget, TaskRecord};
 use crate::tasks::{AccountRuntimeIssue, TaskManager, classify_runtime_issue_from_note};
 use crate::telegram::group_ops::{
     fetch_joined_groups_with_client, join_one_target_with_peers, leave_one_group_with_limiter,
-    load_dialog_map, mute_and_archive_account, mute_and_archive_peers,
+    load_dialog_map, mute_and_archive_account, mute_and_archive_account_with_skip,
+    mute_and_archive_peers,
 };
 use crate::telegram::limiter::{pick_interval, sleep_with_countdown};
 
@@ -226,6 +227,7 @@ pub(crate) async fn run_join_groups(
             }
             let client = lease.client().clone();
             let mut joined_any_count = 0usize;
+            let mut session_invalidated = false;
 
             for (t_idx, target) in pending_targets.iter().enumerate() {
                 if cancel.is_cancelled() {
@@ -322,7 +324,8 @@ pub(crate) async fn run_join_groups(
                 }
                 if state == "成功" {
                     joined_any_count += 1;
-                    let today_ymd = Local::now().format("%Y-%m-%d").to_string();
+                    let now_after = Local::now().naive_local();
+                    let today_ymd = now_after.format("%Y-%m-%d").to_string();
                     let db_joins = mgr
                         .storage
                         .increment_daily_quota(&acc.id, &today_ymd, DailyQuotaKind::GroupJoin, 1)
@@ -333,7 +336,16 @@ pub(crate) async fn run_join_groups(
                                 1
                             }
                         });
-                    quota_day = today_ymd;
+                    if today_ymd != quota_day {
+                        quota_day = today_ymd;
+                        eff_join_limit = crate::models::effective_account_daily_limit(
+                            cfg_arc.daily_limit_per_account,
+                            settings.global_daily_join_limit,
+                            acc,
+                            &settings,
+                            now_after,
+                        );
+                    }
                     joins_today = db_joins;
                     if cfg_arc.auto_mute_archive && !joined_peers.is_empty() && !cancel.is_cancelled() {
                         let muted = mute_and_archive_peers(
@@ -355,6 +367,7 @@ pub(crate) async fn run_join_groups(
                         Some(AccountRuntimeIssue::AuthInvalid | AccountRuntimeIssue::Frozen)
                     ) {
                         lease.invalidate().await;
+                        session_invalidated = true;
                     }
                 }
                 mgr.record_item(&task_id, &key, seq, &label, &target.label, &state, &note);
@@ -410,9 +423,10 @@ pub(crate) async fn run_join_groups(
                 }
             }
 
-            // 入群成功后自动复用当前连接同步本地已加群缓存，群发/退群选择器即刻可见新群
+            // 入群成功后自动复用当前连接同步本地已加群缓存，群发/退群选择器即刻可见新群；
+            // 若会话已因认证失效/冻结被驱逐则直接跳过刷新，避免在死连接上空耗超时；
             // 若刷新中途被取消或超时导致结果不完整（complete == false），则保护既有完整缓存不被残缺列表覆盖
-            if joined_any_count > 0 && !cancel.is_cancelled() {
+            if joined_any_count > 0 && !session_invalidated && !cancel.is_cancelled() {
                 if let Ok((complete, note, groups)) =
                     fetch_joined_groups_with_client(&client, &cancel).await
                 {
@@ -815,6 +829,14 @@ fn prune_left_groups_cache(mgr: &TaskManager, account_id: &str, left_ids: &HashS
 
 // ---------- 7. Mute & Archive ----------
 
+/// 从单账号静音归档任务的断点 `skip_keys`（格式 `ma:{gid}`）提取已完成群组 ID 集合，供续跑精确跳过已静音对话。
+pub(crate) fn extract_mute_archive_skip_gids(skip_keys: &HashSet<String>) -> HashSet<i64> {
+    skip_keys
+        .iter()
+        .filter_map(|k| k.strip_prefix("ma:").and_then(|s| s.parse::<i64>().ok()))
+        .collect()
+}
+
 /// 解析静音归档任务的有效账号列表（优先使用 `account_ids`，兼容单账号旧字段 `account_id`，保序去重）。
 pub(crate) fn resolve_mute_archive_target_ids(cfg: &MuteArchiveTaskConfig) -> Vec<String> {
     let mut seen = HashSet::new();
@@ -873,9 +895,11 @@ pub(super) async fn run_mute_archive(
             .and_then(|v| v.iter().map(|i| i.seq).max())
             .unwrap_or(0);
 
-        let res = mute_and_archive_account(
+        let skip_gids = extract_mute_archive_skip_gids(skip_keys);
+        let res = mute_and_archive_account_with_skip(
             &acc,
             &cfg.exclusions,
+            &skip_gids,
             &settings,
             &mgr.history_pool,
             &mgr.limiter,
@@ -887,9 +911,9 @@ pub(super) async fn run_mute_archive(
                 }
                 mgr.record_item(&task.id, format!("ma:{gid}"), seq, &label, title, state, note);
                 mgr.append_log(&acc.phone, "静音归档", state, &format!("{title}：{note}"));
-                task.total = seq as usize;
                 mgr.recount_task_from_items(task);
-                task.summary = format!("已处理 {} 个群组/频道", seq);
+                task.total = task.total.max(task.processed);
+                task.summary = format!("已处理 {} 个群组/频道", task.processed);
                 mgr.save_task_snapshot(task);
             },
         )
@@ -982,10 +1006,11 @@ pub(super) async fn run_mute_archive(
                 &mgr_c.history_pool,
                 &mgr_c.limiter,
                 &cancel_c,
-                |_gid, _title, st, _note| {
+                |_gid, _title, st, note| {
                     processed_dialogs += 1;
                     if st == "失败" {
                         failed_dialogs += 1;
+                        mgr_c.record_account_runtime_issue_from_note(&acc.id, note);
                     }
                 },
             )

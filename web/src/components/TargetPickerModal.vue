@@ -2,7 +2,7 @@
 /**
  * 跨账号群组目标选择器弹窗：支持按账号批量刷新已加群、搜索筛选及目标预设方案保存/载入。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   Bookmark,
   Check,
@@ -21,6 +21,7 @@ import {
 import {
   accountLabel,
   api,
+  isAccountTempRestricted,
   isAccountUnavailable,
   type BroadcastTarget,
   type JoinedGroupInfo,
@@ -127,8 +128,15 @@ const isPresetMutationBusy = computed(
     importingPresets.value ||
     Boolean(deletingPresetId.value),
 )
+let isUnmounted = false
 let loadCachedSeq = 0
 let skipNextAccountWatch = false
+
+onBeforeUnmount(() => {
+  isUnmounted = true
+  loadCachedSeq += 1
+  loadSeqByAccount.clear()
+})
 
 /** 统一目标唯一键（包含可选论坛子话题 ID，避免同群多子话题在打开弹窗或套用预设时互相覆盖丢失）。 */
 function targetKey(aid: string, gid: number, topicId?: number | null): string {
@@ -208,6 +216,22 @@ watch(
   },
 )
 
+watch(
+  () => store.presets,
+  (list) => {
+    const valid = new Set(list.map((p) => p.id))
+    if (selectedPresetIds.value.some((id) => !valid.has(id))) {
+      selectedPresetIds.value = selectedPresetIds.value.filter((id) => valid.has(id))
+    }
+    if (activePresetId.value && !valid.has(activePresetId.value)) {
+      activePresetId.value = ''
+    }
+    if (editingPresetId.value && !valid.has(editingPresetId.value)) {
+      editingPresetId.value = ''
+    }
+  },
+)
+
 watch(activeAccountId, async (aid) => {
   if (skipNextAccountWatch) {
     skipNextAccountWatch = false
@@ -230,14 +254,14 @@ async function loadCached(aid: string) {
   loadingCached.value = true
   try {
     const res = await api.getJoinedGroups(aid)
-    if (!props.open || loadSeqByAccount.get(aid) !== seq) return
+    if (isUnmounted || !props.open || loadSeqByAccount.get(aid) !== seq) return
     groupsByAccount.value[aid] = res
   } catch (e: any) {
-    if (props.open && loadSeqByAccount.get(aid) === seq && activeAccountId.value === aid) {
-      toast(e.message, 'error')
+    if (!isUnmounted && props.open && loadSeqByAccount.get(aid) === seq && activeAccountId.value === aid) {
+      toast(e?.message || '读取群组缓存失败', 'error')
     }
   } finally {
-    if (globalSeq === loadCachedSeq) loadingCached.value = false
+    if (!isUnmounted && globalSeq === loadCachedSeq) loadingCached.value = false
   }
 }
 
@@ -254,6 +278,7 @@ async function refreshLive() {
   loadingAccount.value = true
   try {
     const res = await api.refreshJoinedGroups(targetAccountId)
+    if (isUnmounted) return
     bumpAccountLoadSeq(targetAccountId)
     groupsByAccount.value[targetAccountId] = res
     if (activeAccountId.value === targetAccountId) {
@@ -262,9 +287,9 @@ async function refreshLive() {
     }
     if (props.open) toast(`读取完成，共 ${res.groups.length} 个群组/频道`, 'success')
   } catch (e: any) {
-    if (props.open) toast(e.message || '读取失败', 'error')
+    if (!isUnmounted && props.open) toast(e?.message || '读取失败', 'error')
   } finally {
-    loadingAccount.value = false
+    if (!isUnmounted) loadingAccount.value = false
   }
 }
 
@@ -284,6 +309,7 @@ async function refreshAllAccounts() {
   batchRefreshing.value = true
   try {
     const res = await api.batchRefreshGroups(validIds)
+    if (isUnmounted) return
     let okCount = 0
     for (const r of res.results) {
       if (r.ok) {
@@ -303,9 +329,9 @@ async function refreshAllAccounts() {
     }
     if (props.open) toast(`批量刷新完成：成功 ${okCount} / ${res.results.length} 个账号`, 'success')
   } catch (e: any) {
-    if (props.open) toast(e.message || '批量刷新失败', 'error')
+    if (!isUnmounted && props.open) toast(e?.message || '批量刷新失败', 'error')
   } finally {
-    batchRefreshing.value = false
+    if (!isUnmounted) batchRefreshing.value = false
   }
 }
 
@@ -323,6 +349,7 @@ async function saveCurrentPreset(overwriteActive = false) {
       targets: selectedList.value,
     })
     await refreshPresets()
+    if (isUnmounted) return
     activePresetId.value = saved.id
     presetName.value = saved.name
     toast(
@@ -332,9 +359,9 @@ async function saveCurrentPreset(overwriteActive = false) {
       'success',
     )
   } catch (e: any) {
-    toast(e.message || '保存方案失败', 'error')
+    if (!isUnmounted) toast(e?.message || '保存方案失败', 'error')
   } finally {
-    savingPreset.value = false
+    if (!isUnmounted) savingPreset.value = false
   }
 }
 
@@ -356,13 +383,14 @@ async function submitRenamePreset(p: TargetPreset) {
   try {
     await api.savePreset({ id: p.id, name: nextName, targets: p.targets })
     await refreshPresets()
+    if (isUnmounted) return
     if (activePresetId.value === p.id) presetName.value = nextName
     editingPresetId.value = ''
     toast(`方案已重命名为「${nextName}」`, 'success')
   } catch (e: any) {
-    toast(e.message || '重命名方案失败', 'error')
+    if (!isUnmounted) toast(e?.message || '重命名方案失败', 'error')
   } finally {
-    renamingPreset.value = false
+    if (!isUnmounted) renamingPreset.value = false
   }
 }
 
@@ -410,16 +438,17 @@ async function batchDeleteCheckedPresets() {
     selectedPresetIds.value = []
     return
   }
-  const ok = await askConfirm({
-    title: `批量删除 ${validIds.length} 个目标组方案`,
-    message: `确认永久删除已勾选的 ${validIds.length} 个目标组方案？删除后无法恢复。`,
-    confirmText: `确认删除 (${validIds.length})`,
-    danger: true,
-  })
-  if (!ok) return
   batchDeletingPresets.value = true
   try {
+    const ok = await askConfirm({
+      title: `批量删除 ${validIds.length} 个目标组方案`,
+      message: `确认永久删除已勾选的 ${validIds.length} 个目标组方案？删除后无法恢复。`,
+      confirmText: `确认删除 (${validIds.length})`,
+      danger: true,
+    })
+    if (!ok || isUnmounted) return
     const res = await api.batchDeletePresets(validIds)
+    if (isUnmounted) return
     if (activePresetId.value && validIds.includes(activePresetId.value)) {
       activePresetId.value = ''
       presetName.value = ''
@@ -429,11 +458,11 @@ async function batchDeleteCheckedPresets() {
     }
     selectedPresetIds.value = []
     await refreshPresets()
-    toast(`已批量删除 ${res.deleted} 个目标组方案`, res.deleted > 0 ? 'success' : 'info')
+    if (!isUnmounted) toast(`已批量删除 ${res.deleted} 个目标组方案`, res.deleted > 0 ? 'success' : 'info')
   } catch (e: any) {
-    toast(e.message || '批量删除方案失败', 'error')
+    if (!isUnmounted) toast(e?.message || '批量删除方案失败', 'error')
   } finally {
-    batchDeletingPresets.value = false
+    if (!isUnmounted) batchDeletingPresets.value = false
   }
 }
 
@@ -498,31 +527,34 @@ async function onImportPresetsJson(e: Event) {
       imported += 1
     }
     await refreshPresets()
-    toast(
-      `已导入 ${imported} 个目标组方案${skipped > 0 ? `（跳过无效或无本地账号方案 ${skipped} 个）` : ''}`,
-      imported > 0 ? 'success' : 'info',
-    )
+    if (!isUnmounted) {
+      toast(
+        `已导入 ${imported} 个目标组方案${skipped > 0 ? `（跳过无效或无本地账号方案 ${skipped} 个）` : ''}`,
+        imported > 0 ? 'success' : 'info',
+      )
+    }
   } catch (err: any) {
     if (imported > 0) await refreshPresets().catch(() => {})
-    toast(err?.message || '导入目标组方案 JSON 失败', 'error')
+    if (!isUnmounted) toast(err?.message || '导入目标组方案 JSON 失败', 'error')
   } finally {
-    importingPresets.value = false
+    if (!isUnmounted) importingPresets.value = false
     input.value = ''
   }
 }
 
 async function removePreset(preset: TargetPreset) {
   if (isPresetMutationBusy.value) return
-  const ok = await askConfirm({
-    title: `删除常用目标组方案「${preset.name}」`,
-    message: `确认删除包含 ${preset.targets.length} 个目标的方案「${preset.name}」？删除后无法恢复。`,
-    confirmText: '确认删除',
-    danger: true,
-  })
-  if (!ok) return
   deletingPresetId.value = preset.id
   try {
+    const ok = await askConfirm({
+      title: `删除常用目标组方案「${preset.name}」`,
+      message: `确认删除包含 ${preset.targets.length} 个目标的方案「${preset.name}」？删除后无法恢复。`,
+      confirmText: '确认删除',
+      danger: true,
+    })
+    if (!ok || isUnmounted) return
     await api.deletePreset(preset.id)
+    if (isUnmounted) return
     selectedPresetIds.value = selectedPresetIds.value.filter((id) => id !== preset.id)
     if (activePresetId.value === preset.id) {
       activePresetId.value = ''
@@ -530,11 +562,11 @@ async function removePreset(preset: TargetPreset) {
     }
     if (editingPresetId.value === preset.id) editingPresetId.value = ''
     await refreshPresets()
-    toast('方案已删除', 'info')
+    if (!isUnmounted) toast('方案已删除', 'info')
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '删除方案失败', 'error')
   } finally {
-    deletingPresetId.value = null
+    if (!isUnmounted) deletingPresetId.value = null
   }
 }
 
@@ -640,7 +672,7 @@ function accountHealthScore(aid: string): number {
   if (!acc) return 0
   if (isAccountUnavailable(acc.status)) return 1
   if (acc.restriction_status === '永久受限') return 2
-  if (acc.restriction_status === '双向受限') return 3
+  if (isAccountTempRestricted(acc.restriction_status)) return 3
   if (acc.status === '可用') return 5
   return 4
 }

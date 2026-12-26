@@ -360,6 +360,7 @@ export async function refreshAll() {
   }
   const dashSeq = ++dashboardRefreshSeq
   const isSupport = store.role === 'support'
+  let dashboardErr: unknown = null
   const [
     accounts,
     tasks,
@@ -368,6 +369,7 @@ export async function refreshAll() {
     presets,
     schedules,
     autoReplyRules,
+    managedBots,
     settings,
     dashboard,
     dedup,
@@ -385,8 +387,17 @@ export async function refreshAll() {
       ? Promise.resolve([] as ScheduledJob[])
       : api.listSchedules().catch((e) => (isForbiddenError(e) ? ([] as ScheduledJob[]) : null)),
     api.listAutoReplyRules().catch((e) => (isForbiddenError(e) ? ([] as AutoReplyRule[]) : null)),
+    isSupport
+      ? Promise.resolve([] as ManagedBotView[])
+      : api
+          .listBots()
+          .then((r) => r.bots || [])
+          .catch((e) => (isForbiddenError(e) ? ([] as ManagedBotView[]) : null)),
     api.getSettings().catch(() => null as AppSettings | null),
-    api.dashboard(store.dashboardDays),
+    api.dashboard(store.dashboardDays).catch((e) => {
+      dashboardErr = e
+      return null as DashboardData | null
+    }),
     isSupport
       ? Promise.resolve({ sent: 0, pending: 0, total: 0 })
       : api
@@ -401,12 +412,15 @@ export async function refreshAll() {
   if (presets !== null) store.presets = presets
   if (schedules !== null) store.schedules = schedules
   if (autoReplyRules !== null) store.autoReplyRules = autoReplyRules
+  if (managedBots !== null) store.managedBots = managedBots
   if (settings) store.settings = settings
   if (dashSeq === dashboardRefreshSeq) {
-    store.dashboard = dashboard
+    if (dashboard !== null) {
+      store.dashboard = dashboard
+      store.isDefaultPassword = dashboard.is_default_password
+    }
     if (dedup !== null) store.dedup = dedup
   }
-  store.isDefaultPassword = dashboard.is_default_password
   if (store.role === 'admin') {
     api
       .listUsers()
@@ -418,6 +432,9 @@ export async function refreshAll() {
       .catch(() => {})
   } else {
     store.panelUsers = []
+  }
+  if (dashboardErr !== null) {
+    throw dashboardErr
   }
 }
 

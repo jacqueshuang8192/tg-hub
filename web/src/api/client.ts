@@ -154,7 +154,10 @@ export const api = {
     },
   ) => request<PanelUser>(`/api/users/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(payload) }),
   deleteUser: (id: string) =>
-    request<{ ok: boolean; released_dialogs?: number }>(`/api/users/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+    request<{ ok: boolean; released_dialogs?: number; reassigned_rules?: number }>(
+      `/api/users/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
 
   // Dashboard & System
   dashboard: (days = 7) => request<DashboardData>(`/api/dashboard?days=${days}`),
@@ -397,6 +400,7 @@ export const api = {
       from_category: string
       to_category: string
       updated: number
+      updated_rules?: number
     }>('/api/kb/categories/manage', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -416,7 +420,7 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   deleteKb: (id: string) => request<{ ok: boolean }>(`/api/kb/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  testKb: (payload: { query: string; with_ai?: boolean; rule_prompt?: string }) =>
+  testKb: (payload: { query: string; with_ai?: boolean; rule_prompt?: string; categories?: string[] }) =>
     request<{ matched: KnowledgeBaseEntry[]; context: string; ai_reply: string | null }>(
       '/api/kb/test',
       {
@@ -605,6 +609,8 @@ export const api = {
       | 'proxy_check'
       | 'lead_followup'
       | 'sync_groups'
+      | 'bot_broadcast'
+      | 'bot_sync'
     schedule_kind: 'once' | 'daily'
     run_at?: string
     daily_time?: string
@@ -1002,10 +1008,14 @@ export const api = {
       from_tag: string
       to_tag: string
       updated_accounts: number
+      updated_bots?: number
+      updated_rules?: number
       updated_schedules: number
       updated_relay_presets: number
       updated_users: number
       updated_api_keys: number
+      remaining_bot_refs?: number
+      remaining_rule_refs?: number
       remaining_schedule_refs: number
       remaining_relay_preset_refs: number
       remaining_user_refs: number
@@ -1041,7 +1051,14 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   deleteAccounts: (ids: string[], remove_files: boolean) =>
-    request<{ deleted: number }>('/api/accounts/delete', {
+    request<{
+      deleted: number
+      updated_presets?: number
+      deleted_presets?: number
+      cleaned_relay_presets?: number
+      updated_schedules?: number
+      paused_schedules?: number
+    }>('/api/accounts/delete', {
       method: 'POST',
       body: JSON.stringify({ ids, remove_files }),
     }),
@@ -1605,6 +1622,7 @@ export const api = {
   unifiedInbox: (opts?: {
     unread_only?: boolean
     private_only?: boolean
+    include_archived?: boolean
     account_ids?: string[]
     tag?: string
     limit_per_account?: number
@@ -1612,6 +1630,7 @@ export const api = {
     const qs = new URLSearchParams()
     if (opts?.unread_only) qs.set('unread_only', 'true')
     if (opts?.private_only !== undefined) qs.set('private_only', String(opts.private_only))
+    if (opts?.include_archived) qs.set('include_archived', 'true')
     if (opts?.account_ids?.length) qs.set('account_ids', opts.account_ids.join(','))
     if (opts?.tag?.trim()) qs.set('tag', opts.tag.trim())
     if (opts?.limit_per_account) qs.set('limit_per_account', String(opts.limit_per_account))
@@ -1672,16 +1691,51 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   batchInboxAction: (payload: {
-    action: 'mark_read' | 'claim' | 'resolve'
-    items: { account_id: string; dialog_id: number; access_hash?: string | null }[]
+    action:
+      | 'mark_read'
+      | 'mark_unread'
+      | 'claim'
+      | 'resolve'
+      | 'archive'
+      | 'unarchive'
+      | 'mute'
+      | 'unmute'
+      | 'pin'
+      | 'unpin'
+      | 'reply'
+    items: {
+      account_id: string
+      dialog_id: number
+      access_hash?: string | null
+      max_id?: number
+      title?: string
+      username?: string
+    }[]
+    text?: string
+    parse_mode?: 'plain' | 'markdown' | 'html'
+    silent?: boolean
+    no_webpage?: boolean
+    auto_mark_read?: boolean
   }) =>
     request<{
-      action: 'mark_read' | 'claim' | 'resolve'
+      action:
+        | 'mark_read'
+        | 'mark_unread'
+        | 'claim'
+        | 'resolve'
+        | 'archive'
+        | 'unarchive'
+        | 'mute'
+        | 'unmute'
+        | 'pin'
+        | 'unpin'
+        | 'reply'
       succeeded: number
       failed: number
       succeeded_items?: { account_id: string; dialog_id: number }[]
       errors?: { account_id: string; dialog_id: number; error: string }[]
       updated_notes: DialogNoteRecord[]
+      crm_advanced_count?: number
     }>('/api/inbox/batch-action', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -1730,6 +1784,7 @@ export const api = {
       access_hash?: string | null
       text: string
       dialog_title?: string
+      parse_mode?: 'plain' | 'markdown' | 'html'
     },
   ) =>
     request<{ ok: boolean; text: string }>(`/api/accounts/${encodeURIComponent(id)}/messages/${msgId}`, {
@@ -1891,10 +1946,14 @@ export const api = {
     if (params.date_to) qs.set('date_to', String(params.date_to))
     return request<MessagesPage>(`/api/accounts/${encodeURIComponent(id)}/messages?${qs.toString()}`)
   },
-  markDialogRead: (id: string, dialog_id: number, access_hash?: string | null) =>
+  markDialogRead: (id: string, dialog_id: number, access_hash?: string | null, max_id?: number) =>
     request<{ ok: boolean }>(`/api/accounts/${encodeURIComponent(id)}/dialogs/read`, {
       method: 'POST',
-      body: JSON.stringify({ dialog_id, access_hash: access_hash || null }),
+      body: JSON.stringify({
+        dialog_id,
+        access_hash: access_hash || null,
+        max_id: max_id && max_id > 0 ? max_id : undefined,
+      }),
     }),
   markAllDialogsRead: (
     id: string,
@@ -1934,6 +1993,7 @@ export const api = {
         | 'ttl_7d'
         | 'ttl_30d'
       dialog_title?: string
+      max_id?: number
     },
   ) =>
     request<{ ok: boolean; action: string; label: string }>(
@@ -1972,6 +2032,7 @@ export const api = {
       schedule_date?: number | null
       silent?: boolean
       no_webpage?: boolean
+      parse_mode?: 'plain' | 'markdown' | 'html'
     },
   ) =>
     request<{
@@ -2113,7 +2174,7 @@ export const api = {
     params: {
       dialog_id: number
       access_hash?: string | null
-      format: 'txt' | 'json'
+      format: 'txt' | 'md' | 'csv' | 'json'
       limit?: number
       q?: string
       media_filter?: string
@@ -2780,6 +2841,8 @@ export const api = {
     simulate_typing?: boolean
     standby_tag?: string
     group_targets?: BroadcastTarget[]
+    off_hours_reply_text?: string
+    off_hours_cooldown_mins?: number
   }) =>
     request<TaskRecord>('/api/auto-reply/tasks', {
       method: 'POST',
@@ -2892,6 +2955,13 @@ export const api = {
       admin_forward_mode?: 'off' | 'unmatched' | 'all'
       persistent_keyboard?: string[][]
       persistent_keyboard_placeholder?: string
+      channel_auto_buttons_enabled?: boolean
+      channel_auto_buttons?: BotInlineButton[][]
+      channel_auto_react_emoji?: string
+      duty_active_start?: string
+      duty_active_end?: string
+      off_hours_reply_text?: string
+      off_hours_cooldown_mins?: number
     },
   ) =>
     request<{ ok: boolean; bot: ManagedBotView }>(`/api/bots/${encodeURIComponent(id)}`, {
@@ -2899,7 +2969,13 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   deleteBot: (id: string) =>
-    request<{ ok: boolean; id: string }>(`/api/bots/${encodeURIComponent(id)}`, {
+    request<{
+      ok: boolean
+      id: string
+      cleaned_relay_presets?: number
+      updated_schedules?: number
+      paused_schedules?: number
+    }>(`/api/bots/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
   syncBot: (id: string) =>
@@ -3020,6 +3096,8 @@ export const api = {
       auto_delete_after_mins?: number
       reply_to_message_id?: number
       has_spoiler?: boolean
+      message_effect_id?: string
+      business_connection_id?: string
     },
   ) =>
     request<{ ok: boolean; message_id: number; pinned?: boolean; auto_delete_after_mins?: number }>(
@@ -3048,6 +3126,7 @@ export const api = {
       auto_delete_after_mins?: number
       delay_ms?: number
       has_spoiler?: boolean
+      message_effect_id?: string
     },
   ) =>
     request<{
@@ -3056,6 +3135,7 @@ export const api = {
       sent: number
       failed: number
       blocked_newly: number
+      failed_chat_ids?: number[]
       errors: string[]
     }>(`/api/bots/${encodeURIComponent(id)}/broadcast`, {
       method: 'POST',
@@ -3078,7 +3158,14 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   batchDeleteBots: (bot_ids: string[]) =>
-    request<{ ok: boolean; deleted: number; skipped: number }>('/api/bots/batch-delete', {
+    request<{
+      ok: boolean
+      deleted: number
+      skipped: number
+      cleaned_relay_presets?: number
+      updated_schedules?: number
+      paused_schedules?: number
+    }>('/api/bots/batch-delete', {
       method: 'POST',
       body: JSON.stringify({ bot_ids }),
     }),
@@ -3219,6 +3306,7 @@ export const api = {
       sent?: number
       failed?: number
       blocked_newly?: number
+      failed_chat_ids?: number[]
       errors?: string[]
     }>(`/api/bots/${encodeURIComponent(id)}/send-media-group`, {
       method: 'POST',
@@ -3243,7 +3331,6 @@ export const api = {
       pin_after_send?: boolean
       auto_delete_after_mins?: number
       delay_ms?: number
-      has_spoiler?: boolean
     },
   ) =>
     request<{
@@ -3257,6 +3344,7 @@ export const api = {
       sent?: number
       failed?: number
       blocked_newly?: number
+      failed_chat_ids?: number[]
       errors?: string[]
     }>(`/api/bots/${encodeURIComponent(id)}/relay-message`, {
       method: 'POST',
@@ -3429,6 +3517,7 @@ export const api = {
       sent?: number
       failed?: number
       blocked_newly?: number
+      failed_chat_ids?: number[]
       reused_file_id?: boolean
       errors?: string[]
     }>(`/api/bots/${encodeURIComponent(id)}/send-photo`, {
@@ -3468,6 +3557,8 @@ export const api = {
     disable_web_page_preview?: boolean
     disable_notification?: boolean
     protect_content?: boolean
+    has_spoiler?: boolean
+    message_effect_id?: string
     pin_after_send?: boolean
     auto_delete_after_mins?: number
     delay_ms?: number
@@ -3517,6 +3608,7 @@ export const api = {
       sent?: number
       failed?: number
       blocked_newly?: number
+      failed_chat_ids?: number[]
       errors?: string[]
     }>(`/api/bots/${encodeURIComponent(id)}/send-poll`, {
       method: 'POST',
@@ -3754,6 +3846,7 @@ export const api = {
       sent?: number
       failed?: number
       blocked_newly?: number
+      failed_chat_ids?: number[]
       reused_file_id?: boolean
       errors?: string[]
     }>(`/api/bots/${encodeURIComponent(id)}/send-document`, {
@@ -3807,6 +3900,7 @@ export const api = {
       sent?: number
       failed?: number
       blocked_newly?: number
+      failed_chat_ids?: number[]
       reused_file_ids?: boolean
       errors?: string[]
     }>(`/api/bots/${encodeURIComponent(id)}/send-media-group-upload`, {

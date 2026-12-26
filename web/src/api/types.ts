@@ -600,6 +600,10 @@ export interface SystemMetricsSnapshot {
   dedup_pending: number
   due_follow_ups?: number
   pending_auto_deletes?: number
+  auto_reply_rules_enabled?: number
+  kb_entries_enabled?: number
+  relay_presets_total?: number
+  group_annotations_total?: number
   auto_reply_hits_total?: number
   auto_reply_ai_hits_total?: number
   auto_reply_group_hits_total?: number
@@ -608,7 +612,10 @@ export interface SystemMetricsSnapshot {
   bots_total?: number
   bots_online?: number
   bots_polling?: number
+  bots_webhook_hosted?: number
+  bots_high_churn?: number
   bot_subscribers_total?: number
+  pending_bot_auto_deletes?: number
   webhook_recent_ok: number
   webhook_recent_failed: number
 }
@@ -669,6 +676,10 @@ export interface SqliteMigrationReport {
   group_annotations?: number
   daily_quotas?: number
   auto_reply_cooldowns?: number
+  pending_auto_deletes?: number
+  pending_bot_auto_deletes?: number
+  managed_bots?: number
+  bot_subscribers?: number
 }
 
 export interface BackupRestoreReport {
@@ -689,7 +700,9 @@ export interface BackupRestoreReport {
   relay_presets?: number
   group_annotations?: number
   pending_auto_deletes?: number
+  pending_bot_auto_deletes?: number
   managed_bots?: number
+  bot_subscribers?: number
 }
 
 export interface DbCompactReport {
@@ -725,7 +738,9 @@ export interface BackupInspectReport {
   dialog_notes: number
   proxy_pool: number
   pending_auto_deletes: number
+  pending_bot_auto_deletes?: number
   managed_bots?: number
+  bot_subscribers?: number
 }
 
 export interface DialogFolderInfo {
@@ -1044,6 +1059,7 @@ export interface UnifiedInboxItem {
   username: string
   is_official: boolean
   unread_count: number
+  archived?: boolean
   can_send: boolean
   last_message_id: number
   last_message_text: string
@@ -1266,9 +1282,25 @@ export interface DashboardData {
   bots_summary?: {
     total: number
     online: number
+    error_bots?: number
     polling: number
     webhook_hosted?: number
     subscribers: number
+    active_subscribers?: number
+    blocked_subscribers?: number
+    total_received?: number
+    total_sent?: number
+    top_bots?: {
+      id: string
+      label: string
+      username: string
+      status: string
+      mode: 'polling' | 'webhook' | 'idle'
+      active_subscribers: number
+      blocked_subscribers: number
+      received_count: number
+      sent_count: number
+    }[]
   } | null
   warmup_summary?: {
     warmed_accounts: number
@@ -1298,6 +1330,8 @@ export interface BotInlineButton {
   text: string
   url: string
   callback_data: string
+  web_app_url?: string
+  copy_text?: string
 }
 
 export type BotAutoReplyMatchType =
@@ -1323,6 +1357,9 @@ export interface BotAutoReplyRule {
   cooldown_secs?: number
   reply_to_trigger?: boolean
   auto_delete_after_mins?: number
+  edit_in_place?: boolean
+  callback_toast?: string
+  message_effect_id?: string
   enabled: boolean
   hit_count: number
 }
@@ -1415,6 +1452,13 @@ export interface ManagedBotView {
   admin_forward_mode?: 'off' | 'unmatched' | 'all' | string
   persistent_keyboard?: string[][]
   persistent_keyboard_placeholder?: string
+  channel_auto_buttons_enabled?: boolean
+  channel_auto_buttons?: BotInlineButton[][]
+  channel_auto_react_emoji?: string
+  duty_active_start?: string
+  duty_active_end?: string
+  off_hours_reply_text?: string
+  off_hours_cooldown_mins?: number
   status: string
   last_error: string
   tags: string[]
@@ -1491,6 +1535,7 @@ export interface BotActivityEvent {
   thread_id?: number
   group_chat_id?: number
   sender_user_id?: number
+  business_connection_id?: string
   chat_type: string
   sender_name: string
   username: string

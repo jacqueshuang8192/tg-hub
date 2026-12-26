@@ -157,8 +157,9 @@ function updatePosition() {
     return
   }
 
-  const baseMinW = props.menuMinWidth > 0
-    ? props.menuMinWidth
+  const menuMinW = props.menuMinWidth ?? 0
+  const baseMinW = menuMinW > 0
+    ? menuMinW
     : props.size === 'inline'
       ? Math.max(rect.width, 104)
       : Math.max(rect.width, 140)

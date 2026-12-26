@@ -96,27 +96,35 @@ pub(crate) fn extract_clean_username(raw: &str) -> Option<String> {
         }
     }
     if let Some(rest) = strip_ci(s, "tg://resolve?") {
+        let mut found = None;
         for kv in rest.split('&') {
             if let Some(val) = strip_ci(kv, "domain=") {
-                s = val;
+                found = Some(val);
                 break;
             }
         }
+        s = found?;
     } else {
-        for p in ["https://", "http://"] {
-            if let Some(rest) = strip_ci(s, p) {
-                s = rest;
-                break;
-            }
+        let had_scheme = s.contains("://");
+        if had_scheme {
+            s = strip_ci(s, "https://").or_else(|| strip_ci(s, "http://"))?;
         }
         if let Some(rest) = strip_ci(s, "www.") {
             s = rest;
         }
+        let mut matched_tg_domain = false;
         for dom in ["t.me/", "telegram.me/", "telegram.dog/"] {
             if let Some(rest) = strip_ci(s, dom) {
                 s = rest;
+                matched_tg_domain = true;
+                if let Some(after_s) = strip_ci(s, "s/") {
+                    s = after_s;
+                }
                 break;
             }
+        }
+        if had_scheme && !matched_tg_domain {
+            return None;
         }
     }
     s = s.trim_start_matches('@');
@@ -136,6 +144,7 @@ pub(crate) fn extract_clean_username(raw: &str) -> Option<String> {
     };
     if (4..=32).contains(&clean.len())
         && first.is_ascii_alphabetic()
+        && !crate::tasks::workers::is_telegram_reserved_path_segment(clean)
         && clean.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
     {
         Some(clean.to_string())
@@ -151,12 +160,29 @@ pub(crate) fn parse_invite_group_id(raw: &str) -> Option<i64> {
         .trim_matches(|c: char| matches!(c, '\u{feff}' | '\u{200b}' | '"' | '\'' | '(' | ')' | '（' | '）' | '[' | ']'))
         .trim();
     if let Ok(id) = trimmed.parse::<i64>() {
-        return if id != 0 { Some(id) } else { None };
+        return if id != 0 && id != i64::MIN {
+            Some(id)
+        } else {
+            None
+        };
     }
-    let lower = trimmed.to_ascii_lowercase();
+    fn strip_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+        let head = input.get(..prefix.len())?;
+        if head.eq_ignore_ascii_case(prefix) {
+            Some(&input[prefix.len()..])
+        } else {
+            None
+        }
+    }
+    let mut s = trimmed;
+    if s.contains("://") {
+        s = strip_ci(s, "https://").or_else(|| strip_ci(s, "http://"))?;
+    }
+    if let Some(rest) = strip_ci(s, "www.") {
+        s = rest;
+    }
     for marker in ["t.me/c/", "telegram.me/c/", "telegram.dog/c/"] {
-        if let Some(pos) = lower.find(marker) {
-            let after = &trimmed[pos + marker.len()..];
+        if let Some(after) = strip_ci(s, marker) {
             let id_part = after.split(['/', '?', '#']).next().unwrap_or("").trim();
             if let Ok(bare) = id_part.parse::<i64>() {
                 if bare > 0 {
@@ -165,6 +191,7 @@ pub(crate) fn parse_invite_group_id(raw: &str) -> Option<i64> {
                         .and_then(|v| v.checked_neg());
                 }
             }
+            return None;
         }
     }
     None
@@ -205,6 +232,34 @@ pub(crate) fn lookup_dialog_peer_by_id<T: Copy>(
     None
 }
 
+/// 判断拉人进群失败是否属于目标用户侧可安全跳过的 RPC 错误（对方已在群、隐私限制、已注销等，不计入任务失败）。
+pub(crate) fn classify_invite_target_skip_rpc(rpc_name: &str) -> Option<&'static str> {
+    match rpc_name {
+        "USER_ALREADY_PARTICIPANT" => Some("对方已在群内，跳过"),
+        "USER_PRIVACY_RESTRICTED" => Some("对方开启了禁止被陌生人拉群隐私设置，跳过"),
+        "USER_NOT_MUTUAL_CONTACT" => Some("对方限制仅双向联系人可拉群，跳过"),
+        "USER_CHANNELS_TOO_MUCH" => Some("对方加群数量已满，跳过"),
+        "USER_KICKED" => Some("对方曾被移出该群无法拉入，跳过"),
+        "USER_BOT" => Some("机器人不可拉入，跳过"),
+        "INPUT_USER_DEACTIVATED" => Some("目标用户已注销，跳过"),
+        "USER_ID_INVALID" => Some("目标用户无效或已不存在，跳过"),
+        _ => None,
+    }
+}
+
+/// 保序去重并清洗账号 ID 列表，防止重复账号造成重复连接槽位或 `task.total` 虚高卡住进度条。
+pub(crate) fn dedup_account_ids_ordered(raw: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(raw.len());
+    for id in raw {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
 /// 判断拉人进群失败是否属于发送号侧确定性退役错误（可安全切换至池内其他健康号重试当前目标，不含超时/不确定网络错误）。
 pub(crate) fn is_invite_sender_retire_error(err: &grammers_mtsender::InvocationError) -> bool {
     let rpc_name = match err {
@@ -219,6 +274,7 @@ pub(crate) fn is_invite_sender_retire_error(err: &grammers_mtsender::InvocationE
             "CHAT_ADMIN_REQUIRED"
                 | "CHAT_WRITE_FORBIDDEN"
                 | "USER_BANNED_IN_CHANNEL"
+                | "CHANNEL_BANNED"
                 | "CHANNEL_PRIVATE"
                 | "USER_NOT_PARTICIPANT"
                 | "CHAT_RESTRICTED"
@@ -238,13 +294,16 @@ pub(crate) async fn run_invite_group(
             return;
         }
     };
-    if cfg.account_ids.is_empty() || cfg.targets.is_empty() || cfg.group_link.trim().is_empty() {
+    let unique_account_ids = dedup_account_ids_ordered(&cfg.account_ids);
+    if unique_account_ids.is_empty() || cfg.targets.is_empty() || cfg.group_link.trim().is_empty() {
         mgr.finish_worker(task, "异常结束", "缺少操作账号、目标群组或被邀请用户名单");
         return;
     }
+    task.total = cfg.targets.len();
+    mgr.save_task_snapshot(task);
 
     let settings = mgr.storage.get_settings().unwrap_or_default();
-    let acc_map = super::load_account_map(mgr);
+    let mut acc_map = super::load_account_map(mgr);
     let mut today_str = Local::now().format("%Y-%m-%d").to_string();
     let now_dt = Local::now().naive_local();
     let mut today_counts: HashMap<String, usize> = mgr
@@ -274,10 +333,10 @@ pub(crate) async fn run_invite_group(
         None
     };
 
-    let mut used_account_ids: HashSet<String> = cfg.account_ids.iter().cloned().collect();
+    let mut used_account_ids: HashSet<String> = unique_account_ids.iter().cloned().collect();
     let standby_tag_clean = cfg.standby_tag.trim().trim_start_matches('#').trim().to_string();
     let mut pool: Vec<InviterSlot> = Vec::new();
-    for aid in &cfg.account_ids {
+    for aid in &unique_account_ids {
         if cancel.is_cancelled() {
             break;
         }
@@ -338,7 +397,7 @@ pub(crate) async fn run_invite_group(
                     lease.client().resolve_username(uname),
                 ) => res,
             } {
-                Ok(Ok(Some(peer))) => tokio::select! {
+                Ok(Ok(Some(peer))) if matches!(peer, Peer::Group(_) | Peer::Channel(_)) => tokio::select! {
                     biased;
                     _ = cancel.cancelled() => break,
                     res = tokio::time::timeout(Duration::from_secs(10), peer.to_ref()) => {
@@ -505,6 +564,18 @@ pub(crate) async fn run_invite_group(
                         break;
                     };
                     used_account_ids.insert(standby_acc.id.clone());
+                    // 先核对纯内存日配额，已达今日拉人上限的热备号无需白白建立 MTProto 会话与拉取对话列表
+                    let sb_limit = effective_account_daily_limit(
+                        cfg.daily_limit_per_account,
+                        settings.global_daily_invite_limit,
+                        &standby_acc,
+                        &settings,
+                        cur_now,
+                    );
+                    let sb_used = today_counts.get(&standby_acc.id).copied().unwrap_or(0);
+                    if sb_limit > 0 && sb_used >= sb_limit {
+                        continue;
+                    }
                     let sb_lease = match tokio::select! {
                         biased;
                         _ = cancel.cancelled() => {
@@ -528,23 +599,59 @@ pub(crate) async fn run_invite_group(
                                     m.into_iter().map(|(k, (_, p))| (k, p)).collect();
                                 lookup_dialog_peer_by_id(&peers_only, gid)
                             }
-                            Err(_) => None,
+                            Err(e) => {
+                                if cancel.is_cancelled() {
+                                    stopped_during_target = true;
+                                    break;
+                                }
+                                let err_str = e.to_string();
+                                mgr.record_account_runtime_issue_from_note(&standby_acc.id, &err_str);
+                                if matches!(
+                                    crate::tasks::classify_runtime_issue_from_note(&err_str),
+                                    Some(
+                                        crate::tasks::AccountRuntimeIssue::AuthInvalid
+                                            | crate::tasks::AccountRuntimeIssue::Frozen
+                                    )
+                                ) {
+                                    sb_lease.invalidate().await;
+                                }
+                                None
+                            }
                         }
                     } else if let Some(ref guname) = group_uname_opt {
-                        match tokio::time::timeout(
-                            Duration::from_secs(15),
-                            sb_lease.client().resolve_username(guname),
-                        )
-                        .await
-                        {
-                            Ok(Ok(Some(peer))) => tokio::time::timeout(
-                                Duration::from_secs(10),
-                                peer.to_ref(),
-                            )
-                            .await
-                            .ok()
-                            .and_then(|r| r.ok())
-                            .flatten(),
+                        match tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => {
+                                stopped_during_target = true;
+                                break;
+                            }
+                            res = tokio::time::timeout(
+                                Duration::from_secs(15),
+                                sb_lease.client().resolve_username(guname),
+                            ) => res,
+                        } {
+                            Ok(Ok(Some(peer)))
+                                if matches!(peer, Peer::Group(_) | Peer::Channel(_)) =>
+                            {
+                                tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => {
+                                        stopped_during_target = true;
+                                        break;
+                                    }
+                                    res = tokio::time::timeout(Duration::from_secs(10), peer.to_ref()) => {
+                                        res.ok().and_then(|r| r.ok()).flatten()
+                                    }
+                                }
+                            }
+                            Ok(Err(e)) => {
+                                let err_str = safe_invocation_error(&e);
+                                mgr.record_account_runtime_issue_from_note(&standby_acc.id, &err_str);
+                                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                                    sb_lease.invalidate().await;
+                                }
+                                None
+                            }
                             _ => None,
                         }
                     } else {
@@ -559,17 +666,6 @@ pub(crate) async fn run_invite_group(
                         );
                         continue;
                     };
-                    let sb_limit = effective_account_daily_limit(
-                        cfg.daily_limit_per_account,
-                        settings.global_daily_invite_limit,
-                        &standby_acc,
-                        &settings,
-                        cur_now,
-                    );
-                    let sb_used = today_counts.get(&standby_acc.id).copied().unwrap_or(0);
-                    if sb_limit > 0 && sb_used >= sb_limit {
-                        continue;
-                    }
                     let sb_label = standby_acc.display_label();
                     mgr.append_log(
                         &standby_acc.phone,
@@ -578,6 +674,7 @@ pub(crate) async fn run_invite_group(
                         &format!("已从热备池 #{standby_tag_clean} 自动顶替入池：{sb_label}"),
                     );
                     let new_idx = pool.len();
+                    acc_map.insert(standby_acc.id.clone(), standby_acc.clone());
                     pool.push(InviterSlot {
                         account_id: standby_acc.id.clone(),
                         phone: standby_acc.phone.clone(),
@@ -665,16 +762,39 @@ pub(crate) async fn run_invite_group(
             .await;
             task.countdown.clear();
             let resolved_user = match resolve_res {
-                Ok(Some(Peer::User(u))) => tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        stopped_during_target = true;
+                Ok(Some(Peer::User(u))) => {
+                    if u.is_self() || u.is_bot() || u.deleted() {
+                        let skip_msg = if u.is_self() {
+                            "目标为当前操作号自身，跳过"
+                        } else if u.is_bot() {
+                            "机器人不可拉入，跳过"
+                        } else {
+                            "目标用户已注销，跳过"
+                        };
+                        seq += 1;
+                        mgr.record_item(
+                            &task.id,
+                            &item_key,
+                            seq,
+                            &slot.label,
+                            &format!("@{uname}"),
+                            "跳过",
+                            skip_msg,
+                        );
+                        target_done = true;
                         break;
                     }
-                    res = tokio::time::timeout(Duration::from_secs(10), u.to_ref()) => {
-                        res.ok().and_then(|r| r.ok()).flatten()
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            stopped_during_target = true;
+                            break;
+                        }
+                        res = tokio::time::timeout(Duration::from_secs(10), u.to_ref()) => {
+                            res.ok().and_then(|r| r.ok()).flatten()
+                        }
                     }
-                },
+                }
                 Ok(_) => None,
                 Err(WaitOutcome::Stopped) => {
                     stopped_during_target = true;
@@ -775,8 +895,12 @@ pub(crate) async fn run_invite_group(
             match inv_res {
                 Ok(()) => {
                     seq += 1;
-                    // 若 request_with_wait 限流退避跨越了午夜，按实际发送成功日期记账避免计入昨日配额
-                    let actual_day = Local::now().format("%Y-%m-%d").to_string();
+                    // 若 request_with_wait 限流退避跨越了午夜，按实际发送成功日期记账并同步重算各槽位新号保护日上限
+                    let actual_now = Local::now().naive_local();
+                    let actual_day = actual_now.format("%Y-%m-%d").to_string();
+                    let slot_acc_id = slot.account_id.clone();
+                    let slot_label = slot.label.clone();
+                    let slot_phone = slot.phone.clone();
                     if actual_day != today_str {
                         today_str = actual_day;
                         today_counts = mgr
@@ -786,28 +910,39 @@ pub(crate) async fn run_invite_group(
                             .into_iter()
                             .map(|(k, v)| (k, v.group_invites))
                             .collect();
+                        for s in &mut pool {
+                            if let Some(acc) = acc_map.get(&s.account_id) {
+                                s.effective_limit = effective_account_daily_limit(
+                                    cfg.daily_limit_per_account,
+                                    settings.global_daily_invite_limit,
+                                    acc,
+                                    &settings,
+                                    actual_now,
+                                );
+                            }
+                        }
                     }
                     let cur = mgr
                         .storage
                         .increment_daily_quota(
-                            &slot.account_id,
+                            &slot_acc_id,
                             &today_str,
                             DailyQuotaKind::GroupInvite,
                             1,
                         )
-                        .unwrap_or_else(|_| today_counts.get(&slot.account_id).copied().unwrap_or(0) + 1);
-                    today_counts.insert(slot.account_id.clone(), cur);
+                        .unwrap_or_else(|_| today_counts.get(&slot_acc_id).copied().unwrap_or(0) + 1);
+                    today_counts.insert(slot_acc_id, cur);
                     mgr.record_item(
                         &task.id,
                         &item_key,
                         seq,
-                        &slot.label,
+                        &slot_label,
                         &format!("@{uname}"),
                         "成功",
                         &format!("已邀请进群（今日已拉 {cur} 人）"),
                     );
                     mgr.append_log(
-                        &slot.phone,
+                        &slot_phone,
                         "批量拉人进群",
                         "成功",
                         &format!("邀请 @{uname} 进入 {group_raw}"),
@@ -824,23 +959,7 @@ pub(crate) async fn run_invite_group(
                         grammers_mtsender::InvocationError::Rpc(r) => r.name.as_str(),
                         _ => "",
                     };
-                    if matches!(
-                        rpc_name,
-                        "USER_ALREADY_PARTICIPANT"
-                            | "USER_PRIVACY_RESTRICTED"
-                            | "USER_NOT_MUTUAL_CONTACT"
-                            | "USER_CHANNELS_TOO_MUCH"
-                            | "USER_KICKED"
-                            | "USER_BOT"
-                    ) {
-                        let reason = match rpc_name {
-                            "USER_ALREADY_PARTICIPANT" => "对方已在群内，跳过",
-                            "USER_PRIVACY_RESTRICTED" => "对方开启了禁止被陌生人拉群隐私设置，跳过",
-                            "USER_NOT_MUTUAL_CONTACT" => "对方限制仅双向联系人可拉群，跳过",
-                            "USER_CHANNELS_TOO_MUCH" => "对方加群数量已满，跳过",
-                            "USER_KICKED" => "对方曾被移出该群无法拉入，跳过",
-                            _ => "机器人不可拉入，跳过",
-                        };
+                    if let Some(reason) = classify_invite_target_skip_rpc(rpc_name) {
                         seq += 1;
                         mgr.record_item(
                             &task.id,
@@ -1055,6 +1174,15 @@ pub(crate) fn resolve_discussion_target(
     Some((peer_ref, reply_id))
 }
 
+/// 生成帖子互动子项的断点续跑唯一键（单帖沿用 `engage:{aid}` 兼容历史记录，多帖按 `engage:{aid}:{pidx}` 区分）。
+pub(crate) fn post_engage_item_key(multi_post: bool, account_id: &str, post_idx: usize) -> String {
+    if multi_post {
+        format!("engage:{account_id}:{post_idx}")
+    } else {
+        format!("engage:{account_id}")
+    }
+}
+
 /// 归类定向帖子互动的单号执行结果（避免开启互动概率时自然跳过被误判为「失败」且说明为空；支持手动停止标记为可续跑「未完成」）。
 pub(crate) fn classify_post_engage_result_with_cancel(
     cancelled: bool,
@@ -1215,13 +1343,14 @@ pub(crate) async fn run_post_engage(
             }
         }
     }
-    if cfg.account_ids.is_empty() {
+    let unique_account_ids = dedup_account_ids_ordered(&cfg.account_ids);
+    if unique_account_ids.is_empty() {
         mgr.finish_worker(task, "异常结束", "未选择参与互动的账号");
         return;
     }
 
     let multi_post = parsed_posts.len() > 1;
-    task.total = cfg.account_ids.len().saturating_mul(parsed_posts.len());
+    task.total = unique_account_ids.len().saturating_mul(parsed_posts.len());
     mgr.save_task_snapshot(task);
 
     let settings = mgr.storage.get_settings().unwrap_or_default();
@@ -1240,7 +1369,7 @@ pub(crate) async fn run_post_engage(
         .collect();
     let mut seq = super::next_task_item_seq_base(mgr, &task.id, skip_keys.len());
 
-    'acc_loop: for (idx, aid) in cfg.account_ids.iter().enumerate() {
+    'acc_loop: for (idx, aid) in unique_account_ids.iter().enumerate() {
         if cancel.is_cancelled() {
             break;
         }
@@ -1321,6 +1450,7 @@ pub(crate) async fn run_post_engage(
             };
 
             let mut resolve_err_note: Option<String> = None;
+            let mut resolve_fatal = false;
             let (peer_ref_opt, msg_id) = match parsed_src {
                 MessageSource::Username { username, msg_id } => {
                     let uk = username.to_ascii_lowercase();
@@ -1347,6 +1477,7 @@ pub(crate) async fn run_post_engage(
                                 mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
                                 if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                                     lease.invalidate().await;
+                                    resolve_fatal = true;
                                 }
                                 resolve_err_note = Some(err_str);
                                 None
@@ -1388,6 +1519,7 @@ pub(crate) async fn run_post_engage(
                                         )
                                     ) {
                                         lease.invalidate().await;
+                                        resolve_fatal = true;
                                     }
                                     resolve_err_note = Some(err_str);
                                 }
@@ -1420,7 +1552,33 @@ pub(crate) async fn run_post_engage(
                     &err_note,
                 );
                 mgr.recount_task_from_items(task);
+                task.summary = format!(
+                    "帖子互动进度 {}/{}：成功 {} / 失败 {}",
+                    task.processed, task.total, task.succeeded, task.failed
+                );
                 mgr.save_task_snapshot(task);
+                if resolve_fatal {
+                    for (rem_pidx, (rem_link, _)) in pending_posts.iter().skip(step_in_acc + 1) {
+                        let rem_key = post_engage_item_key(multi_post, aid, *rem_pidx);
+                        seq += 1;
+                        mgr.record_item(
+                            &task.id,
+                            &rem_key,
+                            seq,
+                            &label,
+                            rem_link,
+                            "跳过",
+                            &format!("该账号在解析阶段已异常隔离，跳过后续帖子互动：{err_note}"),
+                        );
+                    }
+                    mgr.recount_task_from_items(task);
+                    task.summary = format!(
+                        "帖子互动进度 {}/{}：成功 {} / 失败 {}",
+                        task.processed, task.total, task.succeeded, task.failed
+                    );
+                    mgr.save_task_snapshot(task);
+                    break;
+                }
                 continue;
             };
 
@@ -1598,8 +1756,12 @@ pub(crate) async fn run_post_engage(
                 && !comments.is_empty()
             {
                 let comment_tpl = &comments[(idx + *pidx) % comments.len()];
-                let rendered_comment = render_spintax(comment_tpl);
-                if !rendered_comment.trim().is_empty() {
+                let rendered_comment = crate::telegram::parser::truncate_telegram_text(
+                    render_spintax(comment_tpl).trim(),
+                    4096,
+                )
+                .into_owned();
+                if !rendered_comment.is_empty() {
                     let disc_req = tl::functions::messages::GetDiscussionMessage {
                         peer: peer_ref.into(),
                         msg_id,
@@ -1630,8 +1792,11 @@ pub(crate) async fn run_post_engage(
                                                 Ok(Err(e)) => {
                                                     if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                                                         account_fatal = true;
+                                                    } else if is_peer_flood_error(&e) {
+                                                        account_rate_limited = true;
                                                     } else if let Some(wk) = extract_wait_error(&e) {
                                                         mgr.limiter.defer(&acc.id, &limiter_target_key, wk);
+                                                        account_rate_limited = true;
                                                     }
                                                     errors.push(format!("评论失败:{}", safe_invocation_error(&e)))
                                                 }
@@ -1648,6 +1813,7 @@ pub(crate) async fn run_post_engage(
                                     account_fatal = true;
                                 } else if let Some(wk) = extract_wait_error(&e) {
                                     mgr.limiter.defer(&acc.id, &limiter_target_key, wk);
+                                    account_rate_limited = true;
                                 }
                                 errors.push(format!("获取评论区失败:{}", safe_invocation_error(&e)))
                             }
@@ -1703,6 +1869,31 @@ pub(crate) async fn run_post_engage(
             mgr.save_task_snapshot(task);
 
             if any_invalidate || account_rate_limited {
+                // 账号已认证失效/冻结或触发 FloodWait 限流中止：将其名下剩余帖子标记为跳过，保持进度条 processed/total 精确收口
+                let skip_reason = if any_invalidate {
+                    format!("该账号已提前停止后续帖子互动：{note}")
+                } else {
+                    format!("该账号触发平台限流已提前停止后续帖子互动：{note}")
+                };
+                for (rem_pidx, (rem_link, _)) in pending_posts.iter().skip(step_in_acc + 1) {
+                    let rem_key = post_engage_item_key(multi_post, aid, *rem_pidx);
+                    seq += 1;
+                    mgr.record_item(
+                        &task.id,
+                        &rem_key,
+                        seq,
+                        &label,
+                        rem_link,
+                        "跳过",
+                        &skip_reason,
+                    );
+                }
+                mgr.recount_task_from_items(task);
+                task.summary = format!(
+                    "帖子互动进度 {}/{}：成功 {} / 失败 {}",
+                    task.processed, task.total, task.succeeded, task.failed
+                );
+                mgr.save_task_snapshot(task);
                 break;
             }
             if step_in_acc + 1 < pending_posts.len() {
@@ -1719,7 +1910,7 @@ pub(crate) async fn run_post_engage(
             }
         }
 
-        if idx + 1 < cfg.account_ids.len() {
+        if idx + 1 < unique_account_ids.len() {
             let wait_s = pick_interval(cfg.interval, cfg.interval_max);
             if wait_s > 0
                 && !sleep_with_countdown(wait_s, cancel, |rem| {
@@ -1783,10 +1974,13 @@ pub(crate) async fn run_spam_appeal(
             return;
         }
     };
-    if cfg.account_ids.is_empty() {
+    let unique_account_ids = dedup_account_ids_ordered(&cfg.account_ids);
+    if unique_account_ids.is_empty() {
         mgr.finish_worker(task, "异常结束", "未选择要提交申诉的账号");
         return;
     }
+    task.total = unique_account_ids.len();
+    mgr.save_task_snapshot(task);
     let appeal_body = if cfg.appeal_text.trim().is_empty() {
         "Hello Telegram team, I believe this restriction was applied by mistake. I only use this account for normal communication with colleagues and friends, and I strictly follow Telegram Terms of Service. Could you please review and lift the limitation? Thank you very much."
             .to_string()
@@ -1798,7 +1992,7 @@ pub(crate) async fn run_spam_appeal(
     let acc_map = super::load_account_map(mgr);
     let mut seq = super::next_task_item_seq_base(mgr, &task.id, skip_keys.len());
 
-    for (idx, aid) in cfg.account_ids.iter().enumerate() {
+    for (idx, aid) in unique_account_ids.iter().enumerate() {
         if cancel.is_cancelled() {
             break;
         }
@@ -1929,6 +2123,8 @@ pub(crate) async fn run_spam_appeal(
                 mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
                 if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                     lease.invalidate().await;
+                } else if let Some(wk) = extract_wait_error(&e) {
+                    mgr.limiter.defer(&acc.id, "spambot_appeal", wk);
                 }
                 seq += 1;
                 mgr.record_item(&task.id, &item_key, seq, &label, "@SpamBot", "失败", &err_str);
@@ -1941,13 +2137,15 @@ pub(crate) async fn run_spam_appeal(
         if !first_reply.trim().is_empty()
             && matches!(r_status.as_str(), "正常" | "双向受限" | "永久受限")
         {
-            if let Ok(Some(mut fresh_acc)) = mgr.storage.get_account(&acc.id) {
-                fresh_acc.restriction_status = r_status.clone();
-                fresh_acc.restriction_note = r_note.clone();
-                fresh_acc.restriction_until = r_until.clone();
-                fresh_acc.restriction_checked_at = now_str();
-                fresh_acc.updated_at = now_str();
-                let _ = mgr.storage.upsert_account(&fresh_acc);
+            if let Some(fresh_acc) = super::account_tasks::persist_restriction_check_outcome(
+                &mgr.storage,
+                &acc.id,
+                &r_status,
+                now_str(),
+                &r_note,
+                first_reply.clone(),
+                r_until.clone(),
+            ) {
                 mgr.emit(crate::models::SseEvent::AccountUpdated(Box::new(fresh_acc)));
             }
         }
@@ -1966,6 +2164,11 @@ pub(crate) async fn run_spam_appeal(
                 "",
             );
             mgr.record_item(&task.id, &item_key, seq, &label, "@SpamBot", st, &note);
+        } else if is_spam_appeal_terminal_reply(&first_reply) {
+            // /start 初始回复已明确提示「已有审核中申诉」或「无法/永久禁止申诉」，立即按终态归类并跳过冗余后续对话
+            let (item_state, note) = classify_spam_appeal_outcome(false, None, &first_reply);
+            mgr.record_item(&task.id, &item_key, seq, &label, "@SpamBot", item_state, &note);
+            mgr.append_log(&acc.phone, "SpamBot 申诉解封", item_state, &note);
         } else {
             // 依次走标准申诉问答分支，严禁吞掉取消或 RPC 异常误报成功
             let mut submit_err: Option<String> = None;
@@ -1977,6 +2180,9 @@ pub(crate) async fn run_spam_appeal(
                 match res {
                     Ok(opt) => opt,
                     Err(e) => {
+                        if let Some(wk) = extract_wait_error(&e) {
+                            mgr.limiter.defer(&acc.id, "spambot_appeal", wk);
+                        }
                         let err_str = safe_invocation_error(&e);
                         mgr.record_account_runtime_issue_from_note(&acc.id, &err_str);
                         *submit_err = Some(err_str);
@@ -2059,7 +2265,10 @@ pub(crate) async fn run_spam_appeal(
 
         mgr.recount_task_from_items(task);
         mgr.save_task_snapshot(task);
-        if idx + 1 < cfg.account_ids.len() && cfg.interval > 0 {
+        if cancel.is_cancelled() {
+            break;
+        }
+        if idx + 1 < unique_account_ids.len() && cfg.interval > 0 {
             if !sleep_with_countdown(cfg.interval, cancel, |rem| {
                 task.countdown = format!("下个账号申诉等待 {rem}s");
                 mgr.emit_task_countdown(task);
@@ -2128,16 +2337,19 @@ pub(crate) async fn run_clean_dialogs(
             return;
         }
     };
-    if cfg.account_ids.is_empty() {
+    let unique_account_ids = dedup_account_ids_ordered(&cfg.account_ids);
+    if unique_account_ids.is_empty() {
         mgr.finish_worker(task, "异常结束", "未选择要清理会话的账号");
         return;
     }
+    task.total = unique_account_ids.len();
+    mgr.save_task_snapshot(task);
     let settings = mgr.storage.get_settings().unwrap_or_default();
     let acc_map = super::load_account_map(mgr);
     let max_per_acc = cfg.max_per_account.clamp(1, 1000);
     let mut seq = super::next_task_item_seq_base(mgr, &task.id, skip_keys.len());
 
-    for aid in &cfg.account_ids {
+    for aid in &unique_account_ids {
         if cancel.is_cancelled() {
             break;
         }
@@ -2181,6 +2393,7 @@ pub(crate) async fn run_clean_dialogs(
         let mut to_clean: Vec<PeerRef> = Vec::new();
         let mut iter = client.iter_dialogs();
         let mut fatal_clean_err: Option<String> = None;
+        let mut scan_timed_out = false;
         loop {
             if cancel.is_cancelled() || to_clean.len() >= max_per_acc {
                 break;
@@ -2207,14 +2420,7 @@ pub(crate) async fn run_clean_dialogs(
                         _ => u.deleted(),
                     };
                     if matched {
-                        let pr_res = tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => break,
-                            res = tokio::time::timeout(Duration::from_secs(10), dialog.peer().to_ref()) => res,
-                        };
-                        if let Ok(Ok(Some(pr))) = pr_res {
-                            to_clean.push(pr);
-                        }
+                        to_clean.push(dialog.peer_ref());
                     }
                 }
                 Ok(Ok(None)) => break,
@@ -2232,6 +2438,8 @@ pub(crate) async fn run_clean_dialogs(
                 Err(_) => {
                     if to_clean.is_empty() {
                         fatal_clean_err = Some("拉取对话列表超时（15s）".to_string());
+                    } else {
+                        scan_timed_out = true;
                     }
                     break;
                 }
@@ -2324,11 +2532,16 @@ pub(crate) async fn run_clean_dialogs(
             mgr.append_log(&acc.phone, "回收号清理会话", "失败", &note);
         } else {
             let note = format!(
-                "已清理 {cleaned} 个对话{}",
+                "已清理 {cleaned} 个对话{}{}",
                 if clean_errs > 0 {
                     format!("（{clean_errs} 个失败）")
                 } else {
                     String::new()
+                },
+                if scan_timed_out {
+                    "（扫描后续对话列表超时，可重跑补齐）"
+                } else {
+                    ""
                 }
             );
             mgr.record_item(&task.id, &item_key, seq, &label, &cfg.scope, "成功", &note);

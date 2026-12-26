@@ -13,8 +13,9 @@ use crate::models::{BroadcastContent, BroadcastTarget, TaskKind};
 use crate::tasks::workers::BroadcastTaskConfig;
 use crate::telegram::broadcast_ops::{
     apply_message_options, build_formatted_message, forward_message_with_options,
-    preload_content_images, resolve_forward_source, send_document_with_cache_opts,
-    send_photo_album_with_cache, send_photo_with_cache_opts, send_poll_message,
+    preload_content_images, render_poll_solution, render_validated_poll_content,
+    resolve_forward_source, send_document_with_cache_opts, send_photo_album_with_cache,
+    send_photo_with_cache_opts, send_poll_message,
 };
 use crate::telegram::group_ops::load_dialog_map;
 use crate::telegram::parser::{
@@ -113,7 +114,7 @@ pub async fn upload_media(
             .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
             .take(100)
             .collect();
-        let display_name = if clean_name.trim().is_empty() {
+        let display_name = if matches!(clean_name.trim(), "" | "." | "..") {
             "attachment.bin".to_string()
         } else {
             clean_name
@@ -240,6 +241,7 @@ pub async fn create_task(
         .filter(|t| {
             !t.account_id.is_empty()
                 && t.group_id != 0
+                && t.group_id != i64::MIN
                 && seen_targets.insert((t.account_id.clone(), t.group_id, t.topic_id))
         })
         .take(10_000)
@@ -277,35 +279,10 @@ pub async fn create_task(
         return Err(AppError::bad_request("轮次等待间隔不能超过 86400 秒。"));
     }
     let concurrency = req.concurrency.unwrap_or(1).clamp(1, 5);
-    let active_start = req.active_start.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let active_end = req.active_end.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    // 校验活跃时段格式（必须成对配置或同时留空，且严格匹配 HH:MM ASCII 数字以对齐 scheduler::NaiveTime 解析）
-    let parse_hhmm = |raw: &str| -> bool {
-        let mut parts = raw.split(':');
-        let Some(hs) = parts.next() else {
-            return false;
-        };
-        let Some(ms) = parts.next() else {
-            return false;
-        };
-        if parts.next().is_some()
-            || hs.is_empty()
-            || ms.is_empty()
-            || !hs.bytes().all(|b| b.is_ascii_digit())
-            || !ms.bytes().all(|b| b.is_ascii_digit())
-        {
-            return false;
-        }
-        chrono::NaiveTime::parse_from_str(raw, "%H:%M").is_ok()
-    };
-    if active_start.is_some() != active_end.is_some() {
-        return Err(AppError::bad_request("活跃时段需同时填写开始和结束时间（或同时留空表示全天）。"));
-    }
-    if let (Some(st), Some(ed)) = (&active_start, &active_end) {
-        if !parse_hhmm(st) || !parse_hhmm(ed) {
-            return Err(AppError::bad_request("活跃时段格式无效，需为 HH:MM（如 09:00 ~ 22:30）。"));
-        }
-    }
+    let (active_start, active_end) = crate::api::growth::validate_optional_hhmm_window(
+        &req.active_start,
+        &req.active_end,
+    )?;
 
     let slowmode_skip_secs = req.slowmode_skip_secs.unwrap_or(60).min(86_400);
     let max_units = if req.content.kind == "photo" || req.content.kind == "document" {
@@ -342,8 +319,16 @@ pub async fn create_task(
         .trim_start_matches('#')
         .trim()
         .chars()
+        .filter(|c| !c.is_control())
         .take(40)
-        .collect();
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if !req.standby_tag.trim().is_empty() && standby_tag.is_empty() {
+        return Err(AppError::bad_request(
+            "热备替补标签池格式无效（请勿仅包含 # 或控制字符；不启用热备请留空）。",
+        ));
+    }
     if !standby_tag.is_empty() && !principal.allows_tag(&standby_tag) {
         return Err(AppError::forbidden(format!(
             "当前账号无权绑定未授权的热备标签池「#{standby_tag}」"
@@ -374,9 +359,16 @@ pub async fn create_task(
     let name = req
         .name
         .as_deref()
-        .map(str::trim)
+        .map(|s| {
+            s.trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(80)
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
         .filter(|s| !s.is_empty())
-        .map(|s| s.chars().take(80).collect::<String>())
         .unwrap_or_else(|| format!("群发任务 {}", chrono::Local::now().format("%H:%M:%S")));
 
     let task = state.tasks.start_task(
@@ -548,6 +540,7 @@ pub async fn test_send_to_saved_messages(
                                 &preloaded,
                                 &empty_cache,
                                 None,
+                                req.content.silent,
                                 req.content.spoiler,
                             ),
                         ) => r,
@@ -647,14 +640,11 @@ pub async fn test_send_to_saved_messages(
                     .poll
                     .as_ref()
                     .ok_or_else(|| AppError::bad_request("缺少投票配置"))?;
-                let q = render_message_template_for_mode(&poll.question, &ctx, "plain");
-                let opts: Vec<String> = poll
-                    .options
-                    .iter()
-                    .map(|o| render_message_template_for_mode(o, &ctx, "plain").trim().to_string())
-                    .filter(|o| !o.is_empty())
-                    .take(10)
-                    .collect();
+                let (q, opts) = render_validated_poll_content(poll, &ctx)?;
+                let mut effective_poll = poll.clone();
+                if effective_poll.quiz {
+                    effective_poll.solution = render_poll_solution(poll, &ctx);
+                }
                 let step = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(AppError::bad_request("服务正在关闭，已中止试投预览")),
@@ -663,7 +653,7 @@ pub async fn test_send_to_saved_messages(
                         send_poll_message(
                             client,
                             me_peer,
-                            poll,
+                            &effective_poll,
                             &q,
                             &opts,
                             true,

@@ -982,7 +982,12 @@ pub async fn resolve_recipient_peer(
             if u.id().bare_id() != Some(recipient.user_id) {
                 return ResolvePeerOutcome::Failed("发送账号解析到的成员身份不匹配或不可用".into());
             }
-            match tokio::time::timeout(Duration::from_secs(10), u.to_ref()).await {
+            let ref_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return ResolvePeerOutcome::Stopped,
+                r = tokio::time::timeout(Duration::from_secs(10), u.to_ref()) => r,
+            };
+            match ref_res {
                 Ok(Ok(Some(r))) => ResolvePeerOutcome::Resolved(r),
                 Ok(_) => ResolvePeerOutcome::Failed(if same_account {
                     "发送账号解析到的成员身份不匹配或不可用".into()
@@ -1099,7 +1104,9 @@ where
                 sender_client.invoke(&typing_req),
             ) => r,
         };
+        let mut typing_ok = true;
         if let Ok(Err(e)) = typing_res {
+            typing_ok = false;
             if let Some(wk) = extract_wait_error(&e) {
                 limiter.defer(account_id, target_key, wk);
                 if let crate::error::WaitKind::FloodWait(secs) = wk {
@@ -1118,12 +1125,16 @@ where
             {
                 return DirectSendOutcome::StopWithReason("失败".into(), safe_invocation_error(&e));
             }
+        } else if typing_res.is_err() {
+            typing_ok = false;
         }
-        let pause_ms = rand::Rng::random_range(&mut rand::rng(), 900u64..=2100u64);
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return DirectSendOutcome::Stopped,
-            _ = tokio::time::sleep(Duration::from_millis(pause_ms)) => {}
+        if typing_ok {
+            let pause_ms = rand::Rng::random_range(&mut rand::rng(), 900u64..=2100u64);
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return DirectSendOutcome::Stopped,
+                _ = tokio::time::sleep(Duration::from_millis(pause_ms)) => {}
+            }
         }
     }
 
@@ -1158,6 +1169,7 @@ where
                             preloaded_images,
                             photo_cache,
                             None,
+                            content.silent,
                             content.spoiler,
                         )
                         .await

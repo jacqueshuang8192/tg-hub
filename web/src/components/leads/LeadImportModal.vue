@@ -2,9 +2,15 @@
 /**
  * 外部客户名单批量导入 CRM 线索池弹窗（支持 @username 在线解析补全 ID、纯数字 ID 与 TXT/CSV 载入）。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { Upload } from 'lucide-vue-next'
-import { accountLabel, api, isAccountUnavailable, type LeadFunnelStats } from '../../api/client'
+import {
+  accountLabel,
+  api,
+  isAccountUnavailable,
+  type LeadCrmStatus,
+  type LeadFunnelStats,
+} from '../../api/client'
 import { store, toast } from '../../stores/app'
 import { useEscapeKey } from '../../composables/useEscapeKey'
 import AppSelect from '../AppSelect.vue'
@@ -26,9 +32,24 @@ const importText = ref('')
 const importAccountId = ref('')
 const importTag = ref('外部导入')
 const importNote = ref('')
+const importStatus = ref<LeadCrmStatus>('new')
 const importingLeads = ref(false)
 const importFailedList = ref<string[]>([])
 const healthyAccounts = computed(() => store.accounts.filter((a) => !isAccountUnavailable(a.status)))
+let isUnmounted = false
+const activeReaders = new Set<FileReader>()
+
+onBeforeUnmount(() => {
+  isUnmounted = true
+  for (const r of activeReaders) {
+    try {
+      r.abort()
+    } catch {
+      /* ignore */
+    }
+  }
+  activeReaders.clear()
+})
 
 watch(
   () => props.open,
@@ -60,14 +81,20 @@ function onLoadImportFile(e: Event) {
     return
   }
   const reader = new FileReader()
+  activeReaders.add(reader)
   reader.onload = () => {
-    if (importingLeads.value) return
+    activeReaders.delete(reader)
+    if (isUnmounted || importingLeads.value) return
     const content = typeof reader.result === 'string' ? reader.result : ''
     importText.value = importText.value.trim() ? `${importText.value.trim()}\n${content}` : content
     toast(`已载入文件 ${f.name}`, 'info')
   }
   reader.onerror = () => {
-    toast('读取名单文件失败，请确认文件编码为 UTF-8', 'error')
+    activeReaders.delete(reader)
+    if (!isUnmounted) toast('读取名单文件失败，请确认文件编码为 UTF-8', 'error')
+  }
+  reader.onabort = () => {
+    activeReaders.delete(reader)
   }
   reader.readAsText(f)
   input.value = ''
@@ -76,15 +103,22 @@ function onLoadImportFile(e: Event) {
 async function submitImportLeads() {
   if (importingLeads.value) return
   if (!importText.value.trim()) return toast('请粘贴或上传包含 @用户名 / 用户 ID 的外部名单', 'error')
+  const rawTag = importTag.value.trim()
+  const cleanTag = rawTag.replace(/^#+/, '').replace(/[\u0000-\u001F\u007F]/g, '').trim()
+  if (rawTag && !cleanTag) {
+    return toast('默认来源标签无效（请勿仅包含 # 或控制字符；不打标签请留空）', 'error')
+  }
   importingLeads.value = true
   importFailedList.value = []
   try {
     const res = await api.importLeadPool({
       text: importText.value,
       account_id: importAccountId.value || undefined,
-      tag: importTag.value.trim(),
+      tag: cleanTag,
       note: importNote.value.trim(),
+      status: importStatus.value,
     })
+    if (isUnmounted) return
     importFailedList.value = res.failed_usernames || []
     toast(
       `外部名单入池完成：成功 ${res.imported} 条（解析 @用户名 ${res.resolved_usernames}，直接 ID ${res.direct_ids}${
@@ -98,9 +132,9 @@ async function submitImportLeads() {
       emit('close')
     }
   } catch (e: any) {
-    toast(e.message || '导入外部线索失败', 'error')
+    if (!isUnmounted) toast(e?.message || '导入外部线索失败', 'error')
   } finally {
-    importingLeads.value = false
+    if (!isUnmounted) importingLeads.value = false
   }
 }
 </script>
@@ -132,7 +166,7 @@ async function submitImportLeads() {
         </label>
       </div>
       <p class="text-xs text-[var(--muted)]">
-        支持粘贴多行 <code>@username</code>、<code>https://t.me/xxx</code>、纯数字 <code>user_id</code> 或导出 CSV 内容；带 <code>user_id</code> 列的 CSV 将直接免 RPC 导入并保留用户名/姓名/手机号（上限 5000 条），纯 @用户名将在线解析补全 ID 并自动跳过机器人/注销号（单次上限 50 个，已转化客户进度绝不被覆盖）。
+        支持粘贴多行 <code>@username</code>、<code>https://t.me/xxx</code>、纯数字 <code>user_id</code> 或系统导出的 <code>lead-pool.csv</code>；带 <code>user_id</code> 列的 CSV 将直接免 RPC 无损导入并自动保留逐行用户名/姓名/手机号/标签/阶段/备注/来源群/会员标记（上限 5000 条），纯 @用户名将在线解析补全 ID 并自动跳过机器人/注销号（单次上限 50 个，已有高阶段转化进度绝不倒退）。
       </p>
       <textarea
         v-model="importText"
@@ -152,13 +186,28 @@ async function submitImportLeads() {
           />
         </div>
         <div>
-          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">统一来源标签</label>
-          <input v-model="importTag" class="input text-xs" placeholder="如：投放表单 / 老客户回归" />
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">默认跟进阶段（CSV 含 status 列时优先原行）</label>
+          <AppSelect
+            v-model="importStatus"
+            :options="[
+              { value: 'new', label: '新线索 (new)' },
+              { value: 'contacted', label: '已触达 (contacted)' },
+              { value: 'replied', label: '已回复 (replied)' },
+              { value: 'converted', label: '已转化 (converted)' },
+              { value: 'ignored', label: '已忽略 (ignored)' },
+            ]"
+          />
         </div>
       </div>
-      <div>
-        <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">统一跟进备注（选填）</label>
-        <input v-model="importNote" class="input text-xs" placeholder="例如：12月广告投放线索" />
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">默认来源标签（CSV 含 tag 列时优先原行）</label>
+          <input v-model="importTag" class="input text-xs" placeholder="如：投放表单 / 老客户回归" />
+        </div>
+        <div>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">默认跟进备注（CSV 含 note 列时优先原行）</label>
+          <input v-model="importNote" class="input text-xs" placeholder="例如：12月广告投放线索" />
+        </div>
       </div>
       <div
         v-if="importFailedList.length > 0"

@@ -55,9 +55,17 @@ const quickTags = computed(() => {
 
 function parsedTagList(): string[] {
   return tagsText.value
-    .split(/[,，\n;]+/)
-    .map((s) => s.trim().replace(/^#/, ''))
+    .split(/[,，\n;；]+/)
+    .map((s) => s.trim().replace(/^#+/, '').replace(/[\u0000-\u001F\u007F]/g, '').trim())
     .filter(Boolean)
+}
+
+function validateInitialTags(): boolean {
+  if (tagsText.value.trim() && parsedTagList().length === 0) {
+    toast('初始分组标签格式无效（请勿仅包含 #、分隔符或控制字符；不打标签请留空）', 'error')
+    return false
+  }
+  return true
 }
 
 function isQuickTagActive(tag: string): boolean {
@@ -81,6 +89,7 @@ let tickTimer: number | null = null
 let pollInFlight = false
 let qrPollGen = 0
 let openSeq = 0
+let isUnmounted = false
 
 const qrSvgHtml = computed(() => {
   if (!qrUrl.value) return ''
@@ -317,7 +326,7 @@ async function testProxy() {
             mode: conn.value.mode,
             proxy_type: conn.value.proxy_type,
             addr: conn.value.addr.trim(),
-            port: Number(conn.value.port),
+            port: Number(conn.value.port) || 0,
             username: conn.value.username,
             password: conn.value.password,
           },
@@ -325,15 +334,15 @@ async function testProxy() {
     if (seq !== testProxySeq || !props.open) return
     testResult.value = res
   } catch (e: any) {
-    if (seq !== testProxySeq || !props.open) return
+    if (isUnmounted || seq !== testProxySeq || !props.open) return
     testResult.value = {
       ok: false,
       latency_ms: 0,
       target: 'Telegram DC2',
-      message: e.message || '测速失败',
+      message: e?.message || '测速失败',
     }
   } finally {
-    if (seq === testProxySeq) testing.value = false
+    if (!isUnmounted && seq === testProxySeq) testing.value = false
   }
 }
 
@@ -386,6 +395,7 @@ async function startPhoneLogin() {
   if (netChoice.value === 'pool' && !selectedProxyId.value) {
     return toast('请先从代理资产池选择一个节点，或切换为其他网络模式', 'error')
   }
+  if (!validateInitialTags()) return
   if (!validateManualProxyIfNeeded()) return
   busy.value = true
   try {
@@ -396,7 +406,7 @@ async function startPhoneLogin() {
       netChoice.value === 'pool' ? undefined : conn.value,
       netChoice.value === 'pool' ? selectedProxyId.value : undefined,
     )
-    if (!props.open) {
+    if (isUnmounted || !props.open) {
       void api.phoneLoginCancel(res.login_id).catch(() => {})
       return
     }
@@ -405,9 +415,9 @@ async function startPhoneLogin() {
     note.value = res.note
     toast('验证码已请求，请查收 Telegram 通知', 'success')
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '请求验证码失败', 'error')
   } finally {
-    busy.value = false
+    if (!isUnmounted) busy.value = false
   }
 }
 
@@ -419,6 +429,7 @@ async function startQrLogin() {
   if (netChoice.value === 'pool' && !selectedProxyId.value) {
     return toast('请先从代理资产池选择一个节点，或切换为其他网络模式', 'error')
   }
+  if (!validateInitialTags()) return
   if (!validateManualProxyIfNeeded()) return
   busy.value = true
   stopQrTimers()
@@ -433,7 +444,7 @@ async function startQrLogin() {
       netChoice.value === 'pool' ? undefined : conn.value,
       netChoice.value === 'pool' ? selectedProxyId.value : undefined,
     )
-    if (!props.open) {
+    if (isUnmounted || !props.open) {
       void api.qrLoginCancel(res.login_id).catch(() => {})
       return
     }
@@ -444,9 +455,9 @@ async function startQrLogin() {
     note.value = res.note
     startQrTimers()
   } catch (e: any) {
-    toast(e.message || '生成二维码失败', 'error')
+    if (!isUnmounted) toast(e?.message || '生成二维码失败', 'error')
   } finally {
-    busy.value = false
+    if (!isUnmounted) busy.value = false
   }
 }
 
@@ -457,7 +468,7 @@ async function pollQrOnce() {
   pollInFlight = true
   try {
     const res = await api.qrLoginPoll(targetLoginId, remark.value, parsedTagList())
-    if (gen !== qrPollGen || !props.open || loginId.value !== targetLoginId || stage.value !== 'qr_waiting') return
+    if (isUnmounted || gen !== qrPollGen || !props.open || loginId.value !== targetLoginId || stage.value !== 'qr_waiting') return
     if (res.stage === 'waiting') {
       if (res.qr_url) qrUrl.value = res.qr_url
       if (res.expires_at) qrExpiresAt.value = res.expires_at
@@ -475,12 +486,12 @@ async function pollQrOnce() {
       emit('close')
     }
   } catch (e: any) {
-    if (gen !== qrPollGen || !props.open || loginId.value !== targetLoginId) return
+    if (isUnmounted || gen !== qrPollGen || !props.open || loginId.value !== targetLoginId) return
     // 若会话已过期或服务端报错，暂停轮询并提示用户重新生成
     stopQrTimers()
-    note.value = `扫码轮询中断：${e.message || '连接异常'}，可点击下方「手动刷新二维码」重试。`
+    note.value = `扫码轮询中断：${e?.message || '连接异常'}，可点击下方「手动刷新二维码」重试。`
   } finally {
-    if (gen === qrPollGen) pollInFlight = false
+    if (!isUnmounted && gen === qrPollGen) pollInFlight = false
   }
 }
 
@@ -489,10 +500,14 @@ async function submitSecret() {
   if (!secret.value.trim()) {
     return toast(stage.value === 'password_required' ? '请输入两步验证密码' : '请输入 Telegram 验证码', 'error')
   }
+  if (!validateInitialTags()) return
+  const targetLoginId = loginId.value
+  const curMode = loginMode.value
   busy.value = true
   try {
-    if (loginMode.value === 'qr') {
-      const res = await api.qrLoginPassword(loginId.value, secret.value, remark.value, parsedTagList())
+    if (curMode === 'qr') {
+      const res = await api.qrLoginPassword(targetLoginId, secret.value, remark.value, parsedTagList())
+      if (isUnmounted || loginId.value !== targetLoginId) return
       if (res.stage === 'completed') {
         toast('扫码 + 2FA 验证成功，已保存为主号', 'success')
         loginId.value = ''
@@ -500,7 +515,8 @@ async function submitSecret() {
       }
       return
     }
-    const res = await api.phoneLoginSubmit(loginId.value, secret.value, remark.value, parsedTagList())
+    const res = await api.phoneLoginSubmit(targetLoginId, secret.value, remark.value, parsedTagList())
+    if (isUnmounted || loginId.value !== targetLoginId) return
     if (res.stage === 'password_required') {
       stage.value = 'password_required'
       secret.value = ''
@@ -511,9 +527,9 @@ async function submitSecret() {
       emit('close')
     }
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '验证提交失败', 'error')
   } finally {
-    busy.value = false
+    if (!isUnmounted) busy.value = false
   }
 }
 
@@ -525,6 +541,7 @@ useEscapeKey(
 )
 
 onBeforeUnmount(() => {
+  isUnmounted = true
   stopQrTimers()
   if (loginId.value) {
     const id = loginId.value
@@ -696,7 +713,7 @@ onBeforeUnmount(() => {
               当前代理资产池暂无节点，请先在账号页「代理池」导入节点，或切换「手动代理」输入独立代理。
             </div>
           </div>
-          <div v-if="netChoice === 'proxy'" class="surface-muted grid grid-cols-2 gap-2.5 p-3">
+          <form v-if="netChoice === 'proxy'" class="surface-muted grid grid-cols-2 gap-2.5 p-3" @submit.prevent>
             <AppSelect
               v-model="conn.proxy_type"
               :options="[
@@ -715,14 +732,15 @@ onBeforeUnmount(() => {
               class="input mono col-span-2"
               placeholder="代理 IP 或域名"
             />
-            <input v-model="conn.username" class="input" placeholder="用户名（可选）" />
+            <input v-model="conn.username" autocomplete="off" class="input" placeholder="用户名（可选）" />
             <input
               v-model="conn.password"
               type="password"
+              autocomplete="new-password"
               class="input"
               placeholder="密码（可选）"
             />
-          </div>
+          </form>
           <div
             v-if="testResult"
             class="flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs"
@@ -775,9 +793,10 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- 验证码 / 2FA 密码输入区 -->
-        <div
+        <form
           v-if="stage === 'code_sent' || stage === 'password_required'"
           class="rounded-[6px] bg-[var(--accent-soft)] p-3.5"
+          @submit.prevent="submitSecret"
         >
           <label class="mb-1.5 block text-xs font-semibold text-[var(--accent)]">
             {{ stage === 'password_required' ? '请输入两步验证（2FA）密码' : '请输入 Telegram 登录验证码' }}
@@ -785,13 +804,14 @@ onBeforeUnmount(() => {
           <input
             v-model="secret"
             :type="stage === 'password_required' ? 'password' : 'text'"
+            :autocomplete="stage === 'password_required' ? 'current-password' : 'one-time-code'"
             class="input"
             @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); submitSecret() } }"
           />
           <p v-if="stage === 'password_required'" class="mt-2 text-[11.5px] text-amber-700 dark:text-amber-300">
             提示：请核对大小写后再提交，短时间内连续输错多次可能触发 Telegram 406 登录冷却。
           </p>
-        </div>
+        </form>
       </div>
 
       <div class="mt-6 flex items-center justify-between gap-2">

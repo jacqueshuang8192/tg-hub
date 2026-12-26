@@ -5,7 +5,7 @@
  * 将原本纵向堆叠的 11 张次级榜单卡片收口为按业务主题切换的清晰双栏工作台，
  * 完整保留全部下钻入口、死群清理/一键退死群操作与配额护栏进度条。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   Activity,
   Bot,
@@ -68,6 +68,11 @@ watch(
 
 const cleaningDeadGroups = ref(false)
 const leavingDeadGroups = ref(false)
+let isUnmounted = false
+
+onBeforeUnmount(() => {
+  isUnmounted = true
+})
 
 const accountStats = computed(() => store.dashboard?.account_stats || [])
 const opBreakdown = computed(() => store.dashboard?.op_breakdown || [])
@@ -81,6 +86,7 @@ const operatorWorkload = computed(() => store.dashboard?.operator_workload || []
 const failureReasons = computed(() => store.dashboard?.failure_reasons || [])
 const topAutoReplyRules = computed(() => store.dashboard?.top_auto_reply_rules || [])
 const warmupSummary = computed(() => store.dashboard?.warmup_summary || null)
+const botsSummary = computed(() => store.dashboard?.bots_summary || null)
 
 const maxRuleHits = computed(() =>
   Math.max(1, ...topAutoReplyRules.value.map((r) => r.hit_count || 0)),
@@ -227,10 +233,11 @@ async function cleanAllDeadGroups() {
       confirmText: '确认清理',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     const group_ids = targets.map((g) => g.group_id).filter((id): id is number => id !== null)
     const group_titles = targets.map((g) => g.group_title).filter(Boolean)
     const res = await api.cleanDeadGroupsFromPresets({ group_ids, group_titles })
+    if (isUnmounted) return
     const deletedHint =
       res.deleted_presets && res.deleted_presets > 0
         ? `（并自动删除 ${res.deleted_presets} 套已空预设）`
@@ -238,37 +245,39 @@ async function cleanAllDeadGroups() {
     toast(`已清理 ${res.updated_presets} 套预设中共 ${res.removed_targets} 条死群目标${deletedHint}`, 'success')
     await Promise.all([refreshPresets(), refreshDashboard()])
   } catch (e: any) {
-    toast(e.message || '清理失败', 'error')
+    if (!isUnmounted) toast(e?.message || '清理失败', 'error')
   } finally {
-    cleaningDeadGroups.value = false
+    if (!isUnmounted) cleaningDeadGroups.value = false
   }
 }
 
 async function leaveAllDeadGroups() {
   if (leavingDeadGroups.value || cleaningDeadGroups.value || deadGroups.value.length === 0) return
+  const snapshot = [...deadGroups.value]
   leavingDeadGroups.value = true
   try {
     const ok = await askConfirm({
       title: '一键发起退出死群任务',
-      message: `将根据各账号本地已加群缓存与目标预设，自动找出持有这 ${deadGroups.value.length} 个连续失败死群的健康账号并启动批量退群任务（自动跳过群主保护）。\n\n退出后不可自动撤回，确认继续？`,
+      message: `将根据各账号本地已加群缓存与目标预设，自动找出持有这 ${snapshot.length} 个连续失败死群的健康账号并启动批量退群任务（自动跳过群主保护）。\n\n退出后不可自动撤回，确认继续？`,
       confirmText: '立即退死群',
       danger: true,
     })
-    if (!ok) return
-    const group_ids = deadGroups.value
+    if (!ok || isUnmounted) return
+    const group_ids = snapshot
       .map((g) => g.group_id)
       .filter((id): id is number => id !== null)
-    const group_titles = deadGroups.value.map((g) => g.group_title).filter(Boolean)
+    const group_titles = snapshot.map((g) => g.group_title).filter(Boolean)
     const res = await api.leaveDeadGroups({ group_ids, group_titles, interval: 5, interval_max: 12 })
+    if (isUnmounted) return
     toast(
       `已启动死群退群任务（共 ${res.target_count} 个目标${res.skipped_creators > 0 ? `，保护跳过群主 ${res.skipped_creators} 个` : ''}）`,
       'success',
     )
     store.detailTaskId = res.task.id
   } catch (e: any) {
-    toast(e.message || '发起退死群失败', 'error')
+    if (!isUnmounted) toast(e?.message || '发起退死群失败', 'error')
   } finally {
-    leavingDeadGroups.value = false
+    if (!isUnmounted) leavingDeadGroups.value = false
   }
 }
 </script>
@@ -748,9 +757,10 @@ async function leaveAllDeadGroups() {
     </div>
 
     <!-- ================================================================ -->
-    <!-- Tab 4: 客服与自动回复（规则命中榜 + 团队工作量）                    -->
+    <!-- Tab 4: 客服与自动回复（规则命中榜 + 团队工作量 + 多 Bot 矩阵）     -->
     <!-- ================================================================ -->
-    <div v-else class="grid grid-cols-1 divide-y divide-[var(--line-subtle)] lg:grid-cols-2 lg:divide-x lg:divide-y-0">
+    <div v-else class="divide-y divide-[var(--line-subtle)]">
+    <div class="grid grid-cols-1 divide-y divide-[var(--line-subtle)] lg:grid-cols-2 lg:divide-x lg:divide-y-0">
       <!-- 自动回复规则命中榜 -->
       <div class="p-5">
         <div class="mb-3 flex items-center justify-between gap-2">
@@ -832,6 +842,81 @@ async function leaveAllDeadGroups() {
           </button>
         </div>
       </div>
+    </div>
+
+    <!-- 多 Bot 矩阵实时运行态与受众健康概览（仅管理员/运营且已接入 Bot 时呈现） -->
+    <div v-if="!isSupportRole && botsSummary && botsSummary.total > 0" class="p-5">
+      <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-2">
+          <Bot class="h-3.5 w-3.5 text-[var(--accent)]" />
+          <h4 class="text-[13.5px] font-semibold text-[var(--ink)]">多 Bot 矩阵实时态势</h4>
+          <span class="badge badge-blue !px-1.5 !py-0 !text-[10.5px] tabular-nums">
+            托管中 {{ botsSummary.polling + (botsSummary.webhook_hosted || 0) }}/{{ botsSummary.total }}
+          </span>
+          <span
+            v-if="(botsSummary.error_bots || 0) > 0"
+            class="badge badge-red !px-1.5 !py-0 !text-[10.5px] tabular-nums"
+          >
+            {{ botsSummary.error_bots }} 个异常
+          </span>
+        </div>
+        <button
+          type="button"
+          class="text-[11.5px] font-medium text-[var(--accent)] hover:underline"
+          @click="emit('navigate', 'bots')"
+        >
+          进入 Bot 矩阵
+        </button>
+      </div>
+      <div class="mb-3 flex flex-wrap items-center gap-x-6 gap-y-1.5 rounded-[9px] bg-[var(--surface-alt)] px-3.5 py-2.5 text-xs tabular-nums">
+        <div>
+          <span class="text-[var(--muted)]">长轮询 / Webhook </span>
+          <strong class="text-[var(--ink)]">{{ botsSummary.polling }} / {{ botsSummary.webhook_hosted || 0 }}</strong>
+        </div>
+        <div>
+          <span class="text-[var(--muted)]">活跃受众 </span>
+          <strong class="text-emerald-600 dark:text-emerald-400">{{ botsSummary.active_subscribers ?? botsSummary.subscribers }}</strong>
+          <span v-if="(botsSummary.blocked_subscribers || 0) > 0" class="ml-1 text-[11px] text-[var(--muted)]">
+            (失效 {{ botsSummary.blocked_subscribers }})
+          </span>
+        </div>
+        <div>
+          <span class="text-[var(--muted)]">累计收发 </span>
+          <strong class="text-[var(--ink)]">收 {{ botsSummary.total_received ?? 0 }} / 发 {{ botsSummary.total_sent ?? 0 }}</strong>
+        </div>
+      </div>
+      <div
+        v-if="botsSummary.top_bots && botsSummary.top_bots.length > 0"
+        class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3"
+      >
+        <button
+          v-for="b in botsSummary.top_bots"
+          :key="b.id"
+          type="button"
+          class="flex cursor-pointer items-center justify-between gap-2 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface)] px-3 py-2 text-left text-xs transition hover:border-[var(--accent)]"
+          @click="store.botsPresetAction = { botId: b.id }; emit('navigate', 'bots')"
+        >
+          <div class="min-w-0">
+            <div class="flex items-center gap-1.5">
+              <span
+                class="h-1.5 w-1.5 shrink-0 rounded-full"
+                :class="b.status === '正常' ? 'bg-emerald-500' : 'bg-rose-500'"
+              ></span>
+              <span class="truncate font-medium text-[var(--ink)]">{{ b.label }}</span>
+            </div>
+            <div class="mt-0.5 text-[11px] text-[var(--muted)] tabular-nums">
+              活跃 {{ b.active_subscribers }} · 收 {{ b.received_count }} / 发 {{ b.sent_count }}
+            </div>
+          </div>
+          <span
+            class="badge shrink-0 !px-1.5 !py-0 !text-[10px]"
+            :class="b.mode === 'polling' ? 'badge-green' : b.mode === 'webhook' ? 'badge-blue' : 'badge-gray'"
+          >
+            {{ b.mode === 'polling' ? '长轮询' : b.mode === 'webhook' ? 'Webhook' : '待机' }}
+          </span>
+        </button>
+      </div>
+    </div>
     </div>
   </section>
 </template>

@@ -5,7 +5,8 @@
 //! AI + 企业知识库私聊兜底、单发/全量订阅者群发广播、订阅者与关联群组目录管理，以及一键设为系统告警 Bot。
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use axum::Json;
@@ -17,13 +18,13 @@ use crate::api::AppState;
 use crate::auth::AuthPrincipal;
 use crate::error::{AppError, AppResult};
 use crate::models::{
-    BotAutoReplyRule, BotCommandItem, BotInlineArticle, BotInlineButton, BotSubscriberRecord,
-    ManagedBotPublicView, ManagedBotRecord,
+    AppSettings, BotAutoReplyRule, BotCommandItem, BotInlineArticle, BotInlineButton,
+    BotSubscriberRecord, ManagedBotPublicView, ManagedBotRecord,
 };
 use crate::notify::validate_telegram_bot_token;
 use crate::storage::now_str;
 use crate::telegram::bot_ops::{
-    BotActivityEvent, BotAlbumPhotoPart, BotDefaultAdminRights, BotMenuButtonConfig, BotPollConfig,
+    BotActivityEvent, BotAlbumPhotoPart, BotApiError, BotDefaultAdminRights, BotMenuButtonConfig, BotPollConfig,
     BotRunnerManager, BotStarsInvoiceConfig, audit_single_bot_group,
     build_self_hosted_bot_webhook_url, compute_bot_analytics, compute_bot_campaign_stats,
     compute_bot_matrix_analytics, create_bot_stars_invoice_link,
@@ -34,18 +35,19 @@ use crate::telegram::bot_ops::{
     fetch_bot_star_transactions, filter_bot_broadcast_targets_with_tag,
     generate_bot_webhook_secret, is_harmless_webhook_probe,
     normalize_admin_forward_config, normalize_bot_antispam_whitelist, normalize_bot_command_scope,
-    normalize_bot_language_code,
+    normalize_bot_duty_window, normalize_bot_language_code, normalize_bot_react_emoji,
     normalize_group_captcha_timeout_mins, parse_batch_bot_import_lines, parse_bot_chat_target_and_thread,
     parse_bot_relay_source,
     parse_bot_subscribers_import_lines, perform_bot_chat_action_ext, perform_bot_chat_governance,
     perform_bot_forum_topic_action, perform_bot_message_action, perform_bot_set_chat_permissions,
-    pin_bot_chat_message, process_bot_updates_batch,
+    pin_bot_chat_message, process_bot_updates_batch_with_mode,
     refund_bot_star_payment, relay_bot_message, resolve_multi_bot_target_reply_markup,
     resolve_send_bot_reply_markup,
     revoke_bot_chat_invite_link, sanitize_bot_reply_keyboard,
     select_bot_group_subscribers_for_audit, send_bot_document_bytes, send_bot_document_file_id,
-    send_bot_media_group, send_bot_media_group_bytes, send_bot_message_full,
-    send_bot_message_with_markup, send_bot_photo_bytes_ext, send_bot_photo_file_id, send_bot_poll,
+    send_bot_media_group, send_bot_media_group_bytes, send_bot_message_ext,
+    send_bot_message_full_with_effect,
+    send_bot_photo_bytes_ext, send_bot_photo_file_id, send_bot_poll,
     send_bot_stars_invoice,
     set_bot_chat_photo_bytes, set_bot_default_admin_rights_on_tg, set_bot_menu_button_on_tg,
     set_bot_webhook_on_tg, should_skip_matrix_broadcast_duplicate,
@@ -55,12 +57,173 @@ use crate::telegram::bot_ops::{
     validate_bot_auto_replies, validate_bot_chat_action_params_ext,
     validate_bot_force_sub_config, validate_bot_inline_articles,
     validate_bot_keyboard_mode_for_batch, validate_bot_media_group_photos,
-    validate_bot_stars_invoice, validate_bot_stars_refund, validate_bot_token_rotation_identity,
+    validate_bot_stars_invoice, validate_bot_stars_refund, validate_bot_text_and_photo_url,
+    validate_bot_token_rotation_identity,
     validate_inline_buttons,
     verify_bot_webhook_secret,
 };
 
+/// 单个面板最多托管的 Telegram Bot 数量上限。
+pub const MAX_MANAGED_BOTS: usize = 200;
+
+/// 自托管 Bot Webhook 并发处理上限与待处理排队容量（防止恶意洪泛或上游抖动导致任务无限堆积 OOM）。
+const BOT_WEBHOOK_MAX_CONCURRENCY: usize = 64;
+const BOT_WEBHOOK_MAX_PENDING: usize = 256;
+
+static BOT_WEBHOOK_SEMAPHORE: LazyLock<Arc<tokio::sync::Semaphore>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(BOT_WEBHOOK_MAX_CONCURRENCY)));
+static BOT_WEBHOOK_PENDING: AtomicUsize = AtomicUsize::new(0);
+
+/// Webhook 后台派发队列占位守卫（离开作用域时自动归还 pending 计数，确保 panic 安全）。
+pub struct BotWebhookPendingGuard {
+    counter: &'static AtomicUsize,
+}
+
+impl Drop for BotWebhookPendingGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// 原子预占一个 Webhook 处理配额；超过 `max_pending` 上限时拒绝并返回 `None`（交由 Telegram 官方重试）。
+pub fn try_reserve_bot_webhook_slot(
+    counter: &'static AtomicUsize,
+    max_pending: usize,
+) -> Option<BotWebhookPendingGuard> {
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        if cur >= max_pending {
+            return None;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(BotWebhookPendingGuard { counter }),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// 清洗用户上传 multipart 文件名：剥离路径分隔符（`/`、`\`）与控制字符/引号，防 Header 注入与日志伪造。
+pub(crate) fn sanitize_bot_upload_filename(raw: &str, fallback: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '"' | '\'' | ';'))
+        .take(120)
+        .collect();
+    let trimmed = cleaned.trim().trim_start_matches('.').trim();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// 严格校验并归一化上传字段的 MIME `Content-Type`（仅允许标准 `type/subtype`，彻底阻断 `\r\n` 头注入与任意参数污染）。
+pub(crate) fn sanitize_bot_upload_content_type(raw: &str, fallback: &str) -> String {
+    let base = raw.split(';').next().unwrap_or("").trim();
+    if base.len() < 3 || base.len() > 80 {
+        return fallback.to_string();
+    }
+    let Some((major, minor)) = base.split_once('/') else {
+        return fallback.to_string();
+    };
+    let is_token = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'+' | b'_'))
+    };
+    if is_token(major) && is_token(minor) {
+        format!("{}/{}", major.to_ascii_lowercase(), minor.to_ascii_lowercase())
+    } else {
+        fallback.to_string()
+    }
+}
+
+/// 从标准 Telegram Bot Token（`<bot_user_id>:<secret>`）提取正向数字 Bot User ID。
+pub fn extract_bot_user_id_from_token(token: &str) -> Option<i64> {
+    let (id_part, secret) = token.trim().split_once(':')?;
+    if id_part.is_empty() || secret.is_empty() || !id_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    id_part.parse::<i64>().ok().filter(|&id| id > 0)
+}
+
+/// 检查目标 Token 或解析出的 `bot_user_id` 是否与现有托管 Bot 冲突（同时拦截同 Token 重复及同 Bot 轮换 Token 后重复添加）。
+pub fn find_duplicate_managed_bot<'a>(
+    existing: &'a [ManagedBotRecord],
+    token: &str,
+    resolved_bot_user_id: Option<i64>,
+    ignore_record_id: Option<&str>,
+) -> Option<&'a ManagedBotRecord> {
+    let clean_token = token.trim();
+    let candidate_uid = resolved_bot_user_id
+        .filter(|&id| id > 0)
+        .or_else(|| extract_bot_user_id_from_token(clean_token));
+    existing.iter().find(|b| {
+        if ignore_record_id.is_some_and(|ig| b.id == ig) {
+            return false;
+        }
+        if b.token == clean_token {
+            return true;
+        }
+        if let Some(uid) = candidate_uid {
+            let existing_uid = if b.bot_user_id > 0 {
+                Some(b.bot_user_id)
+            } else {
+                extract_bot_user_id_from_token(&b.token)
+            };
+            if existing_uid == Some(uid) {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+/// 可取消的异步等待；返回 `true` 表示等待正常完成，`false` 表示期间系统停机取消。
+async fn sleep_cancel_aware(
+    cancel: &tokio_util::sync::CancellationToken,
+    dur: Duration,
+) -> bool {
+    if dur.is_zero() {
+        return !cancel.is_cancelled();
+    }
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => false,
+        _ = tokio::time::sleep(dur) => true,
+    }
+}
+
+/// 执行单次 Bot API 投递，并在命中 Telegram `429 Too Many Requests` 时可取消退避重试一次。
+///
+/// - 返回 `None`：退避期间收到停机取消信号，调用方应立刻中止剩余广播循环；
+/// - 返回 `Some(res)`：首次成功、非 429 错误或 429 重试后的最终结果。
+pub async fn send_bot_with_429_retry<T, F, Fut>(
+    cancel: &tokio_util::sync::CancellationToken,
+    mut op: F,
+) -> Option<Result<T, crate::telegram::bot_ops::BotApiError>>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, crate::telegram::bot_ops::BotApiError>>,
+{
+    let first = op().await;
+    if let Err(ref err) = first {
+        if err.code == 429 {
+            let wait = err.retry_after.unwrap_or(2).clamp(1, 20);
+            if !sleep_cancel_aware(cancel, Duration::from_secs(wait)).await {
+                return None;
+            }
+            return Some(op().await);
+        }
+    }
+    Some(first)
+}
+
 fn normalize_bot_tags(principal: &AuthPrincipal, raw_tags: &[String]) -> AppResult<Vec<String>> {
+    if raw_tags.len() > 100 {
+        return Err(AppError::bad_request("单次提交 Bot 分组标签不能超过 100 项"));
+    }
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for raw in raw_tags {
@@ -69,14 +232,22 @@ fn normalize_bot_tags(principal: &AuthPrincipal, raw_tags: &[String]) -> AppResu
             .trim_start_matches('#')
             .trim()
             .chars()
+            .filter(|c| !c.is_control())
             .take(24)
-            .collect();
+            .collect::<String>()
+            .trim()
+            .to_string();
         if !clean.is_empty() && seen.insert(clean.to_ascii_lowercase()) {
             out.push(clean);
             if out.len() >= 10 {
                 break;
             }
         }
+    }
+    if !raw_tags.is_empty() && out.is_empty() {
+        return Err(AppError::bad_request(
+            "Bot 分组标签不能全部为空白、纯 # 或控制字符；如需不设标签请传空数组 []",
+        ));
     }
     if principal.is_account_scoped() {
         for t in &out {
@@ -91,6 +262,71 @@ fn normalize_bot_tags(principal: &AuthPrincipal, raw_tags: &[String]) -> AppResu
                 out.push(first);
             }
         }
+    }
+    Ok(out)
+}
+
+/// 校验并归一化已存在托管 Bot 的分组标签修改：
+/// - 受分组标签隔离约束的子账号在编辑共享 Bot 时，允许原样保留既有外租户标签（避免保存其他配置时误报 403）；
+/// - 严禁新增未授权标签、严禁移除归属其他隔离租户的受保护标签（防跨租户踢出共享 Bot），且至少须保留 1 个本人授权标签。
+pub(crate) fn normalize_and_validate_bot_tag_update(
+    storage: &crate::storage::Storage,
+    principal: &AuthPrincipal,
+    existing_tags: &[String],
+    raw_next_tags: &[String],
+) -> AppResult<Vec<String>> {
+    if raw_next_tags.len() > 100 {
+        return Err(AppError::bad_request("单次提交 Bot 分组标签不能超过 100 项"));
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in raw_next_tags {
+        let clean: String = raw
+            .trim()
+            .trim_start_matches('#')
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(24)
+            .collect::<String>()
+            .trim()
+            .to_string();
+        if !clean.is_empty() && seen.insert(clean.to_ascii_lowercase()) {
+            out.push(clean);
+            if out.len() >= 10 {
+                break;
+            }
+        }
+    }
+    if !raw_next_tags.is_empty() && out.is_empty() {
+        return Err(AppError::bad_request(
+            "Bot 分组标签不能全部为空白、纯 # 或控制字符；如需清空标签请传空数组 []",
+        ));
+    }
+    if principal.is_account_scoped() {
+        let existing_lower: HashSet<String> = existing_tags
+            .iter()
+            .map(|t| t.trim().trim_start_matches('#').trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        for t in &out {
+            if !principal.allows_tag(t) && !existing_lower.contains(&t.to_ascii_lowercase()) {
+                return Err(AppError::forbidden(format!(
+                    "当前子账号无权添加未授权分组标签「#{t}」"
+                )));
+            }
+        }
+        if !out.iter().any(|t| principal.allows_tag(t)) {
+            return Err(AppError::forbidden(
+                "受分组隔离约束的子账号至少须为该 Bot 保留 1 个已授权分组标签，防止自我锁死",
+            ));
+        }
+        crate::api::accounts::ensure_no_cross_tenant_tag_tampering(
+            storage,
+            principal,
+            existing_tags,
+            &out,
+        )?;
     }
     Ok(out)
 }
@@ -190,19 +426,51 @@ pub async fn create_bot_handler(
     }
     validate_telegram_bot_token(&token)?;
     let tags = normalize_bot_tags(&principal, &req.tags)?;
-    let remark: String = req.remark.trim().chars().take(120).collect();
+    let remark: String = req
+        .remark
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect::<String>()
+        .trim()
+        .to_string();
 
-    // 防止同 Token 重复添加
+    // 防止同 Token 或同一 Bot 轮换 Token 后重复添加（避免双实例长轮询触发 409 Conflict）
     let existing = state.storage.list_managed_bots()?;
-    if existing.iter().any(|b| b.token == token) {
-        return Err(AppError::bad_request("该 Bot Token 已存在于托管列表中"));
+    if let Some(dup) = find_duplicate_managed_bot(&existing, &token, None, None) {
+        if dup.token == token {
+            return Err(AppError::bad_request("该 Bot Token 已存在于托管列表中"));
+        }
+        return Err(AppError::bad_request(format!(
+            "该 Telegram Bot 已托管为 {}（如已通过 BotFather 轮换 Token，请直接编辑原记录更新 Token）",
+            dup.display_label()
+        )));
     }
-    if existing.len() >= 200 {
-        return Err(AppError::bad_request("单个面板最多托管 200 个 Telegram Bot"));
+    if existing.len() >= MAX_MANAGED_BOTS {
+        return Err(AppError::bad_request(format!(
+            "单个面板最多托管 {MAX_MANAGED_BOTS} 个 Telegram Bot"
+        )));
     }
 
     let settings = state.storage.get_settings()?;
     let snap = fetch_bot_full_snapshot(&settings, &token).await?;
+    // 网络校验耗时期间可能有并发导入，落盘前基于最新存储快照复核唯一性与总数上限（消除 TOCTOU 竞态）
+    let latest_existing = state.storage.list_managed_bots()?;
+    if let Some(dup) =
+        find_duplicate_managed_bot(&latest_existing, &token, Some(snap.bot_user_id), None)
+    {
+        return Err(AppError::bad_request(format!(
+            "该 Telegram Bot（ID {}）已托管为 {}，请勿重复添加",
+            snap.bot_user_id,
+            dup.display_label()
+        )));
+    }
+    if latest_existing.len() >= MAX_MANAGED_BOTS {
+        return Err(AppError::bad_request(format!(
+            "单个面板最多托管 {MAX_MANAGED_BOTS} 个 Telegram Bot"
+        )));
+    }
     let now = now_str();
     let can_start_polling = req.polling_enabled && snap.webhook_url.is_empty();
     let bot = ManagedBotRecord {
@@ -281,13 +549,37 @@ pub async fn batch_import_bots_handler(
     let settings = state.storage.get_settings()?;
     let existing = state.storage.list_managed_bots()?;
     let mut existing_tokens: HashSet<String> = existing.iter().map(|b| b.token.clone()).collect();
+    let mut existing_bot_ids: HashSet<i64> = existing
+        .iter()
+        .filter_map(|b| {
+            if b.bot_user_id > 0 {
+                Some(b.bot_user_id)
+            } else {
+                extract_bot_user_id_from_token(&b.token)
+            }
+        })
+        .collect();
+    let mut current_total = existing.len();
     let mut added = Vec::new();
     let mut skipped = 0usize;
     let mut errors: Vec<serde_json::Value> = Vec::new();
 
     for (token, remark, line_tags) in parsed {
-        if existing_tokens.contains(&token) {
+        if state.shutdown_cancel.is_cancelled() {
+            break;
+        }
+        let token_uid = extract_bot_user_id_from_token(&token);
+        if existing_tokens.contains(&token)
+            || token_uid.is_some_and(|uid| existing_bot_ids.contains(&uid))
+        {
             skipped += 1;
+            continue;
+        }
+        if current_total >= MAX_MANAGED_BOTS {
+            errors.push(json!({
+                "token_masked": crate::telegram::bot_ops::mask_bot_token(&token),
+                "error": format!("已达到单个面板最多托管 {MAX_MANAGED_BOTS} 个 Telegram Bot 的上限"),
+            }));
             continue;
         }
         let mut merged_tags = line_tags;
@@ -308,6 +600,22 @@ pub async fn batch_import_bots_handler(
         };
         match fetch_bot_full_snapshot(&settings, &token).await {
             Ok(snap) => {
+                // 逐条网络校验完成后基于实时存储复核并发写入，避免双请求同时导入同 Bot 或突破总上限
+                let live_bots = state.storage.list_managed_bots().unwrap_or_default();
+                if find_duplicate_managed_bot(&live_bots, &token, Some(snap.bot_user_id), None)
+                    .is_some()
+                    || (snap.bot_user_id > 0 && existing_bot_ids.contains(&snap.bot_user_id))
+                {
+                    skipped += 1;
+                    continue;
+                }
+                if live_bots.len() >= MAX_MANAGED_BOTS {
+                    errors.push(json!({
+                        "token_masked": crate::telegram::bot_ops::mask_bot_token(&token),
+                        "error": format!("已达到单个面板最多托管 {MAX_MANAGED_BOTS} 个 Telegram Bot 的上限"),
+                    }));
+                    continue;
+                }
                 let now = now_str();
                 let can_poll = req.polling_enabled && snap.webhook_url.is_empty();
                 let bot = ManagedBotRecord {
@@ -349,6 +657,13 @@ pub async fn batch_import_bots_handler(
                     continue;
                 }
                 existing_tokens.insert(token);
+                if snap.bot_user_id > 0 {
+                    existing_bot_ids.insert(snap.bot_user_id);
+                }
+                if let Some(uid) = token_uid {
+                    existing_bot_ids.insert(uid);
+                }
+                current_total += 1;
                 if can_poll {
                     BotRunnerManager::global().start_bot(
                         Arc::clone(&state.storage),
@@ -390,6 +705,217 @@ pub async fn batch_import_bots_handler(
         "added": added,
         "errors": errors,
     })))
+}
+
+/// 记录广播中的可重试失败目标 ID（自动跳过 403 永久拉黑与 401 Token 失效目标，去重并限制最多保留 500 条）。
+pub(crate) fn push_retryable_failed_chat(out: &mut Vec<i64>, err_code: u16, chat_id: i64) {
+    if err_code == 403
+        || err_code == 401
+        || chat_id == 0
+        || chat_id == i64::MIN
+        || out.len() >= 500
+        || out.contains(&chat_id)
+    {
+        return;
+    }
+    out.push(chat_id);
+}
+
+/// 当 Bot 广播/推送/巡检命中 HTTP 401（Token 已被 `@BotFather` 吊销或篡改）时：
+/// 1. 原子标记状态为 `"Token异常"` 并关闭 `polling_enabled`（防止重启后继续拉起失效轮询）；
+/// 2. 立即停止运行中的长轮询协程，避免后台继续无意义轰炸 401 请求。
+pub(crate) fn mark_bot_token_unauthorized(
+    storage: &crate::storage::Storage,
+    bot_id: &str,
+    err_desc: &str,
+) {
+    let reason: String = err_desc.trim().chars().take(240).collect();
+    let _ = storage.update_managed_bot_in_place(bot_id, |b| {
+        b.status = "Token异常".to_string();
+        b.polling_enabled = false;
+        b.last_error = if reason.is_empty() {
+            "Bot Token 已失效或被撤销 (401)".to_string()
+        } else {
+            reason.clone()
+        };
+        b.updated_at = now_str();
+    });
+    BotRunnerManager::global().stop_bot(bot_id);
+}
+
+/// 严格解析 multipart 广播表单中的 `chat_ids` 字段（支持 JSON 数组如 `[1001, -1002]` 或逗号/空格分隔列表）：
+/// - 空字符串或 `"[]"` 返回空集合（表示不按白名单过滤）；
+/// - 非空但包含非法字符、全为 0 或超出上限时直接报错返回 400，彻底杜绝解析失败后静默退化为全量广播！
+pub(crate) fn parse_multipart_bot_chat_ids(raw: &str) -> AppResult<Vec<i64>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "[]" {
+        return Ok(Vec::new());
+    }
+    let parsed: Vec<i64> = if trimmed.starts_with('[') {
+        serde_json::from_str::<Vec<i64>>(trimmed).map_err(|_| {
+            AppError::bad_request("定向目标 chat_ids JSON 数组格式无效（示例：[1001, -1002]）")
+        })?
+    } else {
+        let mut out = Vec::new();
+        for tok in trimmed.split([',', '，', ';', '；', ' ', '\n', '\r', '\t']) {
+            let t = tok.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let id = t.parse::<i64>().map_err(|_| {
+                AppError::bad_request(format!("定向目标 chat_ids 包含无效数字 ID：「{t}」"))
+            })?;
+            out.push(id);
+        }
+        out
+    };
+    if parsed.len() > crate::storage::Storage::MAX_BOT_SUBSCRIBERS_PER_BOT {
+        return Err(AppError::bad_request(format!(
+            "单次定向目标 chat_ids 最多支持 {} 条",
+            crate::storage::Storage::MAX_BOT_SUBSCRIBERS_PER_BOT
+        )));
+    }
+    let mut seen = HashSet::new();
+    let mut clean = Vec::with_capacity(parsed.len());
+    for id in parsed {
+        if id == 0 || id == i64::MIN {
+            return Err(AppError::bad_request("定向目标 chat_ids 包含无效数字 ID"));
+        }
+        if seen.insert(id) {
+            clean.push(id);
+        }
+    }
+    if clean.is_empty() {
+        return Err(AppError::bad_request(
+            "定向目标 chat_ids 未解析到任何有效数字 Chat ID",
+        ));
+    }
+    Ok(clean)
+}
+
+/// 校验 Bot 广播 / 同步接口的 `scope` 与可选 `tag_filter`：
+/// - `scope` 仅允许空 / `all` / `private` / `groups`，防止拼写错误（如 `privte`）静默放宽为全量群发；
+/// - `tag_filter` 若传入非空但剥离 `#` 与控制字符后为空（如 `"###"`），直接返回 HTTP 400，防止静默忽略筛选条件误群发全员。
+pub(crate) fn validate_bot_broadcast_filters(
+    raw_scope: &str,
+    raw_tag_filter: Option<&str>,
+) -> AppResult<(String, Option<String>)> {
+    let scope = match raw_scope.trim().to_ascii_lowercase().as_str() {
+        "" | "all" => "all".to_string(),
+        "private" => "private".to_string(),
+        "groups" => "groups".to_string(),
+        other => {
+            return Err(AppError::bad_request(format!(
+                "不支持的广播范围「{other}」（仅支持 all / private / groups）"
+            )));
+        }
+    };
+    let clean_tag = match raw_tag_filter {
+        Some(raw) if !raw.trim().is_empty() => {
+            let cleaned: String = raw
+                .trim()
+                .trim_start_matches('#')
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(40)
+                .collect::<String>()
+                .trim()
+                .to_string();
+            if cleaned.is_empty() {
+                return Err(AppError::bad_request(
+                    "分群标签筛选条件无效（请勿仅包含 # 或控制字符）",
+                ));
+            }
+            Some(cleaned)
+        }
+        _ => None,
+    };
+    Ok((scope, clean_tag))
+}
+
+/// 校验单发/广播双模接口的 `mode` 字段（仅允许空 / `single` / `broadcast`，防止拼写错误静默走错分支）。
+pub(crate) fn validate_bot_delivery_mode(raw_mode: &str) -> AppResult<&'static str> {
+    match raw_mode.trim().to_ascii_lowercase().as_str() {
+        "" | "single" => Ok("single"),
+        "broadcast" => Ok("broadcast"),
+        other => Err(AppError::bad_request(format!(
+            "不支持的发送模式「{other}」（仅支持 single / broadcast）"
+        ))),
+    }
+}
+
+/// 校验 JSON 广播请求中可选的 `chat_ids` 白名单数组（与 `parse_multipart_bot_chat_ids` 保持完全一致）：
+/// - `None` 或空数组 `[]` 表示不启用白名单筛选；
+/// - 超过单 Bot 订阅者上限或包含 `0` / `i64::MIN` 时立即返回 HTTP 400，避免非法 ID 静默失配或大数组 DoS。
+pub(crate) fn validate_optional_bot_chat_ids_filter(
+    raw: Option<&[i64]>,
+) -> AppResult<Option<Vec<i64>>> {
+    let Some(ids) = raw else {
+        return Ok(None);
+    };
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    if ids.len() > crate::storage::Storage::MAX_BOT_SUBSCRIBERS_PER_BOT {
+        return Err(AppError::bad_request(format!(
+            "单次定向目标 chat_ids 最多支持 {} 条",
+            crate::storage::Storage::MAX_BOT_SUBSCRIBERS_PER_BOT
+        )));
+    }
+    let mut seen = HashSet::with_capacity(ids.len());
+    let mut clean = Vec::with_capacity(ids.len());
+    for &id in ids {
+        if id == 0 || id == i64::MIN {
+            return Err(AppError::bad_request("定向目标 chat_ids 包含无效数字 ID"));
+        }
+        if seen.insert(id) {
+            clean.push(id);
+        }
+    }
+    Ok(Some(clean))
+}
+
+/// 校验 Bot 当前 Token 是否可用（快速拦截已标红 `"Token异常"` 或空 Token 的 Bot，避免继续发起注定 401 的上游请求）。
+pub(crate) fn ensure_bot_token_usable(bot: &ManagedBotRecord) -> AppResult<()> {
+    if bot.status == "Token异常" || bot.token.trim().is_empty() {
+        return Err(AppError::bad_request(
+            "该 Bot Token 当前处于异常/吊销状态，请先在配置中更换有效 Token 或点击「同步状态」验证恢复后再执行此操作",
+        ));
+    }
+    Ok(())
+}
+
+/// 当返回 `AppError` 的 Bot API 上游调用命中 401/吊销错误时，自动触发熔断标记 `"Token异常"` 并停止轮询。
+pub(crate) fn maybe_mark_bot_unauthorized_from_err(
+    storage: &crate::storage::Storage,
+    bot_id: &str,
+    err: &AppError,
+) {
+    let err_s = err.to_string();
+    if crate::telegram::bot_ops::classify_bot_sync_error_status(&err_s) == "Token异常" {
+        mark_bot_token_unauthorized(storage, bot_id, &err_s);
+    }
+}
+
+/// 统一处理 Bot 单发接口返回的 Telegram Bot API 错误：
+/// - HTTP 401：原子标记 Bot 状态为 `"Token异常"`；
+/// - HTTP 403：兼容 `chat_id#topic_id` 论坛格式解析目标 Chat ID 并标记该订阅者为已拉黑/失效。
+pub(crate) fn handle_single_bot_send_error(
+    storage: &crate::storage::Storage,
+    bot_id: &str,
+    chat_target: &str,
+    err: BotApiError,
+) -> AppError {
+    if err.code == 401 {
+        mark_bot_token_unauthorized(storage, bot_id, &err.description);
+    } else if err.code == 403 {
+        let (parsed_chat, _) = parse_bot_chat_target_and_thread(chat_target);
+        if let Ok(cid) = parsed_chat.parse::<i64>() {
+            let _ = storage.mark_bot_subscriber_blocked(bot_id, cid, true);
+        }
+    }
+    err.into_app_error()
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -479,6 +1005,20 @@ pub struct UpdateBotReq {
     pub persistent_keyboard: Option<Vec<Vec<String>>>,
     #[serde(default)]
     pub persistent_keyboard_placeholder: Option<String>,
+    #[serde(default)]
+    pub channel_auto_buttons_enabled: Option<bool>,
+    #[serde(default)]
+    pub channel_auto_buttons: Option<Vec<Vec<BotInlineButton>>>,
+    #[serde(default)]
+    pub channel_auto_react_emoji: Option<String>,
+    #[serde(default)]
+    pub duty_active_start: Option<String>,
+    #[serde(default)]
+    pub duty_active_end: Option<String>,
+    #[serde(default)]
+    pub off_hours_reply_text: Option<String>,
+    #[serde(default)]
+    pub off_hours_cooldown_mins: Option<u32>,
 }
 
 /// 更新 Bot 配置（备注、分组标签、Token 轮换、自动回复与内联菜单规则、AI + 知识库兜底设置）。
@@ -495,11 +1035,29 @@ pub async fn update_bot_handler(
             validate_telegram_bot_token(t)?;
             if t != existing.token {
                 let all = state.storage.list_managed_bots()?;
-                if all.iter().any(|b| b.id != existing.id && b.token == t) {
-                    return Err(AppError::bad_request("目标 Bot Token 已被另一条托管记录使用"));
+                if let Some(dup) =
+                    find_duplicate_managed_bot(&all, t, None, Some(&existing.id))
+                {
+                    return Err(AppError::bad_request(format!(
+                        "目标 Bot Token 或同 Bot 身份已被另一条托管记录 {} 使用",
+                        dup.display_label()
+                    )));
                 }
                 let settings = state.storage.get_settings()?;
                 let snap = fetch_bot_full_snapshot(&settings, t).await?;
+                let latest_all = state.storage.list_managed_bots()?;
+                if let Some(dup) = find_duplicate_managed_bot(
+                    &latest_all,
+                    t,
+                    Some(snap.bot_user_id),
+                    Some(&existing.id),
+                ) {
+                    return Err(AppError::bad_request(format!(
+                        "目标 Bot（ID {}）已被另一条托管记录 {} 使用",
+                        snap.bot_user_id,
+                        dup.display_label()
+                    )));
+                }
                 validate_bot_token_rotation_identity(
                     existing.bot_user_id,
                     snap.bot_user_id,
@@ -515,7 +1073,12 @@ pub async fn update_bot_handler(
     };
 
     let clean_tags = match req.tags.as_deref() {
-        Some(t) => Some(normalize_bot_tags(&principal, t)?),
+        Some(t) => Some(normalize_and_validate_bot_tag_update(
+            &state.storage,
+            &principal,
+            &existing.tags,
+            t,
+        )?),
         None => None,
     };
     let clean_rules = match req.auto_replies.as_deref() {
@@ -534,6 +1097,28 @@ pub async fn update_bot_handler(
         Some(b) => Some(validate_inline_buttons(b)?),
         None => None,
     };
+    let clean_ch_auto_btns = match req.channel_auto_buttons.as_deref() {
+        Some(b) => Some(validate_inline_buttons(b)?),
+        None => None,
+    };
+    let clean_duty_window = if req.duty_active_start.is_some() || req.duty_active_end.is_some() {
+        let s_eff = req
+            .duty_active_start
+            .as_deref()
+            .unwrap_or(&existing.duty_active_start);
+        let e_eff = req
+            .duty_active_end
+            .as_deref()
+            .unwrap_or(&existing.duty_active_end);
+        Some(normalize_bot_duty_window(s_eff, e_eff)?)
+    } else {
+        None
+    };
+    if let Some(ref txt) = req.off_hours_reply_text {
+        if txt.trim().encode_utf16().count() > 2048 {
+            return Err(AppError::bad_request("非工作时段自动回复文案不能超过 2048 字符"));
+        }
+    }
     if let Some(ref txt) = req.stars_fulfillment_text {
         if txt.trim().encode_utf16().count() > 4096 {
             return Err(AppError::bad_request("Stars 自动发货文案不能超过 4096 字符"));
@@ -548,6 +1133,13 @@ pub async fn update_bot_handler(
         req.group_antispam_keywords.as_deref(),
         req.group_antispam_warn_text.as_deref(),
     )?;
+    if req
+        .group_antispam_whitelist_domains
+        .as_ref()
+        .is_some_and(|w| w.len() > 200)
+    {
+        return Err(AppError::bad_request("防广告白名单域名最多提交 200 项"));
+    }
     let has_force_sub_patch = req.force_sub_enabled.is_some()
         || req.force_sub_chat_id.is_some()
         || req.force_sub_invite_url.is_some()
@@ -584,16 +1176,23 @@ pub async fn update_bot_handler(
                 return Err(AppError::bad_request("入群申请欢迎配图必须为公网 https:// URL"));
             }
             crate::notify::validate_webhook_url(u)?;
-            let cap = req
-                .join_request_welcome_text
-                .as_deref()
-                .unwrap_or(&existing.join_request_welcome_text)
-                .trim();
-            if cap.encode_utf16().count() > 1024 {
-                return Err(AppError::bad_request(
-                    "入群申请图文欢迎卡的配文（Caption）不可超过 1024 字符",
-                ));
-            }
+        }
+    }
+    if req.join_request_welcome_text.is_some() || req.join_request_welcome_photo_url.is_some() {
+        let eff_photo = req
+            .join_request_welcome_photo_url
+            .as_deref()
+            .unwrap_or(&existing.join_request_welcome_photo_url)
+            .trim();
+        let eff_text = req
+            .join_request_welcome_text
+            .as_deref()
+            .unwrap_or(&existing.join_request_welcome_text)
+            .trim();
+        if !eff_photo.is_empty() && eff_text.encode_utf16().count() > 1024 {
+            return Err(AppError::bad_request(
+                "入群申请图文欢迎卡的配文（Caption）不可超过 1024 字符",
+            ));
         }
     }
     if let Some(ref txt) = req.group_welcome_text {
@@ -608,16 +1207,23 @@ pub async fn update_bot_handler(
                 return Err(AppError::bad_request("群新成员欢迎配图必须为公网 https:// URL"));
             }
             crate::notify::validate_webhook_url(u)?;
-            let cap = req
-                .group_welcome_text
-                .as_deref()
-                .unwrap_or(&existing.group_welcome_text)
-                .trim();
-            if cap.encode_utf16().count() > 1024 {
-                return Err(AppError::bad_request(
-                    "群新成员图文欢迎卡的配文（Caption）不可超过 1024 字符",
-                ));
-            }
+        }
+    }
+    if req.group_welcome_text.is_some() || req.group_welcome_photo_url.is_some() {
+        let eff_photo = req
+            .group_welcome_photo_url
+            .as_deref()
+            .unwrap_or(&existing.group_welcome_photo_url)
+            .trim();
+        let eff_text = req
+            .group_welcome_text
+            .as_deref()
+            .unwrap_or(&existing.group_welcome_text)
+            .trim();
+        if !eff_photo.is_empty() && eff_text.encode_utf16().count() > 1024 {
+            return Err(AppError::bad_request(
+                "群新成员图文欢迎卡的配文（Caption）不可超过 1024 字符",
+            ));
         }
     }
     let has_admin_fwd_patch =
@@ -635,13 +1241,41 @@ pub async fn update_bot_handler(
     } else {
         None
     };
-    let clean_kb_cats = req.kb_categories.map(|cats| {
-        cats.into_iter()
-            .map(|c| c.trim().chars().take(32).collect::<String>())
-            .filter(|c| !c.is_empty())
-            .take(20)
-            .collect::<Vec<_>>()
-    });
+    let clean_kb_cats = match req.kb_categories {
+        Some(cats) => {
+            if cats.len() > 200 {
+                return Err(AppError::bad_request("知识库分类筛选最多提交 200 项"));
+            }
+            let raw_non_empty = !cats.is_empty();
+            let mut seen_kb = HashSet::new();
+            let mut out_kb = Vec::new();
+            for raw_cat in cats {
+                let c: String = raw_cat
+                    .trim()
+                    .trim_start_matches('#')
+                    .trim()
+                    .chars()
+                    .filter(|ch| !ch.is_control())
+                    .take(32)
+                    .collect::<String>()
+                    .trim()
+                    .to_string();
+                if !c.is_empty() && seen_kb.insert(c.to_ascii_lowercase()) {
+                    out_kb.push(c);
+                    if out_kb.len() >= 30 {
+                        break;
+                    }
+                }
+            }
+            if raw_non_empty && out_kb.is_empty() {
+                return Err(AppError::bad_request(
+                    "知识库分类筛选不能全部为空白、纯 # 或控制字符；如需匹配全部分类请传空数组 []",
+                ));
+            }
+            Some(out_kb)
+        }
+        None => None,
+    };
 
     let token_rotated = new_token_opt.is_some();
     let updated = state
@@ -649,23 +1283,17 @@ pub async fn update_bot_handler(
         .update_managed_bot_in_place(&existing.id, |b| {
             if let Some((tok, snap)) = new_token_opt {
                 b.token = tok;
-                b.bot_user_id = snap.bot_user_id;
-                b.username = snap.username;
-                b.name = snap.name;
-                b.short_description = snap.short_description;
-                b.description = snap.description;
-                b.can_join_groups = snap.can_join_groups;
-                b.can_read_all_group_messages = snap.can_read_all_group_messages;
-                b.supports_inline_queries = snap.supports_inline_queries;
-                b.webhook_url = snap.webhook_url;
-                b.webhook_pending_count = snap.webhook_pending_count;
-                b.webhook_last_error = snap.webhook_last_error;
-                b.commands = snap.commands;
-                b.status = "正常".to_string();
-                b.last_error.clear();
+                let _ = crate::telegram::bot_ops::apply_bot_live_snapshot(b, snap);
             }
             if let Some(rm) = req.remark {
-                b.remark = rm.trim().chars().take(120).collect();
+                b.remark = rm
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(120)
+                    .collect::<String>()
+                    .trim()
+                    .to_string();
             }
             if let Some(t) = clean_tags {
                 b.tags = t;
@@ -677,7 +1305,12 @@ pub async fn update_bot_handler(
                 b.ai_fallback_enabled = ai;
             }
             if let Some(prompt) = req.ai_prompt {
-                b.ai_prompt = prompt.trim().chars().take(3000).collect();
+                b.ai_prompt = prompt
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control() || *c == '\n')
+                    .take(3000)
+                    .collect();
             }
             if let Some(cats) = clean_kb_cats {
                 b.kb_categories = cats;
@@ -686,7 +1319,11 @@ pub async fn update_bot_handler(
                 b.auto_approve_join_requests = v;
             }
             if let Some(v) = req.join_request_welcome_text {
-                b.join_request_welcome_text = v.trim().to_string();
+                b.join_request_welcome_text = v
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control() || *c == '\n')
+                    .collect();
             }
             if let Some(v) = req.join_request_welcome_photo_url {
                 b.join_request_welcome_photo_url = v.trim().to_string();
@@ -701,7 +1338,11 @@ pub async fn update_bot_handler(
                 b.group_welcome_enabled = v;
             }
             if let Some(v) = req.group_welcome_text {
-                b.group_welcome_text = v.trim().to_string();
+                b.group_welcome_text = v
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control() || *c == '\n')
+                    .collect();
             }
             if let Some(v) = req.group_welcome_photo_url {
                 b.group_welcome_photo_url = v.trim().to_string();
@@ -752,7 +1393,12 @@ pub async fn update_bot_handler(
                 b.group_captcha_timeout_mins = normalize_group_captcha_timeout_mins(v);
             }
             if let Some(ref p) = req.group_captcha_prompt {
-                b.group_captcha_prompt = p.trim().chars().take(1024).collect();
+                b.group_captcha_prompt = p
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control() || *c == '\n')
+                    .take(1024)
+                    .collect();
             }
             if let Some((en, cid, url, pr)) = clean_force_sub {
                 b.force_sub_enabled = en;
@@ -761,7 +1407,11 @@ pub async fn update_bot_handler(
                 b.force_sub_prompt = pr;
             }
             if let Some(ref txt) = req.stars_fulfillment_text {
-                b.stars_fulfillment_text = txt.trim().to_string();
+                b.stars_fulfillment_text = txt
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control() || *c == '\n')
+                    .collect();
             }
             if let Some(v) = clean_stars_btns {
                 b.stars_fulfillment_buttons = v;
@@ -777,19 +1427,53 @@ pub async fn update_bot_handler(
                 b.persistent_keyboard = sanitize_bot_reply_keyboard(kb);
             }
             if let Some(ref ph) = req.persistent_keyboard_placeholder {
-                b.persistent_keyboard_placeholder = ph.trim().chars().take(64).collect();
+                b.persistent_keyboard_placeholder = ph
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(64)
+                    .collect::<String>()
+                    .trim()
+                    .to_string();
+            }
+            if let Some(v) = req.channel_auto_buttons_enabled {
+                b.channel_auto_buttons_enabled = v;
+            }
+            if let Some(v) = clean_ch_auto_btns {
+                b.channel_auto_buttons = v;
+            }
+            if let Some(ref em) = req.channel_auto_react_emoji {
+                b.channel_auto_react_emoji = normalize_bot_react_emoji(em);
+            }
+            if let Some((ds, de)) = clean_duty_window {
+                b.duty_active_start = ds;
+                b.duty_active_end = de;
+            }
+            if let Some(ref txt) = req.off_hours_reply_text {
+                b.off_hours_reply_text = txt
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control() || *c == '\n')
+                    .collect();
+            }
+            if let Some(cd) = req.off_hours_cooldown_mins {
+                b.off_hours_cooldown_mins = cd.min(1440);
             }
             b.updated_at = now_str();
         })?
         .ok_or_else(|| AppError::not_found("未找到指定的 Telegram Bot"))?;
 
-    if token_rotated && updated.polling_enabled && updated.webhook_url.is_empty() {
-        BotRunnerManager::global().stop_bot(&updated.id);
-        BotRunnerManager::global().start_bot(
-            Arc::clone(&state.storage),
-            updated.id.clone(),
-            state.shutdown_cancel.clone(),
-        );
+    if token_rotated {
+        if updated.polling_enabled && updated.webhook_url.is_empty() {
+            BotRunnerManager::global().stop_bot(&updated.id);
+            BotRunnerManager::global().start_bot(
+                Arc::clone(&state.storage),
+                updated.id.clone(),
+                state.shutdown_cancel.clone(),
+            );
+        } else if !updated.webhook_url.is_empty() {
+            BotRunnerManager::global().stop_bot(&updated.id);
+        }
     }
 
     state.tasks.append_audit_log(
@@ -810,24 +1494,153 @@ pub async fn update_bot_handler(
 }
 
 /// 删除指定托管 Bot（先即时停止其后台长轮询协程，并级联清理其订阅者列表）。
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct BotDeleteCascadeSummary {
+    pub cleaned_relay_presets: usize,
+    pub updated_schedules: usize,
+    pub paused_schedules: usize,
+}
+
+/// 删除一个或多个托管 Bot 后级联清理悬空引用：
+/// 1. 解绑引用已删 Bot 的频道搬运预设 `publish_bot_id`（保留 `publish_bot_targets` 与贴底按钮便于一键换绑新 Bot）；
+/// 2. 从 `bot_broadcast` / `bot_sync` 定时计划的 `payload.bot_ids` / `bot_id` 剔除已删 Bot；
+///    若剔除后 `bot_ids` 变空且未配置 `bot_tags` 动态标签，强制自动暂停该计划，严防 `bot_sync` 静默扩大为全矩阵扫描或每日无效报错。
+pub(crate) fn cleanup_deleted_bot_references(
+    storage: &crate::storage::Storage,
+    deleted_ids: &HashSet<String>,
+) -> AppResult<BotDeleteCascadeSummary> {
+    if deleted_ids.is_empty() {
+        return Ok(BotDeleteCascadeSummary::default());
+    }
+    let now = now_str();
+    let mut summary = BotDeleteCascadeSummary::default();
+
+    for mut preset in storage.list_relay_presets()? {
+        if !preset.publish_bot_id.trim().is_empty()
+            && deleted_ids.contains(preset.publish_bot_id.trim())
+        {
+            preset.publish_bot_id.clear();
+            preset.updated_at = now.clone();
+            storage.upsert_relay_preset(&preset)?;
+            summary.cleaned_relay_presets += 1;
+        }
+    }
+
+    for mut job in storage.list_scheduled_jobs()? {
+        if !matches!(job.job_type.as_str(), "bot_broadcast" | "bot_sync") {
+            continue;
+        }
+        let Some(obj) = job.payload.as_object_mut() else {
+            continue;
+        };
+        let mut changed = false;
+        let mut had_explicit_bot = false;
+        let mut remaining_explicit_bots = 0usize;
+
+        if let Some(arr) = obj.get_mut("bot_ids").and_then(|v| v.as_array_mut()) {
+            let before = arr.len();
+            if before > 0 {
+                had_explicit_bot = true;
+            }
+            arr.retain(|v| {
+                v.as_str()
+                    .map(|s| !deleted_ids.contains(s.trim()))
+                    .unwrap_or(true)
+            });
+            remaining_explicit_bots += arr.len();
+            if arr.len() != before {
+                changed = true;
+            }
+        }
+        if let Some(single_id) = obj
+            .get("bot_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+        {
+            had_explicit_bot = true;
+            if deleted_ids.contains(&single_id) {
+                obj.insert("bot_id".to_string(), serde_json::Value::String(String::new()));
+                changed = true;
+            } else {
+                remaining_explicit_bots += 1;
+            }
+        }
+        if !changed {
+            continue;
+        }
+
+        let has_bot_tags = obj
+            .get("bot_tags")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .any(|v| v.as_str().map(|s| !s.trim().is_empty()).unwrap_or(false))
+            })
+            .unwrap_or(false);
+        if had_explicit_bot && remaining_explicit_bots == 0 && !has_bot_tags && job.enabled {
+            job.enabled = false;
+            job.last_status = "关联 Bot 已删除，计划已自动暂停".to_string();
+            summary.paused_schedules += 1;
+        }
+        job.updated_at = now.clone();
+        storage.upsert_scheduled_job(&job)?;
+        summary.updated_schedules += 1;
+    }
+
+    Ok(summary)
+}
+
 pub async fn delete_bot_handler(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
     Path(bot_id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
     let existing = load_authorized_bot(&state, &principal, &bot_id)?;
-    BotRunnerManager::global().stop_bot(&existing.id);
-    BotRunnerManager::global().clear_events(&existing.id);
+    crate::api::accounts::ensure_can_delete_shared_tagged_resource(
+        &state.storage,
+        &principal,
+        &existing.tags,
+        &format!("托管 Bot {}", existing.display_label()),
+    )?;
+    BotRunnerManager::global().purge_bot_runtime_state(&existing.id);
     crate::scheduler::prune_pending_bot_auto_deletes_for_bot(&state.storage, &existing.id);
-    state.storage.delete_managed_bot(&existing.id)?;
+    let removed = state.storage.delete_managed_bot(&existing.id)?;
+    let cascade = if removed {
+        let deleted_set = HashSet::from([existing.id.clone()]);
+        cleanup_deleted_bot_references(&state.storage, &deleted_set).unwrap_or_default()
+    } else {
+        BotDeleteCascadeSummary::default()
+    };
+    let mut extras = Vec::new();
+    if cascade.cleaned_relay_presets > 0 {
+        extras.push(format!("解绑 {} 条搬运预设", cascade.cleaned_relay_presets));
+    }
+    if cascade.paused_schedules > 0 {
+        extras.push(format!("自动暂停 {} 条无目标 Bot 计划", cascade.paused_schedules));
+    } else if cascade.updated_schedules > 0 {
+        extras.push(format!("精简 {} 条 Bot 定时计划", cascade.updated_schedules));
+    }
+    let detail = if extras.is_empty() {
+        existing.display_label()
+    } else {
+        format!("{}（{}）", existing.display_label(), extras.join("，"))
+    };
     state.tasks.append_audit_log(
         "-",
         "删除 Telegram Bot",
         "成功",
-        &existing.display_label(),
+        &detail,
         &principal.username,
     );
-    Ok(Json(json!({ "ok": true, "id": existing.id })))
+    Ok(Json(json!({
+        "ok": true,
+        "id": existing.id,
+        "cleaned_relay_presets": cascade.cleaned_relay_presets,
+        "updated_schedules": cascade.updated_schedules,
+        "paused_schedules": cascade.paused_schedules,
+    })))
 }
 
 /// 在线刷新单个 Bot 的 `getMe` / `getWebhookInfo` / `getMyCommands` / 简介与说明。
@@ -840,26 +1653,16 @@ pub async fn sync_bot_handler(
     let settings = state.storage.get_settings()?;
     match fetch_bot_full_snapshot(&settings, &existing.token).await {
         Ok(snap) => {
+            let mut stopped_polling = false;
             let updated = state
                 .storage
                 .update_managed_bot_in_place(&existing.id, |b| {
-                    b.bot_user_id = snap.bot_user_id;
-                    b.username = snap.username;
-                    b.name = snap.name;
-                    b.short_description = snap.short_description;
-                    b.description = snap.description;
-                    b.can_join_groups = snap.can_join_groups;
-                    b.can_read_all_group_messages = snap.can_read_all_group_messages;
-                    b.supports_inline_queries = snap.supports_inline_queries;
-                    b.webhook_url = snap.webhook_url;
-                    b.webhook_pending_count = snap.webhook_pending_count;
-                    b.webhook_last_error = snap.webhook_last_error;
-                    b.commands = snap.commands;
-                    b.status = "正常".to_string();
-                    b.last_error.clear();
-                    b.updated_at = now_str();
+                    stopped_polling = crate::telegram::bot_ops::apply_bot_live_snapshot(b, snap);
                 })?
                 .ok_or_else(|| AppError::not_found("未找到指定的 Telegram Bot"))?;
+            if stopped_polling {
+                BotRunnerManager::global().stop_bot(&updated.id);
+            }
             Ok(Json(json!({
                 "ok": true,
                 "bot": build_bot_view(&state, &updated),
@@ -867,11 +1670,16 @@ pub async fn sync_bot_handler(
         }
         Err(e) => {
             let err_text = e.to_string();
-            let _ = state.storage.update_managed_bot_in_place(&existing.id, |b| {
-                b.status = "Token异常".to_string();
-                b.last_error = err_text.clone();
-                b.updated_at = now_str();
-            });
+            let err_status = crate::telegram::bot_ops::classify_bot_sync_error_status(&err_text);
+            if err_status == "Token异常" {
+                mark_bot_token_unauthorized(&state.storage, &existing.id, &err_text);
+            } else {
+                let _ = state.storage.update_managed_bot_in_place(&existing.id, |b| {
+                    b.status = err_status.to_string();
+                    b.last_error = err_text.clone();
+                    b.updated_at = now_str();
+                });
+            }
             Err(e)
         }
     }
@@ -892,35 +1700,33 @@ pub async fn sync_all_bots_handler(
     let mut ok_count = 0usize;
     let mut fail_count = 0usize;
     for b in bots {
+        if state.shutdown_cancel.is_cancelled() {
+            break;
+        }
         match fetch_bot_full_snapshot(&settings, &b.token).await {
             Ok(snap) => {
                 ok_count += 1;
+                let mut stopped_polling = false;
                 let _ = state.storage.update_managed_bot_in_place(&b.id, |x| {
-                    x.bot_user_id = snap.bot_user_id;
-                    x.username = snap.username;
-                    x.name = snap.name;
-                    x.short_description = snap.short_description;
-                    x.description = snap.description;
-                    x.can_join_groups = snap.can_join_groups;
-                    x.can_read_all_group_messages = snap.can_read_all_group_messages;
-                    x.supports_inline_queries = snap.supports_inline_queries;
-                    x.webhook_url = snap.webhook_url;
-                    x.webhook_pending_count = snap.webhook_pending_count;
-                    x.webhook_last_error = snap.webhook_last_error;
-                    x.commands = snap.commands;
-                    x.status = "正常".to_string();
-                    x.last_error.clear();
-                    x.updated_at = now_str();
+                    stopped_polling = crate::telegram::bot_ops::apply_bot_live_snapshot(x, snap);
                 });
+                if stopped_polling {
+                    BotRunnerManager::global().stop_bot(&b.id);
+                }
             }
             Err(e) => {
                 fail_count += 1;
                 let msg = e.to_string();
-                let _ = state.storage.update_managed_bot_in_place(&b.id, |x| {
-                    x.status = "Token异常".to_string();
-                    x.last_error = msg;
-                    x.updated_at = now_str();
-                });
+                let err_status = crate::telegram::bot_ops::classify_bot_sync_error_status(&msg);
+                if err_status == "Token异常" {
+                    mark_bot_token_unauthorized(&state.storage, &b.id, &msg);
+                } else {
+                    let _ = state.storage.update_managed_bot_in_place(&b.id, |x| {
+                        x.status = err_status.to_string();
+                        x.last_error = msg;
+                        x.updated_at = now_str();
+                    });
+                }
             }
         }
     }
@@ -953,9 +1759,15 @@ pub async fn get_bot_profile_handler(
 ) -> AppResult<Json<serde_json::Value>> {
     let existing = load_authorized_bot(&state, &principal, &bot_id)?;
     let lang = normalize_bot_language_code(query.language_code.as_deref())?;
+    ensure_bot_token_usable(&existing)?;
     let settings = state.storage.get_settings()?;
     let (name, short_description, description) =
-        fetch_bot_profile_on_tg(&settings, &existing.token, &lang).await?;
+        fetch_bot_profile_on_tg(&settings, &existing.token, &lang)
+            .await
+            .map_err(|e| {
+                maybe_mark_bot_unauthorized_from_err(&state.storage, &existing.id, &e);
+                e
+            })?;
     if lang.is_empty() {
         let _ = state.storage.update_managed_bot_in_place(&existing.id, |b| {
             if !name.is_empty() {
@@ -997,6 +1809,7 @@ pub async fn update_bot_profile_handler(
 ) -> AppResult<Json<serde_json::Value>> {
     let existing = load_authorized_bot(&state, &principal, &bot_id)?;
     let lang = normalize_bot_language_code(req.language_code.as_deref())?;
+    ensure_bot_token_usable(&existing)?;
     let settings = state.storage.get_settings()?;
     let updated_fields = update_bot_profile_on_tg(
         &settings,
@@ -1006,7 +1819,11 @@ pub async fn update_bot_profile_handler(
         req.description.as_deref(),
         &lang,
     )
-    .await?;
+    .await
+    .map_err(|e| {
+        maybe_mark_bot_unauthorized_from_err(&state.storage, &existing.id, &e);
+        e
+    })?;
     let updated = if lang.is_empty() {
         state
             .storage
@@ -1066,8 +1883,14 @@ pub async fn get_bot_commands_handler(
     let existing = load_authorized_bot(&state, &principal, &bot_id)?;
     let scope = normalize_bot_command_scope(query.scope.as_deref())?;
     let lang = normalize_bot_language_code(query.language_code.as_deref())?;
+    ensure_bot_token_usable(&existing)?;
     let settings = state.storage.get_settings()?;
-    let commands = fetch_bot_commands_on_tg(&settings, &existing.token, scope, &lang).await?;
+    let commands = fetch_bot_commands_on_tg(&settings, &existing.token, scope, &lang)
+        .await
+        .map_err(|e| {
+            maybe_mark_bot_unauthorized_from_err(&state.storage, &existing.id, &e);
+            e
+        })?;
     if scope == "default" && lang.is_empty() {
         let _ = state.storage.update_managed_bot_in_place(&existing.id, |b| {
             b.commands = commands.clone();
@@ -1104,6 +1927,7 @@ pub async fn set_bot_commands_handler(
     let existing = load_authorized_bot(&state, &principal, &bot_id)?;
     let scope = normalize_bot_command_scope(req.scope.as_deref())?;
     let lang = normalize_bot_language_code(req.language_code.as_deref())?;
+    ensure_bot_token_usable(&existing)?;
     let settings = state.storage.get_settings()?;
     let synced = sync_bot_commands_with_scope_on_tg(
         &settings,
@@ -1112,7 +1936,11 @@ pub async fn set_bot_commands_handler(
         scope,
         &lang,
     )
-    .await?;
+    .await
+    .map_err(|e| {
+        maybe_mark_bot_unauthorized_from_err(&state.storage, &existing.id, &e);
+        e
+    })?;
     let count = synced.len();
     let updated = if scope == "default" && lang.is_empty() {
         state
@@ -1180,9 +2008,9 @@ pub async fn set_bot_webhook_handler(
     Json(req): Json<SetBotWebhookReq>,
 ) -> AppResult<Json<serde_json::Value>> {
     let existing = load_authorized_bot(&state, &principal, &bot_id)?;
+    ensure_bot_token_usable(&existing)?;
     let settings = state.storage.get_settings()?;
-    // 先停内置轮询再设 Webhook，避免 409
-    BotRunnerManager::global().stop_bot(&existing.id);
+    // 待 Telegram 侧 setWebhook 真正成功后再停止本地长轮询并更新持久化状态，避免 setWebhook 失败导致原轮询被提前杀死
     set_bot_webhook_on_tg(
         &settings,
         &existing.token,
@@ -1191,7 +2019,12 @@ pub async fn set_bot_webhook_handler(
         req.max_connections,
         req.drop_pending_updates,
     )
-    .await?;
+    .await
+    .map_err(|e| {
+        maybe_mark_bot_unauthorized_from_err(&state.storage, &existing.id, &e);
+        e
+    })?;
+    BotRunnerManager::global().stop_bot(&existing.id);
     let clean_url = req.url.trim().to_string();
     let clean_secret = req
         .secret_token
@@ -1206,6 +2039,7 @@ pub async fn set_bot_webhook_handler(
             b.webhook_secret = clean_secret.clone();
             b.webhook_last_error.clear();
             b.polling_enabled = false;
+            b.status = "正常".to_string();
             b.last_error.clear();
             b.updated_at = now_str();
         })?
@@ -1239,7 +2073,12 @@ pub async fn delete_bot_webhook_handler(
 ) -> AppResult<Json<serde_json::Value>> {
     let existing = load_authorized_bot(&state, &principal, &bot_id)?;
     let settings = state.storage.get_settings()?;
-    delete_bot_webhook_on_tg(&settings, &existing.token, q.drop_pending_updates).await?;
+    delete_bot_webhook_on_tg(&settings, &existing.token, q.drop_pending_updates)
+        .await
+        .map_err(|e| {
+            maybe_mark_bot_unauthorized_from_err(&state.storage, &existing.id, &e);
+            e
+        })?;
     let updated = state
         .storage
         .update_managed_bot_in_place(&existing.id, |b| {
@@ -1333,10 +2172,20 @@ pub async fn toggle_bot_polling_handler(
     Json(req): Json<ToggleBotPollingReq>,
 ) -> AppResult<Json<serde_json::Value>> {
     let existing = load_authorized_bot(&state, &principal, &bot_id)?;
+    if req.enabled && (existing.status == "Token异常" || existing.token.trim().is_empty()) {
+        return Err(AppError::bad_request(
+            "该 Bot Token 当前处于异常/吊销状态，请先在配置中更换有效 Token 或点击「同步状态」验证恢复后再开启长轮询",
+        ));
+    }
     if req.enabled && !existing.webhook_url.is_empty() {
         if req.drop_webhook {
             let settings = state.storage.get_settings()?;
-            delete_bot_webhook_on_tg(&settings, &existing.token, false).await?;
+            delete_bot_webhook_on_tg(&settings, &existing.token, false)
+                .await
+                .map_err(|e| {
+                    maybe_mark_bot_unauthorized_from_err(&state.storage, &existing.id, &e);
+                    e
+                })?;
         } else {
             return Err(AppError::bad_request(
                 "该 Bot 当前已配置 Webhook，请勾选「先自动清除 Webhook」或先手动删除 Webhook 再启用长轮询",
@@ -1350,6 +2199,7 @@ pub async fn toggle_bot_polling_handler(
             b.polling_enabled = req.enabled;
             if req.enabled && req.drop_webhook {
                 b.webhook_url.clear();
+                b.webhook_secret.clear();
                 b.webhook_pending_count = 0;
                 b.webhook_last_error.clear();
             }
@@ -1421,9 +2271,15 @@ pub struct BotSendMessageReq {
     /// 可选：当发送配图（`photo_url`）时为图片启用剧透模糊遮罩（`has_spoiler`）
     #[serde(default)]
     pub has_spoiler: bool,
+    /// 可选：Telegram Bot API 7.4+ 私聊全屏动效 ID（仅对私聊生效，群/频道自动忽略）
+    #[serde(default)]
+    pub message_effect_id: Option<String>,
+    /// 可选：Telegram Business 商业号托管连接 ID（Bot API 7.2+，非空时通过该商业号私人会话回复客户）
+    #[serde(default)]
+    pub business_connection_id: Option<String>,
 }
 
-/// 通过指定 Bot 向单个用户、群组或频道实时发送富文本/配图及内联键盘按钮消息（支持防转发保护与发后自动置顶）。
+/// 通过指定 Bot 向单个用户、群组或频道实时发送富文本/配图及内联键盘按钮消息（支持防转发保护、商业号代回与发后自动置顶）。
 pub async fn send_bot_message_handler(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
@@ -1431,32 +2287,33 @@ pub async fn send_bot_message_handler(
     Json(req): Json<BotSendMessageReq>,
 ) -> AppResult<Json<serde_json::Value>> {
     let existing = load_authorized_bot(&state, &principal, &bot_id)?;
-    let has_photo = req
-        .photo_url
+    validate_bot_text_and_photo_url(
+        &req.text,
+        req.photo_url.as_deref(),
+        "请输入消息内容或填写配图 URL",
+    )?;
+    let bcid_opt = req
+        .business_connection_id
         .as_deref()
         .map(str::trim)
-        .is_some_and(|s| !s.is_empty());
-    if req.text.trim().is_empty() && !has_photo {
-        return Err(AppError::bad_request("请输入消息内容或填写配图 URL"));
-    }
-    if has_photo {
-        let purl = req.photo_url.as_deref().unwrap_or("").trim();
-        let lower = purl.to_ascii_lowercase();
-        if !lower.starts_with("https://") && !lower.starts_with("http://") {
-            return Err(AppError::bad_request("配图地址需为有效的 http(s):// 图片链接"));
-        }
-    }
+        .filter(|s| !s.is_empty());
     let clean_buttons = validate_inline_buttons(&req.inline_buttons)?;
+    let eff_kb_mode = if bcid_opt.is_some() {
+        "none"
+    } else {
+        req.keyboard_mode.as_str()
+    };
     let reply_markup = resolve_send_bot_reply_markup(
         &clean_buttons,
-        &req.keyboard_mode,
+        eff_kb_mode,
         &existing.persistent_keyboard,
         &existing.persistent_keyboard_placeholder,
     )?;
     let (parsed_chat_target, parsed_thread_id) = parse_bot_chat_target_and_thread(&req.chat_id);
     let reply_to_mid = req.reply_to_message_id.filter(|&id| id > 0);
+    ensure_bot_token_usable(&existing)?;
     let settings = state.storage.get_settings()?;
-    let msg_id = send_bot_message_full(
+    let msg_id = send_bot_message_ext(
         &settings,
         &existing.token,
         &req.chat_id,
@@ -1469,16 +2326,11 @@ pub async fn send_bot_message_handler(
         req.protect_content,
         reply_to_mid,
         req.has_spoiler,
+        req.message_effect_id.as_deref(),
+        bcid_opt,
     )
     .await
-    .map_err(|err| {
-        if err.code == 403 {
-            if let Ok(cid) = parsed_chat_target.parse::<i64>() {
-                let _ = state.storage.mark_bot_subscriber_blocked(&existing.id, cid, true);
-            }
-        }
-        err.into_app_error()
-    })?;
+    .map_err(|err| handle_single_bot_send_error(&state.storage, &existing.id, &req.chat_id, err))?;
     let pinned = if req.pin_after_send && msg_id > 0 {
         pin_bot_chat_message(&settings, &existing.token, &req.chat_id, msg_id)
             .await
@@ -1504,7 +2356,11 @@ pub async fn send_bot_message_handler(
         b.total_sent = b.total_sent.saturating_add(1);
         b.updated_at = now_str();
     });
-    let mut manual_note = format!("手动推送 (msg #{msg_id})");
+    let mut manual_note = if bcid_opt.is_some() {
+        format!("商业号代回 (msg #{msg_id})")
+    } else {
+        format!("手动推送 (msg #{msg_id})")
+    };
     if let Some(rmid) = reply_to_mid {
         manual_note.push_str(&format!(" · 引用 #{rmid}"));
     }
@@ -1518,6 +2374,7 @@ pub async fn send_bot_message_handler(
         thread_id: parsed_thread_id.unwrap_or(0),
         group_chat_id: 0,
         sender_user_id: 0,
+        business_connection_id: bcid_opt.unwrap_or("").to_string(),
         chat_type: "manual".to_string(),
         sender_name: req.chat_id.trim().to_string(),
         username: String::new(),
@@ -1582,6 +2439,9 @@ pub struct BotBroadcastReq {
     /// 可选：当广播携带配图（`photo_url`）时为图片启用剧透模糊遮罩（`has_spoiler`）
     #[serde(default)]
     pub has_spoiler: bool,
+    /// 可选：Telegram Bot API 7.4+ 私聊全屏动效 ID（群组/频道目标自动忽略）
+    #[serde(default)]
+    pub message_effect_id: Option<String>,
 }
 
 /// 一键向指定 Bot 已收录的活跃订阅者/群组/频道批量广播富文本与内联按钮消息（自动跳过并标红 403 拉黑用户）。
@@ -1592,21 +2452,11 @@ pub async fn broadcast_bot_handler(
     Json(req): Json<BotBroadcastReq>,
 ) -> AppResult<Json<serde_json::Value>> {
     let existing = load_authorized_bot(&state, &principal, &bot_id)?;
-    let has_photo = req
-        .photo_url
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|s| !s.is_empty());
-    if req.text.trim().is_empty() && !has_photo {
-        return Err(AppError::bad_request("请输入广播文案或填写配图 URL"));
-    }
-    if has_photo {
-        let purl = req.photo_url.as_deref().unwrap_or("").trim();
-        let lower = purl.to_ascii_lowercase();
-        if !lower.starts_with("https://") && !lower.starts_with("http://") {
-            return Err(AppError::bad_request("配图地址需为有效的 http(s):// 图片链接"));
-        }
-    }
+    validate_bot_text_and_photo_url(
+        &req.text,
+        req.photo_url.as_deref(),
+        "请输入广播文案或填写配图 URL",
+    )?;
     let clean_buttons = validate_inline_buttons(&req.inline_buttons)?;
     let broadcast_reply_markup = resolve_send_bot_reply_markup(
         &clean_buttons,
@@ -1615,19 +2465,22 @@ pub async fn broadcast_bot_handler(
         &existing.persistent_keyboard_placeholder,
     )?;
     let kb_mode_norm = req.keyboard_mode.trim().to_ascii_lowercase();
-    let scope = req.scope.trim().to_ascii_lowercase();
+    let (scope, clean_tag_filter) =
+        validate_bot_broadcast_filters(&req.scope, req.tag_filter.as_deref())?;
+    let clean_chat_ids = validate_optional_bot_chat_ids_filter(req.chat_ids.as_deref())?;
     let targets: Vec<BotSubscriberRecord> = filter_bot_broadcast_targets_with_tag(
         state.storage.list_bot_subscribers(&existing.id)?,
         &scope,
         req.campaign_filter.as_deref(),
-        req.tag_filter.as_deref(),
-        req.chat_ids.as_deref(),
+        clean_tag_filter.as_deref(),
+        clean_chat_ids.as_deref(),
     );
     if targets.is_empty() {
         return Err(AppError::bad_request(
             "当前筛选范围下没有活跃可发送的订阅者或关联群组（可先开启长轮询收集用户或手动添加目标群/频道）",
         ));
     }
+    ensure_bot_token_usable(&existing)?;
 
     let settings = state.storage.get_settings()?;
     let delay = Duration::from_millis(req.delay_ms.unwrap_or(80).clamp(50, 5000));
@@ -1635,6 +2488,7 @@ pub async fn broadcast_bot_handler(
     let mut sent = 0usize;
     let mut failed = 0usize;
     let mut blocked_newly = 0usize;
+    let mut failed_chat_ids: Vec<i64> = Vec::new();
     let mut sample_errors: Vec<String> = Vec::new();
 
     for (idx, sub) in targets.into_iter().enumerate() {
@@ -1648,36 +2502,57 @@ pub async fn broadcast_bot_handler(
                 _ = tokio::time::sleep(delay) => {}
             }
         }
-        let rendered = crate::telegram::bot_ops::render_bot_reply_template(
+        let rendered = crate::telegram::bot_ops::render_bot_reply_template_with_context_for_mode(
             &req.text,
             &sub.title,
             &sub.username,
             sub.chat_id,
             &existing.name,
+            &sub.start_param,
+            "",
+            &req.parse_mode,
         );
         let per_target_markup = if sub.chat_type == "channel"
             && (kb_mode_norm == "persistent" || kb_mode_norm == "remove")
         {
             None
+        } else if kb_mode_norm != "persistent" && kb_mode_norm != "remove" && !clean_buttons.is_empty() {
+            let rendered_btns = crate::telegram::bot_ops::render_bot_rule_inline_buttons(
+                &clean_buttons,
+                &sub.title,
+                &sub.username,
+                sub.chat_id,
+                &existing.name,
+                &sub.start_param,
+                "",
+            );
+            crate::telegram::bot_ops::build_inline_keyboard_markup(&rendered_btns)
         } else {
             broadcast_reply_markup.clone()
         };
-        match send_bot_message_full(
-            &settings,
-            &existing.token,
-            &sub.chat_id.to_string(),
-            &rendered,
-            &req.parse_mode,
-            req.photo_url.as_deref(),
-            per_target_markup,
-            req.disable_web_page_preview,
-            req.disable_notification,
-            req.protect_content,
-            None,
-            req.has_spoiler,
-        )
+        let target_chat_str = sub.chat_id.to_string();
+        let Some(send_res) = send_bot_with_429_retry(&state.shutdown_cancel, || {
+            send_bot_message_full_with_effect(
+                &settings,
+                &existing.token,
+                &target_chat_str,
+                &rendered,
+                &req.parse_mode,
+                req.photo_url.as_deref(),
+                per_target_markup.clone(),
+                req.disable_web_page_preview,
+                req.disable_notification,
+                req.protect_content,
+                None,
+                req.has_spoiler,
+                req.message_effect_id.as_deref(),
+            )
+        })
         .await
-        {
+        else {
+            break;
+        };
+        match send_res {
             Ok(mid) => {
                 sent += 1;
                 let auto_del_mins = req.auto_delete_after_mins.unwrap_or(0).min(1440);
@@ -1686,7 +2561,7 @@ pub async fn broadcast_bot_handler(
                         &state.storage,
                         crate::scheduler::PendingBotAutoDelete {
                             bot_id: existing.id.clone(),
-                            chat_target: sub.chat_id.to_string(),
+                            chat_target: target_chat_str.clone(),
                             message_id: mid,
                             delete_at_ts: chrono::Utc::now().timestamp()
                                 + (auto_del_mins as i64) * 60,
@@ -1698,7 +2573,7 @@ pub async fn broadcast_bot_handler(
                     let _ = pin_bot_chat_message(
                         &settings,
                         &existing.token,
-                        &sub.chat_id.to_string(),
+                        &target_chat_str,
                         mid,
                     )
                     .await;
@@ -1706,14 +2581,24 @@ pub async fn broadcast_bot_handler(
             }
             Err(err) => {
                 failed += 1;
-                if err.code == 403 {
+                push_retryable_failed_chat(&mut failed_chat_ids, err.code, sub.chat_id);
+                if err.code == 401 {
+                    mark_bot_token_unauthorized(&state.storage, &existing.id, &err.description);
+                    if sample_errors.len() < 10 {
+                        sample_errors.push(format!("Bot Token 已失效 (401)，已中止剩余广播: {}", err.description));
+                    }
+                    break;
+                } else if err.code == 403 {
                     blocked_newly += 1;
                     let _ = state
                         .storage
                         .mark_bot_subscriber_blocked(&existing.id, sub.chat_id, true);
                 } else if err.code == 429 {
                     let wait = err.retry_after.unwrap_or(3).min(15);
-                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    if !sleep_cancel_aware(&state.shutdown_cancel, Duration::from_secs(wait)).await
+                    {
+                        break;
+                    }
                 }
                 if sample_errors.len() < 10 {
                     sample_errors.push(format!("{} ({}): {}", sub.title, sub.chat_id, err.description));
@@ -1744,6 +2629,7 @@ pub async fn broadcast_bot_handler(
         "sent": sent,
         "failed": failed,
         "blocked_newly": blocked_newly,
+        "failed_chat_ids": failed_chat_ids,
         "errors": sample_errors,
     })))
 }
@@ -1780,8 +2666,14 @@ pub async fn add_bot_subscriber_handler(
     Json(req): Json<AddBotSubscriberReq>,
 ) -> AppResult<Json<serde_json::Value>> {
     let existing = load_authorized_bot(&state, &principal, &bot_id)?;
+    ensure_bot_token_usable(&existing)?;
     let settings = state.storage.get_settings()?;
-    let sub = fetch_bot_chat_info(&settings, &existing.token, &existing.id, &req.chat_id).await?;
+    let sub = fetch_bot_chat_info(&settings, &existing.token, &existing.id, &req.chat_id)
+        .await
+        .map_err(|e| {
+            maybe_mark_bot_unauthorized_from_err(&state.storage, &existing.id, &e);
+            e
+        })?;
     state.storage.upsert_bot_subscriber(sub.clone())?;
     state.tasks.append_audit_log(
         "-",
@@ -1803,7 +2695,19 @@ pub async fn delete_bot_subscriber_handler(
     Path((bot_id, chat_id)): Path<(String, i64)>,
 ) -> AppResult<Json<serde_json::Value>> {
     let existing = load_authorized_bot(&state, &principal, &bot_id)?;
+    if chat_id == 0 || chat_id == i64::MIN {
+        return Err(AppError::bad_request("无效的 Chat ID"));
+    }
     let removed = state.storage.delete_bot_subscriber(&existing.id, chat_id)?;
+    if removed {
+        state.tasks.append_audit_log(
+            "-",
+            "移除 Bot 订阅者",
+            "成功",
+            &format!("{} -> chat_id {chat_id}", existing.display_label()),
+            &principal.username,
+        );
+    }
     Ok(Json(json!({
         "ok": true,
         "removed": removed,
@@ -1844,6 +2748,7 @@ pub async fn audit_bot_groups_handler(
             "当前 Bot 暂无活跃的关联群组或频道可供批量体检",
         ));
     }
+    ensure_bot_token_usable(&existing)?;
     let settings = state.storage.get_settings()?;
     let total = targets.len();
     let mut admin_ok = 0usize;
@@ -1864,9 +2769,17 @@ pub async fn audit_bot_groups_handler(
                 _ = tokio::time::sleep(Duration::from_millis(150)) => {}
             }
         }
-        let entry = audit_single_bot_group(&settings, &existing.token, existing.bot_user_id, sub).await;
+        let resolved_buid =
+            crate::telegram::bot_ops::resolve_bot_user_id(existing.bot_user_id, &existing.token);
+        let entry = audit_single_bot_group(&settings, &existing.token, resolved_buid, sub).await;
         if let Some(mc) = entry.member_count {
             total_members = total_members.saturating_add(mc);
+        }
+        if entry.status_label == "Token异常" {
+            failed += 1;
+            mark_bot_token_unauthorized(&state.storage, &existing.id, &entry.error);
+            items.push(entry);
+            break;
         }
         if entry.removed {
             removed_newly += 1;
@@ -1970,6 +2883,21 @@ pub async fn update_bot_subscriber_meta_handler(
     Json(req): Json<UpdateBotSubscriberMetaReq>,
 ) -> AppResult<Json<serde_json::Value>> {
     let existing = load_authorized_bot(&state, &principal, &bot_id)?;
+    if chat_id == 0 || chat_id == i64::MIN {
+        return Err(AppError::bad_request("无效的 Chat ID"));
+    }
+    if req.tags.as_ref().is_some_and(|t| t.len() > 50) {
+        return Err(AppError::bad_request("单次提交的标签列表不能超过 50 项"));
+    }
+    if let Some(ref raw_tags) = req.tags {
+        if !raw_tags.is_empty()
+            && crate::storage::Storage::normalize_bot_subscriber_tags(raw_tags.clone()).is_empty()
+        {
+            return Err(AppError::bad_request(
+                "订阅者标签不能全部为空白、纯 # 或控制字符；如需清空标签请传空数组 []",
+            ));
+        }
+    }
     let updated = state
         .storage
         .update_bot_subscriber_meta(&existing.id, chat_id, req.tags, req.note)?
@@ -2002,19 +2930,50 @@ pub async fn batch_update_bot_subscriber_tags_handler(
     if req.chat_ids.is_empty() {
         return Err(AppError::bad_request("请至少勾选一个订阅者或群组"));
     }
-    let mode = if req.mode.trim().is_empty() {
-        "add"
-    } else {
-        req.mode.trim()
+    if req.chat_ids.len() > crate::storage::Storage::MAX_BOT_SUBSCRIBERS_PER_BOT {
+        return Err(AppError::bad_request(format!(
+            "单次批量打标最多支持 {} 个订阅者或群组",
+            crate::storage::Storage::MAX_BOT_SUBSCRIBERS_PER_BOT
+        )));
+    }
+    if req.tags.len() > 50 {
+        return Err(AppError::bad_request("单次批量打标最多提交 50 个标签"));
+    }
+    let clean_chat_ids: Vec<i64> = req
+        .chat_ids
+        .into_iter()
+        .filter(|&id| id != 0 && id != i64::MIN)
+        .collect();
+    if clean_chat_ids.is_empty() {
+        return Err(AppError::bad_request("请至少勾选一个有效的订阅者或群组 Chat ID"));
+    }
+    let mode = {
+        let m = req.mode.trim().to_ascii_lowercase();
+        if m.is_empty() {
+            "add".to_string()
+        } else {
+            m
+        }
     };
-    if mode != "set" && req.tags.iter().all(|t| t.trim().trim_start_matches('#').is_empty()) {
+    if !matches!(mode.as_str(), "add" | "remove" | "set") {
+        return Err(AppError::bad_request(
+            "订阅者批量打标模式仅支持 add / remove / set",
+        ));
+    }
+    let clean_tags = crate::storage::Storage::normalize_bot_subscriber_tags(req.tags.clone());
+    if mode != "set" && clean_tags.is_empty() {
         return Err(AppError::bad_request("请至少输入一个有效标签名"));
+    }
+    if mode == "set" && !req.tags.is_empty() && clean_tags.is_empty() {
+        return Err(AppError::bad_request(
+            "目标分群标签不能全部为空白、纯 # 或控制字符；如需清空全部标签请传空数组 []",
+        ));
     }
     let updated = state.storage.batch_update_bot_subscriber_tags(
         &existing.id,
-        &req.chat_ids,
-        mode,
-        &req.tags,
+        &clean_chat_ids,
+        &mode,
+        &clean_tags,
     )?;
     state.tasks.append_audit_log(
         "-",
@@ -2050,6 +3009,17 @@ pub async fn import_bot_subscribers_handler(
     Json(req): Json<ImportBotSubscribersReq>,
 ) -> AppResult<Json<serde_json::Value>> {
     let existing = load_authorized_bot(&state, &principal, &bot_id)?;
+    if req.default_tags.len() > 50 {
+        return Err(AppError::bad_request("默认导入标签最多提交 50 项"));
+    }
+    if !req.default_tags.is_empty()
+        && crate::storage::Storage::normalize_bot_subscriber_tags(req.default_tags.clone())
+            .is_empty()
+    {
+        return Err(AppError::bad_request(
+            "默认导入标签无效（请勿仅包含空白、纯 # 或控制字符）",
+        ));
+    }
     let (parsed, skipped, errors) = parse_bot_subscribers_import_lines(
         &existing.id,
         &req.lines,
@@ -2107,10 +3077,42 @@ pub async fn set_alert_bot_handler(
         return Err(AppError::forbidden("仅超级管理员可修改全局系统告警 Bot"));
     }
     let existing = load_authorized_bot(&state, &principal, &bot_id)?;
+    ensure_bot_token_usable(&existing)?;
+    let validated_chat_id = if let Some(raw_cid) = req.chat_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if raw_cid.len() > 64 || raw_cid.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(AppError::bad_request(
+                "告警接收 Chat ID 格式无效（需为数字 Chat ID 或公开 @群/频道用户名）",
+            ));
+        }
+        let (base_raw, thread_opt) = parse_bot_chat_target_and_thread(raw_cid);
+        let clean_base = if let Ok(n) = base_raw.parse::<i64>() {
+            if n == 0 || n == i64::MIN {
+                return Err(AppError::bad_request("告警接收 Chat ID 无效"));
+            }
+            n.to_string()
+        } else {
+            let uname = base_raw.trim_start_matches('@');
+            if uname.len() < 3
+                || uname.len() > 64
+                || !uname.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return Err(AppError::bad_request(
+                    "告警接收 Chat ID 需为数字（如 -100... 或个人 ID）或有效 @公开群/频道名",
+                ));
+            }
+            format!("@{uname}")
+        };
+        Some(match thread_opt {
+            Some(tid) => format!("{clean_base}#{tid}"),
+            None => clean_base,
+        })
+    } else {
+        None
+    };
     let mut settings = state.storage.get_settings()?;
     settings.notify_tg_bot_token = existing.token.clone();
-    if let Some(cid) = req.chat_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        settings.notify_tg_chat_id = cid.to_string();
+    if let Some(cid) = validated_chat_id {
+        settings.notify_tg_chat_id = cid;
     }
     settings.notify_enabled = true;
     state.storage.save_settings(&settings)?;
@@ -2144,12 +3146,18 @@ pub async fn batch_toggle_polling_handler(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<BatchTogglePollingReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if req.bot_ids.len() > 500 {
+        return Err(AppError::bad_request("单次批量启停最多提交 500 个 Bot ID"));
+    }
     let filter_set: HashSet<String> = req
         .bot_ids
         .iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+    if !req.bot_ids.is_empty() && filter_set.is_empty() {
+        return Err(AppError::bad_request("未指定有效的目标 Bot ID"));
+    }
     let bots: Vec<ManagedBotRecord> = state
         .storage
         .list_managed_bots()?
@@ -2169,9 +3177,17 @@ pub async fn batch_toggle_polling_handler(
     let mut errors: Vec<String> = Vec::new();
 
     for b in bots {
+        if req.enabled && (b.status == "Token异常" || b.token.trim().is_empty()) {
+            errors.push(format!(
+                "{}: Token 异常/已吊销，请先更换有效 Token 或同步恢复状态",
+                b.display_label()
+            ));
+            continue;
+        }
         if req.enabled && !b.webhook_url.is_empty() {
             if req.drop_webhook {
                 if let Err(e) = delete_bot_webhook_on_tg(&settings, &b.token, false).await {
+                    maybe_mark_bot_unauthorized_from_err(&state.storage, &b.id, &e);
                     errors.push(format!("{}: 清除 Webhook 失败 ({e})", b.display_label()));
                     continue;
                 }
@@ -2184,6 +3200,7 @@ pub async fn batch_toggle_polling_handler(
             x.polling_enabled = req.enabled;
             if req.enabled && req.drop_webhook {
                 x.webhook_url.clear();
+                x.webhook_secret.clear();
                 x.webhook_pending_count = 0;
                 x.webhook_last_error.clear();
             }
@@ -2251,12 +3268,18 @@ pub async fn batch_bot_webhook_handler(
     if mode == "self_hosted" {
         let _ = build_self_hosted_bot_webhook_url(&clean_base, "probe")?;
     }
+    if req.bot_ids.len() > 500 {
+        return Err(AppError::bad_request("单次批量 Webhook 最多提交 500 个 Bot ID"));
+    }
     let filter_set: HashSet<String> = req
         .bot_ids
         .iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
+    if !req.bot_ids.is_empty() && filter_set.is_empty() {
+        return Err(AppError::bad_request("未指定有效的目标 Bot ID"));
+    }
     if filter_set.is_empty() {
         return Err(AppError::bad_request("请至少勾选一个要操作的托管 Bot"));
     }
@@ -2281,11 +3304,27 @@ pub async fn batch_bot_webhook_handler(
     let mut results: Vec<serde_json::Value> = Vec::with_capacity(total);
 
     for (idx, b) in bots.iter().enumerate() {
-        if idx > 0 {
-            tokio::time::sleep(Duration::from_millis(150)).await;
+        if state.shutdown_cancel.is_cancelled() {
+            break;
+        }
+        if idx > 0
+            && !sleep_cancel_aware(&state.shutdown_cancel, Duration::from_millis(150)).await
+        {
+            break;
         }
         let label = b.display_label();
         if mode == "self_hosted" {
+            if b.status == "Token异常" || b.token.trim().is_empty() {
+                failed += 1;
+                results.push(json!({
+                    "bot_id": b.id,
+                    "bot_label": label,
+                    "ok": false,
+                    "webhook_url": "",
+                    "message": "Token 异常/已吊销，已跳过，请先更换有效 Token 或同步状态",
+                }));
+                continue;
+            }
             let target_url = match build_self_hosted_bot_webhook_url(&clean_base, &b.id) {
                 Ok(u) => u,
                 Err(e) => {
@@ -2301,7 +3340,6 @@ pub async fn batch_bot_webhook_handler(
                 }
             };
             let secret = generate_bot_webhook_secret();
-            runner.stop_bot(&b.id);
             match set_bot_webhook_on_tg(
                 &settings,
                 &b.token,
@@ -2313,11 +3351,13 @@ pub async fn batch_bot_webhook_handler(
             .await
             {
                 Ok(()) => {
+                    runner.stop_bot(&b.id);
                     let _ = state.storage.update_managed_bot_in_place(&b.id, |rec| {
                         rec.webhook_url = target_url.clone();
                         rec.webhook_secret = secret.clone();
                         rec.webhook_last_error.clear();
                         rec.polling_enabled = false;
+                        rec.status = "正常".to_string();
                         rec.last_error.clear();
                         rec.updated_at = now_str();
                     });
@@ -2331,6 +3371,7 @@ pub async fn batch_bot_webhook_handler(
                     }));
                 }
                 Err(e) => {
+                    maybe_mark_bot_unauthorized_from_err(&state.storage, &b.id, &e);
                     failed += 1;
                     results.push(json!({
                         "bot_id": b.id,
@@ -2361,6 +3402,7 @@ pub async fn batch_bot_webhook_handler(
                     }));
                 }
                 Err(e) => {
+                    maybe_mark_bot_unauthorized_from_err(&state.storage, &b.id, &e);
                     failed += 1;
                     results.push(json!({
                         "bot_id": b.id,
@@ -2428,6 +3470,9 @@ pub async fn clone_bot_config_handler(
     if !req.copy_auto_replies && !req.copy_ai_config && !req.copy_commands {
         return Err(AppError::bad_request("请至少勾选一项要克隆的配置（自动回复 / AI 设置 / 命令菜单）"));
     }
+    if req.target_bot_ids.len() > 500 {
+        return Err(AppError::bad_request("单次最多提交 500 个目标 Bot ID"));
+    }
     let source = load_authorized_bot(&state, &principal, &source_bot_id)?;
     let mut target_ids = Vec::new();
     let mut seen = HashSet::new();
@@ -2440,34 +3485,59 @@ pub async fn clone_bot_config_handler(
     if target_ids.is_empty() {
         return Err(AppError::bad_request("请至少选择一个不同的目标 Bot"));
     }
+    if target_ids.len() > MAX_MANAGED_BOTS {
+        return Err(AppError::bad_request(format!(
+            "单次最多克隆配置到 {MAX_MANAGED_BOTS} 个目标 Bot"
+        )));
+    }
     let settings = state.storage.get_settings()?;
     let mut cloned_count = 0usize;
     let mut cmd_warnings: Vec<String> = Vec::new();
 
     for tid in target_ids {
+        if state.shutdown_cancel.is_cancelled() {
+            break;
+        }
         let Ok(target) = load_authorized_bot(&state, &principal, &tid) else {
             continue;
         };
         let mut synced_cmds = None;
         if req.copy_commands {
-            match sync_bot_commands_on_tg(&settings, &target.token, &source.commands).await {
-                Ok(c) => synced_cmds = Some(c),
-                Err(e) => cmd_warnings.push(format!("{}: 命令同步失败 ({e})", target.display_label())),
+            if target.status == "Token异常" || target.token.trim().is_empty() {
+                cmd_warnings.push(format!(
+                    "{}: Token 异常/已吊销，已跳过在线命令同步",
+                    target.display_label()
+                ));
+            } else {
+                match sync_bot_commands_on_tg(&settings, &target.token, &source.commands).await {
+                    Ok(c) => synced_cmds = Some(c),
+                    Err(e) => {
+                        maybe_mark_bot_unauthorized_from_err(&state.storage, &target.id, &e);
+                        cmd_warnings
+                            .push(format!("{}: 命令同步失败 ({e})", target.display_label()));
+                    }
+                }
             }
         }
-        let cloned_rules: Vec<BotAutoReplyRule> = source
-            .auto_replies
-            .iter()
-            .map(|r| {
-                let mut copy = r.clone();
-                copy.id = uuid::Uuid::new_v4().to_string();
-                copy.hit_count = 0;
-                copy
-            })
-            .collect();
+        let cloned_rules: Option<Vec<BotAutoReplyRule>> = if req.copy_auto_replies {
+            Some(
+                source
+                    .auto_replies
+                    .iter()
+                    .map(|r| {
+                        let mut copy = r.clone();
+                        copy.id = uuid::Uuid::new_v4().to_string();
+                        copy.hit_count = 0;
+                        copy
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
         let _ = state.storage.update_managed_bot_in_place(&target.id, |b| {
-            if req.copy_auto_replies {
-                b.auto_replies = cloned_rules;
+            if let Some(rules) = cloned_rules {
+                b.auto_replies = rules;
                 b.auto_approve_join_requests = source.auto_approve_join_requests;
                 b.join_request_welcome_text = source.join_request_welcome_text.clone();
                 b.join_request_welcome_photo_url = source.join_request_welcome_photo_url.clone();
@@ -2511,6 +3581,13 @@ pub async fn clone_bot_config_handler(
                 b.admin_forward_mode = source.admin_forward_mode.clone();
                 b.persistent_keyboard = source.persistent_keyboard.clone();
                 b.persistent_keyboard_placeholder = source.persistent_keyboard_placeholder.clone();
+                b.channel_auto_buttons_enabled = source.channel_auto_buttons_enabled;
+                b.channel_auto_buttons = source.channel_auto_buttons.clone();
+                b.channel_auto_react_emoji = source.channel_auto_react_emoji.clone();
+                b.duty_active_start = source.duty_active_start.clone();
+                b.duty_active_end = source.duty_active_end.clone();
+                b.off_hours_reply_text = source.off_hours_reply_text.clone();
+                b.off_hours_cooldown_mins = source.off_hours_cooldown_mins;
             }
             if req.copy_ai_config {
                 b.ai_fallback_enabled = source.ai_fallback_enabled;
@@ -2523,6 +3600,12 @@ pub async fn clone_bot_config_handler(
             b.updated_at = now_str();
         });
         cloned_count += 1;
+    }
+
+    if cloned_count == 0 {
+        return Err(AppError::forbidden(
+            "目标 Bot 均不存在或不在当前账号权限范围内",
+        ));
     }
 
     state.tasks.append_audit_log(
@@ -2550,8 +3633,14 @@ pub async fn get_bot_menu_button_handler(
     Path(bot_id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
     let existing = load_authorized_bot(&state, &principal, &bot_id)?;
+    ensure_bot_token_usable(&existing)?;
     let settings = state.storage.get_settings()?;
-    let menu_button = fetch_bot_menu_button(&settings, &existing.token).await?;
+    let menu_button = fetch_bot_menu_button(&settings, &existing.token)
+        .await
+        .map_err(|e| {
+            maybe_mark_bot_unauthorized_from_err(&state.storage, &existing.id, &e);
+            e
+        })?;
     Ok(Json(json!({
         "ok": true,
         "menu_button": menu_button,
@@ -2566,8 +3655,14 @@ pub async fn set_bot_menu_button_handler(
     Json(req): Json<BotMenuButtonConfig>,
 ) -> AppResult<Json<serde_json::Value>> {
     let existing = load_authorized_bot(&state, &principal, &bot_id)?;
+    ensure_bot_token_usable(&existing)?;
     let settings = state.storage.get_settings()?;
-    set_bot_menu_button_on_tg(&settings, &existing.token, &req).await?;
+    set_bot_menu_button_on_tg(&settings, &existing.token, &req)
+        .await
+        .map_err(|e| {
+            maybe_mark_bot_unauthorized_from_err(&state.storage, &existing.id, &e);
+            e
+        })?;
     let desc = match req.kind.trim().to_ascii_lowercase().as_str() {
         "web_app" => format!("Mini App「{}」({})", req.text.trim(), req.web_app_url.trim()),
         "commands" => "斜杠命令菜单 (/)".to_string(),
@@ -2601,8 +3696,14 @@ pub async fn get_bot_default_admin_rights_handler(
     Query(q): Query<BotDefaultAdminRightsQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
     let existing = load_authorized_bot(&state, &principal, &bot_id)?;
+    ensure_bot_token_usable(&existing)?;
     let settings = state.storage.get_settings()?;
-    let rights = fetch_bot_default_admin_rights(&settings, &existing.token, q.for_channels).await?;
+    let rights = fetch_bot_default_admin_rights(&settings, &existing.token, q.for_channels)
+        .await
+        .map_err(|e| {
+            maybe_mark_bot_unauthorized_from_err(&state.storage, &existing.id, &e);
+            e
+        })?;
     Ok(Json(json!({
         "ok": true,
         "rights": rights,
@@ -2617,8 +3718,14 @@ pub async fn set_bot_default_admin_rights_handler(
     Json(req): Json<BotDefaultAdminRights>,
 ) -> AppResult<Json<serde_json::Value>> {
     let existing = load_authorized_bot(&state, &principal, &bot_id)?;
+    ensure_bot_token_usable(&existing)?;
     let settings = state.storage.get_settings()?;
-    let saved = set_bot_default_admin_rights_on_tg(&settings, &existing.token, &req).await?;
+    let saved = set_bot_default_admin_rights_on_tg(&settings, &existing.token, &req)
+        .await
+        .map_err(|e| {
+            maybe_mark_bot_unauthorized_from_err(&state.storage, &existing.id, &e);
+            e
+        })?;
     let target_label = if saved.for_channels { "频道" } else { "群组" };
     state.tasks.append_audit_log(
         "-",
@@ -2731,6 +3838,7 @@ pub async fn list_all_bots_events_handler(
                 "thread_id": ev.thread_id,
                 "group_chat_id": ev.group_chat_id,
                 "sender_user_id": ev.sender_user_id,
+                "business_connection_id": ev.business_connection_id,
                 "chat_type": ev.chat_type,
                 "sender_name": ev.sender_name,
                 "username": ev.username,
@@ -2803,10 +3911,29 @@ pub async fn cancel_bot_auto_deletes_handler(
     Query(query): Query<CancelBotAutoDeleteQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
     let existing = load_authorized_bot(&state, &principal, &bot_id)?;
+    let validated_chat_target = match query.chat_target.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(AppError::bad_request(
+                    "chat_target 筛选参数不能为空白；如需清空该 Bot 全部待自毁任务，请省略 chat_target 与 message_id 参数",
+                ));
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+    if let Some(mid) = query.message_id {
+        if mid <= 0 {
+            return Err(AppError::bad_request(
+                "message_id 筛选参数必须为正整数；如需清空该 Bot 全部待自毁任务，请省略筛选参数",
+            ));
+        }
+    }
     let removed = crate::scheduler::cancel_pending_bot_auto_delete(
         &state.storage,
         &existing.id,
-        query.chat_target.as_deref(),
+        validated_chat_target,
         query.message_id,
     );
     if removed > 0 {
@@ -2847,8 +3974,17 @@ pub async fn create_or_send_bot_stars_invoice_handler(
 ) -> AppResult<Json<serde_json::Value>> {
     let existing = load_authorized_bot(&state, &principal, &bot_id)?;
     let _ = validate_bot_stars_invoice(&req.invoice)?;
+    ensure_bot_token_usable(&existing)?;
     let settings = state.storage.get_settings()?;
-    let mode = req.mode.trim().to_ascii_lowercase();
+    let mode = match req.mode.trim().to_ascii_lowercase().as_str() {
+        "" | "link" => "link",
+        "send" => "send",
+        other => {
+            return Err(AppError::bad_request(format!(
+                "不支持的 Stars 账单模式「{other}」（仅支持 link / send）"
+            )));
+        }
+    };
 
     if mode == "send" {
         let target = req.chat_id.trim();
@@ -2857,18 +3993,10 @@ pub async fn create_or_send_bot_stars_invoice_handler(
                 "直接发送 Stars 付款卡片时必须填写目标 Chat ID 或 @频道名",
             ));
         }
+        let (parsed_inv_chat, parsed_inv_tid) = parse_bot_chat_target_and_thread(target);
         let msg_id = send_bot_stars_invoice(&settings, &existing.token, target, &req.invoice)
             .await
-            .map_err(|err| {
-                if err.code == 403 {
-                    if let Ok(cid) = target.parse::<i64>() {
-                        let _ = state
-                            .storage
-                            .mark_bot_subscriber_blocked(&existing.id, cid, true);
-                    }
-                }
-                err.into_app_error()
-            })?;
+            .map_err(|err| handle_single_bot_send_error(&state.storage, &existing.id, target, err))?;
         let _ = state.storage.update_managed_bot_in_place(&existing.id, |b| {
             b.total_sent = b.total_sent.saturating_add(1);
             b.updated_at = now_str();
@@ -2878,9 +4006,9 @@ pub async fn create_or_send_bot_stars_invoice_handler(
             bot_id: existing.id.clone(),
             direction: "out".to_string(),
             kind: "payment".to_string(),
-            chat_id: target.parse::<i64>().unwrap_or(0),
+            chat_id: parsed_inv_chat.parse::<i64>().unwrap_or(0),
             message_id: msg_id,
-            thread_id: 0,
+            thread_id: parsed_inv_tid.unwrap_or(0),
             group_chat_id: 0,
             sender_user_id: 0,
             chat_type: "invoice".to_string(),
@@ -2893,6 +4021,7 @@ pub async fn create_or_send_bot_stars_invoice_handler(
             ),
             note: format!("已发出原生 Stars 付款卡 (msg #{msg_id})"),
             created_at: now_str(),
+            ..Default::default()
         });
         state.tasks.append_audit_log(
             "-",
@@ -2914,7 +4043,12 @@ pub async fn create_or_send_bot_stars_invoice_handler(
         })));
     }
 
-    let invoice_link = create_bot_stars_invoice_link(&settings, &existing.token, &req.invoice).await?;
+    let invoice_link = create_bot_stars_invoice_link(&settings, &existing.token, &req.invoice)
+        .await
+        .map_err(|e| {
+            maybe_mark_bot_unauthorized_from_err(&state.storage, &existing.id, &e);
+            e
+        })?;
     state.tasks.append_audit_log(
         "-",
         "Bot 生成 Stars 收款直链",
@@ -2951,6 +4085,7 @@ pub async fn list_bot_star_transactions_handler(
     Query(query): Query<BotStarsTransactionsQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
     let existing = load_authorized_bot(&state, &principal, &bot_id)?;
+    ensure_bot_token_usable(&existing)?;
     let settings = state.storage.get_settings()?;
     let ledger = fetch_bot_star_transactions(
         &settings,
@@ -2958,7 +4093,11 @@ pub async fn list_bot_star_transactions_handler(
         query.offset.unwrap_or(0),
         query.limit.unwrap_or(50),
     )
-    .await?;
+    .await
+    .map_err(|e| {
+        maybe_mark_bot_unauthorized_from_err(&state.storage, &existing.id, &e);
+        e
+    })?;
     Ok(Json(json!({
         "ok": true,
         "ledger": ledger,
@@ -2981,8 +4120,14 @@ pub async fn refund_bot_star_payment_handler(
 ) -> AppResult<Json<serde_json::Value>> {
     let existing = load_authorized_bot(&state, &principal, &bot_id)?;
     let cid = validate_bot_stars_refund(req.user_id, &req.telegram_payment_charge_id)?;
+    ensure_bot_token_usable(&existing)?;
     let settings = state.storage.get_settings()?;
-    refund_bot_star_payment(&settings, &existing.token, req.user_id, &cid).await?;
+    refund_bot_star_payment(&settings, &existing.token, req.user_id, &cid)
+        .await
+        .map_err(|e| {
+            maybe_mark_bot_unauthorized_from_err(&state.storage, &existing.id, &e);
+            e
+        })?;
     BotRunnerManager::global().record_event(BotActivityEvent {
         id: uuid::Uuid::new_v4().to_string(),
         bot_id: existing.id.clone(),
@@ -2999,6 +4144,7 @@ pub async fn refund_bot_star_payment_handler(
         text: format!("已原路退还 Stars 订单 #{cid}"),
         note: "Stars 订单退款 (refundStarPayment)".to_string(),
         created_at: now_str(),
+        ..Default::default()
     });
     state.tasks.append_audit_log(
         "-",
@@ -3017,27 +4163,44 @@ pub async fn refund_bot_star_payment_handler(
 
 /// 自托管 Telegram Bot HTTPS Webhook 实时推送接收端点（`POST /api/webhooks/telegram-bot/{bot_id}`）：
 /// - 公开给 Telegram 官方回调服务器，不依赖管理面板 JWT；
-/// - 强制使用常量时间比对校验 `X-Telegram-Bot-Api-Secret-Token` 请求头，未配置密钥或校验失败统一返回 403；
+/// - 先完成 `bot_id` 合法性与常量时间 `X-Telegram-Bot-Api-Secret-Token` 验签，再解析 JSON 载荷（防未鉴权大/畸形 JSON CPU 与堆内存消耗）；
 /// - 秒级返回 `200 OK` 并在后台协程复用完整自动化引擎处理（自动回复/内联卡片/入群审批/防广告/强关/Stars 结账发货/AI 知识库）。
 pub async fn receive_telegram_bot_webhook_handler(
     State(state): State<AppState>,
     Path(bot_id): Path<String>,
     headers: axum::http::HeaderMap,
-    Json(update): Json<serde_json::Value>,
+    body: axum::body::Bytes,
 ) -> AppResult<Json<serde_json::Value>> {
     let bid = bot_id.trim();
     if bid.is_empty() || bid.len() > 80 {
         return Err(AppError::forbidden("Webhook 密钥校验未通过"));
     }
-    let Some(bot) = state.storage.get_managed_bot(bid)? else {
+    let storage_lookup = Arc::clone(&state.storage);
+    let bid_owned = bid.to_string();
+    let lookup = tokio::task::spawn_blocking(
+        move || -> AppResult<Option<(ManagedBotRecord, AppSettings)>> {
+            let Some(bot) = storage_lookup.get_managed_bot(&bid_owned)? else {
+                return Ok(None);
+            };
+            let settings = storage_lookup.get_settings().unwrap_or_default();
+            Ok(Some((bot, settings)))
+        },
+    )
+    .await
+    .map_err(|e| AppError::internal(format!("Webhook 读取托管配置失败: {e}")))??;
+    let Some((bot, settings)) = lookup else {
         return Err(AppError::forbidden("Webhook 密钥校验未通过"));
     };
     let provided_secret = headers
         .get("x-telegram-bot-api-secret-token")
         .and_then(|v| v.to_str().ok());
-    if !verify_bot_webhook_secret(&bot.webhook_secret, provided_secret) {
+    if bot.webhook_url.trim().is_empty()
+        || !verify_bot_webhook_secret(&bot.webhook_secret, provided_secret)
+    {
         return Err(AppError::forbidden("Webhook 密钥校验未通过"));
     }
+    let update: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|_| AppError::bad_request("无效的 Telegram Update JSON 载荷"))?;
     if !update.is_object() {
         return Err(AppError::bad_request("无效的 Telegram Update JSON 载荷"));
     }
@@ -3049,11 +4212,35 @@ pub async fn receive_telegram_bot_webhook_handler(
             "secret_verified": true,
         })));
     }
+    if bot.token.trim().is_empty() || bot.status == "Token异常" {
+        return Ok(Json(json!({
+            "ok": true,
+            "ignored": "token_unavailable",
+        })));
+    }
+    let Some(pending_guard) =
+        try_reserve_bot_webhook_slot(&BOT_WEBHOOK_PENDING, BOT_WEBHOOK_MAX_PENDING)
+    else {
+        return Err(AppError::too_many_requests(
+            "Webhook 异步处理队列繁忙，请稍后重试",
+        ));
+    };
     let storage = Arc::clone(&state.storage);
     let cancel = state.shutdown_cancel.clone();
-    let settings = storage.get_settings().unwrap_or_default();
+    let sem = Arc::clone(&BOT_WEBHOOK_SEMAPHORE);
     tokio::spawn(async move {
-        process_bot_updates_batch(&storage, &bot, &settings, &[update], &cancel).await;
+        let _pending_guard = pending_guard;
+        let permit = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            p = sem.acquire_owned() => match p {
+                Ok(p) => p,
+                Err(_) => return,
+            }
+        };
+        let _permit = permit;
+        process_bot_updates_batch_with_mode(&storage, &bot, &settings, &[update], &cancel, true)
+            .await;
     });
     Ok(Json(json!({ "ok": true })))
 }
@@ -3094,13 +4281,12 @@ pub async fn send_bot_local_photo_handler(
         let name = field.name().unwrap_or("").to_string();
         if field.file_name().is_some() || name == "file" || name == "photo" {
             if let Some(fname) = field.file_name() {
-                if !fname.trim().is_empty() {
-                    photo_filename = fname.trim().to_string();
-                }
+                photo_filename = sanitize_bot_upload_filename(fname, "photo.jpg");
             }
             if let Some(ct) = field.content_type() {
-                if ct.starts_with("image/") {
-                    photo_ct = ct.to_string();
+                let safe_ct = sanitize_bot_upload_content_type(ct, "image/jpeg");
+                if safe_ct.starts_with("image/") {
+                    photo_ct = safe_ct;
                 }
             }
             let bytes = field
@@ -3121,7 +4307,11 @@ pub async fn send_bot_local_photo_handler(
             .await
             .map_err(|e| AppError::internal(format!("校验图片线程异常: {e}")))??;
             photo_bytes = Some(bytes.to_vec());
-        } else if let Ok(txt) = field.text().await {
+        } else {
+            let txt = field
+                .text()
+                .await
+                .map_err(|e| AppError::bad_request(format!("表单字段「{name}」读取失败: {e}")))?;
             match name.as_str() {
                 "mode" => mode = txt.trim().to_ascii_lowercase(),
                 "chat_id" => chat_id = txt.trim().to_string(),
@@ -3129,14 +4319,7 @@ pub async fn send_bot_local_photo_handler(
                 "campaign_filter" => campaign_filter = txt.trim().to_string(),
                 "tag_filter" => tag_filter = txt.trim().to_string(),
                 "chat_ids" => {
-                    if let Ok(arr) = serde_json::from_str::<Vec<i64>>(txt.trim()) {
-                        chat_ids_filter = arr;
-                    } else {
-                        chat_ids_filter = txt
-                            .split([',', ';', ' '])
-                            .filter_map(|p| p.trim().parse::<i64>().ok())
-                            .collect();
-                    }
+                    chat_ids_filter = parse_multipart_bot_chat_ids(&txt)?;
                 }
                 "text" | "caption" => caption = txt,
                 "parse_mode" => parse_mode = txt.trim().to_string(),
@@ -3168,7 +4351,13 @@ pub async fn send_bot_local_photo_handler(
         }
     }
 
+    let delivery_mode = validate_bot_delivery_mode(&mode)?;
     let raw_photo = photo_bytes.ok_or_else(|| AppError::bad_request("请上传 PNG / JPG / WebP / GIF 图片文件"))?;
+    if caption.trim().encode_utf16().count() > 1024 {
+        return Err(AppError::bad_request(
+            "图片配文（Caption）超过 Telegram 1024 字符单位上限",
+        ));
+    }
     let parsed_btns: Vec<Vec<BotInlineButton>> = if inline_buttons_raw.trim().is_empty() {
         Vec::new()
     } else {
@@ -3176,9 +4365,10 @@ pub async fn send_bot_local_photo_handler(
             .map_err(|e| AppError::bad_request(format!("内联按钮格式错误: {e}")))?
     };
     let clean_buttons = validate_inline_buttons(&parsed_btns)?;
+    ensure_bot_token_usable(&existing)?;
     let settings = state.storage.get_settings()?;
 
-    if mode != "broadcast" {
+    if delivery_mode != "broadcast" {
         if chat_id.is_empty() {
             return Err(AppError::bad_request("请输入目标 Chat ID 或公开 @频道名"));
         }
@@ -3197,7 +4387,7 @@ pub async fn send_bot_local_photo_handler(
             &raw_photo,
         )
         .await
-        .map_err(|e| e.into_app_error())?;
+        .map_err(|err| handle_single_bot_send_error(&state.storage, &existing.id, &chat_id, err))?;
         let pinned = if pin_after_send && msg_id > 0 {
             pin_bot_chat_message(&settings, &existing.token, &chat_id, msg_id)
                 .await
@@ -3243,6 +4433,7 @@ pub async fn send_bot_local_photo_handler(
             ),
             note: format!("本地传图推送 (msg #{msg_id})"),
             created_at: now_str(),
+            ..Default::default()
         });
         state.tasks.append_audit_log(
             "-",
@@ -3261,11 +4452,13 @@ pub async fn send_bot_local_photo_handler(
     }
 
     // 广播模式：首条 multipart 上传获取 Telegram file_id，后续全部直接复用 file_id 极速群发
+    let (clean_scope, clean_tag_filter) =
+        validate_bot_broadcast_filters(&scope, Some(tag_filter.as_str()))?;
     let targets: Vec<BotSubscriberRecord> = filter_bot_broadcast_targets_with_tag(
         state.storage.list_bot_subscribers(&existing.id)?,
-        &scope,
+        &clean_scope,
         Some(campaign_filter.as_str()),
-        Some(tag_filter.as_str()),
+        clean_tag_filter.as_deref(),
         Some(&chat_ids_filter),
     );
     if targets.is_empty() {
@@ -3278,6 +4471,7 @@ pub async fn send_bot_local_photo_handler(
     let mut failed = 0usize;
     let mut blocked_newly = 0usize;
     let mut cached_file_id: Option<String> = None;
+    let mut failed_chat_ids: Vec<i64> = Vec::new();
     let mut sample_errors: Vec<String> = Vec::new();
 
     for (idx, sub) in targets.into_iter().enumerate() {
@@ -3291,62 +4485,76 @@ pub async fn send_bot_local_photo_handler(
                 _ = tokio::time::sleep(delay) => {}
             }
         }
-        let rendered = crate::telegram::bot_ops::render_bot_reply_template(
+        let rendered = crate::telegram::bot_ops::render_bot_reply_template_with_context_for_mode(
             &caption,
             &sub.title,
             &sub.username,
             sub.chat_id,
             &existing.name,
+            &sub.start_param,
+            "",
+            &parse_mode,
         );
-        let res: Result<i64, crate::telegram::bot_ops::BotApiError> = if let Some(ref fid) = cached_file_id {
-            send_bot_photo_file_id(
-                &settings,
-                &existing.token,
-                &sub.chat_id.to_string(),
-                fid,
-                &rendered,
-                &parse_mode,
-                &clean_buttons,
-                disable_notification,
-                protect_content,
-                has_spoiler,
-            )
-            .await
-        } else {
-            match send_bot_photo_bytes_ext(
-                &settings,
-                &existing.token,
-                &sub.chat_id.to_string(),
-                &rendered,
-                &parse_mode,
-                &clean_buttons,
-                disable_notification,
-                protect_content,
-                has_spoiler,
-                &photo_filename,
-                &photo_ct,
-                &raw_photo,
-            )
-            .await
-            {
-                Ok((mid, fid_opt)) => {
-                    if fid_opt.is_some() {
-                        cached_file_id = fid_opt;
-                    }
-                    Ok(mid)
-                }
-                Err(e) => Err(e),
+        let rendered_btns = crate::telegram::bot_ops::render_bot_rule_inline_buttons(
+            &clean_buttons,
+            &sub.title,
+            &sub.username,
+            sub.chat_id,
+            &existing.name,
+            &sub.start_param,
+            "",
+        );
+        let target_chat_str = sub.chat_id.to_string();
+        let Some(res) = send_bot_with_429_retry(&state.shutdown_cancel, || async {
+            if let Some(ref fid) = cached_file_id {
+                send_bot_photo_file_id(
+                    &settings,
+                    &existing.token,
+                    &target_chat_str,
+                    fid,
+                    &rendered,
+                    &parse_mode,
+                    &rendered_btns,
+                    disable_notification,
+                    protect_content,
+                    has_spoiler,
+                )
+                .await
+                .map(|mid| (mid, None))
+            } else {
+                send_bot_photo_bytes_ext(
+                    &settings,
+                    &existing.token,
+                    &target_chat_str,
+                    &rendered,
+                    &parse_mode,
+                    &rendered_btns,
+                    disable_notification,
+                    protect_content,
+                    has_spoiler,
+                    &photo_filename,
+                    &photo_ct,
+                    &raw_photo,
+                )
+                .await
             }
+        })
+        .await
+        else {
+            break;
         };
         match res {
-            Ok(mid) => {
+            Ok((mid, fid_opt)) => {
+                if cached_file_id.is_none() && fid_opt.is_some() {
+                    cached_file_id = fid_opt;
+                }
                 sent += 1;
                 if auto_delete_after_mins > 0 && mid > 0 {
                     crate::scheduler::enqueue_pending_bot_auto_delete(
                         &state.storage,
                         crate::scheduler::PendingBotAutoDelete {
                             bot_id: existing.id.clone(),
-                            chat_target: sub.chat_id.to_string(),
+                            chat_target: target_chat_str.clone(),
                             message_id: mid,
                             delete_at_ts: chrono::Utc::now().timestamp()
                                 + (auto_delete_after_mins as i64) * 60,
@@ -3358,7 +4566,7 @@ pub async fn send_bot_local_photo_handler(
                     let _ = pin_bot_chat_message(
                         &settings,
                         &existing.token,
-                        &sub.chat_id.to_string(),
+                        &target_chat_str,
                         mid,
                     )
                     .await;
@@ -3366,14 +4574,24 @@ pub async fn send_bot_local_photo_handler(
             }
             Err(err) => {
                 failed += 1;
-                if err.code == 403 {
+                push_retryable_failed_chat(&mut failed_chat_ids, err.code, sub.chat_id);
+                if err.code == 401 {
+                    mark_bot_token_unauthorized(&state.storage, &existing.id, &err.description);
+                    if sample_errors.len() < 10 {
+                        sample_errors.push(format!("Bot Token 已失效 (401)，已中止剩余广播: {}", err.description));
+                    }
+                    break;
+                } else if err.code == 403 {
                     blocked_newly += 1;
                     let _ = state
                         .storage
                         .mark_bot_subscriber_blocked(&existing.id, sub.chat_id, true);
                 } else if err.code == 429 {
                     let wait = err.retry_after.unwrap_or(3).min(15);
-                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    if !sleep_cancel_aware(&state.shutdown_cancel, Duration::from_secs(wait)).await
+                    {
+                        break;
+                    }
                 }
                 if sample_errors.len() < 10 {
                     sample_errors.push(format!("{} ({}): {}", sub.title, sub.chat_id, err.description));
@@ -3405,6 +4623,7 @@ pub async fn send_bot_local_photo_handler(
         "sent": sent,
         "failed": failed,
         "blocked_newly": blocked_newly,
+        "failed_chat_ids": failed_chat_ids,
         "reused_file_id": cached_file_id.is_some(),
         "errors": sample_errors,
     })))
@@ -3442,6 +4661,11 @@ pub struct MatrixBotBroadcastReq {
     #[serde(default)]
     pub protect_content: bool,
     #[serde(default)]
+    pub has_spoiler: bool,
+    /// 可选：Telegram Bot API 7.4+ 私聊全屏动效 ID（群组/频道目标自动忽略）
+    #[serde(default)]
+    pub message_effect_id: Option<String>,
+    #[serde(default)]
     pub pin_after_send: bool,
     /// 可选：发后定时自动撤回（分钟，1–1440；持久化队列跨容器重启生效）
     #[serde(default)]
@@ -3467,6 +4691,12 @@ pub async fn matrix_broadcast_bots_handler(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<MatrixBotBroadcastReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if req.bot_ids.len() > 500 {
+        return Err(AppError::bad_request("单次协同广播最多提交 500 个 Bot ID"));
+    }
+    if req.bot_tags.len() > 100 {
+        return Err(AppError::bad_request("单次协同广播最多提交 100 个 Bot 分组标签"));
+    }
     let mut selected_ids = Vec::new();
     let mut seen = HashSet::new();
     for raw in &req.bot_ids {
@@ -3475,21 +4705,42 @@ pub async fn matrix_broadcast_bots_handler(
             selected_ids.push(id.to_string());
         }
     }
+    if !req.bot_ids.is_empty() && selected_ids.is_empty() {
+        return Err(AppError::bad_request("bot_ids 不能全部为空白字符串"));
+    }
     let wanted_tags: HashSet<String> = req
         .bot_tags
         .iter()
-        .map(|t| t.trim().trim_start_matches('#').trim().to_ascii_lowercase())
+        .map(|t| {
+            t.trim()
+                .trim_start_matches('#')
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .trim()
+                .to_ascii_lowercase()
+        })
         .filter(|t| !t.is_empty())
         .collect();
+    if !req.bot_tags.is_empty() && wanted_tags.is_empty() {
+        return Err(AppError::bad_request(
+            "bot_tags 不能全部为空白、纯 # 或控制字符",
+        ));
+    }
     if !wanted_tags.is_empty() {
         for b in state.storage.list_managed_bots()? {
             if !principal_allows_bot(&principal, &b) {
                 continue;
             }
-            if b.tags
-                .iter()
-                .any(|t| wanted_tags.contains(&t.trim().to_ascii_lowercase()))
-                && seen.insert(b.id.clone())
+            if b.tags.iter().any(|t| {
+                wanted_tags.contains(
+                    &t.trim()
+                        .trim_start_matches('#')
+                        .trim()
+                        .to_ascii_lowercase(),
+                )
+            }) && seen.insert(b.id.clone())
             {
                 selected_ids.push(b.id);
             }
@@ -3502,21 +4753,11 @@ pub async fn matrix_broadcast_bots_handler(
         return Err(AppError::bad_request("单次跨 Bot 协同广播最多选择 50 个 Bot"));
     }
 
-    let has_photo = req
-        .photo_url
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|s| !s.is_empty());
-    if req.text.trim().is_empty() && !has_photo {
-        return Err(AppError::bad_request("请输入协同广播正文或填写配图 URL"));
-    }
-    if has_photo {
-        let purl = req.photo_url.as_deref().unwrap_or("").trim();
-        let lower = purl.to_ascii_lowercase();
-        if !lower.starts_with("https://") && !lower.starts_with("http://") {
-            return Err(AppError::bad_request("配图地址需为有效的 http(s):// 图片链接"));
-        }
-    }
+    validate_bot_text_and_photo_url(
+        &req.text,
+        req.photo_url.as_deref(),
+        "请输入协同广播正文或填写配图 URL",
+    )?;
     let clean_buttons = validate_inline_buttons(&req.inline_buttons)?;
     let kb_mode_norm = validate_bot_keyboard_mode_for_batch(&req.keyboard_mode, &clean_buttons)?;
 
@@ -3525,8 +4766,17 @@ pub async fn matrix_broadcast_bots_handler(
         let bot = load_authorized_bot(&state, &principal, bid)?;
         authorized_bots.push(bot);
     }
+    if authorized_bots
+        .iter()
+        .all(|b| b.status == "Token异常" || b.token.trim().is_empty())
+    {
+        return Err(AppError::bad_request(
+            "所选 Bot 的 Token 均处于异常/吊销状态，请先更换有效 Token 或点击「同步状态」恢复后再发起协同广播",
+        ));
+    }
 
-    let scope = req.scope.trim().to_ascii_lowercase();
+    let (scope, clean_tag_filter) =
+        validate_bot_broadcast_filters(&req.scope, req.tag_filter.as_deref())?;
     let delay = Duration::from_millis(req.delay_ms.unwrap_or(80).clamp(50, 5000));
     let cap_per_bot = req
         .max_targets_per_bot
@@ -3551,7 +4801,7 @@ pub async fn matrix_broadcast_bots_handler(
             state.storage.list_bot_subscribers(&bot.id)?,
             &scope,
             req.campaign_filter.as_deref(),
-            req.tag_filter.as_deref(),
+            clean_tag_filter.as_deref(),
             None,
         )
         .into_iter()
@@ -3561,6 +4811,22 @@ pub async fn matrix_broadcast_bots_handler(
         let bot_total = targets.len();
         if bot_total > 0 {
             bots_with_targets += 1;
+        }
+        if bot.status == "Token异常" || bot.token.trim().is_empty() {
+            total_targets += bot_total;
+            total_failed += bot_total;
+            per_bot_reports.push(json!({
+                "bot_id": bot.id,
+                "bot_label": bot.display_label(),
+                "total": bot_total,
+                "sent": 0,
+                "failed": bot_total,
+                "blocked_newly": 0,
+                "dedup_skipped": 0,
+                "skipped_revoked": true,
+                "errors": ["Bot Token 当前处于异常/吊销状态，已自动跳过，请先更换有效 Token 或同步状态"],
+            }));
+            continue;
         }
         let mut bot_sent = 0usize;
         let mut bot_failed = 0usize;
@@ -3589,33 +4855,55 @@ pub async fn matrix_broadcast_bots_handler(
                 }
             }
             bot_attempted += 1;
-            let rendered = crate::telegram::bot_ops::render_bot_reply_template(
-                &req.text,
+            let rendered =
+                crate::telegram::bot_ops::render_bot_reply_template_with_context_for_mode(
+                    &req.text,
+                    &sub.title,
+                    &sub.username,
+                    sub.chat_id,
+                    &bot.name,
+                    &sub.start_param,
+                    "",
+                    &req.parse_mode,
+                );
+            let rendered_btns = crate::telegram::bot_ops::render_bot_rule_inline_buttons(
+                &clean_buttons,
                 &sub.title,
                 &sub.username,
                 sub.chat_id,
                 &bot.name,
+                &sub.start_param,
+                "",
             );
             let per_target_markup = resolve_multi_bot_target_reply_markup(
-                &clean_buttons,
+                &rendered_btns,
                 &kb_mode_norm,
                 &bot,
                 &sub.chat_type,
             );
-            match send_bot_message_with_markup(
-                &settings,
-                &bot.token,
-                &sub.chat_id.to_string(),
-                &rendered,
-                &req.parse_mode,
-                req.photo_url.as_deref(),
-                per_target_markup,
-                req.disable_web_page_preview,
-                req.disable_notification,
-                req.protect_content,
-            )
+            let target_chat_str = sub.chat_id.to_string();
+            let Some(send_res) = send_bot_with_429_retry(&state.shutdown_cancel, || {
+                send_bot_message_full_with_effect(
+                    &settings,
+                    &bot.token,
+                    &target_chat_str,
+                    &rendered,
+                    &req.parse_mode,
+                    req.photo_url.as_deref(),
+                    per_target_markup.clone(),
+                    req.disable_web_page_preview,
+                    req.disable_notification,
+                    req.protect_content,
+                    None,
+                    req.has_spoiler,
+                    req.message_effect_id.as_deref(),
+                )
+            })
             .await
-            {
+            else {
+                break;
+            };
+            match send_res {
                 Ok(mid) => {
                     bot_sent += 1;
                     if req.dedup_across_bots && sub.chat_id != 0 {
@@ -3627,7 +4915,7 @@ pub async fn matrix_broadcast_bots_handler(
                             &state.storage,
                             crate::scheduler::PendingBotAutoDelete {
                                 bot_id: bot.id.clone(),
-                                chat_target: sub.chat_id.to_string(),
+                                chat_target: target_chat_str.clone(),
                                 message_id: mid,
                                 delete_at_ts: chrono::Utc::now().timestamp()
                                     + (auto_del_mins as i64) * 60,
@@ -3639,7 +4927,7 @@ pub async fn matrix_broadcast_bots_handler(
                         let _ = pin_bot_chat_message(
                             &settings,
                             &bot.token,
-                            &sub.chat_id.to_string(),
+                            &target_chat_str,
                             mid,
                         )
                         .await;
@@ -3647,14 +4935,24 @@ pub async fn matrix_broadcast_bots_handler(
                 }
                 Err(err) => {
                     bot_failed += 1;
-                    if err.code == 403 {
+                    if err.code == 401 {
+                        mark_bot_token_unauthorized(&state.storage, &bot.id, &err.description);
+                        if bot_errors.len() < 5 {
+                            bot_errors.push(format!("Bot Token 已失效 (401)，已跳过该 Bot 剩余目标: {}", err.description));
+                        }
+                        break;
+                    } else if err.code == 403 {
                         bot_blocked += 1;
                         let _ = state
                             .storage
                             .mark_bot_subscriber_blocked(&bot.id, sub.chat_id, true);
                     } else if err.code == 429 {
                         let wait = err.retry_after.unwrap_or(3).min(15);
-                        tokio::time::sleep(Duration::from_secs(wait)).await;
+                        if !sleep_cancel_aware(&state.shutdown_cancel, Duration::from_secs(wait))
+                            .await
+                        {
+                            break;
+                        }
                     }
                     if bot_errors.len() < 5 {
                         bot_errors.push(format!("{} ({}): {}", sub.title, sub.chat_id, err.description));
@@ -3668,6 +4966,8 @@ pub async fn matrix_broadcast_bots_handler(
                 b.total_sent = b.total_sent.saturating_add(bot_sent as u64);
                 b.updated_at = now_str();
             });
+        }
+        if bot_sent > 0 || bot_failed > 0 {
             BotRunnerManager::global().record_event(BotActivityEvent {
                 id: uuid::Uuid::new_v4().to_string(),
                 bot_id: bot.id.clone(),
@@ -3684,6 +4984,7 @@ pub async fn matrix_broadcast_bots_handler(
                 text: req.text.chars().take(400).collect(),
                 note: format!("矩阵协同投递：成功 {bot_sent} / 失败 {bot_failed}"),
                 created_at: now_str(),
+                ..Default::default()
             });
         }
 
@@ -3768,22 +5069,17 @@ pub async fn send_bot_poll_handler(
     Json(req): Json<BotSendPollReq>,
 ) -> AppResult<Json<serde_json::Value>> {
     let existing = load_authorized_bot(&state, &principal, &bot_id)?;
-    let mode = req.mode.trim().to_ascii_lowercase();
+    let mode = validate_bot_delivery_mode(&req.mode)?;
     let settings = state.storage.get_settings()?;
 
     if mode != "broadcast" {
         let target = req.chat_id.trim();
+        let (parsed_poll_chat, parsed_poll_tid) = parse_bot_chat_target_and_thread(target);
         let _ = validate_and_build_bot_poll_payload(target, &req.poll)?;
+        ensure_bot_token_usable(&existing)?;
         let msg_id = send_bot_poll(&settings, &existing.token, target, &req.poll)
             .await
-            .map_err(|err| {
-                if err.code == 403 {
-                    if let Ok(cid) = target.parse::<i64>() {
-                        let _ = state.storage.mark_bot_subscriber_blocked(&existing.id, cid, true);
-                    }
-                }
-                err.into_app_error()
-            })?;
+            .map_err(|err| handle_single_bot_send_error(&state.storage, &existing.id, target, err))?;
         let _ = state.storage.update_managed_bot_in_place(&existing.id, |b| {
             b.total_sent = b.total_sent.saturating_add(1);
             b.updated_at = now_str();
@@ -3793,9 +5089,9 @@ pub async fn send_bot_poll_handler(
             bot_id: existing.id.clone(),
             direction: "out".to_string(),
             kind: "manual".to_string(),
-            chat_id: target.parse::<i64>().unwrap_or(0),
+            chat_id: parsed_poll_chat.parse::<i64>().unwrap_or(0),
             message_id: msg_id,
-            thread_id: 0,
+            thread_id: parsed_poll_tid.unwrap_or(0),
             group_chat_id: 0,
             sender_user_id: 0,
             chat_type: "poll".to_string(),
@@ -3804,6 +5100,7 @@ pub async fn send_bot_poll_handler(
             text: format!("[投票] {}", req.poll.question.trim()),
             note: format!("原生投票推送 (msg #{msg_id})"),
             created_at: now_str(),
+            ..Default::default()
         });
         state.tasks.append_audit_log(
             "-",
@@ -3821,25 +5118,29 @@ pub async fn send_bot_poll_handler(
 
     // 广播前先预校验投票问题与选项合法性
     let _ = validate_and_build_bot_poll_payload("1", &req.poll)?;
-    let scope = req.scope.trim().to_ascii_lowercase();
+    let (scope, clean_tag_filter) =
+        validate_bot_broadcast_filters(&req.scope, req.tag_filter.as_deref())?;
+    let clean_chat_ids = validate_optional_bot_chat_ids_filter(req.chat_ids.as_deref())?;
     let targets: Vec<BotSubscriberRecord> = filter_bot_broadcast_targets_with_tag(
         state.storage.list_bot_subscribers(&existing.id)?,
         &scope,
         req.campaign_filter.as_deref(),
-        req.tag_filter.as_deref(),
-        req.chat_ids.as_deref(),
+        clean_tag_filter.as_deref(),
+        clean_chat_ids.as_deref(),
     );
     if targets.is_empty() {
         return Err(AppError::bad_request(
             "当前筛选范围下没有活跃可发送投票的订阅者或群组",
         ));
     }
+    ensure_bot_token_usable(&existing)?;
 
     let delay = Duration::from_millis(req.delay_ms.unwrap_or(100).clamp(50, 5000));
     let total = targets.len();
     let mut sent = 0usize;
     let mut failed = 0usize;
     let mut blocked_newly = 0usize;
+    let mut failed_chat_ids: Vec<i64> = Vec::new();
     let mut sample_errors: Vec<String> = Vec::new();
 
     for (idx, sub) in targets.into_iter().enumerate() {
@@ -3853,18 +5154,36 @@ pub async fn send_bot_poll_handler(
                 _ = tokio::time::sleep(delay) => {}
             }
         }
-        match send_bot_poll(&settings, &existing.token, &sub.chat_id.to_string(), &req.poll).await {
+        let target_chat_str = sub.chat_id.to_string();
+        let Some(poll_res) = send_bot_with_429_retry(&state.shutdown_cancel, || {
+            send_bot_poll(&settings, &existing.token, &target_chat_str, &req.poll)
+        })
+        .await
+        else {
+            break;
+        };
+        match poll_res {
             Ok(_) => sent += 1,
             Err(err) => {
                 failed += 1;
-                if err.code == 403 {
+                push_retryable_failed_chat(&mut failed_chat_ids, err.code, sub.chat_id);
+                if err.code == 401 {
+                    mark_bot_token_unauthorized(&state.storage, &existing.id, &err.description);
+                    if sample_errors.len() < 10 {
+                        sample_errors.push(format!("Bot Token 已失效 (401)，已中止剩余投票广播: {}", err.description));
+                    }
+                    break;
+                } else if err.code == 403 {
                     blocked_newly += 1;
                     let _ = state
                         .storage
                         .mark_bot_subscriber_blocked(&existing.id, sub.chat_id, true);
                 } else if err.code == 429 {
                     let wait = err.retry_after.unwrap_or(3).min(15);
-                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    if !sleep_cancel_aware(&state.shutdown_cancel, Duration::from_secs(wait)).await
+                    {
+                        break;
+                    }
                 }
                 if sample_errors.len() < 10 {
                     sample_errors.push(format!("{} ({}): {}", sub.title, sub.chat_id, err.description));
@@ -3896,6 +5215,7 @@ pub async fn send_bot_poll_handler(
         "sent": sent,
         "failed": failed,
         "blocked_newly": blocked_newly,
+        "failed_chat_ids": failed_chat_ids,
         "errors": sample_errors,
     })))
 }
@@ -3984,12 +5304,13 @@ pub async fn set_bot_chat_photo_handler(
         }
     }
 
-    if chat_id >= 0 {
+    if chat_id >= 0 || chat_id == i64::MIN {
         return Err(AppError::bad_request(
             "请选择有效的目标群组或频道（负数 Chat ID）",
         ));
     }
     let raw = raw_photo.ok_or_else(|| AppError::bad_request("请选择要上传的群组/频道头像图片"))?;
+    ensure_bot_token_usable(&existing)?;
     let jpeg = tokio::task::spawn_blocking(move || {
         crate::telegram::account_ops::process_avatar_square_jpeg(&raw)
     })
@@ -3997,7 +5318,12 @@ pub async fn set_bot_chat_photo_handler(
     .map_err(|e| AppError::internal(format!("头像裁切线程异常: {e}")))??;
 
     let settings = state.storage.get_settings()?;
-    set_bot_chat_photo_bytes(&settings, &existing.token, chat_id, &jpeg).await?;
+    set_bot_chat_photo_bytes(&settings, &existing.token, chat_id, &jpeg)
+        .await
+        .map_err(|e| {
+            maybe_mark_bot_unauthorized_from_err(&state.storage, &existing.id, &e);
+            e
+        })?;
     state.tasks.append_audit_log(
         "-",
         "Bot 更换群/频道头像",
@@ -4028,9 +5354,15 @@ pub async fn bot_chat_action_handler(
         req.creates_join_request,
         req.user_id,
     )?;
+    ensure_bot_token_usable(&existing)?;
     let settings = state.storage.get_settings()?;
     let outcome = if norm == "list_admins" {
-        fetch_bot_chat_administrators(&settings, &existing.token, req.chat_id).await?
+        fetch_bot_chat_administrators(&settings, &existing.token, req.chat_id)
+            .await
+            .map_err(|e| {
+                maybe_mark_bot_unauthorized_from_err(&state.storage, &existing.id, &e);
+                e
+            })?
     } else if norm == "set_permissions" {
         let out = perform_bot_set_chat_permissions(
             &settings,
@@ -4038,7 +5370,11 @@ pub async fn bot_chat_action_handler(
             req.chat_id,
             req.permissions_preset.as_deref().unwrap_or(""),
         )
-        .await?;
+        .await
+        .map_err(|e| {
+            maybe_mark_bot_unauthorized_from_err(&state.storage, &existing.id, &e);
+            e
+        })?;
         state.tasks.append_audit_log(
             "-",
             "Bot 全群发言权限切换",
@@ -4060,7 +5396,11 @@ pub async fn bot_chat_action_handler(
             req.icon_color,
             req.message_thread_id,
         )
-        .await?;
+        .await
+        .map_err(|e| {
+            maybe_mark_bot_unauthorized_from_err(&state.storage, &existing.id, &e);
+            e
+        })?;
         state.tasks.append_audit_log(
             "-",
             "Bot 论坛话题管理",
@@ -4076,7 +5416,11 @@ pub async fn bot_chat_action_handler(
             req.chat_id,
             req.invite_link.as_deref().unwrap_or(""),
         )
-        .await?;
+        .await
+        .map_err(|e| {
+            maybe_mark_bot_unauthorized_from_err(&state.storage, &existing.id, &e);
+            e
+        })?;
         state.tasks.append_audit_log(
             "-",
             "Bot 作废群组/频道邀请链接",
@@ -4094,7 +5438,11 @@ pub async fn bot_chat_action_handler(
             req.subscription_price,
             req.subscription_period,
         )
-        .await?;
+        .await
+        .map_err(|e| {
+            maybe_mark_bot_unauthorized_from_err(&state.storage, &existing.id, &e);
+            e
+        })?;
         state.tasks.append_audit_log(
             "-",
             "Bot 生成 Stars 订阅频道链接",
@@ -4115,7 +5463,11 @@ pub async fn bot_chat_action_handler(
             req.title.as_deref(),
             req.description.as_deref(),
         )
-        .await?;
+        .await
+        .map_err(|e| {
+            maybe_mark_bot_unauthorized_from_err(&state.storage, &existing.id, &e);
+            e
+        })?;
         if norm == "set_title" {
             if let Some(new_t) = req.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 if let Some(mut sub) = state
@@ -4139,7 +5491,10 @@ pub async fn bot_chat_action_handler(
         out
     } else {
         let eff_user_id = if norm == "check_rights" {
-            Some(existing.bot_user_id)
+            Some(crate::telegram::bot_ops::resolve_bot_user_id(
+                existing.bot_user_id,
+                &existing.token,
+            ))
         } else {
             req.user_id
         };
@@ -4155,12 +5510,22 @@ pub async fn bot_chat_action_handler(
             req.expire_seconds,
             eff_user_id,
         )
-        .await?
+        .await
+        .map_err(|e| {
+            maybe_mark_bot_unauthorized_from_err(&state.storage, &existing.id, &e);
+            e
+        })?
     };
 
     if matches!(
         norm,
-        "mute_1h" | "mute_24h" | "unmute_member" | "ban_member" | "unban_member"
+        "mute_1h"
+            | "mute_24h"
+            | "unmute_member"
+            | "ban_member"
+            | "unban_member"
+            | "approve_join_request"
+            | "decline_join_request"
     ) {
         state.tasks.append_audit_log(
             "-",
@@ -4262,30 +5627,75 @@ pub async fn sync_bot_subscribers_to_crm_handler(
     } else {
         format!("bot:{}", existing.name.trim())
     };
-    let clean_tag: String = req
-        .tag
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&default_tag)
+    let raw_explicit_tag = req.tag.as_deref().unwrap_or("").trim();
+    let explicit_tag: String = raw_explicit_tag
         .trim_start_matches('#')
         .trim()
         .chars()
+        .filter(|c| !c.is_control())
         .take(40)
-        .collect();
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if !raw_explicit_tag.is_empty() && explicit_tag.is_empty() {
+        return Err(AppError::bad_request(
+            "CRM 目标标签无效（请勿仅包含 # 或控制字符；留空可自动使用默认 Bot 标签）",
+        ));
+    }
+    let clean_tag: String = if !explicit_tag.is_empty() {
+        explicit_tag
+    } else {
+        default_tag
+            .trim()
+            .trim_start_matches('#')
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(40)
+            .collect::<String>()
+            .trim()
+            .to_string()
+    };
 
+    if req.chat_ids.len() > crate::storage::Storage::MAX_BOT_SUBSCRIBERS_PER_BOT {
+        return Err(AppError::bad_request(format!(
+            "单次定向同步最多支持 {} 条 chat_ids",
+            crate::storage::Storage::MAX_BOT_SUBSCRIBERS_PER_BOT
+        )));
+    }
+    let has_explicit_chat_ids = !req.chat_ids.is_empty();
     let wanted_ids: HashSet<i64> = req.chat_ids.into_iter().filter(|id| *id > 0).collect();
+    if has_explicit_chat_ids && wanted_ids.is_empty() {
+        return Err(AppError::bad_request(
+            "所选 chat_ids 中未包含有效的私聊用户 ID（群组/频道无法同步至 CRM 线索池）",
+        ));
+    }
     let campaign_filter_clean = req
         .campaign_filter
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.to_ascii_lowercase());
-    let tag_filter_clean = req
-        .tag_filter
-        .as_deref()
-        .map(|s| s.trim().trim_start_matches('#').trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
+    let raw_tag_filter = req.tag_filter.as_deref().unwrap_or("").trim();
+    let tag_filter_clean = if raw_tag_filter.is_empty() {
+        None
+    } else {
+        let cleaned: String = raw_tag_filter
+            .trim_start_matches('#')
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(40)
+            .collect::<String>()
+            .trim()
+            .to_ascii_lowercase();
+        if cleaned.is_empty() {
+            return Err(AppError::bad_request(
+                "分群标签筛选条件无效（请勿仅包含 # 或控制字符）",
+            ));
+        }
+        Some(cleaned)
+    };
     let all_subs = state.storage.list_bot_subscribers(&existing.id)?;
     let now = now_str();
     let source_label: String = format!("Bot {}", existing.display_label())
@@ -4302,7 +5712,12 @@ pub async fn sync_bot_subscribers_to_crm_handler(
             continue;
         }
         if let Some(ref cf) = campaign_filter_clean {
-            if sub.start_param.trim().to_ascii_lowercase() != *cf {
+            let sp = sub.start_param.trim();
+            if cf == "__direct__" {
+                if !sp.is_empty() {
+                    continue;
+                }
+            } else if sp.to_ascii_lowercase() != *cf {
                 continue;
             }
         }
@@ -4465,6 +5880,23 @@ pub async fn test_bot_rule_handler(
     Json(req): Json<TestBotRuleReq>,
 ) -> AppResult<Json<serde_json::Value>> {
     let existing = load_authorized_bot(&state, &principal, &bot_id)?;
+    if req.text.len() > 16_384 {
+        return Err(AppError::bad_request("模拟测试输入文本不能超过 16 KB"));
+    }
+    if req
+        .antispam_keywords_override
+        .as_ref()
+        .is_some_and(|k| k.len() > 200)
+    {
+        return Err(AppError::bad_request("防广告违禁词覆盖列表最多提交 200 条"));
+    }
+    if req
+        .antispam_whitelist_domains_override
+        .as_ref()
+        .is_some_and(|w| w.len() > 200)
+    {
+        return Err(AppError::bad_request("防广告白名单域名覆盖列表最多提交 200 条"));
+    }
     let input = req.text.trim();
     if req.is_antispam {
         let enabled = req
@@ -4596,14 +6028,10 @@ pub async fn send_bot_document_handler(
         let name = field.name().unwrap_or("").to_string();
         if field.file_name().is_some() || name == "file" || name == "document" {
             if let Some(fname) = field.file_name() {
-                if !fname.trim().is_empty() {
-                    doc_filename = fname.trim().to_string();
-                }
+                doc_filename = sanitize_bot_upload_filename(fname, "attachment.bin");
             }
             if let Some(ct) = field.content_type() {
-                if !ct.trim().is_empty() {
-                    doc_ct = ct.trim().to_string();
-                }
+                doc_ct = sanitize_bot_upload_content_type(ct, "application/octet-stream");
             }
             let bytes = field
                 .bytes()
@@ -4616,7 +6044,11 @@ pub async fn send_bot_document_handler(
                 return Err(AppError::bad_request("上传文件附件不能超过 25 MB"));
             }
             doc_bytes = Some(bytes.to_vec());
-        } else if let Ok(txt) = field.text().await {
+        } else {
+            let txt = field
+                .text()
+                .await
+                .map_err(|e| AppError::bad_request(format!("表单字段「{name}」读取失败: {e}")))?;
             match name.as_str() {
                 "mode" => mode = txt.trim().to_ascii_lowercase(),
                 "chat_id" => chat_id = txt.trim().to_string(),
@@ -4624,14 +6056,7 @@ pub async fn send_bot_document_handler(
                 "campaign_filter" => campaign_filter = txt.trim().to_string(),
                 "tag_filter" => tag_filter = txt.trim().to_string(),
                 "chat_ids" => {
-                    if let Ok(arr) = serde_json::from_str::<Vec<i64>>(txt.trim()) {
-                        chat_ids_filter = arr;
-                    } else {
-                        chat_ids_filter = txt
-                            .split([',', ';', ' '])
-                            .filter_map(|p| p.trim().parse::<i64>().ok())
-                            .collect();
-                    }
+                    chat_ids_filter = parse_multipart_bot_chat_ids(&txt)?;
                 }
                 "text" | "caption" => caption = txt,
                 "parse_mode" => parse_mode = txt.trim().to_string(),
@@ -4660,7 +6085,13 @@ pub async fn send_bot_document_handler(
         }
     }
 
+    let delivery_mode = validate_bot_delivery_mode(&mode)?;
     let raw_doc = doc_bytes.ok_or_else(|| AppError::bad_request("请上传 PDF / MP4 / ZIP 等文件附件（≤25MB）"))?;
+    if caption.trim().encode_utf16().count() > 1024 {
+        return Err(AppError::bad_request(
+            "附件配文（Caption）超过 Telegram 1024 字符单位上限",
+        ));
+    }
     let parsed_btns: Vec<Vec<BotInlineButton>> = if inline_buttons_raw.trim().is_empty() {
         Vec::new()
     } else {
@@ -4668,9 +6099,10 @@ pub async fn send_bot_document_handler(
             .map_err(|e| AppError::bad_request(format!("内联按钮格式错误: {e}")))?
     };
     let clean_buttons = validate_inline_buttons(&parsed_btns)?;
+    ensure_bot_token_usable(&existing)?;
     let settings = state.storage.get_settings()?;
 
-    if mode != "broadcast" {
+    if delivery_mode != "broadcast" {
         if chat_id.is_empty() {
             return Err(AppError::bad_request("请输入目标 Chat ID 或公开 @频道名"));
         }
@@ -4688,7 +6120,7 @@ pub async fn send_bot_document_handler(
             &raw_doc,
         )
         .await
-        .map_err(|e| e.into_app_error())?;
+        .map_err(|err| handle_single_bot_send_error(&state.storage, &existing.id, &chat_id, err))?;
         let pinned = if pin_after_send && msg_id > 0 {
             pin_bot_chat_message(&settings, &existing.token, &chat_id, msg_id)
                 .await
@@ -4730,6 +6162,7 @@ pub async fn send_bot_document_handler(
             text: format!("[附件: {doc_filename}] {}", caption.chars().take(300).collect::<String>()),
             note: format!("文档直传推送 (msg #{msg_id})"),
             created_at: now_str(),
+            ..Default::default()
         });
         state.tasks.append_audit_log(
             "-",
@@ -4747,11 +6180,13 @@ pub async fn send_bot_document_handler(
         })));
     }
 
+    let (clean_scope, clean_tag_filter) =
+        validate_bot_broadcast_filters(&scope, Some(tag_filter.as_str()))?;
     let targets: Vec<BotSubscriberRecord> = filter_bot_broadcast_targets_with_tag(
         state.storage.list_bot_subscribers(&existing.id)?,
-        &scope,
+        &clean_scope,
         Some(campaign_filter.as_str()),
-        Some(tag_filter.as_str()),
+        clean_tag_filter.as_deref(),
         Some(&chat_ids_filter),
     );
     if targets.is_empty() {
@@ -4764,6 +6199,7 @@ pub async fn send_bot_document_handler(
     let mut failed = 0usize;
     let mut blocked_newly = 0usize;
     let mut cached_file_id: Option<String> = None;
+    let mut failed_chat_ids: Vec<i64> = Vec::new();
     let mut sample_errors: Vec<String> = Vec::new();
 
     for (idx, sub) in targets.into_iter().enumerate() {
@@ -4777,60 +6213,74 @@ pub async fn send_bot_document_handler(
                 _ = tokio::time::sleep(delay) => {}
             }
         }
-        let rendered = crate::telegram::bot_ops::render_bot_reply_template(
+        let rendered = crate::telegram::bot_ops::render_bot_reply_template_with_context_for_mode(
             &caption,
             &sub.title,
             &sub.username,
             sub.chat_id,
             &existing.name,
+            &sub.start_param,
+            "",
+            &parse_mode,
         );
-        let res: Result<i64, crate::telegram::bot_ops::BotApiError> = if let Some(ref fid) = cached_file_id {
-            send_bot_document_file_id(
-                &settings,
-                &existing.token,
-                &sub.chat_id.to_string(),
-                fid,
-                &rendered,
-                &parse_mode,
-                &clean_buttons,
-                disable_notification,
-                protect_content,
-            )
-            .await
-        } else {
-            match send_bot_document_bytes(
-                &settings,
-                &existing.token,
-                &sub.chat_id.to_string(),
-                &rendered,
-                &parse_mode,
-                &clean_buttons,
-                disable_notification,
-                protect_content,
-                &doc_filename,
-                &doc_ct,
-                &raw_doc,
-            )
-            .await
-            {
-                Ok((mid, fid_opt)) => {
-                    if fid_opt.is_some() {
-                        cached_file_id = fid_opt;
-                    }
-                    Ok(mid)
-                }
-                Err(e) => Err(e),
+        let rendered_btns = crate::telegram::bot_ops::render_bot_rule_inline_buttons(
+            &clean_buttons,
+            &sub.title,
+            &sub.username,
+            sub.chat_id,
+            &existing.name,
+            &sub.start_param,
+            "",
+        );
+        let target_chat_str = sub.chat_id.to_string();
+        let Some(res) = send_bot_with_429_retry(&state.shutdown_cancel, || async {
+            if let Some(ref fid) = cached_file_id {
+                send_bot_document_file_id(
+                    &settings,
+                    &existing.token,
+                    &target_chat_str,
+                    fid,
+                    &rendered,
+                    &parse_mode,
+                    &rendered_btns,
+                    disable_notification,
+                    protect_content,
+                )
+                .await
+                .map(|mid| (mid, None))
+            } else {
+                send_bot_document_bytes(
+                    &settings,
+                    &existing.token,
+                    &target_chat_str,
+                    &rendered,
+                    &parse_mode,
+                    &rendered_btns,
+                    disable_notification,
+                    protect_content,
+                    &doc_filename,
+                    &doc_ct,
+                    &raw_doc,
+                )
+                .await
             }
+        })
+        .await
+        else {
+            break;
         };
         match res {
-            Ok(mid) => {
+            Ok((mid, fid_opt)) => {
+                if cached_file_id.is_none() && fid_opt.is_some() {
+                    cached_file_id = fid_opt;
+                }
                 sent += 1;
                 if auto_delete_after_mins > 0 && mid > 0 {
                     crate::scheduler::enqueue_pending_bot_auto_delete(
                         &state.storage,
                         crate::scheduler::PendingBotAutoDelete {
                             bot_id: existing.id.clone(),
-                            chat_target: sub.chat_id.to_string(),
+                            chat_target: target_chat_str.clone(),
                             message_id: mid,
                             delete_at_ts: chrono::Utc::now().timestamp()
                                 + (auto_delete_after_mins as i64) * 60,
@@ -4842,7 +6292,7 @@ pub async fn send_bot_document_handler(
                     let _ = pin_bot_chat_message(
                         &settings,
                         &existing.token,
-                        &sub.chat_id.to_string(),
+                        &target_chat_str,
                         mid,
                     )
                     .await;
@@ -4850,14 +6300,24 @@ pub async fn send_bot_document_handler(
             }
             Err(err) => {
                 failed += 1;
-                if err.code == 403 {
+                push_retryable_failed_chat(&mut failed_chat_ids, err.code, sub.chat_id);
+                if err.code == 401 {
+                    mark_bot_token_unauthorized(&state.storage, &existing.id, &err.description);
+                    if sample_errors.len() < 10 {
+                        sample_errors.push(format!("Bot Token 已失效 (401)，已中止剩余附件广播: {}", err.description));
+                    }
+                    break;
+                } else if err.code == 403 {
                     blocked_newly += 1;
                     let _ = state
                         .storage
                         .mark_bot_subscriber_blocked(&existing.id, sub.chat_id, true);
                 } else if err.code == 429 {
                     let wait = err.retry_after.unwrap_or(3).min(15);
-                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    if !sleep_cancel_aware(&state.shutdown_cancel, Duration::from_secs(wait)).await
+                    {
+                        break;
+                    }
                 }
                 if sample_errors.len() < 10 {
                     sample_errors.push(format!("{} ({}): {}", sub.title, sub.chat_id, err.description));
@@ -4889,6 +6349,7 @@ pub async fn send_bot_document_handler(
         "sent": sent,
         "failed": failed,
         "blocked_newly": blocked_newly,
+        "failed_chat_ids": failed_chat_ids,
         "reused_file_id": cached_file_id.is_some(),
         "errors": sample_errors,
     })))
@@ -4913,6 +6374,12 @@ pub async fn batch_update_bot_tags_handler(
     if !matches!(mode.as_str(), "add" | "remove" | "set") {
         return Err(AppError::bad_request("标签批量操作模式仅支持 add / remove / set"));
     }
+    if req.bot_ids.len() > 500 {
+        return Err(AppError::bad_request("单次批量治理最多提交 500 个 Bot ID"));
+    }
+    if req.tags.len() > 100 {
+        return Err(AppError::bad_request("单次提交 Bot 标签列表不能超过 100 项"));
+    }
     let mut ids = Vec::new();
     let mut seen_ids = HashSet::new();
     for raw in &req.bot_ids {
@@ -4936,8 +6403,11 @@ pub async fn batch_update_bot_tags_handler(
             .trim_start_matches('#')
             .trim()
             .chars()
+            .filter(|c| !c.is_control())
             .take(24)
-            .collect();
+            .collect::<String>()
+            .trim()
+            .to_string();
         if !t.is_empty() && seen_t.insert(t.to_ascii_lowercase()) {
             clean_input_tags.push(t);
             if clean_input_tags.len() >= 10 {
@@ -4947,6 +6417,11 @@ pub async fn batch_update_bot_tags_handler(
     }
     if matches!(mode.as_str(), "add" | "remove") && clean_input_tags.is_empty() {
         return Err(AppError::bad_request("请填写至少 1 个标签名"));
+    }
+    if mode == "set" && !req.tags.is_empty() && clean_input_tags.is_empty() {
+        return Err(AppError::bad_request(
+            "目标分组标签不能全部为空白、纯 # 或控制字符；如需清空全部标签请传空数组 []",
+        ));
     }
     if principal.is_account_scoped() {
         for t in &clean_input_tags {
@@ -4958,14 +6433,15 @@ pub async fn batch_update_bot_tags_handler(
         }
     }
 
-    let mut updated_count = 0usize;
+    // 两阶段原子校验：先验证全部目标 Bot 满足标签保留与防跨租户篡改约束，再统一落盘
+    let mut planned: Vec<(String, Vec<String>)> = Vec::new();
     let mut skipped_count = 0usize;
     for id in &ids {
         let Ok(bot) = load_authorized_bot(&state, &principal, id) else {
             skipped_count += 1;
             continue;
         };
-        let next_tags: Vec<String> = match mode.as_str() {
+        let candidate_tags: Vec<String> = match mode.as_str() {
             "set" => {
                 if principal.is_account_scoped() && clean_input_tags.is_empty() {
                     return Err(AppError::forbidden(
@@ -5008,23 +6484,37 @@ pub async fn batch_update_bot_tags_handler(
             }
             _ => bot.tags.clone(),
         };
-        let _ = state.storage.update_managed_bot_in_place(&bot.id, |b| {
+        let validated = normalize_and_validate_bot_tag_update(
+            &state.storage,
+            &principal,
+            &bot.tags,
+            &candidate_tags,
+        )?;
+        planned.push((bot.id, validated));
+    }
+
+    let mut updated_count = 0usize;
+    let now = now_str();
+    for (bid, next_tags) in planned {
+        let _ = state.storage.update_managed_bot_in_place(&bid, |b| {
             b.tags = next_tags;
-            b.updated_at = now_str();
+            b.updated_at = now.clone();
         });
         updated_count += 1;
     }
 
-    state.tasks.append_audit_log(
-        "-",
-        "批量修改 Bot 标签",
-        "成功",
-        &format!(
-            "模式[{mode}] · 标签 [{}] · 更新 {updated_count} / 跳过 {skipped_count}",
-            clean_input_tags.join(", ")
-        ),
-        &principal.username,
-    );
+    if updated_count > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            "批量修改 Bot 标签",
+            "成功",
+            &format!(
+                "模式[{mode}] · 标签 [{}] · 更新 {updated_count} / 跳过 {skipped_count}",
+                clean_input_tags.join(", ")
+            ),
+            &principal.username,
+        );
+    }
     Ok(Json(json!({
         "ok": true,
         "updated": updated_count,
@@ -5043,6 +6533,9 @@ pub async fn batch_delete_bots_handler(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<BatchDeleteBotsReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if req.bot_ids.len() > 500 {
+        return Err(AppError::bad_request("单次批量删除最多提交 500 个 Bot ID"));
+    }
     let mut ids = Vec::new();
     let mut seen = HashSet::new();
     for raw in &req.bot_ids {
@@ -5059,29 +6552,65 @@ pub async fn batch_delete_bots_handler(
     }
     let mut deleted = 0usize;
     let mut skipped = 0usize;
+    let mut deleted_ids = HashSet::new();
     for id in &ids {
         let Ok(bot) = load_authorized_bot(&state, &principal, id) else {
             skipped += 1;
             continue;
         };
-        BotRunnerManager::global().stop_bot(&bot.id);
-        BotRunnerManager::global().clear_events(&bot.id);
+        if crate::api::accounts::ensure_can_delete_shared_tagged_resource(
+            &state.storage,
+            &principal,
+            &bot.tags,
+            &format!("托管 Bot {}", bot.display_label()),
+        )
+        .is_err()
+        {
+            skipped += 1;
+            continue;
+        }
+        BotRunnerManager::global().purge_bot_runtime_state(&bot.id);
         crate::scheduler::prune_pending_bot_auto_deletes_for_bot(&state.storage, &bot.id);
         if state.storage.delete_managed_bot(&bot.id)? {
             deleted += 1;
+            deleted_ids.insert(bot.id);
         }
     }
-    state.tasks.append_audit_log(
-        "-",
-        "批量删除托管 Bot",
-        "成功",
-        &format!("已删除 {deleted} 个 Bot（跳过无权/不存在 {skipped} 个）"),
-        &principal.username,
-    );
+    let cascade = if !deleted_ids.is_empty() {
+        cleanup_deleted_bot_references(&state.storage, &deleted_ids).unwrap_or_default()
+    } else {
+        BotDeleteCascadeSummary::default()
+    };
+    let mut extras = Vec::new();
+    if cascade.cleaned_relay_presets > 0 {
+        extras.push(format!("解绑 {} 条搬运预设", cascade.cleaned_relay_presets));
+    }
+    if cascade.paused_schedules > 0 {
+        extras.push(format!("自动暂停 {} 条计划", cascade.paused_schedules));
+    } else if cascade.updated_schedules > 0 {
+        extras.push(format!("精简 {} 条计划", cascade.updated_schedules));
+    }
+    let extra_str = if extras.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", extras.join("，"))
+    };
+    if deleted > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            "批量删除托管 Bot",
+            "成功",
+            &format!("已删除 {deleted} 个 Bot（跳过无权/不存在 {skipped} 个）{extra_str}"),
+            &principal.username,
+        );
+    }
     Ok(Json(json!({
         "ok": true,
         "deleted": deleted,
         "skipped": skipped,
+        "cleaned_relay_presets": cascade.cleaned_relay_presets,
+        "updated_schedules": cascade.updated_schedules,
+        "paused_schedules": cascade.paused_schedules,
     })))
 }
 
@@ -5114,8 +6643,9 @@ pub async fn bot_message_action_handler(
         Some(b) => Some(validate_inline_buttons(b)?),
         None => None,
     };
+    ensure_bot_token_usable(&existing)?;
     let settings = state.storage.get_settings()?;
-    let norm = perform_bot_message_action(
+    let norm = match perform_bot_message_action(
         &settings,
         &existing.token,
         &req.chat_id,
@@ -5126,9 +6656,32 @@ pub async fn bot_message_action_handler(
         clean_buttons.as_deref(),
         req.disable_web_page_preview,
     )
-    .await?;
+    .await
+    {
+        Ok(n) => n,
+        Err(e) => {
+            maybe_mark_bot_unauthorized_from_err(&state.storage, &existing.id, &e);
+            return Err(e);
+        }
+    };
     if norm == "delete" {
         BotRunnerManager::global().patch_event_by_message_id(&existing.id, req.message_id, None, true);
+        let raw_chat = req.chat_id.trim();
+        let (base_chat, _) = parse_bot_chat_target_and_thread(raw_chat);
+        let _ = crate::scheduler::cancel_pending_bot_auto_delete(
+            &state.storage,
+            &existing.id,
+            Some(raw_chat),
+            Some(req.message_id),
+        );
+        if !base_chat.is_empty() && base_chat != raw_chat {
+            let _ = crate::scheduler::cancel_pending_bot_auto_delete(
+                &state.storage,
+                &existing.id,
+                Some(&base_chat),
+                Some(req.message_id),
+            );
+        }
     } else if norm == "edit" {
         BotRunnerManager::global().patch_event_by_message_id(
             &existing.id,
@@ -5213,13 +6766,15 @@ pub async fn send_bot_media_group_handler(
     };
     let auto_del_mins = req.auto_delete_after_mins.unwrap_or(0).min(1440);
     let settings = state.storage.get_settings()?;
-    let mode = req.mode.trim().to_ascii_lowercase();
+    let mode = validate_bot_delivery_mode(&req.mode)?;
 
     if mode != "broadcast" {
         let target = req.chat_id.trim();
         if target.is_empty() {
             return Err(AppError::bad_request("请输入目标 Chat ID 或公开 @频道名"));
         }
+        ensure_bot_token_usable(&existing)?;
+        let (parsed_mg_chat, parsed_mg_tid) = parse_bot_chat_target_and_thread(target);
         let (msg_ids, _fids) = send_bot_media_group(
             &settings,
             &existing.token,
@@ -5232,14 +6787,7 @@ pub async fn send_bot_media_group_handler(
             req.has_spoiler,
         )
         .await
-        .map_err(|err| {
-            if err.code == 403 {
-                if let Ok(cid) = target.parse::<i64>() {
-                    let _ = state.storage.mark_bot_subscriber_blocked(&existing.id, cid, true);
-                }
-            }
-            err.into_app_error()
-        })?;
+        .map_err(|err| handle_single_bot_send_error(&state.storage, &existing.id, target, err))?;
         if auto_del_mins > 0 {
             let del_ts = chrono::Utc::now().timestamp() + (auto_del_mins as i64) * 60;
             for &mid in &msg_ids {
@@ -5265,9 +6813,9 @@ pub async fn send_bot_media_group_handler(
             bot_id: existing.id.clone(),
             direction: "out".to_string(),
             kind: "manual".to_string(),
-            chat_id: target.parse::<i64>().unwrap_or(0),
+            chat_id: parsed_mg_chat.parse::<i64>().unwrap_or(0),
             message_id: first_mid,
-            thread_id: 0,
+            thread_id: parsed_mg_tid.unwrap_or(0),
             group_chat_id: 0,
             sender_user_id: 0,
             chat_type: "manual".to_string(),
@@ -5284,6 +6832,7 @@ pub async fn send_bot_media_group_handler(
                 "sendMediaGroup 多图相册".to_string()
             },
             created_at: now_str(),
+            ..Default::default()
         });
         state.tasks.append_audit_log(
             "-",
@@ -5302,23 +6851,27 @@ pub async fn send_bot_media_group_handler(
     }
 
     // 广播模式：首条成功后若拿到全部 file_id，后续目标直接复用 Telegram file_id 加速推送
-    let scope = req.scope.trim().to_ascii_lowercase();
+    let (scope, clean_tag_filter) =
+        validate_bot_broadcast_filters(&req.scope, req.tag_filter.as_deref())?;
+    let clean_chat_ids = validate_optional_bot_chat_ids_filter(req.chat_ids.as_deref())?;
     let targets: Vec<BotSubscriberRecord> = filter_bot_broadcast_targets_with_tag(
         state.storage.list_bot_subscribers(&existing.id)?,
         &scope,
         req.campaign_filter.as_deref(),
-        req.tag_filter.as_deref(),
-        req.chat_ids.as_deref(),
+        clean_tag_filter.as_deref(),
+        clean_chat_ids.as_deref(),
     );
     if targets.is_empty() {
         return Err(AppError::bad_request(
             "当前范围/渠道/标签筛选下暂无活跃订阅者或群组",
         ));
     }
+    ensure_bot_token_usable(&existing)?;
     let delay_ms = req.delay_ms.unwrap_or(120).clamp(50, 5000);
     let mut sent = 0usize;
     let mut failed = 0usize;
     let mut blocked_newly = 0usize;
+    let mut failed_chat_ids: Vec<i64> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     let mut cached_file_ids: Option<Vec<String>> = None;
 
@@ -5327,42 +6880,35 @@ pub async fn send_bot_media_group_handler(
             break;
         }
         let target_str = sub.chat_id.to_string();
-        let rendered_caption = req
-            .caption
-            .replace("{first_name}", &sub.title)
-            .replace("{username}", &sub.username)
-            .replace("{bot_name}", &existing.name);
+        let rendered_caption =
+            crate::telegram::bot_ops::render_bot_reply_template_with_context_for_mode(
+                &req.caption,
+                &sub.title,
+                &sub.username,
+                sub.chat_id,
+                &existing.name,
+                &sub.start_param,
+                "",
+                parse_mode,
+            );
         let refs: &[String] = cached_file_ids.as_deref().unwrap_or(&clean_urls);
-        let mut res = send_bot_media_group(
-            &settings,
-            &existing.token,
-            &target_str,
-            refs,
-            &rendered_caption,
-            parse_mode,
-            req.disable_notification,
-            req.protect_content,
-            req.has_spoiler,
-        )
-        .await;
-        if let Err(ref err) = res {
-            if err.code == 429 {
-                let wait = err.retry_after.unwrap_or(2).clamp(1, 30);
-                tokio::time::sleep(Duration::from_secs(wait)).await;
-                res = send_bot_media_group(
-                    &settings,
-                    &existing.token,
-                    &target_str,
-                    refs,
-                    &rendered_caption,
-                    parse_mode,
-                    req.disable_notification,
-                    req.protect_content,
-                    req.has_spoiler,
-                )
-                .await;
-            }
-        }
+        let Some(res) = send_bot_with_429_retry(&state.shutdown_cancel, || {
+            send_bot_media_group(
+                &settings,
+                &existing.token,
+                &target_str,
+                refs,
+                &rendered_caption,
+                parse_mode,
+                req.disable_notification,
+                req.protect_content,
+                req.has_spoiler,
+            )
+        })
+        .await
+        else {
+            break;
+        };
         match res {
             Ok((mids, fids)) => {
                 sent += 1;
@@ -5387,19 +6933,34 @@ pub async fn send_bot_media_group_handler(
             }
             Err(err) => {
                 failed += 1;
-                if err.code == 403 {
+                push_retryable_failed_chat(&mut failed_chat_ids, err.code, sub.chat_id);
+                if err.code == 401 {
+                    mark_bot_token_unauthorized(&state.storage, &existing.id, &err.description);
+                    if errors.len() < 10 {
+                        errors.push(format!("Bot Token 已失效 (401)，已中止剩余广播: {}", err.description));
+                    }
+                    break;
+                } else if err.code == 403 {
                     blocked_newly += 1;
                     let _ = state
                         .storage
                         .mark_bot_subscriber_blocked(&existing.id, sub.chat_id, true);
+                } else if err.code == 429 {
+                    let wait = err.retry_after.unwrap_or(3).min(15);
+                    if !sleep_cancel_aware(&state.shutdown_cancel, Duration::from_secs(wait)).await
+                    {
+                        break;
+                    }
                 }
                 if errors.len() < 10 {
                     errors.push(format!("{} ({}): {}", sub.title, sub.chat_id, err.description));
                 }
             }
         }
-        if idx + 1 < targets.len() {
-            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        if idx + 1 < targets.len()
+            && !sleep_cancel_aware(&state.shutdown_cancel, Duration::from_millis(delay_ms)).await
+        {
+            break;
         }
     }
 
@@ -5430,6 +6991,7 @@ pub async fn send_bot_media_group_handler(
         "sent": sent,
         "failed": failed,
         "blocked_newly": blocked_newly,
+        "failed_chat_ids": failed_chat_ids,
         "errors": errors,
     })))
 }
@@ -5544,7 +7106,7 @@ pub async fn relay_bot_message_handler(
     };
     let auto_del_mins = req.auto_delete_after_mins.unwrap_or(0).min(1440);
     let settings = state.storage.get_settings()?;
-    let mode = req.mode.trim().to_ascii_lowercase();
+    let mode = validate_bot_delivery_mode(&req.mode)?;
     let method_label = if req.drop_author { "无痕复制" } else { "保留来源转发" };
 
     if mode != "broadcast" {
@@ -5552,6 +7114,8 @@ pub async fn relay_bot_message_handler(
         if target.is_empty() {
             return Err(AppError::bad_request("请输入目标 Chat ID 或公开 @频道名"));
         }
+        ensure_bot_token_usable(&existing)?;
+        let (parsed_rel_chat, parsed_rel_tid) = parse_bot_chat_target_and_thread(target);
         let sent_mid = relay_bot_message(
             &settings,
             &existing.token,
@@ -5564,14 +7128,7 @@ pub async fn relay_bot_message_handler(
             req.protect_content,
         )
         .await
-        .map_err(|err| {
-            if err.code == 403 {
-                if let Ok(cid) = target.parse::<i64>() {
-                    let _ = state.storage.mark_bot_subscriber_blocked(&existing.id, cid, true);
-                }
-            }
-            err.into_app_error()
-        })?;
+        .map_err(|err| handle_single_bot_send_error(&state.storage, &existing.id, target, err))?;
         let pinned = if req.pin_after_send && sent_mid > 0 {
             pin_bot_chat_message(&settings, &existing.token, target, sent_mid)
                 .await
@@ -5600,9 +7157,9 @@ pub async fn relay_bot_message_handler(
             bot_id: existing.id.clone(),
             direction: "out".to_string(),
             kind: "relay".to_string(),
-            chat_id: target.parse::<i64>().unwrap_or(0),
+            chat_id: parsed_rel_chat.parse::<i64>().unwrap_or(0),
             message_id: sent_mid,
-            thread_id: 0,
+            thread_id: parsed_rel_tid.unwrap_or(0),
             group_chat_id: 0,
             sender_user_id: 0,
             chat_type: "manual".to_string(),
@@ -5615,6 +7172,7 @@ pub async fn relay_bot_message_handler(
                 method_label.to_string()
             },
             created_at: now_str(),
+            ..Default::default()
         });
         state.tasks.append_audit_log(
             "-",
@@ -5636,23 +7194,27 @@ pub async fn relay_bot_message_handler(
         })));
     }
 
-    let scope = req.scope.trim().to_ascii_lowercase();
+    let (scope, clean_tag_filter) =
+        validate_bot_broadcast_filters(&req.scope, req.tag_filter.as_deref())?;
+    let clean_chat_ids = validate_optional_bot_chat_ids_filter(req.chat_ids.as_deref())?;
     let targets: Vec<BotSubscriberRecord> = filter_bot_broadcast_targets_with_tag(
         state.storage.list_bot_subscribers(&existing.id)?,
         &scope,
         req.campaign_filter.as_deref(),
-        req.tag_filter.as_deref(),
-        req.chat_ids.as_deref(),
+        clean_tag_filter.as_deref(),
+        clean_chat_ids.as_deref(),
     );
     if targets.is_empty() {
         return Err(AppError::bad_request(
             "当前范围/渠道/标签筛选下暂无活跃订阅者或群组",
         ));
     }
+    ensure_bot_token_usable(&existing)?;
     let delay_ms = req.delay_ms.unwrap_or(80).clamp(50, 5000);
     let mut sent = 0usize;
     let mut failed = 0usize;
     let mut blocked_newly = 0usize;
+    let mut failed_chat_ids: Vec<i64> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
 
     for (idx, sub) in targets.iter().enumerate() {
@@ -5660,36 +7222,36 @@ pub async fn relay_bot_message_handler(
             break;
         }
         let target_str = sub.chat_id.to_string();
-        let mut res = relay_bot_message(
-            &settings,
-            &existing.token,
-            &target_str,
-            &from_chat,
-            src_msg_id,
-            req.drop_author,
-            &clean_buttons,
-            req.disable_notification,
-            req.protect_content,
-        )
-        .await;
-        if let Err(ref err) = res {
-            if err.code == 429 {
-                let wait = err.retry_after.unwrap_or(2).clamp(1, 30);
-                tokio::time::sleep(Duration::from_secs(wait)).await;
-                res = relay_bot_message(
-                    &settings,
-                    &existing.token,
-                    &target_str,
-                    &from_chat,
-                    src_msg_id,
-                    req.drop_author,
-                    &clean_buttons,
-                    req.disable_notification,
-                    req.protect_content,
-                )
-                .await;
-            }
-        }
+        let per_target_btns = if req.drop_author && !clean_buttons.is_empty() {
+            crate::telegram::bot_ops::render_bot_rule_inline_buttons(
+                &clean_buttons,
+                &sub.title,
+                &sub.username,
+                sub.chat_id,
+                &existing.name,
+                &sub.start_param,
+                "",
+            )
+        } else {
+            Vec::new()
+        };
+        let Some(res) = send_bot_with_429_retry(&state.shutdown_cancel, || {
+            relay_bot_message(
+                &settings,
+                &existing.token,
+                &target_str,
+                &from_chat,
+                src_msg_id,
+                req.drop_author,
+                &per_target_btns,
+                req.disable_notification,
+                req.protect_content,
+            )
+        })
+        .await
+        else {
+            break;
+        };
         match res {
             Ok(mid) => {
                 sent += 1;
@@ -5713,19 +7275,34 @@ pub async fn relay_bot_message_handler(
             }
             Err(err) => {
                 failed += 1;
-                if err.code == 403 {
+                push_retryable_failed_chat(&mut failed_chat_ids, err.code, sub.chat_id);
+                if err.code == 401 {
+                    mark_bot_token_unauthorized(&state.storage, &existing.id, &err.description);
+                    if errors.len() < 10 {
+                        errors.push(format!("Bot Token 已失效 (401)，已中止剩余广播: {}", err.description));
+                    }
+                    break;
+                } else if err.code == 403 {
                     blocked_newly += 1;
                     let _ = state
                         .storage
                         .mark_bot_subscriber_blocked(&existing.id, sub.chat_id, true);
+                } else if err.code == 429 {
+                    let wait = err.retry_after.unwrap_or(3).min(15);
+                    if !sleep_cancel_aware(&state.shutdown_cancel, Duration::from_secs(wait)).await
+                    {
+                        break;
+                    }
                 }
                 if errors.len() < 10 {
                     errors.push(format!("{} ({}): {}", sub.title, sub.chat_id, err.description));
                 }
             }
         }
-        if idx + 1 < targets.len() {
-            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        if idx + 1 < targets.len()
+            && !sleep_cancel_aware(&state.shutdown_cancel, Duration::from_millis(delay_ms)).await
+        {
+            break;
         }
     }
 
@@ -5755,6 +7332,7 @@ pub async fn relay_bot_message_handler(
         "sent": sent,
         "failed": failed,
         "blocked_newly": blocked_newly,
+        "failed_chat_ids": failed_chat_ids,
         "errors": errors,
     })))
 }
@@ -5801,26 +7379,64 @@ pub async fn search_matrix_bot_subscribers_handler(
         .as_deref()
         .map(|s| s.trim().trim_start_matches('@').to_lowercase())
         .unwrap_or_default();
-    let ct_filter = query
+    let ct_filter = match query
         .chat_type
         .as_deref()
         .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    let tag_filter = query
-        .tag
-        .as_deref()
-        .map(|s| s.trim().trim_start_matches('#').trim().to_ascii_lowercase())
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .as_str()
+    {
+        "" | "all" => "",
+        "private" => "private",
+        "group" | "groups" => "group",
+        "channel" => "channel",
+        other => {
+            return Err(AppError::bad_request(format!(
+                "不支持的会话类型筛选「{other}」（仅支持 all / private / group / channel）"
+            )));
+        }
+    };
+    let raw_tag_query = query.tag.as_deref().unwrap_or("").trim();
+    let tag_filter = if raw_tag_query.is_empty() {
+        String::new()
+    } else {
+        let cleaned: String = raw_tag_query
+            .trim_start_matches('#')
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(40)
+            .collect::<String>()
+            .trim()
+            .to_ascii_lowercase();
+        if cleaned.is_empty() {
+            return Err(AppError::bad_request(
+                "标签筛选参数无效（请勿仅包含 # 或控制字符）",
+            ));
+        }
+        cleaned
+    };
     let camp_filter = query
         .campaign
         .as_deref()
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
-    let status_filter = query
+    let status_filter = match query
         .status
         .as_deref()
         .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .as_str()
+    {
+        "" | "all" => "",
+        "active" => "active",
+        "blocked" => "blocked",
+        other => {
+            return Err(AppError::bad_request(format!(
+                "不支持的活跃态筛选「{other}」（仅支持 all / active / blocked）"
+            )));
+        }
+    };
     let limit = query.limit.unwrap_or(200).clamp(1, 500);
 
     let mut matched: Vec<(&ManagedBotRecord, BotSubscriberRecord)> = Vec::new();
@@ -5828,15 +7444,15 @@ pub async fn search_matrix_bot_subscribers_handler(
         let Some(bot) = allowed_bots.get(&sub.bot_id) else {
             continue;
         };
-        match ct_filter.as_str() {
+        match ct_filter {
             "private" if sub.chat_type != "private" => continue,
-            "group" | "groups" if !matches!(sub.chat_type.as_str(), "group" | "supergroup") => {
+            "group" if !matches!(sub.chat_type.as_str(), "group" | "supergroup") => {
                 continue;
             }
             "channel" if sub.chat_type != "channel" => continue,
             _ => {}
         }
-        match status_filter.as_str() {
+        match status_filter {
             "active" if sub.blocked => continue,
             "blocked" if !sub.blocked => continue,
             _ => {}
@@ -5955,11 +7571,19 @@ pub async fn send_bot_media_group_upload_handler(
             || name == "file"
             || name.starts_with("photo")
         {
-            let fname = field.file_name().unwrap_or("photo.jpg").to_string();
+            if uploaded.len() >= 10 {
+                return Err(AppError::bad_request(
+                    "Telegram 单组相册最多包含 10 张图片",
+                ));
+            }
+            let fname = field
+                .file_name()
+                .map(|f| sanitize_bot_upload_filename(f, "photo.jpg"))
+                .unwrap_or_else(|| "photo.jpg".to_string());
             let ctype = field
                 .content_type()
-                .unwrap_or("image/jpeg")
-                .to_ascii_lowercase();
+                .map(|ct| sanitize_bot_upload_content_type(ct, "application/octet-stream"))
+                .unwrap_or_else(|| "image/jpeg".to_string());
             let bytes = field
                 .bytes()
                 .await
@@ -5996,36 +7620,57 @@ pub async fn send_bot_media_group_upload_handler(
             } else {
                 "image/jpeg".to_string()
             };
+            // 安全解码校验图片字节合法性（防伪造扩展名/多态文件或解压炸弹，与单图上传接口保持一致）
+            let check_bytes = bytes.to_vec();
+            tokio::task::spawn_blocking(move || {
+                crate::telegram::account_ops::decode_image_safely(&check_bytes).map(|_| ())
+            })
+            .await
+            .map_err(|e| AppError::internal(format!("校验相册图片线程异常: {e}")))??;
             uploaded.push((fname, final_ct, bytes.to_vec()));
             if uploaded.len() > 10 {
                 return Err(AppError::bad_request(
                     "Telegram 单组相册最多包含 10 张图片",
                 ));
             }
-        } else if let Ok(txt) = field.text().await {
+        } else {
+            let txt = field
+                .text()
+                .await
+                .map_err(|e| AppError::bad_request(format!("表单字段「{name}」读取失败: {e}")))?;
             match name.as_str() {
                 "mode" => mode = txt.trim().to_ascii_lowercase(),
                 "chat_id" => chat_id = txt.trim().to_string(),
                 "scope" => scope = txt.trim().to_ascii_lowercase(),
                 "campaign_filter" if !txt.trim().is_empty() => campaign_filter = Some(txt),
                 "tag_filter" if !txt.trim().is_empty() => tag_filter = Some(txt),
-                "chat_ids" if !txt.trim().is_empty() => {
-                    if let Ok(ids) = serde_json::from_str::<Vec<i64>>(&txt) {
-                        if !ids.is_empty() {
-                            chat_ids = Some(ids);
-                        }
-                    }
+                "chat_ids" => {
+                    let parsed_ids = parse_multipart_bot_chat_ids(&txt)?;
+                    chat_ids = if parsed_ids.is_empty() {
+                        None
+                    } else {
+                        Some(parsed_ids)
+                    };
                 }
                 "caption" | "text" => caption = txt,
                 "parse_mode" if !txt.trim().is_empty() => parse_mode = txt.trim().to_string(),
                 "disable_notification" => {
-                    disable_notification = matches!(txt.trim(), "true" | "1" | "yes");
+                    disable_notification = matches!(
+                        txt.trim().to_ascii_lowercase().as_str(),
+                        "true" | "1" | "yes"
+                    );
                 }
                 "protect_content" => {
-                    protect_content = matches!(txt.trim(), "true" | "1" | "yes");
+                    protect_content = matches!(
+                        txt.trim().to_ascii_lowercase().as_str(),
+                        "true" | "1" | "yes"
+                    );
                 }
                 "has_spoiler" => {
-                    has_spoiler = matches!(txt.trim(), "true" | "1" | "yes");
+                    has_spoiler = matches!(
+                        txt.trim().to_ascii_lowercase().as_str(),
+                        "true" | "1" | "yes"
+                    );
                 }
                 "auto_delete_after_mins" => {
                     auto_delete_after_mins = txt.trim().parse::<u64>().unwrap_or(0).min(1440);
@@ -6038,6 +7683,7 @@ pub async fn send_bot_media_group_upload_handler(
         }
     }
 
+    let delivery_mode = validate_bot_delivery_mode(&mode)?;
     if uploaded.len() < 2 || uploaded.len() > 10 {
         return Err(AppError::bad_request(
             "请上传 2 到 10 张本地图片以组成原生 Telegram 相册",
@@ -6046,6 +7692,7 @@ pub async fn send_bot_media_group_upload_handler(
     if caption.trim().encode_utf16().count() > 1024 {
         return Err(AppError::bad_request("相册首图配文不能超过 1024 个字符"));
     }
+    ensure_bot_token_usable(&existing)?;
 
     let settings = state.storage.get_settings()?;
     let parts: Vec<BotAlbumPhotoPart<'_>> = uploaded
@@ -6057,11 +7704,12 @@ pub async fn send_bot_media_group_upload_handler(
         })
         .collect();
 
-    if mode != "broadcast" {
+    if delivery_mode != "broadcast" {
         let target = chat_id.trim();
         if target.is_empty() {
             return Err(AppError::bad_request("请输入目标 Chat ID 或公开 @频道名"));
         }
+        let (parsed_mgu_chat, parsed_mgu_tid) = parse_bot_chat_target_and_thread(target);
         let (msg_ids, _fids) = send_bot_media_group_bytes(
             &settings,
             &existing.token,
@@ -6074,14 +7722,7 @@ pub async fn send_bot_media_group_upload_handler(
             has_spoiler,
         )
         .await
-        .map_err(|err| {
-            if err.code == 403 {
-                if let Ok(cid) = target.parse::<i64>() {
-                    let _ = state.storage.mark_bot_subscriber_blocked(&existing.id, cid, true);
-                }
-            }
-            err.into_app_error()
-        })?;
+        .map_err(|err| handle_single_bot_send_error(&state.storage, &existing.id, target, err))?;
         if auto_delete_after_mins > 0 {
             let del_ts = chrono::Utc::now().timestamp() + (auto_delete_after_mins as i64) * 60;
             for &mid in &msg_ids {
@@ -6107,9 +7748,9 @@ pub async fn send_bot_media_group_upload_handler(
             bot_id: existing.id.clone(),
             direction: "out".to_string(),
             kind: "manual".to_string(),
-            chat_id: target.parse::<i64>().unwrap_or(0),
+            chat_id: parsed_mgu_chat.parse::<i64>().unwrap_or(0),
             message_id: first_mid,
-            thread_id: 0,
+            thread_id: parsed_mgu_tid.unwrap_or(0),
             group_chat_id: 0,
             sender_user_id: 0,
             chat_type: "manual".to_string(),
@@ -6126,6 +7767,7 @@ pub async fn send_bot_media_group_upload_handler(
                 "sendMediaGroup 本地多图直传".to_string()
             },
             created_at: now_str(),
+            ..Default::default()
         });
         state.tasks.append_audit_log(
             "-",
@@ -6143,11 +7785,13 @@ pub async fn send_bot_media_group_upload_handler(
         })));
     }
 
+    let (clean_scope, clean_tag_filter) =
+        validate_bot_broadcast_filters(&scope, tag_filter.as_deref())?;
     let targets: Vec<BotSubscriberRecord> = filter_bot_broadcast_targets_with_tag(
         state.storage.list_bot_subscribers(&existing.id)?,
-        &scope,
+        &clean_scope,
         campaign_filter.as_deref(),
-        tag_filter.as_deref(),
+        clean_tag_filter.as_deref(),
         chat_ids.as_deref(),
     );
     if targets.is_empty() {
@@ -6159,6 +7803,7 @@ pub async fn send_bot_media_group_upload_handler(
     let mut sent = 0usize;
     let mut failed = 0usize;
     let mut blocked_newly = 0usize;
+    let mut failed_chat_ids: Vec<i64> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     let mut cached_file_ids: Option<Vec<String>> = None;
 
@@ -6167,14 +7812,18 @@ pub async fn send_bot_media_group_upload_handler(
             break;
         }
         let target_str = sub.chat_id.to_string();
-        let rendered_caption = crate::telegram::bot_ops::render_bot_reply_template(
-            &caption,
-            &sub.title,
-            &sub.username,
-            sub.chat_id,
-            &existing.name,
-        );
-        let send_once = || async {
+        let rendered_caption =
+            crate::telegram::bot_ops::render_bot_reply_template_with_context_for_mode(
+                &caption,
+                &sub.title,
+                &sub.username,
+                sub.chat_id,
+                &existing.name,
+                &sub.start_param,
+                "",
+                &parse_mode,
+            );
+        let Some(res) = send_bot_with_429_retry(&state.shutdown_cancel, || async {
             if let Some(ref fids) = cached_file_ids {
                 send_bot_media_group(
                     &settings,
@@ -6202,15 +7851,11 @@ pub async fn send_bot_media_group_upload_handler(
                 )
                 .await
             }
+        })
+        .await
+        else {
+            break;
         };
-        let mut res = send_once().await;
-        if let Err(ref err) = res {
-            if err.code == 429 {
-                let wait = err.retry_after.unwrap_or(3).min(20);
-                tokio::time::sleep(Duration::from_secs(wait)).await;
-                res = send_once().await;
-            }
-        }
         match res {
             Ok((msg_ids, fids)) => {
                 sent += 1;
@@ -6236,19 +7881,34 @@ pub async fn send_bot_media_group_upload_handler(
             }
             Err(err) => {
                 failed += 1;
-                if err.code == 403 {
+                push_retryable_failed_chat(&mut failed_chat_ids, err.code, sub.chat_id);
+                if err.code == 401 {
+                    mark_bot_token_unauthorized(&state.storage, &existing.id, &err.description);
+                    if errors.len() < 10 {
+                        errors.push(format!("Bot Token 已失效 (401)，已中止剩余广播: {}", err.description));
+                    }
+                    break;
+                } else if err.code == 403 {
                     blocked_newly += 1;
                     let _ = state
                         .storage
                         .mark_bot_subscriber_blocked(&existing.id, sub.chat_id, true);
+                } else if err.code == 429 {
+                    let wait = err.retry_after.unwrap_or(3).min(15);
+                    if !sleep_cancel_aware(&state.shutdown_cancel, Duration::from_secs(wait)).await
+                    {
+                        break;
+                    }
                 }
                 if errors.len() < 10 {
                     errors.push(format!("{} ({}): {}", sub.title, sub.chat_id, err.description));
                 }
             }
         }
-        if idx + 1 < targets.len() {
-            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        if idx + 1 < targets.len()
+            && !sleep_cancel_aware(&state.shutdown_cancel, Duration::from_millis(delay_ms)).await
+        {
+            break;
         }
     }
 
@@ -6278,6 +7938,7 @@ pub async fn send_bot_media_group_upload_handler(
         "sent": sent,
         "failed": failed,
         "blocked_newly": blocked_newly,
+        "failed_chat_ids": failed_chat_ids,
         "reused_file_ids": cached_file_ids.is_some(),
         "errors": errors,
     })))

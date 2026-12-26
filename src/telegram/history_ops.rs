@@ -168,15 +168,17 @@ pub(crate) fn history_connection_signature(
             if settings.proxy_mode != "proxy" {
                 format!("{}:global:direct", account.fingerprint)
             } else {
-                format!(
-                    "{}:global:proxy:{:?}:{}:{}:{}:{}",
-                    account.fingerprint,
-                    settings.proxy_type,
-                    settings.proxy_host,
+                // 使用 JSON 元组序列化防分隔符碰撞（IPv6 主机或含冒号的代理账密不可相互撞签）
+                let encoded = serde_json::to_string(&(
+                    &account.fingerprint,
+                    &settings.proxy_type,
+                    &settings.proxy_host,
                     settings.proxy_port,
-                    settings.proxy_user,
-                    settings.proxy_pass,
-                )
+                    &settings.proxy_user,
+                    &settings.proxy_pass,
+                ))
+                .unwrap_or_default();
+                format!("global:proxy:{encoded}")
             }
         }
     }
@@ -467,6 +469,15 @@ impl HistoryClientPool {
             merge_bounded_peer_refs(&mut entry.peer_refs, refs, MAX_CACHED_PEER_REFS);
             entry.last_used_ms.store(self.now_ms(), Ordering::Release);
         }
+    }
+
+    /// 仅读取进程内连接池已缓存的真实 `PeerRef`（绝不合成 `access_hash = 0` 的兜底对象），
+    /// 供 `777000` 验证码拉取等需要区分「已缓存真实凭据」与「尚未扫描对话」的场景使用。
+    pub async fn get_cached_peer_ref(&self, account_id: &str, dialog_id: i64) -> Option<PeerRef> {
+        let st = self.inner.lock().await;
+        let entry = st.map.get(account_id)?;
+        entry.last_used_ms.store(self.now_ms(), Ordering::Release);
+        entry.peer_refs.get(&dialog_id).copied()
     }
 
     /// Resolve an exact `PeerRef`: prefers the untouched server-cached `PeerRef` from dialogs
@@ -837,6 +848,9 @@ pub fn parse_access_hash_str(raw: &Option<String>) -> Option<i64> {
 }
 
 pub fn build_peer_ref(dialog_id: i64, access_hash: Option<i64>) -> AppResult<PeerRef> {
+    if dialog_id == 0 || dialog_id == i64::MIN {
+        return Err(AppError::bad_request("无效的对话 ID"));
+    }
     let id = PeerId::from_bot_api_dialog_id(dialog_id)
         .ok_or_else(|| AppError::bad_request("无效的对话 ID"))?;
     if id.kind() == PeerKind::Channel && access_hash.is_none() {
@@ -1280,6 +1294,9 @@ pub async fn vote_in_poll(
     option_b64s: &[String],
     cancel: &CancellationToken,
 ) -> AppResult<Option<MessagePollInfo>> {
+    if msg_id <= 0 {
+        return Err(AppError::bad_request("无效的投票消息 ID"));
+    }
     let options = decode_poll_vote_options(option_b64s)?;
     let req = tl::functions::messages::SendVote {
         peer: peer_ref.into(),
@@ -1324,13 +1341,14 @@ fn dialog_to_summary(dialog: &Dialog) -> Option<DialogSummary> {
     let dialog_id = peer_ref.id.bot_api_dialog_id()?;
     let now_ts = chrono::Utc::now().timestamp();
 
-    let (unread_count, pinned, archived) = match &dialog.raw {
+    let (unread_count, pinned, archived, top_message) = match &dialog.raw {
         tl::enums::Dialog::Dialog(d) => (
             compute_effective_dialog_unread(d.unread_count, d.unread_mark),
             d.pinned,
             d.folder_id == Some(1),
+            d.top_message,
         ),
-        _ => (0, false, false),
+        _ => (0, false, false, 0),
     };
 
     let (
@@ -1470,16 +1488,16 @@ fn dialog_to_summary(dialog: &Dialog) -> Option<DialogSummary> {
         if let Some(ref lm) = dialog.last_message {
             let item = message_to_item(lm);
             let preview = if !item.text.trim().is_empty() {
-                item.text.replace('\n', " ")
+                item.text.replace(['\r', '\n'], " ")
             } else if !item.media_label.is_empty() {
                 item.media_label
             } else {
                 String::new()
             };
             let short: String = preview.chars().take(120).collect();
-            (item.id, short, item.date_ts, item.date)
+            (item.id.max(top_message), short, item.date_ts, item.date)
         } else {
-            (0, String::new(), 0, String::new())
+            (top_message.max(0), String::new(), 0, String::new())
         };
 
     Some(DialogSummary {
@@ -1747,6 +1765,7 @@ pub async fn send_dialog_reply(
     client: &Client,
     peer_ref: PeerRef,
     text: &str,
+    parse_mode: &str,
     reply_to_id: Option<i32>,
     schedule_date: Option<i64>,
     silent: bool,
@@ -1761,9 +1780,8 @@ pub async fn send_dialog_reply(
     }
     let sched_sys = parse_valid_schedule_date(schedule_date)?;
 
-    let mut input = InputMessage::new()
-        .text(trimmed.to_string())
-        .reply_to(reply_to_id)
+    let mut input = crate::telegram::broadcast_ops::build_formatted_message(trimmed, parse_mode)
+        .reply_to(reply_to_id.filter(|&id| id > 0))
         .silent(silent);
     if no_webpage {
         input = input.link_preview(false);
@@ -1836,6 +1854,7 @@ pub async fn send_dialog_media(
     client: &Client,
     peer_ref: PeerRef,
     caption: &str,
+    parse_mode: &str,
     reply_to_id: Option<i32>,
     filename: &str,
     bytes: &[u8],
@@ -1869,7 +1888,7 @@ pub async fn send_dialog_media(
     let mut cursor = Cursor::new(bytes);
     let uploaded = tokio::time::timeout(
         Duration::from_secs(45),
-        client.upload_stream(&mut cursor, bytes.len(), upload_name),
+        client.upload_stream(&mut cursor, bytes.len(), upload_name.clone()),
     )
     .await
     .map_err(|_| AppError::bad_request("上传附件超时，请稍后再试"))?
@@ -1878,10 +1897,13 @@ pub async fn send_dialog_media(
         AppError::bad_request(format!("上传附件失败: {}", safe_invocation_error(&inv)))
     })?;
 
-    let mut base = InputMessage::new()
-        .text(trimmed.to_string())
-        .reply_to(reply_to_id)
-        .silent(silent);
+    let mut base = if trimmed.is_empty() {
+        InputMessage::new()
+    } else {
+        crate::telegram::broadcast_ops::build_formatted_caption(trimmed, parse_mode)
+    }
+    .reply_to(reply_to_id.filter(|&id| id > 0))
+    .silent(silent);
     if sched_sys.is_some() {
         base = base.schedule_date(sched_sys);
     }
@@ -1898,6 +1920,30 @@ pub async fn send_dialog_media(
         ))
     } else if is_image {
         base.photo(uploaded)
+    } else if spoiler {
+        let mime_type = mime_guess::from_path(&upload_name)
+            .first_or_octet_stream()
+            .essence_str()
+            .to_string();
+        base.media(tl::enums::InputMedia::UploadedDocument(
+            tl::types::InputMediaUploadedDocument {
+                nosound_video: false,
+                force_file: false,
+                spoiler: true,
+                file: uploaded.raw,
+                thumb: None,
+                mime_type,
+                attributes: vec![tl::enums::DocumentAttribute::Filename(
+                    tl::types::DocumentAttributeFilename {
+                        file_name: upload_name,
+                    },
+                )],
+                stickers: None,
+                video_cover: None,
+                video_timestamp: None,
+                ttl_seconds: None,
+            },
+        ))
     } else {
         base.document(uploaded)
     };
@@ -1915,13 +1961,61 @@ pub async fn send_dialog_media(
     Ok(item)
 }
 
-/// Mark a dialog's messages as read on Telegram.
-/// 将目标对话在 Telegram 服务端彻底标记为已读：同时推进 `readHistory` 已读水位并清除手动 `unread_mark` 蓝点。
-pub async fn mark_dialog_read(client: &Client, peer_ref: PeerRef) -> AppResult<()> {
-    tokio::time::timeout(Duration::from_secs(15), client.mark_as_read(peer_ref))
-        .await
-        .map_err(|_| AppError::bad_request("标记已读超时"))?
-        .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
+/// 规范化 Telegram `readHistory` 的 `max_id` 水位参数（正整数原样透传，非正或缺失回退为 `0`）。
+pub(crate) fn normalize_read_history_max_id(max_id: Option<i32>) -> i32 {
+    max_id.filter(|&id| id > 0).unwrap_or(0)
+}
+
+/// 将目标对话在 Telegram 服务端彻底标记为已读：
+/// 1. 优先使用调用方传入的正整数 `max_id`（缺失时自动通过 `messages.getPeerDialogs` 探测真实 `top_message`），
+///    避免 `channels.readHistory(max_id=0)` 在频道/超级群下不推进 `read_inbox_max_id` 导致未读数无法清零；
+/// 2. 同时清除手动「标记为未读」产生的 `unread_mark` 蓝点标志。
+pub async fn mark_dialog_read_with_max_id(
+    client: &Client,
+    peer_ref: PeerRef,
+    max_id: Option<i32>,
+) -> AppResult<()> {
+    let mut resolved_max_id = normalize_read_history_max_id(max_id);
+    if resolved_max_id <= 0 {
+        let probe = tl::functions::messages::GetPeerDialogs {
+            peers: vec![tl::enums::InputDialogPeer::Peer(tl::types::InputDialogPeer {
+                peer: peer_ref.into(),
+            })],
+        };
+        if let Ok(Ok(tl::enums::messages::PeerDialogs::Dialogs(pd))) =
+            tokio::time::timeout(Duration::from_secs(5), client.invoke(&probe)).await
+        {
+            for dlg in pd.dialogs {
+                if let tl::enums::Dialog::Dialog(d) = dlg {
+                    if d.top_message > 0 {
+                        resolved_max_id = d.top_message;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if peer_ref.id.kind() == PeerKind::Channel {
+        let req = tl::functions::channels::ReadHistory {
+            channel: peer_ref.into(),
+            max_id: resolved_max_id,
+        };
+        tokio::time::timeout(Duration::from_secs(15), client.invoke(&req))
+            .await
+            .map_err(|_| AppError::bad_request("标记已读超时"))?
+            .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
+    } else {
+        let req = tl::functions::messages::ReadHistory {
+            peer: peer_ref.into(),
+            max_id: resolved_max_id,
+        };
+        tokio::time::timeout(Duration::from_secs(15), client.invoke(&req))
+            .await
+            .map_err(|_| AppError::bad_request("标记已读超时"))?
+            .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
+    }
+
     // 兼容曾通过 Telegram 手动「标记为未读」(unread_mark=true) 的对话，顺带清除未读标记
     let clear_mark = tl::functions::messages::MarkDialogUnread {
         unread: false,
@@ -1930,8 +2024,13 @@ pub async fn mark_dialog_read(client: &Client, peer_ref: PeerRef) -> AppResult<(
             peer: peer_ref.into(),
         }),
     };
-    let _ = tokio::time::timeout(Duration::from_secs(5), client.invoke(&clear_mark)).await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), client.invoke(&clear_mark)).await;
     Ok(())
+}
+
+/// Mark a dialog's messages as read on Telegram (auto-probing `top_message` when `max_id` is omitted).
+pub async fn mark_dialog_read(client: &Client, peer_ref: PeerRef) -> AppResult<()> {
+    mark_dialog_read_with_max_id(client, peer_ref, None).await
 }
 
 /// 校验并规范化一键清理未读范围参数（`all` | `private` | `group` | `channel` | `bot`）。
@@ -1969,6 +2068,9 @@ pub async fn delete_dialog_message(
     peer_ref: PeerRef,
     msg_id: i32,
 ) -> AppResult<usize> {
+    if msg_id <= 0 {
+        return Err(AppError::bad_request("无效的消息 ID"));
+    }
     let n = tokio::time::timeout(
         Duration::from_secs(15),
         client.delete_messages(peer_ref, &[msg_id]),
@@ -2042,14 +2144,14 @@ pub(crate) fn extract_post_comments_from_tl(
             user_map.insert(raw.id, (label, raw.username.unwrap_or_default()));
         }
     }
-    let mut chat_map: HashMap<i64, (String, String)> = HashMap::new();
+    let mut chat_map: HashMap<(bool, i64), (String, String)> = HashMap::new();
     for c in raw_chats {
         match c {
             tl::enums::Chat::Channel(ch) => {
-                chat_map.insert(ch.id, (ch.title, ch.username.unwrap_or_default()));
+                chat_map.insert((true, ch.id), (ch.title, ch.username.unwrap_or_default()));
             }
             tl::enums::Chat::Chat(ch) => {
-                chat_map.insert(ch.id, (ch.title, String::new()));
+                chat_map.insert((false, ch.id), (ch.title, String::new()));
             }
             _ => {}
         }
@@ -2067,14 +2169,14 @@ pub(crate) fn extract_post_comments_from_tl(
                 }
                 Some(tl::enums::Peer::Channel(pc)) => {
                     let (n, un) = chat_map
-                        .get(&pc.channel_id)
+                        .get(&(true, pc.channel_id))
                         .cloned()
                         .unwrap_or_else(|| (format!("频道 {}", pc.channel_id), String::new()));
                     (Some(pc.channel_id), n, un)
                 }
                 Some(tl::enums::Peer::Chat(pc)) => {
                     let (n, un) = chat_map
-                        .get(&pc.chat_id)
+                        .get(&(false, pc.chat_id))
                         .cloned()
                         .unwrap_or_else(|| (format!("群组 {}", pc.chat_id), String::new()));
                     (Some(pc.chat_id), n, un)
@@ -2120,7 +2222,7 @@ async fn resolve_post_discussion_context(
     client: &Client,
     channel_peer: PeerRef,
     post_msg_id: i32,
-) -> AppResult<(PeerRef, i64, Option<String>, String, i32)> {
+) -> AppResult<(Option<PeerRef>, i64, Option<String>, String, i32)> {
     let resp = tokio::time::timeout(
         Duration::from_secs(15),
         client.invoke(&tl::functions::messages::GetDiscussionMessage {
@@ -2162,10 +2264,10 @@ async fn resolve_post_discussion_context(
                 .unwrap_or_else(|| ("关联讨论群".to_string(), None));
             let disc_pid = PeerId::channel(pc.channel_id)
                 .ok_or_else(|| AppError::bad_request("关联讨论群 ID 无效"))?;
-            let disc_peer = PeerRef {
+            let disc_peer = ah.map(|hash| PeerRef {
                 id: disc_pid,
-                auth: PeerAuth::from_hash(ah.unwrap_or(0)),
-            };
+                auth: PeerAuth::from_hash(hash),
+            });
             let dialog_id = disc_pid.bot_api_dialog_id().unwrap_or(pc.channel_id);
             Ok((
                 disc_peer,
@@ -2186,10 +2288,10 @@ async fn resolve_post_discussion_context(
                 .unwrap_or_else(|| "关联讨论群".to_string());
             let disc_pid = PeerId::chat(pc.chat_id)
                 .ok_or_else(|| AppError::bad_request("关联讨论群 ID 无效"))?;
-            let disc_peer = PeerRef {
+            let disc_peer = Some(PeerRef {
                 id: disc_pid,
                 auth: PeerAuth::default(),
-            };
+            });
             let dialog_id = disc_pid.bot_api_dialog_id().unwrap_or(-pc.chat_id);
             Ok((disc_peer, dialog_id, None, title, root_msg_id))
         }
@@ -2204,6 +2306,9 @@ pub async fn fetch_post_comments(
     post_msg_id: i32,
     limit: usize,
 ) -> AppResult<PostCommentsThread> {
+    if post_msg_id <= 0 {
+        return Err(AppError::bad_request("无效的帖子消息 ID"));
+    }
     let (_, disc_dialog_id, disc_ah, disc_title, root_msg_id) =
         resolve_post_discussion_context(client, channel_peer, post_msg_id).await?;
     let cap = limit.clamp(1, 100) as i32;
@@ -2241,6 +2346,9 @@ pub async fn send_post_comment(
     text: &str,
     reply_to_comment_id: Option<i32>,
 ) -> AppResult<PostCommentItem> {
+    if post_msg_id <= 0 {
+        return Err(AppError::bad_request("无效的帖子消息 ID"));
+    }
     let clean = text.trim();
     if clean.is_empty() {
         return Err(AppError::bad_request("评论内容不能为空"));
@@ -2248,8 +2356,11 @@ pub async fn send_post_comment(
     if clean.encode_utf16().count() > 4096 {
         return Err(AppError::bad_request("评论内容不能超过 4096 字符"));
     }
-    let (disc_peer, _, _, _, root_msg_id) =
+    let (disc_peer_opt, _, _, _, root_msg_id) =
         resolve_post_discussion_context(client, channel_peer, post_msg_id).await?;
+    let disc_peer = disc_peer_opt.ok_or_else(|| {
+        AppError::bad_request("无法获取关联讨论群的访问凭据（access_hash），请刷新对话列表后重试")
+    })?;
     let reply_target = reply_to_comment_id.filter(|&id| id > 0).unwrap_or(root_msg_id);
     let input = InputMessage::new().text(clean).reply_to(Some(reply_target));
     let sent = tokio::time::timeout(
@@ -2323,6 +2434,9 @@ pub async fn delete_scheduled_message(
     peer_ref: PeerRef,
     msg_id: i32,
 ) -> AppResult<()> {
+    if msg_id <= 0 {
+        return Err(AppError::bad_request("无效的定时消息 ID"));
+    }
     let req = tl::functions::messages::DeleteScheduledMessages {
         peer: peer_ref.into(),
         id: vec![msg_id],
@@ -2340,6 +2454,9 @@ pub async fn send_scheduled_message_now(
     peer_ref: PeerRef,
     msg_id: i32,
 ) -> AppResult<()> {
+    if msg_id <= 0 {
+        return Err(AppError::bad_request("无效的定时消息 ID"));
+    }
     let req = tl::functions::messages::SendScheduledMessages {
         peer: peer_ref.into(),
         id: vec![msg_id],
@@ -2442,13 +2559,17 @@ pub async fn fetch_account_otp_messages(
     Ok((Some(pref), items))
 }
 
-/// 编辑自己已发送的单条文本消息（在线客服发现错字或需要补充说明时就地修正）。
+/// 编辑自己已发送的单条文本消息（支持 plain / markdown / html 富文本，在线客服发现错字或补充说明时就地修正）。
 pub async fn edit_dialog_message(
     client: &Client,
     peer_ref: PeerRef,
     msg_id: i32,
     new_text: &str,
+    parse_mode: &str,
 ) -> AppResult<()> {
+    if msg_id <= 0 {
+        return Err(AppError::bad_request("无效的消息 ID"));
+    }
     let trimmed = new_text.trim();
     if trimmed.is_empty() {
         return Err(AppError::bad_request("修改后的消息内容不能为空"));
@@ -2456,14 +2577,18 @@ pub async fn edit_dialog_message(
     if trimmed.encode_utf16().count() > 4096 {
         return Err(AppError::bad_request("消息内容不能超过 4096 字符单位"));
     }
-    tokio::time::timeout(
+    let formatted = crate::telegram::broadcast_ops::build_formatted_message(trimmed, parse_mode);
+    match tokio::time::timeout(
         Duration::from_secs(15),
-        client.edit_message(peer_ref, msg_id, InputMessage::new().text(trimmed.to_string())),
+        client.edit_message(peer_ref, msg_id, formatted),
     )
     .await
-    .map_err(|_| AppError::bad_request("编辑消息超时，请稍后刷新确认"))?
-    .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
-    Ok(())
+    {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) if crate::telegram::group_ops::is_telegram_not_modified_error(&e) => Ok(()),
+        Ok(Err(e)) => Err(AppError::bad_request(safe_invocation_error(&e))),
+        Err(_) => Err(AppError::bad_request("编辑消息超时，请稍后刷新确认")),
+    }
 }
 
 /// 对会话内单条消息发送或取消（`emoji` 为空）Emoji 表态，支持客服/群运营真实拟人化快速互动。
@@ -2473,8 +2598,11 @@ pub async fn react_dialog_message(
     msg_id: i32,
     emoji: &str,
 ) -> AppResult<()> {
+    if msg_id <= 0 {
+        return Err(AppError::bad_request("无效的消息 ID"));
+    }
     let clean = emoji.trim();
-    if clean.chars().count() > 16 {
+    if clean.chars().count() > 16 || clean.chars().any(char::is_control) {
         return Err(AppError::bad_request("表态表情格式无效"));
     }
     let reaction = if clean.is_empty() {
@@ -2507,6 +2635,9 @@ pub async fn pin_dialog_message(
     silent: bool,
     pm_oneside: bool,
 ) -> AppResult<()> {
+    if msg_id <= 0 {
+        return Err(AppError::bad_request("无效的消息 ID"));
+    }
     let req = tl::functions::messages::UpdatePinnedMessage {
         silent,
         unpin,
@@ -2514,11 +2645,12 @@ pub async fn pin_dialog_message(
         peer: peer_ref.into(),
         id: msg_id,
     };
-    tokio::time::timeout(Duration::from_secs(15), client.invoke(&req))
-        .await
-        .map_err(|_| AppError::bad_request("置顶操作超时，请稍后重试"))?
-        .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
-    Ok(())
+    match tokio::time::timeout(Duration::from_secs(15), client.invoke(&req)).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) if crate::telegram::group_ops::is_telegram_not_modified_error(&e) => Ok(()),
+        Ok(Err(e)) => Err(AppError::bad_request(safe_invocation_error(&e))),
+        Err(_) => Err(AppError::bad_request("置顶操作超时，请稍后重试")),
+    }
 }
 
 /// 对单个对话执行 Telegram 原生管理动作：归档/取消归档、静音/取消静音、原生拉黑/解除拉黑用户。
@@ -2548,10 +2680,12 @@ pub async fn perform_dialog_action(
     client: &Client,
     peer_ref: PeerRef,
     action: &str,
+    max_id: Option<i32>,
 ) -> AppResult<&'static str> {
-    match action {
+    let action_norm = action.trim().to_ascii_lowercase();
+    match action_norm.as_str() {
         "archive" | "unarchive" => {
-            let folder_id = if action == "archive" { 1 } else { 0 };
+            let folder_id = if action_norm == "archive" { 1 } else { 0 };
             let req = tl::functions::folders::EditPeerFolders {
                 folder_peers: vec![tl::enums::InputFolderPeer::Peer(
                     tl::types::InputFolderPeer {
@@ -2564,14 +2698,14 @@ pub async fn perform_dialog_action(
                 .await
                 .map_err(|_| AppError::bad_request("归档操作超时，请稍后重试"))?
                 .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
-            Ok(if action == "archive" {
+            Ok(if action_norm == "archive" {
                 "归档对话"
             } else {
                 "取消归档对话"
             })
         }
         "mute" | "unmute" => {
-            let is_mute = action == "mute";
+            let is_mute = action_norm == "mute";
             let req = tl::functions::account::UpdateNotifySettings {
                 peer: tl::enums::InputNotifyPeer::Peer(tl::types::InputNotifyPeer {
                     peer: peer_ref.into(),
@@ -2616,7 +2750,7 @@ pub async fn perform_dialog_action(
             Ok("Telegram 原生拉黑用户")
         }
         "pin" | "unpin" => {
-            let pinned = action == "pin";
+            let pinned = action_norm == "pin";
             let req = tl::functions::messages::ToggleDialogPin {
                 pinned,
                 peer: tl::enums::InputDialogPeer::Peer(tl::types::InputDialogPeer {
@@ -2634,7 +2768,7 @@ pub async fn perform_dialog_action(
             })
         }
         "mark_read" => {
-            mark_dialog_read(client, peer_ref).await?;
+            mark_dialog_read_with_max_id(client, peer_ref, max_id).await?;
             Ok("标记对话为已读")
         }
         "mark_unread" => {
@@ -2711,7 +2845,7 @@ pub async fn perform_dialog_action(
                 Ok(label)
             } else {
                 Err(AppError::bad_request(
-                    "不支持的对话动作，仅支持 archive / unarchive / mute / unmute / block / unblock / ttl_off / ttl_1d / ttl_7d / ttl_30d",
+                    "不支持的对话动作，仅支持 archive / unarchive / mute / unmute / pin / unpin / mark_unread / mark_read / clear_mentions_reactions / block / unblock / ttl_off / ttl_1d / ttl_7d / ttl_30d",
                 ))
             }
         }
@@ -2729,7 +2863,8 @@ pub(crate) fn parse_dialog_ttl_action(action: &str) -> Option<(i32, &'static str
     }
 }
 
-/// 清洗用户输入的 `@username`、各形态 `t.me` / `t.me/s/` / `telegram.me` / `telegram.dog` 链接及 `tg://resolve?domain=` 深链（含 BOM/零宽字符与大小写兼容）。
+/// 清洗用户输入的 `@username`、各形态 `t.me` / `t.me/s/` / `telegram.me` / `telegram.dog` 链接及 `tg://resolve?domain=` 深链
+/// （含 BOM/零宽字符与大小写兼容，并严格拒绝非 Telegram 协议/域名链接与 Telegram 系统保留路径）。
 pub(crate) fn normalize_telegram_username_input(raw_input: &str) -> String {
     fn strip_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
         let head = input.get(..prefix.len())?;
@@ -2739,6 +2874,19 @@ pub(crate) fn normalize_telegram_username_input(raw_input: &str) -> String {
             None
         }
     }
+    let finalize = |cand: &str| -> String {
+        let clean = cand
+            .trim_start_matches('@')
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if clean.is_empty() || crate::tasks::workers::is_telegram_reserved_path_segment(clean) {
+            String::new()
+        } else {
+            clean.to_string()
+        }
+    };
     let mut s = raw_input
         .trim()
         .trim_matches(|c: char| matches!(c, '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}'))
@@ -2747,46 +2895,54 @@ pub(crate) fn normalize_telegram_username_input(raw_input: &str) -> String {
         for part in rest.split('&') {
             if let Some((k, v)) = part.split_once('=') {
                 if k.trim().eq_ignore_ascii_case("domain") {
-                    return v
-                        .trim()
-                        .trim_start_matches('@')
-                        .split(['/', '?', '#'])
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
+                    return finalize(v.trim());
                 }
             }
         }
         return String::new();
     }
-    if let Some(rest) = strip_ci(s, "https://").or_else(|| strip_ci(s, "http://")) {
-        s = rest;
+    let had_scheme = s.contains("://");
+    if had_scheme {
+        if let Some(rest) = strip_ci(s, "https://").or_else(|| strip_ci(s, "http://")) {
+            s = rest;
+        } else {
+            return String::new();
+        }
     }
     if let Some(rest) = strip_ci(s, "www.") {
         s = rest;
     }
+    let mut matched_tg_domain = false;
     for domain in ["t.me/", "telegram.me/", "telegram.dog/"] {
         if let Some(rest) = strip_ci(s, domain) {
             s = rest;
+            matched_tg_domain = true;
             if let Some(after_s) = strip_ci(s, "s/") {
                 s = after_s;
             }
             break;
         }
     }
-    s.trim_start_matches('@')
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_string()
+    if had_scheme && !matched_tg_domain {
+        return String::new();
+    }
+    finalize(s)
 }
 
 /// 识别并清洗用于 `contacts.resolvePhone` 的国际手机号输入（仅识别以 `+` 开头的纯号码格式如 `+86 138-0000-0000`，
 /// 绝不误判 `t.me/+hash` 群邀请链接，返回不含 `+` 的 7–15 位纯数字）。
 pub fn normalize_telegram_phone_input(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| {
+            !matches!(
+                c,
+                '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}'
+            )
+        })
+        .map(|c| if c == '\u{ff0b}' { '+' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
     let rest = trimmed.strip_prefix('+')?;
     if rest.is_empty()
         || !rest
@@ -2796,7 +2952,12 @@ pub fn normalize_telegram_phone_input(raw: &str) -> Option<String> {
         return None;
     }
     let digits: String = rest.chars().filter(|c| c.is_ascii_digit()).collect();
-    if (7..=15).contains(&digits.len()) {
+    if (7..=15).contains(&digits.len())
+        && digits
+            .as_bytes()
+            .first()
+            .is_some_and(|&b| (b'1'..=b'9').contains(&b))
+    {
         Some(digits)
     } else {
         None
@@ -2895,9 +3056,20 @@ pub async fn resolve_peer_to_dialog(
             })?;
         let pid = PeerId::user(user.id)
             .ok_or_else(|| AppError::bad_request("解析到的目标用户 ID 无效"))?;
+        let effective_ah = if user.is_self {
+            user.access_hash.unwrap_or(0)
+        } else if user.min {
+            return Err(AppError::bad_request(
+                "对方隐私设置仅返回受限访问凭据，无法直接发起私聊",
+            ));
+        } else {
+            user.access_hash.ok_or_else(|| {
+                AppError::bad_request("未能获取该手机号用户的有效访问凭据（access_hash）")
+            })?
+        };
         let pref = PeerRef {
             id: pid,
-            auth: PeerAuth::from_hash(user.access_hash.unwrap_or(0)),
+            auth: PeerAuth::from_hash(effective_ah),
         };
         let full_name = [
             user.first_name.as_deref().unwrap_or(""),
@@ -3470,6 +3642,103 @@ pub fn format_messages_as_txt(title: &str, account_phone: &str, messages: &[Chat
     out
 }
 
+/// 将对话历史消息格式化为易读的结构化 Markdown 文档（`.md`，保留时间线、发送人、回复/转发引用与媒体标注）。
+pub fn format_messages_as_markdown(
+    title: &str,
+    account_phone: &str,
+    messages: &[ChatMessageItem],
+) -> String {
+    let mut out = String::new();
+    let safe_title = title.replace(['\r', '\n'], " ");
+    out.push_str(&format!("# {safe_title}\n\n"));
+    out.push_str(&format!(
+        "> **所属账号**：`{account_phone}` · **导出条数**：{} · **导出时间**：{}\n\n---\n\n",
+        messages.len(),
+        Local::now().format("%Y-%m-%d %H:%M:%S")
+    ));
+
+    for m in messages {
+        let dir = if m.outgoing { "我" } else { m.sender_name.as_str() };
+        let uname = if m.sender_username.is_empty() {
+            String::new()
+        } else {
+            format!(" (`@{}`)", m.sender_username)
+        };
+        let mut meta_parts: Vec<String> = Vec::new();
+        if let Some(rid) = m.reply_to_id {
+            meta_parts.push(format!("↩ 回复 `#{rid}`"));
+        }
+        if !m.forwarded_from.is_empty() {
+            meta_parts.push(format!("↪ 转发自 {}", m.forwarded_from.replace(['\r', '\n'], " ")));
+        }
+        let meta_suffix = if meta_parts.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", meta_parts.join(" · "))
+        };
+        out.push_str(&format!(
+            "### `{}` · **{}**{} · `#{}`{}\n\n",
+            m.date,
+            dir.replace(['\r', '\n'], " "),
+            uname,
+            m.id,
+            meta_suffix
+        ));
+        if !m.media_label.is_empty() {
+            out.push_str(&format!("_附件：{}_\n\n", m.media_label.replace(['\r', '\n'], " ")));
+        }
+        if !m.text.is_empty() {
+            for line in m.text.lines() {
+                out.push_str("> ");
+                out.push_str(line);
+                out.push('\n');
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// 单个 CSV 单元格转义（RFC 4180 + 防 Excel/LibreOffice 公式注入：`=`/`+`/`-`/`@`/`\t`/`\r`/`\n` 前置单引号）。
+fn escape_chat_csv_cell(raw: &str) -> String {
+    let trimmed_start = raw.trim_start_matches([' ', '\t', '\r', '\n']);
+    let neutralized = if trimmed_start.starts_with(['=', '+', '-', '@'])
+        || raw.starts_with(['\t', '\r', '\n'])
+    {
+        format!("'{raw}")
+    } else {
+        raw.to_string()
+    };
+    if neutralized.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", neutralized.replace('"', "\"\""))
+    } else {
+        neutralized
+    }
+}
+
+/// 将对话历史消息格式化为带 UTF-8 BOM 与防公式注入保护的 CSV 表格（Excel 直接双击无乱码）。
+pub fn format_messages_as_csv(messages: &[ChatMessageItem]) -> String {
+    let mut out = String::from("\u{FEFF}id,date,direction,sender_name,sender_username,reply_to_id,forwarded_from,media_label,text\r\n");
+    for m in messages {
+        let dir = if m.outgoing { "out" } else { "in" };
+        let rid = m.reply_to_id.map(|v| v.to_string()).unwrap_or_default();
+        let row = [
+            m.id.to_string(),
+            escape_chat_csv_cell(&m.date),
+            dir.to_string(),
+            escape_chat_csv_cell(&m.sender_name),
+            escape_chat_csv_cell(&m.sender_username),
+            rid,
+            escape_chat_csv_cell(&m.forwarded_from),
+            escape_chat_csv_cell(&m.media_label),
+            escape_chat_csv_cell(&m.text),
+        ];
+        out.push_str(&row.join(","));
+        out.push_str("\r\n");
+    }
+    out
+}
+
 /// Telegram 原生对话分组文件夹（Dialog Filter / Chatlist）结构。
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct DialogFolderInfo {
@@ -3494,9 +3763,11 @@ fn input_peer_to_bot_dialog_id(peer: &tl::enums::InputPeer) -> Option<i64> {
     match peer {
         tl::enums::InputPeer::User(u) => Some(u.user_id),
         tl::enums::InputPeer::UserFromMessage(u) => Some(u.user_id),
-        tl::enums::InputPeer::Channel(c) => Some(-1_000_000_000_000i64 - c.channel_id),
-        tl::enums::InputPeer::ChannelFromMessage(c) => Some(-1_000_000_000_000i64 - c.channel_id),
-        tl::enums::InputPeer::Chat(c) => Some(-c.chat_id),
+        tl::enums::InputPeer::Channel(c) => (-1_000_000_000_000i64).checked_sub(c.channel_id),
+        tl::enums::InputPeer::ChannelFromMessage(c) => {
+            (-1_000_000_000_000i64).checked_sub(c.channel_id)
+        }
+        tl::enums::InputPeer::Chat(c) => c.chat_id.checked_neg(),
         _ => None,
     }
 }
@@ -3631,20 +3902,22 @@ pub struct SaveDialogFolderConfig {
     pub exclude_archived: bool,
 }
 
-/// 校验 Telegram 原生聊天文件夹参数（官方限制：标题 1–12 字符、ID 范围 2–255、至少勾选一种会话类别）。
+/// 校验 Telegram 原生聊天文件夹参数（官方限制：标题 1–12 UTF-16 字符单位、ID 范围 2–255；新建文件夹至少勾选一种会话类别）。
 pub(crate) fn validate_dialog_folder_config(cfg: &SaveDialogFolderConfig) -> AppResult<String> {
     let title = cfg.title.trim();
-    if title.is_empty() || title.chars().count() > 12 {
+    if title.is_empty() || title.encode_utf16().count() > 12 {
         return Err(AppError::bad_request(
-            "Telegram 文件夹名称不能为空且最多 12 个字符",
+            "Telegram 文件夹名称不能为空且最多 12 个字符单位",
         ));
+    }
+    if title.chars().any(char::is_control) {
+        return Err(AppError::bad_request("Telegram 文件夹名称不能包含换行或控制字符"));
     }
     if let Some(id) = cfg.id {
         if !(2..=255).contains(&id) {
             return Err(AppError::bad_request("文件夹 ID 必须在 2 到 255 之间"));
         }
-    }
-    if !(cfg.contacts || cfg.non_contacts || cfg.groups || cfg.broadcasts || cfg.bots) {
+    } else if !(cfg.contacts || cfg.non_contacts || cfg.groups || cfg.broadcasts || cfg.bots) {
         return Err(AppError::bad_request(
             "请至少勾选一种要包含的会话类型（联系人 / 非联系人私聊 / 群组 / 频道 / Bot）",
         ));
@@ -3660,22 +3933,58 @@ pub(crate) fn pick_next_free_dialog_folder_id(existing: &[DialogFolderInfo]) -> 
         .ok_or_else(|| AppError::bad_request("当前账号的聊天文件夹数量已达到上限"))
 }
 
-/// 在 Telegram 服务端创建或更新原生聊天分组文件夹（`messages.updateDialogFilter`），返回生效的 `filter_id`。
-pub async fn upsert_account_dialog_folder(
-    client: &Client,
+/// 根据现有 Telegram 服务端原始文件夹列表构造更新后的 `DialogFilter`：
+/// - 保护共享文件夹（`DialogFilter::Chatlist`）不被普通规则编辑覆盖导致分享链接失效；
+/// - 编辑既有普通文件夹时完整保留其原有的 `pinned_peers`、`include_peers`、`exclude_peers`、`color` 与 `title_noanimate`，
+///   避免仅修改名称或勾选开关时意外清空用户手动固定/包含/排除的会话。
+pub(crate) fn build_updated_dialog_filter(
+    existing_raw: &[tl::enums::DialogFilter],
+    filter_id: i32,
+    clean_title: String,
     cfg: &SaveDialogFolderConfig,
-    cancel: &CancellationToken,
-) -> AppResult<i32> {
-    let clean_title = validate_dialog_folder_config(cfg)?;
-    let filter_id = match cfg.id {
-        Some(id) => id,
-        None => {
-            let existing = fetch_account_dialog_folders(client, cancel).await?;
-            pick_next_free_dialog_folder_id(&existing)?
+) -> AppResult<tl::enums::DialogFilter> {
+    let mut prev_pinned = Vec::new();
+    let mut prev_include = Vec::new();
+    let mut prev_exclude = Vec::new();
+    let mut prev_color = None;
+    let mut prev_title_noanimate = false;
+
+    for item in existing_raw {
+        match item {
+            tl::enums::DialogFilter::Chatlist(cl) if cl.id == filter_id => {
+                return Err(AppError::bad_request(
+                    "该文件夹为 Telegram 共享文件夹（Chatlist），不支持按普通规则文件夹覆盖编辑，以免破坏分享链接",
+                ));
+            }
+            tl::enums::DialogFilter::Filter(prev) if prev.id == filter_id => {
+                prev_pinned = prev.pinned_peers.clone();
+                prev_include = prev.include_peers.clone();
+                prev_exclude = prev.exclude_peers.clone();
+                prev_color = prev.color;
+                prev_title_noanimate = prev.title_noanimate;
+                break;
+            }
+            _ => {}
         }
-    };
-    let clean_emoticon = cfg.emoticon.trim().chars().take(8).collect::<String>();
-    let filter = tl::enums::DialogFilter::Filter(tl::types::DialogFilter {
+    }
+
+    if !(cfg.contacts || cfg.non_contacts || cfg.groups || cfg.broadcasts || cfg.bots)
+        && prev_include.is_empty()
+        && prev_pinned.is_empty()
+    {
+        return Err(AppError::bad_request(
+            "请至少勾选一种要包含的会话类型（联系人 / 非联系人私聊 / 群组 / 频道 / Bot）",
+        ));
+    }
+
+    let clean_emoticon: String = cfg
+        .emoticon
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(8)
+        .collect();
+    Ok(tl::enums::DialogFilter::Filter(tl::types::DialogFilter {
         contacts: cfg.contacts,
         non_contacts: cfg.non_contacts,
         groups: cfg.groups,
@@ -3684,7 +3993,7 @@ pub async fn upsert_account_dialog_folder(
         exclude_muted: cfg.exclude_muted,
         exclude_read: cfg.exclude_read,
         exclude_archived: cfg.exclude_archived,
-        title_noanimate: false,
+        title_noanimate: prev_title_noanimate,
         id: filter_id,
         title: tl::enums::TextWithEntities::Entities(tl::types::TextWithEntities {
             text: clean_title,
@@ -3695,11 +4004,44 @@ pub async fn upsert_account_dialog_folder(
         } else {
             Some(clean_emoticon)
         },
-        color: None,
-        pinned_peers: Vec::new(),
-        include_peers: Vec::new(),
-        exclude_peers: Vec::new(),
-    });
+        color: prev_color,
+        pinned_peers: prev_pinned,
+        include_peers: prev_include,
+        exclude_peers: prev_exclude,
+    }))
+}
+
+/// 在 Telegram 服务端创建或更新原生聊天分组文件夹（`messages.updateDialogFilter`），返回生效的 `filter_id`。
+/// 更新既有文件夹时会先拉取服务端原始配置并保留其 `pinned_peers` / `include_peers` / `exclude_peers` / `color`。
+pub async fn upsert_account_dialog_folder(
+    client: &Client,
+    cfg: &SaveDialogFolderConfig,
+    cancel: &CancellationToken,
+) -> AppResult<i32> {
+    let clean_title = validate_dialog_folder_config(cfg)?;
+    let raw_resp = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(AppError::bad_request("服务正在关闭，已中断读取对话文件夹")),
+        r = tokio::time::timeout(
+            Duration::from_secs(15),
+            client.invoke(&tl::functions::messages::GetDialogFilters {}),
+        ) => r,
+    };
+    let tl::enums::messages::DialogFilters::Filters(wrapper) = match raw_resp {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(e)) => return Err(AppError::bad_request(safe_invocation_error(&e))),
+        Err(_) => return Err(AppError::bad_request("读取 Telegram 对话文件夹超时")),
+    };
+    let filter_id = match cfg.id {
+        Some(id) => id,
+        None => {
+            let existing = extract_dialog_folders_from_tl(
+                tl::enums::messages::DialogFilters::Filters(wrapper.clone()),
+            );
+            pick_next_free_dialog_folder_id(&existing)?
+        }
+    };
+    let filter = build_updated_dialog_filter(&wrapper.filters, filter_id, clean_title, cfg)?;
     let req = tl::functions::messages::UpdateDialogFilter {
         id: filter_id,
         filter: Some(filter),
@@ -3776,14 +4118,20 @@ pub(crate) fn extract_global_search_hits(
             user_map.insert(raw.id, raw);
         }
     }
-    let mut chat_map: HashMap<i64, &tl::enums::Chat> = HashMap::new();
+    let mut chat_map: HashMap<(bool, i64), &tl::enums::Chat> = HashMap::new();
     for c in &chats {
         match c {
             tl::enums::Chat::Channel(ch) => {
-                chat_map.insert(ch.id, c);
+                chat_map.insert((true, ch.id), c);
+            }
+            tl::enums::Chat::ChannelForbidden(ch) => {
+                chat_map.insert((true, ch.id), c);
             }
             tl::enums::Chat::Chat(ch) => {
-                chat_map.insert(ch.id, c);
+                chat_map.insert((false, ch.id), c);
+            }
+            tl::enums::Chat::Forbidden(ch) => {
+                chat_map.insert((false, ch.id), c);
             }
             _ => {}
         }
@@ -3816,36 +4164,48 @@ pub(crate) fn extract_global_search_hits(
         let (dialog_id, access_hash, dialog_type, peer_kind, dialog_title, dialog_username) =
             match &m.peer_id {
                 tl::enums::Peer::User(pu) => {
+                    let is_official = pu.user_id == 777000;
                     let (ah, dtype, uname) = if let Some(u) = user_map.get(&pu.user_id) {
                         (
                             u.access_hash.map(|h| h.to_string()),
-                            if u.bot { "bot" } else { "private" },
+                            if u.bot || is_official { "bot" } else { "private" },
                             u.username.clone().unwrap_or_default(),
                         )
                     } else {
-                        (None, "private", String::new())
+                        (None, if is_official { "bot" } else { "private" }, String::new())
+                    };
+                    let title = if is_official {
+                        "Telegram 官方通知 (777000)".to_string()
+                    } else {
+                        user_display(pu.user_id)
                     };
                     (
                         pu.user_id,
                         ah,
                         dtype.to_string(),
                         "user".to_string(),
-                        user_display(pu.user_id),
+                        title,
                         uname,
                     )
                 }
                 tl::enums::Peer::Channel(pc) => {
-                    let (ah, dtype, title, uname) = match chat_map.get(&pc.channel_id) {
+                    let (ah, dtype, title, uname) = match chat_map.get(&(true, pc.channel_id)) {
                         Some(tl::enums::Chat::Channel(ch)) => (
                             ch.access_hash.map(|h| h.to_string()),
                             if ch.broadcast { "channel" } else { "group" },
                             ch.title.clone(),
                             ch.username.clone().unwrap_or_default(),
                         ),
+                        Some(tl::enums::Chat::ChannelForbidden(ch)) => (
+                            Some(ch.access_hash.to_string()),
+                            if ch.broadcast { "channel" } else { "group" },
+                            ch.title.clone(),
+                            String::new(),
+                        ),
                         _ => (None, "group", format!("群组 {}", pc.channel_id), String::new()),
                     };
                     (
-                        -1_000_000_000_000i64 - pc.channel_id,
+                        (-1_000_000_000_000i64).saturating_sub(pc.channel_id),
                         ah,
                         dtype.to_string(),
                         "channel".to_string(),
@@ -3854,12 +4214,13 @@ pub(crate) fn extract_global_search_hits(
                     )
                 }
                 tl::enums::Peer::Chat(pc) => {
-                    let title = match chat_map.get(&pc.chat_id) {
+                    let title = match chat_map.get(&(false, pc.chat_id)) {
                         Some(tl::enums::Chat::Chat(ch)) => ch.title.clone(),
+                        Some(tl::enums::Chat::Forbidden(ch)) => ch.title.clone(),
                         _ => format!("群组 {}", pc.chat_id),
                     };
                     (
-                        -pc.chat_id,
+                        pc.chat_id.saturating_neg(),
                         None,
                         "group".to_string(),
                         "chat".to_string(),
@@ -3873,7 +4234,7 @@ pub(crate) fn extract_global_search_hits(
         } else {
             match m.from_id.as_ref() {
                 Some(tl::enums::Peer::User(pu)) => user_display(pu.user_id),
-                Some(tl::enums::Peer::Channel(pc)) => match chat_map.get(&pc.channel_id) {
+                Some(tl::enums::Peer::Channel(pc)) => match chat_map.get(&(true, pc.channel_id)) {
                     Some(tl::enums::Chat::Channel(ch)) => ch.title.clone(),
                     _ => dialog_title.clone(),
                 },
@@ -3888,6 +4249,11 @@ pub(crate) fn extract_global_search_hits(
                     .to_string()
             })
             .unwrap_or_default();
+        let hit_text: String = if m.message.trim().is_empty() {
+            describe_raw_tl_media(m.media.as_ref())
+        } else {
+            m.message.chars().take(400).collect()
+        };
         out.push(GlobalSearchHit {
             msg_id: m.id,
             dialog_id,
@@ -3898,12 +4264,26 @@ pub(crate) fn extract_global_search_hits(
             dialog_username,
             sender_name,
             outgoing: m.out,
-            text: m.message.chars().take(400).collect(),
+            text: hit_text,
             date,
             date_ts,
         });
     }
     out
+}
+
+/// 校验并规范化跨会话全局搜索范围（支持 `all` / `private` / `group` / `channel` / `bot`）。
+pub fn normalize_global_search_scope(raw: &str) -> AppResult<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "all" => Ok("all"),
+        "private" => Ok("private"),
+        "group" => Ok("group"),
+        "channel" => Ok("channel"),
+        "bot" => Ok("bot"),
+        other => Err(AppError::bad_request(format!(
+            "不支持的全局检索范围 '{other}'（支持 all / private / group / channel / bot）"
+        ))),
+    }
 }
 
 /// 在当前账号的全部私聊/群聊/频道中执行服务端全文检索（`messages.searchGlobal`）。
@@ -3918,11 +4298,11 @@ pub async fn search_account_messages_global(
     if clean_q.is_empty() {
         return Err(AppError::bad_request("请输入全局检索关键词"));
     }
-    let scope_lc = scope.trim().to_ascii_lowercase();
+    let scope_norm = normalize_global_search_scope(scope)?;
     let req = tl::functions::messages::SearchGlobal {
-        broadcasts_only: scope_lc == "channel",
-        groups_only: scope_lc == "group",
-        users_only: scope_lc == "private",
+        broadcasts_only: scope_norm == "channel",
+        groups_only: scope_norm == "group",
+        users_only: matches!(scope_norm, "private" | "bot"),
         folder_id: None,
         community: None,
         q: clean_q,
@@ -3940,7 +4320,15 @@ pub async fn search_account_messages_global(
         r = tokio::time::timeout(Duration::from_secs(20), client.invoke(&req)) => r,
     };
     match res {
-        Ok(Ok(resp)) => Ok(extract_global_search_hits(resp)),
+        Ok(Ok(resp)) => {
+            let mut hits = extract_global_search_hits(resp);
+            if scope_norm == "bot" {
+                hits.retain(|h| h.dialog_type == "bot");
+            } else if scope_norm == "private" {
+                hits.retain(|h| h.dialog_type == "private");
+            }
+            Ok(hits)
+        }
         Ok(Err(e)) => Err(AppError::bad_request(safe_invocation_error(&e))),
         Err(_) => Err(AppError::bad_request("跨会话全局检索超时")),
     }
@@ -3972,14 +4360,13 @@ pub async fn delete_dialog_messages_batch(
     cancel: &CancellationToken,
 ) -> AppResult<usize> {
     let clean = sanitize_batch_delete_msg_ids(msg_ids)?;
-    let count = clean.len();
     let res = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(AppError::bad_request("服务正在关闭，已中断批量删除消息")),
         r = tokio::time::timeout(Duration::from_secs(20), client.delete_messages(peer_ref, &clean)) => r,
     };
     match res {
-        Ok(Ok(_)) => Ok(count),
+        Ok(Ok(affected)) => Ok(affected),
         Ok(Err(e)) => Err(AppError::bad_request(safe_invocation_error(&e))),
         Err(_) => Err(AppError::bad_request("批量删除消息超时")),
     }

@@ -34,10 +34,32 @@ pub(crate) fn account_proxy_endpoint_key(conn: &AccountConnection) -> Option<Str
     }
 }
 
-/// 统计每个标准化代理节点（`type://host:port`）当前绑定的账号数。
+/// 统计每个标准化代理节点（`type://host:port`）当前绑定的账号数（含全部状态，供清理闲置代理保护判断）。
 pub(crate) fn compute_proxy_bound_counts(accounts: &[crate::models::AccountRecord]) -> HashMap<String, usize> {
     let mut map = HashMap::new();
     for a in accounts {
+        if let Some(ep) = account_proxy_endpoint_key(&a.connection) {
+            *map.entry(ep).or_insert(0) += 1;
+        }
+    }
+    map
+}
+
+/// 判断账号是否属于代理负载统计与自动故障迁移的活跃账号（排除「登录失效」与「疑似冻结」僵尸号）。
+pub(crate) fn is_account_active_for_proxy_routing(acc: &crate::models::AccountRecord) -> bool {
+    !matches!(acc.status.as_str(), "登录失效" | "疑似冻结")
+}
+
+/// 统计每个标准化代理节点上活跃账号（排除「登录失效」「疑似冻结」）的并发密度，
+/// 与驾驶舱超载 IP 统计、全站体检及过载分流规划保持 100% 同口径。
+pub(crate) fn compute_active_proxy_bound_counts(
+    accounts: &[crate::models::AccountRecord],
+) -> HashMap<String, usize> {
+    let mut map = HashMap::new();
+    for a in accounts {
+        if !is_account_active_for_proxy_routing(a) {
+            continue;
+        }
         if let Some(ep) = account_proxy_endpoint_key(&a.connection) {
             *map.entry(ep).or_insert(0) += 1;
         }
@@ -73,12 +95,15 @@ pub fn assign_least_loaded_proxies_sync(
         return 0;
     }
     let all_accounts = storage.list_accounts().unwrap_or_default();
-    let mut bound_counts = compute_proxy_bound_counts(&all_accounts);
+    let mut bound_counts = compute_active_proxy_bound_counts(&all_accounts);
     let mut assigned = 0usize;
     for acc in accounts.iter_mut() {
-        if let Some(old_ep) = account_proxy_endpoint_key(&acc.connection) {
-            if let Some(c) = bound_counts.get_mut(&old_ep) {
-                *c = c.saturating_sub(1);
+        let is_active = is_account_active_for_proxy_routing(acc);
+        if is_active {
+            if let Some(old_ep) = account_proxy_endpoint_key(&acc.connection) {
+                if let Some(c) = bound_counts.get_mut(&old_ep) {
+                    *c = c.saturating_sub(1);
+                }
             }
         }
         let Some(chosen) = pick_least_loaded_proxy(&healthy, &bound_counts) else {
@@ -96,7 +121,9 @@ pub fn assign_least_loaded_proxies_sync(
         if let Ok(Some(fresh)) = storage.update_account_connection(&acc.id, &next_conn, &now_str()) {
             *acc = fresh;
             tasks.emit_account(acc);
-            *bound_counts.entry(chosen.endpoint_key()).or_insert(0) += 1;
+            if is_active {
+                *bound_counts.entry(chosen.endpoint_key()).or_insert(0) += 1;
+            }
             assigned += 1;
         }
     }
@@ -200,7 +227,15 @@ pub async fn import_proxies(
     let storage = state.storage.clone();
     let proxy_lines = req.proxy_lines;
     let default_proxy_type = req.default_proxy_type;
-    let note_clean: String = req.note.trim().chars().take(120).collect();
+    let note_clean: String = req
+        .note
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect::<String>()
+        .trim()
+        .to_string();
 
     let (added, updated, skipped, total, synced_accounts) =
         tokio::task::spawn_blocking(
@@ -354,15 +389,30 @@ pub async fn update_proxy(
     }
     let clean_name: Option<String> = match req.name {
         Some(raw_name) => {
-            let trimmed = raw_name.trim();
+            let trimmed: String = raw_name
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(80)
+                .collect::<String>()
+                .trim()
+                .to_string();
             if trimmed.is_empty() {
                 return Err(AppError::bad_request("代理节点名称不能为空"));
             }
-            Some(trimmed.chars().take(80).collect())
+            Some(trimmed)
         }
         None => None,
     };
-    let clean_note: Option<String> = req.note.map(|n| n.trim().chars().take(160).collect());
+    let clean_note: Option<String> = req.note.map(|n| {
+        n.trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(160)
+            .collect::<String>()
+            .trim()
+            .to_string()
+    });
     let storage = state.storage.clone();
     let id_for_blocking = id.clone();
     let entry = tokio::task::spawn_blocking(move || -> AppResult<ProxyPoolEntry> {
@@ -458,7 +508,15 @@ pub async fn batch_update_proxy_note(
     if id_set.is_empty() {
         return Err(AppError::bad_request("请先勾选要更新备注的代理节点"));
     }
-    let note_clean: String = req.note.trim().chars().take(160).collect();
+    let note_clean: String = req
+        .note
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(160)
+        .collect::<String>()
+        .trim()
+        .to_string();
     let storage = state.storage.clone();
     let note_for_blocking = note_clean.clone();
     let ids_vec: Vec<String> = id_set.into_iter().collect();
@@ -833,7 +891,7 @@ pub async fn assign_proxies_from_pool(
             }
 
             let all_accounts = storage.list_accounts()?;
-            let mut bound_counts = compute_proxy_bound_counts(&all_accounts);
+            let mut bound_counts = compute_active_proxy_bound_counts(&all_accounts);
             let now = now_str();
             let mut updated_accounts = Vec::with_capacity(account_ids.len());
 
@@ -841,9 +899,12 @@ pub async fn assign_proxies_from_pool(
                 let Some(acc) = storage.get_account(aid)? else {
                     continue;
                 };
-                if let Some(old_ep) = account_proxy_endpoint_key(&acc.connection) {
-                    if let Some(c) = bound_counts.get_mut(&old_ep) {
-                        *c = c.saturating_sub(1);
+                let is_active = is_account_active_for_proxy_routing(&acc);
+                if is_active {
+                    if let Some(old_ep) = account_proxy_endpoint_key(&acc.connection) {
+                        if let Some(c) = bound_counts.get_mut(&old_ep) {
+                            *c = c.saturating_sub(1);
+                        }
                     }
                 }
                 let Some(chosen) = pick_least_loaded_proxy(&healthy, &bound_counts) else {
@@ -859,7 +920,9 @@ pub async fn assign_proxies_from_pool(
                     password_required: false,
                 };
                 if let Some(fresh) = storage.update_account_connection(&acc.id, &next_conn, &now)? {
-                    *bound_counts.entry(chosen.endpoint_key()).or_insert(0) += 1;
+                    if is_active {
+                        *bound_counts.entry(chosen.endpoint_key()).or_insert(0) += 1;
+                    }
                     updated_accounts.push(fresh);
                 }
             }
@@ -956,13 +1019,16 @@ pub async fn replace_failed_proxies(
             }
 
             let accounts = storage.list_accounts()?;
-            let mut bound_counts = compute_proxy_bound_counts(&accounts);
+            let mut bound_counts = compute_active_proxy_bound_counts(&accounts);
             let now = now_str();
             let mut migrated_accounts = Vec::new();
             let mut details: Vec<serde_json::Value> = Vec::new();
 
             for acc in accounts {
                 if !principal_for_blocking.allows_account(&acc) {
+                    continue;
+                }
+                if !is_account_active_for_proxy_routing(&acc) {
                     continue;
                 }
                 let Some(old_ep) = account_proxy_endpoint_key(&acc.connection) else {
@@ -1093,7 +1159,8 @@ pub(crate) fn plan_proxy_rebalance(
     principal: &AuthPrincipal,
 ) -> (Vec<(crate::models::AccountRecord, String, String)>, usize) {
     let cap = max_per_proxy.clamp(1, 50);
-    let mut bound_counts = compute_proxy_bound_counts(accounts);
+    // 仅统计与迁移活跃账号（排除「登录失效」「疑似冻结」僵尸号），避免把珍贵健康代理配额浪费给已失效账号
+    let mut bound_counts = compute_active_proxy_bound_counts(accounts);
     let ok_only: Vec<ProxyPoolEntry> = pool.iter().filter(|p| p.status == "ok").cloned().collect();
     let healthy: Vec<ProxyPoolEntry> = if ok_only.is_empty() {
         pool.iter().filter(|p| p.status != "failed").cloned().collect()
@@ -1106,14 +1173,16 @@ pub(crate) fn plan_proxy_rebalance(
         if !principal.is_account_scoped() {
             return counts.values().filter(|&&c| c > cap).count();
         }
-        // 标签隔离模式下仅统计仍包含受权账号的过载节点，避免泄露其他团队专属节点的负载元数据
+        // 标签隔离模式下仅统计仍包含受权活跃账号的过载节点，避免泄露其他团队专属节点的负载元数据
         let moved_ep_by_id: HashMap<&str, &str> = planned
             .iter()
             .map(|(a, _, to_ep)| (a.id.as_str(), to_ep.as_str()))
             .collect();
         let mut scoped_eps: HashSet<String> = HashSet::new();
         for acc in accounts {
-            if !principal.allows_account(acc) {
+            if matches!(acc.status.as_str(), "登录失效" | "疑似冻结")
+                || !principal.allows_account(acc)
+            {
                 continue;
             }
             if let Some(&to_ep) = moved_ep_by_id.get(acc.id.as_str()) {
@@ -1153,7 +1222,9 @@ pub(crate) fn plan_proxy_rebalance(
             if excess == 0 {
                 break;
             }
-            if !principal.allows_account(acc) {
+            if matches!(acc.status.as_str(), "登录失效" | "疑似冻结")
+                || !principal.allows_account(acc)
+            {
                 continue;
             }
             let Some(acc_ep) = account_proxy_endpoint_key(&acc.connection) else {
@@ -1547,8 +1618,15 @@ pub async fn probe_proxy_exit_ips(
     let mut for_dup: Vec<(String, String, Option<String>)> = Vec::new();
     let mut succeeded = 0usize;
     let mut failed = 0usize;
-    for h in guard.0.drain(..) {
-        if let Ok(Some((id, ep, outcome))) = h.await {
+    let handles = std::mem::take(&mut guard.0);
+    let mut remaining_guard = AbortProbeOnDrop(handles);
+    while let Some(h) = remaining_guard.0.pop() {
+        let joined = tokio::select! {
+            biased;
+            _ = state.shutdown_cancel.cancelled() => break,
+            r = h => r,
+        };
+        if let Ok(Some((id, ep, outcome))) = joined {
             match outcome {
                 Ok((ip, ms)) => {
                     succeeded += 1;
@@ -1577,6 +1655,7 @@ pub async fn probe_proxy_exit_ips(
             }
         }
     }
+    drop(remaining_guard);
 
     let duplicate_groups = compute_duplicate_exit_ip_groups(&for_dup);
     state.tasks.append_audit_log(

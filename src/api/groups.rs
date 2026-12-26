@@ -14,6 +14,17 @@ use crate::models::{BroadcastTarget, TaskKind};
 use crate::tasks::workers::{JoinGroupsTaskConfig, LeaveGroupsTaskConfig};
 use crate::telegram::parser::{format_group_targets, parse_group_targets};
 
+/// 统一校验群组/频道 ID 有效性：禁止 `0` 与会触发 `.abs()`/`PeerId` 溢出的 `i64::MIN`。
+#[inline]
+pub(crate) fn is_valid_group_id(group_id: i64) -> bool {
+    group_id != 0 && group_id != i64::MIN
+}
+
+#[inline]
+fn is_valid_negative_group_id(group_id: i64) -> bool {
+    group_id < 0 && group_id != i64::MIN
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ParseLinksReq {
     pub text: String,
@@ -283,9 +294,16 @@ pub async fn start_join_task(
     let name = req
         .name
         .as_deref()
-        .map(str::trim)
+        .map(|s| {
+            s.trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(80)
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
         .filter(|s| !s.is_empty())
-        .map(|s| s.chars().take(80).collect::<String>())
         .unwrap_or_else(|| format!("加群任务 {}", chrono::Local::now().format("%H:%M:%S")));
 
     let task = state.tasks.start_task(
@@ -333,6 +351,7 @@ pub async fn start_leave_task(
         .filter(|t| {
             !t.account_id.is_empty()
                 && t.group_id != 0
+                && t.group_id != i64::MIN
                 && seen_targets.insert((t.account_id.clone(), t.group_id))
         })
         .take(10_000)
@@ -365,9 +384,16 @@ pub async fn start_leave_task(
     let name = req
         .name
         .as_deref()
-        .map(str::trim)
+        .map(|s| {
+            s.trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(80)
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
         .filter(|s| !s.is_empty())
-        .map(|s| s.chars().take(80).collect::<String>())
         .unwrap_or_else(|| format!("批量退群 {}", chrono::Local::now().format("%H:%M:%S")));
 
     let task = state.tasks.start_task(
@@ -398,8 +424,11 @@ fn normalize_group_tags(raw: &[String]) -> Vec<String> {
             .trim_start_matches('#')
             .trim()
             .chars()
+            .filter(|c| !c.is_control())
             .take(24)
-            .collect();
+            .collect::<String>()
+            .trim()
+            .to_string();
         if !clean.is_empty() && seen.insert(clean.to_ascii_lowercase()) {
             out.push(clean);
             if out.len() >= 10 {
@@ -648,17 +677,31 @@ pub async fn save_group_meta(
     Path(group_id): Path<i64>,
     Json(req): Json<SaveGroupMetaReq>,
 ) -> AppResult<Json<crate::models::GroupAnnotation>> {
-    if group_id == 0 {
+    if group_id == 0 || group_id == i64::MIN {
         return Err(AppError::bad_request("无效的群组 ID"));
     }
     if req.tags.len() > 100 {
         return Err(AppError::bad_request("单次提交群组标签数量不能超过 100 个"));
     }
+    let clean_tags = normalize_group_tags(&req.tags);
+    if !req.tags.is_empty() && clean_tags.is_empty() {
+        return Err(AppError::bad_request(
+            "群组标签无效（请勿仅包含空白、控制字符或 # 符号；如需清空全部标签请传空数组 []）",
+        ));
+    }
     ensure_scoped_group_ids_access(&state.storage, &principal, &[group_id])?;
     let ann = crate::models::GroupAnnotation {
         group_id,
-        tags: normalize_group_tags(&req.tags),
-        note: req.note.trim().chars().take(200).collect(),
+        tags: clean_tags,
+        note: req
+            .note
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control() || *c == '\n')
+            .take(200)
+            .collect::<String>()
+            .trim()
+            .to_string(),
         updated_at: crate::storage::now_str(),
     };
     state.storage.upsert_group_annotation(&ann)?;
@@ -709,7 +752,7 @@ pub async fn batch_update_group_tags(
     let group_ids: Vec<i64> = req
         .group_ids
         .into_iter()
-        .filter(|&gid| gid != 0 && seen_gids.insert(gid))
+        .filter(|&gid| gid != 0 && gid != i64::MIN && seen_gids.insert(gid))
         .collect();
     if group_ids.is_empty() {
         return Err(AppError::bad_request("请先勾选需要打标的有效群组"));
@@ -728,6 +771,11 @@ pub async fn batch_update_group_tags(
     if (mode == "add" || mode == "remove") && clean_tags.is_empty() {
         return Err(AppError::bad_request(
             "请至少输入一个需要追加或移除的群组标签（若要清空全部标签，请使用覆写模式 set）",
+        ));
+    }
+    if mode == "set" && !req.tags.is_empty() && clean_tags.is_empty() {
+        return Err(AppError::bad_request(
+            "群组标签无效（请勿仅包含空白、控制字符或 # 符号；若要清空全部标签请使用覆写模式 set 并传空数组 []）",
         ));
     }
     let storage = state.storage.clone();
@@ -811,8 +859,11 @@ fn normalize_single_group_tag(raw: &str) -> String {
         .trim_start_matches('#')
         .trim()
         .chars()
+        .filter(|c| !c.is_control())
         .take(24)
-        .collect()
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 /// 纯函数：对单个群组的标签数组执行全库改名/合并（`to_tag = Some(new)`）或移除（`to_tag = None`），
@@ -969,6 +1020,104 @@ pub async fn manage_group_tag(
     })))
 }
 
+/// 统一解析目标群组的 `PeerRef`：优先使用请求或缓存中的 `(group_id, access_hash)`，缺失时回退拉取对话表；
+/// 若对话表拉取命中登录失效或账号冻结，自动逐出连接池坏会话并回写账号运行状态，避免僵尸会话残留。
+async fn resolve_group_peer_with_lease(
+    state: &AppState,
+    account_id: &str,
+    group_id: i64,
+    resolved_ah: Option<i64>,
+    lease: &crate::telegram::history_ops::AccountSessionLease,
+    missing_msg: &str,
+) -> AppResult<grammers_session::types::PeerRef> {
+    if let Some(p) = crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
+        return Ok(p);
+    }
+    match crate::telegram::group_ops::load_dialog_map(lease.client(), &state.shutdown_cancel).await
+    {
+        Ok(dmap) => dmap
+            .get(&group_id)
+            .map(|(_, p)| *p)
+            .ok_or_else(|| AppError::not_found(missing_msg)),
+        Err(e) => {
+            let msg = e.to_string();
+            if matches!(
+                crate::tasks::classify_runtime_issue_from_note(&msg),
+                Some(
+                    crate::tasks::AccountRuntimeIssue::AuthInvalid
+                        | crate::tasks::AccountRuntimeIssue::Frozen
+                )
+            ) {
+                lease.invalidate().await;
+            }
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(account_id, &msg);
+            Err(e)
+        }
+    }
+}
+
+/// 将新建群组/频道增量合并入账号本地已加群缓存：
+/// 仅当原有缓存已是完整列表（`complete == true`）时才继续保持 `complete = true`；
+/// 若该账号此前从未同步或仅有不完整缓存，严格保留 `complete = false`，绝不将仅含 1 个新建群的缓存伪标为完整缓存导致漏群。
+pub(crate) fn merge_created_group_into_cache(
+    storage: &crate::storage::Storage,
+    account_id: &str,
+    group: &crate::models::JoinedGroupInfo,
+) -> AppResult<bool> {
+    let existing_opt = storage.get_joined_groups_cache(account_id)?;
+    let (was_complete, mut merged) = match existing_opt {
+        Some((_, complete, _, list)) => (complete, list),
+        None => (false, Vec::new()),
+    };
+    merged.retain(|g| g.id != group.id);
+    merged.insert(0, group.clone());
+    let note = if was_complete {
+        "已含新建群组"
+    } else {
+        "已含新建群组（待完整同步）"
+    };
+    storage.save_joined_groups(account_id, was_complete, note, &merged)?;
+    Ok(was_complete)
+}
+
+/// 在线切换超级群话题模式（`forum`）成功后，跨全部账号同步刷新本地 `joined_groups_cache` 中的 `is_forum` 标志，
+/// 使群发/自动回复/频道搬运立即感知话题选择器状态，无需重新全量拉取对话列表。
+pub(crate) fn sync_group_forum_flag_across_account_caches(
+    storage: &crate::storage::Storage,
+    group_id: i64,
+    is_forum: bool,
+) -> usize {
+    if !is_valid_group_id(group_id) {
+        return 0;
+    }
+    let mut updated_caches = 0usize;
+    if let Ok(accounts) = storage.list_accounts() {
+        for acc in accounts {
+            if let Ok(Some((_, complete, note, mut groups))) =
+                storage.get_joined_groups_cache(&acc.id)
+            {
+                let mut changed = false;
+                for g in &mut groups {
+                    if g.id == group_id && g.is_forum != is_forum {
+                        g.is_forum = is_forum;
+                        changed = true;
+                    }
+                }
+                if changed
+                    && storage
+                        .save_joined_groups(&acc.id, complete, &note, &groups)
+                        .is_ok()
+                {
+                    updated_caches += 1;
+                }
+            }
+        }
+    }
+    updated_caches
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ForumTopicsQuery {
     pub access_hash: Option<String>,
@@ -983,7 +1132,7 @@ pub async fn list_forum_topics(
     Path((account_id, group_id)): Path<(String, i64)>,
     Query(q): Query<ForumTopicsQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if group_id == 0 {
+    if !is_valid_group_id(group_id) {
         return Err(AppError::bad_request("缺少有效的群组 ID"));
     }
     let acc = state
@@ -1022,25 +1171,15 @@ pub async fn list_forum_topics(
         }
     };
 
-    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
-        Some(p) => p,
-        None => {
-            let dmap = crate::telegram::group_ops::load_dialog_map(
-                lease.client(),
-                &state.shutdown_cancel,
-            )
-            .await
-            .map_err(|e| {
-                state
-                    .tasks
-                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
-                e
-            })?;
-            dmap.get(&group_id)
-                .map(|(_, p)| *p)
-                .ok_or_else(|| AppError::not_found("该账号未加入目标群组或缺少访问哈希，请先刷新群组缓存"))?
-        }
-    };
+    let peer_ref = resolve_group_peer_with_lease(
+        &state,
+        &acc.id,
+        group_id,
+        resolved_ah,
+        &lease,
+        "该账号未加入目标群组或缺少访问哈希，请先刷新群组缓存",
+    )
+    .await?;
 
     let limit = q.limit.unwrap_or(100).clamp(1, 100);
     let (is_forum, topics) = match crate::telegram::group_ops::fetch_forum_topics(
@@ -1141,7 +1280,11 @@ pub(crate) fn validate_group_invite_params(
     request_needed: bool,
     now_ts: i64,
 ) -> AppResult<(Option<i32>, Option<i32>)> {
-    if title.trim().chars().count() > 32 {
+    let trimmed_title = title.trim();
+    if trimmed_title.chars().any(char::is_control) {
+        return Err(AppError::bad_request("邀请链接备注名称不能包含换行或控制字符"));
+    }
+    if trimmed_title.chars().count() > 32 {
         return Err(AppError::bad_request("邀请链接备注名称不能超过 32 字符"));
     }
     let expire_date = match expire_hours.filter(|&h| h > 0) {
@@ -1176,7 +1319,7 @@ pub async fn export_group_invite_handler(
     Path((account_id, group_id)): Path<(String, i64)>,
     Json(req): Json<ExportGroupInviteReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if group_id == 0 {
+    if !is_valid_group_id(group_id) {
         return Err(AppError::bad_request("缺少有效的群组 ID"));
     }
     let now_ts = chrono::Utc::now().timestamp();
@@ -1228,25 +1371,15 @@ pub async fn export_group_invite_handler(
         }
     };
 
-    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
-        Some(p) => p,
-        None => {
-            let dmap = crate::telegram::group_ops::load_dialog_map(
-                lease.client(),
-                &state.shutdown_cancel,
-            )
-            .await
-            .map_err(|e| {
-                state
-                    .tasks
-                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
-                e
-            })?;
-            dmap.get(&group_id)
-                .map(|(_, p)| *p)
-                .ok_or_else(|| AppError::not_found("该账号未加入目标群组或缺少访问哈希，请先刷新群组缓存"))?
-        }
-    };
+    let peer_ref = resolve_group_peer_with_lease(
+        &state,
+        &acc.id,
+        group_id,
+        resolved_ah,
+        &lease,
+        "该账号未加入目标群组或缺少访问哈希，请先刷新群组缓存",
+    )
+    .await?;
 
     let invite = match crate::telegram::group_ops::export_group_invite_link(
         lease.client(),
@@ -1326,12 +1459,21 @@ pub(crate) fn validate_create_group_params(
             "不支持的创建类型，仅支持 supergroup（超级群）/ forum（话题群）/ channel（广播频道）",
         ));
     }
+    if title.chars().any(char::is_control) {
+        return Err(AppError::bad_request("群组或频道名称不能包含换行或控制字符"));
+    }
     let clean_title = title.trim();
     if clean_title.is_empty() {
         return Err(AppError::bad_request("请填写群组或频道名称"));
     }
     if clean_title.chars().count() > 128 {
         return Err(AppError::bad_request("群组或频道名称不能超过 128 字符"));
+    }
+    if about
+        .chars()
+        .any(|c| c.is_control() && c != '\n' && c != '\r')
+    {
+        return Err(AppError::bad_request("群组或频道简介不能包含非法控制字符"));
     }
     let clean_about = about.trim();
     if clean_about.chars().count() > 255 {
@@ -1341,9 +1483,11 @@ pub(crate) fn validate_create_group_params(
     let clean_uname = if raw_uname.is_empty() {
         None
     } else {
-        if !crate::api::profile::is_valid_telegram_username(raw_uname) {
+        if !crate::api::profile::is_valid_telegram_username(raw_uname)
+            || crate::tasks::workers::is_telegram_reserved_path_segment(raw_uname)
+        {
             return Err(AppError::bad_request(
-                "公开用户名格式无效：需为 5–32 位字母/数字/下划线，以字母开头、不能以下划线结尾且不含连续 __",
+                "公开用户名格式无效或属于 Telegram 官方保留路径：需为 5–32 位字母/数字/下划线，以字母开头、不能以下划线结尾且不含连续 __",
             ));
         }
         Some(raw_uname.to_string())
@@ -1420,15 +1564,8 @@ pub async fn create_group_handler(
         }
     };
 
-    // 立即增量写入该账号的已加群缓存，确保新建群组/频道立即可在资产库与群发选择器中命中
-    if let Ok(existing_opt) = state.storage.get_joined_groups_cache(&acc.id) {
-        let mut merged = existing_opt.map(|(_, _, _, list)| list).unwrap_or_default();
-        merged.retain(|g| g.id != group.id);
-        merged.insert(0, group.clone());
-        let _ = state
-            .storage
-            .save_joined_groups(&acc.id, true, "已含新建群组", &merged);
-    }
+    // 立即增量写入该账号的已加群缓存（严格保持原有 complete 标志，避免未同步账号被误标为完整缓存）
+    let _ = merge_created_group_into_cache(&state.storage, &acc.id, &group);
 
     state.tasks.append_audit_log(
         &acc.phone,
@@ -1470,15 +1607,23 @@ pub async fn create_forum_topic_handler(
     Path((account_id, group_id)): Path<(String, i64)>,
     Json(req): Json<CreateForumTopicReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if group_id == 0 {
+    if !is_valid_group_id(group_id) {
         return Err(AppError::bad_request("缺少有效的群组 ID"));
     }
     let clean_title = req.title.trim();
     if clean_title.is_empty() {
         return Err(AppError::bad_request("请填写新建子话题名称"));
     }
+    if clean_title.chars().any(char::is_control) {
+        return Err(AppError::bad_request("子话题名称不能包含换行或控制字符"));
+    }
     if clean_title.chars().count() > 128 {
         return Err(AppError::bad_request("子话题名称不能超过 128 字符"));
+    }
+    if let Some(color) = req.icon_color {
+        if !(0..=0xFF_FFFF).contains(&color) {
+            return Err(AppError::bad_request("子话题图标颜色值无效（需为 0 ~ 0xFFFFFF 的 RGB 数值）"));
+        }
     }
     let acc = state
         .storage
@@ -1516,25 +1661,15 @@ pub async fn create_forum_topic_handler(
         }
     };
 
-    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
-        Some(p) => p,
-        None => {
-            let dmap = crate::telegram::group_ops::load_dialog_map(
-                lease.client(),
-                &state.shutdown_cancel,
-            )
-            .await
-            .map_err(|e| {
-                state
-                    .tasks
-                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
-                e
-            })?;
-            dmap.get(&group_id)
-                .map(|(_, p)| *p)
-                .ok_or_else(|| AppError::not_found("该账号未加入目标群组或缺少访问哈希，请先刷新群组缓存"))?
-        }
-    };
+    let peer_ref = resolve_group_peer_with_lease(
+        &state,
+        &acc.id,
+        group_id,
+        resolved_ah,
+        &lease,
+        "该账号未加入目标群组或缺少访问哈希，请先刷新群组缓存",
+    )
+    .await?;
 
     let topic = match crate::telegram::group_ops::create_forum_topic(
         lease.client(),
@@ -1595,19 +1730,25 @@ pub async fn edit_forum_topic_handler(
     Path((account_id, group_id, topic_id)): Path<(String, i64, i32)>,
     Json(req): Json<EditForumTopicReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if group_id == 0 || topic_id <= 0 {
+    if !is_valid_group_id(group_id) || topic_id <= 0 {
         return Err(AppError::bad_request("缺少有效的群组 ID 或子话题 ID"));
     }
-    let clean_title = req
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if let Some(t) = clean_title {
-        if t.chars().count() > 128 {
-            return Err(AppError::bad_request("子话题名称不能超过 128 字符"));
+    let clean_title = match req.title.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(AppError::bad_request("子话题名称不能为空"));
+            }
+            if trimmed.chars().any(char::is_control) {
+                return Err(AppError::bad_request("子话题名称不能包含换行或控制字符"));
+            }
+            if trimmed.chars().count() > 128 {
+                return Err(AppError::bad_request("子话题名称不能超过 128 字符"));
+            }
+            Some(trimmed)
         }
-    }
+        None => None,
+    };
     if clean_title.is_none() && req.closed.is_none() {
         return Err(AppError::bad_request("请至少指定新的子话题名称或关闭/重开状态"));
     }
@@ -1644,25 +1785,15 @@ pub async fn edit_forum_topic_handler(
             return Err(e);
         }
     };
-    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
-        Some(p) => p,
-        None => {
-            let dmap = crate::telegram::group_ops::load_dialog_map(
-                lease.client(),
-                &state.shutdown_cancel,
-            )
-            .await
-            .map_err(|e| {
-                state
-                    .tasks
-                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
-                e
-            })?;
-            dmap.get(&group_id)
-                .map(|(_, p)| *p)
-                .ok_or_else(|| AppError::not_found("该账号未加入目标群组或缺少访问哈希，请先刷新群组缓存"))?
-        }
-    };
+    let peer_ref = resolve_group_peer_with_lease(
+        &state,
+        &acc.id,
+        group_id,
+        resolved_ah,
+        &lease,
+        "该账号未加入目标群组或缺少访问哈希，请先刷新群组缓存",
+    )
+    .await?;
 
     if let Err(e) = crate::telegram::group_ops::edit_forum_topic(
         lease.client(),
@@ -1741,10 +1872,11 @@ pub(crate) fn validate_optional_group_username(raw: Option<&str>) -> AppResult<O
         && clean.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
         && clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         && !clean.ends_with('_')
-        && !clean.contains("__");
+        && !clean.contains("__")
+        && !crate::tasks::workers::is_telegram_reserved_path_segment(clean);
     if !valid {
         return Err(AppError::bad_request(
-            "公开用户名需为 5–32 位字母/数字/下划线，以字母开头且不能含连续或结尾下划线（留空可转为私有）",
+            "公开用户名需为 5–32 位字母/数字/下划线，以字母开头、不能含连续或结尾下划线且不可使用系统保留词（留空可转为私有）",
         ));
     }
     Ok(Some(clean.to_string()))
@@ -1762,6 +1894,9 @@ pub(crate) fn validate_edit_group_info_params(
             if trimmed.is_empty() {
                 return Err(AppError::bad_request("群组/频道名称不能为空"));
             }
+            if trimmed.chars().any(char::is_control) {
+                return Err(AppError::bad_request("群组/频道名称不能包含换行或控制字符"));
+            }
             if trimmed.chars().count() > 128 {
                 return Err(AppError::bad_request("群组/频道名称不能超过 128 字符"));
             }
@@ -1772,6 +1907,12 @@ pub(crate) fn validate_edit_group_info_params(
     let clean_about = match about {
         Some(a) => {
             let trimmed = a.trim();
+            if trimmed
+                .chars()
+                .any(|c| c.is_control() && c != '\n' && c != '\r')
+            {
+                return Err(AppError::bad_request("群组/频道简介不能包含非法控制字符"));
+            }
             if trimmed.chars().count() > 255 {
                 return Err(AppError::bad_request("群组/频道简介不能超过 255 字符"));
             }
@@ -1792,14 +1933,106 @@ pub(crate) fn validate_edit_group_info_params(
     Ok((clean_title, clean_about, slowmode_seconds))
 }
 
-/// 原生修改指定群组/频道的名称、简介或慢速模式，并同步刷新本地群组缓存名称。
+/// 群组/频道成功改名或变更公开 `@username` 后，跨全部账号同步刷新本地 `joined_groups_cache`、
+/// 群发目标组预设（`TargetPreset`）及频道搬运预设（`RelayPreset`）中的群标题/链接，避免多号资产库回显旧名称。
+pub(crate) fn sync_group_metadata_across_account_caches(
+    storage: &crate::storage::Storage,
+    group_id: i64,
+    clean_title: Option<&str>,
+    clean_username: Option<&str>,
+) -> (usize, usize) {
+    if !is_valid_group_id(group_id) || (clean_title.is_none() && clean_username.is_none()) {
+        return (0, 0);
+    }
+    let mut updated_caches = 0usize;
+    if let Ok(accounts) = storage.list_accounts() {
+        for acc in accounts {
+            if let Ok(Some((_, complete, note, mut groups))) =
+                storage.get_joined_groups_cache(&acc.id)
+            {
+                let mut changed = false;
+                for g in &mut groups {
+                    if g.id == group_id {
+                        if let Some(nt) = clean_title {
+                            if g.title != nt {
+                                g.title = nt.to_string();
+                                changed = true;
+                            }
+                        }
+                        if let Some(nu) = clean_username {
+                            let next_link = if nu.is_empty() {
+                                String::new()
+                            } else {
+                                format!("https://t.me/{nu}")
+                            };
+                            if g.username != nu || g.link != next_link {
+                                g.username = nu.to_string();
+                                g.link = next_link;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if changed
+                    && storage
+                        .save_joined_groups(&acc.id, complete, &note, &groups)
+                        .is_ok()
+                {
+                    updated_caches += 1;
+                }
+            }
+        }
+    }
+
+    let mut updated_presets = 0usize;
+    if let Some(nt) = clean_title {
+        let now = crate::storage::now_str();
+        if let Ok(presets) = storage.list_target_presets() {
+            for mut preset in presets {
+                let mut changed = false;
+                for t in &mut preset.targets {
+                    if t.group_id == group_id && t.group_title != nt {
+                        t.group_title = nt.to_string();
+                        changed = true;
+                    }
+                }
+                if changed {
+                    preset.updated_at = now.clone();
+                    if storage.upsert_target_preset(&preset).is_ok() {
+                        updated_presets += 1;
+                    }
+                }
+            }
+        }
+        if let Ok(relays) = storage.list_relay_presets() {
+            for mut rp in relays {
+                let mut changed = false;
+                for t in rp.sources.iter_mut().chain(rp.targets.iter_mut()) {
+                    if t.group_id == group_id && t.group_title != nt {
+                        t.group_title = nt.to_string();
+                        changed = true;
+                    }
+                }
+                if changed {
+                    rp.updated_at = now.clone();
+                    if storage.upsert_relay_preset(&rp).is_ok() {
+                        updated_presets += 1;
+                    }
+                }
+            }
+        }
+    }
+    (updated_caches, updated_presets)
+}
+
+/// 原生修改指定群组/频道的名称、简介或慢速模式，并同步刷新本地全号群组缓存与关联预设名称。
 pub async fn edit_group_info_handler(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
     Path((account_id, group_id)): Path<(String, i64)>,
     Json(req): Json<EditGroupInfoReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if group_id == 0 {
+    if !is_valid_group_id(group_id) {
         return Err(AppError::bad_request("缺少有效的群组 ID"));
     }
     let clean_username = validate_optional_group_username(req.username.as_deref())?;
@@ -1849,27 +2082,17 @@ pub async fn edit_group_info_handler(
             return Err(e);
         }
     };
-    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
-        Some(p) => p,
-        None => {
-            let dmap = crate::telegram::group_ops::load_dialog_map(
-                lease.client(),
-                &state.shutdown_cancel,
-            )
-            .await
-            .map_err(|e| {
-                state
-                    .tasks
-                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
-                e
-            })?;
-            dmap.get(&group_id)
-                .map(|(_, p)| *p)
-                .ok_or_else(|| AppError::not_found("该账号未加入目标群组或缺少访问哈希，请先刷新群组缓存"))?
-        }
-    };
+    let peer_ref = resolve_group_peer_with_lease(
+        &state,
+        &acc.id,
+        group_id,
+        resolved_ah,
+        &lease,
+        "该账号未加入目标群组或缺少访问哈希，请先刷新群组缓存",
+    )
+    .await?;
 
-    let updated_parts = match crate::telegram::group_ops::edit_telegram_group_info(
+    let outcome = crate::telegram::group_ops::edit_telegram_group_info_detailed(
         lease.client(),
         peer_ref,
         clean_title.as_deref(),
@@ -1878,57 +2101,65 @@ pub async fn edit_group_info_handler(
         clean_username.as_deref(),
         &state.shutdown_cancel,
     )
-    .await
-    {
-        Ok(parts) => parts,
-        Err(e) => {
-            let msg = e.to_string();
-            if matches!(
-                crate::tasks::classify_runtime_issue_from_note(&msg),
-                Some(
-                    crate::tasks::AccountRuntimeIssue::AuthInvalid
-                        | crate::tasks::AccountRuntimeIssue::Frozen
-                )
-            ) {
-                lease.invalidate().await;
-            }
-            state
-                .tasks
-                .record_account_runtime_issue_from_note(&acc.id, &msg);
-            return Err(e);
-        }
+    .await;
+
+    // 无论后续步骤是否失败，只要名称或公开用户名已在 Telegram 生效，均同步刷新全号本地群缓存与关联预设，防资产库回显旧值
+    let sync_title = if outcome.title_applied {
+        clean_title.clone()
+    } else {
+        None
+    };
+    let sync_username = if outcome.username_applied {
+        clean_username.clone()
+    } else {
+        None
+    };
+    let (synced_caches, synced_presets) = if sync_title.is_some() || sync_username.is_some() {
+        let st_sync = state.storage.clone();
+        tokio::task::spawn_blocking(move || {
+            sync_group_metadata_across_account_caches(
+                &st_sync,
+                group_id,
+                sync_title.as_deref(),
+                sync_username.as_deref(),
+            )
+        })
+        .await
+        .unwrap_or((0, 0))
+    } else {
+        (0, 0)
     };
 
-    // 若成功改名或修改公开用户名，立即同步更新本地该群缓存
-    if clean_title.is_some() || clean_username.is_some() {
-        if let Ok(Some((_, complete, note, mut groups))) =
-            state.storage.get_joined_groups_cache(&acc.id)
-        {
-            let mut changed = false;
-            for g in &mut groups {
-                if g.id == group_id {
-                    if let Some(ref nt) = clean_title {
-                        g.title = nt.clone();
-                        changed = true;
-                    }
-                    if let Some(ref nu) = clean_username {
-                        g.username = nu.clone();
-                        g.link = if nu.is_empty() {
-                            String::new()
-                        } else {
-                            format!("https://t.me/{nu}")
-                        };
-                        changed = true;
-                    }
-                }
-            }
-            if changed {
-                let _ = state
-                    .storage
-                    .save_joined_groups(&acc.id, complete, &note, &groups);
-            }
+    if let Some(e) = outcome.error {
+        let msg = e.to_string();
+        if matches!(
+            crate::tasks::classify_runtime_issue_from_note(&msg),
+            Some(
+                crate::tasks::AccountRuntimeIssue::AuthInvalid
+                    | crate::tasks::AccountRuntimeIssue::Frozen
+            )
+        ) {
+            lease.invalidate().await;
         }
+        state
+            .tasks
+            .record_account_runtime_issue_from_note(&acc.id, &msg);
+        if !outcome.updated_parts.is_empty() {
+            let applied = outcome.updated_parts.join("、");
+            state.tasks.append_audit_log(
+                &acc.phone,
+                "修改群组/频道资料",
+                "部分失败",
+                &format!("群组 {group_id} · 已生效：{applied}；后续失败：{msg}"),
+                &principal.username,
+            );
+            return Err(AppError::bad_request(format!(
+                "{msg}（注意：{applied} 已在 Telegram 生效并同步本地缓存）"
+            )));
+        }
+        return Err(e);
     }
+    let updated_parts = outcome.updated_parts;
 
     state.tasks.append_audit_log(
         &acc.phone,
@@ -1941,6 +2172,8 @@ pub async fn edit_group_info_handler(
         "ok": true,
         "group_id": group_id,
         "updated": updated_parts,
+        "synced_account_caches": synced_caches,
+        "synced_presets": synced_presets,
     })))
 }
 
@@ -1959,7 +2192,7 @@ pub async fn list_group_invites_handler(
     Path((account_id, group_id)): Path<(String, i64)>,
     Query(q): Query<ListGroupInvitesQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if group_id == 0 {
+    if !is_valid_group_id(group_id) {
         return Err(AppError::bad_request("缺少有效的群组 ID"));
     }
     let acc = state
@@ -1989,25 +2222,15 @@ pub async fn list_group_invites_handler(
             return Err(e);
         }
     };
-    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
-        Some(p) => p,
-        None => {
-            let dmap = crate::telegram::group_ops::load_dialog_map(
-                lease.client(),
-                &state.shutdown_cancel,
-            )
-            .await
-            .map_err(|e| {
-                state
-                    .tasks
-                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
-                e
-            })?;
-            dmap.get(&group_id)
-                .map(|(_, p)| *p)
-                .ok_or_else(|| AppError::not_found("该账号未加入目标群组或缺少访问哈希，请先刷新群组缓存"))?
-        }
-    };
+    let peer_ref = resolve_group_peer_with_lease(
+        &state,
+        &acc.id,
+        group_id,
+        resolved_ah,
+        &lease,
+        "该账号未加入目标群组或缺少访问哈希，请先刷新群组缓存",
+    )
+    .await?;
     let invites = match crate::telegram::group_ops::list_exported_group_invites(
         lease.client(),
         peer_ref,
@@ -2049,17 +2272,30 @@ pub struct RevokeGroupInviteReq {
     pub link: String,
 }
 
-/// 校验待撤销或待审批筛选的 Telegram 邀请链接格式。
+/// 校验待撤销或待审批筛选的 Telegram 邀请链接格式（大小写兼容 `t.me/`、`telegram.me/`、`telegram.dog/` 并拦截空白/控制字符与空路径）。
 pub(crate) fn validate_invite_link_arg(raw: &str) -> AppResult<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > 200 {
+    if trimmed.is_empty()
+        || trimmed.chars().count() > 200
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
         return Err(AppError::bad_request("请提供有效的 Telegram 邀请链接"));
     }
-    if !(trimmed.starts_with("https://t.me/")
-        || trimmed.starts_with("http://t.me/")
-        || trimmed.starts_with("t.me/"))
-    {
-        return Err(AppError::bad_request("邀请链接必须以 t.me/ 开头"));
+    let lower = trimmed.to_ascii_lowercase();
+    let without_scheme = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .unwrap_or(lower.as_str());
+    let without_www = without_scheme
+        .strip_prefix("www.")
+        .unwrap_or(without_scheme);
+    let path_after_host = without_www
+        .strip_prefix("t.me/")
+        .or_else(|| without_www.strip_prefix("telegram.me/"))
+        .or_else(|| without_www.strip_prefix("telegram.dog/"))
+        .ok_or_else(|| AppError::bad_request("邀请链接必须以 t.me/ 开头"))?;
+    if path_after_host.trim_matches('/').is_empty() {
+        return Err(AppError::bad_request("邀请链接缺少有效的路径或邀请码"));
     }
     Ok(trimmed.to_string())
 }
@@ -2071,7 +2307,7 @@ pub async fn revoke_group_invite_handler(
     Path((account_id, group_id)): Path<(String, i64)>,
     Json(req): Json<RevokeGroupInviteReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if group_id == 0 {
+    if !is_valid_group_id(group_id) {
         return Err(AppError::bad_request("缺少有效的群组 ID"));
     }
     let clean_link = validate_invite_link_arg(&req.link)?;
@@ -2102,25 +2338,15 @@ pub async fn revoke_group_invite_handler(
             return Err(e);
         }
     };
-    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
-        Some(p) => p,
-        None => {
-            let dmap = crate::telegram::group_ops::load_dialog_map(
-                lease.client(),
-                &state.shutdown_cancel,
-            )
-            .await
-            .map_err(|e| {
-                state
-                    .tasks
-                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
-                e
-            })?;
-            dmap.get(&group_id)
-                .map(|(_, p)| *p)
-                .ok_or_else(|| AppError::not_found("该账号未加入目标群组或缺少访问哈希，请先刷新群组缓存"))?
-        }
-    };
+    let peer_ref = resolve_group_peer_with_lease(
+        &state,
+        &acc.id,
+        group_id,
+        resolved_ah,
+        &lease,
+        "该账号未加入目标群组或缺少访问哈希，请先刷新群组缓存",
+    )
+    .await?;
     if let Err(e) = crate::telegram::group_ops::revoke_exported_group_invite(
         lease.client(),
         peer_ref,
@@ -2170,7 +2396,7 @@ pub async fn resolve_join_requests_handler(
     Path((account_id, group_id)): Path<(String, i64)>,
     Json(req): Json<ResolveJoinRequestsReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if group_id == 0 {
+    if !is_valid_group_id(group_id) {
         return Err(AppError::bad_request("缺少有效的群组 ID"));
     }
     let clean_link = match req.link.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -2204,25 +2430,15 @@ pub async fn resolve_join_requests_handler(
             return Err(e);
         }
     };
-    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
-        Some(p) => p,
-        None => {
-            let dmap = crate::telegram::group_ops::load_dialog_map(
-                lease.client(),
-                &state.shutdown_cancel,
-            )
-            .await
-            .map_err(|e| {
-                state
-                    .tasks
-                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
-                e
-            })?;
-            dmap.get(&group_id)
-                .map(|(_, p)| *p)
-                .ok_or_else(|| AppError::not_found("该账号未加入目标群组或缺少访问哈希，请先刷新群组缓存"))?
-        }
-    };
+    let peer_ref = resolve_group_peer_with_lease(
+        &state,
+        &acc.id,
+        group_id,
+        resolved_ah,
+        &lease,
+        "该账号未加入目标群组或缺少访问哈希，请先刷新群组缓存",
+    )
+    .await?;
     if let Err(e) = crate::telegram::group_ops::resolve_all_group_join_requests(
         lease.client(),
         peer_ref,
@@ -2288,6 +2504,9 @@ pub async fn search_public_groups_handler(
     let clean_q = q.q.trim();
     if clean_q.chars().count() < 2 {
         return Err(AppError::bad_request("搜索关键词至少需要 2 个字符"));
+    }
+    if clean_q.chars().any(char::is_control) {
+        return Err(AppError::bad_request("搜索关键词不能包含换行或控制字符"));
     }
     if clean_q.chars().count() > 64 {
         return Err(AppError::bad_request("搜索关键词不能超过 64 字符"));
@@ -2362,6 +2581,9 @@ pub async fn get_channel_recommendations_handler(
     Path(account_id): Path<String>,
     Query(q): Query<ChannelRecommendationsQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if q.group_id == Some(i64::MIN) {
+        return Err(AppError::bad_request("无效的种子频道 ID"));
+    }
     let acc = state
         .storage
         .get_account(account_id.trim())?
@@ -2373,19 +2595,6 @@ pub async fn get_channel_recommendations_handler(
         ));
     }
     let settings = state.storage.get_settings()?;
-    let mut seed_peer = None;
-    if let Some(gid) = q.group_id.filter(|&v| v != 0) {
-        let mut resolved_ah = crate::telegram::history_ops::parse_access_hash_str(&q.access_hash);
-        if resolved_ah.is_none() {
-            if let Ok(Some((_, _, _, groups))) = state.storage.get_joined_groups_cache(&acc.id) {
-                resolved_ah = groups
-                    .into_iter()
-                    .find(|g| g.id == gid)
-                    .and_then(|g| g.access_hash);
-            }
-        }
-        seed_peer = crate::telegram::group_ops::peer_ref_from_parts(gid, resolved_ah);
-    }
     let lease = match state.history_pool.acquire_task_session(&acc, &settings).await {
         Ok(l) => l,
         Err(e) => {
@@ -2395,6 +2604,29 @@ pub async fn get_channel_recommendations_handler(
             return Err(e);
         }
     };
+    let mut seed_peer = None;
+    if let Some(gid) = q.group_id.filter(|&v| is_valid_group_id(v)) {
+        let mut resolved_ah = crate::telegram::history_ops::parse_access_hash_str(&q.access_hash);
+        if resolved_ah.is_none() {
+            if let Ok(Some((_, _, _, groups))) = state.storage.get_joined_groups_cache(&acc.id) {
+                resolved_ah = groups
+                    .into_iter()
+                    .find(|g| g.id == gid)
+                    .and_then(|g| g.access_hash);
+            }
+        }
+        seed_peer = Some(
+            resolve_group_peer_with_lease(
+                &state,
+                &acc.id,
+                gid,
+                resolved_ah,
+                &lease,
+                "该账号未加入指定的种子频道或缺少访问哈希，请先刷新群组缓存",
+            )
+            .await?,
+        );
+    }
     let items = match crate::telegram::group_ops::fetch_channel_recommendations(
         lease.client(),
         seed_peer,
@@ -2451,7 +2683,7 @@ pub async fn moderate_group_member_handler(
     Path((account_id, group_id)): Path<(String, i64)>,
     Json(req): Json<ModerateMemberReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if group_id >= 0 || req.user_id <= 0 {
+    if group_id >= 0 || group_id == i64::MIN || req.user_id <= 0 {
         return Err(AppError::bad_request("缺少有效的超级群 ID 或成员用户 ID"));
     }
     if req.user_id == 777000 {
@@ -2490,25 +2722,15 @@ pub async fn moderate_group_member_handler(
             return Err(e);
         }
     };
-    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
-        Some(p) => p,
-        None => {
-            let dmap = crate::telegram::group_ops::load_dialog_map(
-                lease.client(),
-                &state.shutdown_cancel,
-            )
-            .await
-            .map_err(|e| {
-                state
-                    .tasks
-                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
-                e
-            })?;
-            dmap.get(&group_id)
-                .map(|(_, p)| *p)
-                .ok_or_else(|| AppError::not_found("该账号未加入目标超级群或缺少访问哈希"))?
-        }
-    };
+    let peer_ref = resolve_group_peer_with_lease(
+        &state,
+        &acc.id,
+        group_id,
+        resolved_ah,
+        &lease,
+        "该账号未加入目标超级群或缺少访问哈希",
+    )
+    .await?;
     let user_ah = crate::telegram::history_ops::parse_access_hash_str(&req.user_access_hash);
     let label = match crate::telegram::group_ops::moderate_supergroup_member(
         lease.client(),
@@ -2567,7 +2789,7 @@ pub async fn get_group_full_info_handler(
     Path((account_id, group_id)): Path<(String, i64)>,
     Query(q): Query<GetGroupFullInfoQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if group_id == 0 {
+    if !is_valid_group_id(group_id) {
         return Err(AppError::bad_request("缺少有效的群组 ID"));
     }
     let acc = state
@@ -2597,25 +2819,15 @@ pub async fn get_group_full_info_handler(
             return Err(e);
         }
     };
-    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
-        Some(p) => p,
-        None => {
-            let dmap = crate::telegram::group_ops::load_dialog_map(
-                lease.client(),
-                &state.shutdown_cancel,
-            )
-            .await
-            .map_err(|e| {
-                state
-                    .tasks
-                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
-                e
-            })?;
-            dmap.get(&group_id)
-                .map(|(_, p)| *p)
-                .ok_or_else(|| AppError::not_found("该账号未加入目标群组或缺少访问哈希，请先刷新群组缓存"))?
-        }
-    };
+    let peer_ref = resolve_group_peer_with_lease(
+        &state,
+        &acc.id,
+        group_id,
+        resolved_ah,
+        &lease,
+        "该账号未加入目标群组或缺少访问哈希，请先刷新群组缓存",
+    )
+    .await?;
     let telemetry = match crate::telegram::group_ops::fetch_group_full_info(
         lease.client(),
         peer_ref,
@@ -2664,7 +2876,7 @@ pub async fn get_group_stats_handler(
     Path((account_id, group_id)): Path<(String, i64)>,
     Query(q): Query<GetGroupStatsQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if group_id == 0 {
+    if !is_valid_group_id(group_id) {
         return Err(AppError::bad_request("缺少有效的群组 ID"));
     }
     let acc = state
@@ -2684,7 +2896,7 @@ pub async fn get_group_stats_handler(
                 resolved_ah = g.access_hash;
             }
             if q.is_broadcast.is_none() {
-                is_broadcast = g.group_type == "频道";
+                is_broadcast = g.is_broadcast || g.group_type == "频道";
             }
         }
     }
@@ -2697,27 +2909,15 @@ pub async fn get_group_stats_handler(
             return Err(e);
         }
     };
-    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
-        Some(p) => p,
-        None => {
-            let dmap = crate::telegram::group_ops::load_dialog_map(
-                lease.client(),
-                &state.shutdown_cancel,
-            )
-            .await
-            .map_err(|e| {
-                state
-                    .tasks
-                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
-                e
-            })?;
-            dmap.get(&group_id)
-                .map(|(_, p)| *p)
-                .ok_or_else(|| {
-                    AppError::not_found("该账号未加入目标群组或缺少访问哈希，请先刷新群组缓存")
-                })?
-        }
-    };
+    let peer_ref = resolve_group_peer_with_lease(
+        &state,
+        &acc.id,
+        group_id,
+        resolved_ah,
+        &lease,
+        "该账号未加入目标群组或缺少访问哈希，请先刷新群组缓存",
+    )
+    .await?;
     let stats = match crate::telegram::group_ops::fetch_group_native_stats(
         lease.client(),
         peer_ref,
@@ -2773,7 +2973,7 @@ pub async fn list_group_members_handler(
     Path((account_id, group_id)): Path<(String, i64)>,
     Query(q): Query<ListGroupMembersQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if group_id >= 0 {
+    if !is_valid_negative_group_id(group_id) {
         return Err(AppError::bad_request("仅超级群组或频道支持查看管理/封禁/禁言名单"));
     }
     let kind = q.kind.trim().to_ascii_lowercase();
@@ -2809,25 +3009,15 @@ pub async fn list_group_members_handler(
             return Err(e);
         }
     };
-    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
-        Some(p) => p,
-        None => {
-            let dmap = crate::telegram::group_ops::load_dialog_map(
-                lease.client(),
-                &state.shutdown_cancel,
-            )
-            .await
-            .map_err(|e| {
-                state
-                    .tasks
-                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
-                e
-            })?;
-            dmap.get(&group_id)
-                .map(|(_, p)| *p)
-                .ok_or_else(|| AppError::not_found("该账号未加入目标超级群或缺少访问哈希"))?
-        }
-    };
+    let peer_ref = resolve_group_peer_with_lease(
+        &state,
+        &acc.id,
+        group_id,
+        resolved_ah,
+        &lease,
+        "该账号未加入目标超级群或缺少访问哈希",
+    )
+    .await?;
     let (total, members) = match crate::telegram::group_ops::list_supergroup_members(
         lease.client(),
         peer_ref,
@@ -2879,7 +3069,7 @@ pub async fn set_group_permissions_handler(
     Path((account_id, group_id)): Path<(String, i64)>,
     Json(req): Json<SetGroupPermissionsReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if group_id >= 0 {
+    if !is_valid_negative_group_id(group_id) {
         return Err(AppError::bad_request("缺少有效的群组 ID"));
     }
     let preset = req.preset.trim().to_ascii_lowercase();
@@ -2915,25 +3105,15 @@ pub async fn set_group_permissions_handler(
             return Err(e);
         }
     };
-    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
-        Some(p) => p,
-        None => {
-            let dmap = crate::telegram::group_ops::load_dialog_map(
-                lease.client(),
-                &state.shutdown_cancel,
-            )
-            .await
-            .map_err(|e| {
-                state
-                    .tasks
-                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
-                e
-            })?;
-            dmap.get(&group_id)
-                .map(|(_, p)| *p)
-                .ok_or_else(|| AppError::not_found("该账号未加入目标群组或缺少访问哈希"))?
-        }
-    };
+    let peer_ref = resolve_group_peer_with_lease(
+        &state,
+        &acc.id,
+        group_id,
+        resolved_ah,
+        &lease,
+        "该账号未加入目标群组或缺少访问哈希",
+    )
+    .await?;
     let label = match crate::telegram::group_ops::set_group_default_permissions(
         lease.client(),
         peer_ref,
@@ -2990,6 +3170,24 @@ pub struct EditGroupAdminReq {
     pub rank: String,
 }
 
+/// 校验群管理员任免接口中传入的可选目标 `@username`（去除空白与前导 `@`，禁止控制字符/空白与超长字符串，避免日志注入或无效 RPC）。
+pub(crate) fn validate_admin_target_username(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim().trim_start_matches('@').trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.len() > 64
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || !(c.is_ascii_alphanumeric() || c == '_'))
+    {
+        return Err(AppError::bad_request(
+            "目标成员 @用户名 格式无效（仅允许字母、数字和下划线，且不超过 64 字符）",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 /// 在超级群/频道内提拔矩阵账号或成员为管理员，或一键撤销其管理员权限（`channels.editAdmin`）。
 pub async fn edit_group_admin_handler(
     State(state): State<AppState>,
@@ -2997,7 +3195,7 @@ pub async fn edit_group_admin_handler(
     Path((account_id, group_id)): Path<(String, i64)>,
     Json(req): Json<EditGroupAdminReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if group_id >= 0 {
+    if !is_valid_negative_group_id(group_id) {
         return Err(AppError::bad_request("仅超级群组或频道支持管理管理员权限"));
     }
     let role = req.role.trim().to_ascii_lowercase();
@@ -3006,8 +3204,19 @@ pub async fn edit_group_admin_handler(
             "不支持的管理员权限预设，仅支持 poster / moderator / full / demote",
         ));
     }
-    if req.user_id.unwrap_or(0) <= 0 && req.username.trim().trim_start_matches('@').is_empty() {
+    if req.user_id.is_some_and(|uid| uid < 0) {
+        return Err(AppError::bad_request("目标成员用户 ID 必须为正整数"));
+    }
+    let clean_user_id = req.user_id.filter(|&uid| uid > 0);
+    let clean_username = validate_admin_target_username(&req.username)?;
+    if clean_user_id.is_none() && clean_username.is_empty() {
         return Err(AppError::bad_request("请填写目标成员的 @用户名 或提供有效的用户 ID"));
+    }
+    if req.rank.chars().any(char::is_control) {
+        return Err(AppError::bad_request("管理员自定义头衔不能包含换行或控制字符"));
+    }
+    if clean_user_id == Some(777000) {
+        return Err(AppError::bad_request("禁止对 Telegram 777000 官方账号执行群管理员任免"));
     }
     let acc = state
         .storage
@@ -3036,32 +3245,22 @@ pub async fn edit_group_admin_handler(
             return Err(e);
         }
     };
-    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
-        Some(p) => p,
-        None => {
-            let dmap = crate::telegram::group_ops::load_dialog_map(
-                lease.client(),
-                &state.shutdown_cancel,
-            )
-            .await
-            .map_err(|e| {
-                state
-                    .tasks
-                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
-                e
-            })?;
-            dmap.get(&group_id)
-                .map(|(_, p)| *p)
-                .ok_or_else(|| AppError::not_found("该账号未加入目标超级群或缺少访问哈希"))?
-        }
-    };
+    let peer_ref = resolve_group_peer_with_lease(
+        &state,
+        &acc.id,
+        group_id,
+        resolved_ah,
+        &lease,
+        "该账号未加入目标超级群或缺少访问哈希",
+    )
+    .await?;
     let user_ah = crate::telegram::history_ops::parse_access_hash_str(&req.user_access_hash);
     let label = match crate::telegram::group_ops::edit_supergroup_admin(
         lease.client(),
         peer_ref,
-        req.user_id,
+        clean_user_id,
         user_ah,
-        Some(&req.username),
+        Some(&clean_username),
         &role,
         Some(&req.rank),
         &state.shutdown_cancel,
@@ -3086,10 +3285,10 @@ pub async fn edit_group_admin_handler(
             return Err(e);
         }
     };
-    let target_desc = if !req.username.trim().is_empty() {
-        format!("@{}", req.username.trim().trim_start_matches('@'))
+    let target_desc = if !clean_username.is_empty() {
+        format!("@{clean_username}")
     } else {
-        format!("ID {}", req.user_id.unwrap_or(0))
+        format!("ID {}", clean_user_id.unwrap_or(0))
     };
     state.tasks.append_audit_log(
         &acc.phone,
@@ -3121,7 +3320,7 @@ pub async fn update_group_photo_handler(
     Query(q): Query<UpdateGroupPhotoQuery>,
     multipart: Option<axum::extract::Multipart>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if group_id == 0 {
+    if !is_valid_group_id(group_id) {
         return Err(AppError::bad_request("缺少有效的群组 ID"));
     }
     let acc = state
@@ -3138,20 +3337,27 @@ pub async fn update_group_photo_handler(
     if !q.remove {
         let mut mp = multipart.ok_or_else(|| AppError::bad_request("请上传 PNG / JPG / WebP 群头像图片"))?;
         let mut raw_img: Option<Vec<u8>> = None;
+        let mut field_count: usize = 0;
         while let Some(field) = mp
             .next_field()
             .await
             .map_err(|e| AppError::bad_request(format!("上传解析失败: {e}")))?
         {
+            field_count += 1;
+            if field_count > 32 {
+                return Err(AppError::bad_request("上传表单字段数量过多"));
+            }
             if field.name() == Some("access_hash") && field.file_name().is_none() {
-                if let Ok(txt) = field.text().await {
-                    if !txt.trim().is_empty() {
-                        form_ah = Some(txt);
-                    }
+                let txt = field
+                    .text()
+                    .await
+                    .map_err(|e| AppError::bad_request(format!("读取 access_hash 字段失败: {e}")))?;
+                if !txt.trim().is_empty() {
+                    form_ah = Some(txt);
                 }
                 continue;
             }
-            if field.file_name().is_none() {
+            if field.file_name().is_none() || raw_img.is_some() {
                 continue;
             }
             let bytes = field
@@ -3165,7 +3371,6 @@ pub async fn update_group_photo_handler(
                 return Err(AppError::bad_request("群头像图片大小不能超过 20 MB"));
             }
             raw_img = Some(bytes.to_vec());
-            break;
         }
         let raw = raw_img.ok_or_else(|| AppError::bad_request("请上传 PNG / JPG / WebP 群头像图片"))?;
         let jpeg = tokio::task::spawn_blocking(move || {
@@ -3195,25 +3400,15 @@ pub async fn update_group_photo_handler(
             return Err(e);
         }
     };
-    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
-        Some(p) => p,
-        None => {
-            let dmap = crate::telegram::group_ops::load_dialog_map(
-                lease.client(),
-                &state.shutdown_cancel,
-            )
-            .await
-            .map_err(|e| {
-                state
-                    .tasks
-                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
-                e
-            })?;
-            dmap.get(&group_id)
-                .map(|(_, p)| *p)
-                .ok_or_else(|| AppError::not_found("该账号未加入目标群组或缺少访问哈希，请先刷新群组缓存"))?
-        }
-    };
+    let peer_ref = resolve_group_peer_with_lease(
+        &state,
+        &acc.id,
+        group_id,
+        resolved_ah,
+        &lease,
+        "该账号未加入目标群组或缺少访问哈希，请先刷新群组缓存",
+    )
+    .await?;
     let label = match crate::telegram::group_ops::update_group_photo(
         lease.client(),
         peer_ref,
@@ -3269,7 +3464,7 @@ pub async fn list_join_requests_handler(
     Path((account_id, group_id)): Path<(String, i64)>,
     Query(q): Query<ListJoinRequestsQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if group_id == 0 {
+    if !is_valid_group_id(group_id) {
         return Err(AppError::bad_request("缺少有效的群组 ID"));
     }
     let clean_link = match q.link.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -3303,25 +3498,15 @@ pub async fn list_join_requests_handler(
             return Err(e);
         }
     };
-    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
-        Some(p) => p,
-        None => {
-            let dmap = crate::telegram::group_ops::load_dialog_map(
-                lease.client(),
-                &state.shutdown_cancel,
-            )
-            .await
-            .map_err(|e| {
-                state
-                    .tasks
-                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
-                e
-            })?;
-            dmap.get(&group_id)
-                .map(|(_, p)| *p)
-                .ok_or_else(|| AppError::not_found("该账号未加入目标群组或缺少访问哈希"))?
-        }
-    };
+    let peer_ref = resolve_group_peer_with_lease(
+        &state,
+        &acc.id,
+        group_id,
+        resolved_ah,
+        &lease,
+        "该账号未加入目标群组或缺少访问哈希",
+    )
+    .await?;
     let (total, requests) = match crate::telegram::group_ops::list_group_join_requests(
         lease.client(),
         peer_ref,
@@ -3374,7 +3559,7 @@ pub async fn resolve_one_join_request_handler(
     Path((account_id, group_id)): Path<(String, i64)>,
     Json(req): Json<ResolveOneJoinRequestReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if group_id == 0 || req.user_id <= 0 {
+    if !is_valid_group_id(group_id) || req.user_id <= 0 {
         return Err(AppError::bad_request("缺少有效的群组 ID 或申请用户 ID"));
     }
     let acc = state
@@ -3404,25 +3589,15 @@ pub async fn resolve_one_join_request_handler(
             return Err(e);
         }
     };
-    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
-        Some(p) => p,
-        None => {
-            let dmap = crate::telegram::group_ops::load_dialog_map(
-                lease.client(),
-                &state.shutdown_cancel,
-            )
-            .await
-            .map_err(|e| {
-                state
-                    .tasks
-                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
-                e
-            })?;
-            dmap.get(&group_id)
-                .map(|(_, p)| *p)
-                .ok_or_else(|| AppError::not_found("该账号未加入目标群组或缺少访问哈希"))?
-        }
-    };
+    let peer_ref = resolve_group_peer_with_lease(
+        &state,
+        &acc.id,
+        group_id,
+        resolved_ah,
+        &lease,
+        "该账号未加入目标群组或缺少访问哈希",
+    )
+    .await?;
     let user_ah = crate::telegram::history_ops::parse_access_hash_str(&req.user_access_hash);
     if let Err(e) = crate::telegram::group_ops::resolve_one_group_join_request(
         lease.client(),
@@ -3484,7 +3659,7 @@ pub async fn list_group_admin_log_handler(
     Path((account_id, group_id)): Path<(String, i64)>,
     Query(q): Query<ListAdminLogQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if group_id >= 0 {
+    if !is_valid_negative_group_id(group_id) {
         return Err(AppError::bad_request("仅超级群组或频道支持查看 48 小时管理审计日志"));
     }
     let acc = state
@@ -3514,25 +3689,15 @@ pub async fn list_group_admin_log_handler(
             return Err(e);
         }
     };
-    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
-        Some(p) => p,
-        None => {
-            let dmap = crate::telegram::group_ops::load_dialog_map(
-                lease.client(),
-                &state.shutdown_cancel,
-            )
-            .await
-            .map_err(|e| {
-                state
-                    .tasks
-                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
-                e
-            })?;
-            dmap.get(&group_id)
-                .map(|(_, p)| *p)
-                .ok_or_else(|| AppError::not_found("该账号未加入目标超级群或缺少访问哈希"))?
-        }
-    };
+    let peer_ref = resolve_group_peer_with_lease(
+        &state,
+        &acc.id,
+        group_id,
+        resolved_ah,
+        &lease,
+        "该账号未加入目标超级群或缺少访问哈希",
+    )
+    .await?;
     let events = match crate::telegram::group_ops::fetch_group_admin_log(
         lease.client(),
         peer_ref,
@@ -3584,7 +3749,7 @@ pub async fn toggle_group_security_handler(
     Path((account_id, group_id)): Path<(String, i64)>,
     Json(req): Json<ToggleGroupSecurityReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if group_id == 0 {
+    if !is_valid_group_id(group_id) {
         return Err(AppError::bad_request("缺少有效的群组 ID"));
     }
     let setting = req.setting.trim().to_ascii_lowercase();
@@ -3616,25 +3781,15 @@ pub async fn toggle_group_security_handler(
             return Err(e);
         }
     };
-    let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(group_id, resolved_ah) {
-        Some(p) => p,
-        None => {
-            let dmap = crate::telegram::group_ops::load_dialog_map(
-                lease.client(),
-                &state.shutdown_cancel,
-            )
-            .await
-            .map_err(|e| {
-                state
-                    .tasks
-                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
-                e
-            })?;
-            dmap.get(&group_id)
-                .map(|(_, p)| *p)
-                .ok_or_else(|| AppError::not_found("该账号未加入目标群组或缺少访问哈希"))?
-        }
-    };
+    let peer_ref = resolve_group_peer_with_lease(
+        &state,
+        &acc.id,
+        group_id,
+        resolved_ah,
+        &lease,
+        "该账号未加入目标群组或缺少访问哈希",
+    )
+    .await?;
     let label = match crate::telegram::group_ops::toggle_group_security_setting(
         lease.client(),
         peer_ref,
@@ -3662,6 +3817,14 @@ pub async fn toggle_group_security_handler(
             return Err(e);
         }
     };
+    if setting == "forum" {
+        let st_sync = state.storage.clone();
+        let enabled_flag = req.enabled;
+        let _ = tokio::task::spawn_blocking(move || {
+            sync_group_forum_flag_across_account_caches(&st_sync, group_id, enabled_flag)
+        })
+        .await;
+    }
     state.tasks.append_audit_log(
         &acc.phone,
         "修改群保护开关",
@@ -3701,6 +3864,9 @@ pub async fn export_share_folder_handler(
     if req.groups.is_empty() || req.groups.len() > 100 {
         return Err(AppError::bad_request("请勾选 1–100 个群组/频道用于打包共享文件夹"));
     }
+    if !req.groups.iter().any(|g| is_valid_group_id(g.group_id)) {
+        return Err(AppError::bad_request("请至少勾选一个有效的群组或频道 ID"));
+    }
     let acc = state
         .storage
         .get_account(account_id.trim())?
@@ -3731,7 +3897,7 @@ pub async fn export_share_folder_handler(
     let mut peers = Vec::new();
     let mut missing_gids = Vec::new();
     for item in &req.groups {
-        if item.group_id == 0 || !seen_gids.insert(item.group_id) {
+        if !is_valid_group_id(item.group_id) || !seen_gids.insert(item.group_id) {
             continue;
         }
         let ah = crate::telegram::history_ops::parse_access_hash_str(&item.access_hash)
@@ -3742,19 +3908,44 @@ pub async fn export_share_folder_handler(
             missing_gids.push(item.group_id);
         }
     }
+    let mut dialog_fallback_err: Option<AppError> = None;
     if !missing_gids.is_empty() {
-        if let Ok(dmap) =
-            crate::telegram::group_ops::load_dialog_map(lease.client(), &state.shutdown_cancel)
-                .await
+        match crate::telegram::group_ops::load_dialog_map(lease.client(), &state.shutdown_cancel)
+            .await
         {
-            for gid in missing_gids {
-                if let Some((_, pref)) = dmap.get(&gid) {
-                    peers.push(*pref);
+            Ok(dmap) => {
+                for gid in missing_gids {
+                    if let Some((_, pref)) = dmap.get(&gid) {
+                        peers.push(*pref);
+                    }
                 }
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if matches!(
+                    crate::tasks::classify_runtime_issue_from_note(&msg),
+                    Some(
+                        crate::tasks::AccountRuntimeIssue::AuthInvalid
+                            | crate::tasks::AccountRuntimeIssue::Frozen
+                    )
+                ) {
+                    lease.invalidate().await;
+                    state
+                        .tasks
+                        .record_account_runtime_issue_from_note(&acc.id, &msg);
+                    return Err(e);
+                }
+                state
+                    .tasks
+                    .record_account_runtime_issue_from_note(&acc.id, &msg);
+                dialog_fallback_err = Some(e);
             }
         }
     }
     if peers.is_empty() {
+        if let Some(err) = dialog_fallback_err {
+            return Err(err);
+        }
         return Err(AppError::bad_request(
             "所选群组/频道均未找到该账号的有效访问哈希，请先同步已加群缓存",
         ));
@@ -3822,8 +4013,14 @@ pub async fn set_channel_discussion_handler(
     Path((account_id, group_id)): Path<(String, i64)>,
     Json(req): Json<SetChannelDiscussionReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if group_id == 0 {
-        return Err(AppError::bad_request("缺少有效的频道 ID"));
+    if group_id >= 0 || group_id == i64::MIN {
+        return Err(AppError::bad_request("缺少有效的广播频道 ID（需为负数频道 ID）"));
+    }
+    if req
+        .discussion_group_id
+        .is_some_and(|v| v > 0 || v == i64::MIN)
+    {
+        return Err(AppError::bad_request("目标评论讨论群 ID 无效（需为负数超级群 ID 或留空解绑）"));
     }
     let acc = state
         .storage
@@ -3839,7 +4036,7 @@ pub async fn set_channel_discussion_handler(
         .map(|(_, _, _, list)| list)
         .unwrap_or_default();
 
-    let mut ch_ah =
+    let ch_ah =
         crate::telegram::history_ops::parse_access_hash_str(&req.access_hash).or_else(|| {
             cached
                 .iter()
@@ -3850,7 +4047,7 @@ pub async fn set_channel_discussion_handler(
     if disc_gid == Some(group_id) {
         return Err(AppError::bad_request("不能将频道自身绑定为评论讨论群"));
     }
-    let mut disc_ah = disc_gid.and_then(|dgid| {
+    let disc_ah = disc_gid.and_then(|dgid| {
         crate::telegram::history_ops::parse_access_hash_str(&req.discussion_access_hash).or_else(
             || {
                 cached
@@ -3862,44 +4059,38 @@ pub async fn set_channel_discussion_handler(
     });
 
     let settings = state.storage.get_settings()?;
-    let lease = state
-        .history_pool
-        .acquire_task_session(&acc, &settings)
-        .await?;
-
-    let broadcast_ref = match crate::telegram::history_ops::build_peer_ref(group_id, ch_ah) {
-        Ok(p) => p,
-        Err(_) => {
-            let dmap =
-                crate::telegram::group_ops::load_dialog_map(lease.client(), &state.shutdown_cancel)
-                    .await?;
-            let (_, pref) = dmap
-                .get(&group_id)
-                .ok_or_else(|| AppError::bad_request("未找到该频道的访问哈希，请先刷新群组缓存"))?;
-            ch_ah = Some(pref.auth.hash());
-            *pref
+    let lease = match state.history_pool.acquire_task_session(&acc, &settings).await {
+        Ok(l) => l,
+        Err(e) => {
+            state
+                .tasks
+                .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+            return Err(e);
         }
     };
-    let _ = ch_ah;
+
+    let broadcast_ref = resolve_group_peer_with_lease(
+        &state,
+        &acc.id,
+        group_id,
+        ch_ah,
+        &lease,
+        "未找到该频道的访问哈希，请先刷新群组缓存",
+    )
+    .await?;
 
     let discussion_ref = if let Some(dgid) = disc_gid {
-        let pref = match crate::telegram::history_ops::build_peer_ref(dgid, disc_ah) {
-            Ok(p) => p,
-            Err(_) => {
-                let dmap = crate::telegram::group_ops::load_dialog_map(
-                    lease.client(),
-                    &state.shutdown_cancel,
-                )
-                .await?;
-                let (_, found) = dmap.get(&dgid).ok_or_else(|| {
-                    AppError::bad_request("未找到目标讨论群的访问哈希，请确认该账号已加入目标超级群")
-                })?;
-                disc_ah = Some(found.auth.hash());
-                *found
-            }
-        };
-        let _ = disc_ah;
-        Some(pref)
+        Some(
+            resolve_group_peer_with_lease(
+                &state,
+                &acc.id,
+                dgid,
+                disc_ah,
+                &lease,
+                "未找到目标讨论群的访问哈希，请确认该账号已加入目标超级群",
+            )
+            .await?,
+        )
     } else {
         None
     };
@@ -3986,8 +4177,8 @@ pub fn validate_batch_group_security_req(req: &BatchGroupSecurityReq) -> AppResu
         return Err(AppError::bad_request("单次批量群安全加固最多选择 30 个群组"));
     }
     for t in &req.targets {
-        if t.account_id.trim().is_empty() || t.group_id == 0 {
-            return Err(AppError::bad_request("存在缺少操作账号或群组 ID 的目标条目"));
+        if t.account_id.trim().is_empty() || !is_valid_negative_group_id(t.group_id) {
+            return Err(AppError::bad_request("存在缺少操作账号或无效群组 ID 的目标条目（群组/频道 ID 须为负数）"));
         }
     }
     let setting = req.setting.trim().to_ascii_lowercase();
@@ -4019,14 +4210,21 @@ pub async fn batch_group_security_handler(
 ) -> AppResult<Json<serde_json::Value>> {
     let (setting, op_label) = validate_batch_group_security_req(&req)?;
     let settings = state.storage.get_settings()?;
+    // 保序去重 (account_id, group_id)，避免重复目标触发多余 Telegram RPC
+    let mut seen_pair = HashSet::new();
+    let deduped_targets: Vec<BatchGroupSecurityTarget> = req
+        .targets
+        .into_iter()
+        .filter(|t| seen_pair.insert((t.account_id.trim().to_string(), t.group_id)))
+        .collect();
+    let total_targets = deduped_targets.len();
     let mut succeeded = 0usize;
     let mut failed = 0usize;
-    let mut results: Vec<serde_json::Value> = Vec::with_capacity(req.targets.len());
+    let mut results: Vec<serde_json::Value> = Vec::with_capacity(total_targets);
 
     // 先校验全部涉及账号的租户权限（fail-closed）
-    let mut unique_acc_ids: Vec<String> = Vec::new();
     let mut seen_acc = HashSet::new();
-    for t in &req.targets {
+    for t in &deduped_targets {
         let aid = t.account_id.trim().to_string();
         if seen_acc.insert(aid.clone()) {
             let acc = state
@@ -4034,12 +4232,10 @@ pub async fn batch_group_security_handler(
                 .get_account(&aid)?
                 .ok_or_else(|| AppError::not_found("存在无效或已删除的操作账号"))?;
             principal.ensure_account_access(&acc)?;
-            unique_acc_ids.push(aid);
         }
     }
-    let _ = unique_acc_ids;
 
-    for (idx, t) in req.targets.iter().enumerate() {
+    for (idx, t) in deduped_targets.iter().enumerate() {
         if state.shutdown_cancel.is_cancelled() {
             break;
         }
@@ -4097,38 +4293,27 @@ pub async fn batch_group_security_handler(
                 continue;
             }
         };
-        let peer_ref = match crate::telegram::group_ops::peer_ref_from_parts(t.group_id, resolved_ah) {
-            Some(p) => p,
-            None => match crate::telegram::group_ops::load_dialog_map(
-                lease.client(),
-                &state.shutdown_cancel,
-            )
-            .await
-            {
-                Ok(dmap) => match dmap.get(&t.group_id).map(|(_, p)| *p) {
-                    Some(p) => p,
-                    None => {
-                        failed += 1;
-                        results.push(json!({
-                            "group_id": t.group_id,
-                            "title": title_display,
-                            "ok": false,
-                            "message": "该账号未加入目标群组或缺少访问哈希",
-                        }));
-                        continue;
-                    }
-                },
-                Err(e) => {
-                    failed += 1;
-                    results.push(json!({
-                        "group_id": t.group_id,
-                        "title": title_display,
-                        "ok": false,
-                        "message": e.to_string(),
-                    }));
-                    continue;
-                }
-            },
+        let peer_ref = match resolve_group_peer_with_lease(
+            &state,
+            &acc.id,
+            t.group_id,
+            resolved_ah,
+            &lease,
+            "该账号未加入目标群组或缺少访问哈希",
+        )
+        .await
+        {
+            Ok(p) => p,
+            Err(e) => {
+                failed += 1;
+                results.push(json!({
+                    "group_id": t.group_id,
+                    "title": title_display,
+                    "ok": false,
+                    "message": e.to_string(),
+                }));
+                continue;
+            }
         };
 
         let op_res: AppResult<String> = if setting == "slowmode" {
@@ -4158,6 +4343,15 @@ pub async fn batch_group_security_handler(
         match op_res {
             Ok(lbl) => {
                 succeeded += 1;
+                if setting == "forum" {
+                    let st_sync = state.storage.clone();
+                    let gid = t.group_id;
+                    let enabled_flag = req.enabled;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        sync_group_forum_flag_across_account_caches(&st_sync, gid, enabled_flag)
+                    })
+                    .await;
+                }
                 results.push(json!({
                     "group_id": t.group_id,
                     "title": title_display,
@@ -4188,8 +4382,12 @@ pub async fn batch_group_security_handler(
                 }));
             }
         }
-        if idx + 1 < req.targets.len() {
-            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        if idx + 1 < total_targets {
+            tokio::select! {
+                biased;
+                _ = state.shutdown_cancel.cancelled() => break,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(600)) => {}
+            }
         }
     }
 
@@ -4197,14 +4395,14 @@ pub async fn batch_group_security_handler(
         "-",
         "多群批量安全加固",
         if succeeded > 0 { "成功" } else { "失败" },
-        &format!("{op_label} · 总计 {} / 成功 {succeeded} / 失败 {failed}", req.targets.len()),
+        &format!("{op_label} · 总计 {total_targets} / 成功 {succeeded} / 失败 {failed}"),
         &principal.username,
     );
     Ok(Json(json!({
         "ok": succeeded > 0,
         "setting": setting,
         "label": op_label,
-        "total": req.targets.len(),
+        "total": total_targets,
         "succeeded": succeeded,
         "failed": failed,
         "results": results,

@@ -513,6 +513,7 @@ pub fn generate_api_key() -> (String, String, String) {
     let mut raw_bytes = [0u8; 24];
     rand::rng().fill(&mut raw_bytes);
     let body = hex::encode(raw_bytes);
+    crate::telegram::account_ops::zeroize_slice(&mut raw_bytes);
     let raw = format!("tghub_{body}");
     let short_body: String = body.chars().take(8).collect();
     let prefix = format!("tghub_{short_body}");
@@ -872,10 +873,7 @@ pub fn role_allows_route(role: &str, method: &str, raw_path: &str) -> bool {
         || (path == "/templates" && (method == "GET" || method == "POST"))
         || (path == "/templates/batch-delete" && method == "POST")
         || (path.starts_with("/templates/") && method == "DELETE")
-        || (path == "/presets" && method == "GET")
-        || (path == "/schedules" && method == "GET")
         || (path.starts_with("/tasks") && method == "GET")
-        || (path == "/direct/dedup" && method == "GET")
     {
         return true;
     }
@@ -956,16 +954,40 @@ pub async fn login_handler(
     }
 
     let outcome = tokio::task::spawn_blocking(move || {
-        // 1. 优先校验主管理员账号
+        // 1. 优先校验主管理员账号（无落库哈希时同样对错密执行等量 PBKDF2 拉伸，消除基于响应耗时的管理员用户名探测侧信道）
         if constant_time_eq(input_user.as_bytes(), cfg_for_auth.admin_username.as_bytes()) {
-            if verify_credentials_with_storage(
-                &cfg_for_auth,
-                &storage_for_auth,
-                &input_user,
-                &input_pass,
-            ) {
-                if let Ok(Some(existing_hash)) = storage_for_auth.get_admin_password_hash() {
-                    if password_hash_needs_upgrade(&existing_hash) {
+            let stored_hash = match storage_for_auth.get_admin_password_hash() {
+                Ok(h) => h,
+                Err(e) => {
+                    tracing::error!("读取管理员密码哈希失败，按安全 fail-closed 策略拒绝校验: {e}");
+                    let _ = compute_pbkdf2_sha256(
+                        "tg_panel_timing_equalize_salt",
+                        &input_pass,
+                        HASH_V3_PBKDF2_ITERATIONS,
+                    );
+                    return AuthOutcome::Invalid;
+                }
+            };
+            let matched = match stored_hash.as_deref() {
+                Some(h) => verify_password_hash(h, &input_pass),
+                None => {
+                    let eq = constant_time_eq(
+                        input_pass.as_bytes(),
+                        cfg_for_auth.admin_password.as_bytes(),
+                    );
+                    if !eq {
+                        let _ = compute_pbkdf2_sha256(
+                            "tg_panel_timing_equalize_salt",
+                            &input_pass,
+                            HASH_V3_PBKDF2_ITERATIONS,
+                        );
+                    }
+                    eq
+                }
+            };
+            if matched {
+                if let Some(existing_hash) = stored_hash.as_deref() {
+                    if password_hash_needs_upgrade(existing_hash) {
                         let upgraded = hash_password(&input_pass);
                         let _ = storage_for_auth.set_admin_password_hash(&upgraded);
                     }

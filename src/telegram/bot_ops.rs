@@ -58,6 +58,99 @@ impl BotApiError {
     }
 }
 
+/// 区分 Bot 在线同步/巡检失败属于「Token 吊销/无效」还是「临时代理/网络/限流故障」，
+/// 避免代理抖动或 Telegram 502 把健康 Bot 误标为「Token异常」。
+pub fn classify_bot_sync_error_status(err_msg: &str) -> &'static str {
+    let lower = err_msg.to_ascii_lowercase();
+    if err_msg.contains("Token 无效")
+        || err_msg.contains("已被吊销")
+        || err_msg.contains("Bot Token 或接口路径不存在")
+        || err_msg.contains("Token 格式无效")
+        || lower.contains("unauthorized")
+        || lower.contains("401")
+    {
+        "Token异常"
+    } else {
+        "连接异常"
+    }
+}
+
+/// 脱敏 Bot API 文本中可能残留的 `/bot<id>:<token>` 明文密钥片段，防止写入日志、数据库或前端报错。
+pub fn sanitize_bot_error_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(pos) = rest.find("/bot") {
+        let after = &rest[pos + 4..];
+        let id_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if id_len > 0 && after.as_bytes().get(id_len) == Some(&b':') {
+            let secret_part = &after[id_len + 1..];
+            let sec_len = secret_part
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+                .count();
+            if sec_len > 0 {
+                out.push_str(&rest[..pos]);
+                out.push_str("/bot<redacted>");
+                rest = &secret_part[sec_len..];
+                continue;
+            }
+        }
+        out.push_str(&rest[..pos + 4]);
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 剥离 `reqwest::Error` 中的完整请求 URL（避免暴露 `https://api.telegram.org/bot<TOKEN>/...` 或 Webhook 凭据）并二次兜底脱敏。
+fn format_bot_reqwest_error(err: reqwest::Error) -> String {
+    sanitize_bot_error_text(&err.without_url().to_string())
+}
+
+/// 按 Telegram UTF-16 字符单位安全截断纯文本消息（超限时保留尾部省略号，确保总长严格 ≤ `max_units`）。
+pub fn clip_bot_utf16_text(text: &str, max_units: usize) -> String {
+    if max_units == 0 {
+        return String::new();
+    }
+    if text.encode_utf16().count() <= max_units {
+        return text.to_string();
+    }
+    let keep = max_units.saturating_sub(1);
+    let mut out = String::new();
+    let mut units = 0usize;
+    for ch in text.chars() {
+        let w = ch.len_utf16();
+        if units + w > keep {
+            break;
+        }
+        out.push(ch);
+        units += w;
+    }
+    out.push('…');
+    out
+}
+
+/// 解析 Bot 的正向数字 Telegram User ID：优先返回已入库的 `stored_id`，若为 0 则回退解析 Token 前缀 `<bot_user_id>:<secret>`。
+pub fn resolve_bot_user_id(stored_id: i64, token: &str) -> i64 {
+    if stored_id > 0 {
+        return stored_id;
+    }
+    token
+        .trim()
+        .split_once(':')
+        .and_then(|(id_part, secret)| {
+            if !id_part.is_empty()
+                && !secret.is_empty()
+                && id_part.bytes().all(|b| b.is_ascii_digit())
+            {
+                id_part.parse::<i64>().ok().filter(|&id| id > 0)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0)
+}
+
 /// 将原始 Bot Token 脱敏为 `123456:AAH0***xyz9` 供前端/日志安全展示，绝不泄露完整密钥。
 pub fn mask_bot_token(token: &str) -> String {
     let t = token.trim();
@@ -164,6 +257,13 @@ pub fn to_public_view(
             .chars()
             .take(64)
             .collect(),
+        channel_auto_buttons_enabled: bot.channel_auto_buttons_enabled,
+        channel_auto_buttons: bot.channel_auto_buttons.clone(),
+        channel_auto_react_emoji: normalize_bot_react_emoji(&bot.channel_auto_react_emoji),
+        duty_active_start: bot.duty_active_start.clone(),
+        duty_active_end: bot.duty_active_end.clone(),
+        off_hours_reply_text: bot.off_hours_reply_text.clone(),
+        off_hours_cooldown_mins: bot.off_hours_cooldown_mins.min(1440),
         status: if bot.status.is_empty() {
             "待检测".to_string()
         } else {
@@ -185,7 +285,8 @@ pub fn to_public_view(
 pub fn parse_batch_bot_import_lines(raw: &str) -> AppResult<Vec<(String, String, Vec<String>)>> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for (idx, raw_line) in raw.lines().enumerate() {
+    let raw_no_bom = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    for (idx, raw_line) in raw_no_bom.lines().enumerate() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
             continue;
@@ -207,8 +308,11 @@ pub fn parse_batch_bot_import_lines(raw: &str) -> AppResult<Vec<(String, String,
             .unwrap_or("")
             .trim()
             .chars()
+            .filter(|c| !c.is_control())
             .take(120)
-            .collect();
+            .collect::<String>()
+            .trim()
+            .to_string();
         let mut tags = Vec::new();
         if let Some(raw_tags) = parts.get(2) {
             let mut tseen = HashSet::new();
@@ -218,8 +322,11 @@ pub fn parse_batch_bot_import_lines(raw: &str) -> AppResult<Vec<(String, String,
                     .trim_start_matches('#')
                     .trim()
                     .chars()
+                    .filter(|c| !c.is_control())
                     .take(24)
-                    .collect();
+                    .collect::<String>()
+                    .trim()
+                    .to_string();
                 if !clean.is_empty() && tseen.insert(clean.to_ascii_lowercase()) {
                     tags.push(clean);
                     if tags.len() >= 10 {
@@ -277,6 +384,11 @@ pub fn validate_bot_commands(commands: &[BotCommandItem]) -> AppResult<Vec<BotCo
                 "命令 /{cmd} 的说明需为 1–256 个字符"
             )));
         }
+        if desc.chars().any(|c| c.is_control()) {
+            return Err(AppError::bad_request(format!(
+                "命令 /{cmd} 的说明不能包含换行或控制字符"
+            )));
+        }
         if !seen.insert(cmd.clone()) {
             return Err(AppError::bad_request(format!("存在重复的命令 /{cmd}")));
         }
@@ -324,14 +436,22 @@ pub fn validate_bot_inline_articles(
     let mut out = Vec::with_capacity(articles.len());
     let mut seen_ids = HashSet::new();
     for (idx, item) in articles.iter().enumerate() {
-        let title: String = item.title.trim().chars().take(128).collect();
+        let title: String = item
+            .title
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(128)
+            .collect::<String>()
+            .trim()
+            .to_string();
         let message_text = item.message_text.trim().to_string();
-        if title.is_empty() && message_text.is_empty() {
+        if title.is_empty() && item.title.trim().is_empty() && message_text.is_empty() {
             continue;
         }
         if title.is_empty() {
             return Err(AppError::bad_request(format!(
-                "第 {} 张内联卡片缺少标题",
+                "第 {} 张内联卡片缺少有效标题",
                 idx + 1
             )));
         }
@@ -345,13 +465,34 @@ pub fn validate_bot_inline_articles(
                 "内联卡片「{title}」正文超过 Telegram 4096 字符限制"
             )));
         }
-        let description: String = item.description.trim().chars().take(256).collect();
-        let keywords: String = item.keywords.trim().chars().take(256).collect();
+        let description: String = item
+            .description
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(256)
+            .collect::<String>()
+            .trim()
+            .to_string();
+        let keywords: String = item
+            .keywords
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control() || *c == '\n')
+            .take(256)
+            .collect::<String>()
+            .trim()
+            .to_string();
         let thumb_url = item.thumb_url.trim().to_string();
         if !thumb_url.is_empty() {
             if !thumb_url.to_ascii_lowercase().starts_with("https://") {
                 return Err(AppError::bad_request(format!(
                     "内联卡片「{title}」的缩略图地址必须以 https:// 开头"
+                )));
+            }
+            if thumb_url.chars().count() > 2048 {
+                return Err(AppError::bad_request(format!(
+                    "内联卡片「{title}」的缩略图地址不能超过 2048 字符"
                 )));
             }
             validate_webhook_url(&thumb_url)?;
@@ -457,12 +598,24 @@ pub fn build_inline_query_results_for_user(
     let mut api_results = Vec::new();
     let mut previews = Vec::new();
     for (score, _, art) in matched.into_iter().take(50) {
-        let rendered = render_bot_reply_template(
+        let rendered = render_bot_reply_template_with_context_for_mode(
             &art.message_text,
             first_name,
             username,
             user_id,
             bot_name,
+            "",
+            query.trim(),
+            &art.parse_mode,
+        );
+        let rendered_buttons = render_bot_rule_inline_buttons(
+            &art.inline_buttons,
+            first_name,
+            username,
+            user_id,
+            bot_name,
+            "",
+            query.trim(),
         );
         let mut content = json!({
             "message_text": rendered,
@@ -487,7 +640,7 @@ pub fn build_inline_query_results_for_user(
         if !art.thumb_url.is_empty() {
             obj["thumbnail_url"] = json!(art.thumb_url);
         }
-        if let Some(markup) = build_inline_keyboard_markup(&art.inline_buttons) {
+        if let Some(markup) = build_inline_keyboard_markup(&rendered_buttons) {
             obj["reply_markup"] = markup;
         }
         api_results.push(obj);
@@ -498,7 +651,7 @@ pub fn build_inline_query_results_for_user(
             rendered_text: rendered,
             parse_mode: art.parse_mode.clone(),
             thumb_url: art.thumb_url.clone(),
-            inline_buttons: art.inline_buttons.clone(),
+            inline_buttons: rendered_buttons,
             score,
         });
     }
@@ -536,16 +689,46 @@ pub fn validate_inline_buttons(
         }
         let mut clean_row = Vec::new();
         for btn in row {
-            let text: String = btn.text.trim().chars().take(64).collect();
+            let text: String = btn
+                .text
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(64)
+                .collect::<String>()
+                .trim()
+                .to_string();
             let url = btn.url.trim().to_string();
             let cb = btn.callback_data.trim().to_string();
-            if text.is_empty() && url.is_empty() && cb.is_empty() {
+            let web_app_url = btn.web_app_url.trim().to_string();
+            let copy_text = btn.copy_text.trim().to_string();
+            if text.is_empty()
+                && btn.text.trim().is_empty()
+                && url.is_empty()
+                && cb.is_empty()
+                && web_app_url.is_empty()
+                && copy_text.is_empty()
+            {
                 continue;
             }
             if text.is_empty() {
                 return Err(AppError::bad_request("内联按钮标题不能为空"));
             }
+            let action_count = [!url.is_empty(), !cb.is_empty(), !web_app_url.is_empty(), !copy_text.is_empty()]
+                .into_iter()
+                .filter(|&x| x)
+                .count();
+            if action_count > 1 {
+                return Err(AppError::bad_request(format!(
+                    "按钮「{text}」只能选择一种动作（外链 / 回调 / Mini App / 一键复制不可同时填写）"
+                )));
+            }
             if !url.is_empty() {
+                if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                    return Err(AppError::bad_request(format!(
+                        "按钮「{text}」的跳转链接不能包含空格或控制字符"
+                    )));
+                }
                 let lower = url.to_ascii_lowercase();
                 if !lower.starts_with("https://")
                     && !lower.starts_with("http://")
@@ -560,12 +743,62 @@ pub fn validate_inline_buttons(
                         "按钮「{text}」的链接长度不能超过 1024 字符"
                     )));
                 }
+                if !lower.starts_with("tg://") {
+                    validate_webhook_url(&url).map_err(|e| {
+                        AppError::bad_request(format!("按钮「{text}」的跳转链接无效: {e}"))
+                    })?;
+                }
                 clean_row.push(BotInlineButton {
                     text,
                     url,
-                    callback_data: String::new(),
+                    ..Default::default()
+                });
+            } else if !web_app_url.is_empty() {
+                if web_app_url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                    return Err(AppError::bad_request(format!(
+                        "按钮「{text}」的 Mini App 地址不能包含空格或控制字符"
+                    )));
+                }
+                if !web_app_url.to_ascii_lowercase().starts_with("https://") {
+                    return Err(AppError::bad_request(format!(
+                        "按钮「{text}」的 Mini App 地址必须以 https:// 开头"
+                    )));
+                }
+                if web_app_url.len() > 1024 {
+                    return Err(AppError::bad_request(format!(
+                        "按钮「{text}」的 Mini App 地址长度不能超过 1024 字符"
+                    )));
+                }
+                validate_webhook_url(&web_app_url).map_err(|e| {
+                    AppError::bad_request(format!("按钮「{text}」的 Mini App 地址无效: {e}"))
+                })?;
+                clean_row.push(BotInlineButton {
+                    text,
+                    web_app_url,
+                    ..Default::default()
+                });
+            } else if !copy_text.is_empty() {
+                if copy_text.chars().count() > 256 {
+                    return Err(AppError::bad_request(format!(
+                        "按钮「{text}」的一键复制文本不能超过 256 字符"
+                    )));
+                }
+                if copy_text.chars().any(|c| c.is_control() && c != '\n') {
+                    return Err(AppError::bad_request(format!(
+                        "按钮「{text}」的一键复制文本不能包含非法控制字符"
+                    )));
+                }
+                clean_row.push(BotInlineButton {
+                    text,
+                    copy_text,
+                    ..Default::default()
                 });
             } else if !cb.is_empty() {
+                if cb.chars().any(|c| c.is_control()) {
+                    return Err(AppError::bad_request(format!(
+                        "按钮「{text}」的回调数据 (callback_data) 不能包含换行或控制字符"
+                    )));
+                }
                 if cb.len() > 64 {
                     return Err(AppError::bad_request(format!(
                         "按钮「{text}」的回调数据 (callback_data) 不能超过 64 字节"
@@ -573,12 +806,12 @@ pub fn validate_inline_buttons(
                 }
                 clean_row.push(BotInlineButton {
                     text,
-                    url: String::new(),
                     callback_data: cb,
+                    ..Default::default()
                 });
             } else {
                 return Err(AppError::bad_request(format!(
-                    "按钮「{text}」请填写跳转链接 (URL) 或回调标识 (callback_data)"
+                    "按钮「{text}」请填写跳转链接 (URL)、回调标识、Mini App 地址或一键复制文本"
                 )));
             }
         }
@@ -607,22 +840,31 @@ pub fn normalize_admin_forward_config(
     let raw_cid = raw_chat_id.trim();
     let clean_cid = if raw_cid.is_empty() {
         String::new()
-    } else if let Ok(n) = raw_cid.parse::<i64>() {
-        if n == 0 {
-            return Err(AppError::bad_request("管理员/客服通知群 Chat ID 不能为 0"));
-        }
-        n.to_string()
     } else {
-        let uname = raw_cid.trim_start_matches('@');
-        if uname.len() < 3
-            || uname.len() > 64
-            || !uname.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        {
-            return Err(AppError::bad_request(
-                "管理员/客服通知群 Chat ID 需为数字（如 -100...）或有效 @公开群名",
-            ));
+        let (base_raw, thread_opt) = parse_bot_chat_target_and_thread(raw_cid);
+        let clean_base = if let Ok(n) = base_raw.parse::<i64>() {
+            if n == 0 || n == i64::MIN {
+                return Err(AppError::bad_request(
+                    "管理员/客服通知群 Chat ID 不能为 0 或非法边界值",
+                ));
+            }
+            n.to_string()
+        } else {
+            let uname = base_raw.trim_start_matches('@');
+            if uname.len() < 3
+                || uname.len() > 64
+                || !uname.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return Err(AppError::bad_request(
+                    "管理员/客服通知群 Chat ID 需为数字（如 -100... 或 -100...#话题ID）或有效 @公开群名",
+                ));
+            }
+            format!("@{uname}")
+        };
+        match thread_opt {
+            Some(tid) => format!("{clean_base}#{tid}"),
+            None => clean_base,
         }
-        format!("@{uname}")
     };
     if mode != "off" && clean_cid.is_empty() {
         return Err(AppError::bad_request(
@@ -644,7 +886,8 @@ pub fn should_forward_bot_pm_to_admin(
     if cid.is_empty() || incoming_chat_type != "private" || incoming_chat_id <= 0 {
         return false;
     }
-    if cid == incoming_chat_id.to_string() {
+    let (base_target, _) = parse_bot_chat_target_and_thread(cid);
+    if base_target == incoming_chat_id.to_string() {
         return false;
     }
     match mode.trim().to_ascii_lowercase().as_str() {
@@ -659,6 +902,27 @@ fn escape_bot_html(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+fn escape_bot_markdown_legacy(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '*' | '_' | '`' | '[') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// 按目标消息 `parse_mode` 对动态用户变量值做最小必要转义（HTML 转义 `&<>"`，旧版 Markdown 转义 `*_`[`），
+/// 既保留运营人员模板中的合法富文本标签，又防止昵称含 `<3` / `A & B` 导致 Telegram Bot API 返回 HTTP 400 解析失败。
+fn escape_bot_var_for_mode(raw: &str, parse_mode: &str) -> String {
+    match parse_mode.trim().to_ascii_lowercase().as_str() {
+        "html" => escape_bot_html(raw),
+        "markdown" | "md" => escape_bot_markdown_legacy(raw),
+        _ => raw.to_string(),
+    }
 }
 
 /// 构造推送给管理员/客服通知群的客户咨询转接卡片（严格 HTML 实体转义防注入，并附带一键直达私聊客户按钮）。
@@ -708,51 +972,298 @@ pub fn format_bot_admin_handoff_card(
     let buttons = vec![vec![BotInlineButton {
         text: "💬 一键私聊该客户".to_string(),
         url: contact_url,
-        callback_data: String::new(),
+        ..Default::default()
     }]];
     (text, buttons)
 }
 
-/// 判断入站消息所在会话是否为当前 Bot 配置的管理员/客服通知群（支持数字 Chat ID 或 `@username` 大小写无关匹配）。
+/// 判断入站消息所在会话是否为当前 Bot 配置的管理员/客服通知群（支持数字 Chat ID、`@username` 与论坛超级群 `chat_id#thread_id`）。
+#[cfg(test)]
 pub fn matches_admin_forward_chat(configured: &str, chat_id: i64, chat_username: &str) -> bool {
     let cfg = configured.trim();
     if cfg.is_empty() || chat_id == 0 {
         return false;
     }
-    if let Ok(cfg_id) = cfg.parse::<i64>() {
+    let (base_target, _) = parse_bot_chat_target_and_thread(cfg);
+    if let Ok(cfg_id) = base_target.parse::<i64>() {
         return cfg_id == chat_id;
     }
-    let cfg_un = cfg.trim_start_matches('@');
+    let cfg_un = base_target.trim_start_matches('@');
     let cur_un = chat_username.trim().trim_start_matches('@');
     !cfg_un.is_empty() && !cur_un.is_empty() && cfg_un.eq_ignore_ascii_case(cur_un)
 }
 
+/// 严格校验通知群与论坛子话题（当配置为 `-100xxx#thread_id` 时，要求入站消息必须处于同一子话题，防跨话题误触发代回）。
+pub fn matches_admin_forward_chat_strict_thread(
+    configured: &str,
+    chat_id: i64,
+    chat_username: &str,
+    incoming_thread_id: Option<i64>,
+) -> bool {
+    let cfg = configured.trim();
+    if cfg.is_empty() || chat_id == 0 {
+        return false;
+    }
+    let (base_target, expected_thread) = parse_bot_chat_target_and_thread(cfg);
+    let chat_matches = if let Ok(cfg_id) = base_target.parse::<i64>() {
+        cfg_id == chat_id
+    } else {
+        let cfg_un = base_target.trim_start_matches('@');
+        let cur_un = chat_username.trim().trim_start_matches('@');
+        !cfg_un.is_empty() && !cur_un.is_empty() && cfg_un.eq_ignore_ascii_case(cur_un)
+    };
+    if !chat_matches {
+        return false;
+    }
+    match expected_thread {
+        Some(exp_tid) => incoming_thread_id == Some(exp_tid),
+        None => true,
+    }
+}
+
 /// 从客服在通知群引用回复的 Bot 转接卡片（`reply_to_message`）中安全提取原客户的数字 Chat ID。
 /// 严格要求被引用消息由 Bot 发出（`from.is_bot == true`）且包含 `Chat ID：<正整数>`，防止群内普通闲聊误触发外发。
+#[cfg(test)]
 pub fn extract_admin_handoff_target_chat_id(reply_msg: &Value) -> Option<i64> {
-    let is_from_bot = reply_msg
-        .get("from")
-        .and_then(|u| u.get("is_bot"))
+    extract_admin_handoff_target_chat_id_for_bot(reply_msg, 0)
+}
+
+/// 带当前 Bot 自身 `bot_user_id` 校验的转接卡片目标提取：
+/// 当 `expected_bot_user_id > 0` 时，额外要求 `reply_to_message.from.id == expected_bot_user_id`，
+/// 防止同一通知群中回复其他 Bot 消息时被本 Bot 误解析并向陌生用户代发消息。
+pub fn extract_admin_handoff_target_chat_id_for_bot(
+    reply_msg: &Value,
+    expected_bot_user_id: i64,
+) -> Option<i64> {
+    let from = reply_msg.get("from")?;
+    let is_from_bot = from
+        .get("is_bot")
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if !is_from_bot {
         return None;
+    }
+    if expected_bot_user_id > 0 {
+        let from_id = from.get("id").and_then(Value::as_i64).unwrap_or(0);
+        if from_id != expected_bot_user_id {
+            return None;
+        }
     }
     let body = reply_msg
         .get("text")
         .and_then(Value::as_str)
         .or_else(|| reply_msg.get("caption").and_then(Value::as_str))
         .unwrap_or("");
-    let pos = body
+    if let Some(pos) = body
         .find("Chat ID：")
         .map(|i| i + "Chat ID：".len())
-        .or_else(|| body.find("Chat ID:").map(|i| i + "Chat ID:".len()))?;
-    let rest = body[pos..].trim_start();
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() || digits.len() > 18 {
-        return None;
+        .or_else(|| body.find("Chat ID:").map(|i| i + "Chat ID:".len()))
+    {
+        let rest = body[pos..].trim_start();
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() && digits.len() <= 18 {
+            if let Ok(id) = digits.parse::<i64>() {
+                if id > 0 {
+                    return Some(id);
+                }
+            }
+        }
     }
-    digits.parse::<i64>().ok().filter(|&id| id > 0)
+    // 也支持客服直接引用回复 Bot 转发过来的客户图片/PDF/语音原件（forward_origin / forward_from）
+    if let Some(origin) = reply_msg.get("forward_origin") {
+        if origin.get("type").and_then(Value::as_str) == Some("user") {
+            let su = origin.get("sender_user");
+            let su_is_bot = su
+                .and_then(|u| u.get("is_bot"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !su_is_bot {
+                if let Some(uid) = su
+                    .and_then(|u| u.get("id"))
+                    .and_then(Value::as_i64)
+                    .filter(|&id| id > 0)
+                {
+                    return Some(uid);
+                }
+            }
+        }
+    }
+    if let Some(ff) = reply_msg.get("forward_from") {
+        let ff_is_bot = ff.get("is_bot").and_then(Value::as_bool).unwrap_or(false);
+        if !ff_is_bot {
+            if let Some(uid) = ff.get("id").and_then(Value::as_i64).filter(|&id| id > 0) {
+                return Some(uid);
+            }
+        }
+    }
+    None
+}
+
+/// 识别用户发给 Bot 的非纯文本媒体/附件消息类型，返回 `(media_kind, 可读摘要标签)`；
+/// 纯群服务事件（进退群、置顶提示等）返回 `None`，避免污染实时动态流或误触发自动回复。
+pub fn extract_bot_inbound_media_summary(msg: &Value) -> Option<(&'static str, String)> {
+    if msg.get("photo").is_some() {
+        return Some(("photo", "[图片]".to_string()));
+    }
+    if let Some(doc) = msg.get("document") {
+        let fname = doc
+            .get("file_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(60).collect::<String>());
+        return Some((
+            "document",
+            match fname {
+                Some(n) => format!("[文件: {n}]"),
+                None => "[文件]".to_string(),
+            },
+        ));
+    }
+    if msg.get("video").is_some() {
+        return Some(("video", "[视频]".to_string()));
+    }
+    if let Some(v) = msg.get("voice") {
+        let dur = v.get("duration").and_then(Value::as_i64).unwrap_or(0);
+        return Some((
+            "voice",
+            if dur > 0 {
+                format!("[语音 {dur}s]")
+            } else {
+                "[语音]".to_string()
+            },
+        ));
+    }
+    if let Some(a) = msg.get("audio") {
+        let title = a
+            .get("title")
+            .and_then(Value::as_str)
+            .or_else(|| a.get("file_name").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(60).collect::<String>());
+        return Some((
+            "audio",
+            match title {
+                Some(t) => format!("[音频: {t}]"),
+                None => "[音频]".to_string(),
+            },
+        ));
+    }
+    if msg.get("video_note").is_some() {
+        return Some(("video_note", "[圆形视频]".to_string()));
+    }
+    if msg.get("animation").is_some() {
+        return Some(("animation", "[动图 GIF]".to_string()));
+    }
+    if let Some(st) = msg.get("sticker") {
+        let em = st
+            .get("emoji")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        return Some((
+            "sticker",
+            match em {
+                Some(e) => format!("[贴纸 {e}]"),
+                None => "[贴纸]".to_string(),
+            },
+        ));
+    }
+    if let Some(ct) = msg.get("contact") {
+        let fname = ct
+            .get("first_name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let phone = ct
+            .get("phone_number")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let detail = format!("{fname} {phone}").trim().to_string();
+        return Some((
+            "contact",
+            if detail.is_empty() {
+                "[名片]".to_string()
+            } else {
+                format!("[名片: {}]", detail.chars().take(64).collect::<String>())
+            },
+        ));
+    }
+    if let Some(loc) = msg.get("location") {
+        let lat = loc.get("latitude").and_then(Value::as_f64);
+        let lon = loc.get("longitude").and_then(Value::as_f64);
+        return Some((
+            "location",
+            match (lat, lon) {
+                (Some(la), Some(lo)) => format!("[位置: {la:.4}, {lo:.4}]"),
+                _ => "[位置]".to_string(),
+            },
+        ));
+    }
+    if let Some(poll) = msg.get("poll") {
+        let q = poll
+            .get("question")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(60).collect::<String>());
+        return Some((
+            "poll",
+            match q {
+                Some(qs) => format!("[投票: {qs}]"),
+                None => "[投票]".to_string(),
+            },
+        ));
+    }
+    None
+}
+
+/// 将客户私聊发来的图片/文件/语音等媒体消息转发至人工客服群（优先 `forwardMessage` 保留原发送人，遇隐私拦截自动回退 `copyMessage`）。
+async fn forward_bot_media_to_admin(
+    settings: &AppSettings,
+    token: &str,
+    admin_target: &str,
+    from_chat_id: i64,
+    message_id: i64,
+) {
+    if message_id <= 0 {
+        return;
+    }
+    let (clean_target, thread_id) = parse_bot_chat_target_and_thread(admin_target);
+    if clean_target.is_empty() {
+        return;
+    }
+    let target_val: Value = if let Ok(num) = clean_target.parse::<i64>() {
+        json!(num)
+    } else if clean_target.starts_with('@') {
+        json!(clean_target)
+    } else {
+        json!(format!("@{clean_target}"))
+    };
+    let mut fwd_body = json!({
+        "chat_id": target_val.clone(),
+        "from_chat_id": from_chat_id,
+        "message_id": message_id,
+    });
+    if let Some(tid) = thread_id {
+        fwd_body["message_thread_id"] = json!(tid);
+    }
+    if call_bot_api(settings, token, "forwardMessage", fwd_body, 15)
+        .await
+        .is_err()
+    {
+        let mut copy_body = json!({
+            "chat_id": target_val,
+            "from_chat_id": from_chat_id,
+            "message_id": message_id,
+        });
+        if let Some(tid) = thread_id {
+            copy_body["message_thread_id"] = json!(tid);
+        }
+        let _ = call_bot_api(settings, token, "copyMessage", copy_body, 15).await;
+    }
 }
 
 /// 规范化 Telegram Bot API `setMessageReaction` 支持的标准 Emoji（非空非法输入自动归空防报错）。
@@ -804,6 +1315,160 @@ pub async fn set_bot_message_reaction(
     Ok(())
 }
 
+/// 调用官方 `editMessageReplyMarkup` 为频道新帖或指定消息挂载内联 CTA 按钮（best-effort）。
+pub async fn edit_bot_message_reply_markup(
+    settings: &AppSettings,
+    token: &str,
+    chat_id: i64,
+    message_id: i64,
+    inline_buttons: &[Vec<BotInlineButton>],
+) -> Result<(), BotApiError> {
+    if chat_id == 0 || message_id <= 0 {
+        return Ok(());
+    }
+    let Some(markup) = build_inline_keyboard_markup(inline_buttons) else {
+        return Ok(());
+    };
+    let _ = call_bot_api(
+        settings,
+        token,
+        "editMessageReplyMarkup",
+        json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "reply_markup": markup,
+        }),
+        10,
+    )
+    .await?;
+    Ok(())
+}
+
+/// 判断是否应当对收到的频道新帖（`channel_post`）自动挂载内联 CTA 按钮：
+/// 仅当开启开关、已配置按钮且原帖未携带 `reply_markup` 时生效，避免覆盖定时/手动广播自带的专属按钮。
+pub fn should_apply_channel_post_auto_buttons(bot: &ManagedBotRecord, post: &Value) -> bool {
+    bot.channel_auto_buttons_enabled
+        && !bot.channel_auto_buttons.is_empty()
+        && post.get("reply_markup").is_none()
+}
+
+/// 解析 `my_chat_member` 更新，构造待自动入库/更新的订阅者记录、是否被拉黑/移出以及中文事件摘要。
+pub fn parse_my_chat_member_subscriber(
+    bot_id: &str,
+    mcm: &Value,
+    now: &str,
+) -> Option<(BotSubscriberRecord, bool, String)> {
+    let chat = mcm.get("chat")?;
+    let chat_id = chat.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+    if chat_id == 0 {
+        return None;
+    }
+    let chat_type = chat
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("private")
+        .to_string();
+    let username = chat
+        .get("username")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let title = {
+        let raw_title = chat.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if !raw_title.is_empty() {
+            raw_title.to_string()
+        } else {
+            let fn_ = chat
+                .get("first_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let ln_ = chat
+                .get("last_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let full = format!("{fn_} {ln_}").trim().to_string();
+            if !full.is_empty() {
+                full
+            } else if !username.is_empty() {
+                format!("@{username}")
+            } else {
+                chat_id.to_string()
+            }
+        }
+    };
+    let new_status = mcm
+        .get("new_chat_member")
+        .and_then(|m| m.get("status"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("");
+    let is_blocked = matches!(new_status, "kicked" | "left");
+    let scope_cn = match chat_type.as_str() {
+        "channel" => "频道",
+        "group" | "supergroup" => "群组",
+        _ => "私聊用户",
+    };
+    let note = if is_blocked {
+        if chat_type == "private" {
+            "用户已拉黑或停用 Bot".to_string()
+        } else {
+            format!("Bot 已被移出或退出{scope_cn} ({new_status})")
+        }
+    } else if new_status == "administrator" {
+        format!("Bot 已成为{scope_cn}管理员并自动入库")
+    } else if chat_type == "private" {
+        "用户恢复启用 Bot".to_string()
+    } else {
+        format!("Bot 已加入{scope_cn}并自动入库 ({new_status})")
+    };
+    let sub = BotSubscriberRecord {
+        bot_id: bot_id.to_string(),
+        chat_id,
+        chat_type,
+        title,
+        username,
+        last_text: note.clone(),
+        start_param: String::new(),
+        tags: Vec::new(),
+        note: String::new(),
+        blocked: is_blocked,
+        first_seen_at: now.to_string(),
+        last_seen_at: now.to_string(),
+    };
+    Some((sub, is_blocked, note))
+}
+
+/// 校验并规范化 Bot 人工/AI 值班工作时段（`HH:MM`–`HH:MM`，两者同为空表示 7×24 全天值班）。
+pub fn normalize_bot_duty_window(start_raw: &str, end_raw: &str) -> AppResult<(String, String)> {
+    let s = start_raw.trim();
+    let e = end_raw.trim();
+    if s.is_empty() && e.is_empty() {
+        return Ok((String::new(), String::new()));
+    }
+    if s.is_empty() || e.is_empty() {
+        return Err(AppError::bad_request(
+            "工作时段开始时间与结束时间（HH:MM）需同时填写或同时留空",
+        ));
+    }
+    let st = chrono::NaiveTime::parse_from_str(s, "%H:%M")
+        .map_err(|_| AppError::bad_request("工作时段开始时间格式无效，请使用 HH:MM（如 09:00）"))?;
+    let et = chrono::NaiveTime::parse_from_str(e, "%H:%M")
+        .map_err(|_| AppError::bad_request("工作时段结束时间格式无效，请使用 HH:MM（如 22:00）"))?;
+    Ok((
+        st.format("%H:%M").to_string(),
+        et.format("%H:%M").to_string(),
+    ))
+}
+
+/// 判断给定本地时刻是否处于 Bot 非工作时段（工作时段为空时返回 `false`，表示 7×24 在线值班）。
+pub fn is_bot_off_hours(start: &str, end: &str, now_time: chrono::NaiveTime) -> bool {
+    let s = start.trim();
+    let e = end.trim();
+    if s.is_empty() || e.is_empty() {
+        return false;
+    }
+    !crate::scheduler::is_within_active_window(Some(s), Some(e), now_time)
+}
+
 /// 归一化 Bot 自动回复规则生效会话范围：`all` | `private` | `group`。
 pub fn normalize_bot_rule_chat_scope(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -829,7 +1494,30 @@ pub fn bot_rule_matches_chat_type(rule: &BotAutoReplyRule, chat_type: &str) -> b
     }
 }
 
-/// 校验 Bot 自动回复规则列表（编译正则防无效规则入库，并规范化匹配类型与按钮矩阵）。
+/// 带 256 KiB NFA/DFA 内存上限与有界缓存（最多 512 条）的 Bot 自动回复正则编译器，
+/// 既防止高复杂度正则触发编译期 OOM DoS，又避免每条入站消息重复编译同一正则。
+pub fn compile_bot_regex_cached(pattern: &str) -> Result<Regex, regex::Error> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Regex>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(re) = guard.get(pattern) {
+            return Ok(re.clone());
+        }
+    }
+    let compiled = regex::RegexBuilder::new(pattern)
+        .size_limit(256 * 1024)
+        .dfa_size_limit(256 * 1024)
+        .build()?;
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 512 {
+            guard.clear();
+        }
+        guard.insert(pattern.to_string(), compiled.clone());
+    }
+    Ok(compiled)
+}
+
+/// 校验 Bot 自动回复规则列表（编译正则防无效/超限规则入库，并规范化匹配类型与按钮矩阵）。
 pub fn validate_bot_auto_replies(rules: &[BotAutoReplyRule]) -> AppResult<Vec<BotAutoReplyRule>> {
     if rules.len() > 200 {
         return Err(AppError::bad_request("单个 Bot 最多配置 200 条自动回复规则"));
@@ -853,9 +1541,18 @@ pub fn validate_bot_auto_replies(rules: &[BotAutoReplyRule]) -> AppResult<Vec<Bo
                 idx + 1
             )));
         }
+        if mt != "fallback" && pattern.chars().count() > 256 {
+            return Err(AppError::bad_request(format!(
+                "第 {} 条规则的触发关键词/正则不能超过 256 个字符",
+                idx + 1
+            )));
+        }
         if mt == "regex" {
-            Regex::new(&pattern).map_err(|e| {
-                AppError::bad_request(format!("第 {} 条规则正则表达式无效: {e}", idx + 1))
+            compile_bot_regex_cached(&pattern).map_err(|e| {
+                AppError::bad_request(format!(
+                    "第 {} 条规则正则表达式无效或超出安全复杂度上限: {e}",
+                    idx + 1
+                ))
             })?;
         }
         let reply_text = r.reply_text.trim().to_string();
@@ -891,19 +1588,34 @@ pub fn validate_bot_auto_replies(rules: &[BotAutoReplyRule]) -> AppResult<Vec<Bo
         } else {
             r.id.trim().chars().take(64).collect()
         };
-        let auto_tag: String = r
-            .auto_tag
-            .trim()
+        let raw_auto_tag = r.auto_tag.trim();
+        let auto_tag: String = raw_auto_tag
             .trim_start_matches('#')
             .trim()
             .chars()
+            .filter(|c| !c.is_control())
             .take(24)
-            .collect();
+            .collect::<String>()
+            .trim()
+            .to_string();
+        if !raw_auto_tag.is_empty() && auto_tag.is_empty() {
+            return Err(AppError::bad_request(format!(
+                "第 {} 条自动回复规则的自动标签无效（请勿仅包含 # 或控制字符）",
+                idx + 1
+            )));
+        }
         let react_emoji = normalize_bot_react_emoji(&r.react_emoji);
         let reply_keyboard = sanitize_bot_reply_keyboard(&r.reply_keyboard);
         let chat_scope = normalize_bot_rule_chat_scope(&r.chat_scope);
         let cooldown_secs = r.cooldown_secs.min(86_400);
         let auto_delete_after_mins = r.auto_delete_after_mins.min(60);
+        let edit_in_place = mt == "callback" && r.edit_in_place;
+        let callback_toast = if mt == "callback" {
+            clip_bot_callback_toast(&r.callback_toast)
+        } else {
+            String::new()
+        };
+        let message_effect_id = normalize_bot_message_effect_id(&r.message_effect_id);
         out.push(BotAutoReplyRule {
             id,
             match_type: mt,
@@ -919,11 +1631,89 @@ pub fn validate_bot_auto_replies(rules: &[BotAutoReplyRule]) -> AppResult<Vec<Bo
             cooldown_secs,
             reply_to_trigger: r.reply_to_trigger,
             auto_delete_after_mins,
+            edit_in_place,
+            callback_toast,
+            message_effect_id,
             enabled: r.enabled,
             hit_count: r.hit_count,
         });
     }
     Ok(out)
+}
+
+/// 标准化 Telegram Bot API 7.4+ 私聊全屏消息动效 ID（支持语义别名与官方 16–22 位纯数字 ID）。
+pub fn normalize_bot_message_effect_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "fire" | "flame" | "5104841245755180586" => "5104841245755180586".to_string(),
+        "confetti" | "party" | "tada" | "5046509860389126442" => "5046509860389126442".to_string(),
+        "hearts" | "heart" | "love" | "5159385139981059251" => "5159385139981059251".to_string(),
+        "thumbs_up" | "like" | "5107584321108051014" => "5107584321108051014".to_string(),
+        "poop" | "5046589136895476101" => "5046589136895476101".to_string(),
+        "thumbs_down" | "dislike" | "5104858069142078462" => "5104858069142078462".to_string(),
+        _ => {
+            if (16..=22).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                trimmed.to_string()
+            } else {
+                String::new()
+            }
+        }
+    }
+}
+
+/// 仅当目标会话为私聊（正数 `chat_id > 0`）且动效 ID 合法时返回 `Some(effect_id)`；
+/// 群组/超级群/频道目标自动返回 `None`，避免 Telegram Bot API 报 HTTP 400。
+pub fn resolve_private_message_effect_id(
+    chat_target: &str,
+    raw_effect: Option<&str>,
+) -> Option<String> {
+    let raw = raw_effect?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let (clean_target, _) = parse_bot_chat_target_and_thread(chat_target);
+    let is_private_numeric = clean_target.parse::<i64>().is_ok_and(|cid| cid > 0);
+    if !is_private_numeric {
+        return None;
+    }
+    let norm = normalize_bot_message_effect_id(raw);
+    if norm.is_empty() {
+        None
+    } else {
+        Some(norm)
+    }
+}
+
+/// 截断内联按钮点击后的 `answerCallbackQuery.text` Toast 文案至 Telegram 200 UTF-16 字符硬上限。
+pub fn clip_bot_callback_toast(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut utf16_len = 0usize;
+    for ch in trimmed.chars() {
+        let w = ch.len_utf16();
+        if utf16_len + w > 200 {
+            break;
+        }
+        out.push(ch);
+        utf16_len += w;
+    }
+    out
+}
+
+/// 判断命中的规则是否应尝试原位编辑原菜单消息（仅 `callback` 规则、已勾选 `edit_in_place`、无新配图且存在合法 `cb_msg_id`）。
+pub fn should_edit_callback_rule_in_place(
+    rule: &BotAutoReplyRule,
+    is_callback: bool,
+    cb_msg_id: i64,
+    has_photo: bool,
+) -> bool {
+    is_callback && rule.edit_in_place && cb_msg_id > 0 && !has_photo
 }
 
 /// 将内联按钮矩阵构造为 Telegram Bot API `reply_markup` JSON。
@@ -938,6 +1728,10 @@ pub fn build_inline_keyboard_markup(rows: &[Vec<BotInlineButton>]) -> Option<Val
             }
             if !b.url.trim().is_empty() {
                 line.push(json!({ "text": text, "url": b.url.trim() }));
+            } else if !b.web_app_url.trim().is_empty() {
+                line.push(json!({ "text": text, "web_app": { "url": b.web_app_url.trim() } }));
+            } else if !b.copy_text.trim().is_empty() {
+                line.push(json!({ "text": text, "copy_text": { "text": b.copy_text.trim() } }));
             } else if !b.callback_data.trim().is_empty() {
                 line.push(json!({ "text": text, "callback_data": b.callback_data.trim() }));
             }
@@ -1110,7 +1904,59 @@ pub fn resolve_multi_bot_target_reply_markup(
     }
 }
 
-/// 渲染 Bot 回复模板变量（`{first_name}` / `{username}` / `{chat_id}` / `{bot_name}`）。
+/// 单遍线性扫描替换 Bot 模板占位符（同时支持 `{key}` 与 `{{key}}`）。
+///
+/// 替换出的动态值不会被二次扫描，从根源杜绝用户可控字段（如 `first_name` / `username` /
+/// `chat_title` / `start_param` / `args`）中包含 `{chat_id}`、`{bot_name}`、`{date}`、`{reason}`
+/// 等变量时触发链式二次模板注入。
+pub(crate) fn render_bot_tokens_single_pass<'a>(
+    input: &str,
+    lookup: impl Fn(&str) -> Option<&'a str>,
+) -> String {
+    if !input.contains('{') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len() + 32);
+    let mut rest = input;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open..];
+        if let Some(after_dbl) = after.strip_prefix("{{") {
+            if let Some(close) = after_dbl.find("}}") {
+                let key = &after_dbl[..close];
+                if !key.is_empty() && !key.contains('{') && !key.contains('\n') {
+                    if let Some(val) = lookup(key) {
+                        out.push_str(val);
+                        rest = &after_dbl[close + 2..];
+                        continue;
+                    }
+                }
+            }
+            out.push('{');
+            rest = &after[1..];
+            continue;
+        }
+        let after_single = &after[1..];
+        if let Some(close) = after_single.find('}') {
+            let key = &after_single[..close];
+            if !key.is_empty() && !key.contains('{') && !key.contains('\n') {
+                if let Some(val) = lookup(key) {
+                    out.push_str(val);
+                    rest = &after_single[close + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push('{');
+        rest = after_single;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 渲染 Bot 回复模板：先展开 Spintax 变体（`{你好|哈喽|Hi}` / `{{rand4}}`），再单遍替换用户变量
+/// （`{first_name}` / `{name}` / `{username}` / `{chat_id}` / `{bot_name}` / `{date}` / `{time}`），
+/// 避免用户昵称含 `|` 被误解析或含 `{chat_id}` 时发生二次模板注入。
 pub fn render_bot_reply_template(
     tpl: &str,
     first_name: &str,
@@ -1118,18 +1964,140 @@ pub fn render_bot_reply_template(
     chat_id: i64,
     bot_name: &str,
 ) -> String {
-    let uname = if username.trim().is_empty() {
+    render_bot_reply_template_for_mode(tpl, first_name, username, chat_id, bot_name, "plain")
+}
+
+/// 按 `parse_mode`（`html` / `markdown` / `plain`）安全渲染 Bot 回复模板，防止用户昵称含 `<`/`&` 破坏 HTML 实体解析。
+pub fn render_bot_reply_template_for_mode(
+    tpl: &str,
+    first_name: &str,
+    username: &str,
+    chat_id: i64,
+    bot_name: &str,
+    parse_mode: &str,
+) -> String {
+    let spun = crate::telegram::parser::render_spintax(tpl);
+    let fname = escape_bot_var_for_mode(first_name.trim(), parse_mode);
+    let raw_uname = if username.trim().is_empty() {
         first_name.trim().to_string()
     } else {
         format!("@{}", username.trim().trim_start_matches('@'))
     };
-    tpl.replace("{first_name}", first_name.trim())
-        .replace("{username}", &uname)
-        .replace("{chat_id}", &chat_id.to_string())
-        .replace("{bot_name}", bot_name.trim())
+    let uname = escape_bot_var_for_mode(&raw_uname, parse_mode);
+    let cid_str = chat_id.to_string();
+    let bname = escape_bot_var_for_mode(bot_name.trim(), parse_mode);
+    let now = chrono::Local::now();
+    let date_str = now.format("%Y-%m-%d").to_string();
+    let time_str = now.format("%H:%M").to_string();
+    render_bot_tokens_single_pass(&spun, |key| match key {
+        "first_name" | "name" => Some(fname.as_str()),
+        "username" => Some(uname.as_str()),
+        "chat_id" => Some(cid_str.as_str()),
+        "bot_name" => Some(bname.as_str()),
+        "date" => Some(date_str.as_str()),
+        "time" => Some(time_str.as_str()),
+        _ => None,
+    })
 }
 
-/// 渲染 Bot 欢迎语模板变量（在基础变量之上额外支持 `{chat_title}` 群/频道标题）。
+/// 渲染 Bot 回复模板并注入命令上下文变量（单遍替换，支持 `{start_param}` 深链渠道参数、`{args}` 命令附带参数及 `{date}`/`{time}`）。
+pub fn render_bot_reply_template_with_context(
+    tpl: &str,
+    first_name: &str,
+    username: &str,
+    chat_id: i64,
+    bot_name: &str,
+    start_param: &str,
+    cmd_args: &str,
+) -> String {
+    render_bot_reply_template_with_context_for_mode(
+        tpl,
+        first_name,
+        username,
+        chat_id,
+        bot_name,
+        start_param,
+        cmd_args,
+        "plain",
+    )
+}
+
+/// 按 `parse_mode` 安全渲染带命令上下文变量的 Bot 回复模板（仅转义动态变量，保留模板内 HTML/Markdown 标记）。
+#[allow(clippy::too_many_arguments)]
+pub fn render_bot_reply_template_with_context_for_mode(
+    tpl: &str,
+    first_name: &str,
+    username: &str,
+    chat_id: i64,
+    bot_name: &str,
+    start_param: &str,
+    cmd_args: &str,
+    parse_mode: &str,
+) -> String {
+    let spun = crate::telegram::parser::render_spintax(tpl);
+    let fname = escape_bot_var_for_mode(first_name.trim(), parse_mode);
+    let raw_uname = if username.trim().is_empty() {
+        first_name.trim().to_string()
+    } else {
+        format!("@{}", username.trim().trim_start_matches('@'))
+    };
+    let uname = escape_bot_var_for_mode(&raw_uname, parse_mode);
+    let cid_str = chat_id.to_string();
+    let bname = escape_bot_var_for_mode(bot_name.trim(), parse_mode);
+    let sp = escape_bot_var_for_mode(start_param.trim(), parse_mode);
+    let args = escape_bot_var_for_mode(cmd_args.trim(), parse_mode);
+    let now = chrono::Local::now();
+    let date_str = now.format("%Y-%m-%d").to_string();
+    let time_str = now.format("%H:%M").to_string();
+    render_bot_tokens_single_pass(&spun, |key| match key {
+        "first_name" | "name" => Some(fname.as_str()),
+        "username" => Some(uname.as_str()),
+        "chat_id" => Some(cid_str.as_str()),
+        "bot_name" => Some(bname.as_str()),
+        "start_param" => Some(sp.as_str()),
+        "args" => Some(args.as_str()),
+        "date" => Some(date_str.as_str()),
+        "time" => Some(time_str.as_str()),
+        _ => None,
+    })
+}
+
+/// 为自动回复规则中的 Bot API 7.11 `copy_text` 一键复制按钮展开模板变量（如 `VIP-{start_param}`），自动裁剪至 256 字符上限。
+pub fn render_bot_rule_inline_buttons(
+    rows: &[Vec<BotInlineButton>],
+    first_name: &str,
+    username: &str,
+    chat_id: i64,
+    bot_name: &str,
+    start_param: &str,
+    cmd_args: &str,
+) -> Vec<Vec<BotInlineButton>> {
+    rows.iter()
+        .map(|row| {
+            row.iter()
+                .map(|b| {
+                    let mut out = b.clone();
+                    if !out.copy_text.trim().is_empty() {
+                        let rendered = render_bot_reply_template_with_context(
+                            &out.copy_text,
+                            first_name,
+                            username,
+                            chat_id,
+                            bot_name,
+                            start_param,
+                            cmd_args,
+                        );
+                        out.copy_text = rendered.trim().chars().take(256).collect();
+                    }
+                    out
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// 渲染 Bot 欢迎语模板变量（单遍替换，在基础变量之上额外支持 `{chat_title}` 群/频道标题及 `{date}`/`{time}`）。
+#[cfg(test)]
 pub fn render_bot_welcome_template(
     tpl: &str,
     first_name: &str,
@@ -1138,8 +2106,101 @@ pub fn render_bot_welcome_template(
     bot_name: &str,
     chat_title: &str,
 ) -> String {
-    render_bot_reply_template(tpl, first_name, username, chat_id, bot_name)
-        .replace("{chat_title}", chat_title.trim())
+    render_bot_welcome_template_for_mode(
+        tpl, first_name, username, chat_id, bot_name, chat_title, "plain",
+    )
+}
+
+/// 按 `parse_mode` 安全渲染 Bot 欢迎语模板，防止新成员昵称或群名含 `<`/`&` 导致 HTML 欢迎卡片被 Telegram 拒收。
+pub fn render_bot_welcome_template_for_mode(
+    tpl: &str,
+    first_name: &str,
+    username: &str,
+    chat_id: i64,
+    bot_name: &str,
+    chat_title: &str,
+    parse_mode: &str,
+) -> String {
+    let spun = crate::telegram::parser::render_spintax(tpl);
+    let fname = escape_bot_var_for_mode(first_name.trim(), parse_mode);
+    let raw_uname = if username.trim().is_empty() {
+        first_name.trim().to_string()
+    } else {
+        format!("@{}", username.trim().trim_start_matches('@'))
+    };
+    let uname = escape_bot_var_for_mode(&raw_uname, parse_mode);
+    let cid_str = chat_id.to_string();
+    let bname = escape_bot_var_for_mode(bot_name.trim(), parse_mode);
+    let ctitle = escape_bot_var_for_mode(chat_title.trim(), parse_mode);
+    let now = chrono::Local::now();
+    let date_str = now.format("%Y-%m-%d").to_string();
+    let time_str = now.format("%H:%M").to_string();
+    render_bot_tokens_single_pass(&spun, |key| match key {
+        "first_name" | "name" => Some(fname.as_str()),
+        "username" => Some(uname.as_str()),
+        "chat_id" => Some(cid_str.as_str()),
+        "bot_name" => Some(bname.as_str()),
+        "chat_title" => Some(ctitle.as_str()),
+        "date" => Some(date_str.as_str()),
+        "time" => Some(time_str.as_str()),
+        _ => None,
+    })
+}
+
+/// 渲染群防广告/防刷屏警示文案（单遍同时替换 `{first_name}` / `{chat_title}` / `{reason}` / `{{reason}}` 等变量，杜绝昵称注入 `{reason}`）。
+#[cfg(test)]
+pub fn render_bot_antispam_warning_template(
+    tpl: &str,
+    first_name: &str,
+    username: &str,
+    chat_id: i64,
+    bot_name: &str,
+    chat_title: &str,
+    reason: &str,
+) -> String {
+    render_bot_antispam_warning_template_for_mode(
+        tpl, first_name, username, chat_id, bot_name, chat_title, reason, "plain",
+    )
+}
+
+/// 按 `parse_mode` 安全渲染群防广告警示文案，防止广告号刻意使用 `<b>` 等恶意昵称打断 HTML 警示消息发送。
+#[allow(clippy::too_many_arguments)]
+pub fn render_bot_antispam_warning_template_for_mode(
+    tpl: &str,
+    first_name: &str,
+    username: &str,
+    chat_id: i64,
+    bot_name: &str,
+    chat_title: &str,
+    reason: &str,
+    parse_mode: &str,
+) -> String {
+    let spun = crate::telegram::parser::render_spintax(tpl);
+    let fname = escape_bot_var_for_mode(first_name.trim(), parse_mode);
+    let raw_uname = if username.trim().is_empty() {
+        first_name.trim().to_string()
+    } else {
+        format!("@{}", username.trim().trim_start_matches('@'))
+    };
+    let uname = escape_bot_var_for_mode(&raw_uname, parse_mode);
+    let cid_str = chat_id.to_string();
+    let bname = escape_bot_var_for_mode(bot_name.trim(), parse_mode);
+    let ctitle = escape_bot_var_for_mode(chat_title.trim(), parse_mode);
+    let r = escape_bot_var_for_mode(reason.trim(), parse_mode);
+    let now = chrono::Local::now();
+    let date_str = now.format("%Y-%m-%d").to_string();
+    let time_str = now.format("%H:%M").to_string();
+    render_bot_tokens_single_pass(&spun, |key| match key {
+        "first_name" | "name" => Some(fname.as_str()),
+        "username" => Some(uname.as_str()),
+        "chat_id" => Some(cid_str.as_str()),
+        "bot_name" => Some(bname.as_str()),
+        "chat_title" => Some(ctitle.as_str()),
+        "reason" => Some(r.as_str()),
+        "date" => Some(date_str.as_str()),
+        "time" => Some(time_str.as_str()),
+        _ => None,
+    })
 }
 
 /// 规则沙盒模拟测试结果（本地离线零开销推演自动回复命中、渲染文案与按钮预览）。
@@ -1216,12 +2277,54 @@ pub fn simulate_bot_auto_reply_in_chat(
         match_bot_auto_reply_in_chat(rules, incoming_text, is_callback, bot_username, chat_type)
     {
         let r = &rules[idx];
-        let rendered = render_bot_reply_template(&r.reply_text, fname, uname, 100001, bot_name);
+        let sim_start_param = if !is_callback {
+            extract_bot_start_param(incoming_text)
+        } else {
+            String::new()
+        };
+        let sim_cmd_args = if !is_callback {
+            extract_bot_command_args(incoming_text)
+        } else {
+            String::new()
+        };
+        let rendered = render_bot_reply_template_with_context_for_mode(
+            &r.reply_text,
+            fname,
+            uname,
+            100001,
+            bot_name,
+            &sim_start_param,
+            &sim_cmd_args,
+            &r.parse_mode,
+        );
+        let rendered_buttons = render_bot_rule_inline_buttons(
+            &r.inline_buttons,
+            fname,
+            uname,
+            100001,
+            bot_name,
+            &sim_start_param,
+            &sim_cmd_args,
+        );
         let cd_hint = if r.cooldown_secs > 0 {
             format!(" · 冷却 {}s", r.cooldown_secs)
         } else {
             String::new()
         };
+        let extra_hint = format!(
+            "{}{}{}",
+            if r.edit_in_place && is_callback { " · 原位编辑菜单" } else { "" },
+            if !r.callback_toast.trim().is_empty() && is_callback {
+                " · 顶部 Toast"
+            } else {
+                ""
+            },
+            if !r.message_effect_id.trim().is_empty() && !is_group {
+                " · 私聊全屏动效"
+            } else {
+                ""
+            }
+        );
         BotRuleTestOutcome {
             matched: true,
             rule_index: Some(idx + 1),
@@ -1231,15 +2334,16 @@ pub fn simulate_bot_auto_reply_in_chat(
             parse_mode: Some(r.parse_mode.clone()),
             photo_url: r.photo_url.clone(),
             rendered_reply: rendered,
-            inline_buttons: r.inline_buttons.clone(),
+            inline_buttons: rendered_buttons,
             would_trigger_ai_fallback: false,
             note: format!(
-                "命中规则 #{}（{} · {}{}{}）",
+                "命中规则 #{}（{} · {}{}{}{}）",
                 idx + 1,
                 r.match_type,
                 r.pattern,
                 if r.photo_url.trim().is_empty() { "" } else { " · 图文卡" },
-                cd_hint
+                cd_hint,
+                extra_hint
             ),
         }
     } else if !is_callback && !is_group && ai_fallback_enabled {
@@ -1484,7 +2588,14 @@ pub fn normalize_bot_antispam_whitelist(entries: &[String]) -> Vec<String> {
         if host == "telegram.me" || host == "telegram.dog" {
             host = "t.me".to_string();
         }
-        if host.is_empty() || !host.contains('.') || !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
+        if host.is_empty()
+            || !host.contains('.')
+            || host.starts_with('.')
+            || host.contains("..")
+            || !host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        {
             continue;
         }
         let norm: String = if raw_path.is_empty() {
@@ -1536,14 +2647,45 @@ pub fn url_matches_antispam_whitelist(raw_url: &str, whitelist: &[String]) -> bo
         Some(pos) => (&s[..pos], s[pos + 1..].trim_matches('/')),
         None => (s, ""),
     };
-    // 防御 https://mybrand.com@evil.com 凭据段欺骗：实际连接主机永远在最后一个 '@' 之后
-    let host_no_auth = raw_host.rsplit('@').next().unwrap_or(raw_host);
-    let host_no_port = host_no_auth
-        .split(':')
-        .next()
-        .unwrap_or(host_no_auth)
-        .trim_end_matches('.');
-    if host_no_port.is_empty() || !host_no_port.contains('.') {
+    // 防御 https://mybrand.com@evil.com 凭据段欺骗，以及 https://evil.com\.mybrand.com / \@mybrand.com / %2f 反斜杠与编码解析差异绕过
+    if raw_host.contains('@')
+        || raw_host.contains('\\')
+        || raw_host.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let host_no_port = match raw_host.split_once(':') {
+        Some((h, port)) => {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            h
+        }
+        None => raw_host,
+    }
+    .trim_end_matches('.');
+    if host_no_port.is_empty()
+        || !host_no_port.contains('.')
+        || host_no_port.starts_with('.')
+        || host_no_port.contains("..")
+        || !host_no_port
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    {
+        return false;
+    }
+    // 防御路径段穿越（如 https://docs.partner.io/guide/../phish 或 /guide/%2e%2e/phish 绕过路径前缀白名单）
+    if raw_path.contains('\\')
+        || raw_path.split('/').any(|seg| {
+            let low = seg.to_ascii_lowercase();
+            low == ".."
+                || low == "."
+                || low == "%2e%2e"
+                || low == "%2e"
+                || low.contains("%2f")
+                || low.contains("%5c")
+        })
+    {
         return false;
     }
     let host = if host_no_port == "telegram.me" || host_no_port == "telegram.dog" {
@@ -1649,7 +2791,293 @@ pub fn extract_message_entity_urls(msg: &Value, text: &str) -> Vec<String> {
             }
         }
     }
+    // 审计引用片段（quote.entities）中的隐藏超链接，防止借助引用外部广告帖绕过拦截
+    if let Some(quote) = msg.get("quote") {
+        let q_text = quote.get("text").and_then(Value::as_str).unwrap_or("");
+        let q_utf16: Vec<u16> = q_text.encode_utf16().collect();
+        if let Some(arr) = quote.get("entities").and_then(Value::as_array) {
+            for ent in arr {
+                let Some(kind) = ent.get("type").and_then(Value::as_str) else {
+                    continue;
+                };
+                if kind == "text_link" {
+                    let u = ent.get("url").and_then(Value::as_str).map(str::trim).unwrap_or("");
+                    urls.push(if u.is_empty() {
+                        "__unparseable_entity_url__".to_string()
+                    } else {
+                        u.to_string()
+                    });
+                } else if kind == "url" {
+                    let off = ent.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let len = ent.get("length").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    if len > 0 && off.saturating_add(len) <= q_utf16.len() {
+                        let extracted = String::from_utf16_lossy(&q_utf16[off..off + len]);
+                        if !extracted.trim().is_empty() {
+                            urls.push(extracted.trim().to_string());
+                            continue;
+                        }
+                    }
+                    urls.push("__unparseable_entity_url__".to_string());
+                }
+            }
+        }
+    }
+    // 审计 Inline Bot 广告卡片内联按钮（reply_markup.inline_keyboard[*][*].url / web_app.url）与隐式预览链接
+    if let Some(lpo_url) = msg
+        .get("link_preview_options")
+        .and_then(|v| v.get("url"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        urls.push(lpo_url.to_string());
+    }
+    if let Some(rows) = msg
+        .get("reply_markup")
+        .and_then(|rm| rm.get("inline_keyboard"))
+        .and_then(Value::as_array)
+    {
+        for row in rows {
+            let Some(btns) = row.as_array() else {
+                continue;
+            };
+            for btn in btns {
+                if let Some(u) = btn
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    urls.push(u.to_string());
+                }
+                if let Some(wu) = btn
+                    .get("web_app")
+                    .and_then(|w| w.get("url"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    urls.push(wu.to_string());
+                }
+            }
+        }
+    }
     urls
+}
+
+/// 群聊消息 `sender_chat` 身份分类：精准区分合法匿名群管/关联官频 与 外部广告马甲频道（Send as Channel）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotGroupSenderChatKind {
+    NormalUser,
+    ExemptOfficial,
+    ImpersonatingChannel {
+        sender_chat_id: i64,
+        title: String,
+        username: String,
+    },
+}
+
+/// 渲染频道发帖自动挂载的 CTA 内联按钮：先展开文案 Spintax，再单遍替换 `{chat_title}` / `{bot_name}` / `{date}` / `{time}`（杜绝频道标题触发二次注入）。
+pub fn render_bot_channel_auto_buttons(
+    rows: &[Vec<BotInlineButton>],
+    chat_title: &str,
+    bot_name: &str,
+) -> Vec<Vec<BotInlineButton>> {
+    let clean_title = chat_title.trim();
+    let clean_bot = bot_name.trim();
+    let now = chrono::Local::now();
+    let date_str = now.format("%Y-%m-%d").to_string();
+    let time_str = now.format("%H:%M").to_string();
+    let render_one = |raw: &str| {
+        let spun = crate::telegram::parser::render_spintax(raw);
+        render_bot_tokens_single_pass(&spun, |key| match key {
+            "chat_title" => Some(clean_title),
+            "bot_name" => Some(clean_bot),
+            "date" => Some(date_str.as_str()),
+            "time" => Some(time_str.as_str()),
+            _ => None,
+        })
+    };
+    rows.iter()
+        .map(|row| {
+            row.iter()
+                .map(|b| {
+                    let mut out = b.clone();
+                    if !out.text.trim().is_empty() {
+                        let rendered = render_one(&out.text);
+                        let clipped: String = rendered.trim().chars().take(64).collect();
+                        if !clipped.is_empty() {
+                            out.text = clipped;
+                        }
+                    }
+                    if !out.copy_text.trim().is_empty() {
+                        let rendered = render_one(&out.copy_text);
+                        out.copy_text = rendered.trim().chars().take(256).collect();
+                    }
+                    out
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// 评估群聊 `edited_message` 是否触发防「先发正常消息再编辑夹带外链/违禁词」反垃圾拦截；
+/// 仅在开启 `group_antispam_enabled` 且非官方匿名管/关联官频、命中违规条件时返回执法上下文。
+#[allow(clippy::type_complexity)]
+pub fn evaluate_bot_edited_message_antispam(
+    bot: &ManagedBotRecord,
+    edited_msg: &Value,
+) -> Option<(
+    i64,
+    i64,
+    String,
+    String,
+    i64,
+    String,
+    String,
+    String,
+    BotGroupSenderChatKind,
+    BotAntispamEvalOutcome,
+)> {
+    if !bot.group_antispam_enabled {
+        return None;
+    }
+    let chat = edited_msg.get("chat")?;
+    let chat_id = chat.get("id").and_then(Value::as_i64).unwrap_or(0);
+    if chat_id == 0 {
+        return None;
+    }
+    let chat_type = chat
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if !matches!(chat_type.as_str(), "group" | "supergroup") {
+        return None;
+    }
+    let sender_chat_kind = classify_bot_group_sender_chat(edited_msg, chat_id);
+    if matches!(sender_chat_kind, BotGroupSenderChatKind::ExemptOfficial) {
+        return None;
+    }
+    let msg_id = edited_msg
+        .get("message_id")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let chat_title = chat
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let from = edited_msg.get("from");
+    let from_uid = from
+        .and_then(|u| u.get("id"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let first_name = from
+        .and_then(|u| u.get("first_name"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let username = from
+        .and_then(|u| u.get("username"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let edited_text = edited_msg
+        .get("text")
+        .or_else(|| edited_msg.get("caption"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let is_forwarded = edited_msg.get("forward_origin").is_some()
+        || edited_msg.get("forward_from").is_some()
+        || edited_msg.get("forward_from_chat").is_some()
+        || edited_msg.get("forward_sender_name").is_some();
+    let entity_urls = extract_message_entity_urls(edited_msg, &edited_text);
+    let (eff_name, eff_un) = match &sender_chat_kind {
+        BotGroupSenderChatKind::ImpersonatingChannel {
+            title,
+            username: sc_un,
+            ..
+        } => (title.as_str(), sc_un.as_str()),
+        _ => (
+            if first_name.is_empty() {
+                chat_title.as_str()
+            } else {
+                first_name.as_str()
+            },
+            username.as_str(),
+        ),
+    };
+    let eval = evaluate_bot_group_antispam_in_chat(
+        bot.group_antispam_enabled,
+        bot.group_antispam_block_links,
+        bot.group_antispam_block_forwards,
+        &bot.group_antispam_keywords,
+        &bot.group_antispam_whitelist_domains,
+        &bot.group_antispam_action,
+        &bot.group_antispam_warn_text,
+        &bot.username,
+        &bot.name,
+        &edited_text,
+        is_forwarded,
+        &entity_urls,
+        eff_name,
+        eff_un,
+        &chat_title,
+        chat_id,
+    );
+    if !eval.triggered {
+        return None;
+    }
+    Some((
+        chat_id,
+        msg_id,
+        chat_type,
+        chat_title,
+        from_uid,
+        first_name,
+        username,
+        edited_text,
+        sender_chat_kind,
+        eval,
+    ))
+}
+
+/// 判定群内消息的 `sender_chat` 是否应豁免或作为外部马甲频道接受反垃圾审计。
+pub fn classify_bot_group_sender_chat(msg: &Value, chat_id: i64) -> BotGroupSenderChatKind {
+    let Some(sc) = msg.get("sender_chat") else {
+        return BotGroupSenderChatKind::NormalUser;
+    };
+    if msg
+        .get("is_automatic_forward")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return BotGroupSenderChatKind::ExemptOfficial;
+    }
+    let sc_id = sc.get("id").and_then(Value::as_i64).unwrap_or(0);
+    if sc_id == 0 || sc_id == chat_id {
+        return BotGroupSenderChatKind::ExemptOfficial;
+    }
+    let title = sc
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("外部马甲频道")
+        .to_string();
+    let username = sc
+        .get("username")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    BotGroupSenderChatKind::ImpersonatingChannel {
+        sender_chat_id: sc_id,
+        title,
+        username,
+    }
 }
 
 /// 检测文本及消息超链接实体是否包含「未列入白名单」的外链网址或 `@username` 引流词（所有链接与 @句柄均命中白名单时放行）。
@@ -1666,9 +3094,17 @@ pub fn text_or_entities_contain_unwhitelisted_ad_link(
         }
     }
 
-    // 提取文本中所有可见网址 token（http:// / https:// / t.me/ / telegram.me/ / www.）
+    // 提取文本中所有可见网址 token（http:// / https:// / t.me/ / telegram.me/ / telegram.dog/ / tg:// / www.）
     let lower = text.to_lowercase();
-    let prefixes = ["https://", "http://", "t.me/", "telegram.me/", "www."];
+    let prefixes = [
+        "https://",
+        "http://",
+        "t.me/",
+        "telegram.me/",
+        "telegram.dog/",
+        "tg://",
+        "www.",
+    ];
     let mut scan_pos = 0usize;
     while scan_pos < lower.len() {
         let mut earliest: Option<usize> = None;
@@ -1683,7 +3119,8 @@ pub fn text_or_entities_contain_unwhitelisted_ad_link(
         let Some(start) = earliest else {
             break;
         };
-        let tail = &text[start..];
+        // 必须在 `lower` 上按偏移切片而非原串 `text`：Unicode 大小写映射（如 'İ' U+0130 2字节 -> "i\u{0307}" 3字节）会改变字节长度，直接切原串会触发 panic 或偏移截断绕过
+        let tail = &lower[start..];
         let mut token_len = tail.len();
         for (idx, ch) in tail.char_indices() {
             if ch.is_whitespace()
@@ -1697,11 +3134,17 @@ pub fn text_or_entities_contain_unwhitelisted_ad_link(
                 break;
             }
         }
-        let token = tail[..token_len].trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?'));
+        let token = tail[..token_len]
+            .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?'));
         if !token.is_empty() && !url_matches_antispam_whitelist(token, &norm_wl) {
             return true;
         }
-        scan_pos = start + token_len.max(1);
+        let step = if token_len > 0 {
+            token_len
+        } else {
+            tail.chars().next().map(char::len_utf8).unwrap_or(1)
+        };
+        scan_pos = start + step;
     }
 
     // 扫描所有独立 @username 引流词（排除邮箱地址、Bot 自身及白名单频道句柄）
@@ -1803,6 +3246,46 @@ pub fn evaluate_bot_group_antispam_with_whitelist(
     username: &str,
     chat_title: &str,
 ) -> BotAntispamEvalOutcome {
+    evaluate_bot_group_antispam_in_chat(
+        enabled,
+        block_links,
+        block_forwards,
+        keywords,
+        whitelist_domains,
+        action,
+        warn_text,
+        bot_username,
+        bot_name,
+        incoming_text,
+        is_forwarded,
+        entity_urls,
+        sender_name,
+        username,
+        chat_title,
+        0,
+    )
+}
+
+/// 携带真实群 `chat_id` 的群防广告/违禁词规则评估器（确保警示模板中的 `{chat_id}` 渲染为真实群 ID 而非 0）。
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_bot_group_antispam_in_chat(
+    enabled: bool,
+    block_links: bool,
+    block_forwards: bool,
+    keywords: &[String],
+    whitelist_domains: &[String],
+    action: &str,
+    warn_text: &str,
+    bot_username: &str,
+    bot_name: &str,
+    incoming_text: &str,
+    is_forwarded: bool,
+    entity_urls: &[String],
+    sender_name: &str,
+    username: &str,
+    chat_title: &str,
+    chat_id: i64,
+) -> BotAntispamEvalOutcome {
     let norm_act = match action.trim().to_ascii_lowercase().as_str() {
         "delete_mute_1h" => "delete_mute_1h",
         "delete_mute_24h" => "delete_mute_24h",
@@ -1846,7 +3329,7 @@ pub fn evaluate_bot_group_antispam_with_whitelist(
         let rendered = if warn_text.trim().is_empty() {
             String::new()
         } else {
-            render_bot_welcome_template(
+            render_bot_antispam_warning_template_for_mode(
                 warn_text,
                 if sender_name.trim().is_empty() {
                     "成员"
@@ -1854,12 +3337,12 @@ pub fn evaluate_bot_group_antispam_with_whitelist(
                     sender_name
                 },
                 username,
-                0,
+                chat_id,
                 bot_name,
                 chat_title,
+                &reason,
+                "html",
             )
-            .replace("{reason}", &reason)
-            .replace("{{reason}}", &reason)
         };
         BotAntispamEvalOutcome {
             triggered: true,
@@ -1976,6 +3459,44 @@ async fn execute_bot_antispam_enforcement(
     (deleted, punished)
 }
 
+/// 针对外部马甲频道（Send as Channel）违规帖执行删除与 `banChatSenderChat` 封禁（非纯删模式自动封禁该马甲频道）。
+async fn execute_bot_antispam_enforcement_for_sender_chat(
+    settings: &AppSettings,
+    token: &str,
+    chat_id: i64,
+    msg_id: i64,
+    sender_chat_id: i64,
+    action: &str,
+) -> (bool, bool) {
+    let deleted = if msg_id > 0 {
+        call_bot_api(
+            settings,
+            token,
+            "deleteMessage",
+            json!({ "chat_id": chat_id, "message_id": msg_id }),
+            10,
+        )
+        .await
+        .is_ok()
+    } else {
+        false
+    };
+    let punished = if action != "delete" && sender_chat_id != 0 {
+        call_bot_api(
+            settings,
+            token,
+            "banChatSenderChat",
+            json!({ "chat_id": chat_id, "sender_chat_id": sender_chat_id }),
+            10,
+        )
+        .await
+        .is_ok()
+    } else {
+        false
+    };
+    (deleted, punished)
+}
+
 /// Force-Subscribe 强制关注门禁「我已关注，点击验证」固定回调标识。
 pub const FORCE_SUB_VERIFY_CALLBACK: &str = "__tghub_verify_sub__";
 
@@ -2016,14 +3537,22 @@ pub fn build_group_captcha_card(
     } else {
         prompt_tpl.trim()
     };
-    let rendered = tpl
-        .replace("{first_name}", &safe_name)
-        .replace("{chat_title}", &safe_title)
-        .replace("{timeout_mins}", &mins.to_string());
+    let mins_str = mins.to_string();
+    let now = chrono::Local::now();
+    let date_str = now.format("%Y-%m-%d").to_string();
+    let time_str = now.format("%H:%M").to_string();
+    let rendered = render_bot_tokens_single_pass(tpl, |key| match key {
+        "first_name" | "name" => Some(safe_name.as_str()),
+        "chat_title" => Some(safe_title.as_str()),
+        "timeout_mins" => Some(mins_str.as_str()),
+        "date" => Some(date_str.as_str()),
+        "time" => Some(time_str.as_str()),
+        _ => None,
+    });
     let btns = vec![vec![BotInlineButton {
         text: "✅ 点击验证我是真人（解除发言限制）".to_string(),
-        url: String::new(),
         callback_data: format!("{GROUP_CAPTCHA_CALLBACK_PREFIX}{chat_id}:{user_id}"),
+        ..Default::default()
     }]];
     (rendered, btns)
 }
@@ -2041,6 +3570,52 @@ pub fn parse_group_captcha_callback(data: &str) -> Option<(i64, i64)> {
     }
 }
 
+/// 从 Telegram `getChat` 返回的群信息中提取群默认成员权限（`permissions`），
+/// 防止入群真人验证解禁时把被群管关闭发图/发链接/发投票权限的成员越权提权；
+/// 若 `getChat` 失败或未包含 `permissions` 对象，则回退到常规默认发言权限集合。
+pub fn extract_group_default_unmute_permissions(chat_result: Option<&Value>) -> Value {
+    if let Some(perms) = chat_result
+        .and_then(|c| c.get("permissions"))
+        .and_then(|p| p.as_object())
+    {
+        if !perms.is_empty() {
+            return Value::Object(perms.clone());
+        }
+    }
+    json!({
+        "can_send_messages": true,
+        "can_send_audios": true,
+        "can_send_documents": true,
+        "can_send_photos": true,
+        "can_send_videos": true,
+        "can_send_video_notes": true,
+        "can_send_voice_notes": true,
+        "can_send_polls": true,
+        "can_send_other_messages": true,
+        "can_add_web_page_previews": true,
+    })
+}
+
+/// 校验 Telegram Stars `pre_checkout_query` 基本合法性（拒绝金额 `<= 0` 或缺失币种的异常结账请求）。
+pub fn validate_stars_pre_checkout_query(pcq: &Value) -> Result<(), &'static str> {
+    let amount = pcq
+        .get("total_amount")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    if amount <= 0 {
+        return Err("无效支付金额");
+    }
+    let currency = pcq
+        .get("currency")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if currency.is_empty() {
+        return Err("无效支付币种");
+    }
+    Ok(())
+}
+
 /// 校验并归一化强制关注频道/群组门禁配置（含目标 `@channel`/`-100...` 归一化与链接 SSRF 防护）。
 pub fn validate_bot_force_sub_config(
     enabled: bool,
@@ -2052,16 +3627,28 @@ pub fn validate_bot_force_sub_config(
     let chat_id = if trimmed_chat.is_empty() {
         String::new()
     } else if let Ok(num) = trimmed_chat.parse::<i64>() {
-        if num == 0 {
-            return Err(AppError::bad_request("强制关注目标 Chat ID 不能为 0"));
+        if num == 0 || num == i64::MIN {
+            return Err(AppError::bad_request("强制关注目标 Chat ID 无效"));
         }
         num.to_string()
     } else {
-        let handle = trimmed_chat
-            .trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .trim_start_matches("t.me/")
-            .trim_start_matches("telegram.me/")
+        let mut s = trimmed_chat;
+        for prefix in ["https://", "http://"] {
+            if s.get(..prefix.len()).is_some_and(|h| h.eq_ignore_ascii_case(prefix)) {
+                s = &s[prefix.len()..];
+                break;
+            }
+        }
+        if s.get(..4).is_some_and(|h| h.eq_ignore_ascii_case("www.")) {
+            s = &s[4..];
+        }
+        for host in ["t.me/", "telegram.me/", "telegram.dog/"] {
+            if s.get(..host.len()).is_some_and(|h| h.eq_ignore_ascii_case(host)) {
+                s = &s[host.len()..];
+                break;
+            }
+        }
+        let handle = s
             .trim_start_matches('@')
             .split(['/', '?', '#'])
             .next()
@@ -2090,6 +3677,9 @@ pub fn validate_bot_force_sub_config(
             return Err(AppError::bad_request(
                 "强制关注引导邀请链接必须以 https:// 开头",
             ));
+        }
+        if invite_url.chars().count() > 2048 {
+            return Err(AppError::bad_request("强制关注引导邀请链接不能超过 2048 字符"));
         }
         validate_webhook_url(&invite_url)?;
     } else if chat_id.starts_with('@') {
@@ -2120,9 +3710,9 @@ pub fn build_force_sub_gate_reply(
     let default_prompt = format!(
         "🔒 <b>请先关注官方频道后解锁使用</b>\n\n嗨 {{first_name}}，请点击下方按钮关注 {}，完成后点击「✅ 我已关注，立即验证」即可解锁全部功能！",
         if target_chat.starts_with('@') {
-            target_chat
+            escape_bot_html(target_chat)
         } else {
-            "官方频道"
+            "官方频道".to_string()
         }
     );
     let tpl = if custom_prompt.trim().is_empty() {
@@ -2130,7 +3720,8 @@ pub fn build_force_sub_gate_reply(
     } else {
         custom_prompt
     };
-    let rendered = render_bot_reply_template(tpl, first_name, username, user_id, bot_name);
+    let rendered =
+        render_bot_reply_template_for_mode(tpl, first_name, username, user_id, bot_name, "html");
     let resolved_url = if !invite_url.trim().is_empty() {
         invite_url.trim().to_string()
     } else if target_chat.starts_with('@') {
@@ -2143,13 +3734,13 @@ pub fn build_force_sub_gate_reply(
         rows.push(vec![BotInlineButton {
             text: "📢 立即关注官方频道 / 加入群组".to_string(),
             url: resolved_url,
-            callback_data: String::new(),
+            ..Default::default()
         }]);
     }
     rows.push(vec![BotInlineButton {
         text: "✅ 我已关注，立即验证解锁".to_string(),
-        url: String::new(),
         callback_data: FORCE_SUB_VERIFY_CALLBACK.to_string(),
+        ..Default::default()
     }]);
     (rendered, rows)
 }
@@ -2212,8 +3803,15 @@ pub fn validate_bot_message_action(
     message_id: i64,
     text: Option<&str>,
 ) -> AppResult<&'static str> {
-    if chat_target.trim().is_empty() {
+    let trimmed_target = chat_target.trim();
+    if trimmed_target.is_empty() {
         return Err(AppError::bad_request("缺少有效的目标 Chat ID 或 @频道名"));
+    }
+    let (base_target, _) = parse_bot_chat_target_and_thread(trimmed_target);
+    if let Ok(num) = base_target.parse::<i64>() {
+        if num == 0 || num == i64::MIN {
+            return Err(AppError::bad_request("目标 Chat ID 无效"));
+        }
     }
     if message_id <= 0 {
         return Err(AppError::bad_request("缺少有效的消息 ID（message_id 需大于 0）"));
@@ -2249,7 +3847,39 @@ pub fn is_bot_edit_text_media_fallback_error(description: &str) -> bool {
         || lower.contains("message has no text")
 }
 
-/// 构造 `editMessageCaption` 请求载荷（支持 HTML/Markdown 解析模式与可选内联按钮键盘更新）。
+/// 归一化 Telegram Bot API `parse_mode` 参数（统一支持 HTML / Markdown / MarkdownV2 及短别名 md / md2）。
+pub fn normalize_bot_api_parse_mode(parse_mode: &str) -> Option<&'static str> {
+    match parse_mode.trim().to_ascii_lowercase().as_str() {
+        "html" => Some("HTML"),
+        "markdown" | "md" => Some("Markdown"),
+        "markdownv2" | "md2" => Some("MarkdownV2"),
+        _ => None,
+    }
+}
+
+/// 统一解析并校验 Bot API 发送/查询目标（自动剥离 `#topic_id`，拦截空目标、`0`、`i64::MIN` 及含空白/控制字符的非法用户名）。
+pub fn resolve_bot_api_chat_target(
+    chat_target: &str,
+) -> Result<(Value, String, Option<i64>), String> {
+    let (clean_target, thread_id) = parse_bot_chat_target_and_thread(chat_target);
+    if clean_target.is_empty() {
+        return Err("目标 Chat ID 或 @频道名不能为空".to_string());
+    }
+    if let Ok(num) = clean_target.parse::<i64>() {
+        if num == 0 || num == i64::MIN {
+            return Err("目标 Chat ID 无效（不能为 0 或溢出值）".to_string());
+        }
+        return Ok((json!(num), num.to_string(), thread_id));
+    }
+    let handle = clean_target.trim_start_matches('@').trim();
+    if handle.is_empty() || handle.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("目标 @用户名/频道名格式无效".to_string());
+    }
+    let formatted = format!("@{handle}");
+    Ok((json!(formatted), formatted, thread_id))
+}
+
+/// 构造 `editMessageCaption` 请求载荷（支持 HTML/Markdown/MarkdownV2 解析模式与可选内联按钮键盘更新）。
 pub fn build_bot_edit_caption_payload(
     chat_val: Value,
     message_id: i64,
@@ -2262,10 +3892,8 @@ pub fn build_bot_edit_caption_payload(
         "message_id": message_id,
         "caption": new_caption.trim(),
     });
-    match parse_mode.trim().to_ascii_lowercase().as_str() {
-        "html" => body["parse_mode"] = json!("HTML"),
-        "markdown" | "md" => body["parse_mode"] = json!("Markdown"),
-        _ => {}
+    if let Some(pm) = normalize_bot_api_parse_mode(parse_mode) {
+        body["parse_mode"] = json!(pm);
     }
     if let Some(btns) = inline_buttons {
         if let Some(markup) = build_inline_keyboard_markup(btns) {
@@ -2288,14 +3916,8 @@ pub async fn perform_bot_message_action(
     disable_web_page_preview: bool,
 ) -> AppResult<&'static str> {
     let norm = validate_bot_message_action(action, chat_target, message_id, new_text)?;
-    let (base_target, _) = parse_bot_chat_target_and_thread(chat_target);
-    let chat_val: Value = if let Ok(num) = base_target.parse::<i64>() {
-        json!(num)
-    } else if base_target.starts_with('@') {
-        json!(base_target)
-    } else {
-        json!(format!("@{base_target}"))
-    };
+    let (chat_val, _, _) =
+        resolve_bot_api_chat_target(chat_target).map_err(AppError::bad_request)?;
     match norm {
         "edit" => {
             let clean_text = new_text.unwrap_or("").trim();
@@ -2304,10 +3926,8 @@ pub async fn perform_bot_message_action(
                 "message_id": message_id,
                 "text": clean_text,
             });
-            match parse_mode.trim().to_ascii_lowercase().as_str() {
-                "html" => body["parse_mode"] = json!("HTML"),
-                "markdown" | "md" => body["parse_mode"] = json!("Markdown"),
-                _ => {}
+            if let Some(pm) = normalize_bot_api_parse_mode(parse_mode) {
+                body["parse_mode"] = json!(pm);
             }
             if disable_web_page_preview {
                 body["disable_web_page_preview"] = json!(true);
@@ -2391,7 +4011,41 @@ pub async fn perform_bot_message_action(
     Ok(norm)
 }
 
-/// 确定性规则匹配引擎：按顺序匹配启用的 Bot 规则（命令支持 `/start@botname arg`，`contains` 支持 `|` 或 `，` 多关键词，`fallback` 仅匹配非回调普通消息）。
+/// 提取斜杠命令后的附带参数（如 `/start kol_alice` -> `"kol_alice"`，`/order@bot 1001` -> `"1001"`）。
+pub fn extract_bot_command_args(incoming_text: &str) -> String {
+    let trimmed = incoming_text.trim();
+    if !trimmed.starts_with('/') {
+        return String::new();
+    }
+    match trimmed.split_once(char::is_whitespace) {
+        Some((_, rest)) => rest.trim().to_string(),
+        None => String::new(),
+    }
+}
+
+/// 匹配带参命令规则的参数表达式（大小写不敏感；支持 `|` / `,` 多值、前缀通配 `kol_*` 以及全参通配 `*`）。
+pub fn bot_command_arg_matches(want_arg: &str, incoming_arg: &str) -> bool {
+    let inc = incoming_arg.trim().to_ascii_lowercase();
+    if inc.is_empty() {
+        return false;
+    }
+    want_arg
+        .split(['|', ',', '，'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .any(|pat| {
+            let pat_lower = pat.to_ascii_lowercase();
+            if pat_lower == "*" {
+                true
+            } else if let Some(prefix) = pat_lower.strip_suffix('*') {
+                !prefix.is_empty() && inc.starts_with(prefix)
+            } else {
+                inc == pat_lower
+            }
+        })
+}
+
+/// 确定性规则匹配引擎：按顺序匹配启用的 Bot 规则（命令支持 `/start@botname arg` 及带参精确/通配路由，如 `/start vip`、`/start kol_*`；`contains` 支持 `|` 或 `，` 多关键词；`fallback` 仅匹配非回调普通消息）。
 #[cfg(test)]
 pub fn match_bot_auto_reply(
     rules: &[BotAutoReplyRule],
@@ -2432,25 +4086,61 @@ pub fn match_bot_auto_reply_in_chat(
                 if is_callback {
                     continue;
                 }
-                let want = r
-                    .pattern
-                    .trim()
-                    .trim_start_matches('/')
-                    .to_ascii_lowercase();
-                if want.is_empty() {
+                let trimmed_pat = r.pattern.trim();
+                let (raw_cmd, want_arg_opt) = match trimmed_pat.split_once(char::is_whitespace) {
+                    Some((c, a)) => {
+                        let a_trim = a.trim();
+                        (c, if a_trim.is_empty() { None } else { Some(a_trim) })
+                    }
+                    None => (trimmed_pat, None),
+                };
+                let want_cmd = raw_cmd.trim_start_matches('/').to_ascii_lowercase();
+                if want_cmd.is_empty() {
                     continue;
                 }
-                if let Some(first_token) = text.split_whitespace().next() {
-                    if let Some(cmd_part) = first_token.strip_prefix('/') {
-                        let (cmd_name, target_bot) = match cmd_part.split_once('@') {
-                            Some((c, b)) => (c.to_ascii_lowercase(), Some(b.to_ascii_lowercase())),
-                            None => (cmd_part.to_ascii_lowercase(), None),
-                        };
-                        let bot_ok = match target_bot {
-                            None => true,
-                            Some(ref tb) => bot_un_lower.is_empty() || tb == &bot_un_lower,
-                        };
-                        if cmd_name == want && bot_ok {
+                let (first_token, incoming_arg) = match text.split_once(char::is_whitespace) {
+                    Some((f, rest)) => (f, rest.trim()),
+                    None => (text, ""),
+                };
+                if let Some(cmd_part) = first_token.strip_prefix('/') {
+                    let (cmd_name, target_bot) = match cmd_part.split_once('@') {
+                        Some((c, b)) => (c.to_ascii_lowercase(), Some(b.to_ascii_lowercase())),
+                        None => (cmd_part.to_ascii_lowercase(), None),
+                    };
+                    let bot_ok = match target_bot {
+                        None => true,
+                        Some(ref tb) => bot_un_lower.is_empty() || tb == &bot_un_lower,
+                    };
+                    if cmd_name == want_cmd && bot_ok {
+                        if let Some(want_arg) = want_arg_opt {
+                            if bot_command_arg_matches(want_arg, incoming_arg) {
+                                return Some(idx);
+                            }
+                        } else {
+                            // 裸命令（如 `/start`）遇到带参深链输入（如 `/start vip`）时，优先向前探测更精准的带参命令规则
+                            if !incoming_arg.is_empty() {
+                                for (sub_idx, sub_r) in rules.iter().enumerate().skip(idx + 1) {
+                                    if !sub_r.enabled
+                                        || sub_r.match_type != "command"
+                                        || !bot_rule_matches_chat_type(sub_r, chat_type)
+                                    {
+                                        continue;
+                                    }
+                                    if let Some((sc, sa)) =
+                                        sub_r.pattern.trim().split_once(char::is_whitespace)
+                                    {
+                                        let sc_norm =
+                                            sc.trim_start_matches('/').to_ascii_lowercase();
+                                        let sa_trim = sa.trim();
+                                        if sc_norm == cmd_name
+                                            && !sa_trim.is_empty()
+                                            && bot_command_arg_matches(sa_trim, incoming_arg)
+                                        {
+                                            return Some(sub_idx);
+                                        }
+                                    }
+                                }
+                            }
                             return Some(idx);
                         }
                     }
@@ -2479,7 +4169,7 @@ pub fn match_bot_auto_reply_in_chat(
                 if is_callback {
                     continue;
                 }
-                if let Ok(re) = Regex::new(r.pattern.trim()) {
+                if let Ok(re) = compile_bot_regex_cached(r.pattern.trim()) {
                     if re.is_match(text) {
                         return Some(idx);
                     }
@@ -2494,6 +4184,44 @@ pub fn match_bot_auto_reply_in_chat(
         }
     }
     fallback_idx
+}
+
+/// 在流式字节上限与读取超时约束下读取 Bot API HTTP 响应体，杜绝异常代理返回巨型响应体触发 OOM。
+async fn read_bot_api_response_bytes(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    timeout_secs: u64,
+    timeout_label: &str,
+) -> Result<Vec<u8>, BotApiError> {
+    let bytes = crate::notify::read_bounded_response_bytes(
+        resp,
+        max_bytes.saturating_add(1),
+        timeout_secs,
+    )
+    .await
+    .map_err(|e| {
+        if e.contains("超时") {
+            BotApiError {
+                code: 408,
+                description: timeout_label.to_string(),
+                retry_after: None,
+            }
+        } else {
+            BotApiError {
+                code: 502,
+                description: format!("读取响应失败: {e}"),
+                retry_after: None,
+            }
+        }
+    })?;
+    if bytes.len() > max_bytes {
+        return Err(BotApiError {
+            code: 502,
+            description: "Bot API 响应体超过安全上限".to_string(),
+            retry_after: None,
+        });
+    }
+    Ok(bytes)
 }
 
 /// 调用官方 Telegram Bot API（自动遵循全局 SOCKS5/HTTP 代理设置，带超时与有界响应体保护）。
@@ -2530,30 +4258,18 @@ pub async fn call_bot_api(
     })?
     .map_err(|e| BotApiError {
         code: 502,
-        description: format!("网络请求失败: {e}"),
+        description: format!("网络请求失败: {}", format_bot_reqwest_error(e)),
         retry_after: None,
     })?;
 
     let status = resp.status().as_u16();
-    let body_bytes = tokio::time::timeout(Duration::from_secs(15), resp.bytes())
-        .await
-        .map_err(|_| BotApiError {
-            code: 408,
-            description: "读取 Bot API 响应体超时".to_string(),
-            retry_after: None,
-        })?
-        .map_err(|e| BotApiError {
-            code: 502,
-            description: format!("读取响应失败: {e}"),
-            retry_after: None,
-        })?;
-    if body_bytes.len() > 8 * 1024 * 1024 {
-        return Err(BotApiError {
-            code: 502,
-            description: "Bot API 响应体超过安全上限".to_string(),
-            retry_after: None,
-        });
-    }
+    let body_bytes = read_bot_api_response_bytes(
+        resp,
+        8 * 1024 * 1024,
+        15,
+        "读取 Bot API 响应体超时",
+    )
+    .await?;
     let v: Value = serde_json::from_slice(&body_bytes).map_err(|_| BotApiError {
         code: status,
         description: format!(
@@ -2600,6 +4316,41 @@ pub struct BotLiveSnapshot {
     pub commands: Vec<BotCommandItem>,
     pub short_description: String,
     pub description: String,
+}
+
+/// 将在线拉取的 [`BotLiveSnapshot`] 统一回写至托管 Bot 记录：
+/// 1. 同步 Bot 基础元数据、指令集与 Webhook 运行态并将状态复位为 `"正常"`；
+/// 2. 若远程 Webhook 已清空，顺带清除本地残留的过期 `webhook_secret`；
+/// 3. 若远程已激活 Webhook 且本地仍标记开启长轮询，自动关闭 `polling_enabled` 并返回 `true`，
+///    提示调用方同步停止本地长轮询协程，避免 Telegram `409 Conflict` 冲突死循环。
+pub fn apply_bot_live_snapshot(
+    bot: &mut crate::models::ManagedBotRecord,
+    snap: BotLiveSnapshot,
+) -> bool {
+    bot.bot_user_id = snap.bot_user_id;
+    bot.username = snap.username;
+    bot.name = snap.name;
+    bot.short_description = snap.short_description;
+    bot.description = snap.description;
+    bot.can_join_groups = snap.can_join_groups;
+    bot.can_read_all_group_messages = snap.can_read_all_group_messages;
+    bot.supports_inline_queries = snap.supports_inline_queries;
+    bot.webhook_url = snap.webhook_url;
+    bot.webhook_pending_count = snap.webhook_pending_count;
+    bot.webhook_last_error = snap.webhook_last_error;
+    bot.commands = snap.commands;
+    bot.status = "正常".to_string();
+    bot.last_error.clear();
+    bot.updated_at = crate::storage::now_str();
+    if bot.webhook_url.trim().is_empty() {
+        bot.webhook_secret.clear();
+        false
+    } else if bot.polling_enabled {
+        bot.polling_enabled = false;
+        true
+    } else {
+        false
+    }
 }
 
 pub async fn fetch_bot_full_snapshot(
@@ -2980,7 +4731,7 @@ pub async fn set_bot_webhook_on_tg(
     let mut body = json!({
         "url": url,
         "drop_pending_updates": drop_pending_updates,
-        "allowed_updates": ["message", "callback_query", "my_chat_member", "chat_join_request", "inline_query", "pre_checkout_query"],
+        "allowed_updates": ["message", "edited_message", "channel_post", "callback_query", "my_chat_member", "chat_join_request", "inline_query", "pre_checkout_query", "business_connection", "business_message"],
     });
     if let Some(mc) = max_connections {
         body["max_connections"] = json!(mc.clamp(1, 100));
@@ -3021,27 +4772,15 @@ pub async fn delete_bot_webhook_on_tg(
     Ok(())
 }
 
-/// 通过 `getChat` 验证并解析已知的 `chat_id` 或 `@channelusername`，返回标准化 [`BotSubscriberRecord`]。
+/// 通过 `getChat` 验证并解析已知的 `chat_id`（支持自动剥离 `#topic_id`）或 `@channelusername`，返回标准化 [`BotSubscriberRecord`]。
 pub async fn fetch_bot_chat_info(
     settings: &AppSettings,
     token: &str,
     bot_id: &str,
     chat_target: &str,
 ) -> AppResult<BotSubscriberRecord> {
-    let clean = chat_target.trim();
-    if clean.is_empty() {
-        return Err(AppError::bad_request("请输入有效的 Chat ID 或公开 @频道名"));
-    }
-    let chat_val: Value = if let Ok(num) = clean.parse::<i64>() {
-        json!(num)
-    } else {
-        let handle = if clean.starts_with('@') {
-            clean.to_string()
-        } else {
-            format!("@{clean}")
-        };
-        json!(handle)
-    };
+    let (chat_val, _, _) = resolve_bot_api_chat_target(chat_target)
+        .map_err(|msg| AppError::bad_request(msg))?;
     let res = call_bot_api(settings, token, "getChat", json!({ "chat_id": chat_val }), 15)
         .await
         .map_err(BotApiError::into_app_error)?;
@@ -3289,28 +5028,89 @@ pub async fn send_bot_message_full(
     reply_to_message_id: Option<i64>,
     has_spoiler: bool,
 ) -> Result<i64, BotApiError> {
-    let (clean_target, thread_id) = parse_bot_chat_target_and_thread(chat_target);
-    if clean_target.is_empty() {
-        return Err(BotApiError {
+    send_bot_message_full_with_effect(
+        settings,
+        token,
+        chat_target,
+        text,
+        parse_mode,
+        photo_url,
+        reply_markup,
+        disable_web_page_preview,
+        disable_notification,
+        protect_content,
+        reply_to_message_id,
+        has_spoiler,
+        None,
+    )
+    .await
+}
+
+/// 通过指定 Bot 发送文字或配图消息并附带可选 Telegram Bot API 7.4+ 私聊全屏动效（`message_effect_id`，群/频道自动忽略防止 400）。
+#[allow(clippy::too_many_arguments)]
+pub async fn send_bot_message_full_with_effect(
+    settings: &AppSettings,
+    token: &str,
+    chat_target: &str,
+    text: &str,
+    parse_mode: &str,
+    photo_url: Option<&str>,
+    reply_markup: Option<Value>,
+    disable_web_page_preview: bool,
+    disable_notification: bool,
+    protect_content: bool,
+    reply_to_message_id: Option<i64>,
+    has_spoiler: bool,
+    message_effect_id: Option<&str>,
+) -> Result<i64, BotApiError> {
+    send_bot_message_ext(
+        settings,
+        token,
+        chat_target,
+        text,
+        parse_mode,
+        photo_url,
+        reply_markup,
+        disable_web_page_preview,
+        disable_notification,
+        protect_content,
+        reply_to_message_id,
+        has_spoiler,
+        message_effect_id,
+        None,
+    )
+    .await
+}
+
+/// 通过指定 Bot 发送文字或配图消息的完整扩展入口：支持 `message_effect_id` 私聊全屏动效与 Telegram Business Bot API 7.2+ `business_connection_id` 商业号代回。
+#[allow(clippy::too_many_arguments)]
+pub async fn send_bot_message_ext(
+    settings: &AppSettings,
+    token: &str,
+    chat_target: &str,
+    text: &str,
+    parse_mode: &str,
+    photo_url: Option<&str>,
+    reply_markup: Option<Value>,
+    disable_web_page_preview: bool,
+    disable_notification: bool,
+    protect_content: bool,
+    reply_to_message_id: Option<i64>,
+    has_spoiler: bool,
+    message_effect_id: Option<&str>,
+    business_connection_id: Option<&str>,
+) -> Result<i64, BotApiError> {
+    let (chat_id_val, _, thread_id) =
+        resolve_bot_api_chat_target(chat_target).map_err(|description| BotApiError {
             code: 400,
-            description: "目标 Chat ID 或 @频道名不能为空".to_string(),
+            description,
             retry_after: None,
-        });
-    }
-    let chat_id_val: Value = if let Ok(num) = clean_target.parse::<i64>() {
-        json!(num)
-    } else if clean_target.starts_with('@') {
-        json!(clean_target)
-    } else {
-        json!(format!("@{clean_target}"))
-    };
-    let pm_opt = match parse_mode.trim().to_ascii_lowercase().as_str() {
-        "html" => Some("HTML"),
-        "markdown" => Some("Markdown"),
-        "markdownv2" => Some("MarkdownV2"),
-        _ => None,
-    };
+        })?;
+    let pm_opt = normalize_bot_api_parse_mode(parse_mode);
     let photo = photo_url.map(str::trim).filter(|s| !s.is_empty());
+    let bcid_clean = business_connection_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     let (method, mut body) = if let Some(purl) = photo {
         let mut b = json!({
@@ -3333,6 +5133,9 @@ pub async fn send_bot_message_full(
         });
         ("sendMessage", b)
     };
+    if let Some(bcid) = bcid_clean {
+        body["business_connection_id"] = json!(bcid);
+    }
     if let Some(tid) = thread_id {
         body["message_thread_id"] = json!(tid);
     }
@@ -3342,10 +5145,72 @@ pub async fn send_bot_message_full(
     if let Some(rm) = reply_markup {
         body["reply_markup"] = rm;
     }
+    // Telegram Business 商业号代回不支持 message_effect_id，仅普通私聊附加动效防止 HTTP 400
+    if bcid_clean.is_none() {
+        if let Some(eid) = resolve_private_message_effect_id(chat_target, message_effect_id) {
+            body["message_effect_id"] = json!(eid);
+        }
+    }
     apply_bot_photo_spoiler(&mut body, photo.is_some(), has_spoiler);
     apply_bot_reply_parameters(&mut body, reply_to_message_id);
     let res = call_bot_api(settings, token, method, body, 20).await?;
     Ok(res.get("message_id").and_then(|v| v.as_i64()).unwrap_or(0))
+}
+
+/// 原位编辑 Bot 已发出的回调菜单消息（先试 `editMessageText`，遇媒体配文自动回退 `editMessageCaption`；无按钮时显式清空旧内联键盘）。
+async fn edit_bot_callback_message_in_place(
+    settings: &AppSettings,
+    token: &str,
+    chat_id: i64,
+    message_id: i64,
+    text: &str,
+    parse_mode: &str,
+    inline_buttons: &[Vec<BotInlineButton>],
+) -> Result<i64, BotApiError> {
+    let clean_text = text.trim();
+    let markup = build_inline_keyboard_markup(inline_buttons)
+        .unwrap_or_else(|| json!({ "inline_keyboard": [] }));
+    let mut body = json!({
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "text": clean_text,
+        "reply_markup": markup.clone(),
+    });
+    if let Some(pm) = normalize_bot_api_parse_mode(parse_mode) {
+        body["parse_mode"] = json!(pm);
+    }
+    match call_bot_api(settings, token, "editMessageText", body, 15).await {
+        Ok(_) => Ok(message_id),
+        Err(err) if err.description.to_lowercase().contains("message is not modified") => {
+            Ok(message_id)
+        }
+        Err(err) if is_bot_edit_text_media_fallback_error(&err.description) => {
+            if clean_text.encode_utf16().count() > 1024 {
+                return Err(err);
+            }
+            let mut cap_body = build_bot_edit_caption_payload(
+                json!(chat_id),
+                message_id,
+                clean_text,
+                parse_mode,
+                Some(inline_buttons),
+            );
+            cap_body["reply_markup"] = markup;
+            match call_bot_api(settings, token, "editMessageCaption", cap_body, 15).await {
+                Ok(_) => Ok(message_id),
+                Err(cap_err)
+                    if cap_err
+                        .description
+                        .to_lowercase()
+                        .contains("message is not modified") =>
+                {
+                    Ok(message_id)
+                }
+                Err(cap_err) => Err(cap_err),
+            }
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// 静默置顶 Bot 刚发出的群组/频道消息（`pinChatMessage`，自动剥离 `#topic_id`，无管理权限时由调用方容错忽略）。
@@ -3358,14 +5223,12 @@ pub async fn pin_bot_chat_message(
     if message_id <= 0 {
         return Ok(());
     }
-    let (clean_target, _) = parse_bot_chat_target_and_thread(chat_target);
-    let chat_id_val: Value = if let Ok(num) = clean_target.parse::<i64>() {
-        json!(num)
-    } else if clean_target.starts_with('@') {
-        json!(clean_target)
-    } else {
-        json!(format!("@{clean_target}"))
-    };
+    let (chat_id_val, _, _) =
+        resolve_bot_api_chat_target(chat_target).map_err(|description| BotApiError {
+            code: 400,
+            description,
+            retry_after: None,
+        })?;
     let _ = call_bot_api(
         settings,
         token,
@@ -3558,11 +5421,8 @@ pub fn build_multipart_send_photo_body_ext(
     if !caption.trim().is_empty() {
         push_field("caption", caption);
     }
-    match parse_mode.trim().to_ascii_lowercase().as_str() {
-        "html" => push_field("parse_mode", "HTML"),
-        "markdown" => push_field("parse_mode", "Markdown"),
-        "markdownv2" => push_field("parse_mode", "MarkdownV2"),
-        _ => {}
+    if let Some(pm) = normalize_bot_api_parse_mode(parse_mode) {
+        push_field("parse_mode", pm);
     }
     if disable_notification {
         push_field("disable_notification", "true");
@@ -3588,10 +5448,15 @@ pub fn build_multipart_send_photo_body_ext(
     } else {
         safe_name
     };
+    let ct = if content_type.trim().is_empty() || content_type.chars().any(|c| c.is_control()) {
+        "image/jpeg"
+    } else {
+        content_type.trim()
+    };
     body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
     body.extend_from_slice(
         format!(
-            "Content-Disposition: form-data; name=\"photo\"; filename=\"{final_name}\"\r\nContent-Type: {content_type}\r\n\r\n"
+            "Content-Disposition: form-data; name=\"photo\"; filename=\"{final_name}\"\r\nContent-Type: {ct}\r\n\r\n"
         )
         .as_bytes(),
     );
@@ -3656,6 +5521,11 @@ pub async fn send_bot_photo_bytes_ext(
             retry_after: None,
         });
     }
+    resolve_bot_api_chat_target(chat_target).map_err(|description| BotApiError {
+        code: 400,
+        description,
+        retry_after: None,
+    })?;
     let client = build_telegram_bot_client(settings).map_err(|e| BotApiError {
         code: 500,
         description: e.to_string(),
@@ -3695,22 +5565,12 @@ pub async fn send_bot_photo_bytes_ext(
     })?
     .map_err(|e| BotApiError {
         code: 502,
-        description: format!("网络请求失败: {e}"),
+        description: format!("网络请求失败: {}", format_bot_reqwest_error(e)),
         retry_after: None,
     })?;
     let status = resp.status().as_u16();
-    let bytes = tokio::time::timeout(Duration::from_secs(15), resp.bytes())
-        .await
-        .map_err(|_| BotApiError {
-            code: 408,
-            description: "读取上传响应超时".to_string(),
-            retry_after: None,
-        })?
-        .map_err(|e| BotApiError {
-            code: 502,
-            description: format!("读取响应失败: {e}"),
-            retry_after: None,
-        })?;
+    let bytes =
+        read_bot_api_response_bytes(resp, 4 * 1024 * 1024, 15, "读取上传响应超时").await?;
     let v: Value = serde_json::from_slice(&bytes).map_err(|_| BotApiError {
         code: status,
         description: format!("Bot API 返回非 JSON 响应 (HTTP {status})"),
@@ -3819,11 +5679,8 @@ pub fn build_multipart_send_document_body(
     if !caption.trim().is_empty() {
         push_field("caption", caption);
     }
-    match parse_mode.trim().to_ascii_lowercase().as_str() {
-        "html" => push_field("parse_mode", "HTML"),
-        "markdown" => push_field("parse_mode", "Markdown"),
-        "markdownv2" => push_field("parse_mode", "MarkdownV2"),
-        _ => {}
+    if let Some(pm) = normalize_bot_api_parse_mode(parse_mode) {
+        push_field("parse_mode", pm);
     }
     if disable_notification {
         push_field("disable_notification", "true");
@@ -3886,6 +5743,11 @@ pub async fn send_bot_document_bytes(
             retry_after: None,
         });
     }
+    resolve_bot_api_chat_target(chat_target).map_err(|description| BotApiError {
+        code: 400,
+        description,
+        retry_after: None,
+    })?;
     let client = build_telegram_bot_client(settings).map_err(|e| BotApiError {
         code: 500,
         description: e.to_string(),
@@ -3924,22 +5786,12 @@ pub async fn send_bot_document_bytes(
     })?
     .map_err(|e| BotApiError {
         code: 502,
-        description: format!("网络请求失败: {e}"),
+        description: format!("网络请求失败: {}", format_bot_reqwest_error(e)),
         retry_after: None,
     })?;
     let status = resp.status().as_u16();
-    let bytes = tokio::time::timeout(Duration::from_secs(15), resp.bytes())
-        .await
-        .map_err(|_| BotApiError {
-            code: 408,
-            description: "读取上传响应超时".to_string(),
-            retry_after: None,
-        })?
-        .map_err(|e| BotApiError {
-            code: 502,
-            description: format!("读取响应失败: {e}"),
-            retry_after: None,
-        })?;
+    let bytes =
+        read_bot_api_response_bytes(resp, 4 * 1024 * 1024, 15, "读取上传响应超时").await?;
     let v: Value = serde_json::from_slice(&bytes).map_err(|_| BotApiError {
         code: status,
         description: format!("Bot API 返回非 JSON 响应 (HTTP {status})"),
@@ -4005,14 +5857,12 @@ pub async fn send_bot_document_file_id(
     disable_notification: bool,
     protect_content: bool,
 ) -> Result<i64, BotApiError> {
-    let (clean_target, thread_id) = parse_bot_chat_target_and_thread(chat_target);
-    let chat_id_val: Value = if let Ok(num) = clean_target.parse::<i64>() {
-        json!(num)
-    } else if clean_target.starts_with('@') {
-        json!(clean_target)
-    } else {
-        json!(format!("@{clean_target}"))
-    };
+    let (chat_id_val, _, thread_id) =
+        resolve_bot_api_chat_target(chat_target).map_err(|description| BotApiError {
+            code: 400,
+            description,
+            retry_after: None,
+        })?;
     let mut body = json!({
         "chat_id": chat_id_val,
         "document": file_id,
@@ -4025,11 +5875,8 @@ pub async fn send_bot_document_file_id(
     if !caption.trim().is_empty() {
         body["caption"] = json!(caption);
     }
-    match parse_mode.trim().to_ascii_lowercase().as_str() {
-        "html" => body["parse_mode"] = json!("HTML"),
-        "markdown" => body["parse_mode"] = json!("Markdown"),
-        "markdownv2" => body["parse_mode"] = json!("MarkdownV2"),
-        _ => {}
+    if let Some(pm) = normalize_bot_api_parse_mode(parse_mode) {
+        body["parse_mode"] = json!(pm);
     }
     if let Some(rm) = build_inline_keyboard_markup(inline_buttons) {
         body["reply_markup"] = rm;
@@ -4073,14 +5920,14 @@ pub fn validate_and_build_bot_poll_payload(
     chat_target: &str,
     cfg: &BotPollConfig,
 ) -> AppResult<Value> {
-    let (clean_target, thread_id) = parse_bot_chat_target_and_thread(chat_target);
-    if clean_target.is_empty() {
-        return Err(AppError::bad_request("目标 Chat ID 或 @频道名不能为空"));
-    }
+    let (chat_id_val, _, thread_id) =
+        resolve_bot_api_chat_target(chat_target).map_err(AppError::bad_request)?;
     let question = cfg.question.trim();
-    let q_len = question.chars().count();
-    if q_len == 0 || q_len > 300 {
-        return Err(AppError::bad_request("投票问题需为 1–300 个字符"));
+    let q_units = question.encode_utf16().count();
+    if q_units == 0 || q_units > 300 {
+        return Err(AppError::bad_request(
+            "投票问题需为 1–300 个 UTF-16 字符单位（部分表情占 2 单位）",
+        ));
     }
     let clean_opts: Vec<String> = cfg
         .options
@@ -4091,11 +5938,17 @@ pub fn validate_and_build_bot_poll_payload(
     if clean_opts.len() < 2 || clean_opts.len() > 10 {
         return Err(AppError::bad_request("投票选项数量必须为 2–10 项"));
     }
+    let mut seen_opts = std::collections::HashSet::new();
     for (idx, opt) in clean_opts.iter().enumerate() {
-        if opt.chars().count() > 100 {
+        if opt.encode_utf16().count() > 100 {
             return Err(AppError::bad_request(format!(
-                "第 {} 个投票选项超过 Telegram 100 字符上限",
+                "第 {} 个投票选项超过 Telegram 100 个 UTF-16 字符单位上限",
                 idx + 1
+            )));
+        }
+        if !seen_opts.insert(opt.to_lowercase()) {
+            return Err(AppError::bad_request(format!(
+                "投票选项存在重复内容：「{opt}」"
             )));
         }
     }
@@ -4105,17 +5958,12 @@ pub fn validate_and_build_bot_poll_payload(
         _ => return Err(AppError::bad_request("投票类型仅支持 regular（普通投票）或 quiz（有奖测验）")),
     };
     let explanation = cfg.explanation.trim();
-    if explanation.chars().count() > 200 {
-        return Err(AppError::bad_request("测验答案解析不能超过 200 字符"));
+    if explanation.encode_utf16().count() > 200 {
+        return Err(AppError::bad_request(
+            "测验答案解析不能超过 200 个 UTF-16 字符单位",
+        ));
     }
 
-    let chat_id_val: Value = if let Ok(num) = clean_target.parse::<i64>() {
-        json!(num)
-    } else if clean_target.starts_with('@') {
-        json!(clean_target)
-    } else {
-        json!(format!("@{clean_target}"))
-    };
     let option_objs: Vec<Value> = clean_opts.iter().map(|t| json!({ "text": t })).collect();
     let mut body = json!({
         "chat_id": chat_id_val,
@@ -4355,7 +6203,7 @@ pub async fn fetch_bot_chat_administrators(
     token: &str,
     chat_id: i64,
 ) -> AppResult<BotChatActionOutcome> {
-    if chat_id >= 0 {
+    if chat_id >= 0 || chat_id == i64::MIN {
         return Err(AppError::bad_request(
             "查询管理员花名册仅支持群组/频道（需负数 Chat ID）",
         ));
@@ -4496,7 +6344,7 @@ pub async fn set_bot_default_admin_rights_on_tg(
 
 /// 校验作废群组/频道泄露邀请链接参数（`revokeChatInviteLink`）。
 pub fn validate_bot_revoke_invite_link(chat_id: i64, raw_link: &str) -> AppResult<String> {
-    if chat_id >= 0 {
+    if chat_id >= 0 || chat_id == i64::MIN {
         return Err(AppError::bad_request(
             "作废邀请链接仅支持群组或频道（负数 Chat ID）",
         ));
@@ -4510,7 +6358,10 @@ pub fn validate_bot_revoke_invite_link(chat_id: i64, raw_link: &str) -> AppResul
             "请粘贴有效的 Telegram 邀请链接（如 https://t.me/+...）",
         ));
     }
-    let normalized = if trimmed.starts_with("t.me/") || trimmed.starts_with("telegram.me/") {
+    let trimmed_lower = trimmed.to_ascii_lowercase();
+    let normalized = if trimmed_lower.starts_with("t.me/")
+        || trimmed_lower.starts_with("telegram.me/")
+    {
         format!("https://{trimmed}")
     } else {
         trimmed.to_string()
@@ -4565,7 +6416,7 @@ pub fn validate_bot_subscription_invite_params(
     subscription_price: Option<u32>,
     subscription_period: Option<u64>,
 ) -> AppResult<(u32, u64, Option<String>)> {
-    if chat_id >= 0 {
+    if chat_id >= 0 || chat_id == i64::MIN {
         return Err(AppError::bad_request(
             "Telegram Stars 包月付费订阅邀请链接仅支持频道（负数 Chat ID，如 -100...）",
         ));
@@ -4650,7 +6501,7 @@ pub fn validate_bot_chat_action_params_ext(
     creates_join_request: bool,
     target_user_id: Option<i64>,
 ) -> AppResult<&'static str> {
-    if chat_id == 0 {
+    if chat_id == 0 || chat_id == i64::MIN {
         return Err(AppError::bad_request("无效的目标 Chat ID"));
     }
     let normalized = match action.trim().to_ascii_lowercase().as_str() {
@@ -4765,7 +6616,7 @@ pub async fn perform_bot_chat_governance(
     title: Option<&str>,
     description: Option<&str>,
 ) -> AppResult<BotChatActionOutcome> {
-    if chat_id == 0 {
+    if chat_id == 0 || chat_id == i64::MIN {
         return Err(AppError::bad_request("无效的目标 Chat ID"));
     }
     let (clean_title, clean_desc) = validate_bot_chat_governance_text(action, title, description)?;
@@ -4895,7 +6746,7 @@ pub async fn set_bot_chat_photo_bytes(
     chat_id: i64,
     jpeg_bytes: &[u8],
 ) -> AppResult<()> {
-    if chat_id >= 0 {
+    if chat_id >= 0 || chat_id == i64::MIN {
         return Err(AppError::bad_request("更换头像仅支持群组或频道（负数 Chat ID）"));
     }
     if jpeg_bytes.is_empty() || jpeg_bytes.len() > 10 * 1024 * 1024 {
@@ -4920,12 +6771,16 @@ pub async fn set_bot_chat_photo_bytes(
     )
     .await
     .map_err(|_| AppError::bad_request("上传群组/频道头像超时"))?
-    .map_err(|e| AppError::bad_request(format!("上传群组/频道头像网络失败: {e}")))?;
+    .map_err(|e| {
+        AppError::bad_request(format!(
+            "上传群组/频道头像网络失败: {}",
+            format_bot_reqwest_error(e)
+        ))
+    })?;
     let status = resp.status().as_u16();
-    let bytes = tokio::time::timeout(Duration::from_secs(15), resp.bytes())
+    let bytes = read_bot_api_response_bytes(resp, 2 * 1024 * 1024, 15, "读取头像上传响应超时")
         .await
-        .map_err(|_| AppError::bad_request("读取头像上传响应超时"))?
-        .map_err(|e| AppError::bad_request(format!("读取头像响应失败: {e}")))?;
+        .map_err(|e| AppError::bad_request(e.description))?;
     let v: Value = serde_json::from_slice(&bytes)
         .map_err(|_| AppError::bad_request(format!("Bot API 返回非 JSON 响应 (HTTP {status})")))?;
     if v.get("ok").and_then(Value::as_bool).unwrap_or(false) {
@@ -4951,7 +6806,7 @@ pub fn validate_bot_forum_topic_params(
     icon_color: Option<u32>,
     thread_id: Option<i64>,
 ) -> AppResult<(String, Option<u32>, i64)> {
-    if chat_id >= 0 {
+    if chat_id >= 0 || chat_id == i64::MIN {
         return Err(AppError::bad_request(
             "论坛子话题管理仅支持开启话题模式的超级群（负数 Chat ID，如 -100...）",
         ));
@@ -5173,7 +7028,13 @@ pub async fn perform_bot_chat_action_ext(
     }
     if matches!(
         norm,
-        "mute_1h" | "mute_24h" | "unmute_member" | "ban_member" | "unban_member"
+        "mute_1h"
+            | "mute_24h"
+            | "unmute_member"
+            | "ban_member"
+            | "unban_member"
+            | "approve_join_request"
+            | "decline_join_request"
     ) {
         let uid = target_user_id.unwrap_or(0);
         match norm {
@@ -5487,6 +7348,9 @@ pub fn classify_bot_group_audit_status(
     rights: Option<&BotChatRightsSnapshot>,
     err_code: Option<u16>,
 ) -> (&'static str, bool) {
+    if err_code == Some(401) {
+        return ("Token异常", false);
+    }
     if err_code == Some(403) {
         return ("已移出/无权限", true);
     }
@@ -5542,7 +7406,7 @@ pub async fn audit_single_bot_group(
         }
     }
 
-    if err_code != Some(403) {
+    if !matches!(err_code, Some(401 | 403)) {
         if let Ok(cnt_val) = call_bot_api(
             settings,
             token,
@@ -5556,22 +7420,13 @@ pub async fn audit_single_bot_group(
                 member_count = Some(cnt.max(0));
             }
         }
-        let resolved_uid = if bot_user_id > 0 {
-            Some(bot_user_id)
-        } else {
-            token
-                .trim()
-                .split(':')
-                .next()
-                .and_then(|p| p.parse::<i64>().ok())
-                .filter(|&id| id > 0)
-        };
-        if let Some(buid) = resolved_uid {
+        let resolved_uid = resolve_bot_user_id(bot_user_id, token);
+        if resolved_uid > 0 {
             match call_bot_api(
                 settings,
                 token,
                 "getChatMember",
-                json!({ "chat_id": sub.chat_id, "user_id": buid }),
+                json!({ "chat_id": sub.chat_id, "user_id": resolved_uid }),
                 12,
             )
             .await
@@ -5800,6 +7655,9 @@ pub fn validate_bot_stars_invoice(cfg: &BotStarsInvoiceConfig) -> AppResult<serd
     } else {
         cfg.price_label.trim()
     };
+    if price_label.chars().count() > 64 {
+        return Err(AppError::bad_request("价格项标签（price_label）不能超过 64 个字符"));
+    }
     let mut body = json!({
         "title": title,
         "description": desc,
@@ -5809,6 +7667,9 @@ pub fn validate_bot_stars_invoice(cfg: &BotStarsInvoiceConfig) -> AppResult<serd
         "prices": [{ "label": price_label, "amount": cfg.amount }],
     });
     if let Some(photo) = cfg.photo_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if photo.chars().count() > 2048 {
+            return Err(AppError::bad_request("商品配图链接不能超过 2048 字符"));
+        }
         validate_webhook_url(photo)?;
         body["photo_url"] = json!(photo);
     }
@@ -5832,7 +7693,7 @@ pub async fn create_bot_stars_invoice_link(
         .ok_or_else(|| AppError::internal("Telegram 未返回有效的 Stars 收款链接"))
 }
 
-/// 直接向指定用户或群/频道发送 Telegram Stars 原生付款卡片（`sendInvoice`），返回消息 ID。
+/// 直接向指定用户或群/频道发送 Telegram Stars 原生付款卡片（`sendInvoice`），支持论坛话题 `chat_id#topic_id`，返回消息 ID。
 pub async fn send_bot_stars_invoice(
     settings: &AppSettings,
     token: &str,
@@ -5844,7 +7705,16 @@ pub async fn send_bot_stars_invoice(
         description: e.to_string(),
         retry_after: None,
     })?;
-    body["chat_id"] = json!(chat_id.trim());
+    let (chat_id_val, _, thread_id) =
+        resolve_bot_api_chat_target(chat_id).map_err(|description| BotApiError {
+            code: 400,
+            description,
+            retry_after: None,
+        })?;
+    body["chat_id"] = chat_id_val;
+    if let Some(tid) = thread_id {
+        body["message_thread_id"] = json!(tid);
+    }
     if cfg.protect_content {
         body["protect_content"] = json!(true);
     }
@@ -5899,12 +7769,12 @@ pub fn parse_star_transactions_value(val: &Value) -> BotStarsLedgerSummary {
         let date = chrono::DateTime::from_timestamp(date_ts, 0)
             .map(|dt| dt.format("%Y-%m-%d %H:%M:%S UTC").to_string())
             .unwrap_or_default();
-        let is_incoming = tx.get("source").is_some();
+        let is_incoming = tx.get("source").is_some_and(|v| !v.is_null());
         let direction = if is_incoming { "in" } else { "out" }.to_string();
         if is_incoming {
-            total_in += amount;
+            total_in = total_in.saturating_add(amount);
         } else {
-            total_out += amount;
+            total_out = total_out.saturating_add(amount);
         }
         let partner = if is_incoming {
             tx.get("source")
@@ -5957,7 +7827,7 @@ pub fn parse_star_transactions_value(val: &Value) -> BotStarsLedgerSummary {
         });
     }
     BotStarsLedgerSummary {
-        net_stars: total_in - total_out,
+        net_stars: total_in.saturating_sub(total_out),
         total_received_stars: total_in,
         total_outgoing_stars: total_out,
         transaction_count: items.len(),
@@ -6024,7 +7894,7 @@ pub async fn refund_bot_star_payment(
     Ok(())
 }
 
-/// 渲染 Telegram Stars 付款成功自动发货模板。
+/// 渲染 Telegram Stars 付款成功自动发货模板（单遍替换防二次注入，额外支持 `{date}` / `{time}`）。
 pub fn render_bot_payment_fulfillment_template(
     template: &str,
     first_name: &str,
@@ -6035,25 +7905,95 @@ pub fn render_bot_payment_fulfillment_template(
     charge_id: &str,
     bot_name: &str,
 ) -> String {
-    let safe_name = if first_name.trim().is_empty() {
+    render_bot_payment_fulfillment_template_for_mode(
+        template, first_name, username, amount, currency, payload, charge_id, bot_name, "plain",
+    )
+}
+
+/// 按 `parse_mode` 安全渲染 Telegram Stars 付款成功自动发货模板（HTML 模式下转义买家昵称/订单载荷中的 `<`/`&`，避免付完款后发货消息因 HTML 解析失败被拒收）。
+#[allow(clippy::too_many_arguments)]
+pub fn render_bot_payment_fulfillment_template_for_mode(
+    template: &str,
+    first_name: &str,
+    username: &str,
+    amount: i64,
+    currency: &str,
+    payload: &str,
+    charge_id: &str,
+    bot_name: &str,
+    parse_mode: &str,
+) -> String {
+    let raw_name = if first_name.trim().is_empty() {
         "朋友"
     } else {
         first_name.trim()
     };
-    let uname_fmt = if username.trim().is_empty() {
+    let safe_name = escape_bot_var_for_mode(raw_name, parse_mode);
+    let raw_uname = if username.trim().is_empty() {
         String::new()
     } else {
         format!("@{}", username.trim().trim_start_matches('@'))
     };
-    template
-        .replace("{first_name}", safe_name)
-        .replace("{name}", safe_name)
-        .replace("{username}", &uname_fmt)
-        .replace("{amount}", &amount.to_string())
-        .replace("{currency}", currency)
-        .replace("{payload}", payload)
-        .replace("{charge_id}", charge_id)
-        .replace("{bot_name}", bot_name)
+    let uname_fmt = escape_bot_var_for_mode(&raw_uname, parse_mode);
+    let amount_str = amount.to_string();
+    let curr_esc = escape_bot_var_for_mode(currency, parse_mode);
+    let payload_esc = escape_bot_var_for_mode(payload, parse_mode);
+    let charge_esc = escape_bot_var_for_mode(charge_id, parse_mode);
+    let bname_esc = escape_bot_var_for_mode(bot_name, parse_mode);
+    let spun = crate::telegram::parser::render_spintax(template);
+    let now = chrono::Local::now();
+    let date_str = now.format("%Y-%m-%d").to_string();
+    let time_str = now.format("%H:%M").to_string();
+    render_bot_tokens_single_pass(&spun, |key| match key {
+        "first_name" | "name" => Some(safe_name.as_str()),
+        "username" => Some(uname_fmt.as_str()),
+        "amount" => Some(amount_str.as_str()),
+        "currency" => Some(curr_esc.as_str()),
+        "payload" => Some(payload_esc.as_str()),
+        "charge_id" => Some(charge_esc.as_str()),
+        "bot_name" => Some(bname_esc.as_str()),
+        "date" => Some(date_str.as_str()),
+        "time" => Some(time_str.as_str()),
+        _ => None,
+    })
+}
+
+/// 渲染 Telegram Stars 自动发货按钮中的动态变量（支持在 `copy_text` 一键复制按钮中使用 `{charge_id}` / `{payload}` / `{amount}` 等订单占位符）。
+pub fn render_bot_payment_fulfillment_buttons(
+    rows: &[Vec<BotInlineButton>],
+    first_name: &str,
+    username: &str,
+    amount: i64,
+    currency: &str,
+    payload: &str,
+    charge_id: &str,
+    bot_name: &str,
+) -> Vec<Vec<BotInlineButton>> {
+    rows.iter()
+        .map(|row| {
+            row.iter()
+                .map(|b| {
+                    let mut c = b.clone();
+                    if !c.copy_text.trim().is_empty() {
+                        c.copy_text = render_bot_payment_fulfillment_template(
+                            &c.copy_text,
+                            first_name,
+                            username,
+                            amount,
+                            currency,
+                            payload,
+                            charge_id,
+                            bot_name,
+                        )
+                        .chars()
+                        .take(256)
+                        .collect();
+                    }
+                    c
+                })
+                .collect()
+        })
+        .collect()
 }
 
 /// 跨 Bot 矩阵协同广播全局去重决策辅助：
@@ -6155,12 +8095,117 @@ pub struct BotActivityEvent {
     /// 入站群聊消息的真实发言人 User ID（供实时消息流一键禁言或封禁踢出）
     #[serde(default)]
     pub sender_user_id: i64,
+    /// 可选：Telegram Business 商业号托管连接 ID（Bot API 7.2+，非空时实时快捷回复自动通过该商业号会话发回客户）
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub business_connection_id: String,
     pub chat_type: String,
     pub sender_name: String,
     pub username: String,
     pub text: String,
     pub note: String,
     pub created_at: String,
+}
+
+/// 解析 Telegram Business `business_connection` 连接/断开事件结构（兼容 Bot API 7.2 `can_reply` 与 Bot API 9.0+ `rights.can_reply`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotBusinessConnectionInfo {
+    pub id: String,
+    pub owner_user_id: i64,
+    pub owner_name: String,
+    pub owner_username: String,
+    pub is_enabled: bool,
+    pub can_reply: bool,
+}
+
+pub fn parse_bot_business_connection(bc: &Value) -> Option<BotBusinessConnectionInfo> {
+    let id = bc.get("id").and_then(Value::as_str)?.trim().to_string();
+    if id.is_empty() {
+        return None;
+    }
+    let user = bc.get("user")?;
+    let owner_user_id = user.get("id").and_then(Value::as_i64).unwrap_or(0);
+    if owner_user_id <= 0 {
+        return None;
+    }
+    let first_name = user
+        .get("first_name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let last_name = user
+        .get("last_name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let owner_name = format!("{first_name} {last_name}").trim().to_string();
+    let owner_username = user
+        .get("username")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let is_enabled = bc
+        .get("is_enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let can_reply = bc
+        .get("rights")
+        .and_then(|r| r.get("can_reply"))
+        .and_then(Value::as_bool)
+        .or_else(|| bc.get("can_reply").and_then(Value::as_bool))
+        .unwrap_or(false);
+    Some(BotBusinessConnectionInfo {
+        id,
+        owner_user_id,
+        owner_name: if owner_name.is_empty() {
+            format!("User {owner_user_id}")
+        } else {
+            owner_name
+        },
+        owner_username,
+        is_enabled,
+        can_reply,
+    })
+}
+
+/// Telegram Business `business_message` 方向判定（私聊 `chat.id` 恒为客户 ID：`from.id == chat.id` 为客户来信，`from.id != chat.id` 为老板本人手动发言）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotBusinessMessageDirection {
+    CustomerInbound { business_connection_id: String },
+    OwnerOutgoing { business_connection_id: String },
+}
+
+pub fn classify_bot_business_message(msg: &Value) -> Option<BotBusinessMessageDirection> {
+    let bcid = msg
+        .get("business_connection_id")
+        .and_then(Value::as_str)?
+        .trim()
+        .to_string();
+    if bcid.is_empty() {
+        return None;
+    }
+    let chat_id = msg
+        .get("chat")
+        .and_then(|c| c.get("id"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if chat_id <= 0 {
+        return None;
+    }
+    let from_uid = msg
+        .get("from")
+        .and_then(|u| u.get("id"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if from_uid > 0 && from_uid == chat_id {
+        Some(BotBusinessMessageDirection::CustomerInbound {
+            business_connection_id: bcid,
+        })
+    } else {
+        Some(BotBusinessMessageDirection::OwnerOutgoing {
+            business_connection_id: bcid,
+        })
+    }
 }
 
 /// 进程级 7×24 多 Bot 长轮询托管调度器（每个开启长轮询的 Bot 拥有独立可即时取消的 Tokio 协程与实时消息流水环形缓冲）。
@@ -6170,6 +8215,12 @@ pub struct BotRunnerManager {
     events: Mutex<HashMap<String, VecDeque<(u64, BotActivityEvent)>>>,
     flood_windows: Mutex<HashMap<(String, i64, i64), VecDeque<i64>>>,
     rule_cooldowns: Mutex<HashMap<(String, i64, String), i64>>,
+    ai_memory: Mutex<HashMap<(String, i64), VecDeque<(bool, String)>>>,
+    processed_updates: Mutex<HashMap<String, (VecDeque<i64>, HashSet<i64>)>>,
+    pending_captchas: Mutex<HashMap<(String, i64, i64), (i64, i64)>>,
+    consumed_captchas: Mutex<HashMap<(String, i64, i64), i64>>,
+    revoked_captcha_users: Mutex<HashMap<(String, i64, i64), i64>>,
+    processed_payment_charges: Mutex<HashMap<String, (VecDeque<String>, HashSet<String>)>>,
 }
 
 impl BotRunnerManager {
@@ -6182,8 +8233,118 @@ impl BotRunnerManager {
                 events: Mutex::new(HashMap::new()),
                 flood_windows: Mutex::new(HashMap::new()),
                 rule_cooldowns: Mutex::new(HashMap::new()),
+                ai_memory: Mutex::new(HashMap::new()),
+                processed_updates: Mutex::new(HashMap::new()),
+                pending_captchas: Mutex::new(HashMap::new()),
+                consumed_captchas: Mutex::new(HashMap::new()),
+                revoked_captcha_users: Mutex::new(HashMap::new()),
+                processed_payment_charges: Mutex::new(HashMap::new()),
             })
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_isolated_for_test() -> Self {
+        BotRunnerManager {
+            active: Mutex::new(HashMap::new()),
+            event_seq: AtomicU64::new(1),
+            events: Mutex::new(HashMap::new()),
+            flood_windows: Mutex::new(HashMap::new()),
+            rule_cooldowns: Mutex::new(HashMap::new()),
+            ai_memory: Mutex::new(HashMap::new()),
+            processed_updates: Mutex::new(HashMap::new()),
+            pending_captchas: Mutex::new(HashMap::new()),
+            consumed_captchas: Mutex::new(HashMap::new()),
+            revoked_captcha_users: Mutex::new(HashMap::new()),
+            processed_payment_charges: Mutex::new(HashMap::new()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_dummy_runner_for_test(&self, bot_id: &str) -> CancellationToken {
+        let tok = CancellationToken::new();
+        self.active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(bot_id.to_string(), tok.clone());
+        tok
+    }
+
+    /// 原子认领一个 Telegram `update_id`（有界 2048 条/Bot 滑动去重窗）：
+    /// - 并发 Webhook 重试同一 `update_id` 时，即便前一次异步回复尚未完成写回 `last_update_id`，也会立即拦截避免重复发货/重复自动回复；
+    /// - `allow_out_of_order = true`（Webhook 多连接并发推送）允许近 500 个 ID 窗口内轻微乱序到达且尚未处理过的更新，避免先完成的高 `update_id` 吞掉稍晚 5ms 到达的低 `update_id`；
+    /// - `allow_out_of_order = false`（长轮询有序拉取）严格拒绝 `update_id <= persisted_last_update_id`。
+    pub fn try_claim_update_id(
+        &self,
+        bot_id: &str,
+        update_id: i64,
+        persisted_last_update_id: i64,
+        allow_out_of_order: bool,
+    ) -> bool {
+        const MAX_TRACKED_UPDATES_PER_BOT: usize = 2048;
+        const WEBHOOK_OUT_OF_ORDER_WINDOW: i64 = 500;
+        if update_id <= 0 || bot_id.is_empty() {
+            return true;
+        }
+        let mut map = self
+            .processed_updates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (order, set) = map
+            .entry(bot_id.to_string())
+            .or_insert_with(|| (VecDeque::with_capacity(256), HashSet::with_capacity(256)));
+        if set.contains(&update_id) {
+            return false;
+        }
+        if persisted_last_update_id > 0 && update_id <= persisted_last_update_id {
+            if !allow_out_of_order {
+                return false;
+            }
+            if persisted_last_update_id.saturating_sub(update_id) > WEBHOOK_OUT_OF_ORDER_WINDOW {
+                return false;
+            }
+        }
+        set.insert(update_id);
+        order.push_back(update_id);
+        while order.len() > MAX_TRACKED_UPDATES_PER_BOT {
+            if let Some(evicted) = order.pop_front() {
+                set.remove(&evicted);
+            }
+        }
+        true
+    }
+
+    /// 读取指定 Bot × 私聊用户的最近多轮 AI 对话上下文（最多 6 条，用于连续追问记忆）。
+    pub fn get_ai_history(&self, bot_id: &str, chat_id: i64) -> Vec<(bool, String)> {
+        if bot_id.is_empty() || chat_id == 0 {
+            return Vec::new();
+        }
+        let map = self.ai_memory.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&(bot_id.to_string(), chat_id))
+            .map(|dq| dq.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// 写入一条 Bot 私聊多轮上下文记录（有界：单会话最多 6 条、单条上限 400 字、全局上限 2000 会话）。
+    pub fn push_ai_turn(&self, bot_id: &str, chat_id: i64, outgoing: bool, text: &str) {
+        let clean: String = text.trim().chars().take(400).collect();
+        if bot_id.is_empty() || chat_id == 0 || clean.is_empty() {
+            return;
+        }
+        let mut map = self.ai_memory.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (bot_id.to_string(), chat_id);
+        if !map.contains_key(&key) && map.len() >= 2000 {
+            // 有界淘汰避免内存无限增长
+            let drop_keys: Vec<(String, i64)> = map.keys().take(400).cloned().collect();
+            for k in drop_keys {
+                map.remove(&k);
+            }
+        }
+        let dq = map.entry(key).or_insert_with(|| VecDeque::with_capacity(6));
+        if dq.len() >= 6 {
+            dq.pop_front();
+        }
+        dq.push_back((outgoing, clean));
     }
 
     /// 检查并登记「单 Bot × 单会话 × 单规则」防刷屏冷却期：
@@ -6221,16 +8382,17 @@ impl BotRunnerManager {
         true
     }
 
-    /// 10 秒有界滑窗群防炸群频控检测：同一用户在 10 秒内发送条数超过 `max_msgs_per_10s` 时返回 `true`。
+    /// 10 秒有界滑窗群防炸群频控检测：同一用户（正 UID）或外部马甲频道（负 `sender_chat_id`）
+    /// 在 10 秒内发送条数超过 `max_msgs_per_10s` 时返回 `true`。
     pub fn check_group_antiflood(
         &self,
         bot_id: &str,
         chat_id: i64,
-        user_id: i64,
+        actor_id: i64,
         max_msgs_per_10s: u32,
         now_ts: i64,
     ) -> bool {
-        if max_msgs_per_10s == 0 || chat_id == 0 || user_id <= 0 {
+        if max_msgs_per_10s == 0 || chat_id == 0 || actor_id == 0 {
             return false;
         }
         let threshold = max_msgs_per_10s.clamp(2, 30) as usize;
@@ -6246,7 +8408,7 @@ impl BotRunnerManager {
             }
         }
         let q = map
-            .entry((bot_id.to_string(), chat_id, user_id))
+            .entry((bot_id.to_string(), chat_id, actor_id))
             .or_default();
         while let Some(&front) = q.front() {
             if front < cutoff {
@@ -6307,7 +8469,14 @@ impl BotRunnerManager {
             }
             for (seq, ev) in dq.iter() {
                 if let Some(kf) = kind_f {
-                    if ev.kind != kf {
+                    let matched = if kf == "business" {
+                        ev.kind == "business"
+                            || ev.kind == "business_owner"
+                            || !ev.business_connection_id.is_empty()
+                    } else {
+                        ev.kind == kf
+                    };
+                    if !matched {
                         continue;
                     }
                 }
@@ -6321,6 +8490,7 @@ impl BotRunnerManager {
                         || ev.sender_name.to_lowercase().contains(ql)
                         || ev.username.to_lowercase().contains(ql)
                         || ev.note.to_lowercase().contains(ql)
+                        || ev.business_connection_id.to_lowercase().contains(ql)
                         || ev.chat_id.to_string().contains(ql);
                     if !hit {
                         continue;
@@ -6337,6 +8507,285 @@ impl BotRunnerManager {
     pub fn clear_events(&self, bot_id: &str) {
         let mut guard = self.events.lock().unwrap_or_else(|e| e.into_inner());
         guard.remove(bot_id);
+    }
+
+    /// 彻底停止指定 Bot 轮询并清理其全部进程内运行态缓存（事件流、AI 多轮记忆、规则冷却与 10s 防刷屏滑窗），
+    /// 防止频繁轮换或删除 Bot 后在内存中遗留僵尸缓存条目。
+    pub fn purge_bot_runtime_state(&self, bot_id: &str) {
+        self.stop_bot(bot_id);
+        {
+            let mut guard = self.events.lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(bot_id);
+        }
+        {
+            let mut guard = self
+                .flood_windows
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.retain(|(bid, _, _), _| bid != bot_id);
+        }
+        {
+            let mut guard = self
+                .rule_cooldowns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.retain(|(bid, _, _), _| bid != bot_id);
+        }
+        {
+            let mut guard = self.ai_memory.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|(bid, _), _| bid != bot_id);
+        }
+        {
+            let mut guard = self
+                .processed_updates
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.remove(bot_id);
+        }
+        {
+            let mut guard = self
+                .pending_captchas
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.retain(|(bid, _, _), _| bid != bot_id);
+        }
+        {
+            let mut guard = self
+                .consumed_captchas
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.retain(|(bid, _, _), _| bid != bot_id);
+        }
+        {
+            let mut guard = self
+                .revoked_captcha_users
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.retain(|(bid, _, _), _| bid != bot_id);
+        }
+        {
+            let mut guard = self
+                .processed_payment_charges
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.remove(bot_id);
+        }
+    }
+
+    /// 登记一张新成员入群验证待通过卡片（有界 4096 条），并在成员合法重入群时清除旧作废标记。
+    pub fn register_pending_captcha(
+        &self,
+        bot_id: &str,
+        chat_id: i64,
+        user_id: i64,
+        msg_id: i64,
+        expires_at_ts: i64,
+    ) {
+        if bot_id.is_empty() || chat_id >= 0 || user_id <= 0 {
+            return;
+        }
+        let now_ts = chrono::Utc::now().timestamp();
+        {
+            let mut revoked = self
+                .revoked_captcha_users
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            revoked.remove(&(bot_id.to_string(), chat_id, user_id));
+        }
+        let mut pending = self
+            .pending_captchas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if pending.len() >= 4096 {
+            pending.retain(|_, (_, exp)| *exp >= now_ts);
+            if pending.len() >= 4096 {
+                pending.clear();
+            }
+        }
+        pending.insert((bot_id.to_string(), chat_id, user_id), (msg_id, expires_at_ts));
+    }
+
+    /// 当群防广告对成员执行禁言/封禁处罚时，立即作废其任何待验证或历史入群验证卡，
+    /// 彻底杜绝被反垃圾禁言的用户通过回点旧入群验证按钮「自助解禁」绕过处罚。
+    pub fn revoke_pending_captcha(&self, bot_id: &str, chat_id: i64, user_id: i64, now_ts: i64) {
+        if bot_id.is_empty() || chat_id >= 0 || user_id <= 0 {
+            return;
+        }
+        let key = (bot_id.to_string(), chat_id, user_id);
+        let removed_mid = {
+            let mut pending = self
+                .pending_captchas
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            pending.remove(&key).map(|(mid, _)| mid).unwrap_or(0)
+        };
+        if removed_mid > 0 {
+            let mut consumed = self
+                .consumed_captchas
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if consumed.len() >= 4096 {
+                consumed.retain(|_, ts| now_ts.saturating_sub(*ts) < 86_400);
+                if consumed.len() >= 4096 {
+                    consumed.clear();
+                }
+            }
+            consumed.insert((bot_id.to_string(), chat_id, removed_mid), now_ts);
+        }
+        let mut revoked = self
+            .revoked_captcha_users
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if revoked.len() >= 4096 {
+            revoked.retain(|_, ts| now_ts.saturating_sub(*ts) < 86_400);
+            if revoked.len() >= 4096 {
+                revoked.clear();
+            }
+        }
+        revoked.insert(key, now_ts);
+    }
+
+    /// 原子校验并一次性核销入群真人验证回调：
+    /// 1. 要求 `captcha_enabled == true` 且回调所在实际群 ID == 载荷 `expected_chat_id` 且点击人 == `target_uid`；
+    /// 2. 拒绝已核销（单次有效）、已被反垃圾作废、非最新验证卡或超时过期的验证按钮（即便旧卡删帖失败也绝不可沦为永久自助解禁后门）；
+    /// 3. 若进程刚重启导致内存未缓存 pending 记录，仅在消息自身时间戳处于有效验证窗内且未作废/未核销时放行并立即记录单次核销。
+    #[allow(clippy::too_many_arguments)]
+    pub fn consume_captcha_verification(
+        &self,
+        bot_id: &str,
+        expected_chat_id: i64,
+        actual_chat_id: i64,
+        target_uid: i64,
+        clicker_uid: i64,
+        cb_msg_id: i64,
+        cb_msg_date_ts: i64,
+        timeout_mins: u64,
+        now_ts: i64,
+        captcha_enabled: bool,
+    ) -> Result<(), &'static str> {
+        if !captcha_enabled {
+            return Err("⚠️ 当前群组未开启入群真人验证");
+        }
+        if actual_chat_id != expected_chat_id || expected_chat_id >= 0 {
+            return Err("⚠️ 验证卡片与当前群组不匹配");
+        }
+        if clicker_uid <= 0 || clicker_uid != target_uid {
+            return Err("⚠️ 此验证按钮仅限刚入群的新成员本人点击！");
+        }
+        let user_key = (bot_id.to_string(), expected_chat_id, target_uid);
+        if cb_msg_id > 0 {
+            let consumed = self
+                .consumed_captchas
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if consumed.contains_key(&(bot_id.to_string(), expected_chat_id, cb_msg_id)) {
+                return Err("ℹ️ 该验证卡片已使用或已失效");
+            }
+        }
+        {
+            let revoked = self
+                .revoked_captcha_users
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(&revoked_at) = revoked.get(&user_key) {
+                if cb_msg_date_ts <= 0 || cb_msg_date_ts <= revoked_at {
+                    return Err("⚠️ 该验证卡片已作废，请联系群管理员");
+                }
+            }
+        }
+        let window_secs = (normalize_group_captcha_timeout_mins(timeout_mins) as i64) * 60 + 60;
+        {
+            let mut pending = self
+                .pending_captchas
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(&(pending_mid, expires_at)) = pending.get(&user_key) {
+                if cb_msg_id > 0 && pending_mid > 0 && cb_msg_id != pending_mid {
+                    return Err("⚠️ 该验证卡片已过期，请点击最新发送的验证按钮");
+                }
+                if now_ts > expires_at {
+                    pending.remove(&user_key);
+                    return Err("⏰ 验证卡片已超时失效，请联系群管理员");
+                }
+                pending.remove(&user_key);
+            } else {
+                // 进程重启兜底：仅放行消息发送时间处于有效期内的鲜活验证卡，阻断历史残留按钮被当作解禁后门重放
+                if cb_msg_date_ts <= 0
+                    || cb_msg_date_ts > now_ts + 300
+                    || now_ts.saturating_sub(cb_msg_date_ts) > window_secs
+                {
+                    return Err("⏰ 验证卡片已超时或失效，请联系群管理员");
+                }
+            }
+        }
+        if cb_msg_id > 0 {
+            let mut consumed = self
+                .consumed_captchas
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if consumed.len() >= 4096 {
+                consumed.retain(|_, ts| now_ts.saturating_sub(*ts) < 86_400);
+                if consumed.len() >= 4096 {
+                    consumed.clear();
+                }
+            }
+            consumed.insert((bot_id.to_string(), expected_chat_id, cb_msg_id), now_ts);
+        }
+        Ok(())
+    }
+
+    /// 当 `restrictChatMember` 临时网络/权限失败时回滚单次核销，允许管理员补权后新成员再次点击完成验证。
+    pub fn restore_captcha_after_rpc_failure(
+        &self,
+        bot_id: &str,
+        chat_id: i64,
+        user_id: i64,
+        cb_msg_id: i64,
+        expires_at_ts: i64,
+    ) {
+        if cb_msg_id > 0 {
+            let mut consumed = self
+                .consumed_captchas
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            consumed.remove(&(bot_id.to_string(), chat_id, cb_msg_id));
+        }
+        let now_ts = chrono::Utc::now().timestamp();
+        if !bot_id.is_empty() && chat_id < 0 && user_id > 0 && expires_at_ts > now_ts {
+            let mut pending = self
+                .pending_captchas
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            pending.insert((bot_id.to_string(), chat_id, user_id), (cb_msg_id, expires_at_ts));
+        }
+    }
+
+    /// 原子认领 Stars `telegram_payment_charge_id`（有界 1024 条/Bot 滑动去重窗），
+    /// 防止 Webhook 重试或轮询/Webhook 切换时对同一笔已支付订单重复发货或重复投递 `bot_payment` 事件。
+    pub fn try_claim_payment_charge(&self, bot_id: &str, charge_id: &str) -> bool {
+        const MAX_CHARGES_PER_BOT: usize = 1024;
+        let cid = charge_id.trim();
+        if bot_id.is_empty() || cid.is_empty() {
+            return true;
+        }
+        let mut map = self
+            .processed_payment_charges
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (order, set) = map
+            .entry(bot_id.to_string())
+            .or_insert_with(|| (VecDeque::with_capacity(64), HashSet::with_capacity(64)));
+        if set.contains(cid) {
+            return false;
+        }
+        set.insert(cid.to_string());
+        order.push_back(cid.to_string());
+        while order.len() > MAX_CHARGES_PER_BOT {
+            if let Some(evicted) = order.pop_front() {
+                set.remove(&evicted);
+            }
+        }
+        true
     }
 
     /// 当远程编辑或撤回某条 Bot 已发消息成功后，同步更新内存事件流展示状态。
@@ -6394,6 +8843,39 @@ impl BotRunnerManager {
         }
     }
 
+    /// 核对当前运行中的 Bot 长轮询协程与持久化存储记录：
+    /// 若某 Bot 在备份恢复/跨库迁移后已被移除、`polling_enabled == false`、Token 为空、状态为 `"Token异常"`，
+    /// 或已激活远程 `webhook_url`（避免触发 `409 Conflict`），立即停止该幽灵轮询协程。
+    pub fn reconcile_with_storage(&self, storage: &Storage) -> usize {
+        let Ok(bots) = storage.list_managed_bots() else {
+            return 0;
+        };
+        let keep_running: HashSet<String> = bots
+            .into_iter()
+            .filter(|b| {
+                b.polling_enabled
+                    && !b.token.trim().is_empty()
+                    && b.status != "Token异常"
+                    && b.webhook_url.trim().is_empty()
+            })
+            .map(|b| b.id)
+            .collect();
+        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let stale_ids: Vec<String> = guard
+            .keys()
+            .filter(|id| !keep_running.contains(*id))
+            .cloned()
+            .collect();
+        let mut stopped = 0usize;
+        for id in stale_ids {
+            if let Some(tok) = guard.remove(&id) {
+                tok.cancel();
+                stopped += 1;
+            }
+        }
+        stopped
+    }
+
     pub fn start_bot(
         self: &Arc<Self>,
         storage: Arc<Storage>,
@@ -6420,7 +8902,7 @@ impl BotRunnerManager {
         });
     }
 
-    /// 服务启动时自动恢复所有 `polling_enabled == true` 的托管 Bot。
+    /// 服务启动时自动恢复所有 `polling_enabled == true` 且非 `"Token异常"` 的托管 Bot。
     pub fn start_enabled_bots_on_boot(
         self: &Arc<Self>,
         storage: Arc<Storage>,
@@ -6431,7 +8913,11 @@ impl BotRunnerManager {
         };
         let mut started = 0usize;
         for b in bots {
-            if b.polling_enabled && !b.token.trim().is_empty() {
+            if b.polling_enabled
+                && !b.token.trim().is_empty()
+                && b.status != "Token异常"
+                && b.webhook_url.trim().is_empty()
+            {
                 self.start_bot(Arc::clone(&storage), b.id, shutdown_cancel.clone());
                 started += 1;
             }
@@ -6442,7 +8928,10 @@ impl BotRunnerManager {
     }
 }
 
-fn build_bot_kb_context(
+/// 复用全站权威 AI 知识库检索引擎（`select_relevant_kb_entries_for_categories`）为 Bot AI 兜底回复构建上下文：
+/// 完整支持 `always_include` 全局红线常驻、多产品线分类白名单隔离、中/日/韩 2-gram 与多语种分词检索及优先级排序，
+/// 未命中任何相关条目时不注入无关噪音。
+pub(crate) fn build_bot_kb_context(
     storage: &Storage,
     kb_categories: &[String],
     incoming_text: &str,
@@ -6450,42 +8939,13 @@ fn build_bot_kb_context(
     let Ok(all_kb) = storage.list_kb_entries() else {
         return String::new();
     };
-    let cat_filter: HashSet<String> = kb_categories
-        .iter()
-        .map(|c| c.trim().to_ascii_lowercase())
-        .filter(|c| !c.is_empty())
-        .collect();
-    let lower_q = incoming_text.to_lowercase();
-    let mut scored: Vec<(usize, String)> = Vec::new();
-    for entry in all_kb {
-        if !entry.enabled {
-            continue;
-        }
-        if !cat_filter.is_empty()
-            && !cat_filter.contains(&entry.category.trim().to_ascii_lowercase())
-        {
-            continue;
-        }
-        let mut score = 1usize;
-        for kw in &entry.keywords {
-            let k = kw.trim().to_lowercase();
-            if !k.is_empty() && lower_q.contains(&k) {
-                score += 10;
-            }
-        }
-        if !entry.title.trim().is_empty() && lower_q.contains(&entry.title.trim().to_lowercase()) {
-            score += 5;
-        }
-        let line = format!("Q: {}\nA: {}", entry.title.trim(), entry.content.trim());
-        scored.push((score, line));
-    }
-    scored.sort_by(|a, b| b.0.cmp(&a.0));
-    scored
-        .into_iter()
-        .take(8)
-        .map(|(_, s)| s)
-        .collect::<Vec<_>>()
-        .join("\n---\n")
+    let matched = crate::notify::select_relevant_kb_entries_for_categories(
+        &all_kb,
+        incoming_text,
+        kb_categories,
+        6,
+    );
+    crate::notify::format_kb_context(&matched)
 }
 
 async fn run_single_bot_polling_loop(
@@ -6501,7 +8961,13 @@ async fn run_single_bot_polling_loop(
             break;
         }
         let bot = match storage.get_managed_bot(&bot_id) {
-            Ok(Some(b)) if b.polling_enabled && !b.token.trim().is_empty() => b,
+            Ok(Some(b))
+                if b.polling_enabled
+                    && !b.token.trim().is_empty()
+                    && b.webhook_url.trim().is_empty() =>
+            {
+                b
+            }
             _ => break,
         };
         let settings = storage.get_settings().unwrap_or_default();
@@ -6514,7 +8980,7 @@ async fn run_single_bot_polling_loop(
             "offset": offset,
             "timeout": 20,
             "limit": 50,
-            "allowed_updates": ["message", "callback_query", "my_chat_member", "chat_join_request", "inline_query", "pre_checkout_query"],
+            "allowed_updates": ["message", "edited_message", "channel_post", "callback_query", "my_chat_member", "chat_join_request", "inline_query", "pre_checkout_query", "business_connection", "business_message"],
         });
 
         let poll_res = tokio::select! {
@@ -6535,7 +9001,10 @@ async fn run_single_bot_polling_loop(
                 if updates.is_empty() {
                     continue;
                 }
-                process_bot_updates_batch(&storage, &bot, &settings, &updates, &cancel).await;
+                process_bot_updates_batch_with_mode(
+                    &storage, &bot, &settings, &updates, &cancel, false,
+                )
+                .await;
             }
             Ok(_) => {}
             Err(err) => {
@@ -6599,14 +9068,301 @@ pub fn verify_bot_webhook_secret(expected: &str, provided: Option<&str>) -> bool
     diff == 0
 }
 
-/// 统一处理一批 Telegram Bot `Update` 事件（同时驱动「7×24 长轮询模式」与「自托管 HTTPS Webhook 实时推送模式」）：
-/// 内置 `update_id <= last_update_id` 幂等去重，防止 Webhook 重试造成重复自动回复或重复发货。
+/// 统一处理一批 Telegram Bot `Update` 事件（兼容长轮询与自托管 Webhook）：
+/// 默认依据 `bot.webhook_url` 自动识别是否允许 Webhook 乱序窗口；显式入口推荐使用 [`process_bot_updates_batch_with_mode`]。
+#[cfg(test)]
 pub async fn process_bot_updates_batch(
     storage: &Arc<Storage>,
     bot: &ManagedBotRecord,
     settings: &AppSettings,
     updates: &[Value],
     cancel: &CancellationToken,
+) {
+    let allow_out_of_order = !bot.webhook_url.trim().is_empty();
+    process_bot_updates_batch_with_mode(storage, bot, settings, updates, cancel, allow_out_of_order)
+        .await;
+}
+
+/// 统一执行群聊常规消息的防广告/违禁词与防炸群频控守护：
+/// - 豁免群主、群管、本群匿名管理与关联官方频道，同时精准拦截外部马甲频道与内联按钮广告卡；
+/// - 触发反垃圾处罚时同步作废该成员的入群验证卡，防止被禁言后回点旧验证按钮自助解禁。
+/// 返回 `(enforced, extra_sent_messages)`。
+async fn enforce_bot_group_antispam_message(
+    storage: &Arc<Storage>,
+    bot: &ManagedBotRecord,
+    settings: &AppSettings,
+    bot_id: &str,
+    msg: &Value,
+) -> (bool, u64) {
+    let Some(chat) = msg.get("chat") else {
+        return (false, 0);
+    };
+    let chat_id = chat.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+    let chat_type = chat
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("private");
+    if chat_id >= 0 || !matches!(chat_type, "group" | "supergroup") {
+        return (false, 0);
+    }
+    if !bot.group_antispam_enabled && bot.group_antiflood_max_msgs == 0 {
+        return (false, 0);
+    }
+
+    let from_obj = msg.get("from");
+    let first_name = from_obj
+        .and_then(|u| u.get("first_name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let title = chat
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let username = from_obj
+        .and_then(|u| u.get("username"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let incoming_text = msg
+        .get("text")
+        .or_else(|| msg.get("caption"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let incoming_thread_id = extract_incoming_forum_thread_id(msg);
+    let sender_chat_kind = classify_bot_group_sender_chat(msg, chat_id);
+    let from_uid = from_obj
+        .and_then(|u| u.get("id"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let msg_id = msg
+        .get("message_id")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let is_forwarded = msg.get("forward_origin").is_some()
+        || msg.get("forward_from").is_some()
+        || msg.get("forward_from_chat").is_some()
+        || msg.get("forward_sender_name").is_some();
+    let entity_urls = extract_message_entity_urls(msg, &incoming_text);
+    let (effective_sender_name, effective_username, flood_actor_id) = match &sender_chat_kind {
+        BotGroupSenderChatKind::ImpersonatingChannel {
+            sender_chat_id,
+            title: sc_title,
+            username: sc_un,
+        } => (sc_title.as_str(), sc_un.as_str(), *sender_chat_id),
+        _ => (
+            if first_name.is_empty() {
+                title.as_str()
+            } else {
+                first_name.as_str()
+            },
+            username.as_str(),
+            from_uid,
+        ),
+    };
+    let mut eval = evaluate_bot_group_antispam_in_chat(
+        bot.group_antispam_enabled,
+        bot.group_antispam_block_links,
+        bot.group_antispam_block_forwards,
+        &bot.group_antispam_keywords,
+        &bot.group_antispam_whitelist_domains,
+        &bot.group_antispam_action,
+        &bot.group_antispam_warn_text,
+        &bot.username,
+        &bot.name,
+        &incoming_text,
+        is_forwarded,
+        &entity_urls,
+        effective_sender_name,
+        effective_username,
+        &title,
+        chat_id,
+    );
+    if !eval.triggered
+        && bot.group_antiflood_max_msgs > 0
+        && !matches!(sender_chat_kind, BotGroupSenderChatKind::ExemptOfficial)
+        && flood_actor_id != 0
+        && BotRunnerManager::global().check_group_antiflood(
+            bot_id,
+            chat_id,
+            flood_actor_id,
+            bot.group_antiflood_max_msgs,
+            chrono::Utc::now().timestamp(),
+        )
+    {
+        let flood_reason = format!(
+            "10 秒内连发刷屏超过 {} 条",
+            bot.group_antiflood_max_msgs.clamp(2, 30)
+        );
+        eval.triggered = true;
+        eval.reason = flood_reason.clone();
+        if !bot.group_antispam_warn_text.trim().is_empty() {
+            eval.rendered_warning = render_bot_antispam_warning_template_for_mode(
+                &bot.group_antispam_warn_text,
+                effective_sender_name,
+                effective_username,
+                chat_id,
+                &bot.name,
+                &title,
+                &flood_reason,
+                "html",
+            );
+        }
+    }
+    let should_enforce = if !eval.triggered {
+        false
+    } else {
+        match &sender_chat_kind {
+            BotGroupSenderChatKind::ExemptOfficial => false,
+            BotGroupSenderChatKind::ImpersonatingChannel { .. } => true,
+            BotGroupSenderChatKind::NormalUser => {
+                from_uid > 0
+                    && !is_bot_chat_admin_or_creator(settings, &bot.token, chat_id, from_uid).await
+            }
+        }
+    };
+    if !should_enforce {
+        return (false, 0);
+    }
+
+    let (deleted, punished, sender_label, actor_uid, actor_un) = match &sender_chat_kind {
+        BotGroupSenderChatKind::ImpersonatingChannel {
+            sender_chat_id,
+            title: sc_title,
+            username: sc_un,
+        } => {
+            let (d, p) = execute_bot_antispam_enforcement_for_sender_chat(
+                settings,
+                &bot.token,
+                chat_id,
+                msg_id,
+                *sender_chat_id,
+                &eval.action,
+            )
+            .await;
+            (d, p, format!("频道马甲:{sc_title}"), *sender_chat_id, sc_un.clone())
+        }
+        _ => {
+            let (d, p) = execute_bot_antispam_enforcement(
+                settings,
+                &bot.token,
+                chat_id,
+                msg_id,
+                from_uid,
+                &eval.action,
+            )
+            .await;
+            if from_uid > 0 && (p || eval.action != "delete") {
+                BotRunnerManager::global().revoke_pending_captcha(
+                    bot_id,
+                    chat_id,
+                    from_uid,
+                    chrono::Utc::now().timestamp(),
+                );
+            }
+            let lbl = if !first_name.is_empty() {
+                first_name.clone()
+            } else {
+                format!("User {from_uid}")
+            };
+            (d, p, lbl, from_uid, username.clone())
+        }
+    };
+
+    let mut extra_sent = 0u64;
+    let mut warn_mid = 0i64;
+    if !eval.rendered_warning.trim().is_empty() {
+        let warn_target = format_bot_chat_target_with_thread(chat_id, incoming_thread_id);
+        if let Ok(mid) = send_bot_message(
+            settings,
+            &bot.token,
+            &warn_target,
+            &eval.rendered_warning,
+            "html",
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        {
+            extra_sent += 1;
+            warn_mid = mid;
+            let as_del_mins = bot.group_antispam_warn_auto_delete_mins.min(60);
+            if as_del_mins > 0 && warn_mid > 0 {
+                crate::scheduler::enqueue_pending_bot_auto_delete(
+                    storage,
+                    crate::scheduler::PendingBotAutoDelete {
+                        bot_id: bot_id.to_string(),
+                        chat_target: chat_id.to_string(),
+                        message_id: warn_mid,
+                        delete_at_ts: chrono::Utc::now().timestamp() + (as_del_mins as i64) * 60,
+                        retry_count: 0,
+                    },
+                );
+            }
+        }
+    }
+    BotRunnerManager::global().record_event(BotActivityEvent {
+        id: uuid::Uuid::new_v4().to_string(),
+        bot_id: bot_id.to_string(),
+        direction: "out".to_string(),
+        kind: "antispam".to_string(),
+        chat_id,
+        message_id: warn_mid,
+        thread_id: incoming_thread_id.unwrap_or(0),
+        group_chat_id: 0,
+        sender_user_id: actor_uid,
+        chat_type: chat_type.to_string(),
+        sender_name: format!("{sender_label} @ {title}"),
+        username: actor_un.clone(),
+        text: if incoming_text.trim().is_empty() {
+            "(转发媒体广告帖)".to_string()
+        } else {
+            incoming_text.chars().take(300).collect()
+        },
+        note: format!(
+            "{} · {} (删帖:{} / 处罚:{})",
+            eval.reason,
+            eval.action_label,
+            if deleted { "成功" } else { "跳过/无权限" },
+            if punished { "已执行" } else { "-" }
+        ),
+        created_at: now_str(),
+        ..Default::default()
+    });
+    crate::notify::emit_business_event_async(
+        Arc::clone(storage),
+        "bot_antispam",
+        json!({
+            "bot_id": bot.id,
+            "bot_username": bot.username,
+            "chat_id": chat_id,
+            "chat_title": title,
+            "user_id": actor_uid,
+            "sender_name": sender_label,
+            "username": actor_un,
+            "reason": eval.reason,
+            "action": eval.action,
+            "deleted": deleted,
+            "punished": punished,
+            "text": incoming_text.chars().take(300).collect::<String>(),
+        }),
+    );
+    (true, extra_sent)
+}
+
+/// 统一处理一批 Telegram Bot `Update` 事件（同时驱动「7×24 长轮询模式」与「自托管 HTTPS Webhook 实时推送模式」）：
+/// 通过 `BotRunnerManager::try_claim_update_id` 进程级原子去重，彻底消除并发 Webhook 重复自动回复/重复发货以及乱序丢消息。
+pub async fn process_bot_updates_batch_with_mode(
+    storage: &Arc<Storage>,
+    bot: &ManagedBotRecord,
+    settings: &AppSettings,
+    updates: &[Value],
+    cancel: &CancellationToken,
+    allow_out_of_order: bool,
 ) {
     if updates.is_empty() {
         return;
@@ -6622,7 +9378,14 @@ pub async fn process_bot_updates_batch(
             break;
         }
         if let Some(uid) = upd.get("update_id").and_then(|v| v.as_i64()) {
-            if uid > 0 && uid <= bot.last_update_id {
+            if uid > 0
+                && !BotRunnerManager::global().try_claim_update_id(
+                    &bot_id,
+                    uid,
+                    bot.last_update_id,
+                    allow_out_of_order,
+                )
+            {
                 continue;
             }
             if uid > max_uid {
@@ -6630,21 +9393,373 @@ pub async fn process_bot_updates_batch(
             }
         }
 
-                    // 1. 监听用户拉黑/解封或群组成员身份变更
+                    // 1. 监听用户拉黑/解封或 Bot 加入/移出群组与频道（新入群/频道自动登记入库）
                     if let Some(mcm) = upd.get("my_chat_member") {
-                        if let Some(chat) = mcm.get("chat") {
-                            let chat_id = chat.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-                            let new_status = mcm
-                                .get("new_chat_member")
-                                .and_then(|m| m.get("status"))
-                                .and_then(|s| s.as_str())
-                                .unwrap_or("");
-                            if chat_id != 0 {
-                                let is_blocked = matches!(new_status, "kicked" | "left");
-                                let _ = storage.mark_bot_subscriber_blocked(
-                                    &bot_id, chat_id, is_blocked,
+                        let now = now_str();
+                        if let Some((sub, is_blocked, note)) =
+                            parse_my_chat_member_subscriber(&bot_id, mcm, &now)
+                        {
+                            let chat_id = sub.chat_id;
+                            let chat_type = sub.chat_type.clone();
+                            let title = sub.title.clone();
+                            let username = sub.username.clone();
+                            if is_blocked {
+                                let _ = storage.mark_bot_subscriber_blocked(&bot_id, chat_id, true);
+                            } else {
+                                let _ = storage.upsert_bot_subscriber(sub);
+                                let _ = storage.mark_bot_subscriber_blocked(&bot_id, chat_id, false);
+                            }
+                            BotRunnerManager::global().record_event(BotActivityEvent {
+                                id: uuid::Uuid::new_v4().to_string(),
+                                bot_id: bot_id.clone(),
+                                direction: "in".to_string(),
+                                kind: "member".to_string(),
+                                chat_id,
+                                message_id: 0,
+                                thread_id: 0,
+                                group_chat_id: if chat_type == "private" { 0 } else { chat_id },
+                                sender_user_id: if chat_type == "private" { chat_id } else { 0 },
+                                chat_type,
+                                sender_name: title,
+                                username,
+                                text: note.clone(),
+                                note,
+                                created_at: now,
+                                ..Default::default()
+                            });
+                        }
+                        continue;
+                    }
+
+                    // 1G. 频道新帖自动化（channel_post）：自动发现频道入库、自动挂载官方 CTA 内联按钮与自动贴 Emoji 反应
+                    if let Some(post) = upd.get("channel_post") {
+                        let now = now_str();
+                        let chat = post.get("chat");
+                        let chat_id = chat
+                            .and_then(|c| c.get("id"))
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        let msg_id = post
+                            .get("message_id")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        if chat_id != 0 {
+                            let chat_title = chat
+                                .and_then(|c| c.get("title"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            let chat_username = chat
+                                .and_then(|c| c.get("username"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let post_preview: String = post
+                                .get("text")
+                                .or_else(|| post.get("caption"))
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.trim().chars().take(120).collect::<String>())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "[频道新帖]".to_string());
+                            let _ = storage.upsert_bot_subscriber(BotSubscriberRecord {
+                                bot_id: bot_id.clone(),
+                                chat_id,
+                                chat_type: "channel".to_string(),
+                                title: if chat_title.is_empty() {
+                                    chat_id.to_string()
+                                } else {
+                                    chat_title.clone()
+                                },
+                                username: chat_username.clone(),
+                                last_text: post_preview.clone(),
+                                start_param: String::new(),
+                                tags: Vec::new(),
+                                note: String::new(),
+                                blocked: false,
+                                first_seen_at: now.clone(),
+                                last_seen_at: now.clone(),
+                            });
+                            received_delta += 1;
+
+                            let mut action_notes: Vec<String> = Vec::new();
+                            if msg_id > 0 && should_apply_channel_post_auto_buttons(bot, post) {
+                                let rendered_ch_btns = render_bot_channel_auto_buttons(
+                                    &bot.channel_auto_buttons,
+                                    &chat_title,
+                                    &bot.name,
+                                );
+                                if edit_bot_message_reply_markup(
+                                    settings,
+                                    &bot.token,
+                                    chat_id,
+                                    msg_id,
+                                    &rendered_ch_btns,
+                                )
+                                .await
+                                .is_ok()
+                                {
+                                    sent_delta += 1;
+                                    action_notes.push("已自动挂载官方 CTA 按钮".to_string());
+                                }
+                            }
+                            let react_emoji =
+                                normalize_bot_react_emoji(&bot.channel_auto_react_emoji);
+                            if msg_id > 0 && !react_emoji.is_empty() {
+                                if set_bot_message_reaction(
+                                    settings,
+                                    &bot.token,
+                                    chat_id,
+                                    msg_id,
+                                    &react_emoji,
+                                )
+                                .await
+                                .is_ok()
+                                {
+                                    action_notes.push(format!("已贴互动反应 {react_emoji}"));
+                                }
+                            }
+                            BotRunnerManager::global().record_event(BotActivityEvent {
+                                id: uuid::Uuid::new_v4().to_string(),
+                                bot_id: bot_id.clone(),
+                                direction: "in".to_string(),
+                                kind: "channel_post".to_string(),
+                                chat_id,
+                                message_id: msg_id,
+                                thread_id: 0,
+                                group_chat_id: chat_id,
+                                sender_user_id: 0,
+                                chat_type: "channel".to_string(),
+                                sender_name: if chat_title.is_empty() {
+                                    format!("频道 {chat_id}")
+                                } else {
+                                    chat_title
+                                },
+                                username: chat_username,
+                                text: post_preview,
+                                note: if action_notes.is_empty() {
+                                    "已自动发现并同步频道".to_string()
+                                } else {
+                                    action_notes.join(" · ")
+                                },
+                                created_at: now,
+                                ..Default::default()
+                            });
+                        }
+                        continue;
+                    }
+
+                    // 1A-0. 防「先发正常消息再编辑夹带外链/违禁词」绕过审计（edited_message 仅在群防广告开启时拦截，绝不误触发自动回复）
+                    if let Some(edited_msg) = upd.get("edited_message") {
+                        if let Some((
+                            chat_id,
+                            msg_id,
+                            chat_type,
+                            chat_title,
+                            from_uid,
+                            first_name,
+                            username,
+                            edited_text,
+                            sender_chat_kind,
+                            eval,
+                        )) = evaluate_bot_edited_message_antispam(bot, edited_msg)
+                        {
+                            let should_enforce = match &sender_chat_kind {
+                                BotGroupSenderChatKind::ExemptOfficial => false,
+                                BotGroupSenderChatKind::ImpersonatingChannel { .. } => true,
+                                BotGroupSenderChatKind::NormalUser => {
+                                    from_uid > 0
+                                        && !is_bot_chat_admin_or_creator(
+                                            &settings,
+                                            &bot.token,
+                                            chat_id,
+                                            from_uid,
+                                        )
+                                        .await
+                                }
+                            };
+                            if should_enforce {
+                                let (deleted, punished, sender_label, actor_uid, actor_un) =
+                                    match &sender_chat_kind {
+                                        BotGroupSenderChatKind::ImpersonatingChannel {
+                                            sender_chat_id,
+                                            title: sc_title,
+                                            username: sc_un,
+                                        } => {
+                                            let (d, p) =
+                                                execute_bot_antispam_enforcement_for_sender_chat(
+                                                    &settings,
+                                                    &bot.token,
+                                                    chat_id,
+                                                    msg_id,
+                                                    *sender_chat_id,
+                                                    &eval.action,
+                                                )
+                                                .await;
+                                            (
+                                                d,
+                                                p,
+                                                format!("频道马甲:{sc_title}"),
+                                                *sender_chat_id,
+                                                sc_un.clone(),
+                                            )
+                                        }
+                                        _ => {
+                                            let (d, p) = execute_bot_antispam_enforcement(
+                                                &settings,
+                                                &bot.token,
+                                                chat_id,
+                                                msg_id,
+                                                from_uid,
+                                                &eval.action,
+                                            )
+                                            .await;
+                                            if from_uid > 0 && (p || eval.action != "delete") {
+                                                BotRunnerManager::global().revoke_pending_captcha(
+                                                    &bot_id,
+                                                    chat_id,
+                                                    from_uid,
+                                                    chrono::Utc::now().timestamp(),
+                                                );
+                                            }
+                                            let lbl = if !first_name.is_empty() {
+                                                first_name.clone()
+                                            } else {
+                                                format!("User {from_uid}")
+                                            };
+                                            (d, p, lbl, from_uid, username.clone())
+                                        }
+                                    };
+                                let mut warn_mid = 0i64;
+                                let edit_thread_id = extract_incoming_forum_thread_id(edited_msg);
+                                if !eval.rendered_warning.trim().is_empty() {
+                                    let warn_target =
+                                        format_bot_chat_target_with_thread(chat_id, edit_thread_id);
+                                    if let Ok(mid) = send_bot_message(
+                                        &settings,
+                                        &bot.token,
+                                        &warn_target,
+                                        &eval.rendered_warning,
+                                        "html",
+                                        None,
+                                        &[],
+                                        true,
+                                        true,
+                                    )
+                                    .await
+                                    {
+                                        sent_delta += 1;
+                                        warn_mid = mid;
+                                        let as_del_mins =
+                                            bot.group_antispam_warn_auto_delete_mins.min(60);
+                                        if as_del_mins > 0 && warn_mid > 0 {
+                                            crate::scheduler::enqueue_pending_bot_auto_delete(
+                                                storage,
+                                                crate::scheduler::PendingBotAutoDelete {
+                                                    bot_id: bot_id.clone(),
+                                                    chat_target: chat_id.to_string(),
+                                                    message_id: warn_mid,
+                                                    delete_at_ts: chrono::Utc::now().timestamp()
+                                                        + (as_del_mins as i64) * 60,
+                                                    retry_count: 0,
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                                BotRunnerManager::global().record_event(BotActivityEvent {
+                                    id: uuid::Uuid::new_v4().to_string(),
+                                    bot_id: bot_id.clone(),
+                                    direction: "out".to_string(),
+                                    kind: "antispam".to_string(),
+                                    chat_id,
+                                    message_id: warn_mid,
+                                    thread_id: edit_thread_id.unwrap_or(0),
+                                    group_chat_id: 0,
+                                    sender_user_id: actor_uid,
+                                    chat_type: chat_type.clone(),
+                                    sender_name: format!("{sender_label} @ {chat_title}"),
+                                    username: actor_un.clone(),
+                                    text: edited_text.chars().take(300).collect(),
+                                    note: format!(
+                                        "【编辑逃避审计】{} · {} (删帖:{} / 处罚:{})",
+                                        eval.reason,
+                                        eval.action_label,
+                                        if deleted { "成功" } else { "跳过/无权限" },
+                                        if punished { "已执行" } else { "-" }
+                                    ),
+                                    created_at: now_str(),
+                                    ..Default::default()
+                                });
+                                crate::notify::emit_business_event_async(
+                                    Arc::clone(&storage),
+                                    "bot_antispam",
+                                    json!({
+                                        "bot_id": bot.id,
+                                        "bot_username": bot.username,
+                                        "chat_id": chat_id,
+                                        "chat_title": chat_title,
+                                        "user_id": actor_uid,
+                                        "sender_name": sender_label,
+                                        "username": actor_un,
+                                        "reason": eval.reason,
+                                        "action": eval.action,
+                                        "edited": true,
+                                        "deleted": deleted,
+                                        "punished": punished,
+                                        "text": edited_text.chars().take(300).collect::<String>(),
+                                    }),
                                 );
                             }
+                        }
+                        continue;
+                    }
+
+                    // 1A-0.5. 监听 Telegram Business Bot API 7.2+ 商业号接入/断开事件（business_connection）
+                    if let Some(bc) = upd.get("business_connection") {
+                        if let Some(info) = parse_bot_business_connection(bc) {
+                            let status_txt = if !info.is_enabled {
+                                "商业号已断开该 Bot 托管"
+                            } else if info.can_reply {
+                                "商业号已启用托管（允许自动/AI代回私聊）"
+                            } else {
+                                "商业号已连接（仅只读，未授予回复权限）"
+                            };
+                            BotRunnerManager::global().record_event(BotActivityEvent {
+                                id: uuid::Uuid::new_v4().to_string(),
+                                bot_id: bot_id.clone(),
+                                direction: "in".to_string(),
+                                kind: "business".to_string(),
+                                chat_id: info.owner_user_id,
+                                message_id: 0,
+                                thread_id: 0,
+                                group_chat_id: 0,
+                                sender_user_id: info.owner_user_id,
+                                business_connection_id: info.id.clone(),
+                                chat_type: "private".to_string(),
+                                sender_name: info.owner_name.clone(),
+                                username: info.owner_username.clone(),
+                                text: status_txt.to_string(),
+                                note: format!(
+                                    "Telegram Business 连接 {} · enabled={} · can_reply={}",
+                                    info.id, info.is_enabled, info.can_reply
+                                ),
+                                created_at: now_str(),
+                            });
+                            crate::notify::emit_business_event_async(
+                                Arc::clone(&storage),
+                                "bot_business_connection",
+                                json!({
+                                    "bot_id": bot.id,
+                                    "bot_username": bot.username,
+                                    "business_connection_id": info.id,
+                                    "owner_user_id": info.owner_user_id,
+                                    "owner_name": info.owner_name,
+                                    "owner_username": info.owner_username,
+                                    "is_enabled": info.is_enabled,
+                                    "can_reply": info.can_reply,
+                                }),
+                            );
                         }
                         continue;
                     }
@@ -6745,6 +9860,7 @@ pub async fn process_bot_updates_batch(
                                     if answer_ok { "" } else { "（应答失败）" }
                                 ),
                                 created_at: now_str(),
+                                ..Default::default()
                             });
                             crate::notify::emit_business_event_async(
                                 storage.clone(),
@@ -6858,6 +9974,7 @@ pub async fn process_bot_updates_batch(
                                     "入群申请事件".to_string()
                                 },
                                 created_at: now_str(),
+                                ..Default::default()
                             });
                             crate::notify::emit_business_event_async(
                                 Arc::clone(&storage),
@@ -6912,13 +10029,14 @@ pub async fn process_bot_updates_batch(
                                 if u.is_empty() { None } else { Some(u) }
                             };
                             if !bot.join_request_welcome_text.trim().is_empty() || jr_photo.is_some() {
-                                let rendered = render_bot_welcome_template(
+                                let rendered = render_bot_welcome_template_for_mode(
                                     &bot.join_request_welcome_text,
                                     if first_name.is_empty() { &full_name } else { &first_name },
                                     &username,
                                     user_id,
                                     &bot.name,
                                     &req_chat_title,
+                                    "html",
                                 );
                                 if let Ok(mid) = send_bot_message(
                                     &settings,
@@ -6954,6 +10072,7 @@ pub async fn process_bot_updates_batch(
                                             "入群申请自动私聊欢迎".to_string()
                                         },
                                         created_at: now_str(),
+                                        ..Default::default()
                                     });
                                 }
                             }
@@ -6962,6 +10081,7 @@ pub async fn process_bot_updates_batch(
                     }
 
                     // 1C-0. 群新成员进群真人点击验证门禁（进群即临时禁言，仅本人点击按钮验证通过后解禁并自动清理提示卡）
+                    let mut captcha_gated_uids: HashSet<i64> = HashSet::new();
                     if bot.group_captcha_enabled {
                         if let Some(msg) = upd.get("message") {
                             if let Some(members) =
@@ -7068,6 +10188,16 @@ pub async fn process_bot_updates_batch(
                                         .await
                                         {
                                             sent_delta += 1;
+                                            captcha_gated_uids.insert(m_uid);
+                                            let cap_expire_ts = chrono::Utc::now().timestamp()
+                                                + (cap_mins as i64) * 60;
+                                            BotRunnerManager::global().register_pending_captcha(
+                                                &bot_id,
+                                                grp_id,
+                                                m_uid,
+                                                mid,
+                                                cap_expire_ts + 60,
+                                            );
                                             if mid > 0 {
                                                 crate::scheduler::enqueue_pending_bot_auto_delete(
                                                     storage,
@@ -7075,8 +10205,7 @@ pub async fn process_bot_updates_batch(
                                                         bot_id: bot_id.clone(),
                                                         chat_target: grp_id.to_string(),
                                                         message_id: mid,
-                                                        delete_at_ts: chrono::Utc::now().timestamp()
-                                                            + (cap_mins as i64) * 60,
+                                                        delete_at_ts: cap_expire_ts,
                                                         retry_count: 0,
                                                     },
                                                 );
@@ -7089,7 +10218,7 @@ pub async fn process_bot_updates_batch(
                                                     kind: "captcha".to_string(),
                                                     chat_id: grp_id,
                                                     message_id: mid,
-                                                    thread_id: 0,
+                                                    thread_id: grp_thread_id.unwrap_or(0),
                                                     group_chat_id: 0,
                                                     sender_user_id: m_uid,
                                                     chat_type: grp_type.clone(),
@@ -7102,6 +10231,7 @@ pub async fn process_bot_updates_batch(
                                                         "入群真人门禁 · {cap_mins} 分钟自动清理提示"
                                                     ),
                                                     created_at: now_str(),
+                                                    ..Default::default()
                                                 },
                                             );
                                         }
@@ -7147,6 +10277,14 @@ pub async fn process_bot_updates_batch(
                                         {
                                             continue;
                                         }
+                                        let m_uid = member
+                                            .get("id")
+                                            .and_then(|v| v.as_i64())
+                                            .unwrap_or(0);
+                                        // 已被上方入群真人验证门禁临时禁言的新成员，待其点击通过验证后再补发群欢迎卡，避免双卡刷屏或欢迎未验机器人
+                                        if captcha_gated_uids.contains(&m_uid) {
+                                            continue;
+                                        }
                                         let m_fname = member
                                             .get("first_name")
                                             .and_then(|v| v.as_str())
@@ -7155,13 +10293,14 @@ pub async fn process_bot_updates_batch(
                                             .get("username")
                                             .and_then(|v| v.as_str())
                                             .unwrap_or("");
-                                        let rendered = render_bot_welcome_template(
+                                        let rendered = render_bot_welcome_template_for_mode(
                                             &bot.group_welcome_text,
                                             m_fname,
                                             m_uname,
                                             grp_id,
                                             &bot.name,
                                             &grp_title,
+                                            "html",
                                         );
                                         let gw_thread_id = extract_incoming_forum_thread_id(msg);
                                         let gw_send_target =
@@ -7202,9 +10341,9 @@ pub async fn process_bot_updates_batch(
                                                     kind: "reply".to_string(),
                                                     chat_id: grp_id,
                                                     message_id: mid,
-                                                    thread_id: 0,
+                                                    thread_id: gw_thread_id.unwrap_or(0),
                                                     group_chat_id: 0,
-                                                    sender_user_id: 0,
+                                                    sender_user_id: m_uid,
                                                     chat_type: grp_type.clone(),
                                                     sender_name: m_fname.to_string(),
                                                     username: m_uname.to_string(),
@@ -7215,6 +10354,7 @@ pub async fn process_bot_updates_batch(
                                                         format!("群新成员欢迎 · {grp_title}")
                                                     },
                                                     created_at: now_str(),
+                                                    ..Default::default()
                                                 },
                                             );
                                         }
@@ -7225,13 +10365,15 @@ pub async fn process_bot_updates_batch(
                     }
 
                     // 1C-2. 自动秒删群内进退群/置顶/改名等蓝色系统服务消息（先走完上方欢迎卡片再清理，防大群刷屏）
-                    if bot.group_delete_service_messages {
-                        if let Some(msg) = upd.get("message") {
-                            let chat_type = msg
-                                .get("chat")
-                                .and_then(|c| c.get("type"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
+                    if let Some(msg) = upd.get("message") {
+                        let chat_type = msg
+                            .get("chat")
+                            .and_then(|c| c.get("type"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if matches!(chat_type, "group" | "supergroup")
+                            && is_bot_group_service_message(msg)
+                        {
                             let grp_id = msg
                                 .get("chat")
                                 .and_then(|c| c.get("id"))
@@ -7241,11 +10383,7 @@ pub async fn process_bot_updates_batch(
                                 .get("message_id")
                                 .and_then(|v| v.as_i64())
                                 .unwrap_or(0);
-                            if matches!(chat_type, "group" | "supergroup")
-                                && grp_id != 0
-                                && mid > 0
-                                && is_bot_group_service_message(msg)
-                            {
+                            if bot.group_delete_service_messages && grp_id != 0 && mid > 0 {
                                 let _ = call_bot_api(
                                     &settings,
                                     &bot.token,
@@ -7255,20 +10393,31 @@ pub async fn process_bot_updates_batch(
                                 )
                                 .await;
                             }
+                            if should_short_circuit_group_service_message(msg) {
+                                continue;
+                            }
                         }
                     }
 
-                    // 1D. 自动放行 Telegram Stars 结账预检（pre_checkout_query，必须在 10 秒内应答 ok=true 否则用户付款失败）
+                    // 1D. 自动放行 Telegram Stars 结账预检（pre_checkout_query，必须在 10 秒内应答；拒绝金额 <= 0 或空币种）
                     if let Some(pcq) = upd.get("pre_checkout_query") {
                         if let Some(pcq_id) = pcq.get("id").and_then(|v| v.as_str()) {
+                            let body = match validate_stars_pre_checkout_query(pcq) {
+                                Ok(()) => json!({
+                                    "pre_checkout_query_id": pcq_id,
+                                    "ok": true,
+                                }),
+                                Err(err_msg) => json!({
+                                    "pre_checkout_query_id": pcq_id,
+                                    "ok": false,
+                                    "error_message": err_msg,
+                                }),
+                            };
                             let _ = call_bot_api(
                                 &settings,
                                 &bot.token,
                                 "answerPreCheckoutQuery",
-                                json!({
-                                    "pre_checkout_query_id": pcq_id,
-                                    "ok": true,
-                                }),
+                                body,
                                 8,
                             )
                             .await;
@@ -7277,8 +10426,10 @@ pub async fn process_bot_updates_batch(
                     }
 
                     // 1E. Telegram Stars 付款成交自动发货 + 自动写入 CRM「已转化」+ 出站 bot_payment Webhook
-                    if let Some(sp) = upd.get("message").and_then(|m| m.get("successful_payment")) {
-                        let msg = upd.get("message").unwrap();
+                    if let Some((msg, sp)) = upd
+                        .get("message")
+                        .and_then(|m| m.get("successful_payment").map(|sp| (m, sp)))
+                    {
                         let pay_chat_id = msg
                             .get("chat")
                             .and_then(|c| c.get("id"))
@@ -7323,6 +10474,10 @@ pub async fn process_bot_updates_batch(
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_string();
+                        if !BotRunnerManager::global().try_claim_payment_charge(&bot_id, &charge_id)
+                        {
+                            continue;
+                        }
                         let now = now_str();
                         if pay_chat_id != 0 {
                             let _ = storage.upsert_bot_subscriber(BotSubscriberRecord {
@@ -7365,6 +10520,7 @@ pub async fn process_bot_updates_batch(
                             text: format!("成功支付 {total_amount} {currency} · 商品标识: {inv_payload}"),
                             note: format!("订单号 {charge_id}"),
                             created_at: now.clone(),
+                            ..Default::default()
                         });
                         crate::notify::emit_business_event_async(
                             Arc::clone(&storage),
@@ -7417,8 +10573,19 @@ pub async fn process_bot_updates_batch(
                             }]);
                         }
                         if pay_chat_id != 0 && !bot.stars_fulfillment_text.trim().is_empty() {
-                            let rendered = render_bot_payment_fulfillment_template(
+                            let rendered = render_bot_payment_fulfillment_template_for_mode(
                                 &bot.stars_fulfillment_text,
+                                if fname.is_empty() { &full_name } else { &fname },
+                                &uname,
+                                total_amount,
+                                &currency,
+                                &inv_payload,
+                                &charge_id,
+                                &bot.name,
+                                "html",
+                            );
+                            let rendered_btns = render_bot_payment_fulfillment_buttons(
+                                &bot.stars_fulfillment_buttons,
                                 if fname.is_empty() { &full_name } else { &fname },
                                 &uname,
                                 total_amount,
@@ -7434,7 +10601,7 @@ pub async fn process_bot_updates_batch(
                                 &rendered,
                                 "html",
                                 None,
-                                &bot.stars_fulfillment_buttons,
+                                &rendered_btns,
                                 false,
                                 false,
                             )
@@ -7457,6 +10624,7 @@ pub async fn process_bot_updates_batch(
                                     text: rendered.chars().take(400).collect(),
                                     note: format!("Stars 成交自动发货 ({total_amount} {currency})"),
                                     created_at: now_str(),
+                                    ..Default::default()
                                 });
                             }
                         }
@@ -7479,16 +10647,21 @@ pub async fn process_bot_updates_batch(
                                 .get("message_id")
                                 .and_then(Value::as_i64)
                                 .unwrap_or(0);
+                            let admin_thread_id = extract_incoming_forum_thread_id(msg);
                             if admin_mid > 0
-                                && matches_admin_forward_chat(
+                                && matches_admin_forward_chat_strict_thread(
                                     &bot.admin_forward_chat_id,
                                     admin_cid,
                                     admin_cun,
+                                    admin_thread_id,
                                 )
                             {
                                 if let Some(reply_to) = msg.get("reply_to_message") {
                                     if let Some(target_uid) =
-                                        extract_admin_handoff_target_chat_id(reply_to)
+                                        extract_admin_handoff_target_chat_id_for_bot(
+                                            reply_to,
+                                            resolve_bot_user_id(bot.bot_user_id, &bot.token),
+                                        )
                                     {
                                         if target_uid != admin_cid {
                                             let agent_name = msg
@@ -7502,7 +10675,12 @@ pub async fn process_bot_updates_batch(
                                                 .or_else(|| {
                                                     msg.get("caption").and_then(Value::as_str)
                                                 })
-                                                .unwrap_or("(媒体/附件回复)");
+                                                .map(String::from)
+                                                .or_else(|| {
+                                                    extract_bot_inbound_media_summary(msg)
+                                                        .map(|(_, s)| s)
+                                                })
+                                                .unwrap_or_else(|| "(媒体/附件回复)".to_string());
                                             match relay_bot_message(
                                                 &settings,
                                                 &bot.token,
@@ -7550,6 +10728,7 @@ pub async fn process_bot_updates_batch(
                                                                 "客服群双向工单代回（操作人: {agent_name}）"
                                                             ),
                                                             created_at: now_str(),
+                                                            ..Default::default()
                                                         },
                                                     );
                                                 }
@@ -7565,10 +10744,14 @@ pub async fn process_bot_updates_batch(
                                                         "⚠️ 代回客户 <code>{target_uid}</code> 失败：{}",
                                                         escape_bot_html(&err.description)
                                                     );
+                                                    let err_target = format_bot_chat_target_with_thread(
+                                                        admin_cid,
+                                                        admin_thread_id,
+                                                    );
                                                     let _ = send_bot_message(
                                                         &settings,
                                                         &bot.token,
-                                                        &admin_cid.to_string(),
+                                                        &err_target,
                                                         &err_tip,
                                                         "html",
                                                         None,
@@ -7587,47 +10770,144 @@ pub async fn process_bot_updates_batch(
                         }
                     }
 
-                    // 2. 处理内联按钮点击回调（callback_query）或普通消息（message）
+                    // 2. 处理内联按钮点击回调（callback_query）、Telegram Business 商业号来信（business_message）或普通消息（message）
                     let incoming_thread_id = upd
                         .get("message")
                         .or_else(|| upd.get("callback_query").and_then(|c| c.get("message")))
                         .and_then(extract_incoming_forum_thread_id);
-                    let (mut is_callback, cb_id_opt, cb_msg_id, inbound_msg_id, chat_obj, from_obj, mut incoming_text) =
-                        if let Some(cb) = upd.get("callback_query") {
-                            let cb_id = cb
-                                .get("id")
-                                .and_then(|v| v.as_str())
-                                .map(String::from);
-                            let cb_mid = cb
-                                .get("message")
-                                .and_then(|m| m.get("message_id"))
-                                .and_then(|v| v.as_i64())
-                                .unwrap_or(0);
-                            let data = cb
-                                .get("data")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            let msg_chat = cb.get("message").and_then(|m| m.get("chat"));
-                            let from = cb.get("from");
-                            (true, cb_id, cb_mid, cb_mid, msg_chat, from, data)
-                        } else if let Some(msg) = upd.get("message") {
-                            let mid = msg
-                                .get("message_id")
-                                .and_then(|v| v.as_i64())
-                                .unwrap_or(0);
-                            let txt = msg
-                                .get("text")
-                                .or_else(|| msg.get("caption"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            (false, None, 0, mid, msg.get("chat"), msg.get("from"), txt)
-                        } else {
+                    let (
+                        mut is_callback,
+                        cb_id_opt,
+                        cb_msg_id,
+                        inbound_msg_id,
+                        chat_obj,
+                        from_obj,
+                        mut incoming_text,
+                        inbound_media,
+                        business_conn_id,
+                    ) = if let Some(cb) = upd.get("callback_query") {
+                        let cb_id = cb
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .map(String::from);
+                        let cb_mid = cb
+                            .get("message")
+                            .and_then(|m| m.get("message_id"))
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        let data = cb
+                            .get("data")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let msg_chat = cb.get("message").and_then(|m| m.get("chat"));
+                        let from = cb.get("from");
+                        (true, cb_id, cb_mid, cb_mid, msg_chat, from, data, None, None)
+                    } else if let Some(bmsg) = upd.get("business_message") {
+                        let Some(dir) = classify_bot_business_message(bmsg) else {
                             continue;
                         };
+                        let mid = bmsg
+                            .get("message_id")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        let txt = bmsg
+                            .get("text")
+                            .or_else(|| bmsg.get("caption"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let media_meta = extract_bot_inbound_media_summary(bmsg);
+                        match dir {
+                            BotBusinessMessageDirection::OwnerOutgoing {
+                                business_connection_id: bcid,
+                            } => {
+                                // 商业号主本人手动回复客户：记入 AI 多轮上下文并回显动态流，绝不对号主触发自动回复
+                                let cust_cid = bmsg
+                                    .get("chat")
+                                    .and_then(|c| c.get("id"))
+                                    .and_then(Value::as_i64)
+                                    .unwrap_or(0);
+                                let preview = if !txt.trim().is_empty() {
+                                    txt.clone()
+                                } else if let Some((_, ref ml)) = media_meta {
+                                    ml.clone()
+                                } else {
+                                    String::new()
+                                };
+                                if cust_cid > 0 && !preview.is_empty() {
+                                    BotRunnerManager::global().push_ai_turn(
+                                        &bot_id, cust_cid, true, &preview,
+                                    );
+                                    let cust_name = bmsg
+                                        .get("chat")
+                                        .and_then(|c| c.get("first_name"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let cust_un = bmsg
+                                        .get("chat")
+                                        .and_then(|c| c.get("username"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("")
+                                        .to_string();
+                                    BotRunnerManager::global().record_event(BotActivityEvent {
+                                        id: uuid::Uuid::new_v4().to_string(),
+                                        bot_id: bot_id.clone(),
+                                        direction: "out".to_string(),
+                                        kind: "business_owner".to_string(),
+                                        chat_id: cust_cid,
+                                        message_id: mid,
+                                        thread_id: 0,
+                                        group_chat_id: 0,
+                                        sender_user_id: 0,
+                                        business_connection_id: bcid,
+                                        chat_type: "private".to_string(),
+                                        sender_name: if cust_name.is_empty() {
+                                            format!("User {cust_cid}")
+                                        } else {
+                                            cust_name
+                                        },
+                                        username: cust_un,
+                                        text: preview.chars().take(400).collect(),
+                                        note: "商业号主手动回复（已同步 AI 记忆）".to_string(),
+                                        created_at: now_str(),
+                                    });
+                                }
+                                continue;
+                            }
+                            BotBusinessMessageDirection::CustomerInbound {
+                                business_connection_id: bcid,
+                            } => (
+                                false,
+                                None,
+                                0,
+                                mid,
+                                bmsg.get("chat"),
+                                bmsg.get("from"),
+                                txt,
+                                media_meta,
+                                Some(bcid),
+                            ),
+                        }
+                    } else if let Some(msg) = upd.get("message") {
+                        let mid = msg
+                            .get("message_id")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        let txt = msg
+                            .get("text")
+                            .or_else(|| msg.get("caption"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let media_meta = extract_bot_inbound_media_summary(msg);
+                        (false, None, 0, mid, msg.get("chat"), msg.get("from"), txt, media_meta, None)
+                    } else {
+                        continue;
+                    };
 
-                    // 2A. 处理群新成员进群真人点击验证按钮（严格校验点击人 == 目标新成员，通过后解禁并自动删验证卡）
+                    // 2A. 处理群新成员进群真人点击验证按钮（严格校验开启态、同群、本人、未作废、单次有效且未超时，通过后按群默认权限解禁并自动删验证卡）
                     if is_callback {
                         if let Some((cap_chat_id, target_uid)) =
                             parse_group_captcha_callback(&incoming_text)
@@ -7636,7 +10916,34 @@ pub async fn process_bot_updates_batch(
                                 .and_then(|u| u.get("id"))
                                 .and_then(|v| v.as_i64())
                                 .unwrap_or(0);
-                            if clicker_uid != target_uid {
+                            let actual_chat_id = chat_obj
+                                .and_then(|c| c.get("id"))
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0);
+                            let cb_msg_date_ts = upd
+                                .get("callback_query")
+                                .and_then(|c| c.get("message"))
+                                .and_then(|m| m.get("date"))
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0);
+                            let now_ts = chrono::Utc::now().timestamp();
+                            let cap_mins = normalize_group_captcha_timeout_mins(
+                                bot.group_captcha_timeout_mins,
+                            );
+                            if let Err(reject_msg) =
+                                BotRunnerManager::global().consume_captcha_verification(
+                                    &bot_id,
+                                    cap_chat_id,
+                                    actual_chat_id,
+                                    target_uid,
+                                    clicker_uid,
+                                    cb_msg_id,
+                                    cb_msg_date_ts,
+                                    cap_mins,
+                                    now_ts,
+                                    bot.group_captcha_enabled,
+                                )
+                            {
                                 if let Some(ref cb_id) = cb_id_opt {
                                     let _ = call_bot_api(
                                         &settings,
@@ -7644,7 +10951,7 @@ pub async fn process_bot_updates_batch(
                                         "answerCallbackQuery",
                                         json!({
                                             "callback_query_id": cb_id,
-                                            "text": "⚠️ 此验证按钮仅限刚入群的新成员本人点击！",
+                                            "text": reject_msg,
                                             "show_alert": true,
                                         }),
                                         10,
@@ -7653,6 +10960,17 @@ pub async fn process_bot_updates_batch(
                                 }
                                 continue;
                             }
+                            let chat_info = call_bot_api(
+                                &settings,
+                                &bot.token,
+                                "getChat",
+                                json!({ "chat_id": cap_chat_id }),
+                                8,
+                            )
+                            .await
+                            .ok();
+                            let unmute_perms =
+                                extract_group_default_unmute_permissions(chat_info.as_ref());
                             let unmuted = call_bot_api(
                                 &settings,
                                 &bot.token,
@@ -7660,23 +10978,26 @@ pub async fn process_bot_updates_batch(
                                 json!({
                                     "chat_id": cap_chat_id,
                                     "user_id": target_uid,
-                                    "permissions": {
-                                        "can_send_messages": true,
-                                        "can_send_audios": true,
-                                        "can_send_documents": true,
-                                        "can_send_photos": true,
-                                        "can_send_videos": true,
-                                        "can_send_video_notes": true,
-                                        "can_send_voice_notes": true,
-                                        "can_send_polls": true,
-                                        "can_send_other_messages": true,
-                                        "can_add_web_page_previews": true,
-                                    },
+                                    "permissions": unmute_perms,
                                 }),
                                 10,
                             )
                             .await
                             .is_ok();
+                            if !unmuted {
+                                let restored_exp = if cb_msg_date_ts > 0 {
+                                    cb_msg_date_ts.saturating_add((cap_mins as i64) * 60 + 60)
+                                } else {
+                                    now_ts.saturating_add((cap_mins as i64) * 60 + 60)
+                                };
+                                BotRunnerManager::global().restore_captcha_after_rpc_failure(
+                                    &bot_id,
+                                    cap_chat_id,
+                                    target_uid,
+                                    cb_msg_id,
+                                    restored_exp,
+                                );
+                            }
                             if let Some(ref cb_id) = cb_id_opt {
                                 let _ = call_bot_api(
                                     &settings,
@@ -7742,6 +11063,7 @@ pub async fn process_bot_updates_batch(
                                     ),
                                     note: "入群真人验证通过".to_string(),
                                     created_at: now_str(),
+                                    ..Default::default()
                                 });
                                 crate::notify::emit_business_event_async(
                                     Arc::clone(&storage),
@@ -7756,6 +11078,76 @@ pub async fn process_bot_updates_batch(
                                         "username": clicker_uname,
                                     }),
                                 );
+                                // 若同时开启入群欢迎卡，在成员通过真人验证解禁后再补发正式欢迎卡
+                                let gw_photo = {
+                                    let u = bot.group_welcome_photo_url.trim();
+                                    if u.is_empty() { None } else { Some(u) }
+                                };
+                                if bot.group_welcome_enabled
+                                    && (!bot.group_welcome_text.trim().is_empty()
+                                        || gw_photo.is_some())
+                                {
+                                    let rendered_gw = render_bot_welcome_template_for_mode(
+                                        &bot.group_welcome_text,
+                                        &clicker_name,
+                                        &clicker_uname,
+                                        cap_chat_id,
+                                        &bot.name,
+                                        &grp_title_s,
+                                        "html",
+                                    );
+                                    let gw_target = format_bot_chat_target_with_thread(
+                                        cap_chat_id,
+                                        incoming_thread_id,
+                                    );
+                                    if let Ok(gw_mid) = send_bot_message(
+                                        &settings,
+                                        &bot.token,
+                                        &gw_target,
+                                        &rendered_gw,
+                                        "html",
+                                        gw_photo,
+                                        &bot.group_welcome_buttons,
+                                        false,
+                                        false,
+                                    )
+                                    .await
+                                    {
+                                        sent_delta += 1;
+                                        let gw_del_mins = bot.group_welcome_auto_delete_mins.min(60);
+                                        if gw_del_mins > 0 && gw_mid > 0 {
+                                            crate::scheduler::enqueue_pending_bot_auto_delete(
+                                                storage,
+                                                crate::scheduler::PendingBotAutoDelete {
+                                                    bot_id: bot_id.clone(),
+                                                    chat_target: cap_chat_id.to_string(),
+                                                    message_id: gw_mid,
+                                                    delete_at_ts: chrono::Utc::now().timestamp()
+                                                        + (gw_del_mins as i64) * 60,
+                                                    retry_count: 0,
+                                                },
+                                            );
+                                        }
+                                        BotRunnerManager::global().record_event(BotActivityEvent {
+                                            id: uuid::Uuid::new_v4().to_string(),
+                                            bot_id: bot_id.clone(),
+                                            direction: "out".to_string(),
+                                            kind: "reply".to_string(),
+                                            chat_id: cap_chat_id,
+                                            message_id: gw_mid,
+                                            thread_id: incoming_thread_id.unwrap_or(0),
+                                            group_chat_id: 0,
+                                            sender_user_id: target_uid,
+                                            chat_type: "supergroup".to_string(),
+                                            sender_name: clicker_name.clone(),
+                                            username: clicker_uname.clone(),
+                                            text: rendered_gw.chars().take(400).collect(),
+                                            note: format!("验证通过后补发群欢迎 · {grp_title_s}"),
+                                            created_at: now_str(),
+                                            ..Default::default()
+                                        });
+                                    }
+                                }
                             }
                             continue;
                         }
@@ -7763,7 +11155,8 @@ pub async fn process_bot_updates_batch(
 
                     let is_force_sub_verify_cb =
                         is_callback && incoming_text.trim() == FORCE_SUB_VERIFY_CALLBACK;
-                    if !is_force_sub_verify_cb {
+
+                    let Some(chat) = chat_obj else {
                         if let Some(ref cb_id) = cb_id_opt {
                             let _ = call_bot_api(
                                 &settings,
@@ -7774,13 +11167,20 @@ pub async fn process_bot_updates_batch(
                             )
                             .await;
                         }
-                    }
-
-                    let Some(chat) = chat_obj else {
                         continue;
                     };
                     let chat_id = chat.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
                     if chat_id == 0 {
+                        if let Some(ref cb_id) = cb_id_opt {
+                            let _ = call_bot_api(
+                                &settings,
+                                &bot.token,
+                                "answerCallbackQuery",
+                                json!({ "callback_query_id": cb_id }),
+                                10,
+                            )
+                            .await;
+                        }
                         continue;
                     }
                     let chat_type = chat
@@ -7788,6 +11188,26 @@ pub async fn process_bot_updates_batch(
                         .and_then(|v| v.as_str())
                         .unwrap_or("private")
                         .to_string();
+                    let force_sub_active = chat_type == "private"
+                        && business_conn_id.is_none()
+                        && bot.force_sub_enabled
+                        && !bot.force_sub_chat_id.trim().is_empty();
+                    if is_force_sub_verify_cb && !force_sub_active {
+                        if let Some(ref cb_id) = cb_id_opt {
+                            let _ = call_bot_api(
+                                &settings,
+                                &bot.token,
+                                "answerCallbackQuery",
+                                json!({
+                                    "callback_query_id": cb_id,
+                                    "text": "✅ 频道关注限制已关闭，您现在可以直接使用全部功能",
+                                }),
+                                10,
+                            )
+                            .await;
+                        }
+                        continue;
+                    }
                     let first_name = from_obj
                         .and_then(|u| u.get("first_name"))
                         .and_then(|v| v.as_str())
@@ -7811,6 +11231,43 @@ pub async fn process_bot_updates_batch(
                         .unwrap_or("")
                         .to_string();
 
+                    // 非强制关注按钮回调在此统一应答；若命中带自定义 callback_toast 的回调规则则附带顶部轻量反馈气泡
+                    if !is_force_sub_verify_cb {
+                        if let Some(ref cb_id) = cb_id_opt {
+                            let mut cb_body = json!({ "callback_query_id": cb_id });
+                            if let Some(ridx) = match_bot_auto_reply_in_chat(
+                                &bot.auto_replies,
+                                &incoming_text,
+                                true,
+                                &bot.username,
+                                &chat_type,
+                            ) {
+                                let raw_toast = bot.auto_replies[ridx].callback_toast.trim();
+                                if !raw_toast.is_empty() {
+                                    let rendered_toast = render_bot_reply_template(
+                                        raw_toast,
+                                        if first_name.is_empty() { &title } else { &first_name },
+                                        &username,
+                                        chat_id,
+                                        &bot.name,
+                                    );
+                                    let clipped = clip_bot_callback_toast(&rendered_toast);
+                                    if !clipped.is_empty() {
+                                        cb_body["text"] = json!(clipped);
+                                    }
+                                }
+                            }
+                            let _ = call_bot_api(
+                                &settings,
+                                &bot.token,
+                                "answerCallbackQuery",
+                                cb_body,
+                                10,
+                            )
+                            .await;
+                        }
+                    }
+
                     let start_param = if !is_callback && chat_type == "private" {
                         extract_bot_start_param(&incoming_text)
                     } else {
@@ -7827,8 +11284,19 @@ pub async fn process_bot_updates_batch(
                             title.clone()
                         },
                         username: username.clone(),
-                        last_text: incoming_text.chars().take(120).collect(),
+                        last_text: if !incoming_text.trim().is_empty() {
+                            incoming_text.chars().take(120).collect()
+                        } else if let Some((_, ref mlabel)) = inbound_media {
+                            mlabel.chars().take(120).collect()
+                        } else {
+                            String::new()
+                        },
                         start_param: start_param.clone(),
+                        tags: if business_conn_id.is_some() {
+                            vec!["Business".to_string()]
+                        } else {
+                            Vec::new()
+                        },
                         blocked: false,
                         first_seen_at: now.clone(),
                         last_seen_at: now,
@@ -7836,190 +11304,31 @@ pub async fn process_bot_updates_batch(
                     });
                     received_delta += 1;
 
-                    // 2A. 7×24 群防广告/违禁词 + 防炸群滑窗频控守护（自动豁免群主、群管理员与频道匿名官号）
+                    // 2A. 7×24 群防广告/违禁词 + 防炸群滑窗频控守护（豁免群主、群管、本群匿名管理与关联官频；精准拦截外部马甲频道与内联按钮广告卡）
                     if !is_callback
                         && (bot.group_antispam_enabled || bot.group_antiflood_max_msgs > 0)
                         && matches!(chat_type.as_str(), "group" | "supergroup")
                     {
                         if let Some(msg) = upd.get("message") {
-                            let is_anonymous_channel_post = msg.get("sender_chat").is_some();
-                            let from_uid = from_obj
-                                .and_then(|u| u.get("id"))
-                                .and_then(|v| v.as_i64())
-                                .unwrap_or(0);
-                            let msg_id = msg
-                                .get("message_id")
-                                .and_then(|v| v.as_i64())
-                                .unwrap_or(0);
-                            let is_forwarded = msg.get("forward_origin").is_some()
-                                || msg.get("forward_from").is_some()
-                                || msg.get("forward_from_chat").is_some()
-                                || msg.get("forward_sender_name").is_some();
-                            let entity_urls = extract_message_entity_urls(msg, &incoming_text);
-                            let mut eval = evaluate_bot_group_antispam_with_whitelist(
-                                bot.group_antispam_enabled,
-                                bot.group_antispam_block_links,
-                                bot.group_antispam_block_forwards,
-                                &bot.group_antispam_keywords,
-                                &bot.group_antispam_whitelist_domains,
-                                &bot.group_antispam_action,
-                                &bot.group_antispam_warn_text,
-                                &bot.username,
-                                &bot.name,
-                                &incoming_text,
-                                is_forwarded,
-                                &entity_urls,
-                                if first_name.is_empty() { &title } else { &first_name },
-                                &username,
-                                &title,
-                            );
-                            if !eval.triggered
-                                && bot.group_antiflood_max_msgs > 0
-                                && !is_anonymous_channel_post
-                                && from_uid > 0
-                                && BotRunnerManager::global().check_group_antiflood(
-                                    &bot_id,
-                                    chat_id,
-                                    from_uid,
-                                    bot.group_antiflood_max_msgs,
-                                    chrono::Utc::now().timestamp(),
-                                )
-                            {
-                                let flood_reason = format!(
-                                    "10 秒内连发刷屏超过 {} 条",
-                                    bot.group_antiflood_max_msgs.clamp(2, 30)
-                                );
-                                eval.triggered = true;
-                                eval.reason = flood_reason.clone();
-                                if !bot.group_antispam_warn_text.trim().is_empty() {
-                                    eval.rendered_warning = bot
-                                        .group_antispam_warn_text
-                                        .replace(
-                                            "{first_name}",
-                                            if first_name.is_empty() { &title } else { &first_name },
-                                        )
-                                        .replace("{username}", &username)
-                                        .replace("{chat_title}", &title)
-                                        .replace("{reason}", &flood_reason);
-                                }
-                            }
-                            if eval.triggered && !is_anonymous_channel_post && from_uid > 0 {
-                                let is_admin = is_bot_chat_admin_or_creator(
-                                    &settings,
-                                    &bot.token,
-                                    chat_id,
-                                    from_uid,
-                                )
-                                .await;
-                                if !is_admin {
-                                    let (deleted, punished) = execute_bot_antispam_enforcement(
-                                        &settings,
-                                        &bot.token,
-                                        chat_id,
-                                        msg_id,
-                                        from_uid,
-                                        &eval.action,
-                                    )
-                                    .await;
-                                    let mut warn_mid = 0i64;
-                                    if !eval.rendered_warning.trim().is_empty() {
-                                        let warn_thread_id = upd
-                                            .get("message")
-                                            .and_then(extract_incoming_forum_thread_id);
-                                        let warn_target = format_bot_chat_target_with_thread(
-                                            chat_id,
-                                            warn_thread_id,
-                                        );
-                                        if let Ok(mid) = send_bot_message(
-                                            &settings,
-                                            &bot.token,
-                                            &warn_target,
-                                            &eval.rendered_warning,
-                                            "html",
-                                            None,
-                                            &[],
-                                            true,
-                                            true,
-                                        )
-                                        .await
-                                        {
-                                            sent_delta += 1;
-                                            warn_mid = mid;
-                                            let as_del_mins =
-                                                bot.group_antispam_warn_auto_delete_mins.min(60);
-                                            if as_del_mins > 0 && warn_mid > 0 {
-                                                crate::scheduler::enqueue_pending_bot_auto_delete(
-                                                    storage,
-                                                    crate::scheduler::PendingBotAutoDelete {
-                                                        bot_id: bot_id.clone(),
-                                                        chat_target: chat_id.to_string(),
-                                                        message_id: warn_mid,
-                                                        delete_at_ts: chrono::Utc::now().timestamp()
-                                                            + (as_del_mins as i64) * 60,
-                                                        retry_count: 0,
-                                                    },
-                                                );
-                                            }
-                                        }
-                                    }
-                                    let sender_label = if !first_name.is_empty() {
-                                        first_name.clone()
-                                    } else {
-                                        format!("User {from_uid}")
-                                    };
-                                    BotRunnerManager::global().record_event(BotActivityEvent {
-                                        id: uuid::Uuid::new_v4().to_string(),
-                                        bot_id: bot_id.clone(),
-                                        direction: "out".to_string(),
-                                        kind: "antispam".to_string(),
-                                        chat_id,
-                                        message_id: warn_mid,
-                                        thread_id: incoming_thread_id.unwrap_or(0),
-                                        group_chat_id: 0,
-                                        sender_user_id: from_uid,
-                                        chat_type: chat_type.clone(),
-                                        sender_name: format!("{sender_label} @ {title}"),
-                                        username: username.clone(),
-                                        text: if incoming_text.trim().is_empty() {
-                                            "(转发媒体广告帖)".to_string()
-                                        } else {
-                                            incoming_text.chars().take(300).collect()
-                                        },
-                                        note: format!(
-                                            "{} · {} (删帖:{} / 处罚:{})",
-                                            eval.reason,
-                                            eval.action_label,
-                                            if deleted { "成功" } else { "跳过/无权限" },
-                                            if punished { "已执行" } else { "-" }
-                                        ),
-                                        created_at: now_str(),
-                                    });
-                                    crate::notify::emit_business_event_async(
-                                        Arc::clone(&storage),
-                                        "bot_antispam",
-                                        json!({
-                                            "bot_id": bot.id,
-                                            "bot_username": bot.username,
-                                            "chat_id": chat_id,
-                                            "chat_title": title,
-                                            "user_id": from_uid,
-                                            "sender_name": sender_label,
-                                            "username": username,
-                                            "reason": eval.reason,
-                                            "action": eval.action,
-                                            "deleted": deleted,
-                                            "punished": punished,
-                                            "text": incoming_text.chars().take(300).collect::<String>(),
-                                        }),
-                                    );
-                                    continue;
-                                }
+                            let (enforced, extra_sent) = enforce_bot_group_antispam_message(
+                                storage, bot, settings, &bot_id, msg,
+                            )
+                            .await;
+                            sent_delta += extra_sent;
+                            if enforced {
+                                continue;
                             }
                         }
                     }
 
+                    let mut is_pure_media_placeholder = false;
                     if incoming_text.trim().is_empty() {
-                        continue;
+                        if let Some((_, ref mlabel)) = inbound_media {
+                            incoming_text = mlabel.clone();
+                            is_pure_media_placeholder = true;
+                        } else {
+                            continue;
+                        }
                     }
 
                     let event_sender_name = if !first_name.is_empty() {
@@ -8031,6 +11340,24 @@ pub async fn process_bot_updates_batch(
                         .and_then(|u| u.get("id"))
                         .and_then(|v| v.as_i64())
                         .unwrap_or(0);
+                    let inbound_media_kind = inbound_media.as_ref().map(|(k, _)| *k);
+                    let event_note = if is_callback {
+                        "内联按钮点击".to_string()
+                    } else {
+                        let mut parts: Vec<String> = Vec::new();
+                        if business_conn_id.is_some() {
+                            parts.push("Telegram Business 商业号私聊".to_string());
+                        }
+                        if !start_param.is_empty() {
+                            parts.push(format!("深链渠道来源: #{start_param}"));
+                        }
+                        if let Some((_, ref mlabel)) = inbound_media {
+                            if !is_pure_media_placeholder {
+                                parts.push(format!("附件: {mlabel}"));
+                            }
+                        }
+                        parts.join(" · ")
+                    };
                     BotRunnerManager::global().record_event(BotActivityEvent {
                         id: uuid::Uuid::new_v4().to_string(),
                         bot_id: bot_id.clone(),
@@ -8045,17 +11372,12 @@ pub async fn process_bot_updates_batch(
                         thread_id: incoming_thread_id.unwrap_or(0),
                         group_chat_id: 0,
                         sender_user_id: inbound_sender_uid,
+                        business_connection_id: business_conn_id.clone().unwrap_or_default(),
                         chat_type: chat_type.clone(),
                         sender_name: event_sender_name.clone(),
                         username: username.clone(),
                         text: incoming_text.chars().take(400).collect(),
-                        note: if is_callback {
-                            "内联按钮点击".to_string()
-                        } else if !start_param.is_empty() {
-                            format!("深链渠道来源: #{start_param}")
-                        } else {
-                            String::new()
-                        },
+                        note: event_note,
                         created_at: now_str(),
                     });
                     crate::notify::emit_business_event_async(
@@ -8075,16 +11397,15 @@ pub async fn process_bot_updates_batch(
                             "sender_name": event_sender_name,
                             "username": username,
                             "text": incoming_text.chars().take(500).collect::<String>(),
+                            "media_kind": inbound_media_kind,
+                            "business_connection_id": business_conn_id,
                             "is_callback": is_callback,
                             "start_param": start_param,
                         }),
                     );
 
-                    // 2B. Force-Subscribe 私聊强制关注门禁校验（未关注先发官方频道引导卡，点击验证通过后自动解锁）
-                    if chat_type == "private"
-                        && bot.force_sub_enabled
-                        && !bot.force_sub_chat_id.trim().is_empty()
-                    {
+                    // 2B. Force-Subscribe 私聊强制关注门禁校验（商业号私人对话自动豁免，不拦截老板客户）
+                    if force_sub_active {
                         let check_uid = from_obj
                             .and_then(|u| u.get("id"))
                             .and_then(|v| v.as_i64())
@@ -8128,6 +11449,7 @@ pub async fn process_bot_updates_batch(
                                         text: format!("已完成关注 {} 验证解锁", bot.force_sub_chat_id),
                                         note: "强制关注门禁通过".to_string(),
                                         created_at: now_str(),
+                                        ..Default::default()
                                     });
                                     crate::notify::emit_business_event_async(
                                         Arc::clone(&storage),
@@ -8183,12 +11505,13 @@ pub async fn process_bot_updates_batch(
                                                 text: "✅ 关注验证已通过！现在可以正常发送消息使用全部功能了。".to_string(),
                                                 note: "强制关注解锁放行".to_string(),
                                                 created_at: now_str(),
+                                                ..Default::default()
                                             });
                                         }
                                         continue;
                                     }
                                 }
-                                _ => {
+                                Ok(false) => {
                                     if let Some(ref cb_id) = cb_id_opt {
                                         let _ = call_bot_api(
                                             &settings,
@@ -8197,6 +11520,23 @@ pub async fn process_bot_updates_batch(
                                             json!({
                                                 "callback_query_id": cb_id,
                                                 "text": "尚未检测到您加入频道，请先点击上方关注按钮后再试！",
+                                                "show_alert": true,
+                                            }),
+                                            10,
+                                        )
+                                        .await;
+                                    }
+                                    continue;
+                                }
+                                Err(_) => {
+                                    if let Some(ref cb_id) = cb_id_opt {
+                                        let _ = call_bot_api(
+                                            &settings,
+                                            &bot.token,
+                                            "answerCallbackQuery",
+                                            json!({
+                                                "callback_query_id": cb_id,
+                                                "text": "⚠️ 暂时无法核验频道关注状态，请确认 Bot 具备目标频道查看权限或稍后重试",
                                                 "show_alert": true,
                                             }),
                                             10,
@@ -8253,10 +11593,16 @@ pub async fn process_bot_updates_batch(
                                     text: gate_txt.chars().take(400).collect(),
                                     note: format!("拦截未关注用户 · 引导关注 {}", bot.force_sub_chat_id),
                                     created_at: now_str(),
+                                    ..Default::default()
                                 });
                             }
                             continue;
                         }
+                    }
+
+                    // 群聊纯媒体/贴纸无文案消息仅做收录与上方反垃圾审计，不触发规则回复以免刷屏
+                    if chat_type != "private" && is_pure_media_placeholder {
+                        continue;
                     }
 
                     // 优先匹配静态自动回复 / 命令 / 按钮回调规则（按 chat_scope 与群聊兜底护栏隔离）
@@ -8296,6 +11642,21 @@ pub async fn process_bot_updates_batch(
                             false,
                         )
                         .await;
+                        // 若客户发来图片/付款截图/PDF/语音等附件，紧跟通知卡把原媒体转发给客服群便于直接查阅与引用回复
+                        // （Telegram Business 商业号私聊无法通过普通 forwardMessage 跨会话转发，跳过以免触发无意义 400 错误）
+                        if inbound_media_kind.is_some()
+                            && inbound_msg_id > 0
+                            && business_conn_id.is_none()
+                        {
+                            forward_bot_media_to_admin(
+                                &settings,
+                                &bot.token,
+                                bot.admin_forward_chat_id.trim(),
+                                chat_id,
+                                inbound_msg_id,
+                            )
+                            .await;
+                        }
                     }
                     let is_start_cmd = !is_callback
                         && incoming_text
@@ -8318,51 +11679,73 @@ pub async fn process_bot_updates_batch(
                         if !rule.auto_tag.trim().is_empty() {
                             let _ = storage.add_bot_subscriber_tag(&bot_id, chat_id, &rule.auto_tag);
                         }
-                        if !is_callback && !rule.react_emoji.trim().is_empty() {
-                            let incoming_mid = upd
-                                .get("message")
-                                .and_then(|m| m.get("message_id"))
-                                .and_then(Value::as_i64)
-                                .unwrap_or(0);
-                            if incoming_mid > 0 {
+                        if !is_callback
+                            && business_conn_id.is_none()
+                            && !rule.react_emoji.trim().is_empty()
+                        {
+                            if inbound_msg_id > 0 {
                                 let _ = set_bot_message_reaction(
                                     &settings,
                                     &bot.token,
                                     chat_id,
-                                    incoming_mid,
+                                    inbound_msg_id,
                                     &rule.react_emoji,
                                 )
                                 .await;
                             }
                         }
-                        let rendered = render_bot_reply_template(
+                        let cmd_args = if !is_callback {
+                            extract_bot_command_args(&incoming_text)
+                        } else {
+                            String::new()
+                        };
+                        let display_fname = if first_name.is_empty() {
+                            &title
+                        } else {
+                            &first_name
+                        };
+                        let rendered = render_bot_reply_template_with_context_for_mode(
                             &rule.reply_text,
-                            if first_name.is_empty() { &title } else { &first_name },
+                            display_fname,
                             &username,
                             chat_id,
                             &bot.name,
+                            &start_param,
+                            &cmd_args,
+                            &rule.parse_mode,
+                        );
+                        let rendered_buttons = render_bot_rule_inline_buttons(
+                            &rule.inline_buttons,
+                            display_fname,
+                            &username,
+                            chat_id,
+                            &bot.name,
+                            &start_param,
+                            &cmd_args,
                         );
                         let rule_photo = if rule.photo_url.trim().is_empty() {
                             None
                         } else {
                             Some(rule.photo_url.trim())
                         };
-                        let inline_markup = build_inline_keyboard_markup(&rule.inline_buttons);
-                        let reply_kb_markup = if chat_type == "private" {
-                            let rows: &[Vec<String>] = if !rule.reply_keyboard.is_empty() {
-                                &rule.reply_keyboard
-                            } else if is_start_cmd && !bot.persistent_keyboard.is_empty() {
-                                &bot.persistent_keyboard
+                        let inline_markup = build_inline_keyboard_markup(&rendered_buttons);
+                        // Telegram Business 商业号代回不支持底部 ReplyKeyboardMarkup，仅允许内联按钮
+                        let reply_kb_markup =
+                            if chat_type == "private" && business_conn_id.is_none() {
+                                let rows: &[Vec<String>] = if !rule.reply_keyboard.is_empty() {
+                                    &rule.reply_keyboard
+                                } else if is_start_cmd && !bot.persistent_keyboard.is_empty() {
+                                    &bot.persistent_keyboard
+                                } else {
+                                    &[]
+                                };
+                                build_reply_keyboard_markup(
+                                    rows,
+                                    Some(&bot.persistent_keyboard_placeholder),
+                                )
                             } else {
-                                &[]
+                                None
                             };
-                            build_reply_keyboard_markup(
-                                rows,
-                                Some(&bot.persistent_keyboard_placeholder),
-                            )
-                        } else {
-                            None
-                        };
                         let (primary_markup, followup_kb) = if inline_markup.is_some() {
                             (inline_markup, reply_kb_markup)
                         } else {
@@ -8375,26 +11758,73 @@ pub async fn process_bot_updates_batch(
                             is_callback,
                             inbound_msg_id,
                         );
-                        match send_bot_message_with_markup_and_reply(
-                            &settings,
-                            &bot.token,
-                            &reply_target,
-                            &rendered,
-                            &rule.parse_mode,
-                            rule_photo,
-                            primary_markup,
-                            false,
-                            false,
-                            false,
-                            quote_trigger_mid,
-                        )
-                        .await
-                        {
+                        let mut edited_in_place = false;
+                        let delivery_res = if should_edit_callback_rule_in_place(
+                            rule,
+                            is_callback,
+                            cb_msg_id,
+                            rule_photo.is_some(),
+                        ) {
+                            match edit_bot_callback_message_in_place(
+                                &settings,
+                                &bot.token,
+                                chat_id,
+                                cb_msg_id,
+                                &rendered,
+                                &rule.parse_mode,
+                                &rendered_buttons,
+                            )
+                            .await
+                            {
+                                Ok(mid) => {
+                                    edited_in_place = true;
+                                    Ok(mid)
+                                }
+                                Err(_) => {
+                                    send_bot_message_ext(
+                                        &settings,
+                                        &bot.token,
+                                        &reply_target,
+                                        &rendered,
+                                        &rule.parse_mode,
+                                        rule_photo,
+                                        primary_markup,
+                                        false,
+                                        false,
+                                        false,
+                                        quote_trigger_mid,
+                                        false,
+                                        Some(&rule.message_effect_id),
+                                        business_conn_id.as_deref(),
+                                    )
+                                    .await
+                                }
+                            }
+                        } else {
+                            send_bot_message_ext(
+                                &settings,
+                                &bot.token,
+                                &reply_target,
+                                &rendered,
+                                &rule.parse_mode,
+                                rule_photo,
+                                primary_markup,
+                                false,
+                                false,
+                                false,
+                                quote_trigger_mid,
+                                false,
+                                Some(&rule.message_effect_id),
+                                business_conn_id.as_deref(),
+                            )
+                            .await
+                        };
+                        match delivery_res {
                             Ok(mid) => {
                                 sent_delta += 1;
                                 hit_rule_ids.push(rule.id.clone());
                                 let rule_auto_del_mins = rule.auto_delete_after_mins.min(60);
-                                if rule_auto_del_mins > 0 && mid > 0 {
+                                if rule_auto_del_mins > 0 && mid > 0 && business_conn_id.is_none() {
                                     crate::scheduler::enqueue_pending_bot_auto_delete(
                                         &storage,
                                         crate::scheduler::PendingBotAutoDelete {
@@ -8436,6 +11866,7 @@ pub async fn process_bot_updates_batch(
                                     thread_id: incoming_thread_id.unwrap_or(0),
                                     group_chat_id: 0,
                                     sender_user_id: 0,
+                                    business_connection_id: business_conn_id.clone().unwrap_or_default(),
                                     chat_type: chat_type.clone(),
                                     sender_name: if !first_name.is_empty() {
                                         first_name.clone()
@@ -8445,10 +11876,15 @@ pub async fn process_bot_updates_batch(
                                     username: username.clone(),
                                     text: rendered.chars().take(400).collect(),
                                     note: format!(
-                                        "规则命中: {} ({}){}{}",
+                                        "规则命中: {} ({}){}{}{}",
                                         rule.match_type,
                                         rule.pattern,
-                                        if quote_trigger_mid.is_some() { " · 引用原消息" } else { "" },
+                                        if edited_in_place { " · 原位编辑菜单" } else { "" },
+                                        if quote_trigger_mid.is_some() && !edited_in_place {
+                                            " · 引用原消息"
+                                        } else {
+                                            ""
+                                        },
                                         if rule_auto_del_mins > 0 {
                                             format!(" · {rule_auto_del_mins}分钟后自毁")
                                         } else {
@@ -8457,6 +11893,20 @@ pub async fn process_bot_updates_batch(
                                     ),
                                     created_at: now_str(),
                                 });
+                                if chat_type == "private" {
+                                    BotRunnerManager::global().push_ai_turn(
+                                        &bot_id,
+                                        chat_id,
+                                        false,
+                                        &incoming_text,
+                                    );
+                                    BotRunnerManager::global().push_ai_turn(
+                                        &bot_id,
+                                        chat_id,
+                                        true,
+                                        &rendered,
+                                    );
+                                }
                             }
                             Err(err) => {
                                 if err.code == 403 {
@@ -8469,25 +11919,135 @@ pub async fn process_bot_updates_batch(
                         }
                     } else {
                         let mut replied_private_start = false;
-                        let start_kb_markup = if chat_type == "private" && is_start_cmd {
-                            build_reply_keyboard_markup(
-                                &bot.persistent_keyboard,
-                                Some(&bot.persistent_keyboard_placeholder),
-                            )
-                        } else {
-                            None
-                        };
+                        let mut handled_off_hours = false;
+                        let start_kb_markup =
+                            if chat_type == "private" && is_start_cmd && business_conn_id.is_none()
+                            {
+                                build_reply_keyboard_markup(
+                                    &bot.persistent_keyboard,
+                                    Some(&bot.persistent_keyboard_placeholder),
+                                )
+                            } else {
+                                None
+                            };
                         if !is_callback
+                            && chat_type == "private"
+                            && !bot.off_hours_reply_text.trim().is_empty()
+                            && is_bot_off_hours(
+                                &bot.duty_active_start,
+                                &bot.duty_active_end,
+                                chrono::Local::now().time(),
+                            )
+                        {
+                            handled_off_hours = true;
+                            let cd_secs = (bot.off_hours_cooldown_mins.min(1440) as u64) * 60;
+                            let allow_send = BotRunnerManager::global()
+                                .check_and_mark_rule_cooldown(
+                                    &bot_id,
+                                    chat_id,
+                                    "__off_hours__",
+                                    cd_secs,
+                                    chrono::Utc::now().timestamp(),
+                                );
+                            if allow_send {
+                                let sender_label = if !first_name.is_empty() {
+                                    first_name.as_str()
+                                } else {
+                                    title.as_str()
+                                };
+                                let away_rendered = render_bot_reply_template_for_mode(
+                                    &bot.off_hours_reply_text,
+                                    sender_label,
+                                    &username,
+                                    chat_id,
+                                    &bot.name,
+                                    "html",
+                                );
+                                let away_target = format_bot_chat_target_with_thread(
+                                    chat_id,
+                                    incoming_thread_id,
+                                );
+                                match send_bot_message_ext(
+                                    &settings,
+                                    &bot.token,
+                                    &away_target,
+                                    &away_rendered,
+                                    "html",
+                                    None,
+                                    start_kb_markup.clone(),
+                                    true,
+                                    false,
+                                    false,
+                                    None,
+                                    false,
+                                    None,
+                                    business_conn_id.as_deref(),
+                                )
+                                .await
+                                {
+                                    Ok(mid) => {
+                                        sent_delta += 1;
+                                        replied_private_start = true;
+                                        BotRunnerManager::global().record_event(BotActivityEvent {
+                                            id: uuid::Uuid::new_v4().to_string(),
+                                            bot_id: bot_id.clone(),
+                                            direction: "out".to_string(),
+                                            kind: "off_hours".to_string(),
+                                            chat_id,
+                                            message_id: mid,
+                                            thread_id: incoming_thread_id.unwrap_or(0),
+                                            group_chat_id: 0,
+                                            sender_user_id: 0,
+                                            business_connection_id: business_conn_id
+                                                .clone()
+                                                .unwrap_or_default(),
+                                            chat_type: chat_type.clone(),
+                                            sender_name: sender_label.to_string(),
+                                            username: username.clone(),
+                                            text: away_rendered.chars().take(400).collect(),
+                                            note: format!(
+                                                "非工作时段自动值守 ({}–{})",
+                                                bot.duty_active_start, bot.duty_active_end
+                                            ),
+                                            created_at: now_str(),
+                                        });
+                                    }
+                                    Err(err) => {
+                                        if err.code == 403 {
+                                            let _ = storage.mark_bot_subscriber_blocked(
+                                                &bot_id, chat_id, true,
+                                            );
+                                        }
+                                        debug!(
+                                            "Bot {} 离岗自动回复发送失败: {}",
+                                            bot.username, err.description
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        let is_bare_sticker =
+                            is_pure_media_placeholder && inbound_media_kind == Some("sticker");
+                        if !handled_off_hours
+                            && !is_callback
+                            && !is_bare_sticker
                             && bot.ai_fallback_enabled
                             && chat_type == "private"
                             && settings.translate_enabled
                         {
-                            // AI 思考前先发原生 typing 状态，提升用户对话真实感
+                            // AI 思考前先发原生 typing 状态，提升用户对话真实感（商业号自动附带 business_connection_id）
+                            let mut typing_body = json!({ "chat_id": chat_id, "action": "typing" });
+                            if let Some(tid) = incoming_thread_id {
+                                typing_body["message_thread_id"] = json!(tid);
+                            }
+                            if let Some(ref bcid) = business_conn_id {
+                                typing_body["business_connection_id"] = json!(bcid);
+                            }
                             let _ = call_bot_api(
                                 &settings,
                                 &bot.token,
                                 "sendChatAction",
-                                json!({ "chat_id": chat_id, "action": "typing" }),
+                                typing_body,
                                 5,
                             )
                             .await;
@@ -8498,51 +12058,93 @@ pub async fn process_bot_updates_batch(
                             } else {
                                 title.as_str()
                             };
+                            let ai_history =
+                                BotRunnerManager::global().get_ai_history(&bot_id, chat_id);
                             if let Ok(ai_reply) = generate_ai_auto_reply(
                                 &settings,
                                 &bot.ai_prompt,
                                 &kb_ctx,
-                                &[],
+                                &ai_history,
                                 sender_label,
                                 &incoming_text,
                             )
                             .await
                             {
-                                let clean_ai = ai_reply.trim();
+                                let clean_ai = clip_bot_utf16_text(ai_reply.trim(), 4096);
                                 if !clean_ai.is_empty() {
-                                    if let Ok(mid) = send_bot_message_with_markup(
+                                    let ai_target = format_bot_chat_target_with_thread(
+                                        chat_id,
+                                        incoming_thread_id,
+                                    );
+                                    match send_bot_message_ext(
                                         &settings,
                                         &bot.token,
-                                        &chat_id.to_string(),
-                                        clean_ai,
+                                        &ai_target,
+                                        &clean_ai,
                                         "plain",
                                         None,
                                         start_kb_markup.clone(),
                                         false,
                                         false,
                                         false,
+                                        None,
+                                        false,
+                                        None,
+                                        business_conn_id.as_deref(),
                                     )
                                     .await
                                     {
-                                        sent_delta += 1;
-                                        replied_private_start = true;
-                                        BotRunnerManager::global().record_event(BotActivityEvent {
-                                            id: uuid::Uuid::new_v4().to_string(),
-                                            bot_id: bot_id.clone(),
-                                            direction: "out".to_string(),
-                                            kind: "ai_reply".to_string(),
-                                            chat_id,
-                                            message_id: mid,
-                                            thread_id: 0,
-                                            group_chat_id: 0,
-                                            sender_user_id: 0,
-                                            chat_type: chat_type.clone(),
-                                            sender_name: sender_label.to_string(),
-                                            username: username.clone(),
-                                            text: clean_ai.chars().take(400).collect(),
-                                            note: "AI + 知识库兜底".to_string(),
-                                            created_at: now_str(),
-                                        });
+                                        Ok(mid) => {
+                                            sent_delta += 1;
+                                            replied_private_start = true;
+                                            BotRunnerManager::global().push_ai_turn(
+                                                &bot_id,
+                                                chat_id,
+                                                false,
+                                                &incoming_text,
+                                            );
+                                            BotRunnerManager::global().push_ai_turn(
+                                                &bot_id,
+                                                chat_id,
+                                                true,
+                                                &clean_ai,
+                                            );
+                                            BotRunnerManager::global().record_event(BotActivityEvent {
+                                                id: uuid::Uuid::new_v4().to_string(),
+                                                bot_id: bot_id.clone(),
+                                                direction: "out".to_string(),
+                                                kind: "ai_reply".to_string(),
+                                                chat_id,
+                                                message_id: mid,
+                                                thread_id: incoming_thread_id.unwrap_or(0),
+                                                group_chat_id: 0,
+                                                sender_user_id: 0,
+                                                business_connection_id: business_conn_id
+                                                    .clone()
+                                                    .unwrap_or_default(),
+                                                chat_type: chat_type.clone(),
+                                                sender_name: sender_label.to_string(),
+                                                username: username.clone(),
+                                                text: clean_ai.chars().take(400).collect(),
+                                                note: if ai_history.is_empty() {
+                                                    "AI + 知识库兜底".to_string()
+                                                } else {
+                                                    format!("AI 多轮记忆 ({}条上下文)", ai_history.len())
+                                                },
+                                                created_at: now_str(),
+                                            });
+                                        }
+                                        Err(err) => {
+                                            if err.code == 403 {
+                                                let _ = storage.mark_bot_subscriber_blocked(
+                                                    &bot_id, chat_id, true,
+                                                );
+                                            }
+                                            debug!(
+                                                "Bot {} AI 兜底回复发送失败: {}",
+                                                bot.username, err.description
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -8550,10 +12152,14 @@ pub async fn process_bot_updates_batch(
                         // 即便未配 /start 规则且未触发 AI，只要 Bot 配了底部常驻快捷键盘，/start 时仍立即挂载菜单
                         if !replied_private_start {
                             if let Some(kb_markup) = start_kb_markup {
+                                let kb_target = format_bot_chat_target_with_thread(
+                                    chat_id,
+                                    incoming_thread_id,
+                                );
                                 if let Ok(mid) = send_bot_message_with_markup(
                                     &settings,
                                     &bot.token,
-                                    &chat_id.to_string(),
+                                    &kb_target,
                                     "👇 欢迎使用，请点击下方快捷菜单继续操作",
                                     "plain",
                                     None,
@@ -8572,7 +12178,7 @@ pub async fn process_bot_updates_batch(
                                         kind: "reply".to_string(),
                                         chat_id,
                                         message_id: mid,
-                                        thread_id: 0,
+                                        thread_id: incoming_thread_id.unwrap_or(0),
                                         group_chat_id: 0,
                                         sender_user_id: 0,
                                         chat_type: chat_type.clone(),
@@ -8585,6 +12191,7 @@ pub async fn process_bot_updates_batch(
                                         text: "👇 欢迎使用，请点击下方快捷菜单继续操作".to_string(),
                                         note: "底部常驻菜单自动挂载".to_string(),
                                         created_at: now_str(),
+                                        ..Default::default()
                                     });
                                 }
                             }
@@ -8592,32 +12199,67 @@ pub async fn process_bot_updates_batch(
                     }
                 }
 
-    let _ = storage.update_managed_bot_in_place(&bot_id, |b| {
-        if max_uid > b.last_update_id {
-            b.last_update_id = max_uid;
-        }
-        b.total_received = b.total_received.saturating_add(received_delta);
-        b.total_sent = b.total_sent.saturating_add(sent_delta);
-        for rid in &hit_rule_ids {
-            if let Some(r) = b.auto_replies.iter_mut().find(|x| &x.id == rid) {
-                r.hit_count = r.hit_count.saturating_add(1);
+    if max_uid > bot.last_update_id
+        || received_delta > 0
+        || sent_delta > 0
+        || !hit_rule_ids.is_empty()
+    {
+        let _ = storage.update_managed_bot_in_place(&bot_id, |b| {
+            if max_uid > b.last_update_id {
+                b.last_update_id = max_uid;
             }
-        }
-        b.updated_at = now_str();
-    });
+            b.total_received = b.total_received.saturating_add(received_delta);
+            b.total_sent = b.total_sent.saturating_add(sent_delta);
+            for rid in &hit_rule_ids {
+                if let Some(r) = b.auto_replies.iter_mut().find(|x| &x.id == rid) {
+                    r.hit_count = r.hit_count.saturating_add(1);
+                }
+            }
+            b.updated_at = now_str();
+        });
+    }
 }
 
-/// 拆分单行 CSV / TSV / 分号文本字段（兼容双引号包裹、转义双引号 `""` 与本系统防公式注入前导 `'`）。
-fn split_subscriber_import_row(line: &str) -> Vec<String> {
-    let delim = if line.contains('\t') {
+/// 仅扫描双引号之外的字符来自动探测单行 CSV / TSV / 分号分隔符，避免引号内备注含 `\t` 或 `;` 时劫持整行分隔符。
+fn detect_subscriber_import_delimiter(line: &str) -> char {
+    let mut in_quotes = false;
+    let mut has_tab = false;
+    let mut has_comma = false;
+    let mut has_semi = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                } else {
+                    in_quotes = false;
+                }
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else if ch == '\t' {
+            has_tab = true;
+        } else if ch == ',' {
+            has_comma = true;
+        } else if ch == ';' {
+            has_semi = true;
+        }
+    }
+    if has_tab {
         '\t'
-    } else if line.contains(',') {
+    } else if has_comma {
         ','
-    } else if line.contains(';') {
+    } else if has_semi {
         ';'
     } else {
         ','
-    };
+    }
+}
+
+/// 拆分单行 CSV / TSV / 分号文本字段（兼容双引号包裹、转义双引号 `""`、引号内分隔符与防公式注入前导 `'`）。
+fn split_subscriber_import_row_with_delim(line: &str, forced_delim: Option<char>) -> (Vec<String>, char) {
+    let delim = forced_delim.unwrap_or_else(|| detect_subscriber_import_delimiter(line));
     let mut cols = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
@@ -8644,14 +12286,14 @@ fn split_subscriber_import_row(line: &str) -> Vec<String> {
         }
     }
     cols.push(strip_csv_formula_quote(&cur));
-    cols
+    (cols, delim)
 }
 
 fn strip_csv_formula_quote(raw: &str) -> String {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix('\'') {
         if let Some(first) = rest.trim_start().chars().next() {
-            if matches!(first, '=' | '+' | '-' | '@' | '\t' | '\r') {
+            if matches!(first, '=' | '+' | '-' | '@' | '\t' | '\r' | '\n') {
                 return rest.trim().to_string();
             }
         }
@@ -8668,8 +12310,11 @@ fn normalize_import_tags(raw_tags: impl IntoIterator<Item = String>) -> Vec<Stri
             .trim_start_matches('#')
             .trim()
             .chars()
+            .filter(|c| !c.is_control())
             .take(24)
-            .collect();
+            .collect::<String>()
+            .trim()
+            .to_string();
         if clean.is_empty() {
             continue;
         }
@@ -8703,6 +12348,7 @@ pub fn parse_bot_subscribers_import_lines(
         .collect();
 
     let mut header_map: Option<HashMap<String, usize>> = None;
+    let mut header_delim: Option<char> = None;
     let mut records_by_id: HashMap<i64, BotSubscriberRecord> = HashMap::new();
     let mut order: Vec<i64> = Vec::new();
     let mut skipped = 0usize;
@@ -8716,7 +12362,7 @@ pub fn parse_bot_subscribers_import_lines(
         if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
             continue;
         }
-        let cols = split_subscriber_import_row(line);
+        let (cols, detected_delim) = split_subscriber_import_row_with_delim(line, header_delim);
         if cols.is_empty() {
             continue;
         }
@@ -8729,6 +12375,7 @@ pub fn parse_bot_subscribers_import_lines(
                     map.insert(name.trim().to_ascii_lowercase(), ci);
                 }
                 header_map = Some(map);
+                header_delim = Some(detected_delim);
                 continue;
             }
         }
@@ -8756,10 +12403,10 @@ pub fn parse_bot_subscribers_import_lines(
             }
             continue;
         };
-        if chat_id == 0 {
+        if chat_id == 0 || chat_id == i64::MIN {
             skipped += 1;
             if errors.len() < 10 {
-                errors.push(format!("第 {line_no} 行 Chat ID 不能为 0"));
+                errors.push(format!("第 {line_no} 行 Chat ID 无效"));
             }
             continue;
         }
@@ -8783,17 +12430,25 @@ pub fn parse_bot_subscribers_import_lines(
             }
         };
 
-        let raw_title = get_col(&["title", "name", "first_name"], Some(1));
+        let raw_title: String = get_col(&["title", "name", "first_name"], Some(1))
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(120)
+            .collect::<String>()
+            .trim()
+            .to_string();
         let title: String = if raw_title.is_empty() {
             format!("Chat {chat_id}")
         } else {
-            raw_title.chars().take(120).collect()
+            raw_title
         };
 
         let username: String = get_col(&["username", "user"], Some(2))
             .trim()
             .trim_start_matches('@')
             .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
             .take(64)
             .collect();
 
@@ -8823,8 +12478,11 @@ pub fn parse_bot_subscribers_import_lines(
         let note: String = get_col(&["note", "remark"], Some(4))
             .trim()
             .chars()
+            .filter(|c| !c.is_control())
             .take(300)
-            .collect();
+            .collect::<String>()
+            .trim()
+            .to_string();
 
         let blocked_raw = get_col(&["blocked"], None).to_ascii_lowercase();
         let blocked = matches!(blocked_raw.as_str(), "yes" | "true" | "1");
@@ -8904,6 +12562,9 @@ pub fn is_harmless_webhook_probe(update: &Value) -> bool {
         "poll_answer",
         "my_chat_member",
         "chat_member",
+        "business_connection",
+        "business_message",
+        "edited_business_message",
     ];
     !EVENT_KEYS.iter().any(|k| {
         obj.get(*k)
@@ -8935,24 +12596,23 @@ pub async fn test_bot_webhook_endpoint(
     if clean_url.is_empty() {
         return Err(AppError::bad_request("请先填写或绑定 HTTPS Webhook URL"));
     }
-    if !clean_url.starts_with("https://") {
+    if !clean_url.to_ascii_lowercase().starts_with("https://") {
         return Err(AppError::bad_request(
             "Telegram Bot Webhook 必须使用公网 https:// 地址",
         ));
     }
     validate_webhook_url(clean_url)?;
+    crate::notify::validate_webhook_resolved_ips(clean_url).await?;
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| AppError::internal(format!("创建 Webhook 探针客户端失败: {e}")))?;
+    // 复用统一 SSRF 安全直连客户端（禁用环境代理、禁用 3xx 重定向并挂载防 DNS 重绑定解析器）
+    let client = crate::notify::shared_direct_client()?;
 
     let secret = secret_token.map(str::trim).unwrap_or("");
     let secret_sent = !secret.is_empty();
     let started = std::time::Instant::now();
     let mut req = client
         .post(clean_url)
+        .timeout(Duration::from_secs(8))
         .header("User-Agent", "TG-Panel-Webhook-Probe/1.0")
         .json(&json!({
             "update_id": 0,
@@ -8966,7 +12626,11 @@ pub async fn test_bot_webhook_endpoint(
         Ok(resp) => {
             let status_code = resp.status().as_u16();
             let latency_ms = started.elapsed().as_millis() as u64;
-            let body_text = resp.text().await.unwrap_or_default();
+            let body_bytes =
+                crate::notify::read_bounded_response_bytes(resp, 64 * 1024, 5)
+                    .await
+                    .unwrap_or_default();
+            let body_text = String::from_utf8_lossy(&body_bytes).into_owned();
             let preview: String = body_text.trim().chars().take(240).collect();
             let parsed = serde_json::from_str::<Value>(&body_text).ok();
             let self_hosted_probe = parsed
@@ -9022,10 +12686,50 @@ pub async fn test_bot_webhook_endpoint(
                 self_hosted_probe: false,
                 secret_verified: false,
                 response_preview: String::new(),
-                message: format!("连接 Webhook 失败（{latency_ms}ms）：{e}"),
+                message: format!(
+                    "连接 Webhook 失败（{latency_ms}ms）：{}",
+                    format_bot_reqwest_error(e)
+                ),
             })
         }
     }
+}
+
+/// 统一校验 Bot 单发/广播/定时广播的正文文案与可选公网配图 URL：
+/// - 至少填写文案或配图之一；
+/// - 配图 URL 须为公网 `http(s)://` 地址、长度 ≤ 2048 且通过 SSRF 防护（拦截回环/私网/云元数据 IP）；
+/// - 按 Telegram Bot API UTF-16 字符单位校验长度上限（带配图 Caption ≤ 1024，纯文本 ≤ 4096）。
+pub fn validate_bot_text_and_photo_url(
+    text: &str,
+    photo_url: Option<&str>,
+    empty_msg: &str,
+) -> AppResult<()> {
+    let purl = photo_url.map(str::trim).unwrap_or("");
+    let has_photo = !purl.is_empty();
+    let trimmed_text = text.trim();
+    if trimmed_text.is_empty() && !has_photo {
+        return Err(AppError::bad_request(empty_msg));
+    }
+    if has_photo {
+        let lower = purl.to_ascii_lowercase();
+        if !lower.starts_with("https://") && !lower.starts_with("http://") {
+            return Err(AppError::bad_request(
+                "配图地址需为有效的公网 http(s):// 图片链接",
+            ));
+        }
+        if purl.chars().count() > 2048 {
+            return Err(AppError::bad_request("配图地址长度不能超过 2048 字符"));
+        }
+        validate_webhook_url(purl)?;
+    }
+    let max_units = if has_photo { 1024 } else { 4096 };
+    if trimmed_text.encode_utf16().count() > max_units {
+        return Err(AppError::bad_request(format!(
+            "{}超过 Telegram {max_units} 字符单位上限",
+            if has_photo { "配图说明" } else { "消息文案" }
+        )));
+    }
+    Ok(())
 }
 
 /// 校验 Bot 多图相册（`sendMediaGroup`）图片 URL 列表与首图 Caption：
@@ -9041,10 +12745,13 @@ pub fn validate_bot_media_group_photos(
         if u.is_empty() {
             continue;
         }
-        if !u.starts_with("https://") {
+        if !u.to_ascii_lowercase().starts_with("https://") {
             return Err(AppError::bad_request(
                 "相册图片 URL 必须为公网 https:// 地址",
             ));
+        }
+        if u.chars().count() > 2048 {
+            return Err(AppError::bad_request("相册图片 URL 长度不能超过 2048 字符"));
         }
         validate_webhook_url(u)?;
         clean.push(u.to_string());
@@ -9104,14 +12811,12 @@ pub async fn send_bot_media_group(
     protect_content: bool,
     has_spoiler: bool,
 ) -> Result<(Vec<i64>, Vec<String>), BotApiError> {
-    let (target, thread_id) = parse_bot_chat_target_and_thread(chat_id);
-    if target.is_empty() {
-        return Err(BotApiError {
+    let (target_val, _, thread_id) =
+        resolve_bot_api_chat_target(chat_id).map_err(|description| BotApiError {
             code: 400,
-            description: "目标 Chat ID 不能为空".to_string(),
+            description,
             retry_after: None,
-        });
-    }
+        })?;
     if media_refs.len() < 2 || media_refs.len() > 10 {
         return Err(BotApiError {
             code: 400,
@@ -9119,12 +12824,7 @@ pub async fn send_bot_media_group(
             retry_after: None,
         });
     }
-    let pm = match parse_mode.trim().to_ascii_lowercase().as_str() {
-        "html" => Some("HTML"),
-        "markdown" => Some("Markdown"),
-        "markdownv2" => Some("MarkdownV2"),
-        _ => None,
-    };
+    let pm = normalize_bot_api_parse_mode(parse_mode);
     let clean_caption = caption.trim();
     let media_arr: Vec<Value> = media_refs
         .iter()
@@ -9147,7 +12847,7 @@ pub async fn send_bot_media_group(
         })
         .collect();
     let mut payload = json!({
-        "chat_id": target,
+        "chat_id": target_val,
         "media": media_arr,
         "disable_notification": disable_notification,
     });
@@ -9199,12 +12899,7 @@ pub fn build_multipart_send_media_group_body(
     if let Some(tid) = thread_id {
         push_field("message_thread_id", &tid.to_string());
     }
-    let pm = match parse_mode.trim().to_ascii_lowercase().as_str() {
-        "html" => Some("HTML"),
-        "markdown" => Some("Markdown"),
-        "markdownv2" => Some("MarkdownV2"),
-        _ => None,
-    };
+    let pm = normalize_bot_api_parse_mode(parse_mode);
     let clean_caption = caption.trim();
     let media_arr: Vec<Value> = photos
         .iter()
@@ -9247,7 +12942,7 @@ pub fn build_multipart_send_media_group_body(
         } else {
             safe_name
         };
-        let ct = if p.content_type.trim().is_empty() {
+        let ct = if p.content_type.trim().is_empty() || p.content_type.chars().any(|c| c.is_control()) {
             "image/jpeg"
         } else {
             p.content_type.trim()
@@ -9294,14 +12989,11 @@ pub async fn send_bot_media_group_bytes(
             retry_after: None,
         });
     }
-    let (target_check, _) = parse_bot_chat_target_and_thread(chat_target);
-    if target_check.is_empty() {
-        return Err(BotApiError {
-            code: 400,
-            description: "目标 Chat ID 不能为空".to_string(),
-            retry_after: None,
-        });
-    }
+    resolve_bot_api_chat_target(chat_target).map_err(|description| BotApiError {
+        code: 400,
+        description,
+        retry_after: None,
+    })?;
     let client = build_telegram_bot_client(settings).map_err(|e| BotApiError {
         code: 500,
         description: e.to_string(),
@@ -9338,22 +13030,13 @@ pub async fn send_bot_media_group_bytes(
     })?
     .map_err(|e| BotApiError {
         code: 502,
-        description: format!("网络请求失败: {e}"),
+        description: format!("网络请求失败: {}", format_bot_reqwest_error(e)),
         retry_after: None,
     })?;
     let status = resp.status().as_u16();
-    let bytes = tokio::time::timeout(Duration::from_secs(20), resp.bytes())
-        .await
-        .map_err(|_| BotApiError {
-            code: 408,
-            description: "读取多图相册上传响应超时".to_string(),
-            retry_after: None,
-        })?
-        .map_err(|e| BotApiError {
-            code: 502,
-            description: format!("读取响应失败: {e}"),
-            retry_after: None,
-        })?;
+    let bytes =
+        read_bot_api_response_bytes(resp, 4 * 1024 * 1024, 20, "读取多图相册上传响应超时")
+            .await?;
     let v: Value = serde_json::from_slice(&bytes).map_err(|_| BotApiError {
         code: status,
         description: format!("Bot API 返回非 JSON 响应 (HTTP {status})"),
@@ -9385,26 +13068,39 @@ pub async fn send_bot_media_group_bytes(
     }
 }
 
-/// 解析 Bot 转推来源（支持直接粘贴 `https://t.me/<channel>/<msg_id>`、`https://t.me/c/<id>/<msg_id>`、话题群三段链接，或显式传入 `from_chat_id + message_id`）。
+/// 解析 Bot 转推来源（支持直接粘贴 `https://t.me/<channel>/<msg_id>`、`https://t.me/s/<channel>/<msg_id>`、`https://t.me/c/<id>/<msg_id>`、话题群三段链接，或显式传入 `from_chat_id + message_id`）。
 pub fn parse_bot_relay_source(
     post_link: Option<&str>,
     from_chat_id: Option<&str>,
     message_id: Option<i64>,
 ) -> AppResult<(String, i64)> {
     if let Some(raw_link) = post_link.map(str::trim).filter(|s| !s.is_empty()) {
-        let stripped = raw_link
-            .strip_prefix("https://")
-            .or_else(|| raw_link.strip_prefix("http://"))
-            .unwrap_or(raw_link);
-        let rest = stripped
-            .strip_prefix("t.me/")
-            .or_else(|| stripped.strip_prefix("telegram.me/"))
-            .or_else(|| stripped.strip_prefix("telegram.dog/"))
-            .ok_or_else(|| {
-                AppError::bad_request(
-                    "贴文链接格式不正确（示例：https://t.me/my_channel/123 或 https://t.me/c/1987654321/123）",
-                )
-            })?;
+        let lower_link = raw_link.to_ascii_lowercase();
+        let stripped = if lower_link.starts_with("https://") {
+            &raw_link[8..]
+        } else if lower_link.starts_with("http://") {
+            &raw_link[7..]
+        } else {
+            raw_link
+        };
+        let lower_stripped = stripped.to_ascii_lowercase();
+        let no_www = if lower_stripped.starts_with("www.") {
+            &stripped[4..]
+        } else {
+            stripped
+        };
+        let lower_host = no_www.to_ascii_lowercase();
+        let rest = if lower_host.starts_with("t.me/") {
+            &no_www[5..]
+        } else if lower_host.starts_with("telegram.me/") {
+            &no_www[12..]
+        } else if lower_host.starts_with("telegram.dog/") {
+            &no_www[13..]
+        } else {
+            return Err(AppError::bad_request(
+                "贴文链接格式不正确（示例：https://t.me/my_channel/123 或 https://t.me/c/1987654321/123）",
+            ));
+        };
         let path_only = rest.split(['?', '#']).next().unwrap_or("");
         let segs: Vec<&str> = path_only
             .split('/')
@@ -9413,8 +13109,11 @@ pub fn parse_bot_relay_source(
             .collect();
         if segs.len() >= 3 && segs[0].eq_ignore_ascii_case("c") {
             let internal_id = segs[1];
-            if internal_id.is_empty() || !internal_id.chars().all(|c| c.is_ascii_digit()) {
-                return Err(AppError::bad_request("私有频道链接中的频道 ID 必须为纯数字"));
+            let valid_id = !internal_id.is_empty()
+                && internal_id.chars().all(|c| c.is_ascii_digit())
+                && internal_id.parse::<u64>().ok().is_some_and(|n| n > 0);
+            if !valid_id {
+                return Err(AppError::bad_request("私有频道链接中的频道 ID 必须为大于 0 的纯数字"));
             }
             let mid_str = segs[segs.len() - 1];
             let mid = mid_str
@@ -9424,15 +13123,21 @@ pub fn parse_bot_relay_source(
                 .ok_or_else(|| AppError::bad_request("无法从私有频道链接中解析有效的正整数消息 ID"))?;
             return Ok((format!("-100{internal_id}"), mid));
         }
-        if segs.len() >= 2 {
-            let uname = segs[0].trim_start_matches('@');
+        let pub_segs: &[&str] = if segs.len() >= 3 && segs[0].eq_ignore_ascii_case("s") {
+            &segs[1..]
+        } else {
+            &segs[..]
+        };
+        if pub_segs.len() >= 2 {
+            let uname = pub_segs[0].trim_start_matches('@');
             if uname.len() < 3
                 || uname.len() > 64
                 || !uname.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                || crate::tasks::workers::is_telegram_reserved_path_segment(uname)
             {
                 return Err(AppError::bad_request("贴文链接中的频道/群组用户名无效"));
             }
-            let mid_str = segs[segs.len() - 1];
+            let mid_str = pub_segs[pub_segs.len() - 1];
             let mid = mid_str
                 .parse::<i64>()
                 .ok()
@@ -9452,8 +13157,8 @@ pub fn parse_bot_relay_source(
         ));
     }
     let clean_from = if let Ok(n) = raw_from.parse::<i64>() {
-        if n == 0 {
-            return Err(AppError::bad_request("来源 Chat ID 不能为 0"));
+        if n == 0 || n == i64::MIN {
+            return Err(AppError::bad_request("来源 Chat ID 无效"));
         }
         n.to_string()
     } else {
@@ -9487,21 +13192,19 @@ pub async fn relay_bot_message(
     disable_notification: bool,
     protect_content: bool,
 ) -> Result<i64, BotApiError> {
-    let (target, thread_id) = parse_bot_chat_target_and_thread(target_chat_id);
-    if target.is_empty() {
-        return Err(BotApiError {
+    let (target_val, _, thread_id) =
+        resolve_bot_api_chat_target(target_chat_id).map_err(|description| BotApiError {
             code: 400,
-            description: "目标 Chat ID 不能为空".to_string(),
+            description,
             retry_after: None,
-        });
-    }
+        })?;
     let method = if drop_author {
         "copyMessage"
     } else {
         "forwardMessage"
     };
     let mut payload = json!({
-        "chat_id": target,
+        "chat_id": target_val,
         "from_chat_id": from_chat_id,
         "message_id": message_id,
         "disable_notification": disable_notification,
@@ -9535,6 +13238,19 @@ pub fn is_bot_group_service_message(msg: &Value) -> bool {
     SERVICE_KEYS
         .iter()
         .any(|k| msg.get(*k).map(|v| !v.is_null()).unwrap_or(false))
+}
+
+/// 判断群系统服务消息在完成入群门禁/欢迎/自动删服务消息后，是否应短路跳过普通消息入库、计数与防刷屏滑窗。
+pub fn should_short_circuit_group_service_message(msg: &Value) -> bool {
+    if !is_bot_group_service_message(msg) {
+        return false;
+    }
+    let has_text = msg
+        .get("text")
+        .or_else(|| msg.get("caption"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    !has_text
 }
 
 /// 单 Bot 近 14 天每日新增订阅者趋势数据点。
@@ -9821,12 +13537,12 @@ pub fn compute_bot_matrix_analytics(
         let b_hits: u64 = b.auto_replies.iter().map(|r| r.hit_count).sum();
         let mode = if running_bot_ids.contains(&b.id) {
             "polling"
-        } else if !b.webhook_url.trim().is_empty() {
+        } else if !b.webhook_url.trim().is_empty() && b.status != "Token异常" {
             "webhook"
         } else {
             "idle"
         };
-        if mode != "idle" {
+        if mode != "idle" && b.status != "Token异常" {
             active_bots += 1;
         }
         let is_high_churn = b_total >= 5 && b_retention < 70;

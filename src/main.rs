@@ -78,6 +78,7 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&history_pool),
         sse_tx.clone(),
     );
+    tasks.set_admin_username(&cfg.admin_username);
 
     let shutdown_cancel = CancellationToken::new();
     let state = AppState {

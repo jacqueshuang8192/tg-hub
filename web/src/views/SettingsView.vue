@@ -137,6 +137,7 @@ const EVENT_WEBHOOK_OPTIONS = [
   { key: 'bot_captcha_verified', label: 'Bot 群新成员真人验证通过 (bot_captcha_verified)' },
   { key: 'bot_health_alert', label: 'Bot 定时巡检 Token/Webhook 异常告警 (bot_health_alert)' },
   { key: 'bot_payment', label: 'Bot Telegram Stars 收款成交 (bot_payment)' },
+  { key: 'bot_business_connection', label: 'Bot Telegram Business 商业号接入/断开 (bot_business_connection)' },
 ]
 
 function toggleEventWebhookType(key: string) {
@@ -205,6 +206,7 @@ async function copyWebhookPayload(wl: WebhookDeliveryRecord) {
   }
 }
 
+let isUnmounted = false
 let webhookLoadSeq = 0
 let autoDeleteLoadSeq = 0
 let metricsLoadSeq = 0
@@ -218,10 +220,12 @@ async function loadWebhookLogs(silent = false) {
   loadingWebhookLogs.value = true
   try {
     const rows = await api.listEventWebhookLogs()
-    if (seq !== webhookLoadSeq) return
+    if (isUnmounted || seq !== webhookLoadSeq) return
     webhookLogs.value = rows
   } catch (e: any) {
-    if (seq === webhookLoadSeq && !silent) toast(e.message || '加载 Webhook 投递流水失败', 'error')
+    if (!isUnmounted && seq === webhookLoadSeq && !silent) {
+      toast(e?.message || '加载 Webhook 投递流水失败', 'error')
+    }
   } finally {
     if (seq === webhookLoadSeq) loadingWebhookLogs.value = false
   }
@@ -232,13 +236,15 @@ async function replayWebhookLog(id: string) {
   replayingWebhookId.value = id
   try {
     const res = await api.replayEventWebhookLog(id)
+    if (isUnmounted) return
     toast(res.message || '已重新投递该事件', 'success')
     await loadWebhookLogs(true)
-    if (isAdmin.value) loadSystemMetrics(true)
+    if (!isUnmounted && isAdmin.value) loadSystemMetrics(true)
   } catch (e: any) {
-    toast(e.message || '重试投递失败', 'error')
+    if (isUnmounted) return
+    toast(e?.message || '重试投递失败', 'error')
     await loadWebhookLogs(true)
-    if (isAdmin.value) loadSystemMetrics(true)
+    if (!isUnmounted && isAdmin.value) loadSystemMetrics(true)
   } finally {
     replayingWebhookId.value = ''
   }
@@ -263,17 +269,19 @@ async function replayAllFailedWebhooks() {
       message: `将按原事件发生顺序（旧 → 新）向当前已保存的 Webhook URL 补发 ${count} 条未恢复的失败记录；若连续失败 3 次将自动熔断停止。确认继续？`,
       confirmText: '开始批量补发',
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     const res = await api.replayFailedEventWebhookLogs(targetIds)
+    if (isUnmounted) return
     toast(res.message || `已尝试补发 ${res.attempted} 条`, res.ok ? 'success' : 'error')
     await loadWebhookLogs(true)
-    if (isAdmin.value) loadSystemMetrics(true)
+    if (!isUnmounted && isAdmin.value) loadSystemMetrics(true)
   } catch (e: any) {
-    toast(e.message || '批量重放失败', 'error')
+    if (isUnmounted) return
+    toast(e?.message || '批量重放失败', 'error')
     await loadWebhookLogs(true)
-    if (isAdmin.value) loadSystemMetrics(true)
+    if (!isUnmounted && isAdmin.value) loadSystemMetrics(true)
   } finally {
-    replayingFailedWebhooks.value = false
+    if (!isUnmounted) replayingFailedWebhooks.value = false
   }
 }
 
@@ -287,8 +295,9 @@ async function clearAllWebhookLogs() {
       confirmText: '确认清空',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     const res = await api.clearEventWebhookLogs()
+    if (isUnmounted) return
     ++webhookLoadSeq
     loadingWebhookLogs.value = false
     webhookLogs.value = []
@@ -298,9 +307,9 @@ async function clearAllWebhookLogs() {
     toast(`已清空 ${res.cleared} 条 Webhook 投递流水`, 'success')
     if (isAdmin.value) loadSystemMetrics(true)
   } catch (e: any) {
-    toast(e.message || '清空投递流水失败', 'error')
+    if (!isUnmounted) toast(e?.message || '清空投递流水失败', 'error')
   } finally {
-    clearingWebhookLogs.value = false
+    if (!isUnmounted) clearingWebhookLogs.value = false
   }
 }
 
@@ -312,10 +321,12 @@ async function sendTestEventWebhook() {
       event_webhook_url: draft.value.event_webhook_url,
       event_webhook_secret: draft.value.event_webhook_secret,
     })
+    if (isUnmounted) return
     toast(res.message || '出站 JSON 事件 Webhook 测试成功', 'success')
     await loadWebhookLogs(true)
   } catch (e: any) {
-    toast(e.message || '事件 Webhook 测试失败', 'error')
+    if (isUnmounted) return
+    toast(e?.message || '事件 Webhook 测试失败', 'error')
     await loadWebhookLogs(true)
   } finally {
     testingEventWebhook.value = false
@@ -338,11 +349,11 @@ async function sendTestNotify() {
       notify_tg_bot_token: draft.value.notify_tg_bot_token,
       notify_tg_chat_id: draft.value.notify_tg_chat_id,
     })
-    toast(res.message, 'success')
+    if (!isUnmounted) toast(res.message, 'success')
   } catch (e: any) {
-    toast(e.message || '测试推送失败', 'error')
+    if (!isUnmounted) toast(e?.message || '测试推送失败', 'error')
   } finally {
-    testingNotify.value = false
+    if (!isUnmounted) testingNotify.value = false
   }
 }
 
@@ -356,12 +367,13 @@ async function sendDailyDigestNow() {
       notify_tg_bot_token: draft.value.notify_tg_bot_token,
       notify_tg_chat_id: draft.value.notify_tg_chat_id,
     })
+    if (isUnmounted) return
     digestPreview.value = `${res.title}\n${res.preview}`
     toast(res.message || '每日运营战报已推送', 'success')
   } catch (e: any) {
-    toast(e.message || '推送运营战报失败', 'error')
+    if (!isUnmounted) toast(e?.message || '推送运营战报失败', 'error')
   } finally {
-    sendingDigest.value = false
+    if (!isUnmounted) sendingDigest.value = false
   }
 }
 
@@ -377,12 +389,13 @@ async function runTranslateTest() {
       translate_model: draft.value.translate_model,
       target_lang: draft.value.translate_default_target || 'zh-CN',
     })
+    if (isUnmounted) return
     translateTestOutput.value = res.translated
     toast(res.message || '翻译测试成功', 'success')
   } catch (e: any) {
-    toast(e.message || '翻译测试失败', 'error')
+    if (!isUnmounted) toast(e?.message || '翻译测试失败', 'error')
   } finally {
-    testingTranslate.value = false
+    if (!isUnmounted) testingTranslate.value = false
   }
 }
 
@@ -436,7 +449,7 @@ async function loadPendingAutoDeletes(silent = false) {
   loadingAutoDeletes.value = true
   try {
     const rows = await api.listPendingAutoDeletes()
-    if (seq !== autoDeleteLoadSeq) return
+    if (isUnmounted || seq !== autoDeleteLoadSeq) return
     pendingAutoDeletes.value = rows
     const valid = new Set(pendingAutoDeletes.value.map(autoDeleteKey))
     selectedAutoDeleteKeys.value = new Set(
@@ -446,9 +459,9 @@ async function loadPendingAutoDeletes(silent = false) {
       systemMetrics.value.pending_auto_deletes = pendingAutoDeletes.value.length
     }
   } catch (e: any) {
-    if (seq === autoDeleteLoadSeq && !silent) toast(e.message || '加载待自毁队列失败', 'error')
+    if (!isUnmounted && seq === autoDeleteLoadSeq && !silent) toast(e?.message || '加载待自毁队列失败', 'error')
   } finally {
-    if (seq === autoDeleteLoadSeq) loadingAutoDeletes.value = false
+    if (!isUnmounted && seq === autoDeleteLoadSeq) loadingAutoDeletes.value = false
   }
 }
 
@@ -459,6 +472,7 @@ async function cancelSingleAutoDelete(it: PendingAutoDeleteItem) {
     const res = await api.cancelPendingAutoDeletes({
       items: [{ account_id: it.account_id, group_id: it.group_id, msg_id: it.msg_id }],
     })
+    if (isUnmounted) return
     toast(
       res.removed > 0
         ? `已取消「${it.group_title}」#${it.msg_id} 的定时撤回（消息将永久保留）`
@@ -467,9 +481,9 @@ async function cancelSingleAutoDelete(it: PendingAutoDeleteItem) {
     )
     await loadPendingAutoDeletes(true)
   } catch (e: any) {
-    toast(e.message || '取消定时自毁失败', 'error')
+    if (!isUnmounted) toast(e?.message || '取消定时自毁失败', 'error')
   } finally {
-    cancellingAutoDeletes.value = false
+    if (!isUnmounted) cancellingAutoDeletes.value = false
   }
 }
 
@@ -486,7 +500,7 @@ async function cancelSelectedAutoDeletes() {
       message: `确认取消已勾选的 ${targets.length} 条群发定时自毁计划？取消后这些已发出的群消息将保留在目标群中不被自动撤回。`,
       confirmText: '确认取消自毁',
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     const res = await api.cancelPendingAutoDeletes({
       items: targets.map((it) => ({
         account_id: it.account_id,
@@ -494,13 +508,14 @@ async function cancelSelectedAutoDeletes() {
         msg_id: it.msg_id,
       })),
     })
+    if (isUnmounted) return
     selectedAutoDeleteKeys.value = new Set()
     toast(`已批量取消 ${res.removed} 条定时自毁计划（剩余 ${res.remaining} 条）`, 'success')
     await loadPendingAutoDeletes(true)
   } catch (e: any) {
-    toast(e.message || '批量取消失败', 'error')
+    if (!isUnmounted) toast(e?.message || '批量取消失败', 'error')
   } finally {
-    cancellingAutoDeletes.value = false
+    if (!isUnmounted) cancellingAutoDeletes.value = false
   }
 }
 
@@ -514,8 +529,9 @@ async function clearAllAutoDeletes() {
       confirmText: '确认清空队列',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     const res = await api.cancelPendingAutoDeletes({ clear_all: true })
+    if (isUnmounted) return
     ++autoDeleteLoadSeq
     loadingAutoDeletes.value = false
     selectedAutoDeleteKeys.value = new Set()
@@ -523,9 +539,9 @@ async function clearAllAutoDeletes() {
     if (systemMetrics.value) systemMetrics.value.pending_auto_deletes = 0
     toast(`已清空全部 ${res.removed} 条待自毁记录`, 'success')
   } catch (e: any) {
-    toast(e.message || '清空队列失败', 'error')
+    if (!isUnmounted) toast(e?.message || '清空队列失败', 'error')
   } finally {
-    cancellingAutoDeletes.value = false
+    if (!isUnmounted) cancellingAutoDeletes.value = false
   }
 }
 
@@ -534,12 +550,12 @@ async function loadSystemMetrics(silent = false) {
   loadingMetrics.value = true
   try {
     const res = await api.getSystemMetrics()
-    if (seq !== metricsLoadSeq) return
+    if (isUnmounted || seq !== metricsLoadSeq) return
     systemMetrics.value = res
   } catch (e: any) {
-    if (seq === metricsLoadSeq && !silent) toast(e.message || '加载系统运行遥测失败', 'error')
+    if (!isUnmounted && seq === metricsLoadSeq && !silent) toast(e?.message || '加载系统运行遥测失败', 'error')
   } finally {
-    if (seq === metricsLoadSeq) loadingMetrics.value = false
+    if (!isUnmounted && seq === metricsLoadSeq) loadingMetrics.value = false
   }
 }
 
@@ -603,7 +619,12 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  isUnmounted = true
   window.removeEventListener('keydown', onGlobalKeydown)
+  webhookLoadSeq += 1
+  autoDeleteLoadSeq += 1
+  metricsLoadSeq += 1
+  proxyTestSeq += 1
 })
 
 const isAdmin = computed(() => store.role === 'admin')
@@ -767,6 +788,7 @@ async function save() {
       send_interval_max: sendMax,
       send_rounds: safeNonNegInt(draft.value.send_rounds, 1, 10000),
       round_interval: safeNonNegInt(draft.value.round_interval, 60, 86400),
+      username_length: Math.max(5, Math.min(32, safeNonNegInt(draft.value.username_length, 10, 32))),
       media_cache_max_mb: cacheMb,
       media_cache_max_days: cacheDays,
       auto_backup_keep: keepBackups,
@@ -784,6 +806,7 @@ async function save() {
         .filter(Boolean),
     }
     const saved = await api.saveSettings(payload)
+    if (isUnmounted) return
     store.settings = saved
     draft.value = cloneSettings(saved)
     exclText.value = (saved.archive_exclusions || []).join('\n')
@@ -792,9 +815,9 @@ async function save() {
     settingsSyncedOnce = true
     toast('全局设置已保存，对下一次启动的任务生效', 'success')
   } catch (e: any) {
-    toast(e.message || '保存失败', 'error')
+    if (!isUnmounted) toast(e?.message || '保存失败', 'error')
   } finally {
-    saving.value = false
+    if (!isUnmounted) saving.value = false
   }
 }
 
@@ -831,18 +854,18 @@ async function runProxyTest() {
       username: isProxyMode ? draft.value.proxy_user : '',
       password: isProxyMode ? draft.value.proxy_pass : '',
     })
-    if (seq !== proxyTestSeq) return
+    if (isUnmounted || seq !== proxyTestSeq) return
     testResult.value = res
   } catch (e: any) {
-    if (seq !== proxyTestSeq) return
+    if (isUnmounted || seq !== proxyTestSeq) return
     testResult.value = {
       ok: false,
       latency_ms: 0,
       target: 'Telegram DC2',
-      message: e.message || '测速失败',
+      message: e?.message || '测速失败',
     }
   } finally {
-    if (seq === proxyTestSeq) testingProxy.value = false
+    if (!isUnmounted && seq === proxyTestSeq) testingProxy.value = false
   }
 }
 
@@ -854,15 +877,16 @@ async function submitPasswordChange() {
   changingPass.value = true
   try {
     const res = await api.changePassword(curPass.value, newPass.value.trim())
+    if (isUnmounted) return
     store.isDefaultPassword = res.is_default_password
     curPass.value = ''
     newPass.value = ''
     confirmPass.value = ''
     toast('后台登录密码已更新并立即生效（无需重启容器）', 'success')
   } catch (e: any) {
-    toast(e.message || '修改密码失败', 'error')
+    if (!isUnmounted) toast(e?.message || '修改密码失败', 'error')
   } finally {
-    changingPass.value = false
+    if (!isUnmounted) changingPass.value = false
   }
 }
 </script>
@@ -1134,10 +1158,10 @@ async function submitPasswordChange() {
           <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">代理用户名（可选）</label>
           <input v-model="draft.proxy_user" class="input" placeholder="无认证留空" />
         </div>
-        <div>
+        <form @submit.prevent>
           <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">代理密码（可选）</label>
-          <input v-model="draft.proxy_pass" type="password" class="input" placeholder="无认证留空" />
-        </div>
+          <input v-model="draft.proxy_pass" type="password" autocomplete="new-password" class="input" placeholder="无认证留空" />
+        </form>
         <label class="col-span-full flex cursor-pointer items-center gap-2 pt-0.5 text-xs text-[var(--ink-secondary)]">
           <input type="checkbox" v-model="draft.save_proxy_password" />
           <span>持久化保存代理密码到服务器数据卷（方便容器无人值守重启后自动恢复任务）</span>
@@ -1330,21 +1354,22 @@ async function submitPasswordChange() {
             />
           </div>
           <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
-            <div>
+            <form @submit.prevent>
               <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">Telegram Bot Token（可选，自动走全局代理）</label>
               <input
                 v-model="draft.notify_tg_bot_token"
                 type="password"
+                autocomplete="off"
                 class="input mono !bg-[var(--surface)]"
                 placeholder="123456:ABC-DEF..."
               />
-            </div>
+            </form>
             <div>
-              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">接收通知 Chat ID（可选，同事件 30 秒冷却防刷屏）</label>
+              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">接收通知 Chat ID（可选，支持论坛群 #话题ID，同事件 30 秒冷却）</label>
               <input
                 v-model="draft.notify_tg_chat_id"
                 class="input mono !bg-[var(--surface)]"
-                placeholder="例如 123456789 或 -100..."
+                placeholder="例如 123456789、-100... 或 -100...#话题ID"
               />
             </div>
           </div>
@@ -1477,7 +1502,7 @@ async function submitPasswordChange() {
                 placeholder="https://crm.example.com/webhooks/tg-hub"
               />
             </div>
-            <div>
+            <form @submit.prevent>
               <label class="mb-1 block font-medium text-[var(--ink-secondary)]">HMAC-SHA256 签名密钥（可选）</label>
               <input
                 v-model="draft.event_webhook_secret"
@@ -1486,7 +1511,7 @@ async function submitPasswordChange() {
                 class="input mono !bg-[var(--surface)]"
                 placeholder="填写后请求头附带 X-TGHub-Signature-256: sha256=..."
               />
-            </div>
+            </form>
           </div>
           <div class="flex flex-wrap items-center gap-3 text-[var(--ink-secondary)]">
             <label
@@ -1714,7 +1739,7 @@ async function submitPasswordChange() {
                 placeholder="https://api.openai.com/v1/chat/completions"
               />
             </div>
-            <div>
+            <form @submit.prevent>
               <label class="mb-1 block font-medium text-[var(--ink-secondary)]">API Key</label>
               <input
                 v-model="draft.translate_api_key"
@@ -1723,7 +1748,7 @@ async function submitPasswordChange() {
                 class="input mono !bg-[var(--surface)]"
                 placeholder="sk-... 或 DeepL Auth Key"
               />
-            </div>
+            </form>
           </div>
           <div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
             <span v-if="translateTestOutput" class="text-[11.5px] font-medium text-emerald-700 dark:text-emerald-300">
@@ -1856,21 +1881,21 @@ async function submitPasswordChange() {
             </div>
           </div>
           <div class="rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2.5">
-            <div class="text-[11px] text-[var(--muted)]">自动回复与 AI 命中</div>
+            <div class="text-[11px] text-[var(--muted)]">自动回复与知识库</div>
             <div class="mt-1 tabular-nums text-sm font-semibold text-[var(--ink)]">
               总命中 {{ systemMetrics.auto_reply_hits_total ?? 0 }} · AI {{ systemMetrics.auto_reply_ai_hits_total ?? 0 }} · 群 {{ systemMetrics.auto_reply_group_hits_total ?? 0 }}
             </div>
             <div class="mt-0.5 tabular-nums text-[11px] text-[var(--muted)]">
-              待回访 {{ systemMetrics.due_follow_ups ?? 0 }} · 待自毁 {{ systemMetrics.pending_auto_deletes ?? 0 }}
+              启用规则 {{ systemMetrics.auto_reply_rules_enabled ?? 0 }} · 知识库 {{ systemMetrics.kb_entries_enabled ?? 0 }} · 待回访 {{ systemMetrics.due_follow_ups ?? 0 }}
             </div>
           </div>
           <div class="rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2.5">
-            <div class="text-[11px] text-[var(--muted)]">号池养号孵化</div>
+            <div class="text-[11px] text-[var(--muted)]">养号孵化与资产配置</div>
             <div class="mt-1 tabular-nums text-sm font-semibold text-[var(--ink)]">
               已养 {{ systemMetrics.warmup_warmed_accounts ?? 0 }} 号 · {{ systemMetrics.warmup_runs_total ?? 0 }} 次
             </div>
-            <div class="mt-0.5 text-[11px] text-[var(--muted)]">
-              自动毕业流转持续追踪中
+            <div class="mt-0.5 tabular-nums text-[11px] text-[var(--muted)]">
+              搬运预设 {{ systemMetrics.relay_presets_total ?? 0 }} · 群标注 {{ systemMetrics.group_annotations_total ?? 0 }} · 待自毁 {{ systemMetrics.pending_auto_deletes ?? 0 }}
             </div>
           </div>
           <div class="rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2.5">
@@ -1880,6 +1905,34 @@ async function submitPasswordChange() {
             </div>
             <div class="mt-0.5 text-[11px] text-[var(--muted)]">
               历史任务总计 {{ systemMetrics.tasks_total }} 条
+            </div>
+          </div>
+          <div class="col-span-2 rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2.5 sm:col-span-4">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="text-[11px] font-medium text-[var(--muted)]">Telegram 多 Bot 矩阵遥测</div>
+              <div class="flex flex-wrap items-center gap-x-4 gap-y-1 tabular-nums text-xs">
+                <span class="font-semibold text-[var(--ink)]">
+                  在线 {{ systemMetrics.bots_online ?? 0 }} / {{ systemMetrics.bots_total ?? 0 }} Bot
+                </span>
+                <span class="text-[var(--muted)]">
+                  长轮询 {{ systemMetrics.bots_polling ?? 0 }} · Webhook {{ systemMetrics.bots_webhook_hosted ?? 0 }}
+                </span>
+                <span class="text-[var(--muted)]">
+                  累计订阅 {{ (systemMetrics.bot_subscribers_total ?? 0).toLocaleString() }}
+                </span>
+                <span
+                  v-if="(systemMetrics.pending_bot_auto_deletes ?? 0) > 0"
+                  class="text-amber-700 dark:text-amber-300"
+                >
+                  Bot 待自毁 {{ systemMetrics.pending_bot_auto_deletes }}
+                </span>
+                <span
+                  v-if="(systemMetrics.bots_high_churn ?? 0) > 0"
+                  class="font-medium text-rose-600 dark:text-rose-400"
+                >
+                  高退订预警 {{ systemMetrics.bots_high_churn }} 个
+                </span>
+              </div>
             </div>
           </div>
         </div>

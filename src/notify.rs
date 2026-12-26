@@ -175,7 +175,7 @@ pub fn validate_webhook_url(raw: &str) -> AppResult<()> {
 }
 
 /// 发起 Webhook 请求前的 DNS 解析防重绑定校验：检查域名实际解析出的所有 IP，阻断指向回环或云元数据网段的恶意域名。
-async fn validate_webhook_resolved_ips(raw: &str) -> AppResult<()> {
+pub(crate) async fn validate_webhook_resolved_ips(raw: &str) -> AppResult<()> {
     let parsed = Url::parse(raw.trim())
         .map_err(|_| AppError::bad_request("Webhook 地址格式无效"))?;
     let Some(host_raw) = parsed.host_str() else {
@@ -276,7 +276,7 @@ impl reqwest::dns::Resolve for SsrfSafeDnsResolver {
 }
 
 /// 返回进程级复用的直连 HTTP 客户端（禁用环境代理与自动重定向防止绕过 SSRF 解析器或 302 跳转内网；注入防 DNS 重绑定解析器；设置 30 秒兜底超时）。
-fn shared_direct_client() -> AppResult<reqwest::Client> {
+pub(crate) fn shared_direct_client() -> AppResult<reqwest::Client> {
     static DIRECT_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     match DIRECT_CLIENT.get_or_init(|| {
         reqwest::Client::builder()
@@ -346,6 +346,19 @@ fn build_http_client_for_url(
     }
 }
 
+/// 构造长度前缀化代理客户端缓存键，避免用户名或密码包含 `|` 分隔符时发生键碰撞。
+pub(crate) fn build_proxy_client_cache_key(
+    proxy_url: &str,
+    username: &str,
+    password: &str,
+) -> String {
+    format!(
+        "{proxy_url}|{}:{username}|{}:{password}",
+        username.len(),
+        password.len()
+    )
+}
+
 /// 构建并按代理签名进程级缓存用于访问外部 API / Telegram Bot API 的 HTTP 客户端
 /// （避免高频 AI 自动回复 / 频道洗稿 / Webhook 每次请求重建 TLS 与连接池；
 /// 当显式开启全局代理但配置无效或建连器构造失败时严格 fail-closed 报错，绝不静默降级直连泄露源站真实 IP）。
@@ -362,10 +375,8 @@ pub(crate) fn build_telegram_bot_client(settings: &AppSettings) -> AppResult<req
             proxy_cfg.addr.clone()
         };
         let proxy_url = format!("{scheme}://{host}:{}", proxy_cfg.port);
-        let cache_key = format!(
-            "{proxy_url}|{}|{}",
-            proxy_cfg.username, proxy_cfg.password
-        );
+        let cache_key =
+            build_proxy_client_cache_key(&proxy_url, &proxy_cfg.username, &proxy_cfg.password);
         let cache = PROXY_CLIENT_CACHE.get_or_init(|| Mutex::new(None));
         {
             let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -378,9 +389,11 @@ pub(crate) fn build_telegram_bot_client(settings: &AppSettings) -> AppResult<req
         let mut p = reqwest::Proxy::all(&proxy_url)
             .map_err(|e| AppError::bad_request(format!("全局代理配置无法用于外部请求: {e}")))?;
         if !proxy_cfg.username.is_empty() || !proxy_cfg.password.is_empty() {
-            // hyper-util 对 proxy basic_auth 凭证执行 percent_decode，必须先将字面 '%' 转义为 '%25' 防止含 %XX 密码损坏
-            let escaped_user = crate::config::escape_url_userinfo_percent(&proxy_cfg.username);
-            let escaped_pass = crate::config::escape_url_userinfo_percent(&proxy_cfg.password);
+            let (escaped_user, escaped_pass) =
+                crate::telegram::proxy::escape_reqwest_proxy_basic_auth(
+                    &proxy_cfg.username,
+                    &proxy_cfg.password,
+                );
             p = p.basic_auth(&escaped_user, &escaped_pass);
         }
         let c = reqwest::Client::builder()
@@ -397,7 +410,7 @@ pub(crate) fn build_telegram_bot_client(settings: &AppSettings) -> AppResult<req
 }
 
 /// 在字节上限与读取超时约束下安全读取外部 HTTP 响应体，防止慢速流式响应挂死或超大响应体 OOM。
-async fn read_bounded_response_bytes(
+pub(crate) async fn read_bounded_response_bytes(
     mut resp: reqwest::Response,
     max_bytes: usize,
     timeout_secs: u64,
@@ -405,7 +418,11 @@ async fn read_bounded_response_bytes(
     let cap = max_bytes.max(1024);
     let mut out = Vec::with_capacity(cap.min(64 * 1024));
     let res = tokio::time::timeout(Duration::from_secs(timeout_secs.max(1)), async {
-        while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| e.without_url().to_string())?
+        {
             let remain = cap.saturating_sub(out.len());
             if remain == 0 {
                 break;
@@ -452,33 +469,46 @@ async fn read_bounded_json(
         .map_err(|e| AppError::bad_request(format!("解析{label}失败: {e}")))
 }
 
-/// 剥离推理模型（如 DeepSeek-R1 / Qwen3）响应中的 `<think>...</think>` 思维链块，
+/// 剥离推理模型（如 DeepSeek-R1 / Qwen3 / vLLM 预填模板）响应中的 `<think>...</think>` 与 `<thinking>...</thinking>` 思维链块，
+/// 同时兼容模板预填起始标签导致响应仅含孤立闭合标签（`...推理草稿...</think>正式回复`）的场景，
 /// 防止内部思考草稿直接发给 Telegram 客户、泄露到频道搬运正文或干扰 JSON 提取。
 pub(crate) fn strip_reasoning_think_blocks(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    loop {
-        let lower = rest.to_ascii_lowercase();
-        let Some(start) = lower.find("<think>") else {
-            out.push_str(rest);
-            break;
-        };
-        out.push_str(&rest[..start]);
-        let after_open = &lower[start + 7..];
-        if let Some(rel_end) = after_open.find("</think>") {
-            rest = &rest[start + 7 + rel_end + 8..];
-        } else {
-            // 未闭合的孤立 `<think>`：若前面已有实际正文则截断尾部草稿，否则保留原文避免误清空
-            if out.trim().is_empty() {
-                out.push_str(&rest[start + 7..]);
+    fn strip_tag_pair(input: &str, open_tag: &str, close_tag: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        let mut rest = input;
+        loop {
+            let lower = rest.to_ascii_lowercase();
+            let Some(start) = lower.find(open_tag) else {
+                out.push_str(rest);
+                break;
+            };
+            out.push_str(&rest[..start]);
+            let after_open = &lower[start + open_tag.len()..];
+            if let Some(rel_end) = after_open.find(close_tag) {
+                rest = &rest[start + open_tag.len() + rel_end + close_tag.len()..];
+            } else {
+                // 未闭合的起始思维链标签（常见于推理模型触达 max_tokens 被截断）：
+                // 严禁把未闭合的内部思考草稿与系统提示词规则暴露给客户，直接截断该未闭合尾部。
+                break;
             }
-            break;
         }
+        // 兼容聊天模板预填 `<think>` 导致输出仅出现前置草稿 + 孤立闭合 `</think>` + 正式正文的场景
+        let trimmed = out.trim();
+        let lower_out = trimmed.to_ascii_lowercase();
+        if let Some(close_idx) = lower_out.rfind(close_tag) {
+            let suffix = trimmed[close_idx + close_tag.len()..].trim();
+            if !suffix.is_empty() {
+                return suffix.to_string();
+            }
+        }
+        trimmed.to_string()
     }
-    out.trim().to_string()
+    let step1 = strip_tag_pair(raw, "<think>", "</think>");
+    strip_tag_pair(&step1, "<thinking>", "</thinking>")
 }
 
-/// 兼容标准 OpenAI 字符串 `message.content` 与多段式数组 `[{"type":"text","text":"..."}]`，并自动剥离 `<think>` 思维链。
+/// 兼容标准 OpenAI 字符串 `message.content` 与多段式数组 `[{"type":"text","text":"..."}]`，
+/// 自动过滤 `thinking`/`reasoning`/`thought` 等非正文段并剥离 `<think>` 思维链。
 pub(crate) fn extract_openai_message_text(val: &serde_json::Value) -> Option<String> {
     let content = val
         .get("choices")
@@ -491,6 +521,13 @@ pub(crate) fn extract_openai_message_text(val: &serde_json::Value) -> Option<Str
     } else if let Some(parts) = content.as_array() {
         let mut buf = String::new();
         for p in parts {
+            // 仅采纳未声明 type 或显式声明为 text/output_text 的正文段，跳过 thinking/reasoning/thought 等推理段
+            if let Some(ty) = p.get("type").and_then(|v| v.as_str()) {
+                let ty_low = ty.trim().to_ascii_lowercase();
+                if !ty_low.is_empty() && !matches!(ty_low.as_str(), "text" | "output_text") {
+                    continue;
+                }
+            }
             if let Some(t) = p.get("text").and_then(|v| v.as_str()) {
                 if !buf.is_empty() && !buf.ends_with('\n') {
                     buf.push('\n');
@@ -761,6 +798,36 @@ pub(crate) fn classify_webhook_vendor(webhook_url: &str) -> &'static str {
     }
 }
 
+/// 构造 Telegram Bot 告警/每日战报推送载荷（支持 `-100xxx#thread_id` / `@forum#thread_id` 论坛超级群话题定向推送；非数字频道名自动补齐 `@` 前缀）。
+pub(crate) fn build_telegram_alert_payload(chat_id: &str, full_text: &str) -> serde_json::Value {
+    let (target_chat, thread_id) =
+        crate::telegram::bot_ops::parse_bot_chat_target_and_thread(chat_id);
+    let base = if target_chat.is_empty() {
+        chat_id.trim()
+    } else {
+        target_chat.as_str()
+    };
+    let normalized_chat = if base.is_empty()
+        || base.parse::<i64>().is_ok()
+        || base.starts_with('@')
+    {
+        base.to_string()
+    } else {
+        format!("@{base}")
+    };
+    let mut payload = json!({
+        "chat_id": normalized_chat,
+        "text": truncate_notification_utf16(full_text, 4050),
+        "disable_web_page_preview": true
+    });
+    if let Some(tid) = thread_id {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("message_thread_id".into(), json!(tid));
+        }
+    }
+    payload
+}
+
 /// Synchronously deliver a notification using configured Webhook and/or Telegram Bot.
 /// Telegram Bot requests automatically honor the configured global SOCKS5/HTTP proxy.
 pub async fn send_notification(
@@ -863,11 +930,7 @@ pub async fn send_notification(
                 Err(e) => errors.push(format!("Telegram Bot 客户端初始化失败: {e}")),
                 Ok(tg_client) => {
                     let url = format!("https://api.telegram.org/bot{bot_token}/sendMessage");
-                    let payload = json!({
-                        "chat_id": chat_id,
-                        "text": truncate_notification_utf16(&full_text, 4050),
-                        "disable_web_page_preview": true
-                    });
+                    let payload = build_telegram_alert_payload(chat_id, &full_text);
                     match tg_client
                         .post(&url)
                         .timeout(Duration::from_secs(15))
@@ -968,7 +1031,7 @@ pub async fn translate_text_with_settings(
         }
         let deepl_lang = match lang_lower.as_str() {
             "zh" | "zh-cn" | "zh-hans" => "ZH",
-            "zh-tw" | "zh-hant" => "ZH-HANT",
+            "zh-tw" | "zh-hant" | "zh-hk" => "ZH-HANT",
             "en" | "en-us" => "EN-US",
             "en-gb" => "EN-GB",
             "ja" => "JA",
@@ -977,6 +1040,7 @@ pub async fn translate_text_with_settings(
             "es" => "ES",
             "fr" => "FR",
             "de" => "DE",
+            "pt-br" => "PT-BR",
             "pt" => "PT-PT",
             other => other,
         };
@@ -1075,9 +1139,20 @@ pub async fn translate_text_with_settings(
     Ok(translated)
 }
 
-/// 提取中文/CJK 连续片段的 2 字滑动窗口词元（去重且上限 64 组），解决中文无空格问句无法召回 FAQ 知识库的问题。
+/// 判断字符是否属于无需空格分词的东亚文字（中文/日文汉字、日文平/片假名、韩文音节）。
+#[inline]
+fn is_east_asian_script_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{4e00}'..='\u{9fff}'
+            | '\u{3040}'..='\u{309f}'
+            | '\u{30a0}'..='\u{30ff}'
+            | '\u{ac00}'..='\u{d7af}'
+    )
+}
+
+/// 提取中/日/韩连续片段的 2 字滑动窗口词元（去重且上限 64 组），解决无空格问句无法召回 FAQ 知识库的问题。
 fn extract_cjk_bigrams(text: &str) -> Vec<String> {
-    let is_cjk = |c: char| ('\u{4e00}'..='\u{9fff}').contains(&c);
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut run: Vec<char> = Vec::new();
@@ -1097,7 +1172,7 @@ fn extract_cjk_bigrams(text: &str) -> Vec<String> {
         out.len() >= 64
     };
     for c in text.chars() {
-        if is_cjk(c) {
+        if is_east_asian_script_char(c) {
             run.push(c);
         } else if flush(&mut run) {
             break;
@@ -1109,7 +1184,8 @@ fn extract_cjk_bigrams(text: &str) -> Vec<String> {
 
 /// 按客户提问检索最相关的企业 AI 知识库 / FAQ 条目：
 /// - 所有启用的 `always_include` 条目优先入选；
-/// - 其余启用条目按关键词精确命中数、标题/正文词汇重叠度（含中文 CJK 二元切分）与优先级综合排序，返回前 `max_items` 条。
+/// - 其余启用条目按关键词精确命中数、标题/正文词汇重叠度（含中/日/韩二元切分）与优先级综合排序，返回前 `max_items` 条。
+#[cfg(test)]
 pub fn select_relevant_kb_entries(
     entries: &[crate::models::KnowledgeBaseEntry],
     query: &str,
@@ -1131,12 +1207,12 @@ pub fn select_relevant_kb_entries_for_categories(
     let cap = max_items.clamp(1, 12);
     let wanted_cats: Vec<String> = categories
         .iter()
-        .map(|c| c.trim().to_lowercase())
+        .map(|c| c.trim().trim_start_matches('#').trim().to_lowercase())
         .filter(|c| !c.is_empty())
         .collect();
     let q_low = query.trim().to_lowercase();
     let q_tokens: Vec<&str> = q_low
-        .split(|c: char| !c.is_alphanumeric() && !('\u{4e00}'..='\u{9fff}').contains(&c))
+        .split(|c: char| !c.is_alphanumeric() && !is_east_asian_script_char(c))
         .map(str::trim)
         .filter(|t| t.chars().count() >= 2)
         .collect();
@@ -1150,7 +1226,7 @@ pub fn select_relevant_kb_entries_for_categories(
             continue;
         }
         if !wanted_cats.is_empty() {
-            let e_cat = e.category.trim().to_lowercase();
+            let e_cat = e.category.trim().trim_start_matches('#').trim().to_lowercase();
             let cat_ok = if e_cat.is_empty() {
                 e.always_include
             } else {
@@ -1376,36 +1452,41 @@ pub async fn generate_ai_auto_reply(
     Ok(reply.chars().take(2000).collect())
 }
 
-/// 从带前后说明文字的文本中扫描提取从 `offset` 起的下一个括号配对平衡的 JSON 数组片段及结束偏移（防止前文含 `[3套]` 或尾注含 `[1]` 干扰提取）。
-fn extract_balanced_json_array_from(s: &str, offset: usize) -> Option<(&str, usize)> {
-    let tail = s.get(offset..)?;
-    let start = offset + tail.find('[')?;
-    let mut depth = 0usize;
-    let mut in_str = false;
-    let mut escape = false;
-    for (rel, ch) in s[start..].char_indices() {
-        if in_str {
-            if escape {
-                escape = false;
-            } else if ch == '\\' {
-                escape = true;
-            } else if ch == '"' {
-                in_str = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_str = true,
-            '[' => depth += 1,
-            ']' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    let end = start + rel + 1;
-                    return Some((&s[start..end], end));
+/// 从带前后说明文字的文本中扫描提取从 `offset` 起的下一个括号配对平衡的 JSON 数组片段及结束偏移
+/// （防止前文含 `[3套]`、孤立未闭合 `[` 或尾注含 `[1]` 干扰提取）。
+fn extract_balanced_json_array_from(s: &str, mut offset: usize) -> Option<(&str, usize)> {
+    for _ in 0..16 {
+        let tail = s.get(offset..)?;
+        let start = offset + tail.find('[')?;
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut escape = false;
+        for (rel, ch) in s[start..].char_indices() {
+            if in_str {
+                if escape {
+                    escape = false;
+                } else if ch == '\\' {
+                    escape = true;
+                } else if ch == '"' {
+                    in_str = false;
                 }
+                continue;
             }
-            _ => {}
+            match ch {
+                '"' => in_str = true,
+                '[' => depth += 1,
+                ']' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        let end = start + rel + 1;
+                        return Some((&s[start..end], end));
+                    }
+                }
+                _ => {}
+            }
         }
+        // 前文存在未闭合的孤立 `[`：跳过该字符继续探测后续真正成对的 JSON 数组
+        offset = start + 1;
     }
     None
 }
@@ -1650,7 +1731,10 @@ pub fn build_daily_digest_report(storage: &Storage) -> AppResult<(String, String
     let valid_acc = accounts.iter().filter(|a| a.status == "可用").count();
     let restricted_acc = accounts
         .iter()
-        .filter(|a| a.restriction_status == "双向受限" || a.restriction_status == "永久受限")
+        .filter(|a| {
+            !matches!(a.status.as_str(), "登录失效" | "疑似冻结")
+                && crate::models::is_restricted_account_status(&a.restriction_status)
+        })
         .count();
     let invalid_acc = accounts
         .iter()
@@ -1714,8 +1798,7 @@ pub fn build_daily_digest_report(storage: &Storage) -> AppResult<(String, String
         .filter(|a| {
             a.status == "登录失效"
                 || a.status == "疑似冻结"
-                || a.restriction_status == "双向受限"
-                || a.restriction_status == "永久受限"
+                || crate::models::is_restricted_account_status(&a.restriction_status)
         })
         .take(6)
         .map(|a| {
@@ -1821,38 +1904,66 @@ pub fn build_daily_digest_report(storage: &Storage) -> AppResult<(String, String
         .count();
     let wu_total_runs: u64 = accounts
         .iter()
-        .map(|a| wu_map.get(&a.id).copied().unwrap_or(0) as u64)
-        .sum();
+        .fold(0u64, |acc, a| {
+            acc.saturating_add(wu_map.get(&a.id).copied().unwrap_or(0) as u64)
+        });
     if wu_total_runs > 0 {
         lines.push(format!(
             "10. 号池养号孵化：已养号 {warmed_accounts}/{total_acc} 个，累计成功 {wu_total_runs} 次"
         ));
     }
 
-    // 多 Bot 矩阵运行概况、活跃订阅规模与今日新增增长
+    // 多 Bot 矩阵运行概况、活跃订阅规模、累计交互量与今日新增增长（单次全表聚合，避免 N+1 查询）
     let managed_bots = storage.list_managed_bots().unwrap_or_default();
     if !managed_bots.is_empty() {
         let total_bots = managed_bots.len();
         let online_bots = managed_bots.iter().filter(|b| b.status == "正常").count();
-        let err_bots = managed_bots.iter().filter(|b| b.status == "Token异常").count();
-        let polling_bots = managed_bots.iter().filter(|b| b.polling_enabled).count();
+        let err_bots = managed_bots
+            .iter()
+            .filter(|b| matches!(b.status.as_str(), "Token异常" | "连接异常"))
+            .count();
+        let polling_bots = managed_bots
+            .iter()
+            .filter(|b| {
+                b.polling_enabled
+                    && !b.token.trim().is_empty()
+                    && b.status != "Token异常"
+                    && b.webhook_url.trim().is_empty()
+            })
+            .count();
         let webhook_bots = managed_bots
             .iter()
-            .filter(|b| !b.webhook_url.trim().is_empty())
+            .filter(|b| !b.webhook_url.trim().is_empty() && b.status != "Token异常")
             .count();
+        let total_received: u64 = managed_bots
+            .iter()
+            .fold(0u64, |acc, b| acc.saturating_add(b.total_received));
+        let total_sent: u64 = managed_bots
+            .iter()
+            .fold(0u64, |acc, b| acc.saturating_add(b.total_sent));
+
+        let all_subs = storage.list_all_bot_subscribers().unwrap_or_default();
+        let mut subs_by_bot: std::collections::HashMap<String, (usize, usize, usize)> =
+            std::collections::HashMap::with_capacity(managed_bots.len());
+        for s in &all_subs {
+            let entry = subs_by_bot.entry(s.bot_id.clone()).or_insert((0, 0, 0));
+            entry.0 += 1;
+            if !s.blocked {
+                entry.1 += 1;
+            }
+            if s.first_seen_at.starts_with(&today_str) {
+                entry.2 += 1;
+            }
+        }
+
         let mut total_subs = 0usize;
         let mut active_subs = 0usize;
         let mut today_new_subs = 0usize;
         let mut top_bot_label = String::new();
         let mut top_bot_active = 0usize;
         for b in &managed_bots {
-            let subs = storage.list_bot_subscribers(&b.id).unwrap_or_default();
-            let act = subs.iter().filter(|s| !s.blocked).count();
-            let new_today = subs
-                .iter()
-                .filter(|s| s.first_seen_at.starts_with(&today_str))
-                .count();
-            total_subs += subs.len();
+            let (cnt, act, new_today) = subs_by_bot.get(&b.id).copied().unwrap_or((0, 0, 0));
+            total_subs += cnt;
             active_subs += act;
             today_new_subs += new_today;
             if act > top_bot_active {
@@ -1863,6 +1974,9 @@ pub fn build_daily_digest_report(storage: &Storage) -> AppResult<(String, String
         let mut bot_line = format!(
             "11. 多 Bot 矩阵：共 {total_bots} 个（正常 {online_bots} / 异常 {err_bots} · 长轮询 {polling_bots} / Webhook {webhook_bots}），订阅 {active_subs}/{total_subs} 活跃，今日新增 +{today_new_subs}"
         );
+        if total_received > 0 || total_sent > 0 {
+            bot_line.push_str(&format!("，累计收 {total_received} / 发 {total_sent}"));
+        }
         if !top_bot_label.is_empty() {
             bot_line.push_str(&format!("，主力 Bot「{top_bot_label}」({top_bot_active} 活跃)"));
         }
@@ -1950,18 +2064,13 @@ pub struct AiPersonaItem {
     pub about: String,
 }
 
-fn sanitize_single_line_field(raw: &str, max_chars: usize) -> String {
+fn sanitize_single_line_field(raw: &str, max_utf16: usize) -> String {
     let collapsed: String = raw
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    collapsed
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(max_chars)
-        .collect()
+    let joined = collapsed.split_whitespace().collect::<Vec<_>>().join(" ");
+    crate::telegram::parser::truncate_telegram_text(&joined, max_utf16).into_owned()
 }
 
 /// 解析大模型输出的拟真人设池（支持 JSON 数组、对象包裹数组、Markdown 代码围栏及 `First | Last | Bio` 降级格式），
@@ -2220,7 +2329,8 @@ pub fn parse_ai_kb_extract_response(
         return Vec::new();
     }
     let stripped = strip_markdown_code_fence(trimmed);
-    let fallback_cat = sanitize_single_line_field(default_category, 40);
+    let fallback_cat =
+        sanitize_single_line_field(default_category.trim().trim_start_matches('#'), 40);
     let mut out = Vec::new();
     let mut seen_titles = std::collections::HashSet::new();
 
@@ -2258,7 +2368,8 @@ pub fn parse_ai_kb_extract_response(
                 .get("category")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let mut category = sanitize_single_line_field(cat_raw, 40);
+            let mut category =
+                sanitize_single_line_field(cat_raw.trim().trim_start_matches('#'), 40);
             if category.is_empty() {
                 category = fallback_cat.clone();
             }
@@ -2367,6 +2478,9 @@ pub async fn extract_kb_entries_with_ai(
         settings.translate_model.trim()
     };
     let doc_slice: String = raw_doc.trim().chars().take(12_000).collect();
+    if doc_slice.is_empty() {
+        return Err(AppError::bad_request("请提供非空的原始产品文档或 SOP 文本"));
+    }
     let cat_hint = if default_category.trim().is_empty() {
         "自动归纳简洁分类名（如：报价、售后、产品、发货）".to_string()
     } else {
@@ -2514,6 +2628,9 @@ pub fn select_failed_webhook_deliveries_for_replay(
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .collect();
+    if !filter_ids.is_empty() && id_set.is_empty() {
+        return Vec::new();
+    }
     let mut selected: Vec<WebhookDeliveryRecord> = logs
         .iter()
         .filter(|r| !r.ok && !r.replayed)
@@ -2759,36 +2876,41 @@ pub struct InboxSummaryResult {
     pub model: String,
 }
 
-/// 从带前后说明文字的文本中扫描提取从 `offset` 起的下一个花括号配对平衡的 JSON 对象片段及结束偏移（防止前文含 `{客户}` 或尾注含 `{变量}` 干扰提取）。
-fn extract_balanced_json_object_from(s: &str, offset: usize) -> Option<(&str, usize)> {
-    let tail = s.get(offset..)?;
-    let start = offset + tail.find('{')?;
-    let mut depth = 0usize;
-    let mut in_str = false;
-    let mut escape = false;
-    for (rel, ch) in s[start..].char_indices() {
-        if in_str {
-            if escape {
-                escape = false;
-            } else if ch == '\\' {
-                escape = true;
-            } else if ch == '"' {
-                in_str = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_str = true,
-            '{' => depth += 1,
-            '}' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    let end = start + rel + 1;
-                    return Some((&s[start..end], end));
+/// 从带前后说明文字的文本中扫描提取从 `offset` 起的下一个花括号配对平衡的 JSON 对象片段及结束偏移
+/// （防止前文含 `{客户}`、孤立未闭合 `{` 或尾注含 `{变量}` 干扰提取）。
+fn extract_balanced_json_object_from(s: &str, mut offset: usize) -> Option<(&str, usize)> {
+    for _ in 0..16 {
+        let tail = s.get(offset..)?;
+        let start = offset + tail.find('{')?;
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut escape = false;
+        for (rel, ch) in s[start..].char_indices() {
+            if in_str {
+                if escape {
+                    escape = false;
+                } else if ch == '\\' {
+                    escape = true;
+                } else if ch == '"' {
+                    in_str = false;
                 }
+                continue;
             }
-            _ => {}
+            match ch {
+                '"' => in_str = true,
+                '{' => depth += 1,
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        let end = start + rel + 1;
+                        return Some((&s[start..end], end));
+                    }
+                }
+                _ => {}
+            }
         }
+        // 前文存在未闭合的孤立 `{`：跳过该字符继续探测后续真正成对的 JSON 对象
+        offset = start + 1;
     }
     None
 }
@@ -2817,15 +2939,23 @@ pub fn parse_ai_summary_response(raw: &str, model: &str) -> InboxSummaryResult {
             });
 
     if let Some(v) = parsed_val {
-        let summary = v
+        let summary_raw = v
             .get("summary")
             .and_then(|s| s.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("已读取对话记录，建议人工确认客户最新诉求。")
-            .chars()
-            .take(500)
-            .collect();
+            .map(|s| {
+                s.chars()
+                    .filter(|c| !c.is_control() || *c == '\n')
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+        let summary: String = {
+            let trimmed_s = summary_raw.trim();
+            if trimmed_s.is_empty() {
+                "已读取对话记录，建议人工确认客户最新诉求。".to_string()
+            } else {
+                trimmed_s.chars().take(500).collect()
+            }
+        };
         let intent_raw = v
             .get("intent_level")
             .and_then(|s| s.as_str())
@@ -2862,6 +2992,9 @@ pub fn parse_ai_summary_response(raw: &str, model: &str) -> InboxSummaryResult {
                         continue;
                     };
                     let clean: String = raw_tag
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .collect::<String>()
                         .trim()
                         .trim_start_matches('#')
                         .trim()
@@ -2878,14 +3011,11 @@ pub fn parse_ai_summary_response(raw: &str, model: &str) -> InboxSummaryResult {
                 tags
             })
             .unwrap_or_default();
-        let next_action = v
+        let next_action: String = v
             .get("next_action")
             .and_then(|s| s.as_str())
-            .map(str::trim)
-            .unwrap_or("")
-            .chars()
-            .take(240)
-            .collect();
+            .map(|s| sanitize_single_line_field(s, 240))
+            .unwrap_or_default();
         return InboxSummaryResult {
             summary,
             intent_level,

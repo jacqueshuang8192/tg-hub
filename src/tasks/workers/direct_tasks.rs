@@ -161,6 +161,20 @@ pub(crate) fn evaluate_direct_send_gate(
     Ok(DirectSendGate::Allow)
 }
 
+/// 判定目标用户 ID 是否属于本任务自身号池（读取账号或发送账号池中任一已知账号），
+/// 避免多发送号轮询监听群聊时我方矩阵账号互相私信（自发自收）。
+pub(crate) fn is_own_direct_pool_uid(
+    user_id: i64,
+    reader_uid: i64,
+    pool_uids: &[i64],
+) -> bool {
+    if user_id <= 0 {
+        return false;
+    }
+    (reader_uid > 0 && user_id == reader_uid)
+        || pool_uids.iter().any(|&uid| uid > 0 && uid == user_id)
+}
+
 /// 根据线索当前 `follow_up_count`（本次发送前已追次数：0 表示第 1 次追单，1 表示第 2 次追单……）
 /// 从多步递进追单话术列表 `step_texts` 中选择对应阶段文案。
 /// 若当前阶段留空，依次向下回退至最近一个非空阶段；若全部为空则返回 `None` 交由主文案/轮播池兜底。
@@ -241,6 +255,38 @@ fn try_recruit_standby_sender(
         );
     }
     true
+}
+
+/// 从 `DirectList` 已落盘任务明细中提取所有已跳过（`skip_keys` 命中 `user:*`）的目标 `@username` 小写集合：
+/// 断点恢复或「仅重跑失败项」时，生产者在调用 `resolve_username` RPC 之前即可直接跳过已触达/已处理的用户名，
+/// 彻底消除数百次冗余 `ResolveUsername` 请求及其引发的 FloodWait 风险。
+pub(crate) fn extract_skipped_direct_list_usernames(
+    items: &[crate::models::TaskItemRecord],
+    skip_keys: &HashSet<String>,
+) -> HashSet<String> {
+    let mut out = HashSet::new();
+    if skip_keys.is_empty() {
+        return out;
+    }
+    for it in items {
+        if !it.item_key.starts_with("user:") || !skip_keys.contains(&it.item_key) {
+            continue;
+        }
+        let trimmed = it.target_label.trim();
+        if let Some(inner) = trimmed.strip_suffix(')') {
+            if let Some(pos) = inner.rfind("(@") {
+                let uname = &inner[pos + 2..];
+                if !uname.is_empty()
+                    && uname
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    out.insert(uname.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    out
 }
 
 /// 规范化批量指定名单中的单行目标（剥离 BOM/零宽字符、常见列表序号/项目符号、括号包裹、`tg://resolve?domain=`、大小写不敏感 `t.me`/`telegram.me`/`telegram.dog`/`www.` 与 `@` 前缀）。
@@ -745,6 +791,14 @@ pub(crate) async fn run_direct(
         let reader_client_clone = reader_client.clone();
         let targets_list = cfg.custom_targets.clone();
         let skip_keys_prod = skip_keys.clone();
+        let skipped_usernames_prod = if skip_keys.is_empty() {
+            HashSet::new()
+        } else {
+            mgr.storage
+                .list_task_items(&task.id)
+                .map(|items| extract_skipped_direct_list_usernames(&items, skip_keys))
+                .unwrap_or_default()
+        };
         let tx_clone = tx.clone();
         let p_cancel = prod_cancel.clone();
         producer_handles.push(tokio::spawn(async move {
@@ -795,8 +849,10 @@ pub(crate) async fn run_direct(
                     }
                 } else {
                     let item_key = format!("list_resolve:{list_idx}:{token}");
-                    // 断点续跑时跳过已明确处理（跳过/机器人/频道/历史终态）的 @用户名解析项，避免重复消耗 ResolveUsername 限流配额
-                    if skip_keys_prod.contains(&item_key) {
+                    // 断点续跑/重跑失败时跳过已处理（list_resolve:* 或 user:* 关联的 @username）项，避免重复消耗 ResolveUsername 限流配额
+                    if skip_keys_prod.contains(&item_key)
+                        || skipped_usernames_prod.contains(&token.to_ascii_lowercase())
+                    {
                         prog.duplicate += 1;
                         continue;
                     }
@@ -868,6 +924,20 @@ pub(crate) async fn run_direct(
                                     format!("@{token}"),
                                     "跳过",
                                     "目标是机器人账号，已自动跳过",
+                                );
+                                continue;
+                            }
+                            if u.deleted() {
+                                prog.unavailable += 1;
+                                prog.filtered += 1;
+                                mgr_prod.record_item(
+                                    &task_id_prod,
+                                    &item_key,
+                                    (list_idx + 1) as i64,
+                                    &reader_label_prod,
+                                    format!("@{token}"),
+                                    "跳过",
+                                    "目标账号已注销，已自动跳过",
                                 );
                                 continue;
                             }
@@ -1124,8 +1194,12 @@ pub(crate) async fn run_direct(
             format!("{} (@{})", rec.name, rec.username)
         };
 
-        // 若开启「自动沉淀线索池」或「仅采集入库不冷发」，优先将命中目标幂等写入 lead_pool（保留既有 CRM 进度不降级）
-        if cfg.save_to_lead_pool || cfg.capture_only {
+        // 若开启「自动沉淀线索池」或「仅采集入库不冷发」，优先将命中目标幂等写入 lead_pool（保留既有 CRM 进度不降级）；
+        // 非仅采集模式下若目标位于全局黑名单，跳过线索入库以免脏数据污染线索池
+        let should_save_lead = cfg.capture_only
+            || (cfg.save_to_lead_pool
+                && !mgr.storage.dedup_is_blacklisted(rec.user_id).unwrap_or(false));
+        if should_save_lead {
             let now_ts_str = now_str();
             let cleaned_cfg_tag = cfg.lead_tag.trim().trim_start_matches('#').trim();
             let auto_tag = if !cleaned_cfg_tag.is_empty() {
@@ -1250,6 +1324,8 @@ pub(crate) async fn run_direct(
         // 单条收件人的发送/切号接力循环（支持活跃窗口休眠、长时 FloodWait 切号与 7×24 跨日配额自动恢复）
         let mut item_marked_sending = false;
         let mut item_last_sender_label = reader_acc.display_label();
+        // 每条收件人最多休眠一次条间发送间隔，避免号池切号接力（FloodCooldown / 故障切号）重复空等
+        let mut waited_for_recipient = false;
         loop {
             if cancel.is_cancelled() {
                 if item_marked_sending {
@@ -1815,7 +1891,8 @@ pub(crate) async fn run_direct(
             let sender_uid = sender_pool[s_idx].uid;
             let same_account = sender_pool[s_idx].same_as_reader;
 
-            if rec.user_id == sender_uid {
+            let pool_uids: Vec<i64> = sender_pool.iter().map(|e| e.uid).collect();
+            if is_own_direct_pool_uid(rec.user_id, reader_uid, &pool_uids) {
                 mgr.record_item(
                     &task.id,
                     &key,
@@ -1823,7 +1900,7 @@ pub(crate) async fn run_direct(
                     &sender_label,
                     &rec_label,
                     "跳过",
-                    "成员是发送账号自身",
+                    "成员属于本任务自身号池账号",
                 );
                 let mut t = lock_or_recover(&task_lock);
                 mgr.recount_task_from_items(&mut t);
@@ -1831,7 +1908,8 @@ pub(crate) async fn run_direct(
                 break;
             }
 
-            if sent_any {
+            if sent_any && !waited_for_recipient {
+                waited_for_recipient = true;
                 let wait_secs = pick_interval(cfg.interval, cfg.interval_max);
                 if wait_secs > 0 {
                     if !sleep_with_countdown(wait_secs, cancel, |rem| {

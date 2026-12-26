@@ -5,7 +5,7 @@
  * 覆盖协议号/StringSession/tdata 批量导入、主号手机号登录、批量登录与双向检测、
  * 批量代理分配与测速、已加群查看与静音归档，以及活跃设备与两步验证安全管理。
  */
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   Activity,
   ArrowUpRight,
@@ -37,8 +37,12 @@ import {
   accountLabel,
   api,
   computeAccountHealthScore,
+  computeActiveProxyDensity,
   connectionLabel,
-  formatProxyEndpointKey,
+  isAccountRestricted,
+  isAccountTempRestricted,
+  isAccountUnavailable,
+  resolveAccountProxyEndpointKey,
   statusBadgeClass,
   type AccountConnection,
   type AccountDailyQuotaSummary,
@@ -56,7 +60,7 @@ import JoinedGroupsModal from '../components/accounts/JoinedGroupsModal.vue'
 import PhoneLoginModal from '../components/accounts/PhoneLoginModal.vue'
 import ProxyPoolModal from '../components/accounts/ProxyPoolModal.vue'
 import { useEscapeKey } from '../composables/useEscapeKey'
-import { askConfirm, store, toast } from '../stores/app'
+import { askConfirm, refreshPresets, refreshSchedules, store, toast } from '../stores/app'
 
 const emit = defineEmits<{
   (e: 'open-history', accountId: string): void
@@ -102,6 +106,7 @@ const otpData = ref<{
   messages: { id: number; date: string; date_ts: number; code: string | null; text: string }[]
 } | null>(null)
 let otpReqSeq = 0
+let isUnmounted = false
 
 async function openAccountOtp(a: AccountRecord) {
   otpAccount.value = a
@@ -114,17 +119,17 @@ async function fetchOtpForAccount(a: AccountRecord) {
   otpError.value = ''
   try {
     const res = await api.getAccountOtp(a.id, 5)
-    if (seq !== otpReqSeq) return
+    if (isUnmounted || seq !== otpReqSeq) return
     otpData.value = {
       latest_code: res.latest_code,
       latest_date: res.latest_date,
       messages: res.messages || [],
     }
   } catch (e: any) {
-    if (seq !== otpReqSeq) return
-    otpError.value = e.message || '读取 777000 官方验证码失败'
+    if (isUnmounted || seq !== otpReqSeq) return
+    otpError.value = e?.message || '读取 777000 官方验证码失败'
   } finally {
-    if (seq === otpReqSeq) otpLoading.value = false
+    if (!isUnmounted && seq === otpReqSeq) otpLoading.value = false
   }
 }
 
@@ -197,23 +202,18 @@ const deletingAccounts = ref(false)
 const savingRemark = ref(false)
 const savingConn = ref(false)
 
-/** 统计各独立代理出口（区分住宅/粘性代理用户名）被多少账号共享，防多号共 IP 连坐风控。 */
+/** 解析账号生效的代理出口键（含独立代理与全局代理，与后端过载 IP 同口径）。 */
 function proxyEndpointKey(a: AccountRecord): string {
-  return formatProxyEndpointKey(a.connection)
+  return resolveAccountProxyEndpointKey(a.connection, store.settings)
 }
 
-const proxyDensityMap = computed(() => {
-  const counts = new Map<string, number>()
-  for (const a of store.accounts) {
-    const k = proxyEndpointKey(a)
-    if (k) counts.set(k, (counts.get(k) || 0) + 1)
-  }
-  return counts
-})
+const proxyDensityMap = computed(() =>
+  computeActiveProxyDensity(store.accounts, store.settings),
+)
 
 const crowdedProxies = computed(() =>
   Array.from(proxyDensityMap.value.entries())
-    .filter(([, count]) => count >= 5)
+    .filter(([, count]) => count >= 4)
     .sort((a, b) => b[1] - a[1]),
 )
 
@@ -227,7 +227,7 @@ const todayQuotaMap = computed(() => {
 
 function accountHealth(a: AccountRecord) {
   const ep = proxyEndpointKey(a)
-  const shareCnt = ep ? proxyDensityMap.value.get(ep) || 0 : 0
+  const shareCnt = !isAccountUnavailable(a.status) && ep ? proxyDensityMap.value.get(ep) || 0 : 0
   return computeAccountHealthScore(a, shareCnt, todayQuotaMap.value.get(a.id))
 }
 
@@ -320,13 +320,14 @@ async function submitSpamAppeal() {
       appeal_text: appealText.value.trim() || undefined,
       interval: parsedIv,
     })
+    if (isUnmounted) return
     showSpamAppeal.value = false
     toast(`已启动 @SpamBot 批量自动申诉任务（${ids.length} 个账号）`, 'success')
     store.detailTaskId = task.id
   } catch (e: any) {
-    toast(e.message || '启动申诉任务失败', 'error')
+    if (!isUnmounted) toast(e?.message || '启动申诉任务失败', 'error')
   } finally {
-    startingAppeal.value = false
+    if (!isUnmounted) startingAppeal.value = false
   }
 }
 
@@ -358,20 +359,27 @@ async function submitCleanDialogs() {
       confirmText: '开始清理',
       danger: cleanScope.value === 'private_all',
     })
-    if (!ok || deletingAccounts.value) return
+    if (!ok || isUnmounted || deletingAccounts.value) return
+    const aliveIds = new Set(store.accounts.map((a) => a.id))
+    const liveIds = ids.filter((id) => aliveIds.has(id))
+    if (liveIds.length === 0) {
+      toast('所选账号均已被移除，任务已取消', 'info')
+      return
+    }
     const task = await api.startCleanDialogsTask({
-      account_ids: ids,
+      account_ids: liveIds,
       scope: cleanScope.value,
       revoke: cleanRevoke.value,
       max_per_account: cleanLimit,
     })
+    if (isUnmounted) return
     showCleanDialogs.value = false
-    toast(`已启动批量清理历史会话任务（${ids.length} 个账号）`, 'success')
+    toast(`已启动批量清理历史会话任务（${liveIds.length} 个账号）`, 'success')
     store.detailTaskId = task.id
   } catch (e: any) {
-    toast(e.message || '启动清理任务失败', 'error')
+    if (!isUnmounted) toast(e?.message || '启动清理任务失败', 'error')
   } finally {
-    startingClean.value = false
+    if (!isUnmounted) startingClean.value = false
   }
 }
 // StringSession 导出结果弹窗
@@ -518,6 +526,12 @@ onMounted(() => {
   consumePresetFilter()
 })
 
+onBeforeUnmount(() => {
+  isUnmounted = true
+  otpReqSeq += 1
+  connTestSeq += 1
+})
+
 watch(
   () => store.accountsPresetFilter,
   (val) => {
@@ -531,7 +545,7 @@ const filtered = computed(() => {
     if (statusFilter.value === 'valid' && a.status !== '可用') return false
     if (
       statusFilter.value === 'restricted' &&
-      !['双向受限', '永久受限'].includes(a.restriction_status)
+      !isAccountRestricted(a.restriction_status)
     )
       return false
     if (
@@ -573,6 +587,9 @@ const filtered = computed(() => {
 })
 
 const totalPages = computed(() => Math.max(1, Math.ceil(filtered.value.length / pageSize.value)))
+watch([page, search, statusFilter, tagFilter, proxyHostFilter, sortBy], () => {
+  openRowMenuAccountId.value = null
+})
 // 删除末页账号或条件收敛时自动夹紧页码，并剔除勾选集合中已不存在的陈旧账号 ID
 watch(totalPages, (tp) => {
   if (page.value > tp) page.value = tp
@@ -581,6 +598,9 @@ watch(
   () => store.accounts,
   (list) => {
     const valid = new Set(list.map((a) => a.id))
+    if (openRowMenuAccountId.value && !valid.has(openRowMenuAccountId.value)) {
+      openRowMenuAccountId.value = null
+    }
     if (selectedIds.value.size > 0) {
       let changed = false
       const next = new Set<string>()
@@ -602,6 +622,7 @@ watch(
     }
     if (joinedAccount.value && !valid.has(joinedAccount.value.id)) joinedAccount.value = null
     if (securityAccount.value && !valid.has(securityAccount.value.id)) securityAccount.value = null
+    if (otpAccount.value && !valid.has(otpAccount.value.id)) closeAccountOtp()
     if (tagTargetAccount.value && !valid.has(tagTargetAccount.value.id)) {
       tagTargetAccount.value = null
       showTagModal.value = false
@@ -610,7 +631,7 @@ watch(
     if (proxyHostFilter.value && list.length > 0) {
       const stillMatches = proxyHostFilter.value.endsWith(' (全局)')
         ? list.some((a) => a.connection.mode === 'global')
-        : proxyDensityMap.value.has(proxyHostFilter.value)
+        : list.some((a) => proxyEndpointKey(a) === proxyHostFilter.value)
       if (!stillMatches) {
         proxyHostFilter.value = ''
         page.value = 1
@@ -671,7 +692,7 @@ function selectAllAccounts() {
 
 function selectValidAccounts() {
   const ids = store.accounts
-    .filter((a) => a.status === '可用' && !['双向受限', '永久受限'].includes(a.restriction_status))
+    .filter((a) => a.status === '可用' && !isAccountRestricted(a.restriction_status))
     .map((a) => a.id)
   if (ids.length === 0) return toast('当前没有状态为「可用」且未受限的账号', 'info')
   selectedIds.value = new Set(ids)
@@ -712,11 +733,11 @@ async function exportZip() {
   try {
     const ids = Array.from(selectedIds.value)
     await api.exportAccounts(ids)
-    toast(ids.length > 0 ? `已导出 ${ids.length} 个账号备份` : '已导出全部账号备份', 'success')
+    if (!isUnmounted) toast(ids.length > 0 ? `已导出 ${ids.length} 个账号备份` : '已导出全部账号备份', 'success')
   } catch (e: any) {
-    toast(e.message || '导出失败', 'error')
+    if (!isUnmounted) toast(e?.message || '导出失败', 'error')
   } finally {
-    exporting.value = false
+    if (!isUnmounted) exporting.value = false
   }
 }
 
@@ -746,12 +767,13 @@ async function submitBatchRemark() {
   batchRemarkBusy.value = true
   try {
     const res = await api.batchUpdateRemark(ids, batchRemarkDraft.value)
+    if (isUnmounted) return
     toast(`已批量更新 ${res.updated} 个账号备注`, 'success')
     showBatchRemark.value = false
   } catch (e: any) {
-    toast(e.message || '批量修改备注失败', 'error')
+    if (!isUnmounted) toast(e?.message || '批量修改备注失败', 'error')
   } finally {
-    batchRemarkBusy.value = false
+    if (!isUnmounted) batchRemarkBusy.value = false
   }
 }
 
@@ -760,12 +782,14 @@ async function exportStringSessions() {
   exportingString.value = true
   try {
     const ids = Array.from(selectedIds.value)
-    exportedStringData.value = await api.exportStringSessions(ids)
-    toast(`已生成 ${exportedStringData.value.count} 条 Telethon StringSession`, 'success')
+    const data = await api.exportStringSessions(ids)
+    if (isUnmounted) return
+    exportedStringData.value = data
+    toast(`已生成 ${data.count} 条 Telethon StringSession`, 'success')
   } catch (e: any) {
-    toast(e.message || '导出 StringSession 失败', 'error')
+    if (!isUnmounted) toast(e?.message || '导出 StringSession 失败', 'error')
   } finally {
-    exportingString.value = false
+    if (!isUnmounted) exportingString.value = false
   }
 }
 
@@ -803,12 +827,15 @@ async function runBatchProxyTest() {
   batchTesting.value = true
   batchTestData.value = null
   try {
-    batchTestData.value = await api.batchTestProxy(ids)
+    const res = await api.batchTestProxy(ids)
+    if (isUnmounted) return
+    batchTestData.value = res
   } catch (e: any) {
+    if (isUnmounted) return
     showBatchTest.value = false
-    toast(e.message || '批量代理测速失败', 'error')
+    toast(e?.message || '批量代理测速失败', 'error')
   } finally {
-    batchTesting.value = false
+    if (!isUnmounted) batchTesting.value = false
   }
 }
 
@@ -820,6 +847,7 @@ async function runBatchRefreshGroups() {
   batchRefreshingGroups.value = true
   try {
     const res = await api.batchRefreshGroups(ids)
+    if (isUnmounted) return
     const okList = res.results.filter((r) => r.ok)
     const failCount = res.results.length - okList.length
     const totalGroups = okList.reduce((acc, r) => acc + (r.count || 0), 0)
@@ -830,9 +858,9 @@ async function runBatchRefreshGroups() {
       failCount > 0 && okList.length === 0 ? 'error' : 'success',
     )
   } catch (e: any) {
-    toast(e.message || '批量刷新群组缓存失败', 'error')
+    if (!isUnmounted) toast(e?.message || '批量刷新群组缓存失败', 'error')
   } finally {
-    batchRefreshingGroups.value = false
+    if (!isUnmounted) batchRefreshingGroups.value = false
   }
 }
 
@@ -862,25 +890,32 @@ async function startBatchMuteArchive() {
   const ids = Array.from(selectedIds.value)
   if (ids.length === 0) return toast('请先勾选账号', 'error')
   const exclusionsCount = store.settings?.archive_exclusions?.length ?? 0
-  const ok = await askConfirm({
-    title: `批量静音归档 ${ids.length} 个账号`,
-    message: `将按全局不归档白名单（当前 ${exclusionsCount} 条）并发为所选 ${ids.length} 个账号自动静音并归档其余群组与频道对话，支持随时停止与断点续跑。确认启动？`,
-    confirmText: `确认启动 (${ids.length}号)`,
-  })
-  if (!ok) return
   startingBatchMute.value = true
   try {
+    const ok = await askConfirm({
+      title: `批量静音归档 ${ids.length} 个账号`,
+      message: `将按全局不归档白名单（当前 ${exclusionsCount} 条）并发为所选 ${ids.length} 个账号自动静音并归档其余群组与频道对话，支持随时停止与断点续跑。确认启动？`,
+      confirmText: `确认启动 (${ids.length}号)`,
+    })
+    if (!ok || isUnmounted || deletingAccounts.value) return
+    const aliveIds = new Set(store.accounts.map((a) => a.id))
+    const liveIds = ids.filter((id) => aliveIds.has(id))
+    if (liveIds.length === 0) {
+      toast('所选账号均已被移除，批量静音归档已取消', 'info')
+      return
+    }
     const conc = Math.max(1, Math.min(3, Number(checkConcurrency.value) || 2))
     const task = await api.startBatchMuteArchive({
-      account_ids: ids,
+      account_ids: liveIds,
       concurrency: conc,
     })
-    toast(`已启动批量静音归档任务（${ids.length} 号 · 并发 ${conc}）`, 'success')
+    if (isUnmounted) return
+    toast(`已启动批量静音归档任务（${liveIds.length} 号 · 并发 ${conc}）`, 'success')
     store.detailTaskId = task.id
   } catch (e: any) {
-    toast(e.message || '启动批量静音归档失败', 'error')
+    if (!isUnmounted) toast(e?.message || '启动批量静音归档失败', 'error')
   } finally {
-    startingBatchMute.value = false
+    if (!isUnmounted) startingBatchMute.value = false
   }
 }
 
@@ -891,12 +926,13 @@ async function startLoginCheck() {
   startingCheck.value = true
   try {
     const task = await api.checkLogin(ids, undefined, checkConcurrency.value)
+    if (isUnmounted) return
     toast(`已启动登录检测（${ids.length} 个账号 · 并发 ${checkConcurrency.value}）`, 'success')
     store.detailTaskId = task.id
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '启动登录检测失败', 'error')
   } finally {
-    startingCheck.value = false
+    if (!isUnmounted) startingCheck.value = false
   }
 }
 
@@ -911,14 +947,21 @@ async function startRestrictionCheck() {
       message: `将使用已选的 ${ids.length} 个账号（并发 ${checkConcurrency.value} 号），分别向官方 @SpamBot 发送 /start 并解析回复原文。\n\n不会联系任何陌生人，也不会自动提交申诉。`,
       confirmText: '开始检测',
     })
-    if (!ok || deletingAccounts.value) return
-    const task = await api.checkRestrictions(ids, undefined, checkConcurrency.value)
-    toast(`已启动双向检测（${ids.length} 个账号 · 并发 ${checkConcurrency.value}）`, 'success')
+    if (!ok || isUnmounted || deletingAccounts.value) return
+    const aliveIds = new Set(store.accounts.map((a) => a.id))
+    const liveIds = ids.filter((id) => aliveIds.has(id))
+    if (liveIds.length === 0) {
+      toast('所选账号均已被移除，双向检测已取消', 'info')
+      return
+    }
+    const task = await api.checkRestrictions(liveIds, undefined, checkConcurrency.value)
+    if (isUnmounted) return
+    toast(`已启动双向检测（${liveIds.length} 个账号 · 并发 ${checkConcurrency.value}）`, 'success')
     store.detailTaskId = task.id
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '启动双向检测失败', 'error')
   } finally {
-    startingCheck.value = false
+    if (!isUnmounted) startingCheck.value = false
   }
 }
 
@@ -939,7 +982,7 @@ async function cleanupInvalidZombies() {
       confirmText: '确认清理失效号',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     // 确认后仅删除仍处于「登录失效」且属于原确认快照的账号，避免误删确认期间已恢复的账号
     const ids = invalidZombieAccounts.value
       .filter((a) => snapshotIds.has(a.id))
@@ -948,14 +991,26 @@ async function cleanupInvalidZombies() {
       return toast('确认期间原失效账号已变更，本次未执行删除', 'info')
     }
     const res = await api.deleteAccounts(ids, true)
+    if (isUnmounted) return
     const next = new Set(selectedIds.value)
     for (const id of ids) next.delete(id)
     selectedIds.value = next
-    toast(`已清理 ${res.deleted} 个登录失效僵尸号`, 'success')
+    const notes: string[] = []
+    const presetCnt = (res.updated_presets || 0) + (res.deleted_presets || 0)
+    if (presetCnt > 0) notes.push(`清理 ${presetCnt} 个群发预设`)
+    if ((res.cleaned_relay_presets || 0) > 0) notes.push(`精简 ${res.cleaned_relay_presets} 条搬运预设`)
+    if ((res.paused_schedules || 0) > 0) notes.push(`自动暂停 ${res.paused_schedules} 条无目标计划`)
+    else if ((res.updated_schedules || 0) > 0) notes.push(`更新 ${res.updated_schedules} 条计划`)
+    toast(
+      `已清理 ${res.deleted} 个登录失效僵尸号${notes.length > 0 ? `（${notes.join('，')}）` : ''}`,
+      'success',
+    )
+    if (presetCnt > 0) void refreshPresets()
+    if ((res.updated_schedules || 0) > 0) void refreshSchedules()
   } catch (e: any) {
-    toast(e.message || '清理失效号失败', 'error')
+    if (!isUnmounted) toast(e?.message || '清理失效号失败', 'error')
   } finally {
-    deletingAccounts.value = false
+    if (!isUnmounted) deletingAccounts.value = false
   }
 }
 
@@ -971,16 +1026,28 @@ async function removeSelected() {
       confirmText: '确认移除',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     const res = await api.deleteAccounts(ids, true)
+    if (isUnmounted) return
     const next = new Set(selectedIds.value)
     for (const id of ids) next.delete(id)
     selectedIds.value = next
-    toast(`已移除 ${res.deleted} 个账号`, 'success')
+    const notes: string[] = []
+    const presetCnt = (res.updated_presets || 0) + (res.deleted_presets || 0)
+    if (presetCnt > 0) notes.push(`清理 ${presetCnt} 个群发预设`)
+    if ((res.cleaned_relay_presets || 0) > 0) notes.push(`精简 ${res.cleaned_relay_presets} 条搬运预设`)
+    if ((res.paused_schedules || 0) > 0) notes.push(`自动暂停 ${res.paused_schedules} 条无目标计划`)
+    else if ((res.updated_schedules || 0) > 0) notes.push(`更新 ${res.updated_schedules} 条计划`)
+    toast(
+      `已移除 ${res.deleted} 个账号${notes.length > 0 ? `（${notes.join('，')}）` : ''}`,
+      'success',
+    )
+    if (presetCnt > 0) void refreshPresets()
+    if ((res.updated_schedules || 0) > 0) void refreshSchedules()
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '移除账号失败', 'error')
   } finally {
-    deletingAccounts.value = false
+    if (!isUnmounted) deletingAccounts.value = false
   }
 }
 
@@ -999,12 +1066,13 @@ async function saveRemark() {
   savingRemark.value = true
   try {
     await api.updateRemark(reqAccId, remarkDraft.value)
+    if (isUnmounted) return
     toast('备注已更新', 'success')
     if (remarkAccount.value?.id === reqAccId) {
       remarkAccount.value = null
     }
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '更新备注失败', 'error')
   } finally {
     savingRemark.value = false
   }
@@ -1065,18 +1133,18 @@ async function testAccountConn() {
       username: checked.payload.username,
       password: checked.payload.password,
     })
-    if (reqSeq !== connTestSeq || connAccount.value?.id !== reqAccId) return
+    if (isUnmounted || reqSeq !== connTestSeq || connAccount.value?.id !== reqAccId) return
     connTestResult.value = res
   } catch (e: any) {
-    if (reqSeq !== connTestSeq || connAccount.value?.id !== reqAccId) return
+    if (isUnmounted || reqSeq !== connTestSeq || connAccount.value?.id !== reqAccId) return
     connTestResult.value = {
       ok: false,
       latency_ms: 0,
       target: 'Telegram DC2',
-      message: e.message || '测速失败',
+      message: e?.message || '测速失败',
     }
   } finally {
-    if (reqSeq === connTestSeq) {
+    if (!isUnmounted && reqSeq === connTestSeq) {
       connTesting.value = false
     }
   }
@@ -1090,12 +1158,13 @@ async function saveConnection() {
   savingConn.value = true
   try {
     await api.updateConnection(reqAccId, checked.payload)
+    if (isUnmounted) return
     toast('账号连接方式已保存', 'success')
     if (connAccount.value?.id === reqAccId) {
       connAccount.value = null
     }
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '保存账号连接方式失败', 'error')
   } finally {
     savingConn.value = false
   }
@@ -1476,7 +1545,7 @@ function openJoinedGroups(a: AccountRecord) {
       >
         <ShieldAlert class="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
         <span class="font-medium">
-          {{ crowdedProxies.length > 0 ? '同代理 IP 过密告警（≥5 号共用易连坐）：' : '当前代理出口筛选：' }}
+          {{ crowdedProxies.length > 0 ? '同代理 IP 过密告警（≥4 活跃号共用易连坐）：' : '当前代理出口筛选：' }}
         </span>
         <button
           v-for="[ep, cnt] in crowdedProxies.slice(0, 5)"
@@ -1743,7 +1812,7 @@ function openJoinedGroups(a: AccountRecord) {
                       {{ a.restriction_status }}
                     </button>
                     <div
-                      v-if="a.restriction_status === '双向受限' && a.restriction_until"
+                      v-if="isAccountTempRestricted(a.restriction_status) && a.restriction_until"
                       class="mt-1 tabular-nums text-[11px] text-amber-700 dark:text-amber-300"
                       title="预计自动解除时间（到期后后台将自动复检）"
                     >
@@ -1763,9 +1832,9 @@ function openJoinedGroups(a: AccountRecord) {
                       <span class="truncate">{{ connectionLabel(a.connection) }}</span>
                     </button>
                     <span
-                      v-if="proxyEndpointKey(a) && (proxyDensityMap.get(proxyEndpointKey(a)) || 0) >= 4"
+                      v-if="!isAccountUnavailable(a.status) && proxyEndpointKey(a) && (proxyDensityMap.get(proxyEndpointKey(a)) || 0) >= 4"
                       class="badge badge-amber tabular-nums"
-                      :title="`共有 ${proxyDensityMap.get(proxyEndpointKey(a))} 个账号绑定此代理节点`"
+                      :title="`共有 ${proxyDensityMap.get(proxyEndpointKey(a))} 个活跃账号绑定此代理节点`"
                     >
                       ×{{ proxyDensityMap.get(proxyEndpointKey(a)) }}
                     </span>
@@ -2071,10 +2140,10 @@ function openJoinedGroups(a: AccountRecord) {
               <input v-model.number="connDraft.port" type="number" min="1" max="65535" :disabled="connTesting || savingConn" class="input tabular-nums" placeholder="端口" />
             </div>
             <input v-model="connDraft.addr" maxlength="255" :disabled="connTesting || savingConn" class="input mono" placeholder="代理 IP 或域名，如 127.0.0.1" />
-            <div class="grid grid-cols-2 gap-2.5">
-              <input v-model="connDraft.username" :maxlength="connDraft.proxy_type === 'socks5' ? 255 : 512" :disabled="connTesting || savingConn" class="input" placeholder="用户名（可选）" />
-              <input v-model="connDraft.password" type="password" :maxlength="connDraft.proxy_type === 'socks5' ? 255 : 512" :disabled="connTesting || savingConn" class="input" :placeholder="connDraft.password_required ? '已保存密码（留空保持不变）' : '密码（可选）'" />
-            </div>
+            <form class="grid grid-cols-2 gap-2.5" @submit.prevent>
+              <input v-model="connDraft.username" autocomplete="off" :maxlength="connDraft.proxy_type === 'socks5' ? 255 : 512" :disabled="connTesting || savingConn" class="input" placeholder="用户名（可选）" />
+              <input v-model="connDraft.password" type="password" autocomplete="new-password" :maxlength="connDraft.proxy_type === 'socks5' ? 255 : 512" :disabled="connTesting || savingConn" class="input" :placeholder="connDraft.password_required ? '已保存密码（留空保持不变）' : '密码（可选）'" />
+            </form>
           </template>
           <div
             v-if="connTestResult"

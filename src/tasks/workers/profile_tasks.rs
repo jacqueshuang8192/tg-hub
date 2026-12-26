@@ -42,6 +42,74 @@ fn pick_pool_item<'a>(pool: &'a [String], idx: usize, randomize: bool) -> Option
     Some(pool[pos].as_str())
 }
 
+/// 清洗并按 Telegram UTF-16 硬上限裁剪渲染后的单账号资料字段（`first_name`/`last_name` <= 64 UTF-16 单元且去除控制符，`about` <= 140 UTF-16 单元以兼容大会员与 Emoji 代理对）。
+fn clean_profile_single_line(raw: &str, max_utf16_units: usize) -> String {
+    let single_line: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    crate::telegram::parser::truncate_telegram_text(single_line.trim(), max_utf16_units)
+        .into_owned()
+}
+
+/// 为单个账号构建个性化资料修改计划（支持多池分配、Spintax 渲染、`姓名 | 姓氏` 拆分及 UTF-16 字段安全限长）。
+pub(crate) fn build_per_account_profile_plan(
+    base_plan: &crate::models::ProfilePlan,
+    name_pool: &[String],
+    about_pool: &[String],
+    idx: usize,
+) -> crate::models::ProfilePlan {
+    let mut per_plan = base_plan.clone();
+    if let Some(chosen) = pick_pool_item(name_pool, idx, base_plan.randomize_order) {
+        let rendered = render_spintax(chosen);
+        if let Some((f, l)) = rendered.split_once('|') {
+            let fn_clean = clean_profile_single_line(f, 64);
+            if !fn_clean.is_empty() {
+                per_plan.first_name = Some(fn_clean);
+                per_plan.last_name = clean_profile_single_line(l, 64);
+            } else {
+                per_plan.first_name = None;
+            }
+        } else {
+            let fn_clean = clean_profile_single_line(&rendered, 64);
+            if !fn_clean.is_empty() {
+                per_plan.first_name = Some(fn_clean);
+                per_plan.last_name = clean_profile_single_line(&render_spintax(&base_plan.last_name), 64);
+            } else {
+                per_plan.first_name = None;
+            }
+        }
+    } else if let Some(ref f) = base_plan.first_name {
+        let fn_clean = clean_profile_single_line(&render_spintax(f), 64);
+        if !fn_clean.is_empty() {
+            per_plan.first_name = Some(fn_clean);
+            per_plan.last_name = clean_profile_single_line(&render_spintax(&base_plan.last_name), 64);
+        } else {
+            per_plan.first_name = None;
+        }
+    }
+
+    if let Some(chosen) = pick_pool_item(about_pool, idx, base_plan.randomize_order) {
+        let rendered_clean: String = render_spintax(chosen)
+            .chars()
+            .filter(|c| !c.is_control() || *c == '\n')
+            .collect();
+        let ab = crate::telegram::parser::truncate_telegram_text(rendered_clean.trim(), 140)
+            .into_owned();
+        per_plan.about = Some(ab);
+    } else if let Some(ref ab) = base_plan.about {
+        let rendered_clean: String = render_spintax(ab)
+            .chars()
+            .filter(|c| !c.is_control() || *c == '\n')
+            .collect();
+        let cleaned = crate::telegram::parser::truncate_telegram_text(rendered_clean.trim(), 140)
+            .into_owned();
+        per_plan.about = Some(cleaned);
+    }
+
+    per_plan
+}
+
 /// 执行批量资料修改任务：支持姓名/简介/头像多池随机分配、Spintax 渲染与用户名更新。
 pub(crate) async fn run_profile_edit(
     mgr: &TaskManager,
@@ -202,7 +270,8 @@ pub(crate) async fn run_profile_edit(
             continue;
         }
         let Some(acc) = acc_map.get(aid).cloned() else {
-            mgr.record_item(&task.id, &key, idx as i64, aid, "资料修改", "失败", "账号已移除");
+            seq_counter += 1;
+            mgr.record_item(&task.id, &key, seq_counter, aid, "资料修改", "失败", "账号已移除");
             mgr.recount_task_from_items(task);
             task.summary = format!("已处理 {} / {} 个账号", task.processed, task.total);
             mgr.save_task_snapshot(task);
@@ -212,36 +281,8 @@ pub(crate) async fn run_profile_edit(
         let phone = acc.phone.clone();
         let mut field_notes = Vec::new();
 
-        // Build per-account customized plan (supporting pool distribution + Spintax)
-        let mut per_plan = cfg.plan.clone();
-        if let Some(chosen) = pick_pool_item(&name_pool, idx, cfg.plan.randomize_order) {
-            let rendered = render_spintax(chosen);
-            if let Some((f, l)) = rendered.split_once('|') {
-                let fn_clean = f.trim();
-                if !fn_clean.is_empty() {
-                    per_plan.first_name = Some(fn_clean.to_string());
-                    per_plan.last_name = l.trim().to_string();
-                }
-            } else {
-                let fn_clean = rendered.trim();
-                if !fn_clean.is_empty() {
-                    per_plan.first_name = Some(fn_clean.to_string());
-                    per_plan.last_name = cfg.plan.last_name.clone();
-                }
-            }
-        } else if let Some(ref f) = cfg.plan.first_name {
-            let fn_clean = render_spintax(f);
-            if !fn_clean.trim().is_empty() {
-                per_plan.first_name = Some(fn_clean);
-                per_plan.last_name = render_spintax(&cfg.plan.last_name);
-            }
-        }
-
-        if let Some(chosen) = pick_pool_item(&about_pool, idx, cfg.plan.randomize_order) {
-            per_plan.about = Some(render_spintax(chosen));
-        } else if let Some(ref ab) = cfg.plan.about {
-            per_plan.about = Some(render_spintax(ab));
-        }
+        // Build per-account customized plan (supporting pool distribution + Spintax + length guard)
+        let per_plan = build_per_account_profile_plan(&cfg.plan, &name_pool, &about_pool, idx);
 
         let avatar_slice: Option<&[u8]> = if avatar_jpegs.is_empty() {
             None
@@ -278,16 +319,18 @@ pub(crate) async fn run_profile_edit(
         .await;
 
         if let Some(u) = updated {
-            // 回写前重新拉取最新账号记录；若期间账号已被删除则绝不复活写回
-            if let Ok(Some(mut fresh)) = mgr.storage.get_account(&acc.id) {
-                fresh.name = u.name;
-                fresh.username = u.username;
-                fresh.about = u.about;
-                if !matches!(fresh.status.as_str(), "登录失效" | "疑似冻结") {
-                    fresh.status = u.status;
-                }
-                fresh.updated_at = now_str();
-                let _ = mgr.storage.upsert_account(&fresh);
+            // 定向原子更新资料列：绝不复活已删账号、不覆盖并发修改的标签/备注/代理，且不将已触发的登录失效/疑似冻结回刷为可用
+            let now = now_str();
+            if let Ok(Some(fresh)) = mgr.storage.update_account_profile_fields(
+                &acc.id,
+                Some(&u.name),
+                Some(&u.username),
+                None,
+                Some(u.about.as_deref()),
+                Some(&u.status),
+                true,
+                &now,
+            ) {
                 mgr.emit_account(&fresh);
             }
         }
@@ -303,10 +346,11 @@ pub(crate) async fn run_profile_edit(
         } else {
             field_notes.join("，")
         };
+        seq_counter += 1;
         mgr.record_item(
             &task.id,
             &key,
-            idx as i64,
+            seq_counter,
             &label,
             "资料汇总",
             summary_state,

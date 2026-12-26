@@ -48,7 +48,7 @@ pub(crate) fn enforce_scoped_import_tags(
     Ok(raw_tags)
 }
 
-/// 清洗并保序去重导入时附带的初始账号标签（最多 10 个，单个最长 24 字符）。
+/// 清洗并保序去重导入时附带的初始账号标签（最多 10 个，单个最长 24 字符，自动剥离控制字符）。
 pub(crate) fn sanitize_import_tags(raw: &[String]) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -58,8 +58,11 @@ pub(crate) fn sanitize_import_tags(raw: &[String]) -> Vec<String> {
             .trim_start_matches('#')
             .trim()
             .chars()
+            .filter(|c| !c.is_control())
             .take(24)
-            .collect();
+            .collect::<String>()
+            .trim()
+            .to_string();
         let norm = clean.to_ascii_lowercase();
         if !clean.is_empty() && seen.insert(norm) {
             out.push(clean);
@@ -71,22 +74,40 @@ pub(crate) fn sanitize_import_tags(raw: &[String]) -> Vec<String> {
     out
 }
 
-/// 解析 multipart 中的 `tags` 字段（兼容 JSON 字符串数组或逗号/空格/换行分隔）。
-fn parse_import_tags_field(raw: &str) -> Vec<String> {
+/// 解析 multipart 中的 `tags` 字段（兼容 JSON 字符串数组或逗号/空格/换行分隔），拒绝仅含空白/`#`/控制字符的非空输入。
+fn parse_import_tags_field(raw: &str) -> AppResult<Vec<String>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     if trimmed.starts_with('[') {
         if let Ok(arr) = serde_json::from_str::<Vec<String>>(trimmed) {
-            return sanitize_import_tags(&arr);
+            if arr.len() > 100 {
+                return Err(AppError::bad_request("导入初始标签单次最多提交 100 项"));
+            }
+            let cleaned = sanitize_import_tags(&arr);
+            if !arr.is_empty() && cleaned.is_empty() {
+                return Err(AppError::bad_request(
+                    "导入初始标签格式无效（请勿仅包含空白、控制字符或 # 符号）",
+                ));
+            }
+            return Ok(cleaned);
         }
     }
     let parts: Vec<String> = trimmed
         .split(|c: char| matches!(c, ',' | '，' | '\n' | '\r' | ';'))
         .map(String::from)
         .collect();
-    sanitize_import_tags(&parts)
+    if parts.len() > 100 {
+        return Err(AppError::bad_request("导入初始标签单次最多提交 100 项"));
+    }
+    let cleaned = sanitize_import_tags(&parts);
+    if cleaned.is_empty() {
+        return Err(AppError::bad_request(
+            "导入初始标签格式无效（请勿仅包含空白、控制字符或 # 符号）",
+        ));
+    }
+    Ok(cleaned)
 }
 
 /// 将导入协议号的主干名规范化为安全文件名片段（仅保留 `[A-Za-z0-9_+-]` 并限制最长 64 字符，防止超长文件名触发 `ENAMETOOLONG`）。
@@ -124,6 +145,40 @@ pub struct ImportSummary {
 /// Multipart 批量导入 `.session` + `.json` 文件对或 `.zip`（含 `tdata`）压缩包。
 ///
 /// 先在异步任务中读取上传流，随后将 ZIP 解压、Telethon/tdata 解析与磁盘落盘全部卸载至 `spawn_blocking` 线程池，并记录 RBAC 审计日志。
+/// 进程内敏感字符串包装器：在作用域结束、错误提前返回或 panic 退栈时自动使用 `write_volatile` 清零底层字节，
+/// 防止 `tdata` 解密密码、StringSession auth_key 等高敏凭据长期残留在堆内存中。
+struct ZeroizingString(String);
+
+impl ZeroizingString {
+    fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl Drop for ZeroizingString {
+    fn drop(&mut self) {
+        // SAFETY: 清零为全 0x00（合法 UTF-8），且对象即将销毁不再被读取
+        unsafe {
+            crate::telegram::account_ops::zeroize_slice(self.0.as_bytes_mut());
+        }
+    }
+}
+
+struct ZeroizingLines(Vec<String>);
+
+impl Drop for ZeroizingLines {
+    fn drop(&mut self) {
+        for s in &mut self.0 {
+            unsafe {
+                crate::telegram::account_ops::zeroize_slice(s.as_bytes_mut());
+            }
+        }
+    }
+}
+
 pub async fn import_accounts(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
@@ -131,7 +186,7 @@ pub async fn import_accounts(
 ) -> AppResult<Json<ImportSummary>> {
     let mut remark = String::new();
     let mut import_tags: Vec<String> = Vec::new();
-    let mut tdata_passcode = String::new();
+    let mut tdata_passcode = ZeroizingString(String::new());
     let mut connection = AccountConnection::default();
     let mut auto_assign_proxy = false;
     let mut raw_uploads: Vec<(String, Vec<u8>)> = Vec::new();
@@ -143,24 +198,41 @@ pub async fn import_accounts(
     {
         let name = field.name().unwrap_or("").to_string();
         if name == "remark" {
-            if let Ok(txt) = field.text().await {
-                remark = txt.trim().chars().take(100).collect();
-            }
+            let txt = field
+                .text()
+                .await
+                .map_err(|e| AppError::bad_request(format!("读取账号备注字段失败: {e}")))?;
+            remark = txt
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(100)
+                .collect::<String>()
+                .trim()
+                .to_string();
             continue;
         }
         if name == "tags" {
-            if let Ok(txt) = field.text().await {
-                import_tags = parse_import_tags_field(&txt);
-            }
+            let txt = field
+                .text()
+                .await
+                .map_err(|e| AppError::bad_request(format!("读取初始标签字段失败: {e}")))?;
+            import_tags = parse_import_tags_field(&txt)?;
             continue;
         }
         if name == "passcode" {
-            if let Ok(txt) = field.text().await {
-                if txt.len() > 256 {
-                    return Err(AppError::bad_request("tdata 解密密码长度不能超过 256 字节"));
+            let txt = field
+                .text()
+                .await
+                .map_err(|e| AppError::bad_request(format!("读取 tdata 解密密码字段失败: {e}")))?;
+            if txt.len() > 256 {
+                let mut oversz = txt;
+                unsafe {
+                    crate::telegram::account_ops::zeroize_slice(oversz.as_bytes_mut());
                 }
-                tdata_passcode = txt;
+                return Err(AppError::bad_request("tdata 解密密码长度不能超过 256 字节"));
             }
+            tdata_passcode = ZeroizingString(txt);
             continue;
         }
         if name == "connection" {
@@ -175,10 +247,12 @@ pub async fn import_accounts(
             continue;
         }
         if name == "auto_assign_proxy" {
-            if let Ok(txt) = field.text().await {
-                let low = txt.trim().to_ascii_lowercase();
-                auto_assign_proxy = matches!(low.as_str(), "1" | "true" | "yes" | "on");
-            }
+            let txt = field
+                .text()
+                .await
+                .map_err(|e| AppError::bad_request(format!("读取自动分配代理开关失败: {e}")))?;
+            let low = txt.trim().to_ascii_lowercase();
+            auto_assign_proxy = matches!(low.as_str(), "1" | "true" | "yes" | "on");
             continue;
         }
         let filename = field
@@ -193,15 +267,15 @@ pub async fn import_accounts(
             .and_then(|s| s.to_str())
             .unwrap_or(&filename)
             .to_string();
-        let data = field
-            .bytes()
-            .await
-            .map_err(|e| AppError::bad_request(format!("读取上传文件失败 ({base_name}): {e}")))?;
         if raw_uploads.len() >= 2_000 {
             return Err(AppError::bad_request(
                 "单次最多上传 2000 个协议号文件，请分批导入或打包为 ZIP",
             ));
         }
+        let data = field
+            .bytes()
+            .await
+            .map_err(|e| AppError::bad_request(format!("读取上传文件失败 ({base_name}): {e}")))?;
         raw_uploads.push((base_name, data.to_vec()));
     }
 
@@ -501,14 +575,22 @@ pub async fn import_accounts(
                 continue;
             }
 
-            let phone = if !meta.phone.is_empty() {
-                if meta.phone.starts_with('+') {
-                    meta.phone
+            let clean_meta_phone: String = meta
+                .phone
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .trim()
+                .to_string();
+            let phone = if !clean_meta_phone.is_empty() {
+                if clean_meta_phone.starts_with('+') {
+                    clean_meta_phone
                 } else {
-                    format!("+{}", meta.phone)
+                    format!("+{clean_meta_phone}")
                 }
             } else {
-                stem.clone()
+                safe_stem.clone()
             };
 
             let now = now_str();
@@ -549,7 +631,7 @@ pub async fn import_accounts(
 
         // 解析上传的 Telegram Desktop `tdata` ZIP 压缩包
         for (zip_name, zip_bytes) in tdata_zips {
-            match parse_tdata_zip(&zip_bytes, &tdata_passcode) {
+            match parse_tdata_zip(&zip_bytes, tdata_passcode.as_str()) {
                 Ok(sessions) => {
                     for (i, telethon) in sessions.iter().enumerate() {
                         let fp = session_fingerprint(&telethon.auth_key);
@@ -682,6 +764,14 @@ pub struct ImportStringSessionReq {
     pub auto_assign_proxy: bool,
 }
 
+impl Drop for ImportStringSessionReq {
+    fn drop(&mut self) {
+        unsafe {
+            crate::telegram::account_ops::zeroize_slice(self.sessions_text.as_bytes_mut());
+        }
+    }
+}
+
 /// 按行提取粘贴的 Telethon / Pyrogram StringSession 列表（自动剔除 BOM/零宽字符、空白行与 `#`/`//` 注释行）。
 pub(crate) fn parse_string_session_lines(raw: &str) -> Vec<String> {
     raw.lines()
@@ -699,28 +789,57 @@ pub(crate) fn parse_string_session_lines(raw: &str) -> Vec<String> {
         .collect()
 }
 
+/// 校验 StringSession 导入时可选提交的自定义 `api_id` / `api_hash`：
+/// - 两者同时留空或传 0 表示自动继承已有账号凭据或官方桌面端默认值；
+/// - 若显式传入非法负数 `api_id`、非 32 位十六进制 `api_hash` 或仅填写其中一项（半截凭据），立即返回 HTTP 400 提示纠错而非静默丢弃。
+pub(crate) fn validate_optional_import_api_creds(
+    api_id: Option<i32>,
+    api_hash: Option<&str>,
+) -> AppResult<(i32, String)> {
+    if let Some(id) = api_id {
+        if id < 0 {
+            return Err(AppError::bad_request("自定义 api_id 必须为正整数"));
+        }
+    }
+    let clean_id = api_id.unwrap_or(0);
+    let clean_hash = api_hash.unwrap_or("").trim().to_string();
+    if !clean_hash.is_empty()
+        && (clean_hash.len() != 32 || !clean_hash.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(AppError::bad_request(
+            "自定义 api_hash 格式无效（需为 32 位十六进制字符串，或留空使用默认凭据）",
+        ));
+    }
+    if (clean_id > 0) != !clean_hash.is_empty() {
+        return Err(AppError::bad_request(
+            "自定义 api_id 与 api_hash 必须同时填写，或同时留空使用默认凭据",
+        ));
+    }
+    Ok((clean_id, clean_hash))
+}
+
 /// 批量导入 Telethon v1 / Pyrogram v1·v2 StringSession（所有 SQLite 会话落盘卸载至阻塞线程池并记录审计日志）。
 pub async fn import_string_sessions(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
-    Json(req): Json<ImportStringSessionReq>,
+    Json(mut req): Json<ImportStringSessionReq>,
 ) -> AppResult<Json<ImportSummary>> {
     if req.sessions_text.len() > 2 * 1024 * 1024 {
         return Err(AppError::bad_request(
             "单次粘贴的 StringSession 文本不能超过 2 MB",
         ));
     }
-    let lines = parse_string_session_lines(&req.sessions_text);
-    if lines.is_empty() {
+    let lines = ZeroizingLines(parse_string_session_lines(&req.sessions_text));
+    if lines.0.is_empty() {
         return Err(AppError::bad_request(
             "请粘贴至少一条 Telethon 或 Pyrogram StringSession",
         ));
     }
-    if lines.len() > 2000 {
+    if lines.0.len() > 2000 {
         return Err(AppError::bad_request("单次最多批量导入 2000 条 StringSession"));
     }
 
-    let mut conn = req.connection.unwrap_or_default();
+    let mut conn = req.connection.take().unwrap_or_default();
     if conn.mode == ConnectionMode::Proxy {
         conn.addr = conn.addr.trim().to_string();
         conn.username = conn.username.trim().to_string();
@@ -734,10 +853,27 @@ pub async fn import_string_sessions(
         })?;
     }
 
-    let req_api_id = req.api_id.unwrap_or(0);
-    let req_api_hash = req.api_hash.unwrap_or_default().trim().to_string();
-    let remark_clean: String = req.remark.trim().chars().take(100).collect();
-    let import_tags = enforce_scoped_import_tags(&principal, sanitize_import_tags(&req.tags))?;
+    let (req_api_id, req_api_hash) =
+        validate_optional_import_api_creds(req.api_id, req.api_hash.as_deref())?;
+    let remark_clean: String = req
+        .remark
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(100)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if req.tags.len() > 100 {
+        return Err(AppError::bad_request("单次导入初始标签不能超过 100 项"));
+    }
+    let clean_req_tags = sanitize_import_tags(&req.tags);
+    if !req.tags.is_empty() && clean_req_tags.is_empty() {
+        return Err(AppError::bad_request(
+            "导入初始标签格式无效（请勿仅包含空白、控制字符或 # 符号；不打标签请传空数组 []）",
+        ));
+    }
+    let import_tags = enforce_scoped_import_tags(&principal, clean_req_tags)?;
     super::ensure_no_cross_tenant_tag_tampering(&state.storage, &principal, &[], &import_tags)?;
     let auto_assign_proxy = req.auto_assign_proxy;
     let sessions_dir = state.config.sessions_dir();
@@ -777,7 +913,7 @@ pub async fn import_string_sessions(
         let mut errors = Vec::new();
         let mut new_accounts = Vec::new();
 
-        for (idx, line) in lines.iter().enumerate() {
+        for (idx, line) in lines.0.iter().enumerate() {
             match parse_telethon_string_session(line) {
                 Ok(telethon) => {
                     let fp = session_fingerprint(&telethon.auth_key);
@@ -914,15 +1050,24 @@ fn normalize_export_account_ids(raw: &[String]) -> Vec<String> {
     out
 }
 
-/// 当本地 `.json` 元数据文件缺失时，按账号记录合成兼容 Telethon 的兜底 `.json`，避免打包备份静默丢弃仍具效力的 `.session` 密钥。
+/// 当本地 `.json` 元数据文件缺失时，按账号记录合成兼容 Telethon 且含确定性桌面端设备指纹的兜底 `.json`，
+/// 避免打包备份静默丢弃仍具效力的 `.session` 密钥或丢失设备指纹字段。
 fn synthesize_fallback_account_json(acc: &AccountRecord) -> Vec<u8> {
-    let body = serde_json::json!({
-        "phone": acc.phone,
-        "app_id": TDESKTOP_FALLBACK_API_ID,
-        "app_hash": TDESKTOP_FALLBACK_API_HASH,
-        "first_name": acc.name,
-        "username": acc.username,
-    });
+    let seed = if acc.fingerprint.is_empty() {
+        acc.id.as_bytes()
+    } else {
+        acc.fingerprint.as_bytes()
+    };
+    let profile = pick_deterministic_device_profile(seed);
+    let body = build_account_metadata_json(
+        TDESKTOP_FALLBACK_API_ID,
+        TDESKTOP_FALLBACK_API_HASH,
+        &acc.phone,
+        &acc.name,
+        "",
+        &acc.username,
+        &profile,
+    );
     serde_json::to_vec_pretty(&body).unwrap_or_else(|_| b"{}".to_vec())
 }
 
@@ -1048,6 +1193,7 @@ pub async fn export_accounts(
                 header::CONTENT_DISPOSITION,
                 format!("attachment; filename=\"{filename}\""),
             ),
+            (header::CACHE_CONTROL, "no-store".to_string()),
         ],
         bytes,
     ))

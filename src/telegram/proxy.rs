@@ -348,8 +348,10 @@ async fn handle_local_socks5_bridge(
         client.read_exact(&mut plen).await?;
         let mut pbuf = vec![0u8; plen[0] as usize];
         client.read_exact(&mut pbuf).await?;
-        let user_ok = ubuf.as_slice() == expected_user.as_bytes();
-        let pass_ok = pbuf.as_slice() == expected_pass.as_bytes();
+        let user_ok = constant_time_bytes_eq(ubuf.as_slice(), expected_user.as_bytes());
+        let pass_ok = constant_time_bytes_eq(pbuf.as_slice(), expected_pass.as_bytes());
+        crate::telegram::account_ops::zeroize_slice(&mut ubuf);
+        crate::telegram::account_ops::zeroize_slice(&mut pbuf);
         if !(user_ok && pass_ok) {
             let _ = client.write_all(&[0x01, 0x01]).await;
             return Err(std::io::Error::new(
@@ -460,14 +462,25 @@ async fn handle_local_socks5_bridge(
                 "CONNECT {target_authority} HTTP/1.1\r\nHost: {target_authority}\r\nProxy-Connection: Keep-Alive\r\n"
             );
             if !cfg.username.is_empty() || !cfg.password.is_empty() {
-                let cred = format!("{}:{}", cfg.username, cfg.password);
-                let b64 = base64::engine::general_purpose::STANDARD.encode(cred.as_bytes());
+                let mut cred = format!("{}:{}", cfg.username, cfg.password);
+                let mut b64 = base64::engine::general_purpose::STANDARD.encode(cred.as_bytes());
+                // SAFETY: 清零栈/堆缓冲后立刻释放，不再作为 UTF-8 读取
+                unsafe {
+                    crate::telegram::account_ops::zeroize_slice(cred.as_bytes_mut());
+                }
                 connect_req.push_str(&format!("Proxy-Authorization: Basic {b64}\r\n"));
+                unsafe {
+                    crate::telegram::account_ops::zeroize_slice(b64.as_bytes_mut());
+                }
             }
             connect_req.push_str("\r\n");
 
             let header_str = tokio::time::timeout(hs_timeout, async {
-                s.write_all(connect_req.as_bytes()).await?;
+                let write_res = s.write_all(connect_req.as_bytes()).await;
+                unsafe {
+                    crate::telegram::account_ops::zeroize_slice(connect_req.as_bytes_mut());
+                }
+                write_res?;
                 let mut resp_buf = Vec::with_capacity(512);
                 let mut byte = [0u8; 1];
                 let mut header_complete = false;
@@ -567,10 +580,12 @@ async fn handle_local_socks5_bridge(
                         pkt.extend_from_slice(u);
                         pkt.push(p.len() as u8);
                         pkt.extend_from_slice(p);
-                        s.write_all(&pkt).await?;
+                        let write_res = s.write_all(&pkt).await;
+                        crate::telegram::account_ops::zeroize_slice(&mut pkt);
+                        write_res?;
                         let mut aresp = [0u8; 2];
                         s.read_exact(&mut aresp).await?;
-                        if aresp[1] != 0x00 {
+                        if aresp[0] != 0x01 || aresp[1] != 0x00 {
                             return Err(std::io::Error::new(
                                 std::io::ErrorKind::PermissionDenied,
                                 "upstream socks5 auth rejected",
@@ -688,6 +703,18 @@ async fn handle_local_socks5_bridge(
     let _ = client.shutdown().await;
     let _ = up_stream.shutdown().await;
     Ok(())
+}
+
+/// 恒定时间字节切片比较（用于本地 SOCKS5 桥接账密校验，避免逐字节短路时序侧信道）。
+fn constant_time_bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 /// 统一判断 HTTP 代理 `CONNECT` 响应状态行是否为 200 成功（兼容无原因短语的 `HTTP/1.1 200`）。
@@ -833,10 +860,9 @@ async fn probe_socks5(cfg: &ProxyConfig) -> Result<(), String> {
             auth_req.extend_from_slice(ub);
             auth_req.push(pb.len() as u8);
             auth_req.extend_from_slice(pb);
-            stream
-                .write_all(&auth_req)
-                .await
-                .map_err(|e| format!("SOCKS5 认证发送失败：{e}"))?;
+            let write_res = stream.write_all(&auth_req).await;
+            crate::telegram::account_ops::zeroize_slice(&mut auth_req);
+            write_res.map_err(|e| format!("SOCKS5 认证发送失败：{e}"))?;
             let mut auth_resp = [0u8; 2];
             stream
                 .read_exact(&mut auth_resp)
@@ -902,15 +928,22 @@ async fn probe_http_connect(cfg: &ProxyConfig) -> Result<(), String> {
         "CONNECT {TELEGRAM_DC2_TARGET} HTTP/1.1\r\nHost: {TELEGRAM_DC2_TARGET}\r\nProxy-Connection: Keep-Alive\r\n"
     );
     if !cfg.username.is_empty() || !cfg.password.is_empty() {
-        let cred = format!("{}:{}", cfg.username, cfg.password);
-        let b64 = base64::engine::general_purpose::STANDARD.encode(cred.as_bytes());
+        let mut cred = format!("{}:{}", cfg.username, cfg.password);
+        let mut b64 = base64::engine::general_purpose::STANDARD.encode(cred.as_bytes());
+        unsafe {
+            crate::telegram::account_ops::zeroize_slice(cred.as_bytes_mut());
+        }
         req.push_str(&format!("Proxy-Authorization: Basic {b64}\r\n"));
+        unsafe {
+            crate::telegram::account_ops::zeroize_slice(b64.as_bytes_mut());
+        }
     }
     req.push_str("\r\n");
-    stream
-        .write_all(req.as_bytes())
-        .await
-        .map_err(|e| format!("HTTP CONNECT 请求发送失败：{e}"))?;
+    let write_res = stream.write_all(req.as_bytes()).await;
+    unsafe {
+        crate::telegram::account_ops::zeroize_slice(req.as_bytes_mut());
+    }
+    write_res.map_err(|e| format!("HTTP CONNECT 请求发送失败：{e}"))?;
 
     let mut resp_buf = Vec::with_capacity(512);
     let mut byte = [0u8; 1];
@@ -962,7 +995,10 @@ async fn probe_http_connect(cfg: &ProxyConfig) -> Result<(), String> {
 /// - `host:port:user:pass`
 /// - `host:port`
 pub fn parse_proxy_lines(raw: &str, default_type: ProxyType) -> AppResult<Vec<ProxyConfig>> {
-    let cleaned = raw.replace(['\u{feff}', '\u{200b}'], "");
+    let cleaned = raw.replace(
+        ['\u{feff}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}'],
+        "",
+    );
     let mut out = Vec::new();
     for (idx, line) in cleaned.lines().enumerate() {
         let trimmed = line.trim();
@@ -1203,12 +1239,23 @@ pub fn parse_exit_ip_response(body: &str) -> Option<String> {
     first_line.parse::<IpAddr>().ok().map(|ip| ip.to_string())
 }
 
+/// 为 `reqwest::Proxy::basic_auth` 统一转义凭证中的字面 `%`（`%` -> `%25`）：
+/// `hyper-util` 对代理账密执行 percent-decode，未转义的 `%20` / `%AB` 等常见代理密码会被篡改并导致 407 鉴权失败。
+pub(crate) fn escape_reqwest_proxy_basic_auth(username: &str, password: &str) -> (String, String) {
+    (
+        crate::config::escape_url_userinfo_percent(username),
+        crate::config::escape_url_userinfo_percent(password),
+    )
+}
+
 /// 经由指定代理主动请求公网出口 IP 探测端点，返回 `(真实公网出口 IP, 耗时毫秒)`，用于排查“不同代理端口背后共用同一真实出口 IP”的连坐风控隐患。
 pub async fn probe_proxy_exit_ip(cfg: &ProxyConfig) -> Result<(String, u64), String> {
     let proxy_url = build_reqwest_proxy_url(cfg)?;
     let mut proxy = reqwest::Proxy::all(&proxy_url).map_err(|e| format!("代理 URL 无效: {e}"))?;
     if !cfg.username.is_empty() || !cfg.password.is_empty() {
-        proxy = proxy.basic_auth(&cfg.username, &cfg.password);
+        let (escaped_user, escaped_pass) =
+            escape_reqwest_proxy_basic_auth(&cfg.username, &cfg.password);
+        proxy = proxy.basic_auth(&escaped_user, &escaped_pass);
     }
     let client = reqwest::Client::builder()
         .proxy(proxy)
@@ -1232,8 +1279,9 @@ pub async fn probe_proxy_exit_ip(cfg: &ProxyConfig) -> Result<(String, u64), Str
                     last_err = format!("探测服务返回 HTTP {}", resp.status().as_u16());
                     continue;
                 }
-                match resp.text().await {
-                    Ok(body) => {
+                match crate::notify::read_bounded_response_bytes(resp, 4096, 5).await {
+                    Ok(bytes) => {
+                        let body = String::from_utf8_lossy(&bytes);
                         if let Some(ip) = parse_exit_ip_response(&body) {
                             return Ok((ip, started.elapsed().as_millis() as u64));
                         }
@@ -1245,7 +1293,7 @@ pub async fn probe_proxy_exit_ip(cfg: &ProxyConfig) -> Result<(String, u64), Str
                 }
             }
             Err(e) => {
-                last_err = format!("经代理连接公网探测失败: {e}");
+                last_err = format!("经代理连接公网探测失败: {}", e.without_url());
             }
         }
     }

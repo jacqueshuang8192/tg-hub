@@ -168,6 +168,38 @@ pub async fn get_joined_groups(
     }
 }
 
+/// 安全保存已加群实时刷新结果：
+/// - 完整拉取（`complete == true`）直接覆写缓存并返回最新列表；
+/// - 若拉取中途超时/中断（`complete == false`）且本地已有非空完整缓存，保护原完整缓存不被残缺列表覆写，
+///   返回原完整群列表并附加提示说明；
+/// - 若此前无完整缓存且本次拉到非空子集，则先暂存本次子集。
+pub(crate) fn save_joined_groups_preserving_complete(
+    storage: &crate::storage::Storage,
+    account_id: &str,
+    complete: bool,
+    note: &str,
+    groups: Vec<crate::models::JoinedGroupInfo>,
+) -> AppResult<(bool, String, Vec<crate::models::JoinedGroupInfo>)> {
+    if complete {
+        storage.save_joined_groups(account_id, true, note, &groups)?;
+        return Ok((true, note.to_string(), groups));
+    }
+    if let Some((_, prev_complete, _, prev_groups)) = storage.get_joined_groups_cache(account_id)? {
+        if prev_complete && !prev_groups.is_empty() {
+            let preserved_note = format!(
+                "{note}（拉取不完整，本次仅读到 {} 个，已保留原有 {} 个群组的完整缓存）",
+                groups.len(),
+                prev_groups.len()
+            );
+            return Ok((false, preserved_note, prev_groups));
+        }
+    }
+    if !groups.is_empty() {
+        storage.save_joined_groups(account_id, false, note, &groups)?;
+    }
+    Ok((false, note.to_string(), groups))
+}
+
 pub async fn refresh_joined_groups(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
@@ -189,15 +221,14 @@ pub async fn refresh_joined_groups(
                 return Err(e);
             }
         };
-    state
-        .storage
-        .save_joined_groups(&acc.id, complete, &note, &groups)?;
+    let (saved_complete, final_note, final_groups) =
+        save_joined_groups_preserving_complete(&state.storage, &acc.id, complete, &note, groups)?;
     Ok(Json(json!({
         "cached": true,
         "fetched_at": now_str(),
-        "complete": complete,
-        "note": note,
-        "groups": groups
+        "complete": saved_complete,
+        "note": final_note,
+        "groups": final_groups
     })))
 }
 
@@ -228,7 +259,14 @@ pub async fn start_mute_archive(
             let mut seen = HashSet::new();
             let mut out = Vec::new();
             for item in raw {
-                let clean: String = item.trim().chars().take(100).collect();
+                let clean: String = item
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(100)
+                    .collect::<String>()
+                    .trim()
+                    .to_string();
                 if !clean.is_empty() && seen.insert(clean.to_lowercase()) {
                     out.push(clean);
                     if out.len() >= 500 {
@@ -326,7 +364,14 @@ pub async fn start_batch_mute_archive(
             let mut seen = HashSet::new();
             let mut out = Vec::new();
             for item in raw {
-                let clean: String = item.trim().chars().take(100).collect();
+                let clean: String = item
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(100)
+                    .collect::<String>()
+                    .trim()
+                    .to_string();
                 if !clean.is_empty() && seen.insert(clean.to_lowercase()) {
                     out.push(clean);
                     if out.len() >= 500 {
@@ -602,24 +647,28 @@ pub async fn batch_refresh_groups(
             }
             match fetch_joined_groups(&acc, &settings_clone, &history_pool, &cancel).await {
                 Ok((complete, note, groups)) => {
-                    let count = groups.len();
                     let acc_id_save = acc.id.clone();
                     let note_save = note.clone();
-                    let groups_save = groups.clone();
                     let storage_save = Arc::clone(&storage);
                     let save_res = tokio::task::spawn_blocking(move || {
-                        storage_save.save_joined_groups(&acc_id_save, complete, &note_save, &groups_save)
+                        save_joined_groups_preserving_complete(
+                            &storage_save,
+                            &acc_id_save,
+                            complete,
+                            &note_save,
+                            groups,
+                        )
                     })
                     .await;
                     match save_res {
-                        Ok(Ok(())) => Some(json!({
+                        Ok(Ok((saved_complete, final_note, final_groups))) => Some(json!({
                             "account_id": acc.id,
-                            "ok": true,
-                            "count": count,
+                            "ok": saved_complete,
+                            "count": final_groups.len(),
                             "fetched_at": now_str(),
-                            "complete": complete,
-                            "note": note,
-                            "groups": groups,
+                            "complete": saved_complete,
+                            "note": final_note,
+                            "groups": final_groups,
                         })),
                         Ok(Err(e)) => Some(json!({
                             "account_id": acc.id,
@@ -699,9 +748,14 @@ pub async fn list_devices(
 ) -> AppResult<Json<serde_json::Value>> {
     let acc = state
         .storage
-        .get_account(&id)?
+        .get_account(id.trim())?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request(
+            "该账号已登录失效或疑似冻结，无法读取登录设备列表",
+        ));
+    }
     let settings = state.storage.get_settings()?;
     let snap = match list_active_devices(&acc, &settings, &state.history_pool).await {
         Ok(d) => d,
@@ -756,9 +810,14 @@ pub async fn kick_devices(
     let parsed_hash = parse_kick_device_hash(req.hash.as_deref())?;
     let acc = state
         .storage
-        .get_account(&id)?
+        .get_account(id.trim())?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request(
+            "该账号已登录失效或疑似冻结，无法踢出登录设备",
+        ));
+    }
     let settings = state.storage.get_settings()?;
     let normalized_hash = parsed_hash.map(|h| h.to_string());
     if let Err(e) =
@@ -795,9 +854,14 @@ pub async fn set_device_ttl(
     let valid_days = validate_authorization_ttl_days(req.ttl_days)?;
     let acc = state
         .storage
-        .get_account(&id)?
+        .get_account(id.trim())?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request(
+            "该账号已登录失效或疑似冻结，无法修改会话自动下线周期",
+        ));
+    }
     let settings = state.storage.get_settings()?;
     if let Err(e) =
         set_account_authorization_ttl(&acc, &settings, &state.history_pool, valid_days).await
@@ -826,9 +890,14 @@ pub async fn list_web_sessions(
 ) -> AppResult<Json<serde_json::Value>> {
     let acc = state
         .storage
-        .get_account(&id)?
+        .get_account(id.trim())?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request(
+            "该账号已登录失效或疑似冻结，无法读取网站授权列表",
+        ));
+    }
     let settings = state.storage.get_settings()?;
     let items = match list_account_web_authorizations(&acc, &settings, &state.history_pool).await {
         Ok(v) => v,
@@ -852,9 +921,14 @@ pub async fn kick_web_sessions(
     let parsed_hash = parse_kick_device_hash(req.hash.as_deref())?;
     let acc = state
         .storage
-        .get_account(&id)?
+        .get_account(id.trim())?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request(
+            "该账号已登录失效或疑似冻结，无法断开网站授权会话",
+        ));
+    }
     let settings = state.storage.get_settings()?;
     let normalized_hash = parsed_hash.map(|h| h.to_string());
     if let Err(e) = kick_account_web_authorizations(
@@ -888,9 +962,14 @@ pub async fn get_twofa(
 ) -> AppResult<Json<crate::models::TwoFaStatus>> {
     let acc = state
         .storage
-        .get_account(&id)?
+        .get_account(id.trim())?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request(
+            "该账号已登录失效或疑似冻结，无法读取 2FA 状态",
+        ));
+    }
     let settings = state.storage.get_settings()?;
     let st = match get_twofa_status(&acc, &settings, &state.history_pool).await {
         Ok(v) => v,
@@ -912,9 +991,14 @@ pub async fn decline_twofa_reset(
 ) -> AppResult<Json<serde_json::Value>> {
     let acc = state
         .storage
-        .get_account(&id)?
+        .get_account(id.trim())?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request(
+            "该账号已登录失效或疑似冻结，无法中止 2FA 密码重置",
+        ));
+    }
     let settings = state.storage.get_settings()?;
     if let Err(e) = decline_password_reset(&acc, &settings, &state.history_pool).await {
         state
@@ -943,9 +1027,14 @@ pub async fn clear_account_drafts(
 ) -> AppResult<Json<serde_json::Value>> {
     let acc = state
         .storage
-        .get_account(&id)?
+        .get_account(id.trim())?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request(
+            "该账号已登录失效或疑似冻结，无法清空云端草稿",
+        ));
+    }
     let settings = state.storage.get_settings()?;
     if let Err(e) = clear_account_all_drafts(&acc, &settings, &state.history_pool).await {
         state
@@ -977,20 +1066,45 @@ pub struct UpdateTwoFaReq {
     pub hint: String,
 }
 
+impl Drop for UpdateTwoFaReq {
+    fn drop(&mut self) {
+        unsafe {
+            crate::telegram::account_ops::zeroize_slice(self.current_password.as_bytes_mut());
+            crate::telegram::account_ops::zeroize_slice(self.new_password.as_bytes_mut());
+        }
+    }
+}
+
 pub async fn update_twofa(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
     Json(req): Json<UpdateTwoFaReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if req.hint.chars().count() > 64 {
+    let clean_hint: String = req
+        .hint
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if clean_hint.chars().count() > 64 {
         return Err(AppError::bad_request("两步验证密码提示语长度不能超过 64 字符"));
+    }
+    if req.current_password.len() > 256 || req.new_password.len() > 256 {
+        return Err(AppError::bad_request("两步验证密码长度不能超过 256 字节"));
     }
     let acc = state
         .storage
-        .get_account(&id)?
+        .get_account(id.trim())?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     principal.ensure_account_access(&acc)?;
+    if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+        return Err(AppError::bad_request(
+            "该账号已登录失效或疑似冻结，无法修改 2FA 密码",
+        ));
+    }
     let settings = state.storage.get_settings()?;
     if let Err(e) = update_twofa_password(
         &acc,
@@ -998,7 +1112,7 @@ pub async fn update_twofa(
         &state.history_pool,
         &req.current_password,
         &req.new_password,
-        &req.hint,
+        &clean_hint,
     )
     .await
     {
@@ -1078,7 +1192,7 @@ pub async fn unblock_blocked_peer(
     Path(id): Path<String>,
     Json(req): Json<UnblockPeerReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if req.peer_id == 0 {
+    if req.peer_id == 0 || req.peer_id == i64::MIN {
         return Err(AppError::bad_request("缺少有效的目标用户/频道 ID"));
     }
     let acc = state
@@ -1398,13 +1512,56 @@ pub async fn delete_account_contact_handler(
     })))
 }
 
+/// 仅定向原子回写在线读取或修改后的账号资料列（姓名、用户名、简介）：
+/// 通过列级 `UPDATE` 合入已变更字段，彻底杜绝覆盖并发修改的标签、代理连接、风控状态或备注，也不会复活已删除账号。
+pub(crate) fn sync_account_profile_fields_preserving_live(
+    storage: &crate::storage::Storage,
+    account_id: &str,
+    name: Option<&str>,
+    username: Option<&str>,
+    about: Option<Option<&str>>,
+) -> AppResult<Option<AccountRecord>> {
+    let Some(fresh) = storage.get_account(account_id)? else {
+        return Ok(None);
+    };
+    let next_name = name
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && fresh.name != *t);
+    let next_username = username.filter(|u| fresh.username != *u);
+    let next_about_opt: Option<Option<&str>> = about.and_then(|ab_opt| {
+        let normalized = ab_opt.and_then(|s| {
+            let t = s.trim();
+            if t.is_empty() { None } else { Some(t) }
+        });
+        if fresh.about.as_deref() != normalized {
+            Some(normalized)
+        } else {
+            None
+        }
+    });
+    if next_name.is_none() && next_username.is_none() && next_about_opt.is_none() {
+        return Ok(None);
+    }
+    let now = now_str();
+    storage.update_account_profile_fields(
+        account_id,
+        next_name,
+        next_username,
+        None,
+        next_about_opt,
+        None,
+        false,
+        &now,
+    )
+}
+
 /// 读取当前账号在 Telegram 服务器的实时完整个人资料（含 Bio 简介、会员/风控标记）并顺便同步姓名与用户名到本地库。
 pub async fn get_account_live_profile_handler(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
     Path(id): Path<String>,
 ) -> AppResult<Json<crate::telegram::account_ops::AccountLiveProfile>> {
-    let mut acc = state
+    let acc = state
         .storage
         .get_account(id.trim())?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
@@ -1428,33 +1585,30 @@ pub async fn get_account_live_profile_handler(
             return Err(e);
         }
     };
-    let mut changed = false;
     let combined_name = [prof.first_name.as_str(), prof.last_name.as_str()]
         .into_iter()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join(" ");
-    if !combined_name.is_empty() && acc.name != combined_name {
-        acc.name = combined_name;
-        changed = true;
-    }
-    if acc.username != prof.username {
-        acc.username = prof.username.clone();
-        changed = true;
-    }
-    let next_about = if prof.about.trim().is_empty() {
+    let name_arg = if combined_name.is_empty() {
         None
     } else {
-        Some(prof.about.clone())
+        Some(combined_name.as_str())
     };
-    if acc.about != next_about {
-        acc.about = next_about;
-        changed = true;
-    }
-    if changed {
-        acc.updated_at = now_str();
-        let _ = state.storage.upsert_account(&acc);
+    let about_arg = if prof.about.trim().is_empty() {
+        Some(None)
+    } else {
+        Some(Some(prof.about.as_str()))
+    };
+    if let Ok(Some(fresh)) = sync_account_profile_fields_preserving_live(
+        &state.storage,
+        &acc.id,
+        name_arg,
+        Some(prof.username.as_str()),
+        about_arg,
+    ) {
+        state.tasks.emit_account(&fresh);
     }
     Ok(Json(prof))
 }
@@ -1520,7 +1674,7 @@ pub async fn patch_account_live_profile_handler(
         }
         None => None,
     };
-    let mut acc = state
+    let acc = state
         .storage
         .get_account(id.trim())?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
@@ -1529,8 +1683,14 @@ pub async fn patch_account_live_profile_handler(
         return Err(AppError::bad_request("该账号已登录失效或疑似冻结，无法修改在线资料"));
     }
     let settings = state.storage.get_settings()?;
-    let mut updated = if has_profile_fields {
-        match crate::telegram::account_ops::update_account_live_profile(
+    let mut updated: Vec<&'static str> = Vec::new();
+    let mut partial_err: Option<AppError> = None;
+    let mut sync_name_opt: Option<String> = None;
+    let mut sync_about_opt: Option<Option<String>> = None;
+    let mut sync_uname_opt: Option<String> = None;
+
+    if has_profile_fields {
+        match crate::telegram::account_ops::update_account_live_profile_detailed(
             &acc,
             &settings,
             &state.history_pool,
@@ -1541,7 +1701,39 @@ pub async fn patch_account_live_profile_handler(
         )
         .await
         {
-            Ok(u) => u,
+            Ok(res) => {
+                updated.extend(res.updated);
+                if res.profile_applied {
+                    // 优先使用 Telegram `account.updateProfile` 返回的权威完整姓名，防止仅修改姓或仅修改名时把未改另一半覆盖清空
+                    sync_name_opt = res.resolved_full_name.or_else(|| {
+                        if fn_opt.is_some() && ln_opt.is_some() {
+                            let joined = [
+                                fn_opt.as_deref().unwrap_or(""),
+                                ln_opt.as_deref().unwrap_or(""),
+                            ]
+                            .into_iter()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                            if joined.is_empty() { None } else { Some(joined) }
+                        } else {
+                            None
+                        }
+                    });
+                    sync_about_opt = about_opt.as_ref().map(|ab| {
+                        if ab.is_empty() {
+                            None
+                        } else {
+                            Some(ab.clone())
+                        }
+                    });
+                }
+                if res.username_applied {
+                    sync_uname_opt = uname_opt.clone();
+                }
+                partial_err = res.error;
+            }
             Err(e) => {
                 state
                     .tasks
@@ -1549,9 +1741,43 @@ pub async fn patch_account_live_profile_handler(
                 return Err(e);
             }
         }
-    } else {
-        Vec::new()
-    };
+    }
+
+    // 无论后续用户名或生日步骤是否失败，先把已经在 Telegram 远端生效的姓名/简介/用户名落回本地账号库并推送 SSE
+    if sync_name_opt.is_some() || sync_uname_opt.is_some() || sync_about_opt.is_some() {
+        let about_arg = sync_about_opt.as_ref().map(|opt| opt.as_deref());
+        if let Ok(Some(fresh)) = sync_account_profile_fields_preserving_live(
+            &state.storage,
+            &acc.id,
+            sync_name_opt.as_deref(),
+            sync_uname_opt.as_deref(),
+            about_arg,
+        ) {
+            state.tasks.emit_account(&fresh);
+        }
+    }
+
+    if let Some(e) = partial_err {
+        let msg = e.to_string();
+        state
+            .tasks
+            .record_account_runtime_issue_from_note(&acc.id, &msg);
+        if !updated.is_empty() {
+            let applied = updated.join("、");
+            state.tasks.append_audit_log(
+                &acc.phone,
+                "在线修改账号资料",
+                "部分失败",
+                &format!("已生效：{applied}；后续失败：{msg}"),
+                &principal.username,
+            );
+            return Err(AppError::bad_request(format!(
+                "{msg}（注意：{applied} 已在 Telegram 生效并同步本地缓存）"
+            )));
+        }
+        return Err(e);
+    }
+
     if let Some(b_opt) = birthday_patch {
         match crate::telegram::account_ops::update_account_birthday(
             &acc,
@@ -1563,39 +1789,28 @@ pub async fn patch_account_live_profile_handler(
         {
             Ok(lbl) => updated.push(lbl),
             Err(e) => {
+                let msg = e.to_string();
                 state
                     .tasks
-                    .record_account_runtime_issue_from_note(&acc.id, &e.to_string());
+                    .record_account_runtime_issue_from_note(&acc.id, &msg);
+                if !updated.is_empty() {
+                    let applied = updated.join("、");
+                    state.tasks.append_audit_log(
+                        &acc.phone,
+                        "在线修改账号资料",
+                        "部分失败",
+                        &format!("已生效：{applied}；生日更新失败：{msg}"),
+                        &principal.username,
+                    );
+                    return Err(AppError::bad_request(format!(
+                        "{msg}（注意：{applied} 已在 Telegram 生效并同步本地缓存）"
+                    )));
+                }
                 return Err(e);
             }
         }
     }
 
-    if fn_opt.is_some() || ln_opt.is_some() {
-        let combined = [
-            fn_opt.as_deref().unwrap_or(""),
-            ln_opt.as_deref().unwrap_or(""),
-        ]
-        .into_iter()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-        if !combined.is_empty() {
-            acc.name = combined;
-        }
-    }
-    if let Some(ref ab) = about_opt {
-        acc.about = if ab.is_empty() { None } else { Some(ab.clone()) };
-    }
-    if let Some(ref un) = uname_opt {
-        acc.username = un.clone();
-    }
-    acc.updated_at = now_str();
-    let _ = state.storage.upsert_account(&acc);
-    let _ = state
-        .sse_tx
-        .send(crate::models::SseEvent::AccountUpdated(Box::new(acc.clone())));
     let summary = updated.join("、");
     state.tasks.append_audit_log(
         &acc.phone,
@@ -1642,21 +1857,28 @@ pub async fn update_account_avatar_handler(
         let mut mp =
             multipart.ok_or_else(|| AppError::bad_request("请上传 PNG / JPG / WebP 头像图片"))?;
         let mut raw_img: Option<Vec<u8>> = None;
+        let mut field_count: usize = 0;
         while let Some(field) = mp
             .next_field()
             .await
             .map_err(|e| AppError::bad_request(format!("上传解析失败: {e}")))?
         {
+            field_count += 1;
+            if field_count > 32 {
+                return Err(AppError::bad_request("上传表单字段数量过多"));
+            }
             if field.name() == Some("clear_old") && field.file_name().is_none() {
-                if let Ok(txt) = field.text().await {
-                    let v = txt.trim().to_ascii_lowercase();
-                    if v == "1" || v == "true" {
-                        clear_old = true;
-                    }
+                let txt = field
+                    .text()
+                    .await
+                    .map_err(|e| AppError::bad_request(format!("读取 clear_old 字段失败: {e}")))?;
+                let v = txt.trim().to_ascii_lowercase();
+                if v == "1" || v == "true" {
+                    clear_old = true;
                 }
                 continue;
             }
-            if field.file_name().is_none() {
+            if field.file_name().is_none() || raw_img.is_some() {
                 continue;
             }
             let bytes = field
@@ -1670,7 +1892,6 @@ pub async fn update_account_avatar_handler(
                 return Err(AppError::bad_request("头像图片不能超过 10 MB"));
             }
             raw_img = Some(bytes.to_vec());
-            break;
         }
         let raw = raw_img.ok_or_else(|| AppError::bad_request("请上传有效的头像图片文件"))?;
         let jpeg = tokio::task::spawn_blocking(move || {
@@ -1735,6 +1956,9 @@ pub async fn set_account_personal_channel_handler(
     Path(id): Path<String>,
     Json(req): Json<SetPersonalChannelReq>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if req.channel_id == Some(i64::MIN) {
+        return Err(AppError::bad_request("无效的频道 ID"));
+    }
     let acc = state
         .storage
         .get_account(id.trim())?
@@ -1757,16 +1981,30 @@ pub async fn set_account_personal_channel_handler(
                 ah = groups
                     .iter()
                     .find(|g| {
-                        g.id == cid
-                            || grammers_session::types::PeerId::from_bot_api_dialog_id(g.id)
-                                .and_then(|p| p.bare_id())
-                                .is_some_and(|b| b == bare)
+                        g.is_broadcast
+                            && g.access_hash.is_some()
+                            && (g.id == cid
+                                || (g.id != i64::MIN
+                                    && grammers_session::types::PeerId::from_bot_api_dialog_id(g.id)
+                                        .and_then(|p| p.bare_id())
+                                        .is_some_and(|b| b == bare)))
                     })
                     .and_then(|g| g.access_hash);
             }
-            if ah.is_none() && cid < 0 {
-                if let Ok(pref) = state.history_pool.resolve_peer_ref(&acc.id, cid, None).await {
-                    ah = Some(pref.auth.hash());
+            if ah.is_none() {
+                let bot_dialog_id = if cid < 0 {
+                    Some(cid)
+                } else {
+                    cid.checked_add(1_000_000_000_000i64)
+                        .and_then(i64::checked_neg)
+                };
+                if let Some(did) = bot_dialog_id {
+                    // 严禁调用 resolve_peer_ref 回退构造 access_hash = 0 的伪 PeerRef，仅复用真实缓存凭据
+                    if let Some(pref) = state.history_pool.get_cached_peer_ref(&acc.id, did).await {
+                        if pref.id.kind() == grammers_session::types::PeerKind::Channel {
+                            ah = Some(pref.auth.hash());
+                        }
+                    }
                 }
             }
         }
@@ -1821,14 +2059,22 @@ pub(crate) fn validate_and_normalize_warmup_tags(
             .trim_start_matches('#')
             .trim()
             .chars()
+            .filter(|c| !c.is_control())
             .take(32)
-            .collect();
+            .collect::<String>()
+            .trim()
+            .to_string();
         if !clean.is_empty() && seen.insert(clean.to_ascii_lowercase()) {
             clean_tags.push(clean);
             if clean_tags.len() >= 20 {
                 break;
             }
         }
+    }
+    if !raw_tags.is_empty() && clean_tags.is_empty() {
+        return Err(AppError::bad_request(
+            "养号分组标签无效（请勿仅包含空白或 # 符号；如需不按标签筛选请传空数组 []）",
+        ));
     }
     if principal.is_account_scoped() {
         for tag in &clean_tags {
@@ -1848,6 +2094,24 @@ pub(crate) fn validate_and_normalize_warmup_tags(
     Ok(clean_tags)
 }
 
+/// 清洗并按规范化频道用户名保序去重养号频道列表（上限 50 个，避免 `@durov` / `https://t.me/durov` / `DUROV` 重复占用额度）。
+pub(crate) fn dedup_warmup_channel_links(raw: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for s in raw {
+        let trimmed: String = s.trim().chars().take(200).collect();
+        if let Some(uname) = crate::tasks::workers::clean_channel_username(&trimmed) {
+            if seen.insert(uname.to_ascii_lowercase()) {
+                out.push(trimmed);
+                if out.len() >= 50 {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// 启动自动化养号 / 账号保活任务（`POST /api/accounts/warmup`）。
 pub async fn start_warmup_task(
     State(state): State<AppState>,
@@ -1856,6 +2120,18 @@ pub async fn start_warmup_task(
 ) -> AppResult<Json<crate::models::TaskRecord>> {
     if cfg.account_ids.len() > 5_000 {
         return Err(AppError::bad_request("单次养号任务最多支持 5000 个账号"));
+    }
+    if cfg.account_tags.len() > 50 {
+        return Err(AppError::bad_request("单次养号任务动态账号标签最多指定 50 个"));
+    }
+    if cfg.channel_links.len() > 500 {
+        return Err(AppError::bad_request("单次养号公开频道列表最多提交 500 条"));
+    }
+    if cfg.reaction_emojis.len() > 200 {
+        return Err(AppError::bad_request("单次养号表情列表最多提交 200 项"));
+    }
+    if cfg.self_messages.len() > 500 || cfg.p2p_messages.len() > 500 {
+        return Err(AppError::bad_request("单次养号备忘或互聊话术池最多提交 500 条"));
     }
     cfg.account_ids = dedup_account_ids(&cfg.account_ids);
     cfg.account_tags = validate_and_normalize_warmup_tags(&principal, &cfg.account_tags)?;
@@ -1880,15 +2156,7 @@ pub async fn start_warmup_task(
         return Err(AppError::bad_request("单次养号任务最多支持 5000 个账号"));
     }
     principal.ensure_scoped_existing_account_ids_access(&state.storage, &cfg.account_ids)?;
-    cfg.channel_links = cfg
-        .channel_links
-        .into_iter()
-        .filter_map(|s| {
-            let trimmed: String = s.trim().chars().take(200).collect();
-            crate::tasks::workers::clean_channel_username(&trimmed).map(|_| trimmed)
-        })
-        .take(50)
-        .collect();
+    cfg.channel_links = dedup_warmup_channel_links(cfg.channel_links);
     let effective_reaction = cfg.send_reactions && cfg.reaction_probability > 0;
     let has_channel_action =
         !cfg.channel_links.is_empty() && (cfg.read_messages || effective_reaction);
@@ -1924,7 +2192,15 @@ pub async fn start_warmup_task(
     cfg.reaction_emojis = cfg
         .reaction_emojis
         .into_iter()
-        .map(|s| s.trim().chars().take(16).collect::<String>())
+        .map(|s| {
+            s.trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(16)
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
         .filter(|s| !s.is_empty())
         .take(20)
         .collect();
@@ -1954,22 +2230,34 @@ pub async fn start_warmup_task(
     cfg.concurrency = cfg.concurrency.clamp(1, 5);
     cfg.reaction_probability = cfg.reaction_probability.min(100);
     cfg.graduate_after_runs = cfg.graduate_after_runs.min(365);
-    cfg.graduate_remove_tag = cfg
-        .graduate_remove_tag
-        .trim()
+    let raw_grad_rm = cfg.graduate_remove_tag.trim().to_string();
+    let raw_grad_add = cfg.graduate_add_tag.trim().to_string();
+    cfg.graduate_remove_tag = raw_grad_rm
         .trim_start_matches('#')
         .trim()
         .chars()
+        .filter(|c| !c.is_control())
         .take(24)
-        .collect();
-    cfg.graduate_add_tag = cfg
-        .graduate_add_tag
+        .collect::<String>()
         .trim()
+        .to_string();
+    cfg.graduate_add_tag = raw_grad_add
         .trim_start_matches('#')
         .trim()
         .chars()
+        .filter(|c| !c.is_control())
         .take(24)
-        .collect();
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if cfg.graduate_after_runs > 0
+        && ((!raw_grad_rm.is_empty() && cfg.graduate_remove_tag.is_empty())
+            || (!raw_grad_add.is_empty() && cfg.graduate_add_tag.is_empty()))
+    {
+        return Err(AppError::bad_request(
+            "养号毕业规则中的移除或晋升标签格式无效（请勿仅包含 # 或控制字符）",
+        ));
+    }
     if cfg.graduate_after_runs > 0 && principal.is_account_scoped() {
         let tag_allowed = |t: &str| {
             let norm = t.trim().trim_start_matches('#').trim();
@@ -2059,11 +2347,20 @@ pub struct BatchSecurityHardenReq {
     pub concurrency: Option<usize>,
 }
 
+impl Drop for BatchSecurityHardenReq {
+    fn drop(&mut self) {
+        unsafe {
+            crate::telegram::account_ops::zeroize_slice(self.current_twofa_password.as_bytes_mut());
+            crate::telegram::account_ops::zeroize_slice(self.new_twofa_password.as_bytes_mut());
+        }
+    }
+}
+
 /// 一键启动批量账号安全加固后台任务（隐私保护 / 踢出旧设备 / 2FA 云密码；仅超级管理员可用）。
 pub async fn start_batch_security_harden(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
-    Json(req): Json<BatchSecurityHardenReq>,
+    Json(mut req): Json<BatchSecurityHardenReq>,
 ) -> AppResult<Json<crate::models::TaskRecord>> {
     if principal.role != "admin" {
         return Err(AppError::forbidden("仅超级管理员可执行批量账号安全加固"));
@@ -2097,6 +2394,17 @@ pub async fn start_batch_security_harden(
     if let Some(acc_days) = req.account_ttl_days {
         let _ = crate::telegram::account_ops::validate_account_ttl_days(acc_days)?;
     }
+    let clean_twofa_hint: String = req
+        .twofa_hint
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if req.set_twofa && clean_twofa_hint.chars().count() > 64 {
+        return Err(AppError::bad_request("两步验证密码提示语长度不能超过 64 字符"));
+    }
     let twofa_secret_id = if req.set_twofa {
         let pw_chars = req.new_twofa_password.chars().count();
         if req.new_twofa_password.trim().is_empty()
@@ -2114,8 +2422,8 @@ pub async fn start_batch_security_harden(
         }
         Some(
             state.tasks.store_ephemeral_twofa_secret(
-                req.current_twofa_password.clone(),
-                req.new_twofa_password.clone(),
+                std::mem::take(&mut req.current_twofa_password),
+                std::mem::take(&mut req.new_twofa_password),
             ),
         )
     } else {
@@ -2140,7 +2448,7 @@ pub async fn start_batch_security_harden(
         kick_other_devices: req.kick_other_devices,
         set_twofa: req.set_twofa,
         twofa_secret_id: twofa_secret_id.clone(),
-        twofa_hint: req.twofa_hint.trim().chars().take(64).collect(),
+        twofa_hint: clean_twofa_hint.chars().take(64).collect(),
         interval,
         concurrency,
     };

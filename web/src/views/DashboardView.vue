@@ -7,7 +7,7 @@
  * 3. 主工作区：趋势柱图（左）+ 实时任务与高频快捷入口（右）；
  * 4. 深度分析分页签工作台（账号与风控 / 转化与 ROI / 活跃与养号 / 客服与自动回复）。
  */
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
 import {
   Activity,
   AlertTriangle,
@@ -30,11 +30,14 @@ import {
 import {
   api,
   computeAccountHealthScore,
-  formatProxyEndpointKey,
+  computeActiveProxyDensity,
+  isAccountUnavailable,
+  resolveAccountProxyEndpointKey,
   statusBadgeClass,
   taskKindName,
   type SystemDiagnosticsReport,
 } from '../api/client'
+import { useEscapeKey } from '../composables/useEscapeKey'
 import {
   askConfirm,
   refreshAll,
@@ -59,21 +62,46 @@ const activeAnalyticsTab = ref<AnalyticsTabKey>('risk')
 const diagModalOpen = ref(false)
 const diagLoading = ref(false)
 const diagReport = ref<SystemDiagnosticsReport | null>(null)
+let diagSeq = 0
+let isUnmounted = false
+
+function closeDiagnosticsModal() {
+  diagSeq += 1
+  diagLoading.value = false
+  diagModalOpen.value = false
+}
+
+useEscapeKey(
+  () => diagModalOpen.value,
+  () => {
+    closeDiagnosticsModal()
+  },
+)
+
+onBeforeUnmount(() => {
+  isUnmounted = true
+  diagSeq += 1
+})
 
 async function openDiagnosticsModal() {
+  const seq = ++diagSeq
   diagModalOpen.value = true
   diagLoading.value = true
   try {
-    diagReport.value = await api.getSystemDiagnostics()
+    const res = await api.getSystemDiagnostics()
+    if (isUnmounted || seq !== diagSeq) return
+    diagReport.value = res
   } catch (e: any) {
-    toast(e?.message || '运行系统体检失败', 'error')
+    if (!isUnmounted && seq === diagSeq) {
+      toast(e?.message || '运行系统体检失败', 'error')
+    }
   } finally {
-    diagLoading.value = false
+    if (seq === diagSeq) diagLoading.value = false
   }
 }
 
 function jumpFromDiagnostic(tab: string) {
-  diagModalOpen.value = false
+  closeDiagnosticsModal()
   if (tab) emit('navigate', tab)
 }
 
@@ -106,16 +134,13 @@ const totalAutoReplyHits = computed(() =>
 
 const avgAccountHealth = computed(() => {
   if (store.accounts.length === 0) return null
-  const density = new Map<string, number>()
-  for (const a of store.accounts) {
-    const k = formatProxyEndpointKey(a.connection)
-    if (k) density.set(k, (density.get(k) || 0) + 1)
-  }
+  const density = computeActiveProxyDensity(store.accounts, store.settings)
   const qMap = new Map(todayQuotas.value.map((q) => [q.account_id, q]))
   let sum = 0
   for (const a of store.accounts) {
-    const k = formatProxyEndpointKey(a.connection)
-    sum += computeAccountHealthScore(a, k ? density.get(k) || 0 : 0, qMap.get(a.id)).score
+    const k = resolveAccountProxyEndpointKey(a.connection, store.settings)
+    const shareCnt = !isAccountUnavailable(a.status) && k ? density.get(k) || 0 : 0
+    sum += computeAccountHealthScore(a, shareCnt, qMap.get(a.id)).score
   }
   return Math.round(sum / store.accounts.length)
 })
@@ -189,8 +214,9 @@ async function rebalanceOverloadedProxies() {
       message: `当前有 ${proxyOverloads.value.length} 个代理出口挂载 ≥ 4 个账号。系统将把独立代理节点的超额账号（保留每节点 ≤ 3 号）自动迁往代理池内负载最轻且测速健康的空闲节点，并重置对应长连接。确认执行？`,
       confirmText: '立即均衡分流',
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     const res = await api.rebalanceOverloadedProxies(3)
+    if (isUnmounted) return
     if (res.rebalanced > 0) {
       const remHint =
         res.remaining_overloaded > 0
@@ -207,9 +233,9 @@ async function rebalanceOverloadedProxies() {
     }
     await refreshAll()
   } catch (e: any) {
-    toast(e.message || '代理均衡分流失败', 'error')
+    if (!isUnmounted) toast(e?.message || '代理均衡分流失败', 'error')
   } finally {
-    rebalancingProxies.value = false
+    if (!isUnmounted) rebalancingProxies.value = false
   }
 }
 </script>
@@ -454,29 +480,35 @@ async function rebalanceOverloadedProxies() {
         </div>
       </button>
 
-      <!-- KPI 3: 转化与触达（管理/运营：CRM 线索 + 私信去重；客服：私信去重 + 回访） -->
+      <!-- KPI 3: 转化与触达（管理/运营：CRM 线索 + 私信去重；客服：预约客户回访待办） -->
       <button
         type="button"
         class="card-interactive group flex flex-col justify-between p-4 text-left"
-        @click="isSupportRole ? emit('navigate', 'history') : drillLeads({ tab: 'pool' })"
+        @click="isSupportRole ? (dueFollowUps > 0 ? openDueFollowUps() : emit('navigate', 'history')) : drillLeads({ tab: 'pool' })"
       >
         <div class="flex items-center justify-between gap-2">
           <span class="text-[12px] font-medium text-[var(--muted)]">
-            {{ isSupportRole ? '私信防重账本' : 'CRM 线索与触达' }}
+            {{ isSupportRole ? '预约客户回访' : 'CRM 线索与触达' }}
           </span>
           <span class="flex h-7 w-7 items-center justify-center rounded-[8px] bg-[var(--surface-alt)] text-[var(--ink-secondary)] transition-colors group-hover:text-[var(--accent)]">
-            <Crosshair class="h-3.5 w-3.5" />
+            <Bell v-if="isSupportRole" class="h-3.5 w-3.5" />
+            <Crosshair v-else class="h-3.5 w-3.5" />
           </span>
         </div>
         <template v-if="isSupportRole">
           <div class="mt-3 flex items-baseline gap-2">
             <span class="tabular-nums text-[32px] font-bold leading-none tracking-[-0.03em] text-[var(--ink)]">
-              {{ store.dashboard?.dedup_sent ?? store.dedup.sent }}
+              {{ dueFollowUps }}
             </span>
-            <span class="text-[11.5px] text-[var(--muted)]">已送达</span>
+            <span
+              class="badge !px-1.5 !py-0 !text-[10.5px]"
+              :class="dueFollowUps > 0 ? 'badge-amber' : 'badge-green'"
+            >
+              {{ dueFollowUps > 0 ? '到期需处理' : '暂无逾期' }}
+            </span>
           </div>
           <div class="mt-2.5 text-[11.5px] text-[var(--muted)] tabular-nums">
-            待确认 {{ store.dashboard?.dedup_pending ?? store.dedup.pending }} · 到期回访 {{ dueFollowUps }}
+            {{ dueFollowUps > 0 ? '点击直达待回访会话列表' : '点击进入聚合收件箱接待客户' }}
           </div>
         </template>
         <template v-else>
@@ -777,7 +809,7 @@ async function rebalanceOverloadedProxies() {
       class="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      @click.self="diagModalOpen = false"
+      @click.self="closeDiagnosticsModal"
     >
       <div class="modal-panel flex max-h-[85vh] w-full max-w-2xl flex-col overflow-hidden">
         <div class="flex items-start justify-between gap-3 border-b border-[var(--line-subtle)] px-5 py-4">
@@ -799,7 +831,7 @@ async function rebalanceOverloadedProxies() {
             >
               {{ diagLoading ? '巡检中…' : '重新体检' }}
             </button>
-            <button type="button" class="btn btn-ghost btn-xs" @click="diagModalOpen = false">
+            <button type="button" class="btn btn-ghost btn-xs" @click="closeDiagnosticsModal">
               <X class="h-4 w-4" />
             </button>
           </div>

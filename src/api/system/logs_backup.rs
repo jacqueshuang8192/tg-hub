@@ -30,12 +30,15 @@ pub struct LogsQuery {
     pub q: Option<String>,
 }
 
-fn normalize_log_preset(raw: Option<&str>) -> Option<String> {
+fn normalize_log_preset(raw: Option<&str>) -> AppResult<Option<String>> {
     match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-        Some("errors") => Some("errors".to_string()),
-        Some("audit") => Some("audit".to_string()),
-        Some("bot") => Some("bot".to_string()),
-        _ => None,
+        None | Some("") | Some("all") => Ok(None),
+        Some("errors") => Ok(Some("errors".to_string())),
+        Some("audit") => Ok(Some("audit".to_string())),
+        Some("bot") => Ok(Some("bot".to_string())),
+        Some(other) => Err(AppError::bad_request(format!(
+            "不支持的日志预设视图「{other}」，仅允许 errors / audit / bot"
+        ))),
     }
 }
 
@@ -73,11 +76,12 @@ pub(crate) fn validate_log_filter(q: &LogsQuery) -> AppResult<LogFilter> {
             return Err(AppError::bad_request("开始日期不能晚于结束日期"));
         }
     }
+    let preset = normalize_log_preset(q.preset.as_deref())?;
     Ok(LogFilter {
         phone: q.phone.clone(),
         state: q.state.clone(),
         operator: q.operator.clone(),
-        preset: normalize_log_preset(q.preset.as_deref()),
+        preset,
         date_from: parsed_from.map(|d| d.format("%Y-%m-%d").to_string()),
         date_to: parsed_to.map(|d| d.format("%Y-%m-%d").to_string()),
         q: q.q.clone(),
@@ -621,14 +625,35 @@ pub async fn restore_backup_zip(
             }
         }
     }
+    // 若备份中包含托管 Bot，核对并停止已暂停/Token 异常的旧轮询协程，防止幽灵轮询
+    if report.managed_bots > 0 {
+        let st_rec = state.storage.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::telegram::bot_ops::BotRunnerManager::global().reconcile_with_storage(&st_rec);
+        })
+        .await;
+    }
 
-    let del_suffix = if report.pending_auto_deletes > 0 {
-        format!("、待自毁队列 {} 条", report.pending_auto_deletes)
-    } else {
+    let mut extra_parts: Vec<String> = Vec::new();
+    if report.managed_bots > 0 {
+        extra_parts.push(format!("托管 Bot {} 个", report.managed_bots));
+    }
+    if report.bot_subscribers > 0 {
+        extra_parts.push(format!("Bot 订阅者 {} 条", report.bot_subscribers));
+    }
+    if report.pending_auto_deletes > 0 {
+        extra_parts.push(format!("待自毁队列 {} 条", report.pending_auto_deletes));
+    }
+    if report.pending_bot_auto_deletes > 0 {
+        extra_parts.push(format!("Bot 待自毁 {} 条", report.pending_bot_auto_deletes));
+    }
+    let extra_suffix = if extra_parts.is_empty() {
         String::new()
+    } else {
+        format!("、{}", extra_parts.join("、"))
     };
     let msg = format!(
-        "恢复完成（{}）：全局设置 {} 项、模板 {} 条、目标组 {} 条、搬运预设 {} 条、群资产标注 {} 条、定时计划 {} 条、自动回复规则 {} 条、AI 知识库 {} 条、API Key {} 个、团队子账号 {} 个、防重记录 {} 条、每日配额 {} 条、线索池 {} 条、客服会话备注 {} 条、代理资产池 {} 条{del_suffix}",
+        "恢复完成（{}）：全局设置 {} 项、模板 {} 条、目标组 {} 条、搬运预设 {} 条、群资产标注 {} 条、定时计划 {} 条、自动回复规则 {} 条、AI 知识库 {} 条、API Key {} 个、团队子账号 {} 个、防重记录 {} 条、每日配额 {} 条、线索池 {} 条、客服会话备注 {} 条、代理资产池 {} 条{extra_suffix}",
         if report.source_format == "json_snapshot" {
             "MySQL JSON 快照"
         } else {
@@ -1069,13 +1094,33 @@ pub async fn restore_local_backup(
             }
         }
     }
-    let del_suffix = if report.pending_auto_deletes > 0 {
-        format!("、待自毁 {}", report.pending_auto_deletes)
-    } else {
+    if report.managed_bots > 0 {
+        let st_rec = state.storage.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::telegram::bot_ops::BotRunnerManager::global().reconcile_with_storage(&st_rec);
+        })
+        .await;
+    }
+    let mut extra_parts: Vec<String> = Vec::new();
+    if report.managed_bots > 0 {
+        extra_parts.push(format!("托管 Bot {}", report.managed_bots));
+    }
+    if report.bot_subscribers > 0 {
+        extra_parts.push(format!("Bot 订阅者 {}", report.bot_subscribers));
+    }
+    if report.pending_auto_deletes > 0 {
+        extra_parts.push(format!("待自毁 {}", report.pending_auto_deletes));
+    }
+    if report.pending_bot_auto_deletes > 0 {
+        extra_parts.push(format!("Bot 待自毁 {}", report.pending_bot_auto_deletes));
+    }
+    let extra_suffix = if extra_parts.is_empty() {
         String::new()
+    } else {
+        format!("、{}", extra_parts.join("、"))
     };
     let msg = format!(
-        "已从本地快照 {safe_name} 恢复：设置 {}、模板 {}、预设 {}、搬运预设 {}、群标注 {}、定时 {}、自动回复 {}、知识库 {}、API Key {}、子账号 {}、防重 {}、配额 {}、线索池 {}、会话备注 {}、代理池 {}{del_suffix}",
+        "已从本地快照 {safe_name} 恢复：设置 {}、模板 {}、预设 {}、搬运预设 {}、群标注 {}、定时 {}、自动回复 {}、知识库 {}、API Key {}、子账号 {}、防重 {}、配额 {}、线索池 {}、会话备注 {}、代理池 {}{extra_suffix}",
         report.settings,
         report.templates,
         report.target_presets,
@@ -1306,7 +1351,10 @@ pub async fn system_metrics(
         let accounts_valid = accounts.iter().filter(|a| a.status == "可用").count();
         let accounts_restricted = accounts
             .iter()
-            .filter(|a| a.restriction_status == "双向受限" || a.restriction_status == "永久受限")
+            .filter(|a| {
+                !matches!(a.status.as_str(), "登录失效" | "疑似冻结")
+                    && crate::models::is_restricted_account_status(&a.restriction_status)
+            })
             .count();
         let accounts_frozen = accounts
             .iter()
@@ -1380,7 +1428,7 @@ pub async fn system_metrics(
         let bots_polling = crate::telegram::bot_ops::BotRunnerManager::global().active_count();
         let bots_webhook_hosted = managed_bots
             .iter()
-            .filter(|b| !b.webhook_url.trim().is_empty())
+            .filter(|b| b.status != "Token异常" && !b.webhook_url.trim().is_empty())
             .count();
         let all_bot_subs = storage.list_all_bot_subscribers().unwrap_or_default();
         let bot_subscribers_total = all_bot_subs.len();
@@ -1576,7 +1624,12 @@ pub async fn cancel_pending_auto_deletes_handler(
     let keys: Vec<(String, i64, i32)> = req
         .items
         .into_iter()
-        .filter(|it| !it.account_id.trim().is_empty() && it.msg_id > 0)
+        .filter(|it| {
+            !it.account_id.trim().is_empty()
+                && it.group_id != 0
+                && it.group_id != i64::MIN
+                && it.msg_id > 0
+        })
         .map(|it| (it.account_id.trim().to_string(), it.group_id, it.msg_id))
         .collect();
     if raw_non_empty && keys.is_empty() {

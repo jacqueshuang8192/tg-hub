@@ -4,7 +4,7 @@
  *
  * 支持「代理池一对一/循环分配」与「统一设置全局/直连/共享独立代理」两种批量更新模式。
  */
-import { ref, watch } from 'vue'
+import { onBeforeUnmount, ref, watch } from 'vue'
 import { api, type AccountConnection, type ProxyType } from '../../api/client'
 import { toast } from '../../stores/app'
 import { useEscapeKey } from '../../composables/useEscapeKey'
@@ -33,6 +33,10 @@ const singleConn = ref<AccountConnection>({
   password_required: false,
 })
 const busy = ref(false)
+let isUnmounted = false
+onBeforeUnmount(() => {
+  isUnmounted = true
+})
 
 useEscapeKey(
   () => props.open && !busy.value,
@@ -72,6 +76,13 @@ async function submit() {
       return toast('代理端口需为 1–65535 之间的整数', 'error')
     }
   }
+  const rawPort = Number(singleConn.value.port)
+  const cleanSingleConn: AccountConnection = {
+    ...singleConn.value,
+    addr: singleConn.value.addr.trim(),
+    username: singleConn.value.username.trim(),
+    port: Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 1080,
+  }
   busy.value = true
   try {
     const res = await api.batchUpdateConnection(
@@ -86,15 +97,16 @@ async function submit() {
         : {
             account_ids: props.accountIds,
             mode: 'single',
-            connection: singleConn.value,
+            connection: cleanSingleConn,
           },
     )
+    if (isUnmounted) return
     toast(`已为 ${res.updated} 个账号更新连接配置`, 'success')
     emit('close')
   } catch (e: any) {
-    toast(e.message || '批量配置代理失败', 'error')
+    if (!isUnmounted) toast(e?.message || '批量配置代理失败', 'error')
   } finally {
-    busy.value = false
+    if (!isUnmounted) busy.value = false
   }
 }
 </script>
@@ -170,7 +182,7 @@ async function submit() {
               {{ opt.l }}
             </button>
           </div>
-          <div v-if="singleConn.mode === 'proxy'" class="surface-muted grid grid-cols-2 gap-2.5 p-3">
+          <form v-if="singleConn.mode === 'proxy'" class="surface-muted grid grid-cols-2 gap-2.5 p-3" @submit.prevent="submit">
             <AppSelect
               v-model="singleConn.proxy_type"
               :options="[
@@ -180,9 +192,9 @@ async function submit() {
             />
             <input v-model.number="singleConn.port" type="number" class="input tabular-nums" placeholder="端口" />
             <input v-model="singleConn.addr" class="input mono col-span-2" placeholder="代理 IP 或域名" />
-            <input v-model="singleConn.username" class="input" placeholder="用户名（可选）" />
-            <input v-model="singleConn.password" type="password" class="input" placeholder="密码（可选）" />
-          </div>
+            <input v-model="singleConn.username" class="input" autocomplete="off" placeholder="用户名（可选）" />
+            <input v-model="singleConn.password" type="password" autocomplete="new-password" class="input" placeholder="密码（可选）" />
+          </form>
         </template>
       </div>
       <div class="mt-6 flex justify-end gap-2">

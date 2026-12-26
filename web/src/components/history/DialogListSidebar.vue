@@ -8,9 +8,12 @@
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
+  Archive,
+  ArchiveRestore,
   ArrowRightLeft,
   ArrowUpDown,
   Bell,
+  BellOff,
   Bookmark,
   CheckCheck,
   CheckSquare,
@@ -19,9 +22,11 @@ import {
   Folder,
   Inbox,
   KeyRound,
+  Mail,
   Pin,
   RefreshCw,
   Search,
+  Send,
   Shield,
   Shuffle,
   UserCheck,
@@ -73,11 +78,14 @@ const emit = defineEmits<{
   (e: 'dialog-resolved', dialog: DialogSummary): void
   (e: 'notes-updated', notes: DialogNoteRecord[]): void
   (e: 'dialogs-marked-read', dialogIds: number[]): void
+  (e: 'dialogs-marked-unread', dialogIds: number[]): void
   (e: 'inbox-item-marked-read', payload: { accountId: string; dialogId: number }): void
+  (e: 'inbox-item-marked-unread', payload: { accountId: string; dialogId: number }): void
 }>()
 
 const dialogFilter = ref<DialogFilter>('all')
 const dialogSearch = ref('')
+const dialogUnreadOnly = ref(false)
 const showArchived = ref(true)
 const showNewChat = ref(false)
 const newChatUsername = ref('')
@@ -100,6 +108,17 @@ const unreadCountInCurrentFilter = computed(() =>
   ).length,
 )
 
+const unreadCountInVisibleScope = computed(() => {
+  const folder = activeFolder.value
+  return props.dialogs.filter((d) => {
+    if (d.unread_count <= 0) return false
+    if (folder && !dialogMatchesFolder(d, folder)) return false
+    if (!showArchived.value && d.archived) return false
+    if (dialogFilter.value !== 'all' && d.dialog_type !== dialogFilter.value) return false
+    return true
+  }).length
+})
+
 async function handleMarkAllReadInScope() {
   if (!props.selectedAccountId || markingAllRead.value) return
   const unreadCnt = unreadCountInCurrentFilter.value
@@ -114,24 +133,37 @@ async function handleMarkAllReadInScope() {
     bot: '官方 / Bot',
   }
   const scopeLabel = scopeLabelMap[dialogFilter.value]
-  const ok = await askConfirm({
-    title: `一键清空「${scopeLabel}」未读红点？`,
-    message: `即将把当前账号「${scopeLabel}」中 ${unreadCnt} 个未读对话在 Telegram 服务端批量标记为已读（单批最多 100 条）。确认继续？`,
-    confirmText: `全部标已读 (${Math.min(unreadCnt, 100)})`,
-  })
-  if (!ok) return
+  const reqAcc = props.selectedAccountId
   markingAllRead.value = true
   try {
-    const res = await api.markAllDialogsRead(props.selectedAccountId, {
+    const ok = await askConfirm({
+      title: `一键清空「${scopeLabel}」未读红点？`,
+      message: `即将把当前账号「${scopeLabel}」中 ${unreadCnt} 个未读对话在 Telegram 服务端批量标记为已读（单批最多 100 条）。确认继续？`,
+      confirmText: `全部标已读 (${Math.min(unreadCnt, 100)})`,
+    })
+    if (!ok || isUnmounted) return
+    const res = await api.markAllDialogsRead(reqAcc, {
       scope: dialogFilter.value,
       limit: 100,
     })
+    if (isUnmounted) return
     if (res.marked_dialog_ids?.length) {
-      emit('dialogs-marked-read', res.marked_dialog_ids)
+      const lastIdByDialog = new Map<number, number>()
+      if (props.selectedAccountId === reqAcc) {
+        for (const d of props.dialogs) {
+          if (d.last_message_id > 0) lastIdByDialog.set(d.dialog_id, d.last_message_id)
+        }
+      }
+      for (const did of res.marked_dialog_ids) {
+        syncInboxItemUnread(reqAcc, did, 0, lastIdByDialog.get(did))
+      }
+      if (props.selectedAccountId === reqAcc) {
+        emit('dialogs-marked-read', res.marked_dialog_ids)
+      }
     }
     toast(res.message || `已清理 ${res.marked_count} 个未读对话`, 'success')
   } catch (e: any) {
-    toast(e?.message || '批量标记已读失败', 'error')
+    if (!isUnmounted) toast(e?.message || '批量标记已读失败', 'error')
   } finally {
     markingAllRead.value = false
   }
@@ -208,9 +240,11 @@ async function submitSaveDialogFolder() {
       exclude_read: newFolderExcludeRead.value,
       exclude_archived: newFolderExcludeArchived.value,
     })
-    accountFolders.value = res.folders || []
-    showFolderComposer.value = false
-    newFolderTitle.value = ''
+    if (props.selectedAccountId === accId) {
+      accountFolders.value = res.folders || []
+      showFolderComposer.value = false
+      newFolderTitle.value = ''
+    }
     toast(res.message || `已创建原生文件夹「${title}」`, 'success')
   } catch (e: any) {
     toast(e?.message || '创建 Telegram 原生文件夹失败', 'error')
@@ -222,14 +256,20 @@ async function submitSaveDialogFolder() {
 async function handleDeleteDialogFolder(folder: DialogFolderInfo) {
   const accId = props.selectedAccountId
   if (!accId || deletingFolderId.value !== null || folder.is_chatlist) return
-  if (!window.confirm(`确定从该 Telegram 账号删除原生聊天文件夹「${folder.title}」？（仅删除分类文件夹，不删除聊天记录）`)) {
-    return
-  }
   deletingFolderId.value = folder.id
   try {
+    const confirmed = await askConfirm({
+      title: '删除 Telegram 原生聊天文件夹',
+      message: `确定从该 Telegram 账号删除原生聊天文件夹「${folder.title}」？（仅删除分类文件夹，不删除任何聊天记录）`,
+      confirmText: '确认删除',
+      danger: true,
+    })
+    if (!confirmed) return
     const res = await api.deleteAccountDialogFolder(accId, folder.id)
-    accountFolders.value = res.folders || []
-    if (activeFolderId.value === folder.id) activeFolderId.value = null
+    if (props.selectedAccountId === accId) {
+      accountFolders.value = res.folders || []
+      if (activeFolderId.value === folder.id) activeFolderId.value = null
+    }
     toast(res.message || `已移除文件夹「${folder.title}」`, 'success')
   } catch (e: any) {
     toast(e?.message || '删除文件夹失败', 'error')
@@ -379,7 +419,8 @@ const inboxLoading = ref(false)
 const inboxError = ref('')
 const inboxUnreadOnly = ref(false)
 const inboxPrivateOnly = ref(true)
-const inboxTagFilter = ref('')
+const inboxIncludeArchived = ref(false)
+const inboxScopeFilter = ref('')
 const inboxClaimFilter = ref<'all' | 'unread' | 'unclaimed' | 'mine' | 'followup'>('all')
 const inboxSortMode = ref<'newest' | 'sla_wait'>('newest')
 const autoAssigning = ref(false)
@@ -437,6 +478,24 @@ const availableAccountTags = computed(() => {
     }
   }
   return Array.from(counts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+})
+
+const eligibleInboxAccounts = computed(() =>
+  store.accounts.filter((a) => !isAccountUnavailable(a.status)),
+)
+
+const inboxScopeOptions = computed(() => {
+  const opts: { value: string; label: string }[] = [{ value: '', label: '全部账号' }]
+  for (const [tg, cnt] of availableAccountTags.value) {
+    opts.push({ value: `tag:${tg}`, label: `#${tg} (${cnt})` })
+  }
+  if (availableAccountTags.value.length > 0) {
+    opts.push({ value: 'tag:__untagged__', label: '未分组账号' })
+  }
+  for (const a of eligibleInboxAccounts.value) {
+    opts.push({ value: `acc:${a.id}`, label: `单号 · ${accountLabel(a)}` })
+  }
+  return opts
 })
 
 /** 复用单一 AudioContext 播放清脆双音节提示音，防止反复创建上下文触发浏览器 6 实例上限。 */
@@ -530,6 +589,7 @@ const filteredDialogs = computed(() => {
   return props.dialogs.filter((d) => {
     if (folder && !dialogMatchesFolder(d, folder)) return false
     if (!showArchived.value && d.archived) return false
+    if (dialogUnreadOnly.value && d.unread_count <= 0) return false
     if (dialogFilter.value !== 'all' && d.dialog_type !== dialogFilter.value) return false
     if (!q) return true
     return (
@@ -542,6 +602,12 @@ const filteredDialogs = computed(() => {
   })
 })
 
+const inboxBaseItems = computed(() =>
+  inboxUnreadOnly.value
+    ? inboxItems.value.filter((item) => item.unread_count > 0)
+    : inboxItems.value,
+)
+
 const inboxClaimCounts = computed(() => {
   let unread = 0
   let unclaimed = 0
@@ -549,8 +615,8 @@ const inboxClaimCounts = computed(() => {
   let followup = 0
   let slaCritical = 0
   const meLower = (store.username || '').trim().toLowerCase()
-  for (const item of inboxItems.value) {
-    if (item.unread_count > 0 || item.otp_code) unread += 1
+  for (const item of inboxBaseItems.value) {
+    if (item.unread_count > 0) unread += 1
     const dn = noteForDialog(item.account_id, item.dialog_id)
     const assignee = (dn?.assignee || '').trim()
     if (!assignee) unclaimed += 1
@@ -558,16 +624,16 @@ const inboxClaimCounts = computed(() => {
     if (dn?.follow_up_at?.trim()) followup += 1
     if (slaWaitInfo(item).level === 'critical') slaCritical += 1
   }
-  return { all: inboxItems.value.length, unread, unclaimed, mine, followup, slaCritical }
+  return { all: inboxBaseItems.value.length, unread, unclaimed, mine, followup, slaCritical }
 })
 
 const filteredInbox = computed(() => {
   const q = inboxSearch.value.trim().toLowerCase()
   const meLower = (store.username || '').trim().toLowerCase()
-  const list = inboxItems.value.filter((item) => {
+  const list = inboxBaseItems.value.filter((item) => {
     const dn = noteForDialog(item.account_id, item.dialog_id)
     const assignee = (dn?.assignee || '').trim()
-    if (inboxClaimFilter.value === 'unread' && item.unread_count === 0 && !item.otp_code) {
+    if (inboxClaimFilter.value === 'unread' && item.unread_count <= 0) {
       return false
     }
     if (inboxClaimFilter.value === 'unclaimed' && assignee) return false
@@ -653,18 +719,113 @@ const filteredUnreadInboxItems = computed(() =>
   filteredInbox.value.filter((it) => it.unread_count > 0),
 )
 
-function syncInboxItemUnread(accountId: string, dialogId: number, nextUnread: number) {
+// 记录刚被手动/自动标已读或标未读的会话水位（含在途 RPC 态与 8s Telegram 服务端读态同步宽限窗），
+// 避免在途或紧邻后台巡检回写旧未读数把刚标已读的对话重新弹回「未读」，或把刚标未读的对话误压回「已读」。
+const POST_MARK_READ_GRACE_MS = 8_000
+const recentlyMarkedRead = new Map<
+  string,
+  { lastMessageId: number; markedAt: number; pending: boolean }
+>()
+const recentlyMarkedUnread = new Map<string, { markedAt: number; pending: boolean }>()
+
+function syncInboxItemUnread(
+  accountId: string,
+  dialogId: number,
+  nextUnread: number,
+  lastMessageId?: number,
+  pending = false,
+  recordGrace = true,
+) {
   const safeNext = Math.max(0, Math.floor(Number(nextUnread) || 0))
+  const key = `${accountId}:${dialogId}`
   let delta = 0
+  let matchedLastMsgId = lastMessageId && lastMessageId > 0 ? lastMessageId : 0
   for (const it of inboxItems.value) {
     if (it.account_id === accountId && it.dialog_id === dialogId) {
       delta += safeNext - (it.unread_count || 0)
       it.unread_count = safeNext
+      if (it.last_message_id > matchedLastMsgId) {
+        matchedLastMsgId = it.last_message_id
+      }
     }
+  }
+  if (!recordGrace) {
+    // RPC 失败回滚路径：清除在途/宽限标记而不反向污染另一侧状态缓存
+    recentlyMarkedRead.delete(key)
+    recentlyMarkedUnread.delete(key)
+  } else if (safeNext === 0) {
+    recentlyMarkedUnread.delete(key)
+    const prev = recentlyMarkedRead.get(key)
+    recentlyMarkedRead.set(key, {
+      lastMessageId: Math.max(matchedLastMsgId, prev?.lastMessageId ?? 0),
+      markedAt: Date.now(),
+      pending,
+    })
+    if (
+      (inboxUnreadOnly.value || inboxClaimFilter.value === 'unread') &&
+      inboxSelectedKeys.value.has(key)
+    ) {
+      const nextSel = new Set(inboxSelectedKeys.value)
+      nextSel.delete(key)
+      inboxSelectedKeys.value = nextSel
+    }
+  } else {
+    recentlyMarkedRead.delete(key)
+    recentlyMarkedUnread.set(key, { markedAt: Date.now(), pending })
   }
   if (delta !== 0) {
     inboxTotalUnread.value = Math.max(0, inboxTotalUnread.value + delta)
     syncDocumentTitleUnread(inboxTotalUnread.value)
+  }
+}
+
+function syncInboxItemArchived(accountId: string, dialogId: number, archived: boolean) {
+  const key = `${accountId}:${dialogId}`
+  if (archived && !inboxIncludeArchived.value) {
+    let removedUnread = 0
+    const nextList: UnifiedInboxItem[] = []
+    for (const it of inboxItems.value) {
+      if (it.account_id === accountId && it.dialog_id === dialogId) {
+        removedUnread += Math.max(0, it.unread_count || 0)
+      } else {
+        nextList.push(it)
+      }
+    }
+    if (nextList.length !== inboxItems.value.length) {
+      inboxItems.value = nextList
+      if (removedUnread > 0) {
+        inboxTotalUnread.value = Math.max(0, inboxTotalUnread.value - removedUnread)
+        syncDocumentTitleUnread(inboxTotalUnread.value)
+      }
+    }
+    if (inboxSelectedKeys.value.has(key)) {
+      const nextSel = new Set(inboxSelectedKeys.value)
+      nextSel.delete(key)
+      inboxSelectedKeys.value = nextSel
+    }
+  } else {
+    for (const it of inboxItems.value) {
+      if (it.account_id === accountId && it.dialog_id === dialogId) {
+        it.archived = archived
+      }
+    }
+  }
+}
+
+function syncInboxItemPreview(
+  accountId: string,
+  dialogId: number,
+  preview: { lastMessageId?: number; text?: string; time?: string; ts?: number },
+) {
+  for (const it of inboxItems.value) {
+    if (it.account_id === accountId && it.dialog_id === dialogId) {
+      if (preview.lastMessageId && preview.lastMessageId > it.last_message_id) {
+        it.last_message_id = preview.lastMessageId
+      }
+      if (preview.text !== undefined) it.last_message_text = preview.text
+      if (preview.time !== undefined) it.last_message_time = preview.time
+      if (preview.ts !== undefined) it.last_message_ts = preview.ts
+    }
   }
 }
 
@@ -673,16 +834,49 @@ async function markSingleInboxItemRead(item: UnifiedInboxItem, e: MouseEvent) {
   if (item.unread_count <= 0) return
   const key = inboxItemKey(item)
   if (markingOneKeys.value.has(key)) return
+  const prevUnread = item.unread_count
   const nextBusy = new Set(markingOneKeys.value)
   nextBusy.add(key)
   markingOneKeys.value = nextBusy
+  // 先登记在途 pending=true 并乐观清零未读，阻断并发 30s 后台巡检把该项写回未读
+  syncInboxItemUnread(item.account_id, item.dialog_id, 0, item.last_message_id, true)
   try {
-    await api.markDialogRead(item.account_id, item.dialog_id, item.access_hash)
-    syncInboxItemUnread(item.account_id, item.dialog_id, 0)
+    await api.markDialogRead(item.account_id, item.dialog_id, item.access_hash, item.last_message_id)
+    syncInboxItemUnread(item.account_id, item.dialog_id, 0, item.last_message_id, false)
     emit('inbox-item-marked-read', { accountId: item.account_id, dialogId: item.dialog_id })
     toast(`已将「${item.title}」标为已读`, 'success')
   } catch (err: any) {
+    syncInboxItemUnread(item.account_id, item.dialog_id, prevUnread, undefined, false, false)
     toast(err?.message || '标记已读失败', 'error')
+  } finally {
+    const done = new Set(markingOneKeys.value)
+    done.delete(key)
+    markingOneKeys.value = done
+  }
+}
+
+async function markSingleInboxItemUnread(item: UnifiedInboxItem, e: MouseEvent) {
+  e.stopPropagation()
+  if (item.unread_count > 0) return
+  const key = inboxItemKey(item)
+  if (markingOneKeys.value.has(key)) return
+  const nextBusy = new Set(markingOneKeys.value)
+  nextBusy.add(key)
+  markingOneKeys.value = nextBusy
+  syncInboxItemUnread(item.account_id, item.dialog_id, 1, undefined, true)
+  try {
+    await api.performDialogAction(item.account_id, {
+      dialog_id: item.dialog_id,
+      access_hash: item.access_hash,
+      action: 'mark_unread',
+      dialog_title: item.title,
+    })
+    syncInboxItemUnread(item.account_id, item.dialog_id, 1, undefined, false)
+    emit('inbox-item-marked-unread', { accountId: item.account_id, dialogId: item.dialog_id })
+    toast(`已将「${item.title}」标为未读`, 'success')
+  } catch (err: any) {
+    syncInboxItemUnread(item.account_id, item.dialog_id, 0, undefined, false, false)
+    toast(err?.message || '标记未读失败', 'error')
   } finally {
     const done = new Set(markingOneKeys.value)
     done.delete(key)
@@ -696,16 +890,59 @@ async function markSingleDialogRead(d: DialogSummary, e: MouseEvent) {
   const reqAcc = props.selectedAccountId
   const key = `${reqAcc}:${d.dialog_id}`
   if (markingOneKeys.value.has(key)) return
+  const prevUnread = d.unread_count
   const nextBusy = new Set(markingOneKeys.value)
   nextBusy.add(key)
   markingOneKeys.value = nextBusy
+  syncInboxItemUnread(reqAcc, d.dialog_id, 0, d.last_message_id, true)
   try {
-    await api.markDialogRead(reqAcc, d.dialog_id, d.access_hash)
-    syncInboxItemUnread(reqAcc, d.dialog_id, 0)
-    emit('dialogs-marked-read', [d.dialog_id])
+    await api.markDialogRead(reqAcc, d.dialog_id, d.access_hash, d.last_message_id)
+    if (isUnmounted) return
+    syncInboxItemUnread(reqAcc, d.dialog_id, 0, d.last_message_id, false)
+    if (props.selectedAccountId === reqAcc) {
+      emit('dialogs-marked-read', [d.dialog_id])
+    }
     toast(`已将「${d.title}」标为已读`, 'success')
   } catch (err: any) {
-    toast(err?.message || '标记已读失败', 'error')
+    if (!isUnmounted) {
+      syncInboxItemUnread(reqAcc, d.dialog_id, prevUnread, undefined, false, false)
+      toast(err?.message || '标记已读失败', 'error')
+    }
+  } finally {
+    const done = new Set(markingOneKeys.value)
+    done.delete(key)
+    markingOneKeys.value = done
+  }
+}
+
+async function markSingleDialogUnread(d: DialogSummary, e: MouseEvent) {
+  e.stopPropagation()
+  if (!props.selectedAccountId || d.unread_count > 0) return
+  const reqAcc = props.selectedAccountId
+  const key = `${reqAcc}:${d.dialog_id}`
+  if (markingOneKeys.value.has(key)) return
+  const nextBusy = new Set(markingOneKeys.value)
+  nextBusy.add(key)
+  markingOneKeys.value = nextBusy
+  syncInboxItemUnread(reqAcc, d.dialog_id, 1, undefined, true)
+  try {
+    await api.performDialogAction(reqAcc, {
+      dialog_id: d.dialog_id,
+      access_hash: d.access_hash,
+      action: 'mark_unread',
+      dialog_title: d.title,
+    })
+    if (isUnmounted) return
+    syncInboxItemUnread(reqAcc, d.dialog_id, 1, undefined, false)
+    if (props.selectedAccountId === reqAcc) {
+      emit('dialogs-marked-unread', [d.dialog_id])
+    }
+    toast(`已将「${d.title}」标为未读`, 'success')
+  } catch (err: any) {
+    if (!isUnmounted) {
+      syncInboxItemUnread(reqAcc, d.dialog_id, 0, undefined, false, false)
+      toast(err?.message || '标记未读失败', 'error')
+    }
   } finally {
     const done = new Set(markingOneKeys.value)
     done.delete(key)
@@ -718,26 +955,40 @@ async function markAllVisibleInboxRead() {
   const unreadTargets = filteredUnreadInboxItems.value.slice(0, 50)
   if (unreadTargets.length === 0) return toast('当前列表没有未读对话', 'info')
   const totalUnreadRows = filteredUnreadInboxItems.value.length
-  const ok = await askConfirm({
-    title: '一键将聚合收件箱未读标为已读',
-    message: `即将把当前列表中 ${unreadTargets.length} 条未读对话${totalUnreadRows > 50 ? `（共 ${totalUnreadRows} 条，单批最多处理 50 条）` : ''}在 Telegram 服务端标记为已读。确认继续？`,
-    confirmText: `确认标已读 (${unreadTargets.length})`,
-  })
-  if (!ok) return
   markingAllInboxRead.value = true
+  const prevUnreadByKey = new Map<string, number>()
+  let pendingApplied = false
   try {
+    const ok = await askConfirm({
+      title: '一键将聚合收件箱未读标为已读',
+      message: `即将把当前列表中 ${unreadTargets.length} 条未读对话${totalUnreadRows > 50 ? `（共 ${totalUnreadRows} 条，单批最多处理 50 条）` : ''}在 Telegram 服务端标记为已读。确认继续？`,
+      confirmText: `确认标已读 (${unreadTargets.length})`,
+    })
+    if (!ok) return
+    for (const it of unreadTargets) {
+      prevUnreadByKey.set(inboxItemKey(it), it.unread_count)
+      syncInboxItemUnread(it.account_id, it.dialog_id, 0, it.last_message_id, true)
+    }
+    pendingApplied = true
     const res = await api.batchInboxAction({
       action: 'mark_read',
       items: unreadTargets.map((it) => ({
         account_id: it.account_id,
         dialog_id: it.dialog_id,
         access_hash: it.access_hash,
+        max_id: it.last_message_id > 0 ? it.last_message_id : undefined,
       })),
     })
-    if (res.succeeded_items?.length) {
-      for (const done of res.succeeded_items) {
-        syncInboxItemUnread(done.account_id, done.dialog_id, 0)
-        emit('inbox-item-marked-read', { accountId: done.account_id, dialogId: done.dialog_id })
+    const succeededSet = new Set(
+      (res.succeeded_items || []).map((done) => `${done.account_id}:${done.dialog_id}`),
+    )
+    for (const it of unreadTargets) {
+      const k = inboxItemKey(it)
+      if (succeededSet.has(k)) {
+        syncInboxItemUnread(it.account_id, it.dialog_id, 0, it.last_message_id, false)
+        emit('inbox-item-marked-read', { accountId: it.account_id, dialogId: it.dialog_id })
+      } else {
+        syncInboxItemUnread(it.account_id, it.dialog_id, prevUnreadByKey.get(k) ?? 1, undefined, false, false)
       }
     }
     toast(
@@ -745,45 +996,203 @@ async function markAllVisibleInboxRead() {
       res.failed > 0 ? 'info' : 'success',
     )
   } catch (err: any) {
+    if (pendingApplied) {
+      for (const it of unreadTargets) {
+        const prev = prevUnreadByKey.get(inboxItemKey(it)) ?? 1
+        syncInboxItemUnread(it.account_id, it.dialog_id, prev, undefined, false, false)
+      }
+    }
     toast(err?.message || '批量标记已读失败', 'error')
   } finally {
     markingAllInboxRead.value = false
   }
 }
 
-async function runInboxBatchAction(action: 'mark_read' | 'claim' | 'resolve') {
+const batchReplyOpen = ref(false)
+const batchReplyText = ref('')
+const batchReplyParseMode = ref<'plain' | 'markdown' | 'html'>('plain')
+const batchReplySilent = ref(false)
+const batchReplyNoWebpage = ref(false)
+const batchReplyAutoMarkRead = ref(true)
+
+const batchReplyTargets = computed(() => visibleSelectedInboxItems.value.slice(0, 30))
+const batchReplyDistinctAccounts = computed(
+  () => new Set(batchReplyTargets.value.map((it) => it.account_id)).size,
+)
+
+function openBatchReplyModal() {
+  if (visibleSelectedInboxItems.value.length === 0) {
+    return toast('请先勾选要批量群回的对话', 'info')
+  }
+  batchReplyOpen.value = true
+}
+
+function insertBatchReplyToken(token: string) {
+  batchReplyText.value = batchReplyText.value
+    ? `${batchReplyText.value}${batchReplyText.value.endsWith(' ') || batchReplyText.value.endsWith('\n') ? '' : ' '}${token}`
+    : token
+}
+
+function applyBatchReplyTemplate(templateId: string) {
+  const tpl = store.templates.find((t) => t.id === templateId)
+  if (!tpl) return
+  batchReplyText.value = tpl.content
+}
+
+async function submitInboxBatchReply() {
+  if (inboxBatchBusy.value) return
+  const targets = batchReplyTargets.value
+  if (targets.length === 0) return toast('请先勾选要回复的对话', 'info')
+  const trimmed = batchReplyText.value.trim()
+  if (!trimmed) return toast('请输入批量群回正文', 'error')
+
+  inboxBatchBusy.value = true
+  try {
+    const ok = await askConfirm({
+      title: '确认跨账号批量群回',
+      message: `即将通过 ${batchReplyDistinctAccounts.value} 个账号向选中的 ${targets.length} 条对话分别发送个性化回复（同账号自动串行限速防风控，支持 Spintax 随机变体）${batchReplyAutoMarkRead.value ? '，并在发送后自动标记为已读' : ''}。确认立即发送？`,
+      confirmText: `确认群回 (${targets.length})`,
+    })
+    if (!ok) return
+    const lastIdByKey = new Map<string, number>(
+      targets.map((it) => [inboxItemKey(it), it.last_message_id]),
+    )
+    const res = await api.batchInboxAction({
+      action: 'reply',
+      text: trimmed,
+      parse_mode: batchReplyParseMode.value,
+      silent: batchReplySilent.value,
+      no_webpage: batchReplyNoWebpage.value,
+      auto_mark_read: batchReplyAutoMarkRead.value,
+      items: targets.map((it) => ({
+        account_id: it.account_id,
+        dialog_id: it.dialog_id,
+        access_hash: it.access_hash,
+        max_id: it.last_message_id > 0 ? it.last_message_id : undefined,
+        title: it.title || '',
+        username: it.username || '',
+      })),
+    })
+    if (res.updated_notes?.length) {
+      emit('notes-updated', res.updated_notes)
+    }
+    if (batchReplyAutoMarkRead.value && res.succeeded_items?.length) {
+      for (const done of res.succeeded_items) {
+        const lastMsgId = lastIdByKey.get(`${done.account_id}:${done.dialog_id}`)
+        syncInboxItemUnread(done.account_id, done.dialog_id, 0, lastMsgId)
+        emit('inbox-item-marked-read', { accountId: done.account_id, dialogId: done.dialog_id })
+      }
+    }
+    const crmPart = (res.crm_advanced_count || 0) > 0 ? `，自动推进 CRM ${res.crm_advanced_count} 条` : ''
+    const failPart = res.failed > 0 ? `，失败 ${res.failed} 条` : ''
+    toast(`批量群回完成：成功 ${res.succeeded} 条${failPart}${crmPart}`, res.failed > 0 ? 'info' : 'success')
+    batchReplyOpen.value = false
+    batchReplyText.value = ''
+    inboxSelectedKeys.value = new Set()
+    inboxBatchMode.value = false
+  } catch (e: any) {
+    toast(e?.message || '批量群回失败', 'error')
+  } finally {
+    inboxBatchBusy.value = false
+  }
+}
+
+async function runInboxBatchAction(
+  action: 'mark_read' | 'mark_unread' | 'claim' | 'resolve' | 'archive' | 'unarchive' | 'mute' | 'unmute',
+) {
   if (inboxBatchBusy.value) return
   const targets = visibleSelectedInboxItems.value.slice(0, 50)
   if (targets.length === 0) return toast('请先勾选要批量处理的对话', 'info')
   inboxBatchBusy.value = true
+  const prevUnreadByKey = new Map<string, number>()
+  let pendingReadApplied = false
+  let pendingUnreadApplied = false
   try {
+    if (action === 'archive' || action === 'mute') {
+      const ok = await askConfirm({
+        title: action === 'archive' ? '批量归档对话' : '批量静音对话通知',
+        message: `即将把已选的 ${targets.length} 条对话在对应 Telegram 账号服务端${action === 'archive' ? '移入归档文件夹' : '设为永久静音'}。确认继续？`,
+        confirmText: action === 'archive' ? `确认归档 (${targets.length})` : `确认静音 (${targets.length})`,
+      })
+      if (!ok) return
+    }
+    if (action === 'mark_read') {
+      for (const it of targets) {
+        prevUnreadByKey.set(inboxItemKey(it), it.unread_count)
+        syncInboxItemUnread(it.account_id, it.dialog_id, 0, it.last_message_id, true)
+      }
+      pendingReadApplied = true
+    } else if (action === 'mark_unread') {
+      for (const it of targets) {
+        prevUnreadByKey.set(inboxItemKey(it), it.unread_count)
+        syncInboxItemUnread(it.account_id, it.dialog_id, Math.max(1, it.unread_count || 1), undefined, true)
+      }
+      pendingUnreadApplied = true
+    }
     const res = await api.batchInboxAction({
       action,
       items: targets.map((it) => ({
         account_id: it.account_id,
         dialog_id: it.dialog_id,
         access_hash: it.access_hash,
+        max_id: action === 'mark_read' && it.last_message_id > 0 ? it.last_message_id : undefined,
       })),
     })
     if (res.updated_notes?.length) {
       emit('notes-updated', res.updated_notes)
     }
-    if (action === 'mark_read' && res.succeeded_items?.length) {
+    const succeededSet = new Set(
+      (res.succeeded_items || []).map((done) => `${done.account_id}:${done.dialog_id}`),
+    )
+    if (action === 'mark_read') {
+      for (const it of targets) {
+        const k = inboxItemKey(it)
+        if (succeededSet.has(k)) {
+          syncInboxItemUnread(it.account_id, it.dialog_id, 0, it.last_message_id, false)
+          emit('inbox-item-marked-read', { accountId: it.account_id, dialogId: it.dialog_id })
+        } else {
+          syncInboxItemUnread(it.account_id, it.dialog_id, prevUnreadByKey.get(k) ?? 0, undefined, false, false)
+        }
+      }
+    } else if (action === 'mark_unread') {
+      for (const it of targets) {
+        const k = inboxItemKey(it)
+        if (succeededSet.has(k)) {
+          syncInboxItemUnread(it.account_id, it.dialog_id, Math.max(1, prevUnreadByKey.get(k) || 1), undefined, false)
+          emit('inbox-item-marked-unread', { accountId: it.account_id, dialogId: it.dialog_id })
+        } else {
+          syncInboxItemUnread(it.account_id, it.dialog_id, prevUnreadByKey.get(k) ?? 0, undefined, false, false)
+        }
+      }
+    } else if ((action === 'archive' || action === 'unarchive') && res.succeeded_items?.length) {
       for (const done of res.succeeded_items) {
-        syncInboxItemUnread(done.account_id, done.dialog_id, 0)
-        emit('inbox-item-marked-read', { accountId: done.account_id, dialogId: done.dialog_id })
+        syncInboxItemArchived(done.account_id, done.dialog_id, action === 'archive')
       }
     }
-    const actionLabel =
-      action === 'mark_read' ? '标记已读' : action === 'claim' ? '认领给我' : '标记已解决'
+    const actionLabelMap: Record<typeof action, string> = {
+      mark_read: '标记已读',
+      mark_unread: '标记未读',
+      claim: '认领给我',
+      resolve: '标记已解决',
+      archive: '归档',
+      unarchive: '取消归档',
+      mute: '静音',
+      unmute: '取消静音',
+    }
     toast(
-      `已批量${actionLabel} ${res.succeeded} 条对话${res.failed > 0 ? `（失败 ${res.failed} 条）` : ''}`,
+      `已批量${actionLabelMap[action]} ${res.succeeded} 条对话${res.failed > 0 ? `（失败 ${res.failed} 条）` : ''}`,
       res.failed > 0 ? 'info' : 'success',
     )
     inboxSelectedKeys.value = new Set()
     inboxBatchMode.value = false
   } catch (e: any) {
-    toast(e.message || '批量处理收件箱失败', 'error')
+    if (pendingReadApplied || pendingUnreadApplied) {
+      for (const it of targets) {
+        const prev = prevUnreadByKey.get(inboxItemKey(it)) ?? 0
+        syncInboxItemUnread(it.account_id, it.dialog_id, prev, undefined, false, false)
+      }
+    }
+    toast(e?.message || '批量处理收件箱失败', 'error')
   } finally {
     inboxBatchBusy.value = false
   }
@@ -802,6 +1211,7 @@ async function runRoundRobinAutoAssign() {
   autoAssigning.value = true
   try {
     const res = await api.autoAssignInbox({ items: targets })
+    if (isUnmounted) return
     if (res.updated_notes?.length) {
       emit('notes-updated', res.updated_notes)
     }
@@ -815,7 +1225,7 @@ async function runRoundRobinAutoAssign() {
       'success',
     )
   } catch (e: any) {
-    toast(e.message || '一键均衡派单失败', 'error')
+    if (!isUnmounted) toast(e?.message || '一键均衡派单失败', 'error')
   } finally {
     autoAssigning.value = false
   }
@@ -844,21 +1254,68 @@ async function loadUnifiedInbox(silent = false) {
     return
   }
   const gen = ++inboxReqGen
+  const reqStartedAt = Date.now()
   inboxLoading.value = true
   if (!silent) inboxError.value = ''
   try {
+    const scope = inboxScopeFilter.value
+    const accountIds = scope.startsWith('acc:') ? [scope.slice(4)] : undefined
+    const tag = scope.startsWith('tag:') ? scope.slice(4) : undefined
     const res = await api.unifiedInbox({
       unread_only: inboxUnreadOnly.value,
       private_only: inboxPrivateOnly.value,
-      tag: inboxTagFilter.value || undefined,
+      include_archived: inboxIncludeArchived.value,
+      account_ids: accountIds,
+      tag,
       limit_per_account: 40,
     })
     if (isUnmounted || gen !== inboxReqGen) return
+    const nowMs = Date.now()
+    for (const [k, rec] of recentlyMarkedRead.entries()) {
+      if (!rec.pending && nowMs - rec.markedAt > 60_000) recentlyMarkedRead.delete(k)
+      else if (rec.pending && nowMs - rec.markedAt > 45_000) recentlyMarkedRead.delete(k)
+    }
+    for (const [k, rec] of recentlyMarkedUnread.entries()) {
+      if (!rec.pending && nowMs - rec.markedAt > 60_000) recentlyMarkedUnread.delete(k)
+      else if (rec.pending && nowMs - rec.markedAt > 45_000) recentlyMarkedUnread.delete(k)
+    }
+    let reconciledUnreadDelta = 0
+    const reconciledItems: UnifiedInboxItem[] = []
+    for (const raw of res.items) {
+      const key = `${raw.account_id}:${raw.dialog_id}`
+      const rec = recentlyMarkedRead.get(key)
+      const unreadRec = recentlyMarkedUnread.get(key)
+      const item = { ...raw }
+      if (
+        rec &&
+        (rec.pending || reqStartedAt <= rec.markedAt + POST_MARK_READ_GRACE_MS) &&
+        (rec.lastMessageId <= 0 || item.last_message_id <= rec.lastMessageId)
+      ) {
+        if (item.unread_count > 0) {
+          reconciledUnreadDelta += item.unread_count
+          item.unread_count = 0
+        }
+      } else if (
+        unreadRec &&
+        (unreadRec.pending || reqStartedAt <= unreadRec.markedAt + POST_MARK_READ_GRACE_MS) &&
+        item.unread_count <= 0
+      ) {
+        item.unread_count = 1
+        reconciledUnreadDelta -= 1
+      }
+      // 在途标已读项保留在 inboxItems（由 inboxBaseItems 隐藏），以便 RPC 失败时能够无损回滚未读数
+      if (inboxUnreadOnly.value && item.unread_count <= 0 && !rec?.pending) {
+        continue
+      }
+      reconciledItems.push(item)
+    }
+    const effectiveTotalUnread = Math.max(0, res.total_unread - reconciledUnreadDelta)
+
     const prevLoaded = inboxLoadedOnce.value
     const nextKeys = new Set<string>()
     const freshItems: UnifiedInboxItem[] = []
-    for (const item of res.items) {
-      if (item.unread_count > 0 || item.otp_code) {
+    for (const item of reconciledItems) {
+      if (item.unread_count > 0) {
         const sig = `${item.account_id}:${item.dialog_id}:${item.last_message_id}`
         nextKeys.add(sig)
         if (prevLoaded && !lastInboxSnapshotKeys.has(sig)) {
@@ -868,13 +1325,20 @@ async function loadUnifiedInbox(silent = false) {
     }
     lastInboxSnapshotKeys = nextKeys
 
-    inboxItems.value = res.items
+    inboxItems.value = reconciledItems
+    if (inboxSelectedKeys.value.size > 0) {
+      const liveItemKeys = new Set(reconciledItems.map((it) => inboxItemKey(it)))
+      const prunedSel = new Set(Array.from(inboxSelectedKeys.value).filter((k) => liveItemKeys.has(k)))
+      if (prunedSel.size !== inboxSelectedKeys.value.size) {
+        inboxSelectedKeys.value = prunedSel
+      }
+    }
     inboxScanned.value = res.scanned_accounts
     inboxEligibleTotal.value = res.total_eligible_accounts ?? res.scanned_accounts
     inboxFailed.value = res.failed_accounts
-    inboxTotalUnread.value = res.total_unread
+    inboxTotalUnread.value = effectiveTotalUnread
     inboxLoadedOnce.value = true
-    syncDocumentTitleUnread(res.total_unread)
+    syncDocumentTitleUnread(effectiveTotalUnread)
 
     if (silent && freshItems.length > 0 && inboxSoundEnabled.value) {
       playSubtleChime()
@@ -884,7 +1348,7 @@ async function loadUnifiedInbox(silent = false) {
           ? `收到验证码 ${first.otp_code} · ${first.account_label}`
           : `新消息 · ${first.title}`
         const body = first.otp_code
-          ? `来自 777000 官方通知（共 ${res.total_unread} 条未读）`
+          ? `来自 777000 官方通知（共 ${effectiveTotalUnread} 条未读）`
           : `${first.account_label}：${(first.last_message_text || '新媒体消息').slice(0, 72)}${
               freshItems.length > 1 ? `（另有 ${freshItems.length - 1} 条新会话）` : ''
             }`
@@ -901,7 +1365,7 @@ async function loadUnifiedInbox(silent = false) {
     }
   } catch (e: any) {
     if (!isUnmounted && !silent && gen === inboxReqGen) {
-      inboxError.value = e.message || '加载全号聚合收件箱失败'
+      inboxError.value = e?.message || '加载全号聚合收件箱失败'
       toast(inboxError.value, 'error')
     }
   } finally {
@@ -1033,17 +1497,26 @@ watch(
   },
 )
 
-watch(availableAccountTags, (tags) => {
-  if (
-    inboxTagFilter.value &&
-    inboxTagFilter.value !== '__untagged__' &&
-    !tags.some(([tg]) => tg === inboxTagFilter.value)
-  ) {
-    inboxTagFilter.value = ''
+watch([availableAccountTags, eligibleInboxAccounts], ([tags, accs]) => {
+  const cur = inboxScopeFilter.value
+  if (!cur) return
+  if (cur.startsWith('tag:')) {
+    const tg = cur.slice(4)
+    if (tg !== '__untagged__' && !tags.some(([name]) => name === tg)) {
+      inboxScopeFilter.value = ''
+    }
+  } else if (cur.startsWith('acc:')) {
+    const aid = cur.slice(4)
+    if (!accs.some((a) => a.id === aid)) {
+      inboxScopeFilter.value = ''
+    }
   }
 })
 
-watch([inboxUnreadOnly, inboxPrivateOnly, inboxTagFilter], () => {
+watch([inboxUnreadOnly, inboxPrivateOnly, inboxIncludeArchived, inboxScopeFilter], () => {
+  if (inboxSelectedKeys.value.size > 0) {
+    inboxSelectedKeys.value = new Set()
+  }
   if (props.sidebarMode === 'inbox') {
     loadUnifiedInbox(false)
   }
@@ -1074,7 +1547,7 @@ async function startNewChatByUsername() {
     emit('dialog-resolved', res.dialog)
     toast(`已打开与 ${res.dialog.title} 的对话`, 'success')
   } catch (e: any) {
-    if (!isUnmounted) toast(e.message || '查找用户失败', 'error')
+    if (!isUnmounted) toast(e?.message || '查找用户失败', 'error')
   } finally {
     resolvingChat.value = false
   }
@@ -1130,7 +1603,63 @@ function stepDialog(delta: -1 | 1): boolean {
   return true
 }
 
-defineExpose({ stepDialog, syncInboxItemUnread })
+/** 除当前正在查看的对话外，当前模式下剩余未读会话条数（供顶部「下一未读」快捷按钮展示）。 */
+const remainingUnreadCount = computed(() => {
+  if (props.sidebarMode === 'inbox') {
+    return filteredInbox.value.filter(
+      (it) =>
+        it.unread_count > 0 &&
+        !(it.account_id === props.selectedAccountId && it.dialog_id === props.activeDialogId),
+    ).length
+  }
+  return filteredDialogs.value.filter(
+    (d) => d.unread_count > 0 && d.dialog_id !== props.activeDialogId,
+  ).length
+})
+
+/** 一键跳转至下一条未读对话（Alt+N / 头部「下一未读」按钮，同时兼容聚合收件箱与单号模式）。 */
+function stepNextUnread(): boolean {
+  if (props.sidebarMode === 'inbox') {
+    const list = filteredInbox.value
+    if (list.length === 0) return false
+    const curIdx = list.findIndex(
+      (it) => it.account_id === props.selectedAccountId && it.dialog_id === props.activeDialogId,
+    )
+    for (let step = 1; step <= list.length; step++) {
+      const idx = (curIdx + step + list.length) % list.length
+      const cand = list[idx]
+      if (
+        cand.unread_count > 0 &&
+        !(cand.account_id === props.selectedAccountId && cand.dialog_id === props.activeDialogId)
+      ) {
+        emit('select-inbox-item', cand)
+        return true
+      }
+    }
+    return false
+  }
+  const list = filteredDialogs.value
+  if (list.length === 0) return false
+  const curIdx = list.findIndex((d) => d.dialog_id === props.activeDialogId)
+  for (let step = 1; step <= list.length; step++) {
+    const idx = (curIdx + step + list.length) % list.length
+    const cand = list[idx]
+    if (cand.unread_count > 0 && cand.dialog_id !== props.activeDialogId) {
+      emit('select-dialog', cand)
+      return true
+    }
+  }
+  return false
+}
+
+defineExpose({
+  stepDialog,
+  stepNextUnread,
+  remainingUnreadCount,
+  syncInboxItemUnread,
+  syncInboxItemArchived,
+  syncInboxItemPreview,
+})
 </script>
 
 <template>
@@ -1403,6 +1932,16 @@ defineExpose({ stepDialog, syncInboxItemUnread })
             v-if="!globalSearchMode"
             type="button"
             class="btn btn-xs shrink-0"
+            :class="dialogUnreadOnly ? '!bg-[var(--accent)] !text-[var(--accent-ink)]' : ''"
+            title="仅显示当前可见筛选范围内含有未读消息的对话"
+            @click="dialogUnreadOnly = !dialogUnreadOnly"
+          >
+            仅未读<template v-if="unreadCountInVisibleScope > 0"> {{ unreadCountInVisibleScope }}</template>
+          </button>
+          <button
+            v-if="!globalSearchMode"
+            type="button"
+            class="btn btn-xs shrink-0"
             :class="showArchived ? '!bg-[var(--ink-field)] !text-[var(--ink-field-text)]' : ''"
             title="切换是否显示已归档对话"
             @click="showArchived = !showArchived"
@@ -1418,11 +1957,18 @@ defineExpose({ stepDialog, syncInboxItemUnread })
           <div class="flex flex-wrap items-center gap-2.5">
             <label class="flex cursor-pointer items-center gap-1 text-[var(--ink-secondary)]">
               <input v-model="inboxUnreadOnly" type="checkbox" />
-              <span>仅未读/验证码</span>
+              <span>仅未读</span>
             </label>
             <label class="flex cursor-pointer items-center gap-1 text-[var(--ink-secondary)]">
               <input v-model="inboxPrivateOnly" type="checkbox" />
               <span>仅私聊</span>
+            </label>
+            <label
+              class="flex cursor-pointer items-center gap-1 text-[var(--ink-secondary)]"
+              title="开启后同时扫描 Telegram 已归档文件夹中的会话，便于查找或批量解档"
+            >
+              <input v-model="inboxIncludeArchived" type="checkbox" />
+              <span>含归档</span>
             </label>
           </div>
           <div class="flex items-center gap-1.5">
@@ -1464,16 +2010,12 @@ defineExpose({ stepDialog, syncInboxItemUnread })
 
         <div class="flex items-center gap-1.5">
           <AppSelect
-            v-if="availableAccountTags.length > 0"
-            v-model="inboxTagFilter"
-            :options="[
-              { value: '', label: '全部账号组' },
-              ...availableAccountTags.map(([tg, cnt]) => ({ value: tg, label: `#${tg} (${cnt})` })),
-              { value: '__untagged__', label: '未分组账号' },
-            ]"
+            v-if="inboxScopeOptions.length > 1"
+            v-model="inboxScopeFilter"
+            :options="inboxScopeOptions"
             size="sm"
-            class="!w-32 shrink-0"
-            title="按账号标签筛选收件箱扫描范围（号池超过 48 号时建议按标签分组值守）"
+            class="!w-36 shrink-0"
+            title="按账号标签组或指定单个账号筛选收件箱扫描范围（号池超过 48 号时建议分组值守）"
           />
           <div class="relative flex-1">
             <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
@@ -1588,9 +2130,9 @@ defineExpose({ stepDialog, syncInboxItemUnread })
         <!-- 收件箱批量操作条 -->
         <div
           v-if="inboxBatchMode"
-          class="flex flex-wrap items-center justify-between gap-1.5 rounded-[6px] border border-[var(--accent-ring)] bg-[var(--accent-soft)] px-2.5 py-1.5 text-[11px]"
+          class="space-y-1.5 rounded-[6px] border border-[var(--accent-ring)] bg-[var(--accent-soft)] px-2.5 py-2 text-[11px]"
         >
-          <div class="flex items-center gap-2">
+          <div class="flex flex-wrap items-center justify-between gap-1.5">
             <label class="flex cursor-pointer items-center gap-1 font-medium text-[var(--accent)]">
               <input
                 type="checkbox"
@@ -1600,6 +2142,16 @@ defineExpose({ stepDialog, syncInboxItemUnread })
               />
               <span class="tabular-nums">已选 {{ visibleSelectedInboxItems.length }}</span>
             </label>
+            <button
+              type="button"
+              class="btn btn-primary btn-xs"
+              :disabled="inboxBatchBusy || visibleSelectedInboxItems.length === 0"
+              title="跨账号向选中客户批量发送个性化 Spintax 回复（同账号串行限速，单批上限 30 条）"
+              @click="openBatchReplyModal"
+            >
+              <Send class="h-3 w-3" />
+              批量群回
+            </button>
           </div>
           <div class="flex flex-wrap items-center gap-1">
             <button
@@ -1610,6 +2162,15 @@ defineExpose({ stepDialog, syncInboxItemUnread })
             >
               <CheckCheck class="h-3 w-3" />
               标已读
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs"
+              :disabled="inboxBatchBusy || visibleSelectedInboxItems.length === 0"
+              @click="runInboxBatchAction('mark_unread')"
+            >
+              <Mail class="h-3 w-3" />
+              标未读
             </button>
             <button
               type="button"
@@ -1627,6 +2188,46 @@ defineExpose({ stepDialog, syncInboxItemUnread })
               @click="runInboxBatchAction('resolve')"
             >
               标已解决
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs"
+              :disabled="inboxBatchBusy || visibleSelectedInboxItems.length === 0"
+              title="将已选对话批量移入 Telegram 归档文件夹"
+              @click="runInboxBatchAction('archive')"
+            >
+              <Archive class="h-3 w-3" />
+              归档
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs"
+              :disabled="inboxBatchBusy || visibleSelectedInboxItems.length === 0"
+              title="将已选对话移回主对话列表"
+              @click="runInboxBatchAction('unarchive')"
+            >
+              <ArchiveRestore class="h-3 w-3" />
+              解档
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs"
+              :disabled="inboxBatchBusy || visibleSelectedInboxItems.length === 0"
+              title="将已选对话设为永久静音"
+              @click="runInboxBatchAction('mute')"
+            >
+              <BellOff class="h-3 w-3" />
+              静音
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs"
+              :disabled="inboxBatchBusy || visibleSelectedInboxItems.length === 0"
+              title="恢复已选对话通知提醒"
+              @click="runInboxBatchAction('unmute')"
+            >
+              <Bell class="h-3 w-3" />
+              取消静音
             </button>
           </div>
         </div>
@@ -1714,7 +2315,7 @@ defineExpose({ stepDialog, syncInboxItemUnread })
           v-for="d in filteredDialogs"
           :key="d.dialog_id"
           type="button"
-          class="flex w-full cursor-pointer items-center gap-3 rounded-[6px] px-2.5 py-2.5 text-left transition-colors"
+          class="group flex w-full cursor-pointer items-center gap-3 rounded-[6px] px-2.5 py-2.5 text-left transition-colors"
           :class="
             activeDialogId === d.dialog_id
               ? 'bg-[var(--accent-soft)] text-[var(--ink)] ring-1 ring-inset ring-[var(--accent-ring)]'
@@ -1788,6 +2389,18 @@ defineExpose({ stepDialog, syncInboxItemUnread })
                   <CheckCheck class="h-3 w-3" :class="{ 'animate-pulse': markingOneKeys.has(`${selectedAccountId}:${d.dialog_id}`) }" />
                 </span>
               </div>
+              <span
+                v-else-if="!d.is_self"
+                role="button"
+                tabindex="0"
+                class="inline-flex h-5 shrink-0 items-center justify-center rounded-[4px] border border-[var(--line-subtle)] bg-[var(--surface)] px-1 text-[10px] text-[var(--muted)] opacity-0 transition hover:border-[var(--accent)] hover:text-[var(--accent)] group-hover:opacity-100 focus:opacity-100"
+                :class="markingOneKeys.has(`${selectedAccountId}:${d.dialog_id}`) ? 'pointer-events-none !opacity-50' : ''"
+                title="手动标记此对话为未读（方便稍后跟进）"
+                @click.stop="markSingleDialogUnread(d, $event)"
+                @keydown.enter.stop.prevent="markSingleDialogUnread(d, $event as any)"
+              >
+                <Mail class="h-3 w-3" :class="{ 'animate-pulse': markingOneKeys.has(`${selectedAccountId}:${d.dialog_id}`) }" />
+              </span>
             </div>
           </div>
         </button>
@@ -1815,7 +2428,7 @@ defineExpose({ stepDialog, syncInboxItemUnread })
         {{ inboxError }}
       </div>
       <div v-else-if="filteredInbox.length === 0" class="p-10 text-center text-xs text-[var(--muted)]">
-        {{ inboxUnreadOnly ? '全部账号均无未读私聊或新验证码' : '暂无聚合对话记录' }}
+        {{ inboxUnreadOnly ? '全部账号均无未读对话' : '暂无聚合对话记录' }}
       </div>
 
       <div v-else class="space-y-0.5">
@@ -1823,7 +2436,7 @@ defineExpose({ stepDialog, syncInboxItemUnread })
           v-for="item in filteredInbox"
           :key="`${item.account_id}-${item.dialog_id}`"
           type="button"
-          class="flex w-full cursor-pointer items-start gap-2.5 rounded-[6px] px-2.5 py-2.5 text-left transition-colors"
+          class="group flex w-full cursor-pointer items-start gap-2.5 rounded-[6px] px-2.5 py-2.5 text-left transition-colors"
           :class="
             inboxBatchMode && inboxSelectedKeys.has(inboxItemKey(item))
               ? 'bg-[var(--accent-soft)] text-[var(--ink)] ring-1 ring-inset ring-[var(--accent-ring)]'
@@ -1863,6 +2476,12 @@ defineExpose({ stepDialog, syncInboxItemUnread })
             <div class="mt-0.5 flex flex-wrap items-center gap-1 text-[10.5px] opacity-85">
               <span class="mono truncate rounded-[3px] bg-black/8 px-1.5 py-0.5 dark:bg-white/10">
                 {{ item.account_label }}
+              </span>
+              <span
+                v-if="item.archived"
+                class="shrink-0 rounded-[3px] bg-[var(--surface-alt)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--muted)]"
+              >
+                归档
               </span>
               <span
                 v-if="noteForDialog(item.account_id, item.dialog_id)?.assignee"
@@ -1920,6 +2539,19 @@ defineExpose({ stepDialog, syncInboxItemUnread })
                   <span>{{ markingOneKeys.has(inboxItemKey(item)) ? '…' : '已读' }}</span>
                 </span>
               </div>
+              <span
+                v-else
+                role="button"
+                tabindex="0"
+                class="ml-auto inline-flex shrink-0 items-center gap-0.5 rounded-[4px] border border-[var(--line-subtle)] bg-[var(--surface)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-[var(--muted)] opacity-0 transition hover:border-[var(--accent)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] group-hover:opacity-100 focus:opacity-100"
+                :class="markingOneKeys.has(inboxItemKey(item)) ? 'pointer-events-none !opacity-50' : ''"
+                title="手动将此已读对话重新标记为未读"
+                @click.stop="markSingleInboxItemUnread(item, $event)"
+                @keydown.enter.stop.prevent="markSingleInboxItemUnread(item, $event as any)"
+              >
+                <Mail class="h-2.5 w-2.5" :class="{ 'animate-pulse': markingOneKeys.has(inboxItemKey(item)) }" />
+                <span>{{ markingOneKeys.has(inboxItemKey(item)) ? '…' : '标未读' }}</span>
+              </span>
             </div>
 
             <div class="mt-1 truncate text-[12px] opacity-80">
@@ -1943,6 +2575,134 @@ defineExpose({ stepDialog, syncInboxItemUnread })
             </div>
           </div>
         </button>
+      </div>
+    </div>
+
+    <!-- 跨账号批量群回弹窗 -->
+    <div
+      v-if="batchReplyOpen"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      @click.self="!inboxBatchBusy && (batchReplyOpen = false)"
+    >
+      <div class="modal-panel w-full max-w-xl overflow-hidden">
+        <div class="flex items-center justify-between border-b border-[var(--line-subtle)] px-5 py-3.5">
+          <div>
+            <h3 class="text-[15px] font-semibold text-[var(--ink)]">跨账号批量群回</h3>
+            <p class="mt-0.5 text-[11.5px] text-[var(--muted)]">
+              已选 <strong class="tabular-nums text-[var(--ink)]">{{ batchReplyTargets.length }}</strong> 条对话（横跨
+              <strong class="tabular-nums text-[var(--ink)]">{{ batchReplyDistinctAccounts }}</strong> 个账号）· 同账号自动串行限速，支持 Spintax 防重复
+            </p>
+          </div>
+          <button
+            type="button"
+            class="btn btn-xs"
+            :disabled="inboxBatchBusy"
+            @click="batchReplyOpen = false"
+          >
+            <X class="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        <div class="space-y-3 p-5 text-xs">
+          <div
+            v-if="visibleSelectedInboxItems.length > 30"
+            class="rounded-[6px] border border-amber-300/70 bg-amber-50 px-3 py-2 text-[11.5px] text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-300"
+          >
+            当前勾选了 {{ visibleSelectedInboxItems.length }} 条对话，为防触发 Telegram 限流，本批仅发送前 30 条。
+          </div>
+
+          <div v-if="store.templates.length > 0" class="flex flex-wrap items-center gap-2">
+            <span class="text-[11.5px] text-[var(--muted)]">套用话术模板：</span>
+            <select
+              class="input !w-auto !py-1 text-xs"
+              :disabled="inboxBatchBusy"
+              @change="(e) => { const v = (e.target as HTMLSelectElement).value; if (v) applyBatchReplyTemplate(v); (e.target as HTMLSelectElement).value = '' }"
+            >
+              <option value="">选择已有快捷话术…</option>
+              <option v-for="tpl in store.templates" :key="tpl.id" :value="tpl.id">
+                {{ tpl.name }}
+              </option>
+            </select>
+          </div>
+
+          <div>
+            <div class="mb-1.5 flex flex-wrap items-center justify-between gap-1.5">
+              <span class="font-medium text-[var(--ink)]">群回正文</span>
+              <div class="flex flex-wrap items-center gap-1">
+                <button
+                  v-for="tk in [
+                    { label: '客户名', val: '{{name}}' },
+                    { label: '@用户名', val: '{{username}}' },
+                    { label: '日期', val: '{{date}}' },
+                    { label: '随机问候', val: '{您好|哈喽|Hi}' },
+                  ]"
+                  :key="tk.val"
+                  type="button"
+                  class="rounded border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-1.5 py-0.5 text-[10.5px] text-[var(--ink-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                  :disabled="inboxBatchBusy"
+                  @click="insertBatchReplyToken(tk.val)"
+                >
+                  + {{ tk.label }}
+                </button>
+              </div>
+            </div>
+            <textarea
+              v-model="batchReplyText"
+              rows="5"
+              class="input w-full resize-y text-[12.5px] leading-relaxed"
+              placeholder="例：{您好|哈喽} {{name}}，刚看到您的消息！请问您具体想了解哪款服务呢？"
+              :disabled="inboxBatchBusy"
+            />
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-3 rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2">
+            <div class="flex flex-wrap items-center gap-3">
+              <label class="inline-flex cursor-pointer items-center gap-1.5 text-[11.5px] text-[var(--ink-secondary)]">
+                <input v-model="batchReplyAutoMarkRead" type="checkbox" :disabled="inboxBatchBusy" />
+                <span>发后自动标已读</span>
+              </label>
+              <label class="inline-flex cursor-pointer items-center gap-1.5 text-[11.5px] text-[var(--ink-secondary)]">
+                <input v-model="batchReplySilent" type="checkbox" :disabled="inboxBatchBusy" />
+                <span>静默发送</span>
+              </label>
+              <label class="inline-flex cursor-pointer items-center gap-1.5 text-[11.5px] text-[var(--ink-secondary)]">
+                <input v-model="batchReplyNoWebpage" type="checkbox" :disabled="inboxBatchBusy" />
+                <span>关链接预览</span>
+              </label>
+            </div>
+            <select
+              v-model="batchReplyParseMode"
+              class="input !w-auto !py-1 text-[11.5px]"
+              :disabled="inboxBatchBusy"
+            >
+              <option value="plain">纯文本</option>
+              <option value="markdown">Markdown</option>
+              <option value="html">HTML</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="flex items-center justify-end gap-2 border-t border-[var(--line-subtle)] bg-[var(--surface-alt)] px-5 py-3">
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="inboxBatchBusy"
+            @click="batchReplyOpen = false"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            :disabled="inboxBatchBusy || !batchReplyText.trim() || batchReplyTargets.length === 0"
+            @click="submitInboxBatchReply"
+          >
+            <Send class="h-3.5 w-3.5" />
+            {{ inboxBatchBusy ? '发送中…' : `确认发送 (${batchReplyTargets.length})` }}
+          </button>
+        </div>
       </div>
     </div>
 

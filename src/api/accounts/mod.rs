@@ -133,6 +133,166 @@ pub(crate) fn remove_session_file_safely(allowed_roots: &[&std::path::Path], raw
         .unwrap_or(false)
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct AccountDeleteCascadeSummary {
+    pub updated_presets: usize,
+    pub deleted_presets: usize,
+    pub cleaned_relay_presets: usize,
+    pub updated_schedules: usize,
+    pub paused_schedules: usize,
+}
+
+/// 删除一个或多个协议账号后级联清理悬空引用，杜绝僵尸账号残留与定时计划静默扩权：
+/// 1. 群发目标预设 `TargetPreset.targets`：剔除已删账号条目，若预设变空则自动移除空壳预设；
+/// 2. 频道搬运预设 `RelayPreset.sources` / `targets`：剔除已删账号条目（保留关键词/替换/Bot 配置便于换号）；
+/// 3. 定时计划 `ScheduledJob`：从 `broadcast`（`targets`）、`lead_followup`（`sender_account_ids`）及
+///    `login_check`/`restriction_check`/`sync_groups`/`warmup`/`join_groups`（`account_ids`）剔除已删账号；
+///    若显式账号/目标集合因此变空且无 `account_tags` 动态标签兜底，则强制自动暂停该计划，严防空 `account_ids` 静默扩大为全量账号扫描。
+pub(crate) fn cleanup_deleted_account_references(
+    storage: &crate::storage::Storage,
+    deleted_ids: &std::collections::HashSet<String>,
+) -> AppResult<AccountDeleteCascadeSummary> {
+    if deleted_ids.is_empty() {
+        return Ok(AccountDeleteCascadeSummary::default());
+    }
+    let now = now_str();
+    let mut summary = AccountDeleteCascadeSummary::default();
+
+    for mut preset in storage.list_target_presets()? {
+        let before = preset.targets.len();
+        preset
+            .targets
+            .retain(|t| !deleted_ids.contains(t.account_id.trim()));
+        if preset.targets.len() != before {
+            if preset.targets.is_empty() {
+                let _ = storage.delete_target_preset(&preset.id)?;
+                summary.deleted_presets += 1;
+            } else {
+                preset.updated_at = now.clone();
+                storage.upsert_target_preset(&preset)?;
+                summary.updated_presets += 1;
+            }
+        }
+    }
+
+    for mut relay in storage.list_relay_presets()? {
+        let before_src = relay.sources.len();
+        let before_tgt = relay.targets.len();
+        relay
+            .sources
+            .retain(|s| !deleted_ids.contains(s.account_id.trim()));
+        relay
+            .targets
+            .retain(|t| !deleted_ids.contains(t.account_id.trim()));
+        if relay.sources.len() != before_src || relay.targets.len() != before_tgt {
+            relay.updated_at = now.clone();
+            storage.upsert_relay_preset(&relay)?;
+            summary.cleaned_relay_presets += 1;
+        }
+    }
+
+    for mut job in storage.list_scheduled_jobs()? {
+        let Some(obj) = job.payload.as_object_mut() else {
+            continue;
+        };
+        let has_account_tags = obj
+            .get("account_tags")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .any(|v| v.as_str().map(|s| !s.trim().is_empty()).unwrap_or(false))
+            })
+            .unwrap_or(false);
+
+        let mut changed = false;
+        let mut should_pause = false;
+
+        match job.job_type.as_str() {
+            "broadcast" => {
+                if let Some(arr) = obj.get_mut("targets").and_then(|v| v.as_array_mut()) {
+                    let before = arr.len();
+                    arr.retain(|v| {
+                        v.get("account_id")
+                            .and_then(|a| a.as_str())
+                            .map(|id| !deleted_ids.contains(id.trim()))
+                            .unwrap_or(true)
+                    });
+                    if arr.len() != before {
+                        changed = true;
+                        if before > 0 && arr.is_empty() {
+                            should_pause = true;
+                        }
+                    }
+                }
+                if let Some(arr) = obj
+                    .get_mut("standby_account_ids")
+                    .and_then(|v| v.as_array_mut())
+                {
+                    let before = arr.len();
+                    arr.retain(|v| {
+                        v.as_str()
+                            .map(|id| !deleted_ids.contains(id.trim()))
+                            .unwrap_or(true)
+                    });
+                    if arr.len() != before {
+                        changed = true;
+                    }
+                }
+            }
+            "lead_followup" => {
+                if let Some(arr) = obj
+                    .get_mut("sender_account_ids")
+                    .and_then(|v| v.as_array_mut())
+                {
+                    let before = arr.len();
+                    arr.retain(|v| {
+                        v.as_str()
+                            .map(|id| !deleted_ids.contains(id.trim()))
+                            .unwrap_or(true)
+                    });
+                    if arr.len() != before {
+                        changed = true;
+                        if before > 0 && arr.is_empty() && !has_account_tags {
+                            should_pause = true;
+                        }
+                    }
+                }
+            }
+            "login_check" | "restriction_check" | "sync_groups" | "warmup" | "join_groups" => {
+                if let Some(arr) = obj.get_mut("account_ids").and_then(|v| v.as_array_mut()) {
+                    let before = arr.len();
+                    arr.retain(|v| {
+                        v.as_str()
+                            .map(|id| !deleted_ids.contains(id.trim()))
+                            .unwrap_or(true)
+                    });
+                    if arr.len() != before {
+                        changed = true;
+                        if before > 0 && arr.is_empty() && !has_account_tags {
+                            should_pause = true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if !changed {
+            continue;
+        }
+        if should_pause && job.enabled {
+            job.enabled = false;
+            job.last_status = "关联账号已删除，计划已自动暂停".to_string();
+            summary.paused_schedules += 1;
+        }
+        job.updated_at = now.clone();
+        storage.upsert_scheduled_job(&job)?;
+        summary.updated_schedules += 1;
+    }
+
+    Ok(summary)
+}
+
 pub async fn delete_accounts(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
@@ -154,14 +314,20 @@ pub async fn delete_accounts(
     let storage = state.storage.clone();
     let principal_b = principal.clone();
     let remove_files = req.remove_files;
-    let (existing_ids, files_to_remove, count) = tokio::task::spawn_blocking(
-        move || -> AppResult<(Vec<String>, Vec<(String, String)>, usize)> {
+    let (existing_ids, files_to_remove, count, cascade) = tokio::task::spawn_blocking(
+        move || -> AppResult<(Vec<String>, Vec<(String, String)>, usize, AccountDeleteCascadeSummary)> {
             principal_b.ensure_account_ids_access(&storage, &ids)?;
-            // 先记录真实存在的账号 ID 与待删文件路径，待数据库事务提交成功并逐出连接池后再删盘，避免对不存在 ID 广播假删除事件
+            // 先记录真实存在的账号 ID 与待删文件路径，并拦截删除与其他隔离租户共享的账号，待数据库事务提交成功并逐出连接池后再删盘
             let mut existing_ids: Vec<String> = Vec::new();
             let mut files_to_remove: Vec<(String, String)> = Vec::new();
             for id in &ids {
                 if let Some(acc) = storage.get_account(id)? {
+                    ensure_can_delete_shared_tagged_resource(
+                        &storage,
+                        &principal_b,
+                        &acc.tags,
+                        &format!("账号 {}", acc.display_label()),
+                    )?;
                     existing_ids.push(acc.id);
                     if remove_files {
                         files_to_remove.push((acc.session_path, acc.json_path));
@@ -169,10 +335,19 @@ pub async fn delete_accounts(
                 }
             }
             if existing_ids.is_empty() {
-                return Ok((existing_ids, files_to_remove, 0));
+                return Ok((
+                    existing_ids,
+                    files_to_remove,
+                    0,
+                    AccountDeleteCascadeSummary::default(),
+                ));
             }
             let count = storage.delete_accounts(&existing_ids)?;
-            Ok((existing_ids, files_to_remove, count))
+            let deleted_set: std::collections::HashSet<String> =
+                existing_ids.iter().cloned().collect();
+            let cascade =
+                cleanup_deleted_account_references(&storage, &deleted_set).unwrap_or_default();
+            Ok((existing_ids, files_to_remove, count, cascade))
         },
     )
     .await
@@ -199,18 +374,43 @@ pub async fn delete_accounts(
         .await;
     }
     if count > 0 {
+        let mut extras = Vec::new();
+        let preset_total = cascade.updated_presets + cascade.deleted_presets;
+        if preset_total > 0 {
+            extras.push(format!("清理 {preset_total} 个目标预设"));
+        }
+        if cascade.cleaned_relay_presets > 0 {
+            extras.push(format!("精简 {} 条搬运预设", cascade.cleaned_relay_presets));
+        }
+        if cascade.paused_schedules > 0 {
+            extras.push(format!("自动暂停 {} 条无目标定时计划", cascade.paused_schedules));
+        } else if cascade.updated_schedules > 0 {
+            extras.push(format!("精简 {} 条定时计划", cascade.updated_schedules));
+        }
+        let extra_str = if extras.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", extras.join("，"))
+        };
         state.tasks.append_audit_log(
             "-",
             "批量删除账号",
             "成功",
             &format!(
-                "移除 {count} 个账号（{}本地文件）",
+                "移除 {count} 个账号（{}本地文件）{extra_str}",
                 if req.remove_files { "含" } else { "保留" }
             ),
             &principal.username,
         );
     }
-    Ok(Json(json!({ "deleted": count })))
+    Ok(Json(json!({
+        "deleted": count,
+        "updated_presets": cascade.updated_presets,
+        "deleted_presets": cascade.deleted_presets,
+        "cleaned_relay_presets": cascade.cleaned_relay_presets,
+        "updated_schedules": cascade.updated_schedules,
+        "paused_schedules": cascade.paused_schedules,
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -224,7 +424,15 @@ pub async fn update_remark(
     Path(id): Path<String>,
     Json(req): Json<UpdateRemarkReq>,
 ) -> AppResult<Json<AccountRecord>> {
-    let trimmed = req.remark.trim();
+    let clean_remark: String = req
+        .remark
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string();
+    let trimmed = clean_remark.as_str();
     if trimmed.chars().count() > 100 {
         return Err(AppError::bad_request("备注最多 100 字。"));
     }
@@ -284,6 +492,9 @@ pub async fn update_connection(
             username: conn.username.clone(),
             password: conn.password.clone(),
         })?;
+    } else {
+        // 切换为直连或全局默认时强制清除前端脱敏占位标记，防止将 password_required=true 持久化落库
+        conn.password_required = false;
     }
     let acc = state
         .storage
@@ -340,10 +551,10 @@ pub async fn batch_update_connection(
             let mut conn = req
                 .connection
                 .ok_or_else(|| AppError::bad_request("缺少连接配置"))?;
+            conn.password_required = false;
             if conn.mode == ConnectionMode::Proxy {
                 conn.addr = conn.addr.trim().to_string();
                 conn.username = conn.username.trim().to_string();
-                conn.password_required = false;
                 validate_proxy(&crate::models::ProxyConfig {
                     proxy_type: conn.proxy_type,
                     addr: conn.addr.clone(),
@@ -468,7 +679,14 @@ pub async fn batch_update_remark(
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请先勾选需要修改备注的账号"));
     }
-    let trimmed = req.remark.trim().to_string();
+    let trimmed: String = req
+        .remark
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string();
     if trimmed.chars().count() > 100 {
         return Err(AppError::bad_request("备注最多 100 字。"));
     }
@@ -513,7 +731,7 @@ pub async fn batch_update_remark(
     Ok(Json(json!({ "updated": updated })))
 }
 
-/// 规范化账号标签数组：去空格、去前导 `#`、去重、单标签最多 24 字符、单号最多 12 个标签。
+/// 规范化账号标签数组：去空格、去前导 `#`、去控制字符、去重、单标签最多 24 字符、单号最多 12 个标签。
 pub fn normalize_tags(raw: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for t in raw {
@@ -522,8 +740,11 @@ pub fn normalize_tags(raw: &[String]) -> Vec<String> {
             .trim_start_matches('#')
             .trim()
             .chars()
+            .filter(|c| !c.is_control())
             .take(24)
-            .collect();
+            .collect::<String>()
+            .trim()
+            .to_string();
         if cleaned.is_empty() {
             continue;
         }
@@ -632,6 +853,25 @@ pub(crate) fn ensure_no_cross_tenant_tag_tampering(
     Ok(())
 }
 
+/// 校验标签隔离主体是否允许删除指定带标签资源（账号或托管 Bot）：
+/// 若该资源同时带有归属其他隔离租户的受保护标签，禁止单个隔离租户直接永久删除共享资产，防止跨租户破坏他人业务。
+pub(crate) fn ensure_can_delete_shared_tagged_resource(
+    storage: &crate::storage::Storage,
+    principal: &AuthPrincipal,
+    existing_tags: &[String],
+    resource_label: &str,
+) -> AppResult<()> {
+    if !principal.is_account_scoped() || existing_tags.is_empty() {
+        return Ok(());
+    }
+    if ensure_no_cross_tenant_tag_tampering(storage, principal, existing_tags, &[]).is_err() {
+        return Err(AppError::forbidden(format!(
+            "{resource_label} 同时归属其他隔离分组，禁止跨租户直接永久删除（请联系超级管理员处理）"
+        )));
+    }
+    Ok(())
+}
+
 /// 更新单个账号的分组标签。
 pub async fn update_tags(
     State(state): State<AppState>,
@@ -648,6 +888,11 @@ pub async fn update_tags(
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     principal.ensure_account_access(&acc)?;
     let next_tags = normalize_tags(&req.tags);
+    if !req.tags.is_empty() && next_tags.is_empty() {
+        return Err(AppError::bad_request(
+            "标签不能全部为空白、纯 # 或控制字符；如需清空全部标签请传空数组 []",
+        ));
+    }
     ensure_scoped_tags_retained(&principal, &next_tags)?;
     ensure_no_cross_tenant_tag_tampering(&state.storage, &principal, &acc.tags, &next_tags)?;
     let acc = state
@@ -756,13 +1001,29 @@ pub async fn batch_update_tags(
     };
     let clean_tags = normalize_tags(&req.tags);
     let clean_remove_tags = normalize_tags(&req.remove_tags);
+    if mode == "set" && !req.tags.is_empty() && clean_tags.is_empty() {
+        return Err(AppError::bad_request(
+            "覆盖标签不能全部为空白、纯 # 或控制字符；如需清空全部标签请传空数组 []",
+        ));
+    }
     if (mode == "add" || mode == "remove") && clean_tags.is_empty() {
         return Err(AppError::bad_request(
             "请至少填写一个要追加或移除的账号标签（若要清空全部标签，请使用覆盖模式 set）",
         ));
     }
-    if mode == "replace" && clean_tags.is_empty() && clean_remove_tags.is_empty() {
-        return Err(AppError::bad_request("标签流转请至少填写要移除的旧标签或要追加的新标签"));
+    if mode == "replace" {
+        if (!req.tags.is_empty() && clean_tags.is_empty())
+            || (!req.remove_tags.is_empty() && clean_remove_tags.is_empty())
+        {
+            return Err(AppError::bad_request(
+                "标签流转参数不能全部为空白、纯 # 或控制字符",
+            ));
+        }
+        if clean_tags.is_empty() && clean_remove_tags.is_empty() {
+            return Err(AppError::bad_request(
+                "标签流转请至少填写要移除的旧标签或要追加的新标签",
+            ));
+        }
     }
     let storage = state.storage.clone();
     let principal_for_blocking = principal.clone();
@@ -855,13 +1116,16 @@ pub struct ManageAccountTagReq {
     pub sync_references: bool,
 }
 
-fn normalize_single_tag(raw: &str) -> String {
+pub(crate) fn normalize_single_tag(raw: &str) -> String {
     raw.trim()
         .trim_start_matches('#')
         .trim()
         .chars()
+        .filter(|c| !c.is_control())
         .take(24)
-        .collect()
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 /// 纯函数：将标签数组中的 `from_norm`（已剥离 `#`）替换为 `Some(to_tag)`（改名/合并）或 `None`（移除），
@@ -905,7 +1169,7 @@ pub(crate) fn rewrite_tag_list(
     Some(rebuilt)
 }
 
-/// 判断定时任务 `payload` 是否引用了指定标签（覆盖 `account_tags` / `standby_tag` / `graduate_remove_tag` / `graduate_add_tag`）。
+/// 判断定时任务 `payload` 是否引用了指定标签（覆盖 `account_tags` / `bot_tags` / `standby_tag` / `graduate_remove_tag` / `graduate_add_tag`）。
 pub(crate) fn schedule_payload_references_tag(
     payload: &serde_json::Value,
     from_norm: &str,
@@ -913,13 +1177,15 @@ pub(crate) fn schedule_payload_references_tag(
     let Some(obj) = payload.as_object() else {
         return false;
     };
-    if let Some(arr) = obj.get("account_tags").and_then(|v| v.as_array()) {
-        if arr.iter().any(|v| {
-            v.as_str()
-                .map(|s| normalize_single_tag(s).eq_ignore_ascii_case(from_norm))
-                .unwrap_or(false)
-        }) {
-            return true;
+    for arr_key in ["account_tags", "bot_tags"] {
+        if let Some(arr) = obj.get(arr_key).and_then(|v| v.as_array()) {
+            if arr.iter().any(|v| {
+                v.as_str()
+                    .map(|s| normalize_single_tag(s).eq_ignore_ascii_case(from_norm))
+                    .unwrap_or(false)
+            }) {
+                return true;
+            }
         }
     }
     for key in ["standby_tag", "graduate_remove_tag", "graduate_add_tag"] {
@@ -944,22 +1210,24 @@ pub(crate) fn rewrite_schedule_payload_tag(
     let mut obj = orig_obj.clone();
     let mut changed = false;
 
-    if let Some(arr) = obj.get("account_tags").and_then(|v| v.as_array()) {
-        let cur: Vec<String> = arr
-            .iter()
-            .filter_map(|v| v.as_str().map(String::from))
-            .collect();
-        if let Some(next_tags) = rewrite_tag_list(&cur, from_norm, Some(to_tag), 32) {
-            obj.insert(
-                "account_tags".to_string(),
-                serde_json::Value::Array(
-                    next_tags
-                        .into_iter()
-                        .map(serde_json::Value::String)
-                        .collect(),
-                ),
-            );
-            changed = true;
+    for arr_key in ["account_tags", "bot_tags"] {
+        if let Some(arr) = obj.get(arr_key).and_then(|v| v.as_array()) {
+            let cur: Vec<String> = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect();
+            if let Some(next_tags) = rewrite_tag_list(&cur, from_norm, Some(to_tag), 32) {
+                obj.insert(
+                    arr_key.to_string(),
+                    serde_json::Value::Array(
+                        next_tags
+                            .into_iter()
+                            .map(serde_json::Value::String)
+                            .collect(),
+                    ),
+                );
+                changed = true;
+            }
         }
     }
 
@@ -1025,28 +1293,24 @@ pub async fn manage_account_tag(
     let from_b = from_clean.clone();
     let to_b = to_clean.clone();
 
-    let (
-        updated_accounts,
-        updated_schedules,
-        updated_relay_presets,
-        updated_users,
-        updated_api_keys,
-        remaining_schedule_refs,
-        remaining_relay_preset_refs,
-        remaining_user_refs,
-        remaining_api_key_refs,
-    ) = tokio::task::spawn_blocking(
-        move || -> AppResult<(
-            Vec<AccountRecord>,
-            usize,
-            usize,
-            usize,
-            usize,
-            usize,
-            usize,
-            usize,
-            usize,
-        )> {
+    struct TagManageOutcome {
+        persisted_accounts: Vec<AccountRecord>,
+        updated_bots: usize,
+        updated_rules: usize,
+        updated_schedules: usize,
+        updated_relay_presets: usize,
+        updated_users: usize,
+        updated_api_keys: usize,
+        remaining_bot_refs: usize,
+        remaining_rule_refs: usize,
+        remaining_schedule_refs: usize,
+        remaining_relay_preset_refs: usize,
+        remaining_user_refs: usize,
+        remaining_api_key_refs: usize,
+    }
+
+    let outcome = tokio::task::spawn_blocking(
+        move || -> AppResult<TagManageOutcome> {
             let all_accounts = storage.list_accounts()?;
             let visible_accounts: Vec<AccountRecord> = all_accounts
                 .into_iter()
@@ -1083,20 +1347,66 @@ pub async fn manage_account_tag(
                 }
             }
 
+            let mut updated_bots = 0usize;
+            let mut updated_rules = 0usize;
             let mut updated_schedules = 0usize;
             let mut updated_relay_presets = 0usize;
             let mut updated_users = 0usize;
             let mut updated_api_keys = 0usize;
+            let mut remaining_bot_refs = 0usize;
+            let mut remaining_rule_refs = 0usize;
             let mut remaining_schedule_refs = 0usize;
             let mut remaining_relay_preset_refs = 0usize;
             let mut remaining_user_refs = 0usize;
             let mut remaining_api_key_refs = 0usize;
 
             let can_sync_schedule_target = sync_refs && principal_for_blocking.allows_tag(&to_b);
+            let rule_allowed_for_principal = |rule_tags: &[String]| -> bool {
+                if !principal_for_blocking.is_account_scoped() {
+                    return true;
+                }
+                !rule_tags.is_empty()
+                    && rule_tags
+                        .iter()
+                        .all(|t| principal_for_blocking.allows_tag(&normalize_single_tag(t)))
+            };
+
             if can_sync_schedule_target {
+                for bot in storage.list_managed_bots()? {
+                    if !crate::api::bots::principal_allows_bot(&principal_for_blocking, &bot) {
+                        continue;
+                    }
+                    if let Some(next_tags) = rewrite_tag_list(&bot.tags, &from_b, Some(&to_b), 12) {
+                        if ensure_scoped_tags_retained(&principal_for_blocking, &next_tags).is_ok()
+                            && ensure_no_cross_tenant_tag_tampering(
+                                &storage,
+                                &principal_for_blocking,
+                                &bot.tags,
+                                &next_tags,
+                            )
+                            .is_ok()
+                        {
+                            // 原子就地更新 Bot 标签，避免整行快照写回覆盖并发运行中的 last_update_id 与收发统计
+                            let mut changed_bot = false;
+                            let updated = storage.update_managed_bot_in_place(&bot.id, |live| {
+                                if let Some(fresh_next) =
+                                    rewrite_tag_list(&live.tags, &from_b, Some(&to_b), 12)
+                                {
+                                    live.tags = fresh_next;
+                                    live.updated_at = now.clone();
+                                    changed_bot = true;
+                                }
+                            })?;
+                            if updated.is_some() && changed_bot {
+                                updated_bots += 1;
+                            }
+                        }
+                    }
+                }
                 for mut job in storage.list_scheduled_jobs()? {
                     if principal_for_blocking.is_account_scoped()
-                        && !crate::api::system::templates_schedules::schedule_allowed_for_principal(
+                        && !crate::api::system::templates_schedules::schedule_allowed_for_principal_with_storage(
+                            &storage,
                             &job.job_type,
                             &job.payload,
                             &principal_for_blocking,
@@ -1116,10 +1426,11 @@ pub async fn manage_account_tag(
                 }
                 for mut preset in storage.list_relay_presets()? {
                     if principal_for_blocking.is_account_scoped()
-                        && !crate::api::growth::relay_preset_allowed_for_principal(
+                        && !crate::api::growth::relay_preset_allowed_with_storage(
                             &preset,
                             &principal_for_blocking,
                             &allowed_ids,
+                            &storage,
                         )
                     {
                         continue;
@@ -1136,17 +1447,46 @@ pub async fn manage_account_tag(
                     }
                 }
                 for mut rule in storage.list_auto_reply_rules()? {
+                    if !rule_allowed_for_principal(&rule.account_tags) {
+                        continue;
+                    }
                     if let Some(next_tags) = rewrite_tag_list(&rule.account_tags, &from_b, Some(&to_b), 20) {
                         rule.account_tags = next_tags;
                         rule.updated_at = now.clone();
                         storage.upsert_auto_reply_rule(&rule)?;
+                        updated_rules += 1;
                     }
                 }
             } else {
-                // 未同步改写（或受限标签不允许同步至目标标签）时精确统计仍在引用旧标签的定时计划与搬运预设
+                // 未同步改写（或受限标签不允许同步至目标标签）时精确统计仍在引用旧标签的 Bot、规则、定时计划与搬运预设
+                for bot in storage.list_managed_bots()? {
+                    if !crate::api::bots::principal_allows_bot(&principal_for_blocking, &bot) {
+                        continue;
+                    }
+                    if bot
+                        .tags
+                        .iter()
+                        .any(|t| normalize_single_tag(t).eq_ignore_ascii_case(&from_b))
+                    {
+                        remaining_bot_refs += 1;
+                    }
+                }
+                for rule in storage.list_auto_reply_rules()? {
+                    if !rule_allowed_for_principal(&rule.account_tags) {
+                        continue;
+                    }
+                    if rule
+                        .account_tags
+                        .iter()
+                        .any(|t| normalize_single_tag(t).eq_ignore_ascii_case(&from_b))
+                    {
+                        remaining_rule_refs += 1;
+                    }
+                }
                 for job in storage.list_scheduled_jobs()? {
                     if principal_for_blocking.is_account_scoped()
-                        && !crate::api::system::templates_schedules::schedule_allowed_for_principal(
+                        && !crate::api::system::templates_schedules::schedule_allowed_for_principal_with_storage(
+                            &storage,
                             &job.job_type,
                             &job.payload,
                             &principal_for_blocking,
@@ -1161,10 +1501,11 @@ pub async fn manage_account_tag(
                 }
                 for preset in storage.list_relay_presets()? {
                     if principal_for_blocking.is_account_scoped()
-                        && !crate::api::growth::relay_preset_allowed_for_principal(
+                        && !crate::api::growth::relay_preset_allowed_with_storage(
                             &preset,
                             &principal_for_blocking,
                             &allowed_ids,
+                            &storage,
                         )
                     {
                         continue;
@@ -1178,23 +1519,30 @@ pub async fn manage_account_tag(
 
             if principal_for_blocking.role == "admin" {
                 if sync_refs {
-                    for mut u in storage.list_panel_users()? {
+                    for u in storage.list_panel_users()? {
                         if let Some(next_allowed) =
                             rewrite_tag_list(&u.allowed_tags, &from_b, Some(&to_b), 32)
                         {
-                            u.allowed_tags = next_allowed;
-                            u.updated_at = now.clone();
-                            storage.upsert_panel_user(&u)?;
-                            updated_users += 1;
+                            let patch = crate::storage::PanelUserPatch {
+                                allowed_tags: Some(next_allowed),
+                                updated_at: now.clone(),
+                                ..Default::default()
+                            };
+                            if storage.update_panel_user_atomic(&u.id, &patch)?.is_some() {
+                                updated_users += 1;
+                            }
                         }
                     }
-                    for mut k in storage.list_api_keys()? {
+                    for k in storage.list_api_keys()? {
                         if let Some(next_allowed) =
                             rewrite_tag_list(&k.allowed_tags, &from_b, Some(&to_b), 32)
                         {
-                            k.allowed_tags = next_allowed;
-                            storage.upsert_api_key(&k)?;
-                            updated_api_keys += 1;
+                            if storage
+                                .update_api_key_atomic(&k.id, None, None, Some(&next_allowed), None)?
+                                .is_some()
+                            {
+                                updated_api_keys += 1;
+                            }
                         }
                     }
                 } else {
@@ -1217,21 +1565,41 @@ pub async fn manage_account_tag(
                 }
             }
 
-            Ok((
+            Ok(TagManageOutcome {
                 persisted_accounts,
+                updated_bots,
+                updated_rules,
                 updated_schedules,
                 updated_relay_presets,
                 updated_users,
                 updated_api_keys,
+                remaining_bot_refs,
+                remaining_rule_refs,
                 remaining_schedule_refs,
                 remaining_relay_preset_refs,
                 remaining_user_refs,
                 remaining_api_key_refs,
-            ))
+            })
         },
     )
     .await
     .map_err(|e| AppError::internal(format!("全局标签治理线程异常: {e}")))??;
+
+    let TagManageOutcome {
+        persisted_accounts: updated_accounts,
+        updated_bots,
+        updated_rules,
+        updated_schedules,
+        updated_relay_presets,
+        updated_users,
+        updated_api_keys,
+        remaining_bot_refs,
+        remaining_rule_refs,
+        remaining_schedule_refs,
+        remaining_relay_preset_refs,
+        remaining_user_refs,
+        remaining_api_key_refs,
+    } = outcome;
 
     let updated_count = updated_accounts.len();
     for acc in &updated_accounts {
@@ -1239,6 +1607,8 @@ pub async fn manage_account_tag(
     }
 
     if updated_count > 0
+        || updated_bots > 0
+        || updated_rules > 0
         || updated_schedules > 0
         || updated_relay_presets > 0
         || updated_users > 0
@@ -1246,6 +1616,12 @@ pub async fn manage_account_tag(
     {
         let (op_label, detail) = if action == "rename" {
             let mut extras = Vec::new();
+            if updated_bots > 0 {
+                extras.push(format!("{updated_bots} 个托管 Bot"));
+            }
+            if updated_rules > 0 {
+                extras.push(format!("{updated_rules} 条自动回复规则"));
+            }
             if updated_schedules > 0 {
                 extras.push(format!("{updated_schedules} 条定时计划"));
             }
@@ -1289,10 +1665,14 @@ pub async fn manage_account_tag(
         "from_tag": from_clean,
         "to_tag": to_clean,
         "updated_accounts": updated_count,
+        "updated_bots": updated_bots,
+        "updated_rules": updated_rules,
         "updated_schedules": updated_schedules,
         "updated_relay_presets": updated_relay_presets,
         "updated_users": updated_users,
         "updated_api_keys": updated_api_keys,
+        "remaining_bot_refs": remaining_bot_refs,
+        "remaining_rule_refs": remaining_rule_refs,
         "remaining_schedule_refs": remaining_schedule_refs,
         "remaining_relay_preset_refs": remaining_relay_preset_refs,
         "remaining_user_refs": remaining_user_refs,

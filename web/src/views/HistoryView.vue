@@ -46,7 +46,9 @@ import {
 import { downloadAuthenticatedFile } from '../api/http'
 import {
   accountLabel,
+  adjustQuizCorrectOnRemove,
   api,
+  remapQuizCorrectOption,
   type BroadcastPollConfig,
   type ChatMessageItem,
   type DialogMediaCounts,
@@ -92,8 +94,30 @@ let loadedDialogsAccountId = ''
 
 const sidebarRef = ref<{
   stepDialog: (delta: -1 | 1) => boolean
-  syncInboxItemUnread?: (accountId: string, dialogId: number, unreadCount: number) => void
+  stepNextUnread?: () => boolean
+  remainingUnreadCount?: number
+  syncInboxItemUnread?: (
+    accountId: string,
+    dialogId: number,
+    unreadCount: number,
+    lastMessageId?: number,
+    pending?: boolean,
+    recordGrace?: boolean,
+  ) => void
+  syncInboxItemArchived?: (accountId: string, dialogId: number, archived: boolean) => void
+  syncInboxItemPreview?: (
+    accountId: string,
+    dialogId: number,
+    preview: { lastMessageId?: number; text?: string; time?: string; ts?: number },
+  ) => void
 } | null>(null)
+const remainingUnreadCount = computed(() => Number(sidebarRef.value?.remainingUnreadCount || 0))
+
+function jumpToNextUnreadDialog() {
+  if (!sidebarRef.value?.stepNextUnread?.()) {
+    toast('当前筛选列表已无更多未读对话', 'info')
+  }
+}
 const deletingMsgId = ref<number | null>(null)
 const downloadingMsgId = ref<number | null>(null)
 const selectedAccountId = ref('')
@@ -186,15 +210,19 @@ async function submitPollVote(msg: ChatMessageItem, options: string[]) {
       msg_id: msg.id,
       options,
     })
-    if (res.poll) {
-      msg.poll = res.poll
+    if (isUnmounted) return
+    if (selectedAccountId.value === reqAccId && activeDialog.value?.dialog_id === dlg.dialog_id) {
+      if (res.poll) {
+        const liveMsg = messages.value.find((m) => m.id === msg.id) || msg
+        liveMsg.poll = res.poll
+      }
+      const nextDraft = { ...pollMultiDraft.value }
+      delete nextDraft[msg.id]
+      pollMultiDraft.value = nextDraft
     }
-    const nextDraft = { ...pollMultiDraft.value }
-    delete nextDraft[msg.id]
-    pollMultiDraft.value = nextDraft
     toast(options.length === 0 ? '已撤销投票' : '投票已提交', 'success')
   } catch (e: any) {
-    toast(e?.message || '投票提交失败', 'error')
+    if (!isUnmounted) toast(e?.message || '投票提交失败', 'error')
   } finally {
     if (votingPollMsgId.value === msg.id) votingPollMsgId.value = null
   }
@@ -280,27 +308,31 @@ async function runBatchDeleteSelectedMsgs() {
   if (ids.length > 100) return toast('单次批量删除最多支持 100 条消息', 'error')
   const dlg = activeDialog.value
   const reqAccId = selectedAccountId.value
-  const ok = await askConfirm({
-    title: `批量删除 ${ids.length} 条聊天消息`,
-    message: `确定从「${dlg.title}」一次性删除已选中的 ${ids.length} 条消息？删除后无法恢复。`,
-    confirmText: `确认删除 (${ids.length})`,
-    danger: true,
-  })
-  if (!ok) return
   batchDeletingMsgs.value = true
   try {
+    const ok = await askConfirm({
+      title: `批量删除 ${ids.length} 条聊天消息`,
+      message: `确定从「${dlg.title}」一次性删除已选中的 ${ids.length} 条消息？删除后无法恢复。`,
+      confirmText: `确认删除 (${ids.length})`,
+      danger: true,
+    })
+    if (!ok || isUnmounted) return
+    if (selectedAccountId.value !== reqAccId || activeDialog.value?.dialog_id !== dlg.dialog_id) return
     const res = await api.batchDeleteAccountMessages(reqAccId, {
       dialog_id: dlg.dialog_id,
       access_hash: dlg.access_hash,
       msg_ids: ids,
     })
-    const removed = new Set(res.msg_ids || ids)
-    messages.value = messages.value.filter((m) => !removed.has(m.id))
-    selectedMsgIds.value = new Set()
-    multiSelectMsgs.value = false
+    if (isUnmounted) return
+    if (selectedAccountId.value === reqAccId && activeDialog.value?.dialog_id === dlg.dialog_id) {
+      const removed = new Set(res.msg_ids || ids)
+      messages.value = messages.value.filter((m) => !removed.has(m.id))
+      selectedMsgIds.value = new Set()
+      multiSelectMsgs.value = false
+    }
     toast(`已一次性批量删除 ${res.deleted} 条消息`, 'success')
   } catch (e: any) {
-    toast(e?.message || '批量删除消息失败', 'error')
+    if (!isUnmounted) toast(e?.message || '批量删除消息失败', 'error')
   } finally {
     batchDeletingMsgs.value = false
   }
@@ -310,23 +342,28 @@ async function runUnpinAllMessages() {
   dialogActionMenuOpen.value = false
   if (!selectedAccountId.value || !activeDialog.value || unpinningAll.value) return
   const dlg = activeDialog.value
-  const ok = await askConfirm({
-    title: '清空当前对话全部置顶',
-    message: `确定取消「${dlg.title}」中的全部置顶消息？（群组内需管理员权限）`,
-    confirmText: '确认清空置顶',
-    danger: true,
-  })
-  if (!ok) return
+  const reqAccId = selectedAccountId.value
   unpinningAll.value = true
   try {
-    await api.unpinAllAccountMessages(selectedAccountId.value, {
+    const ok = await askConfirm({
+      title: '清空当前对话全部置顶',
+      message: `确定取消「${dlg.title}」中的全部置顶消息？（群组内需管理员权限）`,
+      confirmText: '确认清空置顶',
+      danger: true,
+    })
+    if (!ok || isUnmounted) return
+    if (selectedAccountId.value !== reqAccId || activeDialog.value?.dialog_id !== dlg.dialog_id) return
+    await api.unpinAllAccountMessages(reqAccId, {
       dialog_id: dlg.dialog_id,
       access_hash: dlg.access_hash,
     })
-    for (const m of messages.value) m.pinned = false
+    if (isUnmounted) return
+    if (selectedAccountId.value === reqAccId && activeDialog.value?.dialog_id === dlg.dialog_id) {
+      for (const m of messages.value) m.pinned = false
+    }
     toast('已清空该对话全部置顶消息', 'success')
   } catch (e: any) {
-    toast(e?.message || '清空全部置顶失败', 'error')
+    if (!isUnmounted) toast(e?.message || '清空全部置顶失败', 'error')
   } finally {
     unpinningAll.value = false
   }
@@ -350,15 +387,16 @@ async function moderateMessageSender(
       : action === 'mute_forever'
         ? '永久禁言'
         : '禁言 24 小时'
-  const ok = await askConfirm({
-    title: `超级群管理 · ${label}`,
-    message: `确定在「${dlg.title}」对成员「${msg.sender_name}${msg.sender_username ? ` (@${msg.sender_username})` : ''}」执行「${label}」？（需要当前账号具备群主或管理员权限）`,
-    confirmText: action === 'ban' ? '确认封禁' : '确认禁言',
-    danger: action === 'ban' || action === 'mute_forever',
-  })
-  if (!ok) return
   moderatingMsgId.value = msg.id
   try {
+    const ok = await askConfirm({
+      title: `超级群管理 · ${label}`,
+      message: `确定在「${dlg.title}」对成员「${msg.sender_name}${msg.sender_username ? ` (@${msg.sender_username})` : ''}」执行「${label}」？（需要当前账号具备群主或管理员权限）`,
+      confirmText: action === 'ban' ? '确认封禁' : '确认禁言',
+      danger: action === 'ban' || action === 'mute_forever',
+    })
+    if (!ok || isUnmounted) return
+    if (selectedAccountId.value !== reqAccId || activeDialog.value?.dialog_id !== dlg.dialog_id) return
     const res = await api.moderateGroupMember(reqAccId, dlg.dialog_id, {
       access_hash: dlg.access_hash,
       user_id: msg.sender_id,
@@ -370,15 +408,21 @@ async function moderateMessageSender(
     if (alsoDeleteMsg) {
       try {
         await api.deleteAccountMessage(reqAccId, msg.id, dlg.dialog_id, dlg.access_hash)
-        messages.value = messages.value.filter((m) => m.id !== msg.id)
+        if (
+          !isUnmounted &&
+          selectedAccountId.value === reqAccId &&
+          activeDialog.value?.dialog_id === dlg.dialog_id
+        ) {
+          messages.value = messages.value.filter((m) => m.id !== msg.id)
+        }
         deletedNote = '，并已删除该条广告消息'
       } catch {
         deletedNote = '（删消息失败，请确认具备删消息权限）'
       }
     }
-    toast(`已执行：${res.label}${deletedNote}`, 'success')
+    if (!isUnmounted) toast(`已执行：${res.label}${deletedNote}`, 'success')
   } catch (e: any) {
-    toast(e?.message || '群管操作失败（请确认当前账号拥有管理员权限）', 'error')
+    if (!isUnmounted) toast(e?.message || '群管操作失败（请确认当前账号拥有管理员权限）', 'error')
   } finally {
     if (moderatingMsgId.value === msg.id) moderatingMsgId.value = null
   }
@@ -388,21 +432,22 @@ async function runGroupPermissionPreset(preset: 'lockdown' | 'text_only' | 'open
   dialogActionMenuOpen.value = false
   if (!selectedAccountId.value || !activeDialog.value || dialogActionBusy.value) return
   const dlg = activeDialog.value
+  const reqAccId = selectedAccountId.value
   const labelMap: Record<typeof preset, string> = {
     lockdown: '全群禁言（防刷屏锁定）',
     text_only: '仅限纯文字（禁发媒体与外链）',
     open: '恢复全群自由发言',
   }
-  const ok = await askConfirm({
-    title: `群全员权限 · ${labelMap[preset]}`,
-    message: `确定将群「${dlg.title}」的全员默认权限切换为「${labelMap[preset]}」？（需要当前账号为群主或管理员）`,
-    confirmText: '确认切换',
-    danger: preset === 'lockdown',
-  })
-  if (!ok) return
   dialogActionBusy.value = true
   try {
-    const res = await api.setGroupPermissions(selectedAccountId.value, dlg.dialog_id, {
+    const ok = await askConfirm({
+      title: `群全员权限 · ${labelMap[preset]}`,
+      message: `确定将群「${dlg.title}」的全员默认权限切换为「${labelMap[preset]}」？（需要当前账号为群主或管理员）`,
+      confirmText: '确认切换',
+      danger: preset === 'lockdown',
+    })
+    if (!ok) return
+    const res = await api.setGroupPermissions(reqAccId, dlg.dialog_id, {
       access_hash: dlg.access_hash,
       preset,
     })
@@ -432,7 +477,11 @@ function addChatPollOption() {
 function removeChatPollOption(idx: number) {
   if (chatPollOptions.value.length <= 2) return
   chatPollOptions.value.splice(idx, 1)
-  if (chatPollCorrect.value >= chatPollOptions.value.length) chatPollCorrect.value = 0
+  chatPollCorrect.value = adjustQuizCorrectOnRemove(
+    chatPollCorrect.value,
+    idx,
+    chatPollOptions.value.length,
+  )
 }
 
 watch(chatPollQuiz, (q) => {
@@ -443,10 +492,24 @@ async function submitChatPoll() {
   if (!selectedAccountId.value || !activeDialog.value || sendingChatPoll.value) return
   const q = chatPollQuestion.value.trim()
   if (!q) return toast('请填写投票问题标题', 'error')
-  const cleanOpts = chatPollOptions.value.map((s) => s.trim()).filter(Boolean)
+  if (q.length > 255) return toast('投票问题长度不能超过 255 个 UTF-16 字符单位', 'error')
+  const { options: cleanOpts, correctIndex } = remapQuizCorrectOption(
+    chatPollOptions.value,
+    chatPollCorrect.value,
+  )
   if (cleanOpts.length < 2) return toast('请至少填写 2 个非空选项', 'error')
+  if (cleanOpts.length > 10) return toast('Telegram 原生投票最多支持 10 个选项', 'error')
+  if (cleanOpts.some((o) => o.length > 100)) {
+    return toast('单个投票选项不能超过 100 个 UTF-16 字符单位', 'error')
+  }
   if (new Set(cleanOpts.map((o) => o.toLowerCase())).size !== cleanOpts.length) {
     return toast('投票选项不能重复', 'error')
+  }
+  if (chatPollQuiz.value) {
+    if (correctIndex === null) return toast('知识问答模式请选择一个非空的正确答案选项', 'error')
+    if (chatPollSolution.value.trim().length > 200) {
+      return toast('知识问答解析说明不能超过 200 个 UTF-16 字符单位', 'error')
+    }
   }
   const reqAcc = selectedAccountId.value
   const dlg = activeDialog.value
@@ -458,7 +521,7 @@ async function submitChatPoll() {
       public_voters: dlg.dialog_type === 'channel' ? false : chatPollPublic.value,
       multiple_choice: chatPollQuiz.value ? false : chatPollMultiple.value,
       quiz: chatPollQuiz.value,
-      correct_option: chatPollQuiz.value ? chatPollCorrect.value : null,
+      correct_option: chatPollQuiz.value ? correctIndex : null,
       solution: chatPollQuiz.value ? chatPollSolution.value.trim() : '',
     }
     await api.sendChatPoll(reqAcc, {
@@ -502,49 +565,68 @@ async function runDialogNativeAction(
   dialogActionMenuOpen.value = false
   const dlg = activeDialog.value
   const reqAcc = selectedAccountId.value
-  if (action === 'block') {
-    const ok = await askConfirm({
-      title: 'Telegram 原生拉黑用户',
-      message: `确定在 Telegram 原生层拉黑「${dlg.title}」？拉黑后对方将无法再向本账号发送消息或看到在线状态（可随时在此菜单解除拉黑）。`,
-      confirmText: '确认原生拉黑',
-      danger: true,
-    })
-    if (!ok) return
-  }
   dialogActionBusy.value = true
   try {
+    if (action === 'block') {
+      const ok = await askConfirm({
+        title: 'Telegram 原生拉黑用户',
+        message: `确定在 Telegram 原生层拉黑「${dlg.title}」？拉黑后对方将无法再向本账号发送消息或看到在线状态（可随时在此菜单解除拉黑）。`,
+        confirmText: '确认原生拉黑',
+        danger: true,
+      })
+      if (!ok) return
+    }
+    const latestMsgId =
+      action === 'mark_read'
+        ? messages.value.reduce((mx, m) => (m.id > mx ? m.id : mx), dlg.last_message_id || 0)
+        : undefined
+    const prevUnread = dlg.unread_count || 0
+    if (action === 'mark_read') {
+      sidebarRef.value?.syncInboxItemUnread?.(reqAcc, dlg.dialog_id, 0, latestMsgId, true)
+    } else if (action === 'mark_unread') {
+      sidebarRef.value?.syncInboxItemUnread?.(reqAcc, dlg.dialog_id, Math.max(1, prevUnread || 1), undefined, true)
+    }
     const res = await api.performDialogAction(reqAcc, {
       dialog_id: dlg.dialog_id,
       access_hash: dlg.access_hash,
       action,
       dialog_title: dlg.title,
+      max_id: latestMsgId && latestMsgId > 0 ? latestMsgId : undefined,
     })
-    if (selectedAccountId.value === reqAcc && activeDialog.value?.dialog_id === dlg.dialog_id) {
-      if (action === 'archive') activeDialog.value.archived = true
-      else if (action === 'unarchive') activeDialog.value.archived = false
-      else if (action === 'pin') activeDialog.value.pinned = true
-      else if (action === 'unpin') activeDialog.value.pinned = false
-      else if (action === 'mark_unread') {
-        activeDialog.value.unread_count = Math.max(1, activeDialog.value.unread_count || 0)
-      } else if (action === 'mark_read') activeDialog.value.unread_count = 0
-    }
-    const inList = dialogs.value.find((d) => d.dialog_id === dlg.dialog_id)
-    if (inList) {
-      if (action === 'archive') inList.archived = true
-      else if (action === 'unarchive') inList.archived = false
-      else if (action === 'pin') inList.pinned = true
-      else if (action === 'unpin') inList.pinned = false
-      else if (action === 'mark_unread') {
-        inList.unread_count = Math.max(1, inList.unread_count || 0)
-      } else if (action === 'mark_read') inList.unread_count = 0
+    if (isUnmounted) return
+    if (selectedAccountId.value === reqAcc) {
+      if (activeDialog.value?.dialog_id === dlg.dialog_id) {
+        if (action === 'archive') activeDialog.value.archived = true
+        else if (action === 'unarchive') activeDialog.value.archived = false
+        else if (action === 'pin') activeDialog.value.pinned = true
+        else if (action === 'unpin') activeDialog.value.pinned = false
+        else if (action === 'mark_unread') {
+          activeDialog.value.unread_count = Math.max(1, activeDialog.value.unread_count || 0)
+        } else if (action === 'mark_read') activeDialog.value.unread_count = 0
+      }
+      const inList = dialogs.value.find((d) => d.dialog_id === dlg.dialog_id)
+      if (inList) {
+        if (action === 'archive') inList.archived = true
+        else if (action === 'unarchive') inList.archived = false
+        else if (action === 'pin') inList.pinned = true
+        else if (action === 'unpin') inList.pinned = false
+        else if (action === 'mark_unread') {
+          inList.unread_count = Math.max(1, inList.unread_count || 0)
+        } else if (action === 'mark_read') inList.unread_count = 0
+      }
     }
     if (action === 'mark_read') {
-      sidebarRef.value?.syncInboxItemUnread?.(reqAcc, dlg.dialog_id, 0)
+      sidebarRef.value?.syncInboxItemUnread?.(reqAcc, dlg.dialog_id, 0, latestMsgId, false)
     } else if (action === 'mark_unread') {
-      sidebarRef.value?.syncInboxItemUnread?.(reqAcc, dlg.dialog_id, Math.max(1, dlg.unread_count || 1))
+      sidebarRef.value?.syncInboxItemUnread?.(reqAcc, dlg.dialog_id, Math.max(1, prevUnread || 1), undefined, false)
+    } else if (action === 'archive' || action === 'unarchive') {
+      sidebarRef.value?.syncInboxItemArchived?.(reqAcc, dlg.dialog_id, action === 'archive')
     }
     toast(`已执行：${res.label}`, 'success')
   } catch (e: any) {
+    if (action === 'mark_read' || action === 'mark_unread') {
+      sidebarRef.value?.syncInboxItemUnread?.(reqAcc, dlg.dialog_id, dlg.unread_count || 0, undefined, false, false)
+    }
     toast(e?.message || '执行对话操作失败', 'error')
   } finally {
     dialogActionBusy.value = false
@@ -609,6 +691,53 @@ async function sendScheduledNow(item: ScheduledMessageItem) {
 // 可折叠搜索与时间区间筛选
 const showFilterBar = ref(false)
 const msgQuery = ref('')
+const msgSearchInputRef = ref<HTMLInputElement | null>(null)
+const activeSearchMatchCursor = ref(0)
+
+const matchedSearchMsgIds = computed<number[]>(() => {
+  const q = msgQuery.value.trim().toLowerCase()
+  if (!q) return []
+  const ids: number[] = []
+  for (const m of messages.value) {
+    if (m.text && m.text.toLowerCase().includes(q)) {
+      ids.push(m.id)
+    }
+  }
+  return ids
+})
+
+watch(matchedSearchMsgIds, () => {
+  activeSearchMatchCursor.value = 0
+})
+
+function splitSearchHighlight(text: string, rawQuery: string): { text: string; hit: boolean }[] {
+  const q = rawQuery.trim()
+  if (!q || !text) return [{ text, hit: false }]
+  const lowerText = text.toLowerCase()
+  const lowerQ = q.toLowerCase()
+  const qLen = q.length
+  const parts: { text: string; hit: boolean }[] = []
+  let pos = 0
+  let hits = 0
+  while (pos < text.length && hits < 80) {
+    const idx = lowerText.indexOf(lowerQ, pos)
+    if (idx < 0) break
+    if (idx > pos) parts.push({ text: text.slice(pos, idx), hit: false })
+    parts.push({ text: text.slice(idx, idx + qLen), hit: true })
+    pos = idx + qLen
+    hits += 1
+  }
+  if (pos < text.length) parts.push({ text: text.slice(pos), hit: false })
+  return parts.length > 0 ? parts : [{ text, hit: false }]
+}
+
+function stepSearchMatch(delta: -1 | 1) {
+  const ids = matchedSearchMsgIds.value
+  if (ids.length === 0) return
+  const next = (activeSearchMatchCursor.value + delta + ids.length) % ids.length
+  activeSearchMatchCursor.value = next
+  jumpToMessage(ids[next])
+}
 const mediaFilter = ref<'all' | 'photo_video' | 'document' | 'url' | 'voice' | 'poll' | 'pinned'>('all')
 const MEDIA_FILTER_OPTIONS: { k: 'all' | 'photo_video' | 'document' | 'url' | 'voice' | 'poll' | 'pinned'; l: string }[] = [
   { k: 'all', l: '全部消息' },
@@ -705,6 +834,7 @@ const crmPanelSaving = ref(false)
 const isCrmNoteBusy = computed(() => crmSaving.value || crmPanelSaving.value)
 const editingMsg = ref<ChatMessageItem | null>(null)
 const editingMsgText = ref('')
+const editingMsgParseMode = ref<'plain' | 'markdown' | 'html'>('plain')
 const editingMsgBusy = ref(false)
 const forwardingMsg = ref<ChatMessageItem | null>(null)
 
@@ -835,12 +965,34 @@ function onDialogsMarkedRead(dialogIds: number[]) {
   }
 }
 
+function onDialogsMarkedUnread(dialogIds: number[]) {
+  const idSet = new Set(dialogIds)
+  for (const d of dialogs.value) {
+    if (idSet.has(d.dialog_id)) {
+      d.unread_count = Math.max(1, d.unread_count || 0)
+    }
+  }
+  if (activeDialog.value && idSet.has(activeDialog.value.dialog_id)) {
+    activeDialog.value.unread_count = Math.max(1, activeDialog.value.unread_count || 0)
+  }
+}
+
 function onInboxItemMarkedRead(payload: { accountId: string; dialogId: number }) {
   if (selectedAccountId.value === payload.accountId) {
     const inList = dialogs.value.find((d) => d.dialog_id === payload.dialogId)
     if (inList) inList.unread_count = 0
     if (activeDialog.value && activeDialog.value.dialog_id === payload.dialogId) {
       activeDialog.value.unread_count = 0
+    }
+  }
+}
+
+function onInboxItemMarkedUnread(payload: { accountId: string; dialogId: number }) {
+  if (selectedAccountId.value === payload.accountId) {
+    const inList = dialogs.value.find((d) => d.dialog_id === payload.dialogId)
+    if (inList) inList.unread_count = Math.max(1, inList.unread_count || 0)
+    if (activeDialog.value && activeDialog.value.dialog_id === payload.dialogId) {
+      activeDialog.value.unread_count = Math.max(1, activeDialog.value.unread_count || 0)
     }
   }
 }
@@ -875,17 +1027,20 @@ watch(
 
 async function assignDialogToAgent(targetAssignee: string) {
   if (!selectedAccountId.value || !activeDialog.value || isCrmNoteBusy.value) return
+  const reqAccId = selectedAccountId.value
+  const reqDialogId = activeDialog.value.dialog_id
+  const cur = activeDialogNote.value
   crmSaving.value = true
   try {
-    const cur = activeDialogNote.value
     const saved = await api.saveInboxNote({
-      account_id: selectedAccountId.value,
-      dialog_id: activeDialog.value.dialog_id,
+      account_id: reqAccId,
+      dialog_id: reqDialogId,
       assignee: targetAssignee,
       note: cur?.note || '',
       status: targetAssignee ? 'following' : 'open',
       follow_up_at: cur?.follow_up_at || undefined,
     })
+    if (isUnmounted) return
     notesLoadSeq += 1
     dialogNotesMap.value[`${saved.account_id}:${saved.dialog_id}`] = saved
     toast(
@@ -895,7 +1050,7 @@ async function assignDialogToAgent(targetAssignee: string) {
       'success',
     )
   } catch (e: any) {
-    toast(e.message || '转派失败', 'error')
+    if (!isUnmounted) toast(e?.message || '转派失败', 'error')
   } finally {
     crmSaving.value = false
   }
@@ -903,27 +1058,30 @@ async function assignDialogToAgent(targetAssignee: string) {
 
 async function toggleClaimDialog() {
   if (!selectedAccountId.value || !activeDialog.value || isCrmNoteBusy.value) return
+  const reqAccId = selectedAccountId.value
+  const reqDialogId = activeDialog.value.dialog_id
+  const cur = activeDialogNote.value
+  const meLower = (store.username || '').trim().toLowerCase()
+  const alreadyMine =
+    Boolean(meLower) &&
+    Boolean(cur?.assignee) &&
+    (cur?.assignee || '').trim().toLowerCase() === meLower
   crmSaving.value = true
   try {
-    const cur = activeDialogNote.value
-    const meLower = (store.username || '').trim().toLowerCase()
-    const alreadyMine =
-      Boolean(meLower) &&
-      Boolean(cur?.assignee) &&
-      (cur?.assignee || '').trim().toLowerCase() === meLower
     const saved = await api.saveInboxNote({
-      account_id: selectedAccountId.value,
-      dialog_id: activeDialog.value.dialog_id,
+      account_id: reqAccId,
+      dialog_id: reqDialogId,
       assignee: alreadyMine ? '' : '__self__',
       note: cur?.note || '',
       status: alreadyMine ? 'open' : 'following',
       follow_up_at: cur?.follow_up_at || undefined,
     })
+    if (isUnmounted) return
     notesLoadSeq += 1
     dialogNotesMap.value[`${saved.account_id}:${saved.dialog_id}`] = saved
     toast(alreadyMine ? '已取消认领该对话' : `已认领该对话（跟进人：${saved.assignee}）`, 'success')
   } catch (e: any) {
-    toast(e.message || '操作失败', 'error')
+    if (!isUnmounted) toast(e?.message || '操作失败', 'error')
   } finally {
     crmSaving.value = false
   }
@@ -933,6 +1091,7 @@ function openEditOwnMessage(m: ChatMessageItem) {
   if (deletingMsgId.value === m.id) return
   editingMsg.value = m
   editingMsgText.value = m.text || ''
+  editingMsgParseMode.value = 'plain'
 }
 
 async function submitEditOwnMessage() {
@@ -955,8 +1114,9 @@ async function submitEditOwnMessage() {
       access_hash: reqHash,
       text: trimmed,
       dialog_title: reqTitle,
+      parse_mode: editingMsgParseMode.value,
     })
-    if (selectedAccountId.value === reqAccId && activeDialog.value?.dialog_id === reqDialogId) {
+    if (!isUnmounted && selectedAccountId.value === reqAccId && activeDialog.value?.dialog_id === reqDialogId) {
       const liveMsg = messages.value.find((x) => x.id === targetMsg.id) || targetMsg
       liveMsg.text = trimmed
       liveMsg.edited = true
@@ -969,9 +1129,9 @@ async function submitEditOwnMessage() {
         editingMsg.value = null
       }
     }
-    toast('消息已修改', 'success')
+    if (!isUnmounted) toast('消息已修改', 'success')
   } catch (e: any) {
-    toast(e.message || '编辑消息失败', 'error')
+    if (!isUnmounted) toast(e?.message || '编辑消息失败', 'error')
   } finally {
     editingMsgBusy.value = false
   }
@@ -1013,6 +1173,10 @@ async function onDialogResolved(found: DialogSummary) {
   } else {
     dialogs.value.unshift(found)
     dialogCounts.value.all += 1
+    if (found.dialog_type === 'private') dialogCounts.value.private += 1
+    else if (found.dialog_type === 'group') dialogCounts.value.group += 1
+    else if (found.dialog_type === 'channel') dialogCounts.value.channel += 1
+    else if (found.dialog_type === 'bot') dialogCounts.value.bot += 1
     await openDialog(found)
   }
 }
@@ -1022,17 +1186,18 @@ async function deleteOwnMessage(m: ChatMessageItem) {
   const reqAccId = selectedAccountId.value
   const reqDialogId = activeDialog.value.dialog_id
   const reqHash = activeDialog.value.access_hash
-  const ok = await askConfirm({
-    title: '撤回 / 删除此消息',
-    message: `确定从 Telegram 删除消息 #${m.id}？删除后无法恢复。`,
-    confirmText: '确认删除',
-    danger: true,
-  })
-  if (!ok || deletingMsgId.value !== null) return
-  if (selectedAccountId.value !== reqAccId || activeDialog.value?.dialog_id !== reqDialogId) return
   deletingMsgId.value = m.id
   try {
+    const ok = await askConfirm({
+      title: '撤回 / 删除此消息',
+      message: `确定从 Telegram 删除消息 #${m.id}？删除后无法恢复。`,
+      confirmText: '确认删除',
+      danger: true,
+    })
+    if (!ok || isUnmounted) return
+    if (selectedAccountId.value !== reqAccId || activeDialog.value?.dialog_id !== reqDialogId) return
     await api.deleteAccountMessage(reqAccId, m.id, reqDialogId, reqHash)
+    if (isUnmounted) return
     if (selectedAccountId.value === reqAccId && activeDialog.value?.dialog_id === reqDialogId) {
       messages.value = messages.value.filter((x) => x.id !== m.id)
       if (replyTarget.value?.id === m.id) replyTarget.value = null
@@ -1050,7 +1215,7 @@ async function deleteOwnMessage(m: ChatMessageItem) {
     }
     toast('消息已删除', 'success')
   } catch (e: any) {
-    toast(e.message || '删除消息失败', 'error')
+    if (!isUnmounted) toast(e?.message || '删除消息失败', 'error')
   } finally {
     if (deletingMsgId.value === m.id) deletingMsgId.value = null
   }
@@ -1112,13 +1277,13 @@ async function reactToMessage(m: ChatMessageItem, emoji: string) {
       dialog_title: reqTitle,
     })
   } catch (e: any) {
-    if (`${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey) {
+    if (!isUnmounted && `${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey) {
       const liveMsg = messages.value.find((x) => x.id === m.id) || m
       liveMsg.reactions = prev
-      toast(e.message || '发送表态失败', 'error')
+      toast(e?.message || '发送表态失败', 'error')
     }
   } finally {
-    if (`${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey) {
+    if (!isUnmounted && `${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey) {
       setMsgBusyFlag(reactingMsgIds, m.id, false)
     }
   }
@@ -1155,11 +1320,11 @@ async function togglePinMessage(m: ChatMessageItem) {
     }
     toast(wantUnpin ? '已取消置顶该条消息' : '已静默置顶该条消息', 'success')
   } catch (e: any) {
-    if (`${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey) {
-      toast(e.message || (wantUnpin ? '取消置顶失败' : '置顶消息失败（可能无管理员权限）'), 'error')
+    if (!isUnmounted && `${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey) {
+      toast(e?.message || (wantUnpin ? '取消置顶失败' : '置顶消息失败（可能无管理员权限）'), 'error')
     }
   } finally {
-    if (`${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey) {
+    if (!isUnmounted && `${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey) {
       setMsgBusyFlag(pinningMsgIds, m.id, false)
     }
   }
@@ -1216,24 +1381,70 @@ async function pollNewMessages() {
         }
         void runAutoTranslateForMessages(fresh)
         const latest = fresh[fresh.length - 1]
-        activeDialog.value.last_message_text = latest.text
-          ? latest.text.slice(0, 120)
-          : latest.media_label || ''
+        const previewText = latest.text ? latest.text.slice(0, 120) : latest.media_label || ''
+        activeDialog.value.last_message_id = Math.max(
+          activeDialog.value.last_message_id || 0,
+          latest.id,
+        )
+        const pollAccessHash = activeDialog.value.access_hash
+        const prevUnread = activeDialog.value.unread_count || 0
+        const freshIncomingCount = fresh.filter((m) => !m.outgoing).length
+        activeDialog.value.last_message_text = previewText
         activeDialog.value.last_message_time = latest.date
         activeDialog.value.last_message_ts = latest.date_ts
+        activeDialog.value.unread_count = 0
+        const inList = dialogs.value.find((x) => x.dialog_id === pollDialogId)
+        if (inList) {
+          inList.last_message_id = Math.max(inList.last_message_id || 0, latest.id)
+          inList.last_message_text = previewText
+          inList.last_message_time = latest.date
+          inList.last_message_ts = latest.date_ts
+          inList.unread_count = 0
+        }
+        sidebarRef.value?.syncInboxItemPreview?.(pollAccountId, pollDialogId, {
+          lastMessageId: latest.id,
+          text: previewText,
+          time: latest.date,
+          ts: latest.date_ts,
+        })
         if (wasNearBottom) {
           await scrollToBottom()
         } else {
           unreadBelowCount.value += fresh.length
           showJumpToBottom.value = true
         }
-        api
-          .markDialogRead(
-            pollAccountId,
-            pollDialogId,
-            activeDialog.value.access_hash,
-          )
-          .catch(() => {})
+        if (freshIncomingCount > 0 || prevUnread > 0) {
+          sidebarRef.value?.syncInboxItemUnread?.(pollAccountId, pollDialogId, 0, latest.id, true)
+          api
+            .markDialogRead(pollAccountId, pollDialogId, pollAccessHash, latest.id)
+            .then(() => {
+              sidebarRef.value?.syncInboxItemUnread?.(
+                pollAccountId,
+                pollDialogId,
+                0,
+                latest.id,
+                false,
+              )
+            })
+            .catch(() => {
+              const fallbackUnread = Math.max(prevUnread, freshIncomingCount)
+              if (selectedAccountId.value === pollAccountId) {
+                if (activeDialog.value?.dialog_id === pollDialogId) {
+                  activeDialog.value.unread_count = fallbackUnread
+                }
+                const liveInList = dialogs.value.find((x) => x.dialog_id === pollDialogId)
+                if (liveInList) liveInList.unread_count = fallbackUnread
+              }
+              sidebarRef.value?.syncInboxItemUnread?.(
+                pollAccountId,
+                pollDialogId,
+                fallbackUnread,
+                undefined,
+                false,
+                false,
+              )
+            })
+        }
       }
     }
   } catch {
@@ -1366,7 +1577,7 @@ async function loadDialogs(reconnect = false) {
   dialogError.value = ''
   try {
     const res = await api.listAccountDialogs(reqAccId, { limit: 300, reconnect })
-    if (reqSeq !== dialogsLoadSeq || selectedAccountId.value !== reqAccId) return
+    if (isUnmounted || reqSeq !== dialogsLoadSeq || selectedAccountId.value !== reqAccId) return
     dialogs.value = res.dialogs
     dialogCounts.value = res.counts
     loadedDialogsAccountId = reqAccId
@@ -1375,8 +1586,8 @@ async function loadDialogs(reconnect = false) {
       if (updated) activeDialog.value = updated
     }
   } catch (e: any) {
-    if (reqSeq !== dialogsLoadSeq || selectedAccountId.value !== reqAccId) return
-    dialogError.value = e.message || '读取对话列表失败'
+    if (isUnmounted || reqSeq !== dialogsLoadSeq || selectedAccountId.value !== reqAccId) return
+    dialogError.value = e?.message || '读取对话列表失败'
     toast(dialogError.value, 'error')
   } finally {
     if (reqSeq === dialogsLoadSeq) {
@@ -1393,9 +1604,13 @@ const commentsError = ref('')
 const commentInput = ref('')
 const commentReplyTo = ref<PostCommentItem | null>(null)
 const sendingComment = ref(false)
+let commentsLoadSeq = 0
 
 async function openPostComments(msg: ChatMessageItem) {
   if (!activeDialog.value || !selectedAccountId.value) return
+  const reqSeq = ++commentsLoadSeq
+  const reqAccId = selectedAccountId.value
+  const reqDialogId = activeDialog.value.dialog_id
   commentsModalMsg.value = msg
   commentsThread.value = null
   commentsError.value = ''
@@ -1403,20 +1618,37 @@ async function openPostComments(msg: ChatMessageItem) {
   commentReplyTo.value = null
   loadingComments.value = true
   try {
-    const res = await api.getPostComments(selectedAccountId.value, {
-      dialog_id: activeDialog.value.dialog_id,
+    const res = await api.getPostComments(reqAccId, {
+      dialog_id: reqDialogId,
       msg_id: msg.id,
       access_hash: activeDialog.value.access_hash,
       limit: 60,
     })
+    if (
+      isUnmounted ||
+      reqSeq !== commentsLoadSeq ||
+      selectedAccountId.value !== reqAccId ||
+      activeDialog.value?.dialog_id !== reqDialogId ||
+      commentsModalMsg.value?.id !== msg.id
+    ) {
+      return
+    }
     commentsThread.value = res.thread
     if (res.thread && res.thread.total_count > (msg.replies_count || 0)) {
       msg.replies_count = res.thread.total_count
     }
   } catch (e: any) {
-    commentsError.value = e?.message || '读取帖子评论区失败'
+    if (
+      !isUnmounted &&
+      reqSeq === commentsLoadSeq &&
+      commentsModalMsg.value?.id === msg.id
+    ) {
+      commentsError.value = e?.message || '读取帖子评论区失败'
+    }
   } finally {
-    loadingComments.value = false
+    if (reqSeq === commentsLoadSeq) {
+      loadingComments.value = false
+    }
   }
 }
 
@@ -1424,22 +1656,31 @@ async function submitPostComment() {
   const msg = commentsModalMsg.value
   const text = commentInput.value.trim()
   if (!msg || !activeDialog.value || !selectedAccountId.value || !text || sendingComment.value) return
+  const reqAccId = selectedAccountId.value
+  const reqDialogId = activeDialog.value.dialog_id
   sendingComment.value = true
   try {
-    const res = await api.sendPostComment(selectedAccountId.value, {
-      dialog_id: activeDialog.value.dialog_id,
+    const res = await api.sendPostComment(reqAccId, {
+      dialog_id: reqDialogId,
       access_hash: activeDialog.value.access_hash,
       msg_id: msg.id,
       text,
       reply_to_comment_id: commentReplyTo.value?.id ?? null,
     })
-    if (commentsThread.value) {
-      commentsThread.value.comments.push(res.comment)
-      commentsThread.value.total_count += 1
+    if (
+      !isUnmounted &&
+      selectedAccountId.value === reqAccId &&
+      activeDialog.value?.dialog_id === reqDialogId &&
+      commentsModalMsg.value?.id === msg.id
+    ) {
+      if (commentsThread.value) {
+        commentsThread.value.comments.push(res.comment)
+        commentsThread.value.total_count += 1
+      }
+      msg.replies_count = (msg.replies_count || 0) + 1
+      commentInput.value = ''
+      commentReplyTo.value = null
     }
-    msg.replies_count = (msg.replies_count || 0) + 1
-    commentInput.value = ''
-    commentReplyTo.value = null
     toast('评论已发布至讨论区', 'success')
   } catch (e: any) {
     toast(e?.message || '发表评论失败', 'error')
@@ -1449,22 +1690,28 @@ async function submitPostComment() {
 }
 
 async function dmCommentAuthor(username: string) {
-  if (!selectedAccountId.value || !username) return
+  const reqAccId = selectedAccountId.value
+  if (!reqAccId || !username) return
   try {
     const res = await api.resolveAccountDialog(
-      selectedAccountId.value,
+      reqAccId,
       `@${username.replace(/^@+/, '')}`,
     )
+    if (isUnmounted || selectedAccountId.value !== reqAccId) return
+    commentsLoadSeq += 1
     commentsModalMsg.value = null
     await openDialog(res.dialog)
   } catch (e: any) {
-    toast(e?.message || '发起私聊失败', 'error')
+    if (!isUnmounted) toast(e?.message || '发起私聊失败', 'error')
   }
 }
 
 async function openDialog(d: DialogSummary): Promise<boolean> {
   const targetAccountId = selectedAccountId.value
   messagesLoadSeq += 1
+  commentsLoadSeq += 1
+  commentsModalMsg.value = null
+  commentsThread.value = null
   loadingMessages.value = false
   loadingOlder.value = false
   activeDialog.value = d
@@ -1492,6 +1739,7 @@ async function openDialog(d: DialogSummary): Promise<boolean> {
   dialogMediaCounts.value = null
   mediaCountsLoadSeq += 1
   const loaded = await loadMessages(true)
+  if (isUnmounted) return loaded
   if (loaded && selectedAccountId.value === targetAccountId && activeDialog.value?.dialog_id === d.dialog_id) {
     void loadDialogMediaCounts(targetAccountId, d)
   }
@@ -1506,8 +1754,28 @@ async function openDialog(d: DialogSummary): Promise<boolean> {
     selectedAccountId.value === targetAccountId &&
     activeDialog.value?.dialog_id === d.dialog_id
   ) {
+    const prevUnread = d.unread_count
+    const latestMsgId = messages.value.reduce((mx, m) => (m.id > mx ? m.id : mx), d.last_message_id || 0)
     d.unread_count = 0
-    api.markDialogRead(targetAccountId, d.dialog_id, d.access_hash).catch(() => {})
+    const inList = dialogs.value.find((x) => x.dialog_id === d.dialog_id)
+    if (inList) inList.unread_count = 0
+    sidebarRef.value?.syncInboxItemUnread?.(targetAccountId, d.dialog_id, 0, latestMsgId, true)
+    api
+      .markDialogRead(targetAccountId, d.dialog_id, d.access_hash, latestMsgId)
+      .then(() => {
+        sidebarRef.value?.syncInboxItemUnread?.(targetAccountId, d.dialog_id, 0, latestMsgId, false)
+      })
+      .catch(() => {
+        // 标记已读 RPC 失败时恢复未读数，避免前端假清零
+        if (selectedAccountId.value === targetAccountId) {
+          if (activeDialog.value?.dialog_id === d.dialog_id) {
+            activeDialog.value.unread_count = prevUnread
+          }
+          const liveInList = dialogs.value.find((x) => x.dialog_id === d.dialog_id)
+          if (liveInList) liveInList.unread_count = prevUnread
+        }
+        sidebarRef.value?.syncInboxItemUnread?.(targetAccountId, d.dialog_id, prevUnread, undefined, false, false)
+      })
   }
   return loaded
 }
@@ -1585,7 +1853,7 @@ async function loadMessages(reset = true): Promise<boolean> {
     ) {
       return false
     }
-    const errMsg = e.message || '读取历史消息失败'
+    const errMsg = e?.message || '读取历史消息失败'
     if (reset) {
       messageError.value = errMsg
     }
@@ -1622,7 +1890,7 @@ function resetMessageFilters() {
 
 const exportingMessages = ref(false)
 
-async function exportCurrent(format: 'txt' | 'json') {
+async function exportCurrent(format: 'txt' | 'md' | 'csv' | 'json') {
   if (exportingMessages.value || !selectedAccountId.value || !activeDialog.value) return
   const { date_from, date_to } = resolveTimeBounds()
   if (date_from !== null && date_to !== null && date_from > date_to) {
@@ -1645,9 +1913,9 @@ async function exportCurrent(format: 'txt' | 'json') {
       .replace(/[\\/:*?"<>|]/g, '_')
       .slice(0, 40)
     const res = await downloadAuthenticatedFile(url, `${safeTitle}.${format}`)
-    toast(`已导出聊天记录 ${res.filename}`, 'success')
+    if (!isUnmounted) toast(`已导出聊天记录 ${res.filename}`, 'success')
   } catch (e: any) {
-    toast(e.message || '导出聊天记录失败', 'error')
+    if (!isUnmounted) toast(e?.message || '导出聊天记录失败', 'error')
   } finally {
     exportingMessages.value = false
   }
@@ -1671,9 +1939,49 @@ async function onComposerSent(payload: {
       }
     }
     if (activeDialog.value) {
-      activeDialog.value.last_message_text = payload.previewText
-      activeDialog.value.last_message_time = payload.message.date
-      activeDialog.value.last_message_ts = payload.message.date_ts
+      const dlg = activeDialog.value
+      const reqAcc = selectedAccountId.value
+      const nextLastId = Math.max(dlg.last_message_id || 0, payload.message.id || 0)
+      dlg.last_message_id = nextLastId
+      dlg.last_message_text = payload.previewText
+      dlg.last_message_time = payload.message.date
+      dlg.last_message_ts = payload.message.date_ts
+      const inList = dialogs.value.find((x) => x.dialog_id === dlg.dialog_id)
+      if (inList) {
+        inList.last_message_id = Math.max(inList.last_message_id || 0, nextLastId)
+        inList.last_message_text = payload.previewText
+        inList.last_message_time = payload.message.date
+        inList.last_message_ts = payload.message.date_ts
+      }
+      if (reqAcc) {
+        sidebarRef.value?.syncInboxItemPreview?.(reqAcc, dlg.dialog_id, {
+          lastMessageId: nextLastId,
+          text: payload.previewText,
+          time: payload.message.date,
+          ts: payload.message.date_ts,
+        })
+        if (dlg.unread_count > 0) {
+          const prevUnread = dlg.unread_count
+          dlg.unread_count = 0
+          if (inList) inList.unread_count = 0
+          sidebarRef.value?.syncInboxItemUnread?.(reqAcc, dlg.dialog_id, 0, nextLastId, true)
+          api
+            .markDialogRead(reqAcc, dlg.dialog_id, dlg.access_hash, nextLastId)
+            .then(() => {
+              sidebarRef.value?.syncInboxItemUnread?.(reqAcc, dlg.dialog_id, 0, nextLastId, false)
+            })
+            .catch(() => {
+              if (selectedAccountId.value === reqAcc) {
+                if (activeDialog.value?.dialog_id === dlg.dialog_id) {
+                  activeDialog.value.unread_count = prevUnread
+                }
+                const liveInList = dialogs.value.find((x) => x.dialog_id === dlg.dialog_id)
+                if (liveInList) liveInList.unread_count = prevUnread
+              }
+              sidebarRef.value?.syncInboxItemUnread?.(reqAcc, dlg.dialog_id, prevUnread, undefined, false, false)
+            })
+        }
+      }
     }
   }
   if (payload.autoClaimed) {
@@ -1699,17 +2007,32 @@ function findMessageSnippet(id: number): string {
   return `${found.outgoing ? '我' : found.sender_name}: ${body.slice(0, 50)}`
 }
 
-/** 支持按 Escape 关闭当前编辑消息框、表情表态弹层或取消引用回复（自动让位于 ConfirmDialog / Lightbox / ForwardModal 等上层弹层）。 */
+/** 支持按 Escape 逐层关闭原生投票弹窗、评论区抽屉、编辑消息框、操作菜单/表情表态弹层或取消引用回复（自动让位于 ConfirmDialog / Lightbox / ForwardModal 等上层弹层）。 */
 useEscapeKey(
   () =>
     Boolean(
       !lightbox.value &&
         !forwardingMsg.value &&
-        (editingMsg.value || reactPickerMsgId.value !== null || replyTarget.value),
+        batchForwardIds.value.length === 0 &&
+        (showPollModal.value ||
+          commentsModalMsg.value ||
+          editingMsg.value ||
+          dialogActionMenuOpen.value ||
+          modMenuMsgId.value !== null ||
+          reactPickerMsgId.value !== null ||
+          replyTarget.value),
     ),
   () => {
-    if (editingMsg.value) {
+    if (showPollModal.value) {
+      if (!sendingChatPoll.value) showPollModal.value = false
+    } else if (commentsModalMsg.value) {
+      if (!sendingComment.value) commentsModalMsg.value = null
+    } else if (editingMsg.value) {
       if (!editingMsgBusy.value) editingMsg.value = null
+    } else if (dialogActionMenuOpen.value) {
+      dialogActionMenuOpen.value = false
+    } else if (modMenuMsgId.value !== null) {
+      modMenuMsgId.value = null
     } else if (reactPickerMsgId.value !== null) {
       reactPickerMsgId.value = null
     } else if (replyTarget.value) {
@@ -1906,7 +2229,7 @@ async function runAiSummary() {
       reqSeq === aiSummarySeq &&
       `${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey
     ) {
-      toast(e.message || 'AI 对话摘要生成失败', 'error')
+      toast(e?.message || 'AI 对话摘要生成失败', 'error')
     }
   } finally {
     if (
@@ -1937,7 +2260,7 @@ async function translateMessage(msg: ChatMessageItem) {
     }
   } catch (e: any) {
     if (!isUnmounted && `${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey) {
-      toast(e.message || '翻译失败', 'error')
+      toast(e?.message || '翻译失败', 'error')
     }
   } finally {
     if (`${selectedAccountId.value}:${activeDialog.value?.dialog_id ?? ''}` === reqKey) {
@@ -1961,7 +2284,7 @@ async function openInboxItem(item: UnifiedInboxItem) {
     is_self: false,
     unread_count: item.unread_count,
     pinned: false,
-    archived: false,
+    archived: Boolean(item.archived),
     can_send: item.can_send,
     last_message_id: item.last_message_id,
     last_message_text: item.last_message_text,
@@ -1973,11 +2296,7 @@ async function openInboxItem(item: UnifiedInboxItem) {
     selectedAccountId.value = item.account_id
     store.historyAccountId = item.account_id
   }
-  const loaded = await openDialog(summary)
-  if (loaded) {
-    sidebarRef.value?.syncInboxItemUnread?.(item.account_id, item.dialog_id, 0)
-    item.unread_count = 0
-  }
+  await openDialog(summary)
 }
 
 watch(selectedAccountId, (nextId) => {
@@ -2002,6 +2321,9 @@ watch(selectedAccountId, (nextId) => {
   messagesLoadSeq += 1
   resolveSeq += 1
   mediaCountsLoadSeq += 1
+  commentsLoadSeq += 1
+  commentsModalMsg.value = null
+  commentsThread.value = null
   dialogMediaCounts.value = null
   loadingMessages.value = false
   loadingOlder.value = false
@@ -2117,7 +2439,7 @@ async function consumeResolveUsername() {
     toast(`已打开与 ${res.dialog.title} 的私聊对话`, 'success')
   } catch (e: any) {
     if (isUnmounted || reqSeq !== resolveSeq || selectedAccountId.value !== accId) return
-    toast(e.message || `解析 @${uname} 发起对话失败`, 'error')
+    toast(e?.message || `解析 @${uname} 发起对话失败`, 'error')
   }
 }
 
@@ -2164,6 +2486,13 @@ function onInboxKeydown(e: KeyboardEvent) {
     if (sidebarRef.value?.stepDialog(e.key === 'ArrowDown' ? 1 : -1)) {
       e.preventDefault()
     }
+  } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'n') {
+    e.preventDefault()
+    jumpToNextUnreadDialog()
+  } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'f' && activeDialog.value) {
+    e.preventDefault()
+    showFilterBar.value = true
+    nextTick(() => msgSearchInputRef.value?.focus())
   }
 }
 
@@ -2237,7 +2566,9 @@ onBeforeUnmount(() => {
       @dialog-resolved="onDialogResolved"
       @notes-updated="onNotesUpdated"
       @dialogs-marked-read="onDialogsMarkedRead"
+      @dialogs-marked-unread="onDialogsMarkedUnread"
       @inbox-item-marked-read="onInboxItemMarkedRead"
+      @inbox-item-marked-unread="onInboxItemMarkedUnread"
     />
 
     <!-- Right Column: Recessed Chat Window + Inline Images + Collapsible Search + Composer -->
@@ -2402,12 +2733,23 @@ onBeforeUnmount(() => {
               <span class="tabular-nums">定时 ({{ scheduledMessages.length }})</span>
             </button>
             <button
+              v-if="remainingUnreadCount > 0"
+              type="button"
+              class="btn btn-xs !border-[var(--accent-ring)] !bg-[var(--accent-soft)] !text-[var(--accent)]"
+              title="一键切到下一条未读对话（快捷键 Alt+N）"
+              @click="jumpToNextUnreadDialog"
+            >
+              <span class="h-1.5 w-1.5 rounded-full bg-[var(--accent)]"></span>
+              <span class="tabular-nums">下一未读 ({{ remainingUnreadCount }})</span>
+            </button>
+            <button
               class="btn btn-xs"
               :class="
                 showFilterBar || hasActiveMsgFilter
                   ? '!bg-[var(--accent)] !text-[var(--accent-ink)]'
                   : ''
               "
+              title="搜索当前对话消息（快捷键 Alt+F）"
               @click="showFilterBar = !showFilterBar"
             >
               <Filter class="h-3 w-3" />
@@ -2500,6 +2842,24 @@ onBeforeUnmount(() => {
                   >
                     <Download class="h-3 w-3" />
                     导出 TXT
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-xs justify-center"
+                    :disabled="exportingMessages"
+                    @click="dialogActionMenuOpen = false; exportCurrent('md')"
+                  >
+                    <Download class="h-3 w-3" />
+                    导出 MD
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-xs justify-center"
+                    :disabled="exportingMessages"
+                    @click="dialogActionMenuOpen = false; exportCurrent('csv')"
+                  >
+                    <Download class="h-3 w-3" />
+                    导出 CSV
                   </button>
                   <button
                     type="button"
@@ -2679,9 +3039,10 @@ onBeforeUnmount(() => {
             <div class="relative min-w-[200px] flex-1">
               <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
               <input
+                ref="msgSearchInputRef"
                 v-model="msgQuery"
                 class="input !bg-[var(--surface)] !py-1.5 !pl-8 !pr-7 !text-xs"
-                placeholder="搜索该对话服务端历史关键词（回车查询）…"
+                placeholder="搜索该对话服务端历史关键词（回车查询，当前页自动高亮命中词）…"
                 @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); loadMessages(true) } }"
               />
               <button
@@ -2692,6 +3053,30 @@ onBeforeUnmount(() => {
                 @click="msgQuery = ''; loadMessages(true)"
               >
                 <X class="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div
+              v-if="msgQuery.trim() && matchedSearchMsgIds.length > 0"
+              class="inline-flex items-center gap-1 rounded-[6px] border border-amber-300/70 bg-amber-50/80 px-2 py-1 text-[11px] text-amber-800 dark:border-amber-500/35 dark:bg-amber-500/15 dark:text-amber-200"
+            >
+              <span class="tabular-nums font-medium">
+                命中 {{ activeSearchMatchCursor + 1 }}/{{ matchedSearchMsgIds.length }}
+              </span>
+              <button
+                type="button"
+                class="rounded p-0.5 hover:bg-amber-200/60 dark:hover:bg-amber-500/25"
+                title="上一条命中消息"
+                @click="stepSearchMatch(-1)"
+              >
+                <ChevronUp class="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                class="rounded p-0.5 hover:bg-amber-200/60 dark:hover:bg-amber-500/25"
+                title="下一条命中消息"
+                @click="stepSearchMatch(1)"
+              >
+                <ChevronDown class="h-3 w-3" />
               </button>
             </div>
             <div class="flex items-center gap-1 rounded-[6px] bg-[var(--surface)] p-0.5">
@@ -3389,7 +3774,21 @@ onBeforeUnmount(() => {
                       v-if="entry.msg.text"
                       class="whitespace-pre-wrap break-words text-[13.5px] leading-[1.55] select-text"
                     >
-                      {{ entry.msg.text }}
+                      <template v-if="msgQuery.trim()">
+                        <template v-for="(seg, sIdx) in splitSearchHighlight(entry.msg.text, msgQuery)" :key="sIdx">
+                          <mark
+                            v-if="seg.hit"
+                            class="rounded-[3px] px-0.5 font-medium"
+                            :class="
+                              entry.msg.outgoing
+                                ? 'bg-amber-300 text-slate-950'
+                                : 'bg-amber-200/90 text-slate-950 dark:bg-amber-400/35 dark:text-amber-100'
+                            "
+                          >{{ seg.text }}</mark>
+                          <template v-else>{{ seg.text }}</template>
+                        </template>
+                      </template>
+                      <template v-else>{{ entry.msg.text }}</template>
                     </div>
                     <div
                       v-if="translatedMap[entry.msg.id]"
@@ -3779,7 +4178,19 @@ onBeforeUnmount(() => {
       @click.self="!editingMsgBusy && (editingMsg = null)"
     >
       <div class="modal-panel w-full max-w-md space-y-3.5 p-6">
-        <h3 class="text-[15px] font-semibold text-[var(--ink)]">编辑已发送消息 (#{{ editingMsg.id }})</h3>
+        <div class="flex items-center justify-between gap-2">
+          <h3 class="text-[15px] font-semibold text-[var(--ink)]">编辑已发送消息 (#{{ editingMsg.id }})</h3>
+          <select
+            v-model="editingMsgParseMode"
+            class="input !w-auto !py-1 text-[11px]"
+            :disabled="editingMsgBusy"
+            title="选择编辑后正文的富文本解析格式"
+          >
+            <option value="plain">纯文本</option>
+            <option value="markdown">Markdown</option>
+            <option value="html">HTML</option>
+          </select>
+        </div>
         <textarea
           v-model="editingMsgText"
           rows="4"

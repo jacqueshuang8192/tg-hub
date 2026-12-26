@@ -109,17 +109,49 @@ fn default_match_mode() -> String {
     "contains".to_string()
 }
 
+/// 指定名单私发目标列表保序去重（复用 `parse_direct_list_target` 统一剥离序号/项目符号/括号/BOM/@/t.me/tg://，
+/// 避免 `"1. @alice"` 与 `"@alice"` 重复计入任务 `total` 或消耗双份 `ResolveUsername` 配额）。
+pub(crate) fn dedup_direct_list_targets(raw: Vec<String>, cap: usize) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for s in raw {
+        let trimmed: String = s.trim().chars().take(128).collect();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let dedup_key = crate::tasks::workers::parse_direct_list_target(&trimmed)
+            .map(|tok| tok.to_ascii_lowercase())
+            .unwrap_or_else(|| trimmed.to_ascii_lowercase());
+        if seen.insert(dedup_key) {
+            out.push(trimmed);
+            if out.len() >= cap {
+                break;
+            }
+        }
+    }
+    out
+}
+
 pub async fn create_task(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<CreateDirectReq>,
 ) -> AppResult<Json<crate::models::TaskRecord>> {
-    let name_owned: String = req.name.trim().chars().take(80).collect();
+    let name_owned: String = req
+        .name
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect::<String>()
+        .trim()
+        .to_string();
     let name = name_owned.as_str();
     if name.is_empty() {
         return Err(AppError::bad_request("请填写任务名称。"));
     }
-    if req.capture_only && !matches!(req.mode.as_str(), "watch" | "keyword") {
+    let mode_norm = req.mode.trim().to_ascii_lowercase();
+    if req.capture_only && !matches!(mode_norm.as_str(), "watch" | "keyword") {
         return Err(AppError::bad_request(
             "「仅采集入线索池不冷发」仅适用于实时发言监控或关键词监控模式。",
         ));
@@ -182,7 +214,7 @@ pub async fn create_task(
     let raw_reader_id = req.reader_account_id.trim();
     let effective_reader_id = if !raw_reader_id.is_empty() {
         raw_reader_id.to_string()
-    } else if req.mode == "list" {
+    } else if mode_norm == "list" {
         if let Some(first) = sender_ids.first() {
             first.clone()
         } else if !req.sender_account_id.trim().is_empty() {
@@ -240,19 +272,34 @@ pub async fn create_task(
     if exclude_kws.len() > 200 {
         return Err(AppError::bad_request("排除关键词单次最多填写 200 条。"));
     }
-    let match_mode = if req.match_mode.eq_ignore_ascii_case("regex") {
-        "regex".to_string()
-    } else {
-        "contains".to_string()
+    let match_mode = match req.match_mode.trim().to_ascii_lowercase().as_str() {
+        "" | "contains" => "contains".to_string(),
+        "regex" => "regex".to_string(),
+        other => {
+            return Err(AppError::bad_request(format!(
+                "不支持的关键词匹配模式「{other}」，仅允许 contains 或 regex"
+            )));
+        }
     };
 
-    let (kind, watch_options) = match req.mode.as_str() {
+    let (kind, watch_options) = match mode_norm.as_str() {
         "batch" => (TaskKind::DirectBatch, None),
         "watch" => {
-            let history_limit = match req.history_scope.as_deref().unwrap_or("recent1000") {
-                "new_only" => Some(0),
-                "all" => None,
-                _ => Some(1000),
+            let history_limit = match req
+                .history_scope
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                None | Some("") | Some("recent1000") => Some(1000),
+                Some("new_only") => Some(0),
+                Some("all") => None,
+                Some(other) => {
+                    return Err(AppError::bad_request(format!(
+                        "不支持的历史消息监控范围「{other}」，仅允许 recent1000 / new_only / all"
+                    )));
+                }
             };
             let wo = WatchOptions {
                 history_limit,
@@ -303,97 +350,55 @@ pub async fn create_task(
         _ => return Err(AppError::bad_request("不支持的单发模式")),
     };
 
-    if kind != TaskKind::DirectList && req.group_id == 0 {
+    if kind != TaskKind::DirectList && (req.group_id == 0 || req.group_id == i64::MIN) {
         return Err(AppError::bad_request("请先选择要读取成员或监听发言的目标群组。"));
     }
 
     let mut seen_extra_gids = HashSet::new();
-    if req.group_id != 0 {
+    if req.group_id != 0 && req.group_id != i64::MIN {
         seen_extra_gids.insert(req.group_id);
     }
     let extra_groups: Vec<(i64, String)> = req
         .extra_groups
         .into_iter()
-        .filter(|g| g.group_id != 0 && seen_extra_gids.insert(g.group_id))
+        .filter(|g| g.group_id != 0 && g.group_id != i64::MIN && seen_extra_gids.insert(g.group_id))
         .take(50)
-        .map(|g| (g.group_id, g.group_title))
-        .collect();
-    // 指定名单保序去重（兼容 BOM/大小写/@/t.me/telegram.me/telegram.dog 链接形态），避免重复粘贴导致无谓 RPC 消耗
-    let mut seen_targets = HashSet::new();
-    let custom_targets: Vec<String> = req
-        .custom_targets
-        .into_iter()
-        .map(|s| s.trim().chars().take(128).collect::<String>())
-        .filter(|s| {
-            if s.is_empty() {
-                return false;
-            }
-            let dedup_key = if s.chars().all(|c| c.is_ascii_digit()) {
-                s.clone()
-            } else {
-                let norm = normalize_telegram_username_input(s);
-                if norm.is_empty() {
-                    s.to_ascii_lowercase()
-                } else {
-                    norm.to_ascii_lowercase()
-                }
-            };
-            seen_targets.insert(dedup_key)
+        .map(|g| {
+            let clean_title: String = g
+                .group_title
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(120)
+                .collect::<String>()
+                .trim()
+                .to_string();
+            (g.group_id, clean_title)
         })
-        .take(10_000)
         .collect();
+    // 指定名单保序去重：直接复用执行器 `parse_direct_list_target`（兼容序号/项目符号/括号/BOM/@/t.me/tg://），确保去重口径与任务进度总数 100% 一致
+    let custom_targets = dedup_direct_list_targets(req.custom_targets, 10_000);
     let total_est = if kind == TaskKind::DirectList {
         custom_targets.len()
     } else {
         0
     };
 
-    let active_start = req
-        .active_start
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let active_end = req
-        .active_end
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let parse_hhmm = |raw: &str| -> bool {
-        let mut parts = raw.split(':');
-        let Some(hs) = parts.next() else {
-            return false;
-        };
-        let Some(ms) = parts.next() else {
-            return false;
-        };
-        if parts.next().is_some()
-            || hs.is_empty()
-            || ms.is_empty()
-            || !hs.bytes().all(|b| b.is_ascii_digit())
-            || !ms.bytes().all(|b| b.is_ascii_digit())
-        {
-            return false;
-        }
-        chrono::NaiveTime::parse_from_str(raw, "%H:%M").is_ok()
-    };
-    if active_start.is_some() != active_end.is_some() {
-        return Err(AppError::bad_request(
-            "私信活跃时段需同时填写开始和结束时间（或同时留空表示全天）。",
-        ));
-    }
-    if let (Some(st), Some(ed)) = (&active_start, &active_end) {
-        if !parse_hhmm(st) || !parse_hhmm(ed) {
-            return Err(AppError::bad_request(
-                "私信活跃时段格式无效，需为 HH:MM（如 09:00 ~ 22:30）。",
-            ));
-        }
-    }
+    let (active_start, active_end) = crate::api::growth::validate_optional_hhmm_window(
+        &req.active_start,
+        &req.active_end,
+    )?;
 
-    let alt_texts: Vec<String> = req
-        .alt_texts
-        .into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .take(50)
-        .collect();
+    let alt_texts: Vec<String> = if req.capture_only {
+        Vec::new()
+    } else {
+        req.alt_texts
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .take(50)
+            .collect()
+    };
     if !req.capture_only {
         let max_units = if req.content.kind == "photo" || req.content.kind == "document" {
             1024
@@ -441,27 +446,65 @@ pub async fn create_task(
         .trim_start_matches('#')
         .trim()
         .chars()
+        .filter(|c| !c.is_control())
         .take(40)
-        .collect();
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if !req.standby_tag.trim().is_empty() && standby_tag.is_empty() {
+        return Err(AppError::bad_request(
+            "热备替补标签池格式无效（请勿仅包含 # 或控制字符；不启用热备请留空）。",
+        ));
+    }
     if !standby_tag.is_empty() && !principal.allows_tag(&standby_tag) {
         return Err(AppError::forbidden(format!(
             "当前账号无权绑定未授权的热备标签池「#{standby_tag}」"
         )));
     }
+    let lead_tag: String = req
+        .lead_tag
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(40)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if !req.lead_tag.trim().is_empty() && lead_tag.is_empty() {
+        return Err(AppError::bad_request(
+            "线索分组标签格式无效（请勿仅包含 # 或控制字符；不指定标签请留空）。",
+        ));
+    }
+    let clean_group_title: String = req
+        .group_title
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect::<String>()
+        .trim()
+        .to_string();
     let cfg = DirectTaskConfig {
         reader_account_id: effective_reader_id,
         sender_account_id: sender_id,
         sender_account_ids: sender_ids,
         daily_limit_per_account: req.daily_limit_per_account.min(100_000),
         group_id: req.group_id,
-        group_title: if req.group_title.trim().is_empty() && kind == TaskKind::DirectList {
+        group_title: if clean_group_title.is_empty() && kind == TaskKind::DirectList {
             format!("指定名单 ({total_est} 人)")
         } else {
-            req.group_title.trim().chars().take(120).collect()
+            clean_group_title
         },
         extra_groups,
         custom_targets,
-        content: req.content,
+        // 仅采集模式跳过内容路径校验，故必须置空持久化 content 防止夹带未校验本地上传路径
+        content: if req.capture_only {
+            BroadcastContent::default()
+        } else {
+            req.content
+        },
         interval,
         interval_max: req.interval_max,
         watch_options,
@@ -470,14 +513,7 @@ pub async fn create_task(
         active_end,
         alt_texts,
         save_to_lead_pool: req.save_to_lead_pool || req.capture_only,
-        lead_tag: req
-            .lead_tag
-            .trim()
-            .trim_start_matches('#')
-            .trim()
-            .chars()
-            .take(40)
-            .collect(),
+        lead_tag,
         capture_only: req.capture_only,
         simulate_typing: req.simulate_typing,
         followup_mode: req.followup_mode && kind == TaskKind::DirectList,
@@ -563,12 +599,12 @@ pub async fn scrape_leads(
     let mut target_gids: Vec<i64> = Vec::new();
     let mut seen_gid = HashSet::new();
     if let Some(gid) = req.group_id {
-        if gid != 0 && seen_gid.insert(gid) {
+        if gid != 0 && gid != i64::MIN && seen_gid.insert(gid) {
             target_gids.push(gid);
         }
     }
     for gid in req.group_ids {
-        if gid != 0 && seen_gid.insert(gid) {
+        if gid != 0 && gid != i64::MIN && seen_gid.insert(gid) {
             target_gids.push(gid);
         }
     }
@@ -577,6 +613,42 @@ pub async fn scrape_leads(
     }
     target_gids.truncate(20);
 
+    let source = match req.source.trim().to_ascii_lowercase().as_str() {
+        "" | "members" => "members".to_string(),
+        "active_senders" => "active_senders".to_string(),
+        other => {
+            return Err(AppError::bad_request(format!(
+                "不支持的采集来源「{other}」，仅允许 members 或 active_senders"
+            )));
+        }
+    };
+    let activity_filter = match req.activity_filter.trim().to_ascii_lowercase().as_str() {
+        "" | "all" => "all".to_string(),
+        "online_or_recently" => "online_or_recently".to_string(),
+        "within_week" => "within_week".to_string(),
+        "within_month" => "within_month".to_string(),
+        other => {
+            return Err(AppError::bad_request(format!(
+                "不支持的活跃度筛选「{other}」，仅允许 all / online_or_recently / within_week / within_month"
+            )));
+        }
+    };
+    let pool_tag_clean: String = req
+        .pool_tag
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(40)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if req.save_to_pool && !req.pool_tag.trim().is_empty() && pool_tag_clean.is_empty() {
+        return Err(AppError::bad_request(
+            "入池分组标签无效（请勿仅包含 # 或控制字符；不打标签请留空）",
+        ));
+    }
     let acc_id = req.account_id.trim();
     if acc_id.is_empty() {
         return Err(AppError::bad_request("请选择用于采集群成员的健康账号"));
@@ -630,16 +702,16 @@ pub async fn scrape_leads(
     };
     let own_id = me.id().bare_id().unwrap_or(0);
 
-    let require_members = !req.source.eq_ignore_ascii_case("active_senders");
+    let require_members = source != "active_senders";
 
     let opts = ScrapeOptions {
-        source: req.source,
+        source,
         limit: req.limit,
         require_username: req.require_username,
         exclude_bots: req.exclude_bots,
         exclude_admins: req.exclude_admins,
         exclude_dedup: req.exclude_dedup,
-        activity_filter: req.activity_filter,
+        activity_filter,
         premium_only: req.premium_only,
     };
 
@@ -766,14 +838,7 @@ pub async fn scrape_leads(
     let mut saved_to_pool = 0usize;
     if req.save_to_pool && !all_leads.is_empty() {
         let now = now_str();
-        let tag_clean: String = req
-            .pool_tag
-            .trim()
-            .trim_start_matches('#')
-            .trim()
-            .chars()
-            .take(40)
-            .collect();
+        let tag_clean = pool_tag_clean;
         let entries: Vec<LeadPoolEntry> = all_leads
             .iter()
             .map(|l| LeadPoolEntry {
@@ -795,11 +860,16 @@ pub async fn scrape_leads(
                 updated_at: now.clone(),
             })
             .collect();
-        match state.storage.upsert_leads(&entries) {
-            Ok(n) => saved_to_pool = n,
-            Err(e) => {
+        let st_upsert = state.storage.clone();
+        match tokio::task::spawn_blocking(move || st_upsert.upsert_leads(&entries)).await {
+            Ok(Ok(n)) => saved_to_pool = n,
+            Ok(Err(e)) => {
                 tracing::warn!("群线索采集自动入池失败: {e}");
                 group_errors.push(format!("保存到线索池失败: {e}"));
+            }
+            Err(e) => {
+                tracing::warn!("群线索采集自动入池线程异常: {e}");
+                group_errors.push(format!("保存到线索池线程异常: {e}"));
             }
         }
         if saved_to_pool > 0 {
@@ -863,10 +933,37 @@ pub(crate) fn filter_lead_pool_entries(
     q: &LeadPoolQuery,
     default_limit: usize,
 ) -> AppResult<Vec<LeadPoolEntry>> {
+    let clean_tag_filter: Option<String> = match q.tag.as_deref() {
+        None => None,
+        Some(raw) if raw.trim().is_empty() => None,
+        Some(raw) => {
+            let clean: String = raw
+                .trim()
+                .trim_start_matches('#')
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(40)
+                .collect::<String>()
+                .trim()
+                .to_string();
+            if clean.is_empty() {
+                return Err(AppError::bad_request(
+                    "线索分组标签筛选参数无效（请勿仅包含 # 或控制字符）",
+                ));
+            }
+            Some(clean)
+        }
+    };
+    let clean_status_filter: Option<&'static str> = match q.status.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(s) if s.eq_ignore_ascii_case("all") => None,
+        Some(s) => Some(normalize_lead_status(s)?),
+    };
     let effective_status = if q.silent_hours.unwrap_or(0) > 0 {
         Some("contacted")
     } else {
-        q.status.as_deref()
+        clean_status_filter
     };
     let max_cap = default_limit.max(50_000).min(50_001);
     let effective_limit = q.limit.unwrap_or(default_limit).clamp(1, max_cap);
@@ -883,7 +980,7 @@ pub(crate) fn filter_lead_pool_entries(
         effective_limit
     };
     let mut entries = storage.list_leads(
-        q.tag.as_deref(),
+        clean_tag_filter.as_deref(),
         effective_status,
         q.q.as_deref(),
         fetch_limit,
@@ -985,8 +1082,16 @@ pub async fn save_lead_pool(
         .trim_start_matches('#')
         .trim()
         .chars()
+        .filter(|c| !c.is_control())
         .take(40)
-        .collect();
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if !req.tag.trim().is_empty() && tag_clean.is_empty() {
+        return Err(AppError::bad_request(
+            "线索分组标签无效（请勿仅包含 # 或控制字符；不打标签请留空）",
+        ));
+    }
     let entries: Vec<LeadPoolEntry> = req
         .leads
         .into_iter()
@@ -1052,13 +1157,81 @@ pub async fn save_lead_pool(
     Ok(Json(json!({ "saved": saved, "total": funnel.total, "funnel": funnel })))
 }
 
-/// 从外部 CSV 或文本解析出的已带 `user_id` 线索记录（可直接免 RPC 入池并保留 CSV 中的用户名/姓名/手机号）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 从外部 CSV 或文本解析出的已带 `user_id` 线索记录（可直接免 RPC 入池并无损还原导出的 CRM 字段）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ParsedDirectLead {
     pub user_id: i64,
     pub username: String,
     pub name: String,
     pub phone: String,
+    pub source_group: String,
+    pub last_seen_label: String,
+    pub is_premium: bool,
+    pub tag: String,
+    pub status: Option<String>,
+    pub note: String,
+    pub follow_up_count: u32,
+    pub last_contacted_at: String,
+    pub last_variant: String,
+}
+
+/// 清洗 CSV 单元格文本：仅剥离首尾空白与 BOM/零宽字符（双引号已由 `split_csv_row` 按 RFC 4180 脱壳），
+/// 再精准还原 `csv_escape_cell` 为防公式注入添加的单个前导 `'`（仅在后接 `= + - @ \t \r \n` 时剥离，绝不误伤 `'VIP'` 或 `Note "A"` 等合法引号）。
+fn clean_csv_cell_text(raw: &str, max_chars: usize) -> String {
+    let cleaned = raw
+        .trim()
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}'
+            )
+        })
+        .trim();
+    let unescaped = if let Some(rest) = cleaned.strip_prefix('\'') {
+        if matches!(
+            rest.trim_start_matches(|c: char| c.is_whitespace() && c != '\t')
+                .as_bytes()
+                .first(),
+            Some(b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r' | b'\n')
+        ) {
+            rest
+        } else {
+            cleaned
+        }
+    } else {
+        cleaned
+    };
+    unescaped.trim().chars().take(max_chars).collect()
+}
+
+/// 仅在双引号外探测表头分隔符（`\t` 优先于 `,`），防止标准逗号 CSV 表头引号内含制表符时误判为 TSV。
+fn detect_lead_csv_delimiter(line: &str) -> char {
+    let mut in_quotes = false;
+    let mut unquoted_tabs = 0usize;
+    let mut unquoted_commas = 0usize;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                } else {
+                    in_quotes = false;
+                }
+            }
+        } else if c == '"' {
+            in_quotes = true;
+        } else if c == '\t' {
+            unquoted_tabs += 1;
+        } else if c == ',' {
+            unquoted_commas += 1;
+        }
+    }
+    if unquoted_tabs > 0 && unquoted_tabs >= unquoted_commas {
+        '\t'
+    } else {
+        ','
+    }
 }
 
 /// 兼容 RFC 4180 双引号转义的轻量单行 CSV/TSV 拆分器，防止姓名或备注中含逗号导致后续列错位。
@@ -1156,7 +1329,7 @@ pub(crate) fn parse_external_lead_records(raw: &str) -> (Vec<ParsedDirectLead>, 
 
     let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
     if let Some(first) = lines.first() {
-        let delim = if first.contains('\t') { '\t' } else { ',' };
+        let delim = detect_lead_csv_delimiter(first);
         if first.contains(delim) {
             let cols: Vec<String> = split_csv_row(first, delim)
                 .into_iter()
@@ -1171,6 +1344,19 @@ pub(crate) fn parse_external_lead_records(raw: &str) -> (Vec<ParsedDirectLead>, 
             let uname_col = cols.iter().position(|c| c == "username" || c == "handle" || c == "link");
             let name_col = cols.iter().position(|c| c == "name" || c == "full_name" || c == "nickname");
             let phone_col = cols.iter().position(|c| c == "phone" || c == "mobile");
+            let source_group_col = cols.iter().position(|c| c == "source_group" || c == "group");
+            let activity_col = cols
+                .iter()
+                .position(|c| c == "activity" || c == "last_seen" || c == "last_seen_label");
+            let premium_col = cols.iter().position(|c| c == "premium" || c == "is_premium");
+            let tag_col = cols.iter().position(|c| c == "tag" || c == "tags");
+            let status_col = cols.iter().position(|c| c == "status" || c == "stage");
+            let note_col = cols
+                .iter()
+                .position(|c| c == "note" || c == "remark" || c == "memo");
+            let followup_col = cols.iter().position(|c| c == "follow_up_count");
+            let last_contacted_col = cols.iter().position(|c| c == "last_contacted_at");
+            let last_variant_col = cols.iter().position(|c| c == "last_variant");
             if id_col.is_some() || uname_col.is_some() {
                 for line in lines.iter().skip(1) {
                     let cells = split_csv_row(line, delim);
@@ -1186,31 +1372,85 @@ pub(crate) fn parse_external_lead_records(raw: &str) -> (Vec<ParsedDirectLead>, 
                     if let Some(uid) = parsed_uid {
                         if seen_ids.insert(uid) {
                             let uname = parsed_uname.unwrap_or_default();
-                            let raw_name = name_col
+                            let clean_name = name_col
                                 .and_then(|cn| cells.get(cn))
-                                .map(|s| clean_external_token_str(s).trim_start_matches('\'').trim())
-                                .unwrap_or("");
-                            let clean_name: String = if raw_name.is_empty() {
-                                if uname.is_empty() {
-                                    format!("用户 {uid}")
-                                } else {
-                                    format!("@{uname}")
-                                }
-                            } else {
-                                raw_name.chars().take(120).collect()
-                            };
-                            let clean_phone: String = phone_col
+                                .map(|s| clean_csv_cell_text(s, 120))
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| {
+                                    if uname.is_empty() {
+                                        format!("用户 {uid}")
+                                    } else {
+                                        format!("@{uname}")
+                                    }
+                                });
+                            let clean_phone = phone_col
                                 .and_then(|cp| cells.get(cp))
-                                .map(|s| clean_external_token_str(s).trim_start_matches('\'').trim())
-                                .unwrap_or("")
-                                .chars()
-                                .take(40)
-                                .collect();
+                                .map(|s| clean_csv_cell_text(s, 40))
+                                .unwrap_or_default();
+                            let source_group = source_group_col
+                                .and_then(|ci| cells.get(ci))
+                                .map(|s| clean_csv_cell_text(s, 120))
+                                .unwrap_or_default();
+                            let last_seen_label = activity_col
+                                .and_then(|ci| cells.get(ci))
+                                .map(|s| clean_csv_cell_text(s, 40))
+                                .unwrap_or_default();
+                            let is_premium = premium_col
+                                .and_then(|ci| cells.get(ci))
+                                .map(|s| {
+                                    matches!(
+                                        clean_external_token_str(s).to_ascii_lowercase().as_str(),
+                                        "yes" | "true" | "1" | "是"
+                                    )
+                                })
+                                .unwrap_or(false);
+                            let tag: String = tag_col
+                                .and_then(|ci| cells.get(ci))
+                                .map(|s| {
+                                    clean_csv_cell_text(s, 44)
+                                        .trim_start_matches('#')
+                                        .trim()
+                                        .chars()
+                                        .take(40)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let status = status_col
+                                .and_then(|ci| cells.get(ci))
+                                .map(|s| clean_csv_cell_text(s, 24))
+                                .filter(|s| !s.is_empty())
+                                .and_then(|s| normalize_lead_status(&s).ok().map(String::from));
+                            let note = note_col
+                                .and_then(|ci| cells.get(ci))
+                                .map(|s| clean_csv_cell_text(s, 400))
+                                .unwrap_or_default();
+                            let follow_up_count = followup_col
+                                .and_then(|ci| cells.get(ci))
+                                .and_then(|s| clean_external_token_str(s).parse::<u32>().ok())
+                                .unwrap_or(0)
+                                .min(999);
+                            let last_contacted_at = last_contacted_col
+                                .and_then(|ci| cells.get(ci))
+                                .map(|s| clean_csv_cell_text(s, 32))
+                                .unwrap_or_default();
+                            let last_variant = last_variant_col
+                                .and_then(|ci| cells.get(ci))
+                                .map(|s| clean_csv_cell_text(s, 64))
+                                .unwrap_or_default();
                             direct_leads.push(ParsedDirectLead {
                                 user_id: uid,
                                 username: uname,
                                 name: clean_name,
                                 phone: clean_phone,
+                                source_group,
+                                last_seen_label,
+                                is_premium,
+                                tag,
+                                status,
+                                note,
+                                follow_up_count,
+                                last_contacted_at,
+                                last_variant,
                             });
                         }
                     } else if let Some(uname) = parsed_uname {
@@ -1234,9 +1474,8 @@ pub(crate) fn parse_external_lead_records(raw: &str) -> (Vec<ParsedDirectLead>, 
                 if uid >= 10_000 && seen_ids.insert(uid) {
                     direct_leads.push(ParsedDirectLead {
                         user_id: uid,
-                        username: String::new(),
                         name: format!("用户 {uid}"),
-                        phone: String::new(),
+                        ..Default::default()
                     });
                 }
             }
@@ -1286,7 +1525,7 @@ pub(crate) fn parse_external_lead_tokens(raw: &str) -> (Vec<i64>, Vec<String>) {
 
     let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
     if let Some(first) = lines.first() {
-        let delim = if first.contains('\t') { '\t' } else { ',' };
+        let delim = detect_lead_csv_delimiter(first);
         if first.contains(delim) {
             let cols: Vec<String> = split_csv_row(first, delim)
                 .into_iter()
@@ -1322,6 +1561,21 @@ pub(crate) fn parse_external_lead_tokens(raw: &str) -> (Vec<i64>, Vec<String>) {
         push_token(token, true, &mut seen_ids, &mut ids, &mut seen_unames, &mut usernames);
     }
     (ids, usernames)
+}
+
+/// 规范化 Telegram 返回或导入的手机号格式（与群采集 `scrape_group_leads` 对齐：非空纯数字统一补前导 `+`）。
+pub(crate) fn normalize_lead_phone(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with('+') {
+        trimmed.to_string()
+    } else if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        format!("+{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1373,9 +1627,25 @@ pub async fn import_lead_pool(
         .trim_start_matches('#')
         .trim()
         .chars()
+        .filter(|c| !c.is_control())
         .take(40)
-        .collect();
-    let note_clean: String = req.note.trim().chars().take(400).collect();
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if !req.tag.trim().is_empty() && tag_clean.is_empty() {
+        return Err(AppError::bad_request(
+            "导入线索分组标签无效（请勿仅包含 # 或控制字符；不打标签请留空）",
+        ));
+    }
+    let note_clean: String = req
+        .note
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .take(400)
+        .collect::<String>()
+        .trim()
+        .to_string();
     let now = now_str();
 
     let mut entries: Vec<LeadPoolEntry> = Vec::new();
@@ -1388,16 +1658,35 @@ pub async fn import_lead_pool(
                 username: dl.username.clone(),
                 name: dl.name.clone(),
                 phone: dl.phone.clone(),
-                source_group: "外部名单导入".into(),
+                source_group: if dl.source_group.is_empty() {
+                    "外部名单导入".into()
+                } else {
+                    dl.source_group.clone()
+                },
                 source: "import".into(),
-                last_seen_label: "未知".into(),
-                is_premium: false,
-                tag: tag_clean.clone(),
-                status: status.to_string(),
-                note: note_clean.clone(),
-                follow_up_count: 0,
-                last_contacted_at: String::new(),
-                last_variant: String::new(),
+                last_seen_label: if dl.last_seen_label.is_empty() {
+                    "未知".into()
+                } else {
+                    dl.last_seen_label.clone()
+                },
+                is_premium: dl.is_premium,
+                tag: if dl.tag.is_empty() {
+                    tag_clean.clone()
+                } else {
+                    dl.tag.clone()
+                },
+                status: dl
+                    .status
+                    .clone()
+                    .unwrap_or_else(|| status.to_string()),
+                note: if dl.note.is_empty() {
+                    note_clean.clone()
+                } else {
+                    dl.note.clone()
+                },
+                follow_up_count: dl.follow_up_count,
+                last_contacted_at: dl.last_contacted_at.clone(),
+                last_variant: dl.last_variant.clone(),
                 created_at: now.clone(),
                 updated_at: now.clone(),
             });
@@ -1507,7 +1796,7 @@ pub async fn import_lead_pool(
                                 .username()
                                 .map(str::to_string)
                                 .unwrap_or_else(|| uname.clone());
-                            let phone = u.phone().unwrap_or_default().to_string();
+                            let phone = normalize_lead_phone(u.phone().unwrap_or_default());
                             let (is_premium, last_seen_label) = match &u.raw {
                                 grammers_tl_types::enums::User::User(raw_u) => {
                                     let lbl = match &raw_u.status {
@@ -1655,15 +1944,36 @@ pub async fn update_lead_pool_item(
         Some(s) => Some(normalize_lead_status(s)?),
         None => None,
     };
-    let tag: Option<String> = req.tag.map(|s| {
+    let tag: Option<String> = match req.tag {
+        Some(raw) => {
+            let clean: String = raw
+                .trim()
+                .trim_start_matches('#')
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(40)
+                .collect::<String>()
+                .trim()
+                .to_string();
+            if !raw.trim().is_empty() && clean.is_empty() {
+                return Err(AppError::bad_request(
+                    "线索分组标签无效（请勿仅包含 # 或控制字符；如需清空标签请传空字符串 \"\"）",
+                ));
+            }
+            Some(clean)
+        }
+        None => None,
+    };
+    let note: Option<String> = req.note.map(|s| {
         s.trim()
-            .trim_start_matches('#')
-            .trim()
             .chars()
-            .take(40)
-            .collect()
+            .filter(|c| !c.is_control() || *c == '\n')
+            .take(400)
+            .collect::<String>()
+            .trim()
+            .to_string()
     });
-    let note: Option<String> = req.note.map(|s| s.trim().chars().take(400).collect());
     if status.is_none() && tag.is_none() && note.is_none() {
         return Err(AppError::bad_request("请至少指定一项要更新的 CRM 字段（状态 / 标签 / 备注）"));
     }
@@ -1734,14 +2044,27 @@ pub async fn batch_update_lead_pool(
         Some(s) => Some(normalize_lead_status(s)?),
         None => None,
     };
-    let tag: Option<String> = req.tag.map(|s| {
-        s.trim()
-            .trim_start_matches('#')
-            .trim()
-            .chars()
-            .take(40)
-            .collect()
-    });
+    let tag: Option<String> = match req.tag {
+        Some(raw) => {
+            let clean: String = raw
+                .trim()
+                .trim_start_matches('#')
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(40)
+                .collect::<String>()
+                .trim()
+                .to_string();
+            if !raw.trim().is_empty() && clean.is_empty() {
+                return Err(AppError::bad_request(
+                    "线索分组标签无效（请勿仅包含 # 或控制字符；如需清空标签请传空字符串 \"\"）",
+                ));
+            }
+            Some(clean)
+        }
+        None => None,
+    };
     let note_mode = match req
         .note_mode
         .as_deref()
@@ -1756,7 +2079,15 @@ pub async fn batch_update_lead_pool(
             )));
         }
     };
-    let note: Option<String> = req.note.map(|s| s.trim().chars().take(500).collect());
+    let note: Option<String> = req.note.map(|s| {
+        s.trim()
+            .chars()
+            .filter(|c| !c.is_control() || *c == '\n')
+            .take(500)
+            .collect::<String>()
+            .trim()
+            .to_string()
+    });
     let apply_note = match note.as_deref() {
         Some(n) => note_mode == "replace" || !n.is_empty(),
         None => false,
@@ -1998,8 +2329,11 @@ pub async fn manage_lead_pool_tag(
             .trim_start_matches('#')
             .trim()
             .chars()
+            .filter(|c| !c.is_control())
             .take(40)
-            .collect()
+            .collect::<String>()
+            .trim()
+            .to_string()
     };
     let from_clean = clean_tag(&req.from_tag);
     if from_clean.is_empty() {
@@ -2267,13 +2601,46 @@ pub struct AutoReplyRuleWithStats {
     pub last_hit_at: String,
 }
 
+/// 判断一条自动回复规则是否对当前主体可见：
+/// - 全局主体可见全部规则；
+/// - 标签隔离主体可见「全局生效规则（`account_tags` 为空）」以及「与自身授权标签存在交集的规则」，
+///   严格隐藏纯属其他租户分组的私有规则，防止跨租户话术/AI 提示词与命中统计泄露。
+pub(crate) fn auto_reply_rule_visible_to_principal(
+    rule: &AutoReplyRule,
+    principal: &AuthPrincipal,
+) -> bool {
+    if !principal.is_account_scoped() {
+        return true;
+    }
+    if rule.account_tags.is_empty() {
+        return true;
+    }
+    rule.account_tags.iter().any(|t| principal.allows_tag(t))
+}
+
+/// 判断当前主体是否拥有编辑/启停/清零统计该自动回复规则的写权限：
+/// - 全局主体可写全部规则；
+/// - 标签隔离主体仅可修改**完全归属自身授权标签范围**（`account_tags` 非空且全部命中授权标签）的规则，
+///   严禁篡改全局规则、他组规则或跨组共享规则，杜绝跨租户劫持或误关他人客服规则。
+pub(crate) fn auto_reply_rule_writable_by_principal(
+    rule: &AutoReplyRule,
+    principal: &AuthPrincipal,
+) -> bool {
+    if !principal.is_account_scoped() {
+        return true;
+    }
+    !rule.account_tags.is_empty() && rule.account_tags.iter().all(|t| principal.allows_tag(t))
+}
+
 pub async fn list_auto_reply_rules(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
 ) -> AppResult<Json<Vec<AutoReplyRuleWithStats>>> {
     let rules = state.storage.list_auto_reply_rules()?;
     let stats_map = crate::tasks::workers::load_auto_reply_rule_stats(&state.storage);
     let out = rules
         .into_iter()
+        .filter(|rule| auto_reply_rule_visible_to_principal(rule, &principal))
         .map(|rule| {
             let st = stats_map.get(&rule.id).cloned().unwrap_or_default();
             AutoReplyRuleWithStats {
@@ -2353,8 +2720,16 @@ pub async fn save_auto_reply_rule(
     Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<SaveAutoReplyRuleReq>,
 ) -> AppResult<Json<AutoReplyRule>> {
-    let name = req.name.trim();
-    if name.is_empty() {
+    let clean_name: String = req
+        .name
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if clean_name.is_empty() {
         return Err(AppError::bad_request("请填写自动回复规则名称"));
     }
     let reply_text = req.reply_text.trim();
@@ -2388,28 +2763,60 @@ pub async fn save_auto_reply_rule(
         ));
     }
     let match_mode = match req.match_mode.trim().to_ascii_lowercase().as_str() {
+        "" | "contains" => "contains".to_string(),
         "regex" => "regex".to_string(),
         "any" => "any".to_string(),
-        _ => "contains".to_string(),
+        other => {
+            return Err(AppError::bad_request(format!(
+                "不支持的自动回复匹配模式「{other}」，仅允许 contains / regex / any"
+            )));
+        }
     };
     let scene = match req.scene.trim().to_ascii_lowercase().as_str() {
+        "" | "all" => "all".to_string(),
         "dm" => "dm".to_string(),
         "group" => "group".to_string(),
-        _ => "all".to_string(),
+        other => {
+            return Err(AppError::bad_request(format!(
+                "不支持的自动回复生效场景「{other}」，仅允许 all / dm / group"
+            )));
+        }
     };
     if scene == "group" && match_mode == "any" {
         return Err(AppError::bad_request(
             "仅群聊答疑规则不支持「全部消息兜底 (any)」模式（避免群内刷屏），请改用包含或正则关键词模式",
         ));
     }
+    if req.account_tags.len() > 200 {
+        return Err(AppError::bad_request("生效账号分组标签参数过多（上限 200 项）"));
+    }
+    if req.kb_categories.len() > 200 {
+        return Err(AppError::bad_request("绑定知识库分类参数过多（上限 200 项）"));
+    }
+    let raw_acc_tags_non_empty = !req.account_tags.is_empty();
     let mut seen_acc_tags = HashSet::new();
-    let account_tags: Vec<String> = req
+    let mut account_tags: Vec<String> = req
         .account_tags
         .into_iter()
-        .map(|s| s.trim().trim_start_matches('#').trim().chars().take(24).collect::<String>())
+        .map(|s| {
+            s.trim()
+                .trim_start_matches('#')
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(24)
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
         .filter(|s| !s.is_empty() && seen_acc_tags.insert(s.to_ascii_lowercase()))
         .take(20)
         .collect();
+    if raw_acc_tags_non_empty && account_tags.is_empty() {
+        return Err(AppError::bad_request(
+            "生效账号分组标签无效（请勿仅包含空白或 # 符号；如需全局生效请传空数组 []）",
+        ));
+    }
     if principal.is_account_scoped() {
         for tag in &account_tags {
             if !principal.allows_tag(tag) {
@@ -2418,15 +2825,52 @@ pub async fn save_auto_reply_rule(
                 )));
             }
         }
+        // 标签隔离主体未显式勾选分组标签时，自动收敛绑定至其自身授权分组标签，严防新建/改写为跨租户全局规则
+        if account_tags.is_empty() {
+            let mut seen_default = HashSet::new();
+            account_tags = principal
+                .allowed_tags
+                .iter()
+                .map(|s| {
+                    s.trim()
+                        .trim_start_matches('#')
+                        .trim()
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(24)
+                        .collect::<String>()
+                        .trim()
+                        .to_string()
+                })
+                .filter(|s| !s.is_empty() && seen_default.insert(s.to_ascii_lowercase()))
+                .take(20)
+                .collect();
+        }
     }
+    let raw_kb_cats_non_empty = !req.kb_categories.is_empty();
     let mut seen_kb_cats = HashSet::new();
     let kb_categories: Vec<String> = req
         .kb_categories
         .into_iter()
-        .map(|s| s.trim().chars().take(40).collect::<String>())
+        .map(|s| {
+            s.trim()
+                .trim_start_matches('#')
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(40)
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
         .filter(|s| !s.is_empty() && seen_kb_cats.insert(s.to_lowercase()))
         .take(20)
         .collect();
+    if raw_kb_cats_non_empty && kb_categories.is_empty() {
+        return Err(AppError::bad_request(
+            "绑定知识库分类无效（请勿仅包含空白或 # 符号；如需检索全部知识库请传空数组 []）",
+        ));
+    }
     if req.keywords.len() > 2_000 {
         return Err(AppError::bad_request("触发关键词参数数量超出上限（最多 2000 项，去重后最多保留 100 条）"));
     }
@@ -2482,16 +2926,26 @@ pub async fn save_auto_reply_rule(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(128).collect());
-    // 编辑既有自动回复规则时严格读取原记录以保留原创建时间与既有派单目标，新增 UUID 免查全表
+    // 编辑既有自动回复规则时严格读取原记录以保留原创建时间与既有派单目标，并校验跨租户写权限；新建规则校验总条数上限防规则膨胀
+    const MAX_AUTO_REPLY_RULES: usize = 500;
+    let all_existing_rules = state.storage.list_auto_reply_rules()?;
     let existing_rule = if let Some(ref eid) = explicit_id {
-        state
-            .storage
-            .list_auto_reply_rules()?
-            .into_iter()
-            .find(|r| r.id == *eid)
+        all_existing_rules.iter().find(|r| r.id == *eid).cloned()
     } else {
         None
     };
+    if existing_rule.is_none() && all_existing_rules.len() >= MAX_AUTO_REPLY_RULES {
+        return Err(AppError::bad_request(format!(
+            "自动回复规则数量已达上限（最多 {MAX_AUTO_REPLY_RULES} 条），请先清理闲置规则后再新增"
+        )));
+    }
+    if let Some(ref existing) = existing_rule {
+        if !auto_reply_rule_writable_by_principal(existing, &principal) {
+            return Err(AppError::forbidden(
+                "账号标签隔离模式下无权修改全局规则、他组规则或跨分组共享规则（可先复制为本组副本）",
+            ));
+        }
+    }
     let rule_id = explicit_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let created_at = existing_rule
         .as_ref()
@@ -2502,15 +2956,25 @@ pub async fn save_auto_reply_rule(
         .map(|r| r.auto_assign_to.clone())
         .unwrap_or_default();
     let parse_mode = match req.parse_mode.trim().to_ascii_lowercase().as_str() {
+        "" | "plain" => "plain".to_string(),
         "markdown" => "markdown".to_string(),
         "html" => "html".to_string(),
-        _ => "plain".to_string(),
+        other => {
+            return Err(AppError::bad_request(format!(
+                "不支持的回复排版格式「{other}」，仅允许 plain / markdown / html"
+            )));
+        }
     };
     let auto_lead_status = match req.auto_lead_status.trim().to_ascii_lowercase().as_str() {
+        "" => String::new(),
         "contacted" => "contacted".to_string(),
         "replied" => "replied".to_string(),
         "converted" => "converted".to_string(),
-        _ => String::new(),
+        other => {
+            return Err(AppError::bad_request(format!(
+                "不支持的 CRM 自动推进阶段「{other}」，仅允许留空或 contacted / replied / converted"
+            )));
+        }
     };
     let auto_lead_tag: String = req
         .auto_lead_tag
@@ -2518,8 +2982,16 @@ pub async fn save_auto_reply_rule(
         .trim_start_matches('#')
         .trim()
         .chars()
+        .filter(|c| !c.is_control())
         .take(40)
-        .collect();
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if !req.auto_lead_tag.trim().is_empty() && auto_lead_tag.is_empty() {
+        return Err(AppError::bad_request(
+            "自动建档线索标签无效（请勿仅包含 # 或控制字符；不指定标签请留空）",
+        ));
+    }
     let auto_assign_to: String = {
         let trimmed = req.auto_assign_to.trim();
         if trimmed.is_empty() {
@@ -2546,6 +3018,12 @@ pub async fn save_auto_reply_rule(
                             u.username
                         )));
                     }
+                    Some(u) if !matches!(u.role.as_str(), "admin" | "operator" | "support") => {
+                        return Err(AppError::bad_request(format!(
+                            "自动派单坐席「{}」当前角色不具备客服受理权限，请更换其他坐席或改用均衡轮询",
+                            u.username
+                        )));
+                    }
                     Some(u) => {
                         if !crate::api::history::agent_visible_to_principal(&principal, u) {
                             return Err(AppError::forbidden(format!(
@@ -2566,7 +3044,7 @@ pub async fn save_auto_reply_rule(
     };
     let rule = AutoReplyRule {
         id: rule_id,
-        name: name.chars().take(80).collect(),
+        name: clean_name,
         enabled: req.enabled,
         priority: req.priority.clamp(1, 999),
         match_mode,
@@ -2618,6 +3096,17 @@ pub async fn toggle_auto_reply_rule(
     Path(id): Path<String>,
     Json(req): Json<ToggleAutoReplyReq>,
 ) -> AppResult<Json<AutoReplyRule>> {
+    let existing = state
+        .storage
+        .list_auto_reply_rules()?
+        .into_iter()
+        .find(|r| r.id == id)
+        .ok_or_else(|| AppError::not_found("自动回复规则不存在"))?;
+    if !auto_reply_rule_writable_by_principal(&existing, &principal) {
+        return Err(AppError::forbidden(
+            "账号标签隔离模式下无权启停全局规则、他组规则或跨分组共享规则",
+        ));
+    }
     let updated = state
         .storage
         .toggle_auto_reply_rule(&id, req.enabled)?
@@ -2669,8 +3158,23 @@ pub async fn batch_toggle_auto_reply_rules(
     }
     let storage = state.storage.clone();
     let enabled = req.enabled;
+    let principal_b = principal.clone();
     let (updated, skipped) = tokio::task::spawn_blocking(move || -> AppResult<(usize, usize)> {
         let rules = storage.list_auto_reply_rules()?;
+        // 两阶段原子校验：先验证所有命中目标均归属当前主体可写范围，禁止越权半数修改
+        if principal_b.is_account_scoped() {
+            for r in &rules {
+                if !filter_ids.is_empty() && !filter_ids.contains(&r.id) {
+                    continue;
+                }
+                if !auto_reply_rule_writable_by_principal(r, &principal_b) {
+                    return Err(AppError::forbidden(format!(
+                        "账号标签隔离模式下无权批量启停全局或跨分组规则「{}」",
+                        r.name
+                    )));
+                }
+            }
+        }
         let mut updated = 0usize;
         let mut skipped = 0usize;
         for r in rules {
@@ -2827,14 +3331,27 @@ pub async fn reset_auto_reply_rule_stats_handler(
             "标签隔离账号无权清零全系统所有自动回复规则的累计命中统计",
         ));
     }
-    let rule_name = rid.and_then(|id| {
-        state
+    let existing_rule = match rid {
+        Some(id) => state
             .storage
-            .list_auto_reply_rules()
-            .ok()
-            .and_then(|list| list.into_iter().find(|r| r.id == id))
-            .map(|r| r.name)
-    });
+            .list_auto_reply_rules()?
+            .into_iter()
+            .find(|r| r.id == id),
+        None => None,
+    };
+    if let Some(id) = rid {
+        if principal.is_account_scoped() {
+            let Some(ref rule) = existing_rule else {
+                return Err(AppError::not_found(format!("自动回复规则 {id} 不存在")));
+            };
+            if !auto_reply_rule_writable_by_principal(rule, &principal) {
+                return Err(AppError::forbidden(
+                    "账号标签隔离模式下无权清零全局规则或跨分组规则的命中统计",
+                ));
+            }
+        }
+    }
+    let rule_name = existing_rule.map(|r| r.name);
     let cleared = crate::tasks::workers::reset_auto_reply_rule_stats(&state.storage, rid);
     state.tasks.append_audit_log(
         "-",
@@ -2875,6 +3392,7 @@ fn default_test_scene_dm() -> String {
 /// 在线试测自动回复规则匹配结果（按线上优先级顺序、私聊/群聊护栏、排除词、Spintax 渲染与 AI 知识库召回做全真推演，不发送真实消息）。
 pub async fn test_auto_reply_rules(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Json(req): Json<TestAutoReplyRulesReq>,
 ) -> AppResult<Json<serde_json::Value>> {
     let text = req.text.trim();
@@ -2884,7 +3402,15 @@ pub async fn test_auto_reply_rules(
     if text.chars().count() > 8192 {
         return Err(AppError::bad_request("模拟来信文本不能超过 8192 字符"));
     }
-    let is_group = req.scene.trim().eq_ignore_ascii_case("group");
+    let is_group = match req.scene.trim().to_ascii_lowercase().as_str() {
+        "" | "dm" => false,
+        "group" => true,
+        other => {
+            return Err(AppError::bad_request(format!(
+                "不支持的试测场景「{other}」，仅允许 dm 或 group"
+            )));
+        }
+    };
     let raw_rule_ids_non_empty = !req.rule_ids.is_empty();
     if req.rule_ids.len() > 500 {
         return Err(AppError::bad_request("单次试测自动回复规则上限为 500 条"));
@@ -2902,15 +3428,38 @@ pub async fn test_auto_reply_rules(
         .storage
         .list_auto_reply_rules()?
         .into_iter()
-        .filter(|r| r.enabled && (rule_filter.is_empty() || rule_filter.contains(&r.id)))
+        .filter(|r| {
+            r.enabled
+                && auto_reply_rule_visible_to_principal(r, &principal)
+                && (rule_filter.is_empty() || rule_filter.contains(&r.id))
+        })
         .collect();
 
+    if req.account_tags.len() > 200 {
+        return Err(AppError::bad_request("模拟账号分组标签参数过多（上限 200 项）"));
+    }
+    let raw_acc_tags_non_empty = !req.account_tags.is_empty();
     let test_acc_tags: Vec<String> = req
         .account_tags
         .into_iter()
-        .map(|s| s.trim().trim_start_matches('#').trim().to_string())
+        .map(|s| {
+            s.trim()
+                .trim_start_matches('#')
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(24)
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
         .filter(|s| !s.is_empty())
         .collect();
+    if raw_acc_tags_non_empty && test_acc_tags.is_empty() {
+        return Err(AppError::bad_request(
+            "模拟账号分组标签无效（请勿仅包含空白、控制字符或 # 符号；如需测试全部规则请传空数组 []）",
+        ));
+    }
     let mut skipped_any_in_group = false;
     let mut skipped_by_scope = 0usize;
     let mut matched: Option<(AutoReplyRule, String)> = None;
@@ -2971,7 +3520,7 @@ pub async fn test_auto_reply_rules(
     } else {
         ""
     };
-    let rendered_preview = crate::telegram::parser::render_message_template(
+    let rendered_preview = crate::telegram::parser::render_message_template_for_mode(
         &rule.reply_text,
         &crate::telegram::parser::TemplateContext {
             name: sender_name,
@@ -2979,6 +3528,7 @@ pub async fn test_auto_reply_rules(
             group_title,
             keyword: &matched_kw,
         },
+        &rule.parse_mode,
     );
     let kb_titles: Vec<String> = if rule.ai_enabled {
         let kb_all = state.storage.list_kb_entries().unwrap_or_default();
@@ -3002,10 +3552,32 @@ pub async fn test_auto_reply_rules(
         crm_actions.push(format!("推进阶段 → {}", rule.auto_lead_status.trim()));
     }
     if !rule.auto_assign_to.trim().is_empty() {
-        if rule.auto_assign_to == "__round_robin__" {
+        let assign_clean = rule.auto_assign_to.trim().trim_start_matches('@').trim();
+        if assign_clean == "__round_robin__" {
             crm_actions.push("均衡轮询自动派单".to_string());
+        } else if assign_clean.eq_ignore_ascii_case(&state.config.admin_username) {
+            crm_actions.push(format!("自动派单 → @{}", state.config.admin_username));
         } else {
-            crm_actions.push(format!("自动派单 → @{}", rule.auto_assign_to.trim()));
+            let users = state.storage.list_panel_users().unwrap_or_default();
+            match users
+                .iter()
+                .find(|u| u.username.trim().eq_ignore_ascii_case(assign_clean))
+            {
+                Some(u) if u.enabled => {
+                    crm_actions.push(format!("自动派单 → @{}", u.username));
+                }
+                Some(u) => {
+                    crm_actions.push(format!(
+                        "自动派单 → @{}（已停用，运行时自动降级为本组均衡轮询）",
+                        u.username
+                    ));
+                }
+                None => {
+                    crm_actions.push(format!(
+                        "自动派单 → @{assign_clean}（坐席不存在，运行时自动降级为本组均衡轮询）"
+                    ));
+                }
+            }
         }
     }
 
@@ -3014,6 +3586,7 @@ pub async fn test_auto_reply_rules(
         "scene": if is_group { "group" } else { "dm" },
         "checked_rules": rules.len(),
         "skipped_any_in_group": skipped_any_in_group,
+        "skipped_by_scope": skipped_by_scope,
         "rule": rule,
         "matched_keyword": matched_kw,
         "rendered_preview": rendered_preview,
@@ -3051,6 +3624,14 @@ pub struct StartAutoReplyTaskReq {
     pub standby_tag: String,
     #[serde(default)]
     pub group_targets: Vec<crate::models::BroadcastTarget>,
+    #[serde(default)]
+    pub off_hours_reply_text: String,
+    #[serde(default = "default_ar_off_hours_cooldown")]
+    pub off_hours_cooldown_mins: u64,
+}
+
+fn default_ar_off_hours_cooldown() -> u64 {
+    60
 }
 
 fn default_ar_poll() -> u64 {
@@ -3081,10 +3662,10 @@ pub async fn start_auto_reply_task(
         g.account_id = g.account_id.trim().to_string();
         g.group_title = g.group_title.trim().chars().take(120).collect();
         g.topic_id = g.topic_id.filter(|&id| id > 0);
-        if g.account_id.is_empty() || g.group_id == 0 {
+        if g.account_id.is_empty() || g.group_id == 0 || g.group_id == i64::MIN {
             continue;
         }
-        if seen_grp.insert((g.account_id.clone(), g.group_id)) {
+        if seen_grp.insert((g.account_id.clone(), g.group_id, g.topic_id)) {
             group_targets.push(g);
             if group_targets.len() >= 100 {
                 break;
@@ -3132,11 +3713,26 @@ pub async fn start_auto_reply_task(
     if rule_ids.len() > 500 {
         return Err(AppError::bad_request("单次绑定自动回复规则最多 500 条"));
     }
-    let rules = state.storage.list_auto_reply_rules()?;
+    let all_rules = state.storage.list_auto_reply_rules()?;
+    if principal.is_account_scoped() && !rule_ids.is_empty() {
+        for rid in &rule_ids {
+            if let Some(r) = all_rules.iter().find(|r| r.id == *rid) {
+                if !auto_reply_rule_visible_to_principal(r, &principal) {
+                    return Err(AppError::forbidden(
+                        "无权绑定其他租户分组的私有自动回复规则",
+                    ));
+                }
+            }
+        }
+    }
+    let visible_rules: Vec<AutoReplyRule> = all_rules
+        .into_iter()
+        .filter(|r| auto_reply_rule_visible_to_principal(r, &principal))
+        .collect();
     let has_active_rule = if rule_ids.is_empty() {
-        rules.iter().any(|r| r.enabled)
+        visible_rules.iter().any(|r| r.enabled)
     } else {
-        rules
+        visible_rules
             .iter()
             .any(|r| r.enabled && rule_ids.contains(&r.id))
     };
@@ -3147,7 +3743,16 @@ pub async fn start_auto_reply_task(
             "所选自动回复规则均未启用或已删除，请至少启用一条选中规则"
         }));
     }
-    let name = if req.name.trim().is_empty() {
+    let custom_name: String = req
+        .name
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    let name = if custom_name.is_empty() {
         if group_targets.is_empty() {
             format!(
                 "私聊自动回复 ({} 号) {}",
@@ -3163,58 +3768,56 @@ pub async fn start_auto_reply_task(
             )
         }
     } else {
-        req.name.trim().chars().take(80).collect()
+        custom_name
     };
     let reply_delay_secs = req.reply_delay_secs.min(60);
     let reply_delay_max = req
         .reply_delay_max
         .map(|v| v.min(120).max(reply_delay_secs));
-    let active_start = req
-        .active_start
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let active_end = req
-        .active_end
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    if active_start.is_some() != active_end.is_some() {
-        return Err(AppError::bad_request(
-            "自动回复值守时段需同时填写开始和结束时间（或同时留空表示 7×24 全天）。",
-        ));
-    }
-    let is_strict_hhmm = |raw: &str| -> bool {
-        let mut parts = raw.split(':');
-        let Some(hs) = parts.next() else {
-            return false;
-        };
-        let Some(ms) = parts.next() else {
-            return false;
-        };
-        if parts.next().is_some() || hs.len() != 2 || ms.len() != 2 {
-            return false;
-        }
-        matches!(
-            (hs.parse::<u32>(), ms.parse::<u32>()),
-            (Ok(h), Ok(m)) if h < 24 && m < 60
-        )
-    };
-    if let (Some(st), Some(ed)) = (&active_start, &active_end) {
-        if !is_strict_hhmm(st) || !is_strict_hhmm(ed) {
-            return Err(AppError::bad_request("值守时段格式无效，需为 HH:MM（如 22:00 ~ 08:30）"));
-        }
-    }
+    let (active_start, active_end) = crate::api::growth::validate_optional_hhmm_window(
+        &req.active_start,
+        &req.active_end,
+    )?;
     let standby_tag: String = req
         .standby_tag
         .trim()
         .trim_start_matches('#')
         .trim()
         .chars()
+        .filter(|c| !c.is_control())
         .take(40)
-        .collect();
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if !req.standby_tag.trim().is_empty() && standby_tag.is_empty() {
+        return Err(AppError::bad_request(
+            "热备替补标签池格式无效（请勿仅包含 # 或控制字符；不启用热备请留空）",
+        ));
+    }
     if !standby_tag.is_empty() && !principal.allows_tag(&standby_tag) {
         return Err(AppError::forbidden(format!(
             "当前账号无权绑定未授权的热备标签池「#{standby_tag}」"
         )));
+    }
+    let lead_tag: String = req
+        .lead_tag
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(40)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if !req.lead_tag.trim().is_empty() && lead_tag.is_empty() {
+        return Err(AppError::bad_request(
+            "自动建档线索标签无效（请勿仅包含 # 或控制字符；不指定标签请留空）",
+        ));
+    }
+    let off_hours_reply_text = req.off_hours_reply_text.trim().to_string();
+    if off_hours_reply_text.encode_utf16().count() > 2048 {
+        return Err(AppError::bad_request("非值守时段离岗回复文案不能超过 2048 字符"));
     }
     let cfg = AutoReplyTaskConfig {
         account_ids,
@@ -3224,19 +3827,14 @@ pub async fn start_auto_reply_task(
         reply_delay_max,
         skip_bots: req.skip_bots,
         auto_save_lead: req.auto_save_lead,
-        lead_tag: req
-            .lead_tag
-            .trim()
-            .trim_start_matches('#')
-            .trim()
-            .chars()
-            .take(40)
-            .collect(),
+        lead_tag,
         active_start,
         active_end,
         simulate_typing: req.simulate_typing,
         standby_tag,
         group_targets,
+        off_hours_reply_text,
+        off_hours_cooldown_mins: req.off_hours_cooldown_mins.min(1440),
     };
     let acc_count = cfg.account_ids.len();
     let task = state.tasks.start_task(
@@ -3256,7 +3854,17 @@ pub async fn start_auto_reply_task(
     Ok(Json(task))
 }
 
-pub async fn dedup_stats(State(state): State<AppState>) -> AppResult<Json<serde_json::Value>> {
+pub async fn dedup_stats(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> AppResult<Json<serde_json::Value>> {
+    if principal.is_account_scoped() {
+        return Ok(Json(json!({
+            "sent": 0,
+            "pending": 0,
+            "total": 0
+        })));
+    }
     let (sent, pending) = state.storage.dedup_stats()?;
     Ok(Json(json!({
         "sent": sent,
@@ -3292,26 +3900,32 @@ pub struct DedupListQuery {
     pub limit: Option<usize>,
 }
 
+fn normalize_dedup_status_filter(raw: Option<&str>) -> AppResult<Option<String>> {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        None | Some("") | Some("all") => Ok(None),
+        Some("sent") => Ok(Some("sent".to_string())),
+        // 存储层状态值为 "sending" / "sent" / "blacklist"，对外兼容 "pending" 别名
+        Some("pending") | Some("sending") => Ok(Some("sending".to_string())),
+        Some("blacklist") => Ok(Some("blacklist".to_string())),
+        Some(other) => Err(AppError::bad_request(format!(
+            "不支持的防重账本状态筛选「{other}」，仅允许 all / sent / pending / sending / blacklist"
+        ))),
+    }
+}
+
 pub async fn dedup_list(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Query(q): Query<DedupListQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
+    if principal.is_account_scoped() {
+        return Err(AppError::forbidden(
+            "账号标签隔离模式下的子账号无权查看全局私信防重与黑名单账本明细",
+        ));
+    }
     let storage = state.storage.clone();
     let query_text = q.q;
-    let status_filter = q
-        .status
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
-        .map(|s| {
-            let low = s.to_ascii_lowercase();
-            // 存储层状态值为 "sending" / "sent" / "blacklist"，对外兼容 "pending" 别名
-            if low == "pending" {
-                "sending".to_string()
-            } else {
-                low
-            }
-        });
+    let status_filter = normalize_dedup_status_filter(q.status.as_deref())?;
     let limit = q.limit.unwrap_or(200).clamp(1, 2000);
     let (entries, sent, pending) = tokio::task::spawn_blocking(move || -> AppResult<_> {
         let entries =
@@ -3335,6 +3949,11 @@ pub async fn dedup_export_csv(
     Extension(principal): Extension<AuthPrincipal>,
     Query(q): Query<DedupListQuery>,
 ) -> AppResult<impl IntoResponse> {
+    if principal.is_account_scoped() {
+        return Err(AppError::forbidden(
+            "账号标签隔离模式下的子账号无权导出全局私信防重与黑名单账本",
+        ));
+    }
     let storage = state.storage.clone();
     let query_text = q
         .q
@@ -3342,19 +3961,7 @@ pub async fn dedup_export_csv(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from);
-    let status_filter = q
-        .status
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
-        .map(|s| {
-            let low = s.to_ascii_lowercase();
-            if low == "pending" {
-                "sending".to_string()
-            } else {
-                low
-            }
-        });
+    let status_filter = normalize_dedup_status_filter(q.status.as_deref())?;
     let is_filtered = query_text.is_some() || status_filter.is_some();
     let filename = match status_filter.as_deref() {
         Some("blacklist") => "dedup-blacklist.csv",

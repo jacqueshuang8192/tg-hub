@@ -3,7 +3,7 @@
  * 任务恢复与定时计划视图：管理断点续跑、克隆、仅重跑失败项、一键清理已结束任务以及定时调度（含立即试跑）。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { Activity, CalendarClock, ChevronDown, ChevronUp, Copy, Download, History, Pause, Pencil, Play, Plus, RotateCcw, Search, Square, Trash2, X } from 'lucide-vue-next'
+import { Activity, CalendarClock, ChevronDown, ChevronUp, Copy, Download, History, Pause, Pencil, Play, Plus, RotateCcw, Search, Square, Trash2, Upload, X } from 'lucide-vue-next'
 import {
   api,
   canResumeTask,
@@ -161,6 +161,8 @@ const editSchedBotParseMode = ref<'html' | 'markdown' | 'plain'>('html')
 const editSchedBotPhotoUrl = ref('')
 const editSchedBotText = ref('')
 const editSchedBotProtect = ref(false)
+const editSchedBotHasSpoiler = ref(false)
+const editSchedBotMessageEffectId = ref('')
 const editSchedBotPin = ref(false)
 const editSchedBotDedup = ref(false)
 const editSchedBotAutoDelMins = ref(0)
@@ -169,6 +171,8 @@ const editSchedBotMaxTargets = ref(200)
 const editSchedBotKeyboardMode = ref<'none' | 'persistent' | 'remove'>('none')
 const editSchedBotSyncAlert = ref(true)
 const editSchedBotSyncPrune = ref(false)
+const editSchedProxyAutoReplace = ref(true)
+const editSchedProxyNotify = ref(true)
 const savingEditSched = ref(false)
 const scheduleMutating = computed(
   () =>
@@ -191,6 +195,7 @@ function supportsActiveWindow(jobType: ScheduledJob['job_type']) {
 
 function openEditSchedule(job: ScheduledJob) {
   if (scheduleMutating.value) return
+  if (isBotTagScheduleType(job.job_type)) ensureManagedBotsLoaded()
   editingSched.value = job
   editSchedName.value = job.name
   editSchedKind.value = job.schedule_kind === 'once' ? 'once' : 'daily'
@@ -200,9 +205,9 @@ function openEditSchedule(job: ScheduledJob) {
   editSchedWeekdays.value = Array.isArray(job.payload?.weekdays)
     ? [...job.payload.weekdays].map(Number).filter((d) => d >= 1 && d <= 7)
     : []
-  editSchedTags.value = new Set(
-    Array.isArray(job.payload?.account_tags) ? job.payload.account_tags.map(String) : [],
-  )
+  const isBotTaggedJob = job.job_type === 'bot_sync' || job.job_type === 'bot_broadcast'
+  const rawTags = isBotTaggedJob ? job.payload?.bot_tags : job.payload?.account_tags
+  editSchedTags.value = new Set(Array.isArray(rawTags) ? rawTags.map(String) : [])
   editSchedActiveStart.value = typeof job.payload?.active_start === 'string' ? job.payload.active_start.trim() : ''
   editSchedActiveEnd.value = typeof job.payload?.active_end === 'string' ? job.payload.active_end.trim() : ''
   editSchedEnabled.value = Boolean(job.enabled)
@@ -226,6 +231,9 @@ function openEditSchedule(job: ScheduledJob) {
     editSchedBotPhotoUrl.value = typeof job.payload?.photo_url === 'string' ? job.payload.photo_url : ''
     editSchedBotText.value = typeof job.payload?.text === 'string' ? job.payload.text : ''
     editSchedBotProtect.value = Boolean(job.payload?.protect_content)
+    editSchedBotHasSpoiler.value = Boolean(job.payload?.has_spoiler)
+    editSchedBotMessageEffectId.value =
+      typeof job.payload?.message_effect_id === 'string' ? job.payload.message_effect_id : ''
     editSchedBotPin.value = Boolean(job.payload?.pin_after_send)
     editSchedBotDedup.value = Boolean(job.payload?.dedup_across_bots)
     editSchedBotAutoDelMins.value = Math.max(0, Math.min(1440, Number(job.payload?.auto_delete_after_mins || 0)))
@@ -237,6 +245,10 @@ function openEditSchedule(job: ScheduledJob) {
   if (job.job_type === 'bot_sync') {
     editSchedBotSyncAlert.value = job.payload?.alert_on_error !== false
     editSchedBotSyncPrune.value = Boolean(job.payload?.prune_blocked_subscribers)
+  }
+  if (job.job_type === 'proxy_check') {
+    editSchedProxyAutoReplace.value = job.payload?.auto_replace !== false
+    editSchedProxyNotify.value = job.payload?.notify !== false
   }
 }
 
@@ -270,6 +282,10 @@ function toggleEditSchedTag(t: string) {
   editSchedTags.value = next
 }
 
+function isBotTagScheduleType(jobType: ScheduledJob['job_type']) {
+  return jobType === 'bot_sync' || jobType === 'bot_broadcast'
+}
+
 function supportsDynamicTags(jobType: ScheduledJob['job_type']) {
   return [
     'login_check',
@@ -278,6 +294,8 @@ function supportsDynamicTags(jobType: ScheduledJob['job_type']) {
     'warmup',
     'join_groups',
     'lead_followup',
+    'bot_sync',
+    'bot_broadcast',
   ].includes(jobType)
 }
 
@@ -285,19 +303,28 @@ async function saveEditedSchedule() {
   const job = editingSched.value
   if (!job || savingEditSched.value) return
   if (!editSchedName.value.trim()) return toast('请填写计划名称', 'error')
-  if (editSchedKind.value === 'once' && !editSchedRunAt.value.trim()) {
-    return toast('请选择单次执行时间', 'error')
+  if (editSchedKind.value === 'once') {
+    if (!editSchedRunAt.value.trim()) {
+      return toast('请选择单次执行时间', 'error')
+    }
+    if (editSchedEnabled.value) {
+      const runTs = new Date(editSchedRunAt.value).getTime()
+      if (!Number.isFinite(runTs) || runTs <= Date.now()) {
+        return toast('启用中的单次计划执行时间需晚于当前时间', 'error')
+      }
+    }
   }
   if (editSchedKind.value === 'daily' && !editSchedDailyTime.value.trim()) {
     return toast('请选择每日触发时间', 'error')
   }
-  const hasExplicitAccountIds =
-    (Array.isArray(job.payload?.account_ids) && job.payload.account_ids.length > 0) ||
-    (Array.isArray(job.payload?.sender_account_ids) && job.payload.sender_account_ids.length > 0)
+  const hasExplicitScopeIds = isBotTagScheduleType(job.job_type)
+    ? Array.isArray(job.payload?.bot_ids) && job.payload.bot_ids.length > 0
+    : (Array.isArray(job.payload?.account_ids) && job.payload.account_ids.length > 0) ||
+      (Array.isArray(job.payload?.sender_account_ids) && job.payload.sender_account_ids.length > 0)
   if (
     isAccountScoped.value &&
     supportsDynamicTags(job.job_type) &&
-    !hasExplicitAccountIds &&
+    !hasExplicitScopeIds &&
     editSchedTags.value.size === 0
   ) {
     return toast('受限子账号至少需要保留 1 个授权分组标签', 'error')
@@ -319,12 +346,22 @@ async function saveEditedSchedule() {
       weekdays: editSchedKind.value === 'daily' ? [...editSchedWeekdays.value] : [],
     }
     if (supportsDynamicTags(job.job_type)) {
-      nextPayload.account_tags = Array.from(editSchedTags.value)
+      if (isBotTagScheduleType(job.job_type)) {
+        nextPayload.bot_tags = Array.from(editSchedTags.value)
+      } else {
+        nextPayload.account_tags = Array.from(editSchedTags.value)
+      }
     }
     if (supportsActiveWindow(job.job_type)) {
+      const rawStandby = editSchedStandbyTag.value.trim()
+      const cleanStandby = rawStandby.replace(/^#+/, '').replace(/[\u0000-\u001F\u007F]/g, '').trim()
+      if (rawStandby && !cleanStandby) {
+        savingEditSched.value = false
+        return toast('热备标签格式无效（请勿仅包含 # 或控制字符；不启用请留空）', 'error')
+      }
       nextPayload.active_start = aStart || null
       nextPayload.active_end = aEnd || null
-      nextPayload.standby_tag = editSchedStandbyTag.value.trim().replace(/^#+/, '').trim()
+      nextPayload.standby_tag = cleanStandby
     }
     if (job.job_type === 'lead_followup') {
       const baseText = editSchedFuText.value.trim()
@@ -332,10 +369,16 @@ async function saveEditedSchedule() {
         savingEditSched.value = false
         return toast('请填写沉默追单默认唤醒话术', 'error')
       }
+      const rawFuTag = editSchedFuTagFilter.value.trim()
+      const cleanFuTag = rawFuTag.replace(/^#+/, '').replace(/[\u0000-\u001F\u007F]/g, '').trim()
+      if (rawFuTag && !cleanFuTag) {
+        savingEditSched.value = false
+        return toast('线索标签筛选格式无效（请勿仅包含 # 或控制字符；不筛选请留空）', 'error')
+      }
       nextPayload.silent_hours = Math.max(1, Math.min(2160, Math.floor(Number(editSchedFuSilentHours.value) || 48)))
       nextPayload.max_followups = Math.max(0, Math.min(100, Math.floor(Number(editSchedFuMaxFollowups.value) || 0)))
       nextPayload.max_leads_per_run = Math.max(1, Math.min(1000, Math.floor(Number(editSchedFuMaxLeads.value) || 80)))
-      nextPayload.tag_filter = editSchedFuTagFilter.value.trim().replace(/^#+/, '').trim()
+      nextPayload.tag_filter = cleanFuTag
       nextPayload.content = {
         ...(job.payload?.content || { kind: 'text', parse_mode: 'plain', link: '' }),
         text: baseText,
@@ -352,19 +395,37 @@ async function saveEditedSchedule() {
         savingEditSched.value = false
         return toast('请填写定时 Bot 广播文案或配图 URL', 'error')
       }
+      if (purl.length > 2048) {
+        savingEditSched.value = false
+        return toast('配图 URL 长度不能超过 2048 个字符', 'error')
+      }
+      const botTextLimit = purl ? 1024 : 4096
+      if (txt.length > botTextLimit) {
+        savingEditSched.value = false
+        return toast(
+          `${purl ? '配图附言' : '广播正文'}长度 (${txt.length}) 超过 Telegram 上限（${botTextLimit} UTF-16 字符单位）`,
+          'error',
+        )
+      }
+      const rawBotTag = editSchedBotTag.value.trim()
+      const cleanBotTag = rawBotTag.replace(/^#+/, '').replace(/[\u0000-\u001F\u007F]/g, '').trim()
+      if (rawBotTag && !cleanBotTag) {
+        savingEditSched.value = false
+        return toast('订阅者标签筛选格式无效（请勿仅包含 # 或控制字符；不筛选请留空）', 'error')
+      }
       nextPayload.scope = editSchedBotScope.value
       nextPayload.campaign_filter = editSchedBotCampaign.value.trim() || null
-      nextPayload.tag_filter = editSchedBotTag.value.trim() || null
+      nextPayload.tag_filter = cleanBotTag || null
       nextPayload.parse_mode = editSchedBotParseMode.value
       nextPayload.photo_url = purl || null
       nextPayload.text = editSchedBotText.value
       nextPayload.protect_content = editSchedBotProtect.value
+      nextPayload.has_spoiler = purl ? editSchedBotHasSpoiler.value : false
+      nextPayload.message_effect_id = editSchedBotMessageEffectId.value || null
       nextPayload.pin_after_send = editSchedBotPin.value
       nextPayload.dedup_across_bots = editSchedBotDedup.value
-      nextPayload.auto_delete_after_mins =
-        editSchedBotAutoDelMins.value > 0
-          ? Math.min(1440, Math.floor(Number(editSchedBotAutoDelMins.value)))
-          : null
+      const autoDelMins = Math.floor(Number(editSchedBotAutoDelMins.value) || 0)
+      nextPayload.auto_delete_after_mins = autoDelMins > 0 ? Math.min(1440, autoDelMins) : null
       nextPayload.delay_ms = Math.max(50, Math.min(5000, Math.floor(Number(editSchedBotDelayMs.value) || 80)))
       nextPayload.max_targets_per_bot = Math.max(
         1,
@@ -379,6 +440,10 @@ async function saveEditedSchedule() {
       nextPayload.alert_on_error = editSchedBotSyncAlert.value
       nextPayload.prune_blocked_subscribers = editSchedBotSyncPrune.value
     }
+    if (job.job_type === 'proxy_check') {
+      nextPayload.auto_replace = editSchedProxyAutoReplace.value
+      nextPayload.notify = editSchedProxyNotify.value
+    }
     const nextRunAt = editSchedKind.value === 'once' ? editSchedRunAt.value.replace('T', ' ') : ''
     const saved = await api.saveSchedule({
       id: job.id,
@@ -391,6 +456,7 @@ async function saveEditedSchedule() {
       payload: nextPayload,
     })
     await refreshSchedules()
+    if (isUnmounted) return
     editingSched.value = null
     const wasReset = Boolean(job.last_run_at) && !saved.last_run_at
     const nextHint = saved.next_run_at ? `（下次触发：${saved.next_run_at}）` : ''
@@ -401,9 +467,9 @@ async function saveEditedSchedule() {
       'success',
     )
   } catch (e: any) {
-    toast(e.message || '保存定时计划失败', 'error')
+    if (!isUnmounted) toast(e?.message || '保存定时计划失败', 'error')
   } finally {
-    savingEditSched.value = false
+    if (!isUnmounted) savingEditSched.value = false
   }
 }
 
@@ -433,14 +499,98 @@ const availableSchedTags = computed(() => {
   }
   return Array.from(s).sort()
 })
+const availableBotSchedTags = computed(() => {
+  if (isAccountScoped.value) {
+    return [...store.allowedTags].sort()
+  }
+  const s = new Set<string>()
+  for (const b of store.managedBots) {
+    for (const t of b.tags || []) s.add(t)
+  }
+  for (const t of availableSchedTags.value) s.add(t)
+  return Array.from(s).sort()
+})
+const activeNewSchedTagOptions = computed(() =>
+  newSchedJobType.value === 'bot_sync' ? availableBotSchedTags.value : availableSchedTags.value,
+)
 const editSchedTagOptions = computed(() => {
-  const knownSet = new Set(availableSchedTags.value)
-  const merged = [...availableSchedTags.value]
+  const base =
+    editingSched.value && isBotTagScheduleType(editingSched.value.job_type)
+      ? availableBotSchedTags.value
+      : availableSchedTags.value
+  const knownSet = new Set(base)
+  const merged = [...base]
   for (const tg of editSchedTags.value) {
     if (!knownSet.has(tg)) merged.push(tg)
   }
   return merged.map((tg) => ({ tag: tg, orphan: !knownSet.has(tg) }))
 })
+
+const schedImportInputRef = ref<HTMLInputElement | null>(null)
+const importingSchedules = ref(false)
+let isUnmounted = false
+
+async function onImportSchedulesJsonFile(ev: Event) {
+  const input = ev.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file || importingSchedules.value) return
+  if (file.size > 2 * 1024 * 1024) {
+    return toast('导入文件过大（上限 2 MB）', 'error')
+  }
+  importingSchedules.value = true
+  try {
+    const text = await file.text()
+    if (isUnmounted) return
+    const raw = JSON.parse(text)
+    const items: any[] = Array.isArray(raw) ? raw : Array.isArray(raw?.schedules) ? raw.schedules : []
+    if (items.length === 0) {
+      return toast('JSON 文件中未找到可导入的定时计划数组', 'error')
+    }
+    const capped = items.slice(0, 50)
+    let okCount = 0
+    let failCount = 0
+    for (const item of capped) {
+      if (isUnmounted) break
+      if (!item || typeof item !== 'object') {
+        failCount += 1
+        continue
+      }
+      const name = String(item.name || '').trim()
+      const jobType = String(item.job_type || '').trim()
+      const schedKind = item.schedule_kind === 'once' ? 'once' : 'daily'
+      if (!name || !jobType || !item.payload || typeof item.payload !== 'object') {
+        failCount += 1
+        continue
+      }
+      try {
+        await api.saveSchedule({
+          name: `${name} (导入)`,
+          job_type: jobType as ScheduledJob['job_type'],
+          schedule_kind: schedKind,
+          run_at: schedKind === 'once' ? String(item.run_at || '') : '',
+          daily_time: schedKind === 'daily' ? String(item.daily_time || '09:00') : '',
+          enabled: false,
+          payload: item.payload,
+        })
+        okCount += 1
+      } catch {
+        failCount += 1
+      }
+    }
+    if (okCount > 0) await refreshSchedules()
+    if (!isUnmounted) {
+      toast(
+        `已导入 ${okCount} 条定时计划（默认暂停，请核对后启用）${failCount > 0 ? `，跳过失败 ${failCount} 条` : ''}`,
+        okCount > 0 ? 'success' : 'error',
+      )
+    }
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '解析定时计划 JSON 失败', 'error')
+  } finally {
+    if (!isUnmounted) importingSchedules.value = false
+  }
+}
 
 function exportVisibleSchedulesJson() {
   const list = filteredSchedules.value
@@ -468,8 +618,22 @@ function exportVisibleSchedulesJson() {
   toast(`已导出 ${payload.length} 条定时计划配置 JSON`, 'success')
 }
 
+function ensureManagedBotsLoaded() {
+  if (store.role !== 'support' && store.managedBots.length === 0) {
+    api
+      .listBots()
+      .then((res) => {
+        if (store.authenticated && res?.bots) {
+          store.managedBots = res.bots
+        }
+      })
+      .catch(() => {})
+  }
+}
+
 function openNewSchedModal() {
   if (scheduleMutating.value) return
+  ensureManagedBotsLoaded()
   if (isAccountScoped.value) {
     if (newSchedJobType.value === 'proxy_check') newSchedJobType.value = 'login_check'
     if (newSchedTags.value.size === 0 && store.allowedTags.length > 0) {
@@ -552,8 +716,13 @@ const filtered = computed(() => {
 })
 
 const taskTotalPages = computed(() => Math.max(1, Math.ceil(filtered.value.length / taskPageSize.value)))
+watch([activeSection, taskPage, () => store.detailTaskId], () => {
+  openTaskRowMenuId.value = null
+})
+
 watch([kindFilter, statusFilter, search], () => {
   taskPage.value = 1
+  openTaskRowMenuId.value = null
 })
 watch(taskTotalPages, (tp) => {
   if (taskPage.value > tp) taskPage.value = tp
@@ -630,17 +799,18 @@ async function batchStopSelectedTasks() {
       confirmText: '确认批量停止',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     const res = await api.batchTasks('stop', ids)
+    if (isUnmounted) return
     toast(
       `已向 ${res.succeeded} 个勾选任务发送停止指令${res.skipped > 0 ? `（跳过非运行 ${res.skipped} 项）` : ''}`,
       'info',
     )
     selectedTaskIds.value = new Set()
   } catch (e: any) {
-    toast(e.message || '批量停止任务失败', 'error')
+    if (!isUnmounted) toast(e?.message || '批量停止任务失败', 'error')
   } finally {
-    batchTaskBusy.value = false
+    if (!isUnmounted) batchTaskBusy.value = false
   }
 }
 
@@ -654,17 +824,18 @@ async function batchResumeSelectedTasks() {
       message: '将对已勾选的已中断/已停止/含失败任务执行断点续跑（自动跳过已完成和结果未知项，已完成任务不会被重复执行）。确认恢复？',
       confirmText: `确认批量恢复 (${ids.length})`,
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     const res = await api.batchTasks('resume', ids)
+    if (isUnmounted) return
     toast(
       `已恢复执行 ${res.succeeded} 条勾选任务${res.skipped > 0 ? `（跳过不可恢复/运行中 ${res.skipped} 项）` : ''}`,
       res.succeeded > 0 ? 'success' : 'info',
     )
     selectedTaskIds.value = new Set()
   } catch (e: any) {
-    toast(e.message || '批量恢复任务失败', 'error')
+    if (!isUnmounted) toast(e?.message || '批量恢复任务失败', 'error')
   } finally {
-    batchTaskBusy.value = false
+    if (!isUnmounted) batchTaskBusy.value = false
   }
 }
 
@@ -682,8 +853,9 @@ async function batchDeleteSelectedTasks() {
       confirmText: '确认批量删除',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     const res = await api.batchTasks('delete', ids)
+    if (isUnmounted) return
     toast(
       `已删除 ${res.succeeded} 条勾选任务记录${res.skipped > 0 ? `（跳过运行中 ${res.skipped} 项）` : ''}`,
       'success',
@@ -692,9 +864,9 @@ async function batchDeleteSelectedTasks() {
     for (const id of ids) next.delete(id)
     selectedTaskIds.value = next
   } catch (e: any) {
-    toast(e.message || '批量删除任务失败', 'error')
+    if (!isUnmounted) toast(e?.message || '批量删除任务失败', 'error')
   } finally {
-    batchTaskBusy.value = false
+    if (!isUnmounted) batchTaskBusy.value = false
   }
 }
 const hasTaskFilters = computed(
@@ -727,7 +899,9 @@ const filteredSchedules = computed(() => {
     if (schedStatusFilter.value === 'paused' && j.enabled) return false
     if (schedTypeFilter.value !== 'all' && j.job_type !== schedTypeFilter.value) return false
     if (!q) return true
-    const tags = Array.isArray(j.payload?.account_tags) ? j.payload.account_tags.join(' ') : ''
+    const accTags = Array.isArray(j.payload?.account_tags) ? j.payload.account_tags.join(' ') : ''
+    const botTags = Array.isArray(j.payload?.bot_tags) ? j.payload.bot_tags.join(' ') : ''
+    const tags = `${accTags} ${botTags}`.trim()
     return (
       j.name.toLowerCase().includes(q) ||
       jobTypeLabel(j.job_type).toLowerCase().includes(q) ||
@@ -777,6 +951,12 @@ watch(
       else changed = true
     }
     if (changed) selectedScheduleIds.value = next
+    if (editingSched.value && !valid.has(editingSched.value.id) && !savingEditSched.value) {
+      editingSched.value = null
+    }
+    if (expandedScheduleHistoryId.value && !valid.has(expandedScheduleHistoryId.value)) {
+      expandedScheduleHistoryId.value = null
+    }
   },
 )
 
@@ -821,13 +1001,16 @@ async function batchToggleSelectedSchedules(enable: boolean) {
   batchToggleSchedBusy.value = true
   try {
     const res = await api.batchToggleSchedules(enable, ids)
+    if (isUnmounted) return
     await refreshSchedules()
-    toast(
-      `已${enable ? '启用' : '暂停'} ${res.updated} 条所选定时计划`,
-      res.updated > 0 ? 'success' : 'info',
-    )
+    if (!isUnmounted) {
+      toast(
+        `已${enable ? '启用' : '暂停'} ${res.updated} 条所选定时计划`,
+        res.updated > 0 ? 'success' : 'info',
+      )
+    }
   } catch (e: any) {
-    toast(e.message || '批量切换所选定时计划失败', 'error')
+    if (!isUnmounted) toast(e?.message || '批量切换所选定时计划失败', 'error')
   } finally {
     batchToggleSchedBusy.value = false
   }
@@ -845,18 +1028,24 @@ async function batchDeleteSelectedSchedules() {
       confirmText: `确认删除 (${targets.length})`,
       danger: true,
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     const ids = targets.map((j) => j.id)
     const res = await api.batchDeleteSchedules(ids)
+    if (isUnmounted) return
     const next = new Set(selectedScheduleIds.value)
     for (const id of ids) next.delete(id)
     selectedScheduleIds.value = next
+    if (editingSched.value && ids.includes(editingSched.value.id)) {
+      editingSched.value = null
+    }
     await refreshSchedules()
-    toast(`已批量删除 ${res.deleted} 条定时计划`, res.deleted > 0 ? 'success' : 'info')
+    if (!isUnmounted) {
+      toast(`已批量删除 ${res.deleted} 条定时计划`, res.deleted > 0 ? 'success' : 'info')
+    }
   } catch (e: any) {
-    toast(e.message || '批量删除定时计划失败', 'error')
+    if (!isUnmounted) toast(e?.message || '批量删除定时计划失败', 'error')
   } finally {
-    batchDeleteSchedBusy.value = false
+    if (!isUnmounted) batchDeleteSchedBusy.value = false
   }
 }
 
@@ -878,28 +1067,37 @@ async function batchToggleVisibleSchedules(enable: boolean) {
       confirmText: enable ? '确认全部启用' : '确认全部暂停',
       danger: !enable,
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     const res = await api.batchToggleSchedules(
       enable,
       hasFilter ? targets.map((j) => j.id) : [],
     )
+    if (isUnmounted) return
     await refreshSchedules()
-    toast(
-      `已${enable ? '启用' : '暂停'} ${res.updated} 条定时计划`,
-      res.updated > 0 ? 'success' : 'info',
-    )
+    if (!isUnmounted) {
+      toast(
+        `已${enable ? '启用' : '暂停'} ${res.updated} 条定时计划`,
+        res.updated > 0 ? 'success' : 'info',
+      )
+    }
   } catch (e: any) {
-    toast(e.message || '批量切换定时计划失败', 'error')
+    if (!isUnmounted) toast(e?.message || '批量切换定时计划失败', 'error')
   } finally {
-    batchToggleSchedBusy.value = false
+    if (!isUnmounted) batchToggleSchedBusy.value = false
   }
 }
 
 async function createHealthSchedule() {
   if (savingSched.value) return
   if (!newSchedName.value.trim()) return toast('请填写计划名称', 'error')
-  if (newSchedKind.value === 'once' && !newSchedRunAt.value.trim()) {
-    return toast('请选择单次执行时间', 'error')
+  if (newSchedKind.value === 'once') {
+    if (!newSchedRunAt.value.trim()) {
+      return toast('请选择单次执行时间', 'error')
+    }
+    const runTs = new Date(newSchedRunAt.value).getTime()
+    if (!Number.isFinite(runTs) || runTs <= Date.now()) {
+      return toast('单次执行时间必须晚于当前时间', 'error')
+    }
   }
   if (newSchedKind.value === 'daily' && !newSchedDailyTime.value.trim()) {
     return toast('请选择每日触发时间', 'error')
@@ -948,13 +1146,15 @@ async function createHealthSchedule() {
       enabled: true,
       payload,
     })
+    if (isUnmounted) return
     await refreshSchedules()
+    if (isUnmounted) return
     showNewSched.value = false
     toast('定时巡检计划已创建', 'success')
   } catch (e: any) {
-    toast(e.message || '创建计划失败', 'error')
+    if (!isUnmounted) toast(e?.message || '创建计划失败', 'error')
   } finally {
-    savingSched.value = false
+    if (!isUnmounted) savingSched.value = false
   }
 }
 
@@ -963,10 +1163,11 @@ async function toggleSchedule(job: ScheduledJob) {
   togglingSchedId.value = job.id
   try {
     await api.toggleSchedule(job.id, !job.enabled)
+    if (isUnmounted) return
     await refreshSchedules()
-    toast(job.enabled ? '已暂停该定时计划' : '已启用该定时计划', 'info')
+    if (!isUnmounted) toast(job.enabled ? '已暂停该定时计划' : '已启用该定时计划', 'info')
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '切换定时计划状态失败', 'error')
   } finally {
     togglingSchedId.value = ''
   }
@@ -986,12 +1187,14 @@ async function cloneSchedule(job: ScheduledJob) {
       enabled: false,
       payload: JSON.parse(JSON.stringify(job.payload || {})),
     })
+    if (isUnmounted) return
     await refreshSchedules()
+    if (isUnmounted) return
     cloningSchedId.value = ''
     openEditSchedule(created)
     toast(`已克隆定时计划「${copyName}」（默认暂停态，修改时间/标签后即可启用）`, 'success')
   } catch (e: any) {
-    toast(e.message || '克隆定时计划失败', 'error')
+    if (!isUnmounted) toast(e?.message || '克隆定时计划失败', 'error')
   } finally {
     cloningSchedId.value = ''
   }
@@ -1007,14 +1210,16 @@ async function removeSchedule(job: ScheduledJob) {
       confirmText: '确认删除',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     await api.deleteSchedule(job.id)
+    if (isUnmounted) return
+    if (editingSched.value?.id === job.id) editingSched.value = null
     await refreshSchedules()
-    toast('定时计划已删除', 'success')
+    if (!isUnmounted) toast('定时计划已删除', 'success')
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '删除定时计划失败', 'error')
   } finally {
-    deletingSchedId.value = ''
+    if (!isUnmounted) deletingSchedId.value = ''
   }
 }
 
@@ -1027,14 +1232,15 @@ async function runScheduleNow(job: ScheduledJob) {
       message: `立即手动执行一次定时计划「${job.name}」？不会改变该计划原本的启用状态与周期。`,
       confirmText: '立即执行',
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     const res = await api.runScheduleNow(job.id)
+    if (isUnmounted) return
     await refreshSchedules()
-    toast(res.message || '已触发执行', 'success')
+    if (!isUnmounted) toast(res.message || '已触发执行', 'success')
   } catch (e: any) {
-    toast(e.message || '触发失败', 'error')
+    if (!isUnmounted) toast(e?.message || '触发失败', 'error')
   } finally {
-    runningSchedId.value = ''
+    if (!isUnmounted) runningSchedId.value = ''
   }
 }
 
@@ -1050,13 +1256,13 @@ async function purgeFinished() {
       confirmText: '确认清理',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     const res = await api.purgeFinishedTasks()
-    toast(`已清理 ${res.deleted} 条已结束任务记录`, 'success')
+    if (!isUnmounted) toast(`已清理 ${res.deleted} 条已结束任务记录`, 'success')
   } catch (e: any) {
-    toast(e.message || '清理失败', 'error')
+    if (!isUnmounted) toast(e?.message || '清理失败', 'error')
   } finally {
-    purgingFinished.value = false
+    if (!isUnmounted) purgingFinished.value = false
   }
 }
 
@@ -1066,7 +1272,7 @@ async function stop(id: string) {
   try {
     await api.stopTask(id)
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '停止任务失败', 'error')
   } finally {
     taskActionBusyId.value = ''
   }
@@ -1076,9 +1282,9 @@ async function resume(id: string) {
   taskActionBusyId.value = id
   try {
     await api.resumeTask(id)
-    toast('任务已恢复执行（自动跳过已完成和结果未知项）', 'success')
+    if (!isUnmounted) toast('任务已恢复执行（自动跳过已完成和结果未知项）', 'success')
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '恢复任务失败', 'error')
   } finally {
     taskActionBusyId.value = ''
   }
@@ -1088,10 +1294,11 @@ async function cloneTask(id: string) {
   taskActionBusyId.value = id
   try {
     const t = await api.cloneTask(id)
+    if (isUnmounted) return
     toast('已一键复刻任务配置并启动', 'success')
     store.detailTaskId = t.id
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '复刻任务失败', 'error')
   } finally {
     taskActionBusyId.value = ''
   }
@@ -1101,10 +1308,11 @@ async function retryFailed(id: string) {
   taskActionBusyId.value = id
   try {
     const t = await api.retryFailedTask(id)
+    if (isUnmounted) return
     toast('已仅重跑明确失败的目标项', 'success')
     store.detailTaskId = t.id
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '重跑失败项失败', 'error')
   } finally {
     taskActionBusyId.value = ''
   }
@@ -1119,12 +1327,12 @@ async function del(id: string) {
       confirmText: '确认删除',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     await api.deleteTask(id)
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '删除任务失败', 'error')
   } finally {
-    taskActionBusyId.value = ''
+    if (!isUnmounted) taskActionBusyId.value = ''
   }
 }
 async function stopAll() {
@@ -1139,20 +1347,21 @@ async function stopAll() {
       confirmText: '停止全部任务',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     const res = await api.stopAllTasks()
-    toast(`已向 ${res.stopping} 个运行中任务发送停止信号`, 'info')
+    if (!isUnmounted) toast(`已向 ${res.stopping} 个运行中任务发送停止信号`, 'info')
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '停止全部任务失败', 'error')
   } finally {
-    stoppingAll.value = false
+    if (!isUnmounted) stoppingAll.value = false
   }
 }
 
 useEscapeKey(
-  () => Boolean(!store.detailTaskId && (editingSched.value || showNewSched.value)),
+  () => Boolean(!store.detailTaskId && (openTaskRowMenuId.value || editingSched.value || showNewSched.value)),
   () => {
-    if (editingSched.value && !savingEditSched.value) editingSched.value = null
+    if (openTaskRowMenuId.value) openTaskRowMenuId.value = null
+    else if (editingSched.value && !savingEditSched.value) editingSched.value = null
     else if (showNewSched.value && !savingSched.value) showNewSched.value = false
   },
 )
@@ -1164,6 +1373,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  isUnmounted = true
   if (tickTimer) {
     clearInterval(tickTimer)
     tickTimer = null
@@ -1278,6 +1488,23 @@ onBeforeUnmount(() => {
           >
             <Download class="h-3 w-3" />
             导出 JSON
+          </button>
+          <input
+            ref="schedImportInputRef"
+            type="file"
+            accept=".json,application/json"
+            class="hidden"
+            @change="onImportSchedulesJsonFile"
+          />
+          <button
+            v-if="store.role !== 'support'"
+            class="btn btn-xs"
+            :disabled="scheduleMutating || importingSchedules"
+            title="从导出的定时计划 JSON 批量导入（导入后默认暂停，核对无误再启用）"
+            @click="schedImportInputRef?.click()"
+          >
+            <Upload class="h-3 w-3" />
+            {{ importingSchedules ? '导入中…' : '导入 JSON' }}
           </button>
           <button class="btn btn-primary btn-xs" :disabled="scheduleMutating" @click="openNewSchedModal">
             <Plus class="h-3.5 w-3.5" />
@@ -1483,6 +1710,12 @@ onBeforeUnmount(() => {
                   class="mt-0.5 font-sans text-[11px] text-[var(--accent)]"
                 >
                   动态标签：{{ j.payload.account_tags.map((t: string) => `#${t}`).join(' ') }}
+                </div>
+                <div
+                  v-if="Array.isArray(j.payload?.bot_tags) && j.payload.bot_tags.length > 0"
+                  class="mt-0.5 font-sans text-[11px] text-indigo-600 dark:text-indigo-400"
+                >
+                  Bot 分组：{{ j.payload.bot_tags.map((t: string) => `#${t}`).join(' ') }}
                 </div>
                 <div
                   v-if="j.payload?.active_start && j.payload?.active_end"
@@ -1860,7 +2093,7 @@ onBeforeUnmount(() => {
                   >
                     继续
                   </button>
-                  <div v-if="canMutateTask(t)" class="relative">
+                  <div v-if="canMutateTask(t) && (store.role !== 'support' || !isTaskRunning(t.status))" class="relative">
                     <button
                       type="button"
                       class="btn btn-xs"
@@ -2051,7 +2284,7 @@ onBeforeUnmount(() => {
             巡检时顺便清理各 Bot 下已拉黑/移出（403）的失效订阅者记录
           </label>
         </div>
-        <div v-if="newSchedJobType !== 'proxy_check' && availableSchedTags.length > 0" class="space-y-1">
+        <div v-if="newSchedJobType !== 'proxy_check' && activeNewSchedTagOptions.length > 0" class="space-y-1">
           <label class="block text-xs font-medium text-[var(--ink-secondary)]">
             {{
               newSchedJobType === 'bot_sync'
@@ -2065,7 +2298,7 @@ onBeforeUnmount(() => {
           </label>
           <div class="flex flex-wrap gap-1.5">
             <button
-              v-for="tg in availableSchedTags"
+              v-for="tg in activeNewSchedTagOptions"
               :key="tg"
               type="button"
               class="btn btn-xs"
@@ -2183,7 +2416,15 @@ onBeforeUnmount(() => {
           class="space-y-1"
         >
           <label class="block text-xs font-medium text-[var(--ink-secondary)]">
-            {{ isAccountScoped ? '动态分组标签（受限子账号至少保留 1 个）' : '动态分组标签（不选=保留原账号范围）' }}
+            {{
+              isBotTagScheduleType(editingSched.job_type)
+                ? isAccountScoped
+                  ? '动态 Bot 分组标签（受限子账号至少保留 1 个）'
+                  : '动态 Bot 分组标签（不选=保留原 Bot 范围）'
+                : isAccountScoped
+                  ? '动态分组标签（受限子账号至少保留 1 个）'
+                  : '动态分组标签（不选=保留原账号范围）'
+            }}
           </label>
           <div class="flex flex-wrap gap-1.5">
             <button
@@ -2192,10 +2433,16 @@ onBeforeUnmount(() => {
               type="button"
               class="btn btn-xs"
               :class="editSchedTags.has(item.tag) ? '!bg-[var(--accent)] !text-[var(--accent-ink)]' : ''"
-              :title="item.orphan ? '该标签下当前已无任何在线账号，点击可取消绑定' : undefined"
+              :title="
+                item.orphan
+                  ? isBotTagScheduleType(editingSched.job_type)
+                    ? '该标签下当前已无任何在线 Bot，点击可取消绑定'
+                    : '该标签下当前已无任何在线账号，点击可取消绑定'
+                  : undefined
+              "
               @click="toggleEditSchedTag(item.tag)"
             >
-              #{{ item.tag }}<span v-if="item.orphan" class="ml-0.5 opacity-75">(无账号)</span>
+              #{{ item.tag }}<span v-if="item.orphan" class="ml-0.5 opacity-75">({{ isBotTagScheduleType(editingSched.job_type) ? '无Bot' : '无账号' }})</span>
             </button>
           </div>
         </div>
@@ -2248,7 +2495,7 @@ onBeforeUnmount(() => {
             <div class="text-[11px] font-medium text-[var(--ink-secondary)]">
               按已追次数递进话术（留空自动回退默认话术）
             </div>
-            <div v-for="idx in Math.min(4, Math.max(1, Number(editSchedFuMaxFollowups) + 1))" :key="idx">
+            <div v-for="idx in Math.min(4, Math.max(1, Math.floor(Number(editSchedFuMaxFollowups) || 0) + 1))" :key="idx">
               <label class="mb-0.5 block text-[10.5px] text-[var(--muted)]">第 {{ idx }} 次追单话术（已追 {{ idx - 1 }} 次时发送）</label>
               <textarea
                 v-model="editSchedFuStepTexts[idx - 1]"
@@ -2330,13 +2577,33 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <div>
-            <label class="mb-0.5 block text-[11px] text-[var(--muted)]">广播文案（支持 {first_name} / {username} / {bot_name}）</label>
+            <div class="mb-0.5 flex items-center justify-between gap-2 text-[11px]">
+              <label class="text-[var(--muted)]">广播文案（支持 {first_name} / {username} / {bot_name}）</label>
+              <span
+                class="tabular-nums"
+                :class="
+                  editSchedBotText.trim().length > (editSchedBotPhotoUrl.trim() ? 1024 : 4096)
+                    ? 'font-semibold text-rose-600 dark:text-rose-400'
+                    : 'text-[var(--muted)]'
+                "
+              >
+                {{ editSchedBotText.trim().length }} / {{ editSchedBotPhotoUrl.trim() ? 1024 : 4096 }}
+              </span>
+            </div>
             <textarea v-model="editSchedBotText" rows="3" class="textarea !bg-[var(--surface)] text-xs"></textarea>
           </div>
           <div class="flex flex-wrap items-center gap-4 text-[11.5px] text-[var(--ink-secondary)]">
             <label class="inline-flex cursor-pointer items-center gap-1.5">
               <input v-model="editSchedBotProtect" type="checkbox" class="rounded" />
               <span>禁止转发/保存</span>
+            </label>
+            <label
+              v-if="editSchedBotPhotoUrl.trim()"
+              class="inline-flex cursor-pointer items-center gap-1.5"
+              title="为配图启用 Telegram 原生剧透模糊遮罩（has_spoiler）"
+            >
+              <input v-model="editSchedBotHasSpoiler" type="checkbox" class="rounded" />
+              <span>图片剧透遮罩</span>
             </label>
             <label class="inline-flex cursor-pointer items-center gap-1.5">
               <input v-model="editSchedBotPin" type="checkbox" class="rounded" />
@@ -2346,6 +2613,22 @@ onBeforeUnmount(() => {
               <input v-model="editSchedBotDedup" type="checkbox" class="rounded" />
               <span>跨 Bot 受众去重（403 自动补发）</span>
             </label>
+            <div class="inline-flex items-center gap-1.5" title="Telegram Bot API 7.4+ 私聊全屏动效（群/频道自动忽略）">
+              <span class="text-[var(--muted)]">私聊动效:</span>
+              <div class="w-32">
+                <AppSelect
+                  v-model="editSchedBotMessageEffectId"
+                  :options="[
+                    { value: '', label: '无私聊动效' },
+                    { value: '5104841245755180586', label: '🔥 火焰动效' },
+                    { value: '5046509860389126442', label: '🎉 礼花动效' },
+                    { value: '5159385139981059251', label: '❤️ 爱心动效' },
+                    { value: '5107584321108051014', label: '👍 点赞动效' },
+                  ]"
+                  size="sm"
+                />
+              </div>
+            </div>
           </div>
         </div>
         <!-- Bot 定时健康巡检专属参数编辑器 -->
@@ -2361,6 +2644,21 @@ onBeforeUnmount(() => {
           <label class="flex cursor-pointer items-center gap-2 text-[var(--ink-secondary)]">
             <input v-model="editSchedBotSyncPrune" type="checkbox" class="rounded" />
             <span>巡检时顺便清理各 Bot 下已拉黑/移出的失效订阅者记录</span>
+          </label>
+        </div>
+        <!-- 代理池定时巡检专属参数编辑器 -->
+        <div
+          v-if="editingSched.job_type === 'proxy_check'"
+          class="space-y-2 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/65 p-3 text-xs"
+        >
+          <div class="font-semibold text-[var(--ink)]">代理池定时巡检与自愈策略</div>
+          <label class="flex cursor-pointer items-center gap-2 text-[var(--ink-secondary)]">
+            <input v-model="editSchedProxyAutoReplace" type="checkbox" class="rounded" />
+            <span>检测到代理节点故障时，自动将受影响账号平滑迁移至负载最轻的健康备用代理</span>
+          </label>
+          <label class="flex cursor-pointer items-center gap-2 text-[var(--ink-secondary)]">
+            <input v-model="editSchedProxyNotify" type="checkbox" class="rounded" />
+            <span>巡检发现失效代理或完成故障迁移后，向系统告警渠道推送通知</span>
           </label>
         </div>
         <label class="flex cursor-pointer items-center gap-2 rounded-[6px] bg-[var(--surface-alt)] px-3 py-2 text-xs text-[var(--ink-secondary)]">

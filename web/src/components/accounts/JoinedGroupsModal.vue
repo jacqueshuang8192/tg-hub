@@ -5,7 +5,7 @@
  * - 支持实时刷新缓存、按群名/ID/链接搜索、一键复制公开链接；
  * - 静音归档严格对齐 RBAC：所有操作角色均可执行「仅本次执行」，仅超级管理员可执行「保存为全局默认并执行」。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { Copy, Download, Search, X } from 'lucide-vue-next'
 import { accountLabel, api, type AccountRecord, type JoinedGroupInfo } from '../../api/client'
 import { store, toast } from '../../stores/app'
@@ -43,12 +43,13 @@ const showExclEditor = ref(false)
 const exclText = ref('')
 const runningArchive = ref(false)
 let loadSeq = 0
+let isUnmounted = false
 
 const isAdmin = computed(() => store.role === 'admin')
 
 watch(
-  () => props.account,
-  async (acc) => {
+  () => props.account?.id ?? null,
+  async (accId) => {
     const seq = ++loadSeq
     joinedMeta.value = null
     joinedSearch.value = ''
@@ -59,24 +60,31 @@ watch(
     joinedLoading.value = false
     runningArchive.value = false
     exclText.value = (store.settings?.archive_exclusions || []).join('\n')
-    if (!acc) {
+    if (!accId) {
       cacheLoading.value = false
       return
     }
-    const targetId = acc.id
+    const targetId = accId
     cacheLoading.value = true
     try {
       const res = await api.getJoinedGroups(targetId)
-      if (seq !== loadSeq || props.account?.id !== targetId) return
+      if (isUnmounted || seq !== loadSeq || props.account?.id !== targetId) return
       joinedMeta.value = res
     } catch (e: any) {
-      if (seq === loadSeq && props.account?.id === targetId) toast(e.message, 'error')
+      if (!isUnmounted && seq === loadSeq && props.account?.id === targetId) {
+        toast(e?.message || '加载已加群缓存失败', 'error')
+      }
     } finally {
-      if (seq === loadSeq) cacheLoading.value = false
+      if (!isUnmounted && seq === loadSeq) cacheLoading.value = false
     }
   },
   { immediate: true },
 )
+
+onBeforeUnmount(() => {
+  isUnmounted = true
+  loadSeq += 1
+})
 
 async function refreshJoined() {
   const targetId = props.account?.id
@@ -85,13 +93,15 @@ async function refreshJoined() {
   joinedLoading.value = true
   try {
     const res = await api.refreshJoinedGroups(targetId)
-    if (seq !== loadSeq || props.account?.id !== targetId) return
+    if (isUnmounted || seq !== loadSeq || props.account?.id !== targetId) return
     joinedMeta.value = res
     toast(`已刷新，共 ${res.groups.length} 个群组/频道`, 'success')
   } catch (e: any) {
-    if (seq === loadSeq && props.account?.id === targetId) toast(e.message, 'error')
+    if (!isUnmounted && seq === loadSeq && props.account?.id === targetId) {
+      toast(e?.message || '刷新已加群失败', 'error')
+    }
   } finally {
-    if (seq === loadSeq) {
+    if (!isUnmounted && seq === loadSeq) {
       joinedLoading.value = false
     }
   }
@@ -160,7 +170,7 @@ function exportJoinedGroupsCsv() {
   document.body.appendChild(a)
   a.click()
   document.body.removeChild(a)
-  URL.revokeObjectURL(url)
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
   toast(`已导出 ${rows.length} 个已加群/频道 CSV`, 'success')
 }
 
@@ -204,6 +214,7 @@ async function runMuteArchive(saveExcl: boolean) {
   runningArchive.value = true
   try {
     const task = await api.startMuteArchive(targetId, exclusions, saveExcl)
+    if (isUnmounted) return
     if (saveExcl && store.settings) {
       store.settings.archive_exclusions = exclusions
     }
@@ -214,9 +225,9 @@ async function runMuteArchive(saveExcl: boolean) {
     }
     store.detailTaskId = task.id
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '启动静音归档失败', 'error')
   } finally {
-    if (!props.account || props.account.id === targetId) {
+    if (!isUnmounted && (!props.account || props.account.id === targetId)) {
       runningArchive.value = false
     }
   }

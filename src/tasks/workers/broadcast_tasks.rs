@@ -138,6 +138,23 @@ pub(crate) fn is_broadcast_round_fully_skipped(
         && (0..per_round).all(|t_idx| skip_keys.contains(&format!("r{round}:t{t_idx}")))
 }
 
+/// 覆盖式群发（发新删旧）待撤回旧消息 ID 集合构造：
+/// - 完整保留上一轮相册的所有图片消息 ID（避免仅删首图而残留其余相册图）；
+/// - 过滤非正数无效 ID、与本轮新发 ID 重叠的项，并按原始顺序去重。
+pub(crate) fn collect_previous_msg_ids_to_delete(
+    prev_ids: &[i32],
+    current_ids: &[i32],
+) -> Vec<i32> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(prev_ids.len());
+    for &id in prev_ids {
+        if id > 0 && !current_ids.contains(&id) && seen.insert(id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
 /// 跨号同群防撞车轮值决策（同时剔除已熔断隔离账号、当日配额已满账号及单群永久失败排除集合）：
 /// 收集所有覆盖同一 `(group_id, topic_id)` 且仍具备本轮发送资格的账号（同账号去重），
 /// 按 `(round - 1) % candidates.len()` 确定本轮唯一负责发送的目标索引，确保某号达日上限后其他覆盖账号立即顺位接管。
@@ -215,6 +232,40 @@ pub(crate) fn are_all_live_targets_excluded(
         dead_accounts.contains_key(&t.account_id)
             || excluded_targets.contains(&(t.account_id.clone(), t.group_id, t.topic_id))
     })
+}
+
+/// 在群发目标触发确定性失败后更新排除集合：
+/// - 始终排除当前 `(aid, group_id, topic_id)`；
+/// - 若已触发自动退群（`auto_left == true`），说明该账号已退出整个超级群，必须一并排除同号名下该群的全部论坛子话题，
+///   避免其余子话题继续报错并允许跨号防撞车场景下其他健康账号立即顺位接管。
+pub(crate) fn exclude_broadcast_target_after_failure(
+    excluded_targets: &mut HashSet<(String, i64, Option<i32>)>,
+    targets: &[BroadcastTarget],
+    aid: &str,
+    group_id: i64,
+    topic_id: Option<i32>,
+    auto_left: bool,
+) {
+    excluded_targets.insert((aid.to_string(), group_id, topic_id));
+    if auto_left {
+        for t in targets {
+            if t.account_id == aid && t.group_id == group_id {
+                excluded_targets.insert((aid.to_string(), group_id, t.topic_id));
+            }
+        }
+    }
+}
+
+/// 统计仍存活（未熔断隔离）且已达今日群发上限的账号数量，防止「既死又封顶」的账号被 `dead_accounts` 与
+/// `round_capped_accounts` 双重计入，导致 `capped_cnt >= live_cnt` 误将尚有配额的健康账号提前停机或跨日休眠。
+pub(crate) fn count_live_capped_accounts(
+    round_capped: &HashSet<String>,
+    dead_accounts: &HashMap<String, String>,
+) -> usize {
+    round_capped
+        .iter()
+        .filter(|aid| !dead_accounts.contains_key(*aid))
+        .count()
 }
 
 /// 根据群发模式决定触发单号每日上限时的子项状态：
@@ -390,8 +441,8 @@ pub(crate) async fn run_broadcast(
         Arc::new(StdMutex::new(HashSet::new()));
     let dead_accounts: Arc<StdMutex<HashMap<String, String>>> =
         Arc::new(StdMutex::new(HashMap::new()));
-    // 覆盖式群发（发新删旧）：记录 `(account_id, group_id, topic_id) -> 上一轮已发消息 ID`
-    let last_sent_msg_ids: Arc<StdMutex<HashMap<(String, i64, Option<i32>), i32>>> =
+    // 覆盖式群发（发新删旧）：记录 `(account_id, group_id, topic_id) -> 上一轮已发全部消息 ID（相册组含多条）`
+    let last_sent_msg_ids: Arc<StdMutex<HashMap<(String, i64, Option<i32>), Vec<i32>>>> =
         Arc::new(StdMutex::new(HashMap::new()));
     let sessions: Arc<AsyncMutex<HashMap<String, Arc<AsyncMutex<AccountBroadcastSession>>>>> =
         Arc::new(AsyncMutex::new(HashMap::new()));
@@ -451,13 +502,17 @@ pub(crate) async fn run_broadcast(
         let mut handles = Vec::with_capacity(account_groups.len());
         let round_capped_accounts: Arc<StdMutex<HashSet<String>>> =
             Arc::new(StdMutex::new(HashSet::new()));
-        // 派发本轮并发账号任务前预扫描今日已达群发上限的账号，避免跨号同群防撞车并发竞态把群误派给已封顶账号导致漏发
+        // 派发本轮并发账号任务前预扫描今日已达群发上限的存活账号（跳过已熔断死号，避免死号被同时计入 dead 与 capped）
         {
             let pre_now = Local::now().naive_local();
             let pre_day = pre_now.format("%Y-%m-%d").to_string();
             let day_quotas = mgr.storage.get_daily_quotas_for_day(&pre_day).unwrap_or_default();
+            let dead_guard = lock_or_recover(&dead_accounts);
             let mut pre_capped = lock_or_recover(&round_capped_accounts);
             for (aid, _) in &account_groups {
+                if dead_guard.contains_key(aid) {
+                    continue;
+                }
                 let eff_lim = acc_map
                     .get(aid)
                     .map(|a| {
@@ -1126,7 +1181,8 @@ pub(crate) async fn run_broadcast(
                     }
 
                     match outcome {
-                        SendOutcome::Sent { mut note, msg_id } => {
+                        SendOutcome::Sent { mut note, msg_ids } => {
+                            let primary_msg_id = msg_ids.first().copied();
                             sent_in_round = true;
                             if let Some(g) = group_claim_guard.take() {
                                 g.commit();
@@ -1152,33 +1208,44 @@ pub(crate) async fn run_broadcast(
                                 });
                             quota_day = today_ymd;
                             sent_today_for_acc = db_sent;
-                            // 覆盖式群发（发新删旧）：新消息发出成功后自动撤回本任务上一轮在该群/话题的旧消息
-                            if cfg_arc.delete_previous {
-                                if let Some(new_mid) = msg_id {
-                                    let prev_mid = lock_or_recover(&last_sent_msg_ids).insert(
-                                        (aid.clone(), target.group_id, target.topic_id),
-                                        new_mid,
+                            // 覆盖式群发（发新删旧）：新消息/相册发出成功后一次性撤回本任务上一轮在该群/话题的全部旧消息
+                            if cfg_arc.delete_previous && !msg_ids.is_empty() {
+                                let prev_mids = lock_or_recover(&last_sent_msg_ids).insert(
+                                    (aid.clone(), target.group_id, target.topic_id),
+                                    msg_ids.clone(),
+                                );
+                                if let Some(old_mids) = prev_mids {
+                                    let del_ids = collect_previous_msg_ids_to_delete(
+                                        &old_mids,
+                                        &msg_ids,
                                     );
-                                    if let Some(old_mid) = prev_mid.filter(|&old| old != new_mid) {
-                                        if !cancel.is_cancelled() {
-                                            let del_ids = [old_mid];
-                                            let del_ok = tokio::select! {
-                                                biased;
-                                                _ = cancel.cancelled() => false,
-                                                r = tokio::time::timeout(
-                                                    Duration::from_secs(10),
-                                                    client_for_delete.delete_messages(peer_ref, &del_ids),
-                                                ) => matches!(r, Ok(Ok(_))),
-                                            };
-                                            if del_ok {
-                                                note.push_str(&format!("（已覆盖撤回旧消息 #{old_mid}）"));
+                                    if !del_ids.is_empty() && !cancel.is_cancelled() {
+                                        let del_ok = tokio::select! {
+                                            biased;
+                                            _ = cancel.cancelled() => false,
+                                            r = tokio::time::timeout(
+                                                Duration::from_secs(10),
+                                                client_for_delete.delete_messages(peer_ref, &del_ids),
+                                            ) => matches!(r, Ok(Ok(_))),
+                                        };
+                                        if del_ok {
+                                            if del_ids.len() == 1 {
+                                                note.push_str(&format!(
+                                                    "（已覆盖撤回旧消息 #{}）",
+                                                    del_ids[0]
+                                                ));
+                                            } else {
+                                                note.push_str(&format!(
+                                                    "（已覆盖撤回旧相册 {} 条消息）",
+                                                    del_ids.len()
+                                                ));
                                             }
                                         }
                                     }
                                 }
                             }
                             if cfg_arc.pin_after_send {
-                                if let Some(new_mid) = msg_id {
+                                if let Some(new_mid) = primary_msg_id {
                                     let pin_note = try_pin_sent_message(
                                         &client_for_delete,
                                         peer_ref,
@@ -1190,10 +1257,10 @@ pub(crate) async fn run_broadcast(
                                     note.push_str(pin_note);
                                 }
                             }
-                            if cfg_arc.auto_delete_after_secs > 0 {
-                                if let Some(new_mid) = msg_id {
-                                    let secs = cfg_arc.auto_delete_after_secs.min(86_400);
-                                    note.push_str(&format!("（将于 {} 秒后自动撤回）", secs));
+                            if cfg_arc.auto_delete_after_secs > 0 && !msg_ids.is_empty() {
+                                let secs = cfg_arc.auto_delete_after_secs.min(86_400);
+                                note.push_str(&format!("（将于 {} 秒后自动撤回）", secs));
+                                for &new_mid in &msg_ids {
                                     schedule_durable_auto_delete(
                                         &mgr,
                                         &aid,
@@ -1258,11 +1325,14 @@ pub(crate) async fn run_broadcast(
                         }
                         SendOutcome::DefinitiveFailure { note, auto_left } => {
                             sent_in_round = true;
-                            lock_or_recover(&excluded_targets).insert((
-                                aid.clone(),
+                            exclude_broadcast_target_after_failure(
+                                &mut lock_or_recover(&excluded_targets),
+                                &cfg_arc.targets,
+                                &aid,
                                 target.group_id,
                                 target.topic_id,
-                            ));
+                                auto_left,
+                            );
                             if auto_left {
                                 let mut sess = session_arc.lock().await;
                                 sess.dialogs.remove(&target.group_id);
@@ -1600,7 +1670,8 @@ pub(crate) async fn run_broadcast(
                     };
 
                     match retry_outcome {
-                        SendOutcome::Sent { mut note, msg_id } => {
+                        SendOutcome::Sent { mut note, msg_ids } => {
+                            let primary_msg_id = msg_ids.first().copied();
                             sent_in_round = true;
                             if let Some(g) = retry_claim_guard.take() {
                                 g.commit();
@@ -1626,32 +1697,43 @@ pub(crate) async fn run_broadcast(
                                 });
                             quota_day = today_ymd;
                             sent_today_for_acc = db_sent;
-                            if cfg_arc.delete_previous {
-                                if let Some(new_mid) = msg_id {
-                                    let prev_mid = lock_or_recover(&last_sent_msg_ids).insert(
-                                        (aid.clone(), target.group_id, target.topic_id),
-                                        new_mid,
+                            if cfg_arc.delete_previous && !msg_ids.is_empty() {
+                                let prev_mids = lock_or_recover(&last_sent_msg_ids).insert(
+                                    (aid.clone(), target.group_id, target.topic_id),
+                                    msg_ids.clone(),
+                                );
+                                if let Some(old_mids) = prev_mids {
+                                    let del_ids = collect_previous_msg_ids_to_delete(
+                                        &old_mids,
+                                        &msg_ids,
                                     );
-                                    if let Some(old_mid) = prev_mid.filter(|&old| old != new_mid) {
-                                        if !cancel.is_cancelled() {
-                                            let del_ids = [old_mid];
-                                            let del_ok = tokio::select! {
-                                                biased;
-                                                _ = cancel.cancelled() => false,
-                                                r = tokio::time::timeout(
-                                                    Duration::from_secs(10),
-                                                    client_for_delete.delete_messages(peer_ref, &del_ids),
-                                                ) => matches!(r, Ok(Ok(_))),
-                                            };
-                                            if del_ok {
-                                                note.push_str(&format!("（已覆盖撤回旧消息 #{old_mid}）"));
+                                    if !del_ids.is_empty() && !cancel.is_cancelled() {
+                                        let del_ok = tokio::select! {
+                                            biased;
+                                            _ = cancel.cancelled() => false,
+                                            r = tokio::time::timeout(
+                                                Duration::from_secs(10),
+                                                client_for_delete.delete_messages(peer_ref, &del_ids),
+                                            ) => matches!(r, Ok(Ok(_))),
+                                        };
+                                        if del_ok {
+                                            if del_ids.len() == 1 {
+                                                note.push_str(&format!(
+                                                    "（已覆盖撤回旧消息 #{}）",
+                                                    del_ids[0]
+                                                ));
+                                            } else {
+                                                note.push_str(&format!(
+                                                    "（已覆盖撤回旧相册 {} 条消息）",
+                                                    del_ids.len()
+                                                ));
                                             }
                                         }
                                     }
                                 }
                             }
                             if cfg_arc.pin_after_send {
-                                if let Some(new_mid) = msg_id {
+                                if let Some(new_mid) = primary_msg_id {
                                     let pin_note = try_pin_sent_message(
                                         &client_for_delete,
                                         peer_ref,
@@ -1663,10 +1745,10 @@ pub(crate) async fn run_broadcast(
                                     note.push_str(pin_note);
                                 }
                             }
-                            if cfg_arc.auto_delete_after_secs > 0 {
-                                if let Some(new_mid) = msg_id {
-                                    let secs = cfg_arc.auto_delete_after_secs.min(86_400);
-                                    note.push_str(&format!("（将于 {} 秒后自动撤回）", secs));
+                            if cfg_arc.auto_delete_after_secs > 0 && !msg_ids.is_empty() {
+                                let secs = cfg_arc.auto_delete_after_secs.min(86_400);
+                                note.push_str(&format!("（将于 {} 秒后自动撤回）", secs));
+                                for &new_mid in &msg_ids {
                                     schedule_durable_auto_delete(
                                         &mgr,
                                         &aid,
@@ -1719,11 +1801,14 @@ pub(crate) async fn run_broadcast(
                             return;
                         }
                         SendOutcome::DefinitiveFailure { note, auto_left } => {
-                            lock_or_recover(&excluded_targets).insert((
-                                aid.clone(),
+                            exclude_broadcast_target_after_failure(
+                                &mut lock_or_recover(&excluded_targets),
+                                &cfg_arc.targets,
+                                &aid,
                                 target.group_id,
                                 target.topic_id,
-                            ));
+                                auto_left,
+                            );
                             if auto_left {
                                 let mut sess = session_arc.lock().await;
                                 sess.dialogs.remove(&target.group_id);
@@ -1965,10 +2050,14 @@ pub(crate) async fn run_broadcast(
             return;
         }
 
-        // 若全部存活账号均已达今日群发上限：
+        // 若全部存活账号均已达今日群发上限（仅计未熔断存活号，防止死号双重计数）：
         // - 无限循环群发（rounds == 0）：跨日休眠至次日 00:00 自动重置配额继续；
         // - 有限轮次群发：优雅停止并保留「配额暂停」断点（次日点击「继续」自动续跑）
-        let capped_cnt = lock_or_recover(&round_capped_accounts).len();
+        let capped_cnt = {
+            let capped_guard = lock_or_recover(&round_capped_accounts);
+            let dead_guard = lock_or_recover(&dead_accounts);
+            count_live_capped_accounts(&capped_guard, &dead_guard)
+        };
         if cfg.rounds > 0 && capped_cnt > 0 {
             any_quota_paused = true;
         }

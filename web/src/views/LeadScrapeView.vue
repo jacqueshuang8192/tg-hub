@@ -132,6 +132,7 @@ const manageLeadFromTag = ref('')
 const manageLeadToTag = ref('')
 const manageLeadSyncRefs = ref(true)
 const manageLeadTagBusy = ref(false)
+let isUnmounted = false
 let poolLoadSeq = 0
 let funnelSeq = 0
 const confirmedStatusByUid = new Map<number, LeadCrmStatus>()
@@ -158,6 +159,9 @@ function onDocumentPointerDown(ev: MouseEvent) {
 }
 
 onBeforeUnmount(() => {
+  isUnmounted = true
+  poolLoadSeq += 1
+  funnelSeq += 1
   document.removeEventListener('mousedown', onDocumentPointerDown)
 })
 
@@ -261,6 +265,7 @@ async function submitRenameLeadTag() {
       to_tag: to,
       sync_references: manageLeadSyncRefs.value,
     })
+    if (isUnmounted) return
     knownPoolTags.value = res.tag_counts
     if (poolTagFilter.value.trim().toLowerCase() === res.from_tag.toLowerCase()) {
       poolTagFilter.value = res.to_tag
@@ -280,9 +285,9 @@ async function submitRenameLeadTag() {
     if (res.updated_schedules > 0) postRefresh.push(refreshSchedules().catch(() => {}))
     await Promise.all(postRefresh)
   } catch (e: any) {
-    toast(e.message || '线索标签改名/合并失败', 'error')
+    if (!isUnmounted) toast(e?.message || '线索标签改名/合并失败', 'error')
   } finally {
-    manageLeadTagBusy.value = false
+    if (!isUnmounted) manageLeadTagBusy.value = false
   }
 }
 
@@ -296,12 +301,13 @@ async function submitDeleteLeadTag(tag: string, count: number) {
       confirmText: '确认全库清空',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     const res = await api.manageLeadTag({
       action: 'delete',
       from_tag: tag,
       sync_references: false,
     })
+    if (isUnmounted) return
     knownPoolTags.value = res.tag_counts
     if (poolTagFilter.value.trim().toLowerCase() === res.from_tag.toLowerCase()) {
       poolTagFilter.value = ''
@@ -317,9 +323,9 @@ async function submitDeleteLeadTag(tag: string, count: number) {
     }
     await loadLeadPool(true)
   } catch (e: any) {
-    toast(e.message || '清空线索标签失败', 'error')
+    if (!isUnmounted) toast(e?.message || '清空线索标签失败', 'error')
   } finally {
-    manageLeadTagBusy.value = false
+    if (!isUnmounted) manageLeadTagBusy.value = false
   }
 }
 
@@ -459,9 +465,20 @@ function onPickGroups(list: BroadcastTarget[]) {
   pickedGroups.value = sameAcc.slice(0, 20)
 }
 
+function cleanSingleLeadTag(raw: string): { ok: true; value: string } | { ok: false } {
+  const trimmed = raw.trim()
+  const cleaned = trimmed.replace(/^#+/, '').replace(/[\u0000-\u001F\u007F]/g, '').trim()
+  if (trimmed && !cleaned) return { ok: false }
+  return { ok: true, value: cleaned }
+}
+
 async function runScrape() {
   if (scraping.value) return
   if (pickedGroups.value.length === 0) return toast('请先选择读取账号与至少一个目标群组', 'error')
+  const checkedTag = cleanSingleLeadTag(poolTag.value)
+  if (saveToPool.value && !checkedTag.ok) {
+    return toast('入池分组标签格式无效（请勿仅包含 # 或控制字符；不打标签请留空）', 'error')
+  }
   scraping.value = true
   resultGroupErrors.value = []
   try {
@@ -477,8 +494,9 @@ async function runScrape() {
       activity_filter: activityFilter.value,
       premium_only: premiumOnly.value,
       save_to_pool: saveToPool.value,
-      pool_tag: poolTag.value.trim(),
+      pool_tag: checkedTag.ok ? checkedTag.value : '',
     })
+    if (isUnmounted) return
     resultGroupTitle.value = res.group_title
     resultGroupErrors.value = res.group_errors || []
     leads.value = res.leads
@@ -490,18 +508,23 @@ async function runScrape() {
       loadLeadPool(true)
     }
   } catch (e: any) {
-    toast(e.message || '线索采集失败', 'error')
+    if (!isUnmounted) toast(e?.message || '线索采集失败', 'error')
   } finally {
-    scraping.value = false
+    if (!isUnmounted) scraping.value = false
   }
 }
 
 async function manualSaveToPool() {
   if (savingPool.value) return
   if (filteredLeads.value.length === 0) return toast('当前没有可存入的线索', 'info')
+  const checkedTag = cleanSingleLeadTag(poolTag.value)
+  if (!checkedTag.ok) {
+    return toast('入池分组标签格式无效（请勿仅包含 # 或控制字符；不打标签请留空）', 'error')
+  }
   savingPool.value = true
   try {
-    const res = await api.saveLeadPool(filteredLeads.value, poolTag.value.trim())
+    const res = await api.saveLeadPool(filteredLeads.value, checkedTag.value)
+    if (isUnmounted) return
     poolTotal.value = res.total
     if (res.funnel) funnel.value = res.funnel
     toast(`已保存 ${res.saved} 条线索到本地线索池（池中总计 ${res.total} 条）`, 'success')
@@ -509,9 +532,9 @@ async function manualSaveToPool() {
       await loadLeadPool(false)
     }
   } catch (e: any) {
-    toast(e.message || '保存线索池失败', 'error')
+    if (!isUnmounted) toast(e?.message || '保存线索池失败', 'error')
   } finally {
-    savingPool.value = false
+    if (!isUnmounted) savingPool.value = false
   }
 }
 
@@ -553,12 +576,17 @@ function selectFunnelStatus(status: 'all' | LeadCrmStatus) {
 }
 
 async function loadLeadPool(silent = false) {
+  const checkedFilterTag = cleanSingleLeadTag(poolTagFilter.value)
+  if (!checkedFilterTag.ok) {
+    if (!silent) toast('筛选标签格式无效（请勿仅包含 # 或控制字符；查看全部请清空）', 'error')
+    return
+  }
   const reqSeq = ++poolLoadSeq
   const fSeq = ++funnelSeq
   poolLoading.value = true
   try {
     const res = await api.listLeadPool({
-      tag: poolTagFilter.value.trim() || undefined,
+      tag: checkedFilterTag.value || undefined,
       status: poolStatusFilter.value,
       q: poolSearch.value.trim() || undefined,
       exclude_dedup: poolExcludeDedup.value,
@@ -569,7 +597,7 @@ async function loadLeadPool(silent = false) {
       require_username: poolRequireUsername.value || undefined,
       limit: 500,
     })
-    if (reqSeq !== poolLoadSeq) return
+    if (isUnmounted || reqSeq !== poolLoadSeq) return
     poolEntries.value = res.entries
     for (const entry of res.entries) {
       confirmedStatusByUid.set(entry.user_id, entry.status)
@@ -595,10 +623,10 @@ async function loadLeadPool(silent = false) {
       Array.from(selectedPoolIds.value).filter((id) => visibleSet.has(id)),
     )
   } catch (e: any) {
-    if (reqSeq !== poolLoadSeq) return
-    if (!silent) toast(e.message || '读取本地线索池失败', 'error')
+    if (isUnmounted || reqSeq !== poolLoadSeq) return
+    if (!silent) toast(e?.message || '读取本地线索池失败', 'error')
   } finally {
-    if (reqSeq === poolLoadSeq) {
+    if (!isUnmounted && reqSeq === poolLoadSeq) {
       poolLoading.value = false
     }
   }
@@ -660,9 +688,9 @@ async function updateLeadStatus(e: LeadPoolEntry, nextStatus: LeadCrmStatus) {
     }
     if (fSeq === funnelSeq && res.funnel) funnel.value = res.funnel
   } catch (err: any) {
-    if (statusUpdateSeq.get(e.user_id) === seq) {
+    if (!isUnmounted && statusUpdateSeq.get(e.user_id) === seq) {
       e.status = confirmed
-      toast(err.message || '更新线索状态失败', 'error')
+      toast(err?.message || '更新线索状态失败', 'error')
     }
   }
 }
@@ -690,8 +718,12 @@ function openNoteEditor(e: LeadPoolEntry) {
 async function saveNoteEditor() {
   const target = editingNoteLead.value
   if (!target || savingNote.value) return
+  const checkedTag = cleanSingleLeadTag(editingTagDraft.value)
+  if (!checkedTag.ok) {
+    return toast('线索标签格式无效（请勿仅包含 # 或控制字符；如需清空标签请留空）', 'error')
+  }
   savingNote.value = true
-  const cleanTag = editingTagDraft.value.trim().replace(/^#+/, '').trim()
+  const cleanTag = checkedTag.value
   const cleanNote = editingNoteDraft.value.trim()
   const prevTag = (target.tag || '').trim()
   const fSeq = ++funnelSeq
@@ -700,6 +732,7 @@ async function saveNoteEditor() {
       tag: cleanTag,
       note: cleanNote,
     })
+    if (isUnmounted) return
     target.tag = cleanTag
     target.note = cleanNote
     if (fSeq === funnelSeq && res.funnel) funnel.value = res.funnel
@@ -711,9 +744,9 @@ async function saveNoteEditor() {
       void loadLeadPool(true)
     }
   } catch (err: any) {
-    toast(err.message || '保存备注失败', 'error')
+    if (!isUnmounted) toast(err?.message || '保存备注失败', 'error')
   } finally {
-    savingNote.value = false
+    if (!isUnmounted) savingNote.value = false
   }
 }
 
@@ -721,7 +754,11 @@ async function applyBatchCrm() {
   if (batchBusy.value || clearingPool.value || removingLeadId.value !== null) return
   const ids = Array.from(selectedPoolIds.value)
   if (ids.length === 0) return toast('请先勾选要批量处理的线索', 'error')
-  const cleanBatchTag = batchTag.value.trim().replace(/^#+/, '').trim()
+  const checkedBatchTag = cleanSingleLeadTag(batchTag.value)
+  if (!checkedBatchTag.ok) {
+    return toast('批量分组标签格式无效（请勿仅包含 # 或控制字符；不改标签请留空）', 'error')
+  }
+  const cleanBatchTag = checkedBatchTag.value
   const cleanBatchNote = batchNote.value.trim()
   if (!batchStatus.value && !cleanBatchTag && !cleanBatchNote) {
     return toast('请选择批量修改的状态，或输入分组标签 / 批量跟进备注', 'error')
@@ -736,6 +773,7 @@ async function applyBatchCrm() {
       note: cleanBatchNote || undefined,
       note_mode: cleanBatchNote ? batchNoteMode.value : undefined,
     })
+    if (isUnmounted) return
     if (fSeq === funnelSeq && res.funnel) funnel.value = res.funnel
     toast(`已批量更新 ${res.updated} 条线索`, 'success')
     batchStatus.value = ''
@@ -743,9 +781,9 @@ async function applyBatchCrm() {
     batchNote.value = ''
     await loadLeadPool(true)
   } catch (err: any) {
-    toast(err.message || '批量更新失败', 'error')
+    if (!isUnmounted) toast(err?.message || '批量更新失败', 'error')
   } finally {
-    batchBusy.value = false
+    if (!isUnmounted) batchBusy.value = false
   }
 }
 
@@ -806,7 +844,7 @@ function exportSelectedPoolCsv() {
   document.body.appendChild(a)
   a.click()
   document.body.removeChild(a)
-  URL.revokeObjectURL(url)
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
   toast(`已导出 ${picked.length} 条已选线索 CSV`, 'success')
 }
 
@@ -822,18 +860,22 @@ async function batchBlacklistSelected() {
       confirmText: '确认批量拉黑',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     const fSeq = ++funnelSeq
     const bl = await api.dedupAddBlacklist(ids.join('\n'))
+    if (isUnmounted) return
     const upd = await api.batchUpdateLeadPool({ user_ids: ids, status: 'ignored' })
+    if (isUnmounted) return
     if (fSeq === funnelSeq && upd.funnel) funnel.value = upd.funnel
     selectedPoolIds.value = new Set()
     await loadLeadPool(true)
-    toast(`已拉黑 ${bl.added} 位客户并更新 ${upd.updated} 条 CRM 状态为「无效/跳过」`, 'success')
+    if (!isUnmounted) {
+      toast(`已拉黑 ${bl.added} 位客户并更新 ${upd.updated} 条 CRM 状态为「无效/跳过」`, 'success')
+    }
   } catch (err: any) {
-    toast(err.message || '批量拉黑失败', 'error')
+    if (!isUnmounted) toast(err?.message || '批量拉黑失败', 'error')
   } finally {
-    batchBusy.value = false
+    if (!isUnmounted) batchBusy.value = false
   }
 }
 
@@ -849,16 +891,20 @@ async function batchDeleteSelected() {
       confirmText: '确认移除',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     const res = await api.deleteLeadPool(ids)
+    if (isUnmounted) return
     poolTotal.value = res.total
     selectedPoolIds.value = new Set()
+    if (editingNoteLead.value && ids.includes(editingNoteLead.value.user_id)) {
+      editingNoteLead.value = null
+    }
     await loadLeadPool(true)
-    toast(`已批量移除 ${res.removed} 条线索`, 'success')
+    if (!isUnmounted) toast(`已批量移除 ${res.removed} 条线索`, 'success')
   } catch (err: any) {
-    toast(err.message || '批量移除失败', 'error')
+    if (!isUnmounted) toast(err?.message || '批量移除失败', 'error')
   } finally {
-    batchBusy.value = false
+    if (!isUnmounted) batchBusy.value = false
   }
 }
 
@@ -872,16 +918,20 @@ async function removePoolLead(uid: number) {
   removingLeadId.value = uid
   try {
     const res = await api.deleteLeadPool([uid])
+    if (isUnmounted) return
     poolEntries.value = poolEntries.value.filter((x) => x.user_id !== uid)
     confirmedStatusByUid.delete(uid)
     poolTotal.value = res.total
     const next = new Set(selectedPoolIds.value)
     next.delete(uid)
     selectedPoolIds.value = next
+    if (editingNoteLead.value?.user_id === uid) {
+      editingNoteLead.value = null
+    }
     await loadLeadPool(true)
-    toast(`已从线索池移除 ${uid}`, 'info')
+    if (!isUnmounted) toast(`已从线索池移除 ${uid}`, 'info')
   } catch (e: any) {
-    toast(e.message || '移除失败', 'error')
+    if (!isUnmounted) toast(e?.message || '移除失败', 'error')
   } finally {
     if (removingLeadId.value === uid) removingLeadId.value = null
   }
@@ -897,14 +947,16 @@ async function clearPool() {
       confirmText: '确认清空线索池',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     const res = await api.clearLeadPool()
+    if (isUnmounted) return
     ++poolLoadSeq
     ++funnelSeq
     poolLoading.value = false
     poolEntries.value = []
     confirmedStatusByUid.clear()
     selectedPoolIds.value = new Set()
+    editingNoteLead.value = null
     knownPoolTags.value = []
     poolTagFilter.value = ''
     poolTotal.value = 0
@@ -920,16 +972,20 @@ async function clearPool() {
     }
     toast(`已清空 ${res.cleared} 条线索记录`, 'success')
   } catch (e: any) {
-    toast(e.message || '清空失败', 'error')
+    if (!isUnmounted) toast(e?.message || '清空失败', 'error')
   } finally {
-    clearingPool.value = false
+    if (!isUnmounted) clearingPool.value = false
   }
 }
 
 async function exportPoolCsv() {
   if (exportingPoolCsv.value) return
+  const checkedFilterTag = cleanSingleLeadTag(poolTagFilter.value)
+  if (!checkedFilterTag.ok) {
+    return toast('筛选标签格式无效（请勿仅包含 # 或控制字符；导出全部请清空）', 'error')
+  }
   const url = api.buildLeadPoolExportUrl({
-    tag: poolTagFilter.value.trim() || undefined,
+    tag: checkedFilterTag.value || undefined,
     status: poolStatusFilter.value,
     q: poolSearch.value.trim() || undefined,
     exclude_dedup: poolExcludeDedup.value || undefined,
@@ -942,6 +998,7 @@ async function exportPoolCsv() {
   exportingPoolCsv.value = true
   try {
     const meta = await downloadAuthenticatedFile(url, 'lead-pool.csv')
+    if (isUnmounted) return
     const count = meta.exportedCount ?? meta.totalCount
     if (meta.truncated) {
       toast(
@@ -952,9 +1009,9 @@ async function exportPoolCsv() {
       toast(count !== null ? `已导出 ${count} 条线索 CSV` : '已开始下载线索 CSV', 'success')
     }
   } catch (e: any) {
-    toast(e?.message || '导出线索 CSV 失败', 'error')
+    if (!isUnmounted) toast(e?.message || '导出线索 CSV 失败', 'error')
   } finally {
-    exportingPoolCsv.value = false
+    if (!isUnmounted) exportingPoolCsv.value = false
   }
 }
 

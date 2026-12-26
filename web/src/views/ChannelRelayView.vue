@@ -5,7 +5,7 @@
  * 监听源频道/源群新帖（高水位持久化不重复搬运历史旧帖），支持关键词白名单、广告屏蔽词、
  * 顺序文本替换（如替换 @handle）、自动剥离外链水印、无痕复制转发、追加自有尾部文案以及 AI 自动洗稿。
  */
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { AlertTriangle, Bookmark, Bot, ChevronDown, CopyPlus, Download, FlaskConical, FolderOpen, Pencil, Play, Plus, Repeat, Save, Sparkles, Square, Trash2, Upload, X } from 'lucide-vue-next'
 import {
   api,
@@ -73,7 +73,7 @@ const launching = ref(false)
 const deletingPreset = ref(false)
 
 // 托管 Bot 官方通道协同发布（MTProto 抓取洗稿 + Managed Bot 带 CTA 按钮与防转发保护发帖）
-const availableBots = ref<ManagedBotView[]>([])
+const availableBots = computed<ManagedBotView[]>(() => store.managedBots)
 const publishBotId = ref('')
 const publishBotTargetsText = ref('')
 const publishBotButtons = ref<BotInlineButton[][]>([])
@@ -98,28 +98,50 @@ function parsePublishBotTargets(): string[] {
     .filter(Boolean)
 }
 
+let botsLoaded = false
 async function loadAvailableBots() {
   try {
     const res = await api.listBots()
-    availableBots.value = res.bots || []
+    if (isUnmounted) return
+    botsLoaded = true
+    store.managedBots = res.bots || []
+    if (publishBotId.value && !store.managedBots.some((b) => b.id === publishBotId.value)) {
+      publishBotId.value = ''
+    }
   } catch {
-    availableBots.value = []
+    // 保留已有 store.managedBots 缓存，避免瞬时网络抖动清空下拉列表
   }
 }
 
+/** 若所选协同发布 Bot 在 Bot 矩阵页被删除，自动清空 publishBotId 避免提交 404。 */
+watch(availableBots, (bots) => {
+  if (bots.length === 0 && !store.authenticated) return
+  if (publishBotId.value && !bots.some((b) => b.id === publishBotId.value)) {
+    publishBotId.value = ''
+  }
+})
+
+let isUnmounted = false
+let botGroupsSeq = 0
 watch(publishBotId, async (id) => {
+  const seq = ++botGroupsSeq
   selectedBotGroups.value = []
-  if (!id) return
+  if (!id) {
+    loadingBotGroups.value = false
+    return
+  }
   loadingBotGroups.value = true
   try {
     const res = await api.listBotSubscribers(id)
+    if (isUnmounted || seq !== botGroupsSeq) return
     selectedBotGroups.value = (res.subscribers || []).filter(
       (s) => !s.blocked && s.chat_type !== 'private',
     )
   } catch {
+    if (isUnmounted || seq !== botGroupsSeq) return
     selectedBotGroups.value = []
   } finally {
-    loadingBotGroups.value = false
+    if (!isUnmounted && seq === botGroupsSeq) loadingBotGroups.value = false
   }
 })
 
@@ -129,9 +151,68 @@ function appendBotTargetLine(target: string) {
   publishBotTargetsText.value = [...existing, target].join('\n')
 }
 
+type RelayBotBtnKind = 'url' | 'callback' | 'web_app' | 'copy_text'
+const relayBtnKindOverride = new WeakMap<BotInlineButton, RelayBotBtnKind>()
+const relayBtnUiTick = ref(0)
+const RELAY_BOT_BTN_KIND_OPTIONS: { value: RelayBotBtnKind; label: string }[] = [
+  { value: 'url', label: '外链 URL' },
+  { value: 'callback', label: '回调触发' },
+  { value: 'web_app', label: 'Mini App' },
+  { value: 'copy_text', label: '一键复制' },
+]
+
+function relayBtnKind(btn: BotInlineButton): RelayBotBtnKind {
+  void relayBtnUiTick.value
+  if (btn.web_app_url?.trim()) return 'web_app'
+  if (btn.copy_text?.trim()) return 'copy_text'
+  if (btn.callback_data?.trim()) return 'callback'
+  if (btn.url?.trim()) return 'url'
+  return relayBtnKindOverride.get(btn) || 'url'
+}
+
+function setRelayBtnKind(btn: BotInlineButton, kind: RelayBotBtnKind) {
+  const prev = relayBtnValue(btn)
+  btn.url = ''
+  btn.callback_data = ''
+  btn.web_app_url = ''
+  btn.copy_text = ''
+  relayBtnKindOverride.set(btn, kind)
+  if (kind === 'url' && /^https?:\/\/|^tg:\/\//i.test(prev)) btn.url = prev
+  else if (kind === 'web_app' && /^https:\/\//i.test(prev)) btn.web_app_url = prev
+  relayBtnUiTick.value += 1
+}
+
+function relayBtnValue(btn: BotInlineButton): string {
+  const k = relayBtnKind(btn)
+  if (k === 'web_app') return btn.web_app_url || ''
+  if (k === 'copy_text') return btn.copy_text || ''
+  if (k === 'callback') return btn.callback_data || ''
+  return btn.url || ''
+}
+
+function setRelayBtnValue(btn: BotInlineButton, val: string) {
+  const k = relayBtnKind(btn)
+  btn.url = ''
+  btn.callback_data = ''
+  btn.web_app_url = ''
+  btn.copy_text = ''
+  if (k === 'web_app') btn.web_app_url = val
+  else if (k === 'copy_text') btn.copy_text = val
+  else if (k === 'callback') btn.callback_data = val
+  else btn.url = val
+}
+
+function relayBtnPlaceholder(btn: BotInlineButton): string {
+  const k = relayBtnKind(btn)
+  if (k === 'web_app') return 'Mini App 链接 https://...'
+  if (k === 'copy_text') return '点击一键复制的文本（如邀请码 / 优惠码）'
+  if (k === 'callback') return '回调 ID'
+  return 'https:// 跳转链接（推荐）'
+}
+
 function addRelayBotButtonRow() {
   if (publishBotButtons.value.length >= 8) return
-  publishBotButtons.value.push([{ text: '', url: '', callback_data: '' }])
+  publishBotButtons.value.push([{ text: '', url: '', callback_data: '', web_app_url: '', copy_text: '' }])
 }
 
 function fillSampleRelayBotButtons() {
@@ -193,13 +274,15 @@ async function loadRelayPresets(silent = true) {
   const seq = ++relayPresetsSeq
   try {
     const list = await api.listRelayPresets()
-    if (seq !== relayPresetsSeq) return
+    if (isUnmounted || seq !== relayPresetsSeq) return
     presets.value = list
     if (selectedPresetId.value && !list.some((p) => p.id === selectedPresetId.value)) {
       selectedPresetId.value = ''
     }
   } catch (e: any) {
-    if (seq === relayPresetsSeq && !silent) toast(e.message || '加载搬运预设失败', 'error')
+    if (!isUnmounted && seq === relayPresetsSeq && !silent) {
+      toast(e?.message || '加载搬运预设失败', 'error')
+    }
   }
 }
 
@@ -215,13 +298,14 @@ function consumeRelayTaskEditLoad() {
 }
 
 function consumeRelayDraftHandoffs() {
+  const relayTargetKey = (t: BroadcastTarget) => `${t.account_id}:${t.group_id}:${t.topic_id || 0}`
   if (store.relayDraftSources.length > 0) {
     const incoming = [...store.relayDraftSources]
     store.relayDraftSources = []
-    const seen = new Set(sources.value.map((s) => `${s.account_id}:${s.group_id}`))
+    const seen = new Set(sources.value.map(relayTargetKey))
     let added = 0
     for (const item of incoming) {
-      const k = `${item.account_id}:${item.group_id}`
+      const k = relayTargetKey(item)
       if (!seen.has(k)) {
         seen.add(k)
         sources.value.push(item)
@@ -233,10 +317,10 @@ function consumeRelayDraftHandoffs() {
   if (store.relayDraftTargets.length > 0) {
     const incoming = [...store.relayDraftTargets]
     store.relayDraftTargets = []
-    const seen = new Set(targets.value.map((t) => `${t.account_id}:${t.group_id}`))
+    const seen = new Set(targets.value.map(relayTargetKey))
     let added = 0
     for (const item of incoming) {
-      const k = `${item.account_id}:${item.group_id}`
+      const k = relayTargetKey(item)
       if (!seen.has(k)) {
         seen.add(k)
         targets.value.push(item)
@@ -252,6 +336,13 @@ onMounted(() => {
   loadAvailableBots()
   consumeRelayTaskEditLoad()
   consumeRelayDraftHandoffs()
+})
+
+onBeforeUnmount(() => {
+  isUnmounted = true
+  botGroupsSeq += 1
+  relayPresetsSeq += 1
+  previewSeq += 1
 })
 
 watch(
@@ -310,7 +401,11 @@ function applyRelayConfigObject(cfg: Partial<RelayPreset>, nameHint?: string) {
   requireMedia.value = Boolean(cfg.require_media)
   dedupWindowMins.value = Math.max(0, Math.min(10080, Math.floor(Number(cfg.dedup_window_mins || 0))))
   minTextLen.value = Math.max(0, Math.min(2000, Math.floor(Number(cfg.min_text_len || 0))))
-  publishBotId.value = cfg.publish_bot_id || ''
+  const nextBotId = cfg.publish_bot_id || ''
+  publishBotId.value =
+    nextBotId && (botsLoaded || availableBots.value.length > 0) && !availableBots.value.some((b) => b.id === nextBotId)
+      ? ''
+      : nextBotId
   publishBotTargetsText.value = Array.isArray(cfg.publish_bot_targets)
     ? cfg.publish_bot_targets.join('\n')
     : ''
@@ -386,6 +481,13 @@ function resolveRelaySendInterval(): number {
   return Number.isFinite(n) && n >= 0 ? Math.min(3600, Math.floor(n)) : 3
 }
 
+function sanitizeRelayTargets(list: BroadcastTarget[]): BroadcastTarget[] {
+  return list.map((t) => ({
+    ...t,
+    topic_id: t.topic_id && Number(t.topic_id) > 0 ? Math.floor(Number(t.topic_id)) : null,
+  }))
+}
+
 async function saveCurrentAsPreset(asCopy = false) {
   if (presetBusy.value) return
   const baseName = presetNameDraft.value.trim() || taskName.value.trim()
@@ -418,8 +520,8 @@ async function saveCurrentAsPreset(asCopy = false) {
     const saved = await api.saveRelayPreset({
       id: wasOverwrite ? selectedPresetId.value : undefined,
       name,
-      sources: sources.value,
-      targets: targets.value,
+      sources: sanitizeRelayTargets(sources.value),
+      targets: sanitizeRelayTargets(targets.value),
       poll_interval_secs: Math.max(5, Math.min(3600, Math.floor(Number(pollIntervalSecs.value) || 15))),
       send_interval: resolveRelaySendInterval(),
       send_interval_max:
@@ -463,13 +565,14 @@ async function saveCurrentAsPreset(asCopy = false) {
       ),
     })
     await loadRelayPresets(true)
+    if (isUnmounted) return
     selectedPresetId.value = presets.value.some((p) => p.id === saved.id) ? saved.id : ''
     presetNameDraft.value = saved.name
     toast(wasOverwrite ? `搬运预设「${saved.name}」已更新` : `搬运预设「${saved.name}」已保存`, 'success')
   } catch (e: any) {
-    toast(e.message || '保存搬运预设失败', 'error')
+    if (!isUnmounted) toast(e?.message || '保存搬运预设失败', 'error')
   } finally {
-    savingPreset.value = false
+    if (!isUnmounted) savingPreset.value = false
   }
 }
 
@@ -485,16 +588,17 @@ async function removeSelectedPreset() {
       confirmText: '确认删除',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     await api.deleteRelayPreset(found.id)
+    if (isUnmounted) return
     selectedPresetId.value = ''
     presetNameDraft.value = ''
     await loadRelayPresets(true)
-    toast(`已删除搬运预设「${found.name}」`, 'info')
+    if (!isUnmounted) toast(`已删除搬运预设「${found.name}」`, 'info')
   } catch (e: any) {
-    toast(e.message || '删除搬运预设失败', 'error')
+    if (!isUnmounted) toast(e?.message || '删除搬运预设失败', 'error')
   } finally {
-    deletingPreset.value = false
+    if (!isUnmounted) deletingPreset.value = false
   }
 }
 
@@ -563,12 +667,18 @@ async function onImportRelayPresetsJson(e: Event) {
   importingPresets.value = true
   try {
     const raw = await file.text()
+    if (isUnmounted) return
     const parsed = JSON.parse(raw)
     const rows = Array.isArray(parsed) ? parsed : parsed && typeof parsed === 'object' ? [parsed] : null
     if (!rows) {
       throw new Error('JSON 格式无效：应为搬运预设对象或数组')
     }
+    if (availableBots.value.length === 0) {
+      await loadAvailableBots()
+      if (isUnmounted) return
+    }
     const localAccIds = new Set(store.accounts.map((a) => a.id))
+    const localBotIds = new Set(availableBots.value.map((b) => b.id))
     const isScoped = isAccountScoped.value
     const allowedTagsClean = store.allowedTags
       .map((t) => t.trim().replace(/^#+/, '').trim())
@@ -580,7 +690,9 @@ async function onImportRelayPresetsJson(e: Event) {
     let failed = 0
     let firstErr = ''
     let strippedForeign = 0
+    let strippedForeignBots = 0
     for (const row of rows.slice(0, 50)) {
+      if (isUnmounted) break
       const name = String(row?.name ?? '').trim().slice(0, 80)
       if (!name) {
         skipped++
@@ -591,11 +703,16 @@ async function onImportRelayPresetsJson(e: Event) {
       const validSources = rawSources.filter((s) => s && typeof s.account_id === 'string' && localAccIds.has(s.account_id))
       const validTargets = rawTargets.filter((t) => t && typeof t.account_id === 'string' && localAccIds.has(t.account_id))
       strippedForeign += (rawSources.length - validSources.length) + (rawTargets.length - validTargets.length)
+      let rawPubBotId = typeof row?.publish_bot_id === 'string' ? row.publish_bot_id.trim() : ''
+      if (rawPubBotId && !localBotIds.has(rawPubBotId)) {
+        rawPubBotId = ''
+        strippedForeignBots++
+      }
       let standby = typeof row?.standby_tag === 'string' ? row.standby_tag.trim().replace(/^#+/, '').trim() : ''
       if (isScoped && standby && !allowedTagLowers.has(standby.toLowerCase())) {
         standby = ''
       }
-      if (isScoped && validSources.length === 0 && validTargets.length === 0 && !standby) {
+      if (isScoped && validSources.length === 0 && validTargets.length === 0 && !rawPubBotId && !standby) {
         if (defaultScopedStandby) {
           standby = defaultScopedStandby
         } else {
@@ -648,7 +765,7 @@ async function onImportRelayPresetsJson(e: Event) {
           require_media: Boolean(row?.require_media),
           dedup_window_mins: Math.max(0, Math.min(10080, Math.floor(Number(row?.dedup_window_mins || 0)))),
           min_text_len: Math.max(0, Math.min(2000, Math.floor(Number(row?.min_text_len || 0)))),
-          publish_bot_id: typeof row?.publish_bot_id === 'string' ? row.publish_bot_id.trim() : '',
+          publish_bot_id: rawPubBotId,
           publish_bot_targets: Array.isArray(row?.publish_bot_targets) ? row.publish_bot_targets.map(String) : [],
           publish_bot_buttons: Array.isArray(row?.publish_bot_buttons) ? row.publish_bot_buttons : [],
           publish_bot_protect_content: Boolean(row?.publish_bot_protect_content),
@@ -667,21 +784,26 @@ async function onImportRelayPresetsJson(e: Event) {
     if (imported > 0) {
       await loadRelayPresets(true)
     }
-    const notes: string[] = []
-    if (skipped > 0) notes.push(`跳过无效 ${skipped} 条`)
-    if (failed > 0) notes.push(`失败 ${failed} 条${firstErr ? `：${firstErr}` : ''}`)
-    if (strippedForeign > 0) {
-      notes.push(`已剥离 ${strippedForeign} 条跨实例失效频道绑定，载入后重选本地频道即可`)
+    if (!isUnmounted) {
+      const notes: string[] = []
+      if (skipped > 0) notes.push(`跳过无效 ${skipped} 条`)
+      if (failed > 0) notes.push(`失败 ${failed} 条${firstErr ? `：${firstErr}` : ''}`)
+      if (strippedForeign > 0) {
+        notes.push(`已剥离 ${strippedForeign} 条跨实例失效频道绑定，载入后重选本地频道即可`)
+      }
+      if (strippedForeignBots > 0) {
+        notes.push(`已解绑 ${strippedForeignBots} 条本实例不存在的协同 Bot`)
+      }
+      const suffix = notes.length > 0 ? `（${notes.join('；')}）` : ''
+      toast(
+        `已导入 ${imported} 套搬运方案预设${suffix}`,
+        imported > 0 ? 'success' : failed > 0 ? 'error' : 'info',
+      )
     }
-    const suffix = notes.length > 0 ? `（${notes.join('；')}）` : ''
-    toast(
-      `已导入 ${imported} 套搬运方案预设${suffix}`,
-      imported > 0 ? 'success' : failed > 0 ? 'error' : 'info',
-    )
   } catch (err: any) {
-    toast(err?.message || '导入搬运预设 JSON 失败', 'error')
+    if (!isUnmounted) toast(err?.message || '导入搬运预设 JSON 失败', 'error')
   } finally {
-    importingPresets.value = false
+    if (!isUnmounted) importingPresets.value = false
     input.value = ''
   }
 }
@@ -736,12 +858,12 @@ async function runRelayPreview() {
       sample_is_forwarded: sampleIsForwarded.value,
       sample_has_media: sampleHasMedia.value,
     })
-    if (seq !== previewSeq) return
+    if (isUnmounted || seq !== previewSeq) return
     previewResult.value = res
   } catch (e: any) {
-    if (seq === previewSeq) toast(e.message || '预览洗稿规则失败', 'error')
+    if (!isUnmounted && seq === previewSeq) toast(e?.message || '预览洗稿规则失败', 'error')
   } finally {
-    if (seq === previewSeq) previewBusy.value = false
+    if (!isUnmounted && seq === previewSeq) previewBusy.value = false
   }
 }
 
@@ -776,6 +898,7 @@ function removeSourceAt(idx: number) {
 }
 
 const showRelayTopicEditor = ref(false)
+const showRelaySourceTopicEditor = ref(false)
 const relayTopicsCache = ref<Record<string, { is_forum: boolean; topics: ForumTopicInfo[] }>>({})
 const loadingRelayTopicKey = ref('')
 
@@ -792,6 +915,7 @@ async function fetchRelayTopicsForTarget(t: BroadcastTarget) {
       access_hash: t.access_hash,
       limit: 100,
     })
+    if (isUnmounted) return
     relayTopicsCache.value = {
       ...relayTopicsCache.value,
       [key]: { is_forum: res.is_forum, topics: res.topics || [] },
@@ -804,17 +928,17 @@ async function fetchRelayTopicsForTarget(t: BroadcastTarget) {
       toast(`已读取「${t.group_title}」${res.topics.length} 个子话题`, 'success')
     }
   } catch (e: any) {
-    toast(e.message || '读取群子话题失败', 'error')
+    if (!isUnmounted) toast(e?.message || '读取群子话题失败', 'error')
   } finally {
-    if (loadingRelayTopicKey.value === key) loadingRelayTopicKey.value = ''
+    if (!isUnmounted && loadingRelayTopicKey.value === key) loadingRelayTopicKey.value = ''
   }
 }
 
-function relayTopicOptionsFor(t: BroadcastTarget) {
+function relayTopicOptionsFor(t: BroadcastTarget, emptyLabel = '默认通用区') {
   const entry = relayTopicsCache.value[relayTopicKey(t)]
   if (!entry || !entry.is_forum) return []
   return [
-    { value: '', label: '默认通用区' },
+    { value: '', label: emptyLabel },
     ...entry.topics.map((tp) => ({
       value: String(tp.id),
       label: `${tp.pinned ? '📌 ' : ''}${tp.closed ? '🔒 ' : ''}#${tp.id} ${tp.title}`,
@@ -891,8 +1015,8 @@ async function startRelay() {
   try {
     const task = await api.createRelayTask({
       name: taskName.value.trim() || undefined,
-      sources: sources.value,
-      targets: targets.value,
+      sources: sanitizeRelayTargets(sources.value),
+      targets: sanitizeRelayTargets(targets.value),
       poll_interval_secs: Math.max(5, Math.min(3600, Math.floor(Number(pollIntervalSecs.value) || 15))),
       send_interval: resolveRelaySendInterval(),
       send_interval_max:
@@ -935,6 +1059,7 @@ async function startRelay() {
         Math.min(1440, Math.floor(Number(publishBotAutoDeleteMins.value) || 0)),
       ),
     })
+    if (isUnmounted) return
     const bf = Math.max(0, Math.min(30, Math.floor(Number(backfillCount.value) || 0)))
     toast(
       bf > 0
@@ -945,9 +1070,9 @@ async function startRelay() {
     store.detailTaskId = task.id
     taskName.value = ''
   } catch (e: any) {
-    toast(e.message || '启动频道搬运失败', 'error')
+    if (!isUnmounted) toast(e?.message || '启动频道搬运失败', 'error')
   } finally {
-    launching.value = false
+    if (!isUnmounted) launching.value = false
   }
 }
 
@@ -958,9 +1083,9 @@ async function stop(id: string) {
   try {
     await api.stopTask(id)
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '停止搬运任务失败', 'error')
   } finally {
-    taskActionBusy.value = false
+    if (!isUnmounted) taskActionBusy.value = false
   }
 }
 async function resume(id: string) {
@@ -969,9 +1094,9 @@ async function resume(id: string) {
   try {
     await api.resumeTask(id)
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '恢复搬运任务失败', 'error')
   } finally {
-    taskActionBusy.value = false
+    if (!isUnmounted) taskActionBusy.value = false
   }
 }
 async function del(id: string) {
@@ -984,12 +1109,12 @@ async function del(id: string) {
       confirmText: '确认删除',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     await api.deleteTask(id)
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '删除搬运任务失败', 'error')
   } finally {
-    taskActionBusy.value = false
+    if (!isUnmounted) taskActionBusy.value = false
   }
 }
 </script>
@@ -1260,7 +1385,7 @@ async function del(id: string) {
                   <button
                     type="button"
                     class="text-[var(--accent)] hover:underline"
-                    @click="row.length < 4 && row.push({ text: '', url: '', callback_data: '' })"
+                    @click="row.length < 4 && row.push({ text: '', url: '', callback_data: '', web_app_url: '', copy_text: '' })"
                   >
                     + 同行加按钮
                   </button>
@@ -1274,9 +1399,22 @@ async function del(id: string) {
                 </div>
               </div>
               <div v-for="(btn, bIdx) in row" :key="bIdx" class="grid grid-cols-12 gap-1.5">
-                <input v-model="btn.text" class="input col-span-4 !py-0.5 text-[11.5px]" placeholder="按钮文字（如：🚀 立即体验）" />
-                <input v-model="btn.url" class="input mono col-span-5 !py-0.5 text-[11.5px]" placeholder="https:// 跳转链接（推荐）" />
-                <input v-model="btn.callback_data" class="input mono col-span-2 !py-0.5 text-[11.5px]" placeholder="回调ID" />
+                <input v-model="btn.text" class="input col-span-3 !py-0.5 text-[11.5px]" placeholder="按钮文字（如：🚀 立即体验）" />
+                <select
+                  :value="relayBtnKind(btn)"
+                  class="input col-span-3 !py-0.5 text-[11.5px]"
+                  @change="setRelayBtnKind(btn, ($event.target as HTMLSelectElement).value as any)"
+                >
+                  <option v-for="opt in RELAY_BOT_BTN_KIND_OPTIONS" :key="opt.value" :value="opt.value">
+                    {{ opt.label }}
+                  </option>
+                </select>
+                <input
+                  :value="relayBtnValue(btn)"
+                  class="input mono col-span-5 !py-0.5 text-[11.5px]"
+                  :placeholder="relayBtnPlaceholder(btn)"
+                  @input="setRelayBtnValue(btn, ($event.target as HTMLInputElement).value)"
+                />
                 <button type="button" class="btn btn-ghost btn-xs col-span-1 text-rose-500" @click="row.splice(bIdx, 1)">
                   <X class="h-3 w-3" />
                 </button>
@@ -1323,10 +1461,12 @@ async function del(id: string) {
           </span>
           <span
             v-for="(s, idx) in sources.slice(0, 12)"
-            :key="`src-${s.account_id}-${s.group_id}`"
+            :key="`src-${s.account_id}-${s.group_id}-${s.topic_id || 0}-${idx}`"
             class="badge badge-blue inline-flex items-center gap-1"
           >
-            <span class="max-w-[200px] truncate">{{ s.group_title || s.group_id }}</span>
+            <span class="max-w-[200px] truncate">
+              {{ s.group_title || s.group_id }}{{ s.topic_id ? ` #${s.topic_id}` : '' }}
+            </span>
             <button
               type="button"
               class="ml-0.5 rounded-full p-0.5 hover:bg-black/10 dark:hover:bg-white/15"
@@ -1339,6 +1479,60 @@ async function del(id: string) {
           <span v-if="sources.length > 12" class="text-[11px] text-[var(--muted)]">
             …共 {{ sources.length }} 个
           </span>
+          <button
+            type="button"
+            class="ml-auto text-[11.5px] font-medium text-[var(--accent)] hover:underline"
+            @click="showRelaySourceTopicEditor = !showRelaySourceTopicEditor"
+          >
+            {{ showRelaySourceTopicEditor ? '收起源子话题' : '源 Forum 子话题' }}
+          </button>
+        </div>
+        <div
+          v-if="showRelaySourceTopicEditor && sources.length > 0"
+          class="grid max-h-48 grid-cols-1 gap-1.5 overflow-y-auto border-t border-[var(--line-subtle)] pt-2 sm:grid-cols-2"
+        >
+          <div
+            v-for="(s, idx) in sources"
+            :key="`rs-${s.account_id}-${s.group_id}-${idx}`"
+            class="flex flex-wrap items-center justify-between gap-1.5 rounded bg-[var(--surface)] px-2.5 py-1.5"
+          >
+            <span class="min-w-0 flex-1 truncate text-[var(--ink)]">
+              源：{{ s.group_title || s.group_id }}
+            </span>
+            <div class="flex shrink-0 items-center gap-1.5">
+              <AppSelect
+                v-if="relayTopicsCache[relayTopicKey(s)]?.is_forum && relayTopicsCache[relayTopicKey(s)].topics.length > 0"
+                :model-value="s.topic_id && Number(s.topic_id) > 0 ? String(Math.floor(Number(s.topic_id))) : ''"
+                :options="relayTopicOptionsFor(s, '全部话题（整群）')"
+                size="xs"
+                fit
+                :menu-min-width="180"
+                @update:model-value="(val) => { s.topic_id = val ? Number(val) : null }"
+              />
+              <span
+                v-else-if="relayTopicsCache[relayTopicKey(s)] && !relayTopicsCache[relayTopicKey(s)].is_forum"
+                class="text-[10.5px] text-[var(--muted)]"
+              >
+                普通频道/群
+              </span>
+              <input
+                v-else
+                v-model.number="s.topic_id"
+                type="number"
+                min="1"
+                class="input tabular-nums !w-20 !py-0.5 !text-xs"
+                placeholder="全部话题"
+              />
+              <button
+                type="button"
+                class="btn btn-xs !px-2 !py-0.5 !text-[10.5px]"
+                :disabled="loadingRelayTopicKey === relayTopicKey(s)"
+                @click="fetchRelayTopicsForTarget(s)"
+              >
+                {{ loadingRelayTopicKey === relayTopicKey(s) ? '读取中…' : '读取话题' }}
+              </button>
+            </div>
+          </div>
         </div>
         <div v-if="targets.length > 0" class="flex flex-wrap items-center gap-1.5">
           <span class="shrink-0 font-medium text-[var(--ink-secondary)]">

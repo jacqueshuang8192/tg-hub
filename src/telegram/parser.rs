@@ -110,7 +110,7 @@ fn parse_single_target(
 ) -> AppResult<GroupTarget> {
     // 1. @username
     if let Some(u) = raw.strip_prefix('@') {
-        if username_re.is_match(u) {
+        if username_re.is_match(u) && !crate::tasks::workers::is_telegram_reserved_path_segment(u) {
             return Ok(make_target(GroupTargetKind::Public, u));
         }
         return Err(AppError::bad_request(format!(
@@ -148,7 +148,10 @@ fn parse_single_target(
             "resolve" => {
                 if let Some(dom) = qp("domain")
                     .map(|s| s.trim().trim_start_matches('@').to_string())
-                    .filter(|s| username_re.is_match(s))
+                    .filter(|s| {
+                        username_re.is_match(s)
+                            && !crate::tasks::workers::is_telegram_reserved_path_segment(s)
+                    })
                 {
                     return Ok(make_target(GroupTargetKind::Public, &dom));
                 }
@@ -177,6 +180,11 @@ fn parse_single_target(
         };
         let url = Url::parse(&normalized)
             .map_err(|_| AppError::bad_request(format!("第 {line_no} 行链接格式无效。")))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(AppError::bad_request(format!(
+                "第 {line_no} 行仅支持 http/https 或 tg:// 协议的 Telegram 链接。"
+            )));
+        }
         let host = url.host_str().unwrap_or("").to_ascii_lowercase();
         if !matches!(
             host.as_str(),
@@ -203,6 +211,11 @@ fn parse_single_target(
                         return Ok(make_target(GroupTargetKind::Invite, hash));
                     }
                 }
+                if crate::tasks::workers::is_telegram_reserved_path_segment(first) {
+                    return Err(AppError::bad_request(format!(
+                        "第 {line_no} 行是 Telegram 系统保留路径，请填写群组或频道链接。"
+                    )));
+                }
                 if username_re.is_match(first) {
                     return Ok(make_target(GroupTargetKind::Public, first));
                 }
@@ -219,7 +232,10 @@ fn parse_single_target(
             ["addlist", slug] if token_re.is_match(slug) => {
                 return Ok(make_target(GroupTargetKind::Folder, slug));
             }
-            ["s", user] if username_re.is_match(user) => {
+            ["s", user]
+                if username_re.is_match(user)
+                    && !crate::tasks::workers::is_telegram_reserved_path_segment(user) =>
+            {
                 return Ok(make_target(GroupTargetKind::Public, user));
             }
             _ => {
@@ -231,7 +247,9 @@ fn parse_single_target(
     }
 
     // 4. Bare username (5..=32 chars)
-    if bare_username_re.is_match(raw) {
+    if bare_username_re.is_match(raw)
+        && !crate::tasks::workers::is_telegram_reserved_path_segment(raw)
+    {
         return Ok(make_target(GroupTargetKind::Public, raw));
     }
 
@@ -333,7 +351,10 @@ pub fn parse_message_link(link: &str) -> AppResult<MessageSource> {
             "resolve" => {
                 let dom = qp("domain")
                     .map(|v| v.trim().trim_start_matches('@').to_string())
-                    .filter(|s| domain_re.is_match(s))
+                    .filter(|s| {
+                        domain_re.is_match(s)
+                            && !crate::tasks::workers::is_telegram_reserved_path_segment(s)
+                    })
                     .ok_or_else(|| {
                         AppError::bad_request(
                             "请输入单条频道消息链接，例如 https://t.me/channelname/123",
@@ -378,6 +399,11 @@ pub fn parse_message_link(link: &str) -> AppResult<MessageSource> {
     let url = Url::parse(&normalized).map_err(|_| {
         AppError::bad_request("请输入单条频道消息链接，例如 https://t.me/channelname/123")
     })?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(AppError::bad_request(
+            "请输入单条频道消息链接，例如 https://t.me/channelname/123",
+        ));
+    }
     let host = url.host_str().unwrap_or("").to_ascii_lowercase();
     if !matches!(
         host.as_str(),
@@ -415,13 +441,19 @@ pub fn parse_message_link(link: &str) -> AppResult<MessageSource> {
         });
     }
 
-    // 兼容公开频道/群组（/<user>/<msg>、/s/<user>/<msg>）与公开话题群（/<user>/<topic>/<msg>）
+    // 兼容公开频道/群组（/<user>/<msg>、/s/<user>/<msg>）与公开话题群（/<user>/<topic>/<msg>），
+    // 同时拦截 Telegram 保留功能路径（joinchat/addlist/share 等）避免邀请链接或文件夹链接被误判为频道单条消息链接
     let public_re = PUBLIC_MSG_RE.get_or_init(|| {
         Regex::new(r"^/(?:s/)?([A-Za-z][A-Za-z0-9_]{3,31})(?:/[1-9][0-9]*)?/([1-9][0-9]*)/?$")
             .expect("valid public msg regex")
     });
     if let Some(caps) = public_re.captures(path) {
         let username = caps[1].to_string();
+        if crate::tasks::workers::is_telegram_reserved_path_segment(&username) {
+            return Err(AppError::bad_request(
+                "请输入单条频道或群组消息链接，而非邀请链接/功能链接。",
+            ));
+        }
         let msg_id: i32 = caps[2]
             .parse()
             .map_err(|_| AppError::bad_request("消息编号无效"))?;

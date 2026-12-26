@@ -5,7 +5,7 @@
  * 支持将指定坐席名下所有进行中会话一键转交给另一坐席、释放回未认领池，
  * 或一键批量标记为已解决；自动根据本地协同备注台账实时预览受影响会话数。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ArrowRightLeft, CheckCircle2, X } from 'lucide-vue-next'
 import { api, type DialogNoteRecord, type InboxAgentInfo } from '../../api/client'
 import { store, toast } from '../../stores/app'
@@ -30,6 +30,11 @@ const fromAssignee = ref('')
 const toAssignee = ref('')
 const includeResolved = ref(false)
 let loadAgentsSeq = 0
+let isUnmounted = false
+onBeforeUnmount(() => {
+  isUnmounted = true
+  loadAgentsSeq += 1
+})
 
 watch(fromAssignee, (nextFrom) => {
   const fromLower = nextFrom.trim().toLowerCase()
@@ -179,6 +184,7 @@ async function submitHandover() {
       to_assignee: mode.value === 'transfer' ? toAssignee.value.trim() : '',
       include_resolved: effectiveIncludeResolved.value,
     })
+    if (isUnmounted) return
     if (res.updated_notes?.length) {
       emit('notes-updated', res.updated_notes)
     }
@@ -197,9 +203,9 @@ async function submitHandover() {
     }
     emit('close')
   } catch (e: any) {
-    toast(e.message || '换班交接失败', 'error')
+    if (!isUnmounted) toast(e?.message || '换班交接失败', 'error')
   } finally {
-    submitting.value = false
+    if (!isUnmounted) submitting.value = false
   }
 }
 </script>

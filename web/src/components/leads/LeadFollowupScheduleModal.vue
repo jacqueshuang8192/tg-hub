@@ -5,7 +5,7 @@
  * 支持按沉默时长、允许已追次数与标签筛选构建每日/单次无人值守追单计划，
  * 内置动态账号标签池、话术模板插入与掉号热备替补池（`standby_tag`）。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { CalendarClock } from 'lucide-vue-next'
 import { api } from '../../api/client'
 import { refreshSchedules, store, toast } from '../../stores/app'
@@ -45,6 +45,11 @@ const fuStepTexts = ref<string[]>(['', '', '', ''])
 const fuSimulateTyping = ref(true)
 const fuStandbyTag = ref('')
 const fuSaving = ref(false)
+let isUnmounted = false
+
+onBeforeUnmount(() => {
+  isUnmounted = true
+})
 
 const fuVisibleStepCount = computed(() =>
   Math.min(4, Math.max(1, Number(fuMaxFollowups.value) + 1)),
@@ -147,18 +152,33 @@ async function submitFollowupSchedule() {
   if (isAccountScoped.value && fuAccountTags.value.size === 0) {
     return toast('标签隔离模式下请至少选择 1 个授权发送号标签', 'error')
   }
-  const intervalVal = Math.max(1, Number(fuInterval.value) || 20)
-  const maxIntervalVal =
+  const rawIv = Number(fuInterval.value)
+  if (!Number.isFinite(rawIv) || rawIv < 1 || rawIv > 3600) {
+    return toast('私信间隔下限需在 1–3600 秒之间', 'error')
+  }
+  const intervalVal = Math.floor(rawIv)
+  const rawMaxIv =
     fuIntervalMax.value === '' || fuIntervalMax.value === null
       ? null
       : Number(fuIntervalMax.value)
-  if (maxIntervalVal !== null && maxIntervalVal > 0 && maxIntervalVal < intervalVal) {
-    return toast('随机间隔上限不能小于间隔下限', 'error')
+  if (rawMaxIv !== null) {
+    if (!Number.isFinite(rawMaxIv) || rawMaxIv < 0 || rawMaxIv > 3600) {
+      return toast('随机间隔上限需在 0–3600 秒之间（留空表示固定间隔）', 'error')
+    }
+    if (rawMaxIv > 0 && Math.floor(rawMaxIv) < intervalVal) {
+      return toast('随机间隔上限不能小于间隔下限', 'error')
+    }
   }
+  const maxIntervalVal = rawMaxIv !== null && rawMaxIv > 0 ? Math.floor(rawMaxIv) : null
   const activeStart = fuActiveStart.value.trim()
   const activeEnd = fuActiveEnd.value.trim()
   if ((activeStart && !activeEnd) || (!activeStart && activeEnd)) {
     return toast('活跃发送时段需同时填写开始和结束时间（或同时留空）', 'error')
+  }
+  const rawTagFilter = fuTagFilter.value.trim()
+  const cleanTagFilter = rawTagFilter.replace(/^#+/, '').replace(/[\u0000-\u001F\u007F]/g, '').trim()
+  if (rawTagFilter && !cleanTagFilter) {
+    return toast('线索标签筛选格式无效（请勿仅包含 # 或控制字符；不限标签请留空）', 'error')
   }
   fuSaving.value = true
   try {
@@ -170,13 +190,13 @@ async function submitFollowupSchedule() {
       run_at: fuKind.value === 'once' ? fuRunAt.value.replace('T', ' ') : '',
       enabled: true,
       payload: {
-        silent_hours: Math.max(1, Number(fuSilentHours.value) || 48),
-        max_followups: Math.max(0, Number(fuMaxFollowups.value) || 0),
-        tag_filter: fuTagFilter.value.trim(),
-        max_leads_per_run: Math.max(1, Math.min(1000, Number(fuMaxLeads.value) || 80)),
+        silent_hours: Math.floor(Math.max(1, Math.min(8760, Number(fuSilentHours.value) || 48))),
+        max_followups: Math.floor(Math.max(0, Math.min(20, Number(fuMaxFollowups.value) || 0))),
+        tag_filter: cleanTagFilter,
+        max_leads_per_run: Math.floor(Math.max(1, Math.min(1000, Number(fuMaxLeads.value) || 80))),
         sender_account_ids: [],
         account_tags: Array.from(fuAccountTags.value),
-        daily_limit_per_account: Math.max(0, Number(fuDailyLimit.value) || 0),
+        daily_limit_per_account: Math.floor(Math.max(0, Math.min(1000, Number(fuDailyLimit.value) || 0))),
         content: {
           kind: 'text',
           text: fuText.value.trim(),
@@ -194,22 +214,26 @@ async function submitFollowupSchedule() {
           return slice
         })(),
         interval: intervalVal,
-        interval_max: maxIntervalVal && maxIntervalVal > 0 ? maxIntervalVal : null,
+        interval_max: maxIntervalVal,
         active_start: activeStart || null,
         active_end: activeEnd || null,
         simulate_typing: fuSimulateTyping.value,
         standby_tag: fuStandbyTag.value,
-        jitter_minutes: fuKind.value === 'daily' ? Math.max(0, Math.min(180, Number(fuJitter.value) || 0)) : 0,
+        jitter_minutes:
+          fuKind.value === 'daily'
+            ? Math.floor(Math.max(0, Math.min(180, Number(fuJitter.value) || 0)))
+            : 0,
         weekdays: fuKind.value === 'daily' ? [...fuWeekdays.value] : [],
       },
     })
     await refreshSchedules()
+    if (isUnmounted) return
     emit('close')
     toast('全自动定时沉默追单计划已创建，可在「任务恢复与定时」随时启停或试跑', 'success')
   } catch (e: any) {
-    toast(e.message || '保存追单计划失败', 'error')
+    if (!isUnmounted) toast(e?.message || '保存追单计划失败', 'error')
   } finally {
-    fuSaving.value = false
+    if (!isUnmounted) fuSaving.value = false
   }
 }
 </script>

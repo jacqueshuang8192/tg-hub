@@ -55,6 +55,7 @@ useEscapeKey(
   () =>
     Boolean(
       moreActionsOpen.value ||
+        showShareFolderModal.value ||
         showCreateGroupModal.value ||
         showTagManageModal.value ||
         showSavePresetModal.value ||
@@ -63,10 +64,11 @@ useEscapeKey(
     ),
   () => {
     if (moreActionsOpen.value) moreActionsOpen.value = false
+    else if (showShareFolderModal.value && !shareFolderBusy.value) showShareFolderModal.value = false
     else if (showCreateGroupModal.value && !creatingGroup.value) showCreateGroupModal.value = false
     else if (showTagManageModal.value && !manageTagBusy.value) showTagManageModal.value = false
     else if (showSavePresetModal.value && !savingPreset.value) showSavePresetModal.value = false
-    else if (inspectEntry.value) inspectEntry.value = null
+    else if (inspectEntry.value && !isInspectMutating.value) inspectEntry.value = null
     else if (editingEntry.value && !savingMeta.value) editingEntry.value = null
   },
 )
@@ -80,13 +82,25 @@ function onDocumentPointerDown(ev: MouseEvent) {
 }
 
 onBeforeUnmount(() => {
+  isUnmounted = true
   document.removeEventListener('mousedown', onDocumentPointerDown)
+  loadDirSeq += 1
+  inspectTelemetrySeq += 1
+  inspectStatsSeq += 1
+  similarChannelsSeq += 1
+  memberListSeq += 1
+  inspectTopicsSeq += 1
+  inviteGenSeq += 1
+  inspectInvitesSeq += 1
+  joinReqsSeq += 1
+  adminLogSeq += 1
   if (accountsReloadTimer) {
     clearTimeout(accountsReloadTimer)
     accountsReloadTimer = null
   }
 })
 
+let isUnmounted = false
 const loading = ref(false)
 let loadDirSeq = 0
 let accountsReloadTimer: ReturnType<typeof setTimeout> | null = null
@@ -226,14 +240,18 @@ async function submitCreateGroup() {
   if (!createGroupAccountId.value) return toast('请选择创建者账号', 'error')
   const title = createGroupTitle.value.trim()
   if (!title) return toast('请填写群组或频道名称', 'error')
+  if (title.length > 128) return toast('群组/频道名称不能超过 128 个 UTF-16 字符单位', 'error')
+  const about = createGroupAbout.value.trim()
+  if (about.length > 255) return toast('群组/频道简介不能超过 255 个 UTF-16 字符单位', 'error')
   creatingGroup.value = true
   try {
     const res = await api.createTelegramGroup(createGroupAccountId.value, {
       kind: createGroupKind.value,
       title,
-      about: createGroupAbout.value.trim(),
+      about,
       username: createGroupUsername.value.trim().replace(/^@+/, ''),
     })
+    if (isUnmounted) return
     showCreateGroupModal.value = false
     if (res.username_warning) {
       toast(res.username_warning, 'info')
@@ -243,7 +261,7 @@ async function submitCreateGroup() {
     }
     await loadDirectory(true)
   } catch (e: any) {
-    toast(e.message || '创建群组/频道失败', 'error')
+    if (!isUnmounted) toast(e?.message || '创建群组/频道失败', 'error')
   } finally {
     creatingGroup.value = false
   }
@@ -259,6 +277,7 @@ const editInfoTitle = ref('')
 const editInfoAbout = ref('')
 const editInfoUsername = ref('')
 const editInfoSlowmode = ref<number | ''>('')
+let editInfoHydrated = false
 const savingGroupInfo = ref(false)
 const togglingSecurityKey = ref('')
 const updatingGroupPhoto = ref(false)
@@ -272,7 +291,7 @@ const discussionSupergroupOptions = computed(() => {
   if (!entry || !entry.is_broadcast) return out
   const acc = pickBestAdminCoverageAccount(entry)
   if (!acc) return out
-  for (const e of entries.value) {
+  for (const e of liveEntries.value) {
     if (e.is_broadcast || e.group_id === entry.group_id) continue
     if (e.peer_kind !== 'channel' && e.group_id > -1000000000000) continue
     if (!e.covered_accounts.some((c) => c.account_id === acc.account_id)) continue
@@ -290,7 +309,7 @@ async function saveChannelDiscussion(forceUnbind = false) {
   const acc = pickBestAdminCoverageAccount(entry)
   if (!acc) return toast('该频道暂无可用覆盖账号', 'error')
   const chosenId = forceUnbind ? '' : discussionGroupChoice.value
-  const targetEntry = chosenId ? entries.value.find((e) => String(e.group_id) === chosenId) : undefined
+  const targetEntry = chosenId ? liveEntries.value.find((e) => String(e.group_id) === chosenId) : undefined
   const targetCov = targetEntry?.covered_accounts.find((c) => c.account_id === acc.account_id)
   savingDiscussionGroup.value = true
   try {
@@ -299,12 +318,15 @@ async function saveChannelDiscussion(forceUnbind = false) {
       discussion_group_id: targetEntry ? targetEntry.group_id : null,
       discussion_access_hash: targetCov?.access_hash ?? null,
     })
+    if (isUnmounted) return
     toast(res.message || '频道讨论群已更新', 'success')
     if (liveInspectEntry.value?.group_id === entry.group_id) {
       await loadInspectFullInfo(true)
     }
   } catch (e: any) {
-    toast(e?.message || '设置频道评论讨论群失败（需该账号为频道与目标超级群的群主/管理员）', 'error')
+    if (!isUnmounted) {
+      toast(e?.message || '设置频道评论讨论群失败（需该账号为频道与目标超级群的群主/管理员）', 'error')
+    }
   } finally {
     savingDiscussionGroup.value = false
   }
@@ -334,12 +356,15 @@ async function flipGroupSecurityToggle(
       setting,
       enabled: nextVal,
     })
+    if (isUnmounted) return
     if (inspectTelemetry.value && liveInspectEntry.value?.group_id === entry.group_id) {
       inspectTelemetry.value[setting] = nextVal
     }
     toast(`已同步 Telegram：${res.label}`, 'success')
   } catch (e: any) {
-    toast(e?.message || '修改群组保护开关失败（需群主或管理权限，部分开关需群成员达标）', 'error')
+    if (!isUnmounted) {
+      toast(e?.message || '修改群组保护开关失败（需群主或管理权限，部分开关需群成员达标）', 'error')
+    }
   } finally {
     if (togglingSecurityKey.value === setting) togglingSecurityKey.value = ''
   }
@@ -351,6 +376,9 @@ async function handleUploadGroupPhoto(ev: Event) {
   input.value = ''
   const entry = liveInspectEntry.value
   if (!file || !entry || updatingGroupPhoto.value) return
+  if (file.size > 20 * 1024 * 1024) {
+    return toast('群头像图片大小不能超过 20 MB', 'error')
+  }
   const acc = pickBestAdminCoverageAccount(entry)
   if (!acc) return toast('该群暂无可用覆盖账号', 'error')
   updatingGroupPhoto.value = true
@@ -358,11 +386,11 @@ async function handleUploadGroupPhoto(ev: Event) {
     const res = await api.updateGroupPhoto(acc.account_id, entry.group_id, file, {
       access_hash: acc.access_hash,
     })
-    toast(`已成功${res.label}（已自动居中裁切为正方形）`, 'success')
+    if (!isUnmounted) toast(`已成功${res.label}（已自动居中裁切为正方形）`, 'success')
   } catch (e: any) {
-    toast(e?.message || '更新群头像失败（需群主或管理权限）', 'error')
+    if (!isUnmounted) toast(e?.message || '更新群头像失败（需群主或管理权限）', 'error')
   } finally {
-    updatingGroupPhoto.value = false
+    if (!isUnmounted) updatingGroupPhoto.value = false
   }
 }
 
@@ -371,24 +399,24 @@ async function clearTelegramGroupPhoto() {
   if (!entry || updatingGroupPhoto.value) return
   const acc = pickBestAdminCoverageAccount(entry)
   if (!acc) return toast('该群暂无可用覆盖账号', 'error')
-  const ok = await askConfirm({
-    title: '清除群组/频道头像',
-    message: `确定移除「${entry.title}」当前的 Telegram 头像照片？`,
-    confirmText: '确认清除',
-    danger: true,
-  })
-  if (!ok) return
   updatingGroupPhoto.value = true
   try {
+    const ok = await askConfirm({
+      title: '清除群组/频道头像',
+      message: `确定移除「${entry.title}」当前的 Telegram 头像照片？`,
+      confirmText: '确认清除',
+      danger: true,
+    })
+    if (!ok || isUnmounted) return
     const res = await api.updateGroupPhoto(acc.account_id, entry.group_id, null, {
       access_hash: acc.access_hash,
       remove: true,
     })
-    toast(`已${res.label}`, 'success')
+    if (!isUnmounted) toast(`已${res.label}`, 'success')
   } catch (e: any) {
-    toast(e?.message || '清除群头像失败（需群主或管理权限）', 'error')
+    if (!isUnmounted) toast(e?.message || '清除群头像失败（需群主或管理权限）', 'error')
   } finally {
-    updatingGroupPhoto.value = false
+    if (!isUnmounted) updatingGroupPhoto.value = false
   }
 }
 
@@ -404,10 +432,11 @@ async function toggleForumTopicClosed(tp: ForumTopicInfo) {
       access_hash: acc.access_hash,
       closed: nextClosed,
     })
+    if (isUnmounted) return
     tp.closed = nextClosed
     toast(nextClosed ? `已关闭子话题「${tp.title}」` : `已重新开放子话题「${tp.title}」`, 'success')
   } catch (e: any) {
-    toast(e.message || '切换子话题状态失败（需群主或管理权限）', 'error')
+    if (!isUnmounted) toast(e?.message || '切换子话题状态失败（需群主或管理权限）', 'error')
   } finally {
     if (togglingTopicId.value === tp.id) togglingTopicId.value = null
   }
@@ -426,9 +455,13 @@ async function submitEditTelegramGroupInfo() {
     username?: string
   } = { access_hash: acc.access_hash }
   const cleanTitle = editInfoTitle.value.trim()
+  if (cleanTitle.length > 128) return toast('群名称不能超过 128 个 UTF-16 字符单位', 'error')
   if (cleanTitle && cleanTitle !== entry.title) payload.title = cleanTitle
-  if (editInfoAbout.value !== (inspectTelemetry.value?.about || '') && editInfoAbout.value !== '') {
-    payload.about = editInfoAbout.value.trim()
+  const nextAbout = editInfoAbout.value.trim()
+  if (nextAbout.length > 255) return toast('群简介不能超过 255 个 UTF-16 字符单位', 'error')
+  const prevAbout = (inspectTelemetry.value?.about || '').trim()
+  if (nextAbout !== prevAbout) {
+    payload.about = nextAbout
   }
   const cleanUname = editInfoUsername.value.trim().replace(/^@+/, '')
   if (cleanUname !== (entry.username || '')) {
@@ -446,14 +479,21 @@ async function submitEditTelegramGroupInfo() {
   savingGroupInfo.value = true
   try {
     const res = await api.editTelegramGroupInfo(acc.account_id, entry.group_id, payload)
+    if (isUnmounted) return
     toast(`已同步更新 Telegram 群资料：${(res.updated || []).join('、')}`, 'success')
-    editInfoSlowmode.value = ''
     if (payload.title !== undefined || payload.username !== undefined) {
       await loadDirectory(true)
+      if (payload.title !== undefined) {
+        void refreshPresets()
+      }
     }
-    void loadInspectFullInfo(true)
+    if (!isUnmounted && liveInspectEntry.value?.group_id === entry.group_id) {
+      editInfoHydrated = false
+      editInfoSlowmode.value = ''
+      void loadInspectFullInfo(true)
+    }
   } catch (e: any) {
-    toast(e.message || '修改 Telegram 群资料失败（需群主或管理权限）', 'error')
+    if (!isUnmounted) toast(e?.message || '修改 Telegram 群资料失败（需群主或管理权限）', 'error')
   } finally {
     savingGroupInfo.value = false
   }
@@ -464,6 +504,7 @@ async function submitCreateForumTopic() {
   if (!entry || creatingTopic.value) return
   const title = newTopicTitle.value.trim()
   if (!title) return toast('请输入新子话题名称', 'error')
+  if (title.length > 128) return toast('子话题名称不能超过 128 个 UTF-16 字符单位', 'error')
   const acc = pickBestAdminCoverageAccount(entry)
   if (!acc) return toast('该群暂无可用账号', 'error')
   creatingTopic.value = true
@@ -472,17 +513,20 @@ async function submitCreateForumTopic() {
       access_hash: acc.access_hash,
       title,
     })
-    newTopicTitle.value = ''
-    inspectTopicsLoaded.value = true
-    inspectTopicsIsForum.value = true
-    if (res.topic.id > 0) {
-      inspectTopics.value = [res.topic, ...inspectTopics.value.filter((t) => t.id !== res.topic.id)]
-    } else {
-      await loadInspectForumTopics()
+    if (isUnmounted) return
+    if (liveInspectEntry.value?.group_id === entry.group_id) {
+      newTopicTitle.value = ''
+      inspectTopicsLoaded.value = true
+      inspectTopicsIsForum.value = true
+      if (res.topic.id > 0) {
+        inspectTopics.value = [res.topic, ...inspectTopics.value.filter((t) => t.id !== res.topic.id)]
+      } else {
+        await loadInspectForumTopics()
+      }
     }
     toast(`已新建子话题「${res.topic.title}」${res.topic.id > 0 ? ` (#${res.topic.id})` : ''}`, 'success')
   } catch (e: any) {
-    toast(e.message || '新建子话题失败（需群主或话题管理权限）', 'error')
+    if (!isUnmounted) toast(e?.message || '新建子话题失败（需群主或话题管理权限）', 'error')
   } finally {
     creatingTopic.value = false
   }
@@ -620,6 +664,8 @@ async function submitPromoteAdmin() {
   if (!entry || editingAdminBusy.value) return
   const uname = promoteAdminUsername.value.trim().replace(/^@+/, '')
   if (!uname) return toast('请输入待提拔成员的 @用户名', 'error')
+  const rank = promoteAdminRank.value.trim()
+  if (rank.length > 16) return toast('管理员自定义头衔不能超过 16 个 UTF-16 字符单位', 'error')
   const acc = pickBestAdminCoverageAccount(entry)
   if (!acc) return toast('该群暂无可用覆盖账号', 'error')
   editingAdminBusy.value = true
@@ -628,14 +674,17 @@ async function submitPromoteAdmin() {
       access_hash: acc.access_hash,
       username: uname,
       role: promoteAdminRole.value,
-      rank: promoteAdminRank.value.trim(),
+      rank,
     })
-    promoteAdminUsername.value = ''
-    promoteAdminRank.value = ''
+    if (isUnmounted) return
+    if (liveInspectEntry.value?.group_id === entry.group_id) {
+      promoteAdminUsername.value = ''
+      promoteAdminRank.value = ''
+      await loadInspectMembers('admins')
+    }
     toast(`已将 @${uname} ${res.label}`, 'success')
-    await loadInspectMembers('admins')
   } catch (e: any) {
-    toast(e?.message || '提拔管理员失败（需群主或具备任免管理员权限）', 'error')
+    if (!isUnmounted) toast(e?.message || '提拔管理员失败（需群主或具备任免管理员权限）', 'error')
   } finally {
     editingAdminBusy.value = false
   }
@@ -646,15 +695,15 @@ async function demoteGroupAdminRow(row: SupergroupMemberRow) {
   if (!entry || demotingAdminId.value !== null) return
   const acc = pickBestAdminCoverageAccount(entry)
   if (!acc) return toast('该群暂无可用覆盖账号', 'error')
-  const ok = await askConfirm({
-    title: '撤销管理员身份',
-    message: `确定撤销「${row.name}${row.username ? ` (@${row.username})` : ''}」在「${entry.title}」的管理员权限？`,
-    confirmText: '确认撤销',
-    danger: true,
-  })
-  if (!ok) return
   demotingAdminId.value = row.user_id
   try {
+    const ok = await askConfirm({
+      title: '撤销管理员身份',
+      message: `确定撤销「${row.name}${row.username ? ` (@${row.username})` : ''}」在「${entry.title}」的管理员权限？`,
+      confirmText: '确认撤销',
+      danger: true,
+    })
+    if (!ok || isUnmounted) return
     await api.editGroupAdmin(acc.account_id, entry.group_id, {
       access_hash: acc.access_hash,
       user_id: row.user_id,
@@ -662,13 +711,18 @@ async function demoteGroupAdminRow(row: SupergroupMemberRow) {
       username: row.username || '',
       role: 'demote',
     })
-    memberListRows.value = memberListRows.value.filter((m) => m.user_id !== row.user_id)
-    if (inspectTelemetry.value && (inspectTelemetry.value.admins_count || 0) > 1) {
-      inspectTelemetry.value.admins_count = (inspectTelemetry.value.admins_count || 1) - 1
+    if (isUnmounted) return
+    if (liveInspectEntry.value?.group_id === entry.group_id) {
+      if (memberListKind.value === 'admins') {
+        memberListRows.value = memberListRows.value.filter((m) => m.user_id !== row.user_id)
+      }
+      if (inspectTelemetry.value && (inspectTelemetry.value.admins_count || 0) > 1) {
+        inspectTelemetry.value.admins_count = (inspectTelemetry.value.admins_count || 1) - 1
+      }
     }
     toast(`已撤销「${row.name}」的管理员身份`, 'success')
   } catch (e: any) {
-    toast(e?.message || '撤销管理员失败', 'error')
+    if (!isUnmounted) toast(e?.message || '撤销管理员失败', 'error')
   } finally {
     if (demotingAdminId.value === row.user_id) demotingAdminId.value = null
   }
@@ -684,24 +738,24 @@ async function applyGroupPermissionPreset(preset: 'lockdown' | 'text_only' | 'op
     text_only: '切换为仅限纯文字发言',
     open: '恢复全群自由发言',
   }
-  const ok = await askConfirm({
-    title: titleMap[preset],
-    message: `确定将群「${entry.title}」的全员默认权限切换为「${titleMap[preset]}」？（仅影响普通成员，管理员不受限）`,
-    confirmText: '确认切换',
-    danger: preset === 'lockdown',
-  })
-  if (!ok) return
   updatingGroupPerms.value = true
   try {
+    const ok = await askConfirm({
+      title: titleMap[preset],
+      message: `确定将群「${entry.title}」的全员默认权限切换为「${titleMap[preset]}」？（仅影响普通成员，管理员不受限）`,
+      confirmText: '确认切换',
+      danger: preset === 'lockdown',
+    })
+    if (!ok || isUnmounted) return
     const res = await api.setGroupPermissions(acc.account_id, entry.group_id, {
       access_hash: acc.access_hash,
       preset,
     })
-    toast(`已切换群权限：${res.label}`, 'success')
+    if (!isUnmounted) toast(`已切换群权限：${res.label}`, 'success')
   } catch (e: any) {
-    toast(e?.message || '切换群权限失败（需群主或管理权限）', 'error')
+    if (!isUnmounted) toast(e?.message || '切换群权限失败（需群主或管理权限）', 'error')
   } finally {
-    updatingGroupPerms.value = false
+    if (!isUnmounted) updatingGroupPerms.value = false
   }
 }
 
@@ -737,14 +791,14 @@ async function unbanGroupMemberRow(row: SupergroupMemberRow) {
   if (!entry || unbanningUserId.value !== null) return
   const acc = pickBestAdminCoverageAccount(entry)
   if (!acc) return toast('该群暂无可用覆盖账号', 'error')
-  const ok = await askConfirm({
-    title: row.role === 'kicked' ? '解除封禁' : '解除禁言限制',
-    message: `确定在「${entry.title}」解除成员「${row.name}${row.username ? ` (@${row.username})` : ''}」的封禁/禁言限制？`,
-    confirmText: '确认解除',
-  })
-  if (!ok) return
   unbanningUserId.value = row.user_id
   try {
+    const ok = await askConfirm({
+      title: row.role === 'kicked' ? '解除封禁' : '解除禁言限制',
+      message: `确定在「${entry.title}」解除成员「${row.name}${row.username ? ` (@${row.username})` : ''}」的封禁/禁言限制？`,
+      confirmText: '确认解除',
+    })
+    if (!ok || isUnmounted) return
     await api.moderateGroupMember(acc.account_id, entry.group_id, {
       access_hash: acc.access_hash,
       user_id: row.user_id,
@@ -752,18 +806,21 @@ async function unbanGroupMemberRow(row: SupergroupMemberRow) {
       username: row.username || '',
       action: 'unban',
     })
-    memberListRows.value = memberListRows.value.filter((m) => m.user_id !== row.user_id)
-    memberListTotal.value = Math.max(0, memberListTotal.value - 1)
-    if (inspectTelemetry.value) {
-      if (row.role === 'kicked' && (inspectTelemetry.value.kicked_count || 0) > 0) {
-        inspectTelemetry.value.kicked_count = (inspectTelemetry.value.kicked_count || 1) - 1
-      } else if (row.role === 'banned' && (inspectTelemetry.value.banned_count || 0) > 0) {
-        inspectTelemetry.value.banned_count = (inspectTelemetry.value.banned_count || 1) - 1
+    if (isUnmounted) return
+    if (liveInspectEntry.value?.group_id === entry.group_id) {
+      memberListRows.value = memberListRows.value.filter((m) => m.user_id !== row.user_id)
+      memberListTotal.value = Math.max(0, memberListTotal.value - 1)
+      if (inspectTelemetry.value) {
+        if (row.role === 'kicked' && (inspectTelemetry.value.kicked_count || 0) > 0) {
+          inspectTelemetry.value.kicked_count = (inspectTelemetry.value.kicked_count || 1) - 1
+        } else if (row.role === 'banned' && (inspectTelemetry.value.banned_count || 0) > 0) {
+          inspectTelemetry.value.banned_count = (inspectTelemetry.value.banned_count || 1) - 1
+        }
       }
     }
     toast(`已解除「${row.name}」的群组限制`, 'success')
   } catch (e: any) {
-    toast(e?.message || '解除限制失败', 'error')
+    if (!isUnmounted) toast(e?.message || '解除限制失败', 'error')
   } finally {
     if (unbanningUserId.value === row.user_id) unbanningUserId.value = null
   }
@@ -784,6 +841,7 @@ const inviteGenerating = ref(false)
 const generatedInviteLink = ref('')
 const inviteError = ref('')
 let inviteGenSeq = 0
+let inspectInvitesSeq = 0
 
 interface ExportedInviteRow {
   link: string
@@ -819,6 +877,25 @@ const adminLogLoading = ref(false)
 const adminLogLoaded = ref(false)
 const adminLogError = ref('')
 let adminLogSeq = 0
+
+/** 深度治理弹窗内任意线上 Telegram 写操作进行中时锁定关闭，防止误按 Esc / 点遮罩中断状态反馈。 */
+const isInspectMutating = computed(
+  () =>
+    savingDiscussionGroup.value ||
+    Boolean(togglingSecurityKey.value) ||
+    updatingGroupPhoto.value ||
+    togglingTopicId.value !== null ||
+    savingGroupInfo.value ||
+    creatingTopic.value ||
+    editingAdminBusy.value ||
+    demotingAdminId.value !== null ||
+    updatingGroupPerms.value ||
+    unbanningUserId.value !== null ||
+    inviteGenerating.value ||
+    Boolean(revokingInviteLink.value) ||
+    resolvingJoinReqs.value ||
+    resolvingOneJoinReqUid.value !== null,
+)
 
 async function loadInspectAdminLog() {
   const entry = liveInspectEntry.value
@@ -888,16 +965,19 @@ async function resolveSingleJoinReq(item: JoinRequestItem, approved: boolean) {
       user_access_hash: item.access_hash,
       approved,
     })
-    joinRequestsList.value = joinRequestsList.value.filter((x) => x.user_id !== item.user_id)
-    if (inspectTelemetry.value && (inspectTelemetry.value.requests_pending || 0) > 0) {
-      inspectTelemetry.value.requests_pending = (inspectTelemetry.value.requests_pending || 1) - 1
+    if (isUnmounted) return
+    if (liveInspectEntry.value?.group_id === entry.group_id) {
+      joinRequestsList.value = joinRequestsList.value.filter((x) => x.user_id !== item.user_id)
+      if (inspectTelemetry.value && (inspectTelemetry.value.requests_pending || 0) > 0) {
+        inspectTelemetry.value.requests_pending = (inspectTelemetry.value.requests_pending || 1) - 1
+      }
     }
     toast(
       approved ? `已通过「${item.name}」的入群申请` : `已拒绝「${item.name}」的入群申请`,
       'success',
     )
   } catch (e: any) {
-    toast(e?.message || '单条审批失败', 'error')
+    if (!isUnmounted) toast(e?.message || '单条审批失败', 'error')
   } finally {
     if (resolvingOneJoinReqUid.value === item.user_id) resolvingOneJoinReqUid.value = null
   }
@@ -916,26 +996,30 @@ function jumpToLinkedGroup(linkedId: number) {
 
 async function loadInspectInviteLinks() {
   const entry = liveInspectEntry.value
-  if (!entry || loadingInvites.value) return
+  if (!entry) return
   const acc = pickBestAdminCoverageAccount(entry)
   if (!acc) return toast('该群暂无可用覆盖账号', 'error')
+  const reqGid = entry.group_id
+  const seq = ++inspectInvitesSeq
   loadingInvites.value = true
   inviteError.value = ''
   try {
-    const res = await api.listGroupInviteLinks(acc.account_id, entry.group_id, {
+    const res = await api.listGroupInviteLinks(acc.account_id, reqGid, {
       access_hash: acc.access_hash,
       limit: 30,
     })
+    if (seq !== inspectInvitesSeq || liveInspectEntry.value?.group_id !== reqGid) return
     existingInvites.value = res.invites || []
     loadedInvites.value = true
     if (existingInvites.value.length === 0) {
       toast('当前账号在该群下暂无有效私有邀请链接', 'info')
     }
   } catch (e: any) {
-    inviteError.value = e.message || '读取邀请链接列表失败（需群主或管理权限）'
+    if (isUnmounted || seq !== inspectInvitesSeq || liveInspectEntry.value?.group_id !== reqGid) return
+    inviteError.value = e?.message || '读取邀请链接列表失败（需群主或管理权限）'
     toast(inviteError.value, 'error')
   } finally {
-    loadingInvites.value = false
+    if (!isUnmounted && seq === inspectInvitesSeq) loadingInvites.value = false
   }
 }
 
@@ -944,26 +1028,32 @@ async function revokeOneInviteLink(link: string) {
   if (!entry || revokingInviteLink.value) return
   const acc = pickBestAdminCoverageAccount(entry)
   if (!acc) return toast('该群暂无可用覆盖账号', 'error')
-  const ok = await askConfirm({
-    title: '撤销作废私有邀请链接',
-    message: `确定立即作废邀请链接 ${link}？作废后新用户将无法再通过该链接进群（已进群成员不受影响）。`,
-    confirmText: '确认作废',
-    danger: true,
-  })
-  if (!ok) return
+  const reqGid = entry.group_id
+  const seq = inspectInvitesSeq
   revokingInviteLink.value = link
   try {
-    await api.revokeGroupInviteLink(acc.account_id, entry.group_id, {
+    const ok = await askConfirm({
+      title: '撤销作废私有邀请链接',
+      message: `确定立即作废邀请链接 ${link}？作废后新用户将无法再通过该链接进群（已进群成员不受影响）。`,
+      confirmText: '确认作废',
+      danger: true,
+    })
+    if (!ok || isUnmounted) return
+    if (seq !== inspectInvitesSeq || liveInspectEntry.value?.group_id !== reqGid) return
+    await api.revokeGroupInviteLink(acc.account_id, reqGid, {
       access_hash: acc.access_hash,
       link,
     })
-    existingInvites.value = existingInvites.value.filter((i) => i.link !== link)
-    if (generatedInviteLink.value === link) generatedInviteLink.value = ''
+    if (isUnmounted) return
+    if (seq === inspectInvitesSeq && liveInspectEntry.value?.group_id === reqGid) {
+      existingInvites.value = existingInvites.value.filter((i) => i.link !== link)
+      if (generatedInviteLink.value === link) generatedInviteLink.value = ''
+    }
     toast('已撤销作废该私有邀请链接', 'success')
   } catch (e: any) {
-    toast(e.message || '撤销邀请链接失败', 'error')
+    if (!isUnmounted) toast(e?.message || '撤销邀请链接失败', 'error')
   } finally {
-    if (revokingInviteLink.value === link) revokingInviteLink.value = ''
+    if (!isUnmounted && revokingInviteLink.value === link) revokingInviteLink.value = ''
   }
 }
 
@@ -972,30 +1062,41 @@ async function batchResolveJoinRequests(approved: boolean, scopedLink?: string) 
   if (!entry || resolvingJoinReqs.value) return
   const acc = pickBestAdminCoverageAccount(entry)
   if (!acc) return toast('该群暂无可用覆盖账号', 'error')
+  const reqGid = entry.group_id
+  const seq = inspectInvitesSeq
   const scopeLabel = scopedLink ? `该邀请链接下` : `群「${entry.title}」内全部`
-  const ok = await askConfirm({
-    title: approved ? '一键批量通过入群申请' : '一键批量拒绝入群申请',
-    message: `确定${approved ? '批量通过' : '批量拒绝'}${scopeLabel}待审批入群申请？`,
-    confirmText: approved ? '全部通过' : '全部拒绝',
-    danger: !approved,
-  })
-  if (!ok) return
   resolvingJoinReqs.value = true
   try {
-    await api.resolveGroupJoinRequests(acc.account_id, entry.group_id, {
+    const ok = await askConfirm({
+      title: approved ? '一键批量通过入群申请' : '一键批量拒绝入群申请',
+      message: `确定${approved ? '批量通过' : '批量拒绝'}${scopeLabel}待审批入群申请？`,
+      confirmText: approved ? '全部通过' : '全部拒绝',
+      danger: !approved,
+    })
+    if (!ok || isUnmounted) return
+    if (seq !== inspectInvitesSeq || liveInspectEntry.value?.group_id !== reqGid) return
+    await api.resolveGroupJoinRequests(acc.account_id, reqGid, {
       access_hash: acc.access_hash,
       approved,
       link: scopedLink,
     })
-    if (scopedLink) {
-      const target = existingInvites.value.find((i) => i.link === scopedLink)
-      if (target) target.requested = 0
-    } else {
-      for (const item of existingInvites.value) item.requested = 0
+    if (seq === inspectInvitesSeq && liveInspectEntry.value?.group_id === reqGid) {
+      if (scopedLink) {
+        const target = existingInvites.value.find((i) => i.link === scopedLink)
+        if (target) target.requested = 0
+      } else {
+        for (const item of existingInvites.value) item.requested = 0
+        joinRequestsList.value = []
+        if (inspectTelemetry.value) {
+          inspectTelemetry.value.requests_pending = 0
+        }
+      }
     }
-    toast(approved ? '已一键通过全部待审入群申请' : '已一键拒绝全部待审入群申请', 'success')
+    if (!isUnmounted) {
+      toast(approved ? '已一键通过全部待审入群申请' : '已一键拒绝全部待审入群申请', 'success')
+    }
   } catch (e: any) {
-    toast(e.message || '批量审批入群申请失败（需群主或管理权限）', 'error')
+    if (!isUnmounted) toast(e?.message || '批量审批入群申请失败（需群主或管理权限）', 'error')
   } finally {
     resolvingJoinReqs.value = false
   }
@@ -1033,12 +1134,17 @@ async function loadInspectFullInfo(silent = false) {
     } else {
       discussionGroupChoice.value = ''
     }
-    if (!showEditInfoBox.value) {
-      editInfoAbout.value = res.telemetry.about || ''
-      editInfoSlowmode.value =
-        res.telemetry.slowmode_seconds !== null && res.telemetry.slowmode_seconds !== undefined
-          ? res.telemetry.slowmode_seconds
-          : ''
+    if (!editInfoHydrated) {
+      if (!editInfoAbout.value) {
+        editInfoAbout.value = res.telemetry.about || ''
+      }
+      if (editInfoSlowmode.value === '') {
+        editInfoSlowmode.value =
+          res.telemetry.slowmode_seconds !== null && res.telemetry.slowmode_seconds !== undefined
+            ? res.telemetry.slowmode_seconds
+            : ''
+      }
+      editInfoHydrated = true
     }
   } catch (e: any) {
     if (seq !== inspectTelemetrySeq) return
@@ -1085,12 +1191,14 @@ watch(
     togglingTopicId.value = null
     showEditInfoBox.value = true
     inspectTab.value = 'overview'
+    editInfoHydrated = false
     editInfoTitle.value = inspectEntry.value?.title || ''
     editInfoAbout.value = ''
     editInfoUsername.value = inspectEntry.value?.username || ''
     editInfoSlowmode.value = ''
     togglingSecurityKey.value = ''
     inviteGenSeq++
+    inspectInvitesSeq++
     inviteTitle.value = ''
     inviteExpireHours.value = 0
     inviteUsageLimit.value = 0
@@ -1169,11 +1277,11 @@ async function generateInspectInviteLink() {
       'success',
     )
   } catch (e: any) {
-    if (seq !== inviteGenSeq) return
-    inviteError.value = e.message || '生成邀请链接失败（需要群主或管理员权限）'
+    if (isUnmounted || seq !== inviteGenSeq) return
+    inviteError.value = e?.message || '生成邀请链接失败（需要群主或管理员权限）'
     toast(inviteError.value, 'error')
   } finally {
-    if (seq === inviteGenSeq) inviteGenerating.value = false
+    if (!isUnmounted && seq === inviteGenSeq) inviteGenerating.value = false
   }
 }
 
@@ -1219,11 +1327,11 @@ async function loadInspectForumTopics() {
       toast('该话题群暂无可见子话题', 'info')
     }
   } catch (e: any) {
-    if (seq !== inspectTopicsSeq) return
-    inspectTopicsError.value = e.message || '读取子话题失败'
+    if (isUnmounted || seq !== inspectTopicsSeq) return
+    inspectTopicsError.value = e?.message || '读取子话题失败'
     toast(inspectTopicsError.value, 'error')
   } finally {
-    if (seq === inspectTopicsSeq) inspectTopicsLoading.value = false
+    if (!isUnmounted && seq === inspectTopicsSeq) inspectTopicsLoading.value = false
   }
 }
 
@@ -1290,6 +1398,7 @@ async function submitRenameGroupTag() {
   manageTagBusy.value = true
   try {
     const res = await api.manageGroupTag({ action: 'rename', from_tag: from, to_tag: to })
+    if (isUnmounted) return
     if (tagFilter.value && tagFilter.value.toLowerCase() === res.from_tag.toLowerCase()) {
       tagFilter.value = res.to_tag
     }
@@ -1301,9 +1410,9 @@ async function submitRenameGroupTag() {
     manageToTag.value = ''
     await loadDirectory(true)
   } catch (e: any) {
-    toast(e.message || '群组标签改名/合并失败', 'error')
+    if (!isUnmounted) toast(e?.message || '群组标签改名/合并失败', 'error')
   } finally {
-    manageTagBusy.value = false
+    if (!isUnmounted) manageTagBusy.value = false
   }
 }
 
@@ -1317,8 +1426,9 @@ async function submitDeleteGroupTag(tag: string, count: number) {
       confirmText: '确认全库移除',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     const res = await api.manageGroupTag({ action: 'delete', from_tag: tag })
+    if (isUnmounted) return
     if (tagFilter.value && tagFilter.value.toLowerCase() === res.from_tag.toLowerCase()) {
       tagFilter.value = ''
     }
@@ -1329,9 +1439,9 @@ async function submitDeleteGroupTag(tag: string, count: number) {
     }
     await loadDirectory(true)
   } catch (e: any) {
-    toast(e.message || '移除群组标签失败', 'error')
+    if (!isUnmounted) toast(e?.message || '移除群组标签失败', 'error')
   } finally {
-    manageTagBusy.value = false
+    if (!isUnmounted) manageTagBusy.value = false
   }
 }
 
@@ -1398,13 +1508,15 @@ async function confirmSavePreset() {
   savingPreset.value = true
   try {
     await api.savePreset({ name, targets: presetPreviewTargets.value })
+    if (isUnmounted) return
     await refreshPresets()
+    if (isUnmounted) return
     showSavePresetModal.value = false
     toast(`已保存群发目标预设「${name}」（${presetPreviewTargets.value.length} 个防撞车群目标）`, 'success')
   } catch (e: any) {
-    toast(e.message || '保存群发预设失败', 'error')
+    if (!isUnmounted) toast(e?.message || '保存群发预设失败', 'error')
   } finally {
-    savingPreset.value = false
+    if (!isUnmounted) savingPreset.value = false
   }
 }
 
@@ -1429,7 +1541,7 @@ async function loadDirectory(silent = false) {
       tagFilter.value = ''
     }
   } catch (e: any) {
-    if (seq === loadDirSeq && !silent) toast(e.message || '加载群组资产库失败', 'error')
+    if (seq === loadDirSeq && !silent) toast(e?.message || '加载群组资产库失败', 'error')
   } finally {
     if (seq === loadDirSeq) loading.value = false
   }
@@ -1500,6 +1612,7 @@ async function syncAllAccountCaches() {
   refreshingAll.value = true
   try {
     const res = await api.batchRefreshGroups([])
+    if (isUnmounted) return
     const okCount = res.results.filter((r) => r.ok).length
     const skipHint =
       res.skipped_unavailable && res.skipped_unavailable > 0
@@ -1508,7 +1621,7 @@ async function syncAllAccountCaches() {
     toast(`已同步 ${okCount} / ${res.results.length} 个账号的已加群缓存${skipHint}`, 'success')
     await loadDirectory(true)
   } catch (e: any) {
-    toast(e.message || '同步已加群缓存失败', 'error')
+    if (!isUnmounted) toast(e?.message || '同步已加群缓存失败', 'error')
   } finally {
     refreshingAll.value = false
   }
@@ -1621,7 +1734,7 @@ function selectAllFiltered() {
 function parseTags(raw: string): string[] {
   return raw
     .split(/[\n,，;；\s]+/)
-    .map((s) => s.trim().replace(/^#+/, '').trim())
+    .map((s) => s.trim().replace(/^#+/, '').replace(/[\u0000-\u001F\u007F]/g, '').trim())
     .filter(Boolean)
 }
 
@@ -1634,23 +1747,28 @@ function openMetaEditor(e: GroupDirectoryEntry) {
 async function saveMetaEditor() {
   const target = editingEntry.value
   if (!target || tagMutationBusy.value) return
+  const tags = parseTags(editTagsDraft.value)
+  if (editTagsDraft.value.trim() && tags.length === 0) {
+    return toast('群组标签格式无效（请勿仅包含 #、分隔符或控制字符；如需清空标签请留空）', 'error')
+  }
   savingMeta.value = true
   try {
     const ann = await api.saveGroupMeta(target.group_id, {
-      tags: parseTags(editTagsDraft.value),
+      tags,
       note: editNoteDraft.value.trim(),
     })
+    if (isUnmounted) return
     target.tags = ann.tags
     target.note = ann.note
     if (editingEntry.value?.group_id === target.group_id) {
       editingEntry.value = null
     }
     await loadDirectory(true)
-    toast('群组标签与备注已保存', 'success')
+    if (!isUnmounted) toast('群组标签与备注已保存', 'success')
   } catch (e: any) {
-    toast(e.message || '保存群组标注失败', 'error')
+    if (!isUnmounted) toast(e?.message || '保存群组标注失败', 'error')
   } finally {
-    savingMeta.value = false
+    if (!isUnmounted) savingMeta.value = false
   }
 }
 
@@ -1659,6 +1777,9 @@ async function applyBatchTags() {
   const ids = selectedEntries.value.map((e) => e.group_id)
   if (ids.length === 0) return toast('请先勾选需要打标的群组', 'error')
   const tags = parseTags(batchTagsText.value)
+  if (batchTagsText.value.trim() && tags.length === 0) {
+    return toast('群组标签格式无效（请勿仅包含 #、分隔符或控制字符；如需清空请留空后使用覆盖模式）', 'error')
+  }
   if (batchTagMode.value !== 'set' && tags.length === 0) {
     return toast('请输入至少一个标签名称', 'error')
   }
@@ -1671,20 +1792,21 @@ async function applyBatchTags() {
         confirmText: '确认清空标签',
         danger: true,
       })
-      if (!ok) return
+      if (!ok || isUnmounted) return
     }
     const res = await api.batchUpdateGroupTags({
       group_ids: ids,
       mode: batchTagMode.value,
       tags,
     })
+    if (isUnmounted) return
     toast(`已更新 ${res.updated} 个群组的标签`, 'success')
     batchTagsText.value = ''
     await loadDirectory(true)
   } catch (e: any) {
-    toast(e.message || '批量更新群标签失败', 'error')
+    if (!isUnmounted) toast(e?.message || '批量更新群标签失败', 'error')
   } finally {
-    batchBusy.value = false
+    if (!isUnmounted) batchBusy.value = false
   }
 }
 
@@ -1961,21 +2083,22 @@ async function submitBatchGroupSecurity() {
     batchSecSetting.value === 'slowmode'
       ? settingLabels.slowmode
       : `${batchSecEnabled.value ? '开启' : '关闭'}「${settingLabels[batchSecSetting.value]}」`
-  const ok = await askConfirm({
-    title: `批量群安全加固 (${targets.length} 个群)`,
-    message: `即将对所选 ${targets.length} 个群组依次${desc}（优先使用群主/可用号，每群间隔 600ms 防限流${skippedNoAcc > 0 ? `，自动跳过 ${skippedNoAcc} 个无在线号的群` : ''}）。确定执行？`,
-    confirmText: `立即加固 (${targets.length})`,
-  })
-  if (!ok) return
   batchSecBusy.value = true
-  batchSecReport.value = null
   try {
+    const ok = await askConfirm({
+      title: `批量群安全加固 (${targets.length} 个群)`,
+      message: `即将对所选 ${targets.length} 个群组依次${desc}（优先使用群主/可用号，每群间隔 600ms 防限流${skippedNoAcc > 0 ? `，自动跳过 ${skippedNoAcc} 个无在线号的群` : ''}）。确定执行？`,
+      confirmText: `立即加固 (${targets.length})`,
+    })
+    if (!ok || isUnmounted) return
+    batchSecReport.value = null
     const res = await api.batchGroupSecurity({
       targets,
       setting: batchSecSetting.value,
       enabled: batchSecSetting.value === 'slowmode' ? undefined : batchSecEnabled.value,
       slowmode_seconds: batchSecSetting.value === 'slowmode' ? batchSecSlowmodeSecs.value : undefined,
     })
+    if (isUnmounted) return
     batchSecReport.value = {
       label: res.label,
       total: res.total,
@@ -1988,9 +2111,9 @@ async function submitBatchGroupSecurity() {
       res.succeeded > 0 ? 'success' : 'error',
     )
   } catch (e: any) {
-    toast(e?.message || '批量群安全加固失败', 'error')
+    if (!isUnmounted) toast(e?.message || '批量群安全加固失败', 'error')
   } finally {
-    batchSecBusy.value = false
+    if (!isUnmounted) batchSecBusy.value = false
   }
 }
 
@@ -2033,7 +2156,7 @@ async function leaveSelectedGroups() {
       confirmText: '启动批量退群',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     const aliveIds = new Set(store.accounts.map((a) => a.id))
     const liveTargets = targets.filter((t) => aliveIds.has(t.account_id))
     if (liveTargets.length === 0) {
@@ -2046,12 +2169,13 @@ async function leaveSelectedGroups() {
       interval: 4,
       interval_max: 10,
     })
+    if (isUnmounted) return
     store.detailTaskId = task.id
     toast(`已启动批量退群任务（共 ${liveTargets.length} 条成员关系）`, 'success')
   } catch (e: any) {
-    toast(e.message || '启动批量退群失败', 'error')
+    if (!isUnmounted) toast(e?.message || '启动批量退群失败', 'error')
   } finally {
-    leavingBusy.value = false
+    if (!isUnmounted) leavingBusy.value = false
   }
 }
 
@@ -2104,7 +2228,7 @@ async function dedupOverlappingGroups() {
       confirmText: '启动重合群精简',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     const aliveIds = new Set(store.accounts.map((a) => a.id))
     const liveTargets = targets.filter((t) => aliveIds.has(t.account_id))
     if (liveTargets.length === 0) {
@@ -2117,12 +2241,13 @@ async function dedupOverlappingGroups() {
       interval: 4,
       interval_max: 10,
     })
+    if (isUnmounted) return
     store.detailTaskId = task.id
     toast(`已启动重合群精简任务，将自动退出 ${liveTargets.length} 条冗余覆盖`, 'success')
   } catch (e: any) {
-    toast(e.message || '启动重合群精简失败', 'error')
+    if (!isUnmounted) toast(e?.message || '启动重合群精简失败', 'error')
   } finally {
-    leavingBusy.value = false
+    if (!isUnmounted) leavingBusy.value = false
   }
 }
 
@@ -2207,6 +2332,15 @@ const shareFolderMatchedGroups = computed(() => {
   return out.slice(0, 100)
 })
 
+function sliceUtf16Safe(raw: string, maxUnits: number): string {
+  if (raw.length <= maxUnits) return raw
+  let end = maxUnits
+  const code = raw.charCodeAt(end - 1)
+  // 避免在 UTF-16 高代理码元处截断 Emoji 导致乱码
+  if (code >= 0xd800 && code <= 0xdbff) end -= 1
+  return raw.slice(0, Math.max(0, end))
+}
+
 function openShareFolderModal() {
   if (shareFolderScopeEntries.value.length === 0) {
     return toast('请先勾选或筛选需要打包的群组/频道', 'info')
@@ -2216,7 +2350,7 @@ function openShareFolderModal() {
     return toast('所选群组/频道没有可用的健康覆盖账号', 'error')
   }
   shareFolderAccountId.value = opts[0].value
-  shareFolderTitle.value = tagFilter.value ? tagFilter.value.slice(0, 12) : '精选矩阵'
+  shareFolderTitle.value = tagFilter.value ? sliceUtf16Safe(tagFilter.value, 12) || '精选矩阵' : '精选矩阵'
   shareFolderResultUrl.value = ''
   shareFolderResultCount.value = 0
   showShareFolderModal.value = true
@@ -2235,13 +2369,14 @@ async function submitExportShareFolder() {
       title,
       groups: matched.map((g) => ({ group_id: g.group_id, access_hash: g.access_hash })),
     })
+    if (isUnmounted) return
     shareFolderResultUrl.value = res.folder.url
     shareFolderResultCount.value = res.folder.peer_count
     toast(`已生成官方共享文件夹链接（包含 ${res.folder.peer_count} 个群/频道）`, 'success')
   } catch (e: any) {
-    toast(e?.message || '生成共享文件夹失败（注：部分私密群或未满条件账号可能被 Telegram 限制）', 'error')
+    if (!isUnmounted) toast(e?.message || '生成共享文件夹失败（注：部分私密群或未满条件账号可能被 Telegram 限制）', 'error')
   } finally {
-    shareFolderBusy.value = false
+    if (!isUnmounted) shareFolderBusy.value = false
   }
 }
 
@@ -2917,7 +3052,7 @@ function exportDirectoryCsv() {
               <td class="max-w-[240px]">
                 <div class="flex flex-wrap items-center gap-1">
                   <button
-                    v-for="tg in e.tags"
+                    v-for="tg in (e.tags || [])"
                     :key="tg"
                     type="button"
                     class="badge badge-amber cursor-pointer !text-[10.5px] transition hover:opacity-80"
@@ -2929,7 +3064,7 @@ function exportDirectoryCsv() {
                   <span v-if="e.note" class="truncate text-xs text-[var(--ink-secondary)]" :title="e.note">
                     {{ e.note }}
                   </span>
-                  <span v-if="e.tags.length === 0 && !e.note" class="text-xs text-[var(--muted)]">—</span>
+                  <span v-if="(e.tags?.length ?? 0) === 0 && !e.note" class="text-xs text-[var(--muted)]">—</span>
                 </div>
               </td>
               <td class="text-right">
@@ -3025,7 +3160,7 @@ function exportDirectoryCsv() {
       class="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      @click.self="inspectEntry = null"
+      @click.self="!isInspectMutating && (inspectEntry = null)"
     >
       <div class="modal-panel flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden">
         <div class="flex items-start justify-between gap-3 border-b border-[var(--line-subtle)] px-5 py-4">
@@ -3048,7 +3183,11 @@ function exportDirectoryCsv() {
               · 按上方分页签快速切换实时遥测、群管权限、邀请审批、官方数据与话题审计
             </p>
           </div>
-          <button class="btn btn-ghost btn-xs shrink-0" @click="inspectEntry = null">
+          <button
+            class="btn btn-ghost btn-xs shrink-0"
+            :disabled="isInspectMutating"
+            @click="inspectEntry = null"
+          >
             <X class="h-4 w-4" />
           </button>
         </div>

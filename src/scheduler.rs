@@ -100,7 +100,7 @@ pub fn find_expired_restricted_accounts(
         .filter(|a| {
             a.status != "登录失效"
                 && a.status != "疑似冻结"
-                && a.restriction_status == "双向受限"
+                && crate::models::is_temporary_restricted_account_status(&a.restriction_status)
                 && parse_restriction_until(&a.restriction_until)
                     .map(|until| now_dt >= until)
                     .unwrap_or(false)
@@ -213,7 +213,33 @@ pub fn auto_delete_retry_backoff_secs(err_msg: &str, current_retries: u8) -> Opt
     Some(BACKOFFS[current_retries as usize])
 }
 
-/// 计算群发定时自毁重试等待秒数：若命中服务端 `FLOOD_WAIT` / `SLOWMODE_WAIT`，
+/// 从错误文案中兜底提取平台限流/慢速模式要求等待秒数（兼容中文「请 N 秒后再试」以及英文 `FLOOD_WAIT_N` / `SLOWMODE_WAIT_N`）。
+fn extract_wait_secs_from_err_text(err_msg: &str) -> Option<u64> {
+    if let Some(pos) = err_msg.find("请 ") {
+        let rest = err_msg[pos + "请 ".len()..].trim_start();
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(n) = digits.parse::<u64>() {
+            if n > 0 && rest[digits.len()..].trim_start().starts_with("秒后再试") {
+                return Some(n);
+            }
+        }
+    }
+    let upper = err_msg.to_ascii_uppercase();
+    for marker in ["FLOOD_PREMIUM_WAIT_", "FLOOD_WAIT_", "SLOWMODE_WAIT_"] {
+        if let Some(pos) = upper.find(marker) {
+            let rest = &upper[pos + marker.len()..];
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<u64>() {
+                if n > 0 {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 计算群发定时自毁重试等待秒数：若命中服务端 `FLOOD_WAIT` / `SLOWMODE_WAIT`（或错误文本中包含平台等待提示），
 /// 保证下次重试时间严格不早于平台要求秒数 + 5s 缓冲（上限 3600s），避免在冷却期内过早重试白白耗尽重试配额。
 pub(crate) fn compute_auto_delete_retry_secs(
     err_msg: &str,
@@ -221,7 +247,10 @@ pub(crate) fn compute_auto_delete_retry_secs(
     current_retries: u8,
 ) -> Option<u64> {
     let base = auto_delete_retry_backoff_secs(err_msg, current_retries)?;
-    match flood_wait_secs {
+    let effective_wait = flood_wait_secs
+        .filter(|&fw| fw > 0)
+        .or_else(|| extract_wait_secs_from_err_text(err_msg));
+    match effective_wait {
         Some(fw) if fw > 0 => Some(base.max(fw.saturating_add(5)).min(3600)),
         _ => Some(base),
     }
@@ -241,7 +270,11 @@ pub(crate) fn merge_pending_auto_deletes_list(
 ) -> (Vec<PendingAutoDelete>, usize) {
     let mut valid_count = 0usize;
     for item in incoming {
-        if item.account_id.trim().is_empty() || item.group_id == 0 || item.msg_id <= 0 {
+        if item.account_id.trim().is_empty()
+            || item.group_id == 0
+            || item.group_id == i64::MIN
+            || item.msg_id <= 0
+        {
             continue;
         }
         valid_count += 1;
@@ -312,7 +345,11 @@ pub(crate) fn requeue_auto_deletes_on_shutdown(
 
 /// 将一条群发定时自毁撤回记录原子写入持久化队列（按 `(account_id, group_id, msg_id)` 去重，上限 5000 条）。
 pub fn enqueue_pending_auto_delete(storage: &Storage, entry: PendingAutoDelete) {
-    if entry.account_id.trim().is_empty() || entry.group_id == 0 || entry.msg_id <= 0 {
+    if entry.account_id.trim().is_empty()
+        || entry.group_id == 0
+        || entry.group_id == i64::MIN
+        || entry.msg_id <= 0
+    {
         return;
     }
     let lock = PENDING_AUTO_DELETE_LOCK.get_or_init(|| Mutex::new(()));
@@ -498,14 +535,47 @@ pub(crate) fn pending_bot_auto_delete_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-/// 将一条 Bot 发送的待定时自毁消息原子持久化入队（按 `(bot_id, chat_target, message_id)` 去重，队列上限 2000 条）。
+/// 比较 Bot 待定时自毁队列中的 `chat_target` 是否匹配查询目标（兼容论坛话题后缀 `#thread_id` 与大小写 `@Channel`）：
+/// - 指定 `message_id`（单条去重/单条取消）时按基础会话标识比对（Telegram 同一超级群内所有话题共享全局递增 `message_id`），
+///   因此入队时带 `#42` 而取消/撤回时传裸 `-1001987654321`（或反之）均可精准命中；
+/// - 未指定 `message_id`（按会话批量取消）时：若查询不带 `#thread_id` 则匹配该群全部话题，若查询指定了 `#thread_id` 则仅匹配对应子话题。
+pub(crate) fn bot_auto_delete_chat_matches(
+    stored: &str,
+    query: &str,
+    has_message_id: bool,
+) -> bool {
+    let (s_base, s_tid) = crate::telegram::bot_ops::parse_bot_chat_target_and_thread(stored);
+    let (q_base, q_tid) = crate::telegram::bot_ops::parse_bot_chat_target_and_thread(query);
+    if s_base.trim().is_empty() || q_base.trim().is_empty() {
+        return false;
+    }
+    if !s_base.trim().eq_ignore_ascii_case(q_base.trim()) {
+        return false;
+    }
+    if has_message_id {
+        true
+    } else {
+        q_tid.is_none() || s_tid == q_tid
+    }
+}
+
+/// 将一条 Bot 发送的待定时自毁消息原子持久化入队（按 `(bot_id, canonical_chat, message_id)` 去重，队列上限 2000 条）。
 pub fn enqueue_pending_bot_auto_delete(storage: &Storage, entry: PendingBotAutoDelete) {
-    if entry.bot_id.trim().is_empty()
-        || entry.chat_target.trim().is_empty()
+    let bid = entry.bot_id.trim();
+    let ct = entry.chat_target.trim();
+    if bid.is_empty()
         || entry.message_id <= 0
+        || crate::telegram::bot_ops::resolve_bot_api_chat_target(ct).is_err()
     {
         return;
     }
+    let normalized = PendingBotAutoDelete {
+        bot_id: bid.to_string(),
+        chat_target: ct.to_string(),
+        message_id: entry.message_id,
+        delete_at_ts: entry.delete_at_ts,
+        retry_count: entry.retry_count.min(3),
+    };
     let _guard = pending_bot_auto_delete_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -514,25 +584,25 @@ pub fn enqueue_pending_bot_auto_delete(storage: &Storage, entry: PendingBotAutoD
         _ => Vec::new(),
     };
     if let Some(pos) = list.iter().position(|x| {
-        x.bot_id == entry.bot_id
-            && x.chat_target == entry.chat_target
-            && x.message_id == entry.message_id
+        x.bot_id == normalized.bot_id
+            && x.message_id == normalized.message_id
+            && bot_auto_delete_chat_matches(&x.chat_target, &normalized.chat_target, true)
     }) {
-        list[pos] = entry;
+        list[pos] = normalized;
     } else {
-        list.push(entry);
+        list.push(normalized);
     }
     list.sort_by_key(|x| x.delete_at_ts);
+    // 截断队尾最远期条目，优先保住即将到期或已逾期的 Bot 撤回项（与群发待自毁队列保持一致）
     if list.len() > 2000 {
-        let drop_n = list.len() - 2000;
-        list.drain(0..drop_n);
+        list.truncate(2000);
     }
     if let Ok(raw) = serde_json::to_string(&list) {
         let _ = storage.set_meta_value(PENDING_BOT_AUTO_DELETES_META_KEY, &raw);
     }
 }
 
-/// 原子弹出已到期的 Bot 待自毁消息（最多 `limit` 条）。
+/// 原子弹出已到期的 Bot 待自毁消息（最多 `limit` 条）；若回写剩余队列失败则 fail-closed 返回空列表，防止重复撤回。
 pub fn pop_due_bot_auto_deletes(
     storage: &Storage,
     now_ts: i64,
@@ -558,8 +628,14 @@ pub fn pop_due_bot_auto_deletes(
         }
     }
     if !due.is_empty() {
-        if let Ok(raw) = serde_json::to_string(&remain) {
-            let _ = storage.set_meta_value(PENDING_BOT_AUTO_DELETES_META_KEY, &raw);
+        let Ok(raw) = serde_json::to_string(&remain) else {
+            return Vec::new();
+        };
+        if storage
+            .set_meta_value(PENDING_BOT_AUTO_DELETES_META_KEY, &raw)
+            .is_err()
+        {
+            return Vec::new();
         }
     }
     due
@@ -636,9 +712,11 @@ pub fn cancel_pending_bot_auto_delete(
             return true;
         }
         match (target_trim, mid_filter) {
-            (Some(ct), Some(mid)) => !(x.chat_target == ct && x.message_id == mid),
+            (Some(ct), Some(mid)) => {
+                !(x.message_id == mid && bot_auto_delete_chat_matches(&x.chat_target, ct, true))
+            }
             (None, Some(mid)) => x.message_id != mid,
-            (Some(ct), None) => x.chat_target != ct,
+            (Some(ct), None) => !bot_auto_delete_chat_matches(&x.chat_target, ct, false),
             (None, None) => false,
         }
     });
@@ -660,7 +738,10 @@ pub fn merge_pending_bot_auto_deletes_list(
     for entry in incoming {
         let bid = entry.bot_id.trim();
         let ct = entry.chat_target.trim();
-        if bid.is_empty() || ct.is_empty() || entry.message_id <= 0 {
+        if bid.is_empty()
+            || entry.message_id <= 0
+            || crate::telegram::bot_ops::resolve_bot_api_chat_target(ct).is_err()
+        {
             continue;
         }
         valid_count += 1;
@@ -673,8 +754,8 @@ pub fn merge_pending_bot_auto_deletes_list(
         };
         if let Some(pos) = cur.iter().position(|x| {
             x.bot_id == normalized.bot_id
-                && x.chat_target == normalized.chat_target
                 && x.message_id == normalized.message_id
+                && bot_auto_delete_chat_matches(&x.chat_target, &normalized.chat_target, true)
         }) {
             if normalized.delete_at_ts < cur[pos].delete_at_ts {
                 cur[pos] = normalized;
@@ -684,11 +765,97 @@ pub fn merge_pending_bot_auto_deletes_list(
         }
     }
     cur.sort_by_key(|x| x.delete_at_ts);
+    // 截断队尾最远期条目，优先保住最紧迫到期的撤回项
     if cur.len() > 2000 {
-        let drop_n = cur.len() - 2000;
-        cur.drain(0..drop_n);
+        cur.truncate(2000);
     }
     (cur, valid_count)
+}
+
+/// 从 Bot API 错误文本中提取 429 频率限制要求等待秒数（兼容英文 `retry after N` / `retry_after` 与友好中文提示「请在 N 秒后重试」）。
+pub(crate) fn extract_bot_retry_after_secs(err_msg: &str) -> Option<u64> {
+    let lower = err_msg.to_ascii_lowercase();
+    for marker in ["retry after ", "retry_after\":", "retry_after=", "retry_after "] {
+        if let Some(pos) = lower.find(marker) {
+            let rest = lower[pos + marker.len()..].trim_start();
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<u64>() {
+                if n > 0 {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    if let Some(pos) = err_msg.find("请在 ") {
+        let rest = err_msg[pos + "请在 ".len()..].trim_start();
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(n) = digits.parse::<u64>() {
+            if n > 0 && rest[digits.len()..].trim_start().starts_with("秒后重试") {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+/// 计算 Bot 定时自毁撤回失败后的指数退避重试秒数（60s → 180s → 300s，最多 3 次）：
+/// - 对永久性错误（消息已不存在/超时不可删/Bot 被踢/401/403）返回 `None` 直接终止；
+/// - 若命中 Bot API 429 `retry_after` 限流提示，保证退避不早于 `retry_after + 5s`（上限 3600s）。
+pub(crate) fn compute_bot_auto_delete_retry_secs(
+    err_msg: &str,
+    current_retries: u8,
+) -> Option<u64> {
+    const BACKOFFS: [u64; 3] = [60, 180, 300];
+    if (current_retries as usize) >= BACKOFFS.len() {
+        return None;
+    }
+    let lower = err_msg.to_ascii_lowercase();
+    let is_perm = lower.contains("message to delete not found")
+        || lower.contains("message can't be deleted")
+        || lower.contains("message cannot be deleted")
+        || lower.contains("message_id_invalid")
+        || lower.contains("chat not found")
+        || lower.contains("bot was blocked")
+        || lower.contains("bot was kicked")
+        || lower.contains("user is deactivated")
+        || lower.contains("not enough rights")
+        || lower.contains("have no rights")
+        || lower.contains("group chat was upgraded")
+        || lower.contains("unauthorized")
+        || lower.contains("403")
+        || lower.contains("401")
+        || err_msg.contains("Token 无效")
+        || err_msg.contains("已被吊销")
+        || err_msg.contains("无权限或已被对方拉黑");
+    if is_perm {
+        return None;
+    }
+    let base = BACKOFFS[current_retries as usize];
+    match extract_bot_retry_after_secs(err_msg) {
+        Some(ra) => Some(base.max(ra.saturating_add(5)).min(3600)),
+        None => Some(base),
+    }
+}
+
+/// 在阻塞线程池中异步回队单条 Bot 定时自毁重试项，避免在 Tokio 异步工作线程中直接阻塞数据库锁。
+async fn enqueue_bot_auto_delete_async(storage: &Arc<Storage>, entry: PendingBotAutoDelete) {
+    let st = Arc::clone(storage);
+    let _ = tokio::task::spawn_blocking(move || enqueue_pending_bot_auto_delete(&st, entry)).await;
+}
+
+/// 优雅停机时在阻塞线程池中将尚未撤回的 Bot 自毁批次原子回队，避免容器重启丢失撤回任务。
+async fn requeue_bot_auto_deletes_async(
+    storage: &Arc<Storage>,
+    current: PendingBotAutoDelete,
+    remaining: Vec<PendingBotAutoDelete>,
+) {
+    let st = Arc::clone(storage);
+    let _ = tokio::task::spawn_blocking(move || {
+        let mut batch = vec![current];
+        batch.extend(remaining);
+        merge_pending_bot_auto_deletes(&st, &batch);
+    })
+    .await;
 }
 
 /// 将导入的 Bot 待定时自毁队列原子合并进持久化存储。
@@ -767,6 +934,8 @@ pub fn spawn_scheduler(
         let cache_clean_running = Arc::new(AtomicBool::new(false));
         let auto_delete_running = Arc::new(AtomicBool::new(false));
         let mut auto_delete_handle: Option<tokio::task::JoinHandle<()>> = None;
+        let bot_auto_delete_running = Arc::new(AtomicBool::new(false));
+        let mut bot_auto_delete_handle: Option<tokio::task::JoinHandle<()>> = None;
         // 避免到期复检若因网络抖动或 @SpamBot 延迟释放而反复刷屏：每个账号 2 小时内仅自动复检一次
         let mut expiry_recheck_cooldown: HashMap<String, Instant> = HashMap::new();
         loop {
@@ -974,6 +1143,11 @@ pub fn spawn_scheduler(
                                         let err_s = crate::error::safe_invocation_error(&e);
                                         if crate::error::is_auth_invalid_error(&e)
                                             || crate::error::is_account_frozen_error(&e)
+                                            || matches!(
+                                                e,
+                                                grammers_client::InvocationError::Dropped(_)
+                                                    | grammers_client::InvocationError::Transport(_)
+                                            )
                                         {
                                             lease.invalidate().await;
                                         }
@@ -1062,7 +1236,7 @@ pub fn spawn_scheduler(
                                 let err_s = e.to_string();
                                 tasks_del.record_account_runtime_issue_from_note(&acc.id, &err_s);
                                 if let Some(backoff) =
-                                    auto_delete_retry_backoff_secs(&err_s, item.retries)
+                                    compute_auto_delete_retry_secs(&err_s, None, item.retries)
                                 {
                                     let mut retry_item = item.clone();
                                     retry_item.retries = retry_item.retries.saturating_add(1);
@@ -1098,7 +1272,10 @@ pub fn spawn_scheduler(
                 break;
             }
 
-            // 1.6 消费持久化队列中已到期的 Bot 定时自毁撤回（跨容器重启零丢失）
+            // 1.6 消费持久化队列中已到期的 Bot 定时自毁撤回（跨容器重启零丢失；单批次串行防重叠 + 阻塞 I/O 下沉线程池 + 停机无损回队）
+            if bot_auto_delete_running
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
             {
                 let st_bpop = Arc::clone(&storage);
                 let now_ts = chrono::Utc::now().timestamp();
@@ -1107,46 +1284,132 @@ pub fn spawn_scheduler(
                 })
                 .await
                 .unwrap_or_default();
-                if !due_bot_dels.is_empty() {
+                if due_bot_dels.is_empty() {
+                    bot_auto_delete_running.store(false, Ordering::Release);
+                } else {
                     let st_bdel = Arc::clone(&storage);
                     let tasks_bdel = Arc::clone(&tasks);
                     let cancel_bdel = cancel.clone();
-                    tokio::spawn(async move {
+                    let bdel_flag = Arc::clone(&bot_auto_delete_running);
+                    bot_auto_delete_handle = Some(tokio::spawn(async move {
+                        let _flag_guard = AtomicFlagGuard(bdel_flag);
                         let st_sets = Arc::clone(&st_bdel);
                         let settings = tokio::task::spawn_blocking(move || {
                             st_sets.get_settings().unwrap_or_default()
                         })
                         .await
                         .unwrap_or_default();
-                        for item in due_bot_dels {
+                        let mut dead_bot_ids: HashSet<String> = HashSet::new();
+                        let mut bot_deferred_until: HashMap<String, i64> = HashMap::new();
+                        let mut iter = due_bot_dels.into_iter();
+                        while let Some(item) = iter.next() {
                             if cancel_bdel.is_cancelled() {
-                                enqueue_pending_bot_auto_delete(&st_bdel, item);
+                                requeue_bot_auto_deletes_async(&st_bdel, item, iter.collect()).await;
+                                break;
+                            }
+                            if dead_bot_ids.contains(&item.bot_id) {
                                 continue;
+                            }
+                            if let Some(&defer_ts) = bot_deferred_until.get(&item.bot_id) {
+                                if defer_ts > chrono::Utc::now().timestamp() {
+                                    // 本批次内同 Bot 刚触发 429 频控：无损顺延至冷却后执行，不消耗 retry_count
+                                    let mut deferred = item.clone();
+                                    deferred.delete_at_ts = defer_ts;
+                                    enqueue_bot_auto_delete_async(&st_bdel, deferred).await;
+                                    continue;
+                                }
                             }
                             let st_lookup = Arc::clone(&st_bdel);
                             let bid = item.bot_id.clone();
-                            let bot_opt = tokio::task::spawn_blocking(move || {
-                                st_lookup.get_managed_bot(&bid).ok().flatten()
+                            let bot_fetch = tokio::task::spawn_blocking(move || {
+                                st_lookup.get_managed_bot(&bid)
                             })
-                            .await
-                            .ok()
-                            .flatten();
-                            let Some(bot) = bot_opt else {
-                                continue;
+                            .await;
+                            let bot_res = match bot_fetch {
+                                Ok(r) => r,
+                                Err(e) => Err(crate::error::AppError::internal(format!(
+                                    "读取托管 Bot 线程异常: {e}"
+                                ))),
                             };
-                            match crate::telegram::bot_ops::perform_bot_message_action(
-                                &settings,
-                                &bot.token,
-                                &item.chat_target,
-                                item.message_id,
-                                "delete",
-                                None,
-                                "plain",
-                                None,
-                                false,
-                            )
-                            .await
-                            {
+                            if cancel_bdel.is_cancelled() {
+                                requeue_bot_auto_deletes_async(&st_bdel, item, iter.collect()).await;
+                                break;
+                            }
+                            let bot = match bot_res {
+                                Ok(Some(b)) => b,
+                                Ok(None) => continue,
+                                Err(e) => {
+                                    let err_s = e.to_string();
+                                    if let Some(backoff) =
+                                        compute_bot_auto_delete_retry_secs(&err_s, item.retry_count)
+                                    {
+                                        let mut retry = item.clone();
+                                        retry.retry_count = retry.retry_count.saturating_add(1);
+                                        retry.delete_at_ts = chrono::Utc::now()
+                                            .timestamp()
+                                            .saturating_add(backoff as i64);
+                                        enqueue_bot_auto_delete_async(&st_bdel, retry).await;
+                                        tasks_bdel.append_log(
+                                            "-",
+                                            "Bot 定时自毁撤回",
+                                            "失败",
+                                            &format!(
+                                                "读取托管 Bot 临时失败，将于 {} 秒后第 {}/3 次重试撤回 {} 消息 #{}：{err_s}",
+                                                backoff,
+                                                item.retry_count + 1,
+                                                item.chat_target,
+                                                item.message_id
+                                            ),
+                                        );
+                                    } else {
+                                        tasks_bdel.append_log(
+                                            "-",
+                                            "Bot 定时自毁撤回",
+                                            "失败",
+                                            &format!(
+                                                "读取托管 Bot 失败，已放弃自动撤回 {} 消息 #{}：{err_s}",
+                                                item.chat_target, item.message_id
+                                            ),
+                                        );
+                                    }
+                                    continue;
+                                }
+                            };
+                            if bot.token.trim().is_empty() || bot.status == "Token异常" {
+                                dead_bot_ids.insert(bot.id.clone());
+                                tasks_bdel.append_log(
+                                    "-",
+                                    "Bot 定时自毁撤回",
+                                    "跳过",
+                                    &format!(
+                                        "{} 当前状态为「{}」，已熔断跳过自动撤回 {} 消息 #{}",
+                                        bot.display_label(),
+                                        if bot.status.is_empty() { "Token缺失" } else { bot.status.as_str() },
+                                        item.chat_target,
+                                        item.message_id
+                                    ),
+                                );
+                                continue;
+                            }
+                            let action_res = tokio::select! {
+                                biased;
+                                _ = cancel_bdel.cancelled() => {
+                                    requeue_bot_auto_deletes_async(&st_bdel, item, iter.collect()).await;
+                                    break;
+                                }
+                                r = crate::telegram::bot_ops::perform_bot_message_action(
+                                    &settings,
+                                    &bot.token,
+                                    &item.chat_target,
+                                    item.message_id,
+                                    "delete",
+                                    None,
+                                    "plain",
+                                    None,
+                                    false,
+                                ) => r,
+                            };
+                            match action_res {
                                 Ok(_) => {
                                     crate::telegram::bot_ops::BotRunnerManager::global()
                                         .patch_event_by_message_id(
@@ -1168,21 +1431,78 @@ pub fn spawn_scheduler(
                                     );
                                 }
                                 Err(err) => {
+                                    if cancel_bdel.is_cancelled() {
+                                        requeue_bot_auto_deletes_async(
+                                            &st_bdel,
+                                            item,
+                                            iter.collect(),
+                                        )
+                                        .await;
+                                        break;
+                                    }
                                     let msg = err.to_string();
-                                    let is_perm = msg.contains("message to delete not found")
-                                        || msg.contains("message can't be deleted")
-                                        || msg.contains("403")
-                                        || msg.contains("401");
-                                    if !is_perm && item.retry_count < 3 {
+                                    if crate::telegram::bot_ops::classify_bot_sync_error_status(
+                                        &msg,
+                                    ) == "Token异常"
+                                    {
+                                        dead_bot_ids.insert(bot.id.clone());
+                                        let st_401 = Arc::clone(&st_bdel);
+                                        let bid_401 = bot.id.clone();
+                                        let msg_401 = msg.clone();
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            crate::api::bots::mark_bot_token_unauthorized(
+                                                &st_401,
+                                                &bid_401,
+                                                &msg_401,
+                                            );
+                                        })
+                                        .await;
+                                    }
+                                    if let Some(ra) = extract_bot_retry_after_secs(&msg) {
+                                        let defer_ts = chrono::Utc::now()
+                                            .timestamp()
+                                            .saturating_add(ra.saturating_add(5).min(3600) as i64);
+                                        bot_deferred_until.insert(bot.id.clone(), defer_ts);
+                                    }
+                                    if let Some(backoff) =
+                                        compute_bot_auto_delete_retry_secs(&msg, item.retry_count)
+                                    {
                                         let mut retry = item.clone();
                                         retry.retry_count = retry.retry_count.saturating_add(1);
-                                        retry.delete_at_ts = chrono::Utc::now().timestamp() + 60;
-                                        enqueue_pending_bot_auto_delete(&st_bdel, retry);
+                                        retry.delete_at_ts = chrono::Utc::now()
+                                            .timestamp()
+                                            .saturating_add(backoff as i64);
+                                        enqueue_bot_auto_delete_async(&st_bdel, retry).await;
+                                        tasks_bdel.append_log(
+                                            "-",
+                                            "Bot 定时自毁撤回",
+                                            "失败",
+                                            &format!(
+                                                "{} -> {} 撤回消息 #{} 临时失败，将于 {} 秒后第 {}/3 次重试：{msg}",
+                                                bot.display_label(),
+                                                item.chat_target,
+                                                item.message_id,
+                                                backoff,
+                                                item.retry_count + 1
+                                            ),
+                                        );
+                                    } else {
+                                        tasks_bdel.append_log(
+                                            "-",
+                                            "Bot 定时自毁撤回",
+                                            "失败",
+                                            &format!(
+                                                "{} -> {} 无法自动撤回消息 #{}（已终止重试）：{msg}",
+                                                bot.display_label(),
+                                                item.chat_target,
+                                                item.message_id
+                                            ),
+                                        );
                                     }
                                 }
                             }
                         }
-                    });
+                    }));
                 }
             }
 
@@ -1683,6 +2003,9 @@ pub fn spawn_scheduler(
         if let Some(h) = auto_delete_handle.take() {
             let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
         }
+        if let Some(h) = bot_auto_delete_handle.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        }
     })
 }
 
@@ -1764,12 +2087,16 @@ pub(crate) fn resolve_scheduled_account_ids(
         .filter(|t| !t.is_empty())
         .collect();
 
-    if clean_explicit.is_empty() && wanted_tags.is_empty() {
+    let raw_filtered = !explicit_ids.is_empty() || !account_tags.is_empty();
+    if !raw_filtered {
         return all_accounts
             .iter()
             .filter(|a| is_eligible(a))
             .map(|a| a.id.clone())
             .collect();
+    }
+    if clean_explicit.is_empty() && wanted_tags.is_empty() {
+        return Vec::new();
     }
 
     let eligible_ids: HashSet<&str> = all_accounts
@@ -1848,8 +2175,10 @@ pub fn is_job_due(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0)
                 .min(180) as u32;
-            let eff_hm = effective_daily_trigger_hm(&job.id, target_hm, today_str, jitter)
-                .unwrap_or_else(|| target_hm.to_string());
+            let Some(eff_hm) = effective_daily_trigger_hm(&job.id, target_hm, today_str, jitter)
+            else {
+                return false;
+            };
             now_hm >= eff_hm.as_str()
         }
         _ => false,
@@ -1931,12 +2260,55 @@ fn tag_scheduled_payload(mut val: serde_json::Value, job_id: &str) -> serde_json
     val
 }
 
-/// 检查指定计划任务是否已有正在运行中的实例，防止手动连点或长耗时任务跨周期重叠撞号。
+static ACTIVE_BOT_SCHEDULE_JOBS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+/// RAII 并发重入守卫：保证同一 `bot_broadcast` / `bot_sync` 定时计划在异步执行期间绝不被手动连点或下轮巡检重叠触发。
+pub(crate) struct BotScheduleRunGuard {
+    job_id: String,
+}
+
+impl Drop for BotScheduleRunGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = ACTIVE_BOT_SCHEDULE_JOBS
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+        {
+            set.remove(&self.job_id);
+        }
+    }
+}
+
+pub(crate) fn try_acquire_bot_schedule_run(job_id: &str) -> Option<BotScheduleRunGuard> {
+    let mut set = ACTIVE_BOT_SCHEDULE_JOBS
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if set.insert(job_id.to_string()) {
+        Some(BotScheduleRunGuard {
+            job_id: job_id.to_string(),
+        })
+    } else {
+        None
+    }
+}
+
+pub(crate) fn is_bot_schedule_job_running(job_id: &str) -> bool {
+    ACTIVE_BOT_SCHEDULE_JOBS
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(job_id)
+}
+
+/// 检查指定计划任务是否已有正在运行中的实例，防止手动连点或长耗时任务跨周期重叠撞号（覆盖 TaskManager 与异步 Bot 计划）。
 pub(crate) fn is_scheduled_job_running(
     job_id: &str,
     storage: &Arc<Storage>,
     tasks: &Arc<TaskManager>,
 ) -> bool {
+    if is_bot_schedule_job_running(job_id) {
+        return true;
+    }
     for rid in tasks.running_ids() {
         if let Ok(Some(t)) = storage.get_task(&rid) {
             if t.config
@@ -1984,7 +2356,7 @@ impl Default for BotSyncSchedulePayload {
     }
 }
 
-/// 根据 `BotSyncSchedulePayload` 的 `bot_ids` 与 `bot_tags` 筛选待巡检的托管 Bot 列表。
+/// 根据 `BotSyncSchedulePayload` 的 `bot_ids` 与 `bot_tags` 筛选待巡检的托管 Bot 列表（兼容 `#` 标签前缀，单次巡检上限 50 个）。
 pub(crate) fn select_bots_for_sync_schedule(
     all_bots: Vec<crate::models::ManagedBotRecord>,
     pl: &BotSyncSchedulePayload,
@@ -2001,17 +2373,24 @@ pub(crate) fn select_bots_for_sync_schedule(
         .map(|t| t.trim().trim_start_matches('#').trim().to_ascii_lowercase())
         .filter(|t| !t.is_empty())
         .collect();
+    let raw_filtered = !pl.bot_ids.is_empty() || !pl.bot_tags.is_empty();
+    if !raw_filtered {
+        return all_bots.into_iter().take(50).collect();
+    }
     if want_ids.is_empty() && want_tags.is_empty() {
-        return all_bots;
+        return Vec::new();
     }
     all_bots
         .into_iter()
         .filter(|b| {
             want_ids.contains(&b.id)
-                || b.tags
-                    .iter()
-                    .any(|t| want_tags.contains(&t.trim().to_ascii_lowercase()))
+                || b.tags.iter().any(|t| {
+                    want_tags.contains(
+                        &t.trim().trim_start_matches('#').trim().to_ascii_lowercase(),
+                    )
+                })
         })
+        .take(50)
         .collect()
 }
 
@@ -2051,6 +2430,11 @@ pub struct BotBroadcastSchedulePayload {
     #[serde(default)]
     pub protect_content: bool,
     #[serde(default)]
+    pub has_spoiler: bool,
+    /// 可选：Telegram Bot API 7.4+ 私聊全屏动效 ID（群组/频道目标自动忽略）
+    #[serde(default)]
+    pub message_effect_id: Option<String>,
+    #[serde(default)]
     pub pin_after_send: bool,
     /// 可选：发后持久化定时自动撤回（分钟，1–1440）
     #[serde(default)]
@@ -2064,7 +2448,7 @@ pub struct BotBroadcastSchedulePayload {
     pub dedup_across_bots: bool,
 }
 
-/// 按显式 `bot_ids` 与动态 `bot_tags` 解析本次定时 Bot 广播的目标 Bot 列表（两者均空时返回全部有 Token 的托管 Bot）。
+/// 按显式 `bot_ids` 与动态 `bot_tags` 解析本次定时 Bot 广播的目标 Bot 列表（两者均空时返回全部有有效 Token 的托管 Bot，自动跳过已标记「Token异常」的失效 Bot）。
 pub fn resolve_scheduled_bots(
     all_bots: &[crate::models::ManagedBotRecord],
     bot_ids: &[String],
@@ -2081,18 +2465,23 @@ pub fn resolve_scheduled_bots(
         .map(|t| t.trim().trim_start_matches('#').trim().to_ascii_lowercase())
         .filter(|t| !t.is_empty())
         .collect();
-    if clean_ids.is_empty() && wanted_tags.is_empty() {
+    let raw_filtered = !bot_ids.is_empty() || !bot_tags.is_empty();
+    if !raw_filtered {
         return all_bots
             .iter()
-            .filter(|b| !b.token.trim().is_empty())
+            .filter(|b| !b.token.trim().is_empty() && b.status != "Token异常")
+            .take(50)
             .cloned()
             .collect();
+    }
+    if clean_ids.is_empty() && wanted_tags.is_empty() {
+        return Vec::new();
     }
     let id_set: HashSet<&str> = clean_ids.into_iter().collect();
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for b in all_bots {
-        if b.token.trim().is_empty() {
+        if b.token.trim().is_empty() || b.status == "Token异常" {
             continue;
         }
         let id_match = id_set.contains(b.id.as_str());
@@ -2181,11 +2570,23 @@ pub fn select_due_silent_lead_targets(
     max_leads: usize,
     now_dt: NaiveDateTime,
 ) -> Vec<String> {
-    let clean_tag = tag_filter.trim().trim_start_matches('#').trim();
+    let raw_trimmed = tag_filter.trim();
+    let clean_tag: String = raw_trimmed
+        .trim_start_matches('#')
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string();
+    // 若显式传入非空标签但剥离 `#`/控制字符后为空（如 "###"），严格 fail-closed 返回空列表，绝不静默扩大到全库所有已触达线索
+    if !raw_trimmed.is_empty() && clean_tag.is_empty() {
+        return Vec::new();
+    }
     let tag_opt = if clean_tag.is_empty() {
         None
     } else {
-        Some(clean_tag)
+        Some(clean_tag.as_str())
     };
     let entries = storage
         .list_leads(tag_opt, Some("contacted"), None, 50_000)
@@ -2300,8 +2701,9 @@ pub(crate) fn prebind_scheduled_broadcast_standby(
         }
     }
 
-    cfg.targets
-        .retain(|t| t.group_id != 0 && healthy_ids.contains(&t.account_id));
+    cfg.targets.retain(|t| {
+        t.group_id != 0 && t.group_id != i64::MIN && healthy_ids.contains(&t.account_id)
+    });
     swapped
 }
 
@@ -2358,6 +2760,8 @@ pub(crate) fn execute_scheduled_job(
     }
     let now = now_str();
     let disable_after = !manual && job.schedule_kind == "once";
+    // 对异步后台执行的 Bot 计划（bot_broadcast / bot_sync）同步初始落盘时序，防止快速完成时后台终态被外层「已启动…」回写覆盖
+    let mut initial_persist_tx: Option<tokio::sync::oneshot::Sender<()>> = None;
     let res = match job.job_type.as_str() {
         "broadcast" => {
             match serde_json::from_value::<BroadcastTaskConfig>(job.payload.clone()) {
@@ -2502,38 +2906,47 @@ pub(crate) fn execute_scheduled_job(
         }
         "warmup" => match serde_json::from_value::<WarmupTaskConfig>(job.payload.clone()) {
             Ok(mut cfg) => {
-                // 清洗空白或纯 `#` 标签，避免脏配置导致误判非空标签池并筛出 0 个账号
+                // 先记录原始配置是否显式指定了筛选条件：若显式传入非空但全为空白/`#` 的标签或账号 ID，
+                // 严禁静默退化扩大为全库账号（与 resolve_scheduled_account_ids 严格对齐）
+                let raw_filtered = !cfg.account_tags.is_empty() || !cfg.account_ids.is_empty();
                 cfg.account_tags = cfg
                     .account_tags
                     .into_iter()
-                    .map(|t| t.trim().trim_start_matches('#').trim().to_string())
+                    .map(|t| {
+                        t.trim()
+                            .trim_start_matches('#')
+                            .trim()
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .collect::<String>()
+                            .trim()
+                            .to_string()
+                    })
                     .filter(|t| !t.is_empty())
                     .collect();
                 let all_accounts = storage.list_accounts().unwrap_or_default();
                 if !cfg.account_tags.is_empty() {
                     cfg.account_ids =
                         crate::tasks::workers::resolve_warmup_account_ids(&cfg, &all_accounts);
+                } else if !raw_filtered {
+                    cfg.account_ids = all_accounts
+                        .into_iter()
+                        .filter(|a| a.status != "登录失效" && a.status != "疑似冻结")
+                        .map(|a| a.id)
+                        .collect();
                 } else {
                     let healthy_ids: HashSet<String> = all_accounts
                         .iter()
                         .filter(|a| a.status != "登录失效" && a.status != "疑似冻结")
                         .map(|a| a.id.clone())
                         .collect();
-                    if cfg.account_ids.is_empty() {
-                        cfg.account_ids = all_accounts
-                            .into_iter()
-                            .filter(|a| a.status != "登录失效" && a.status != "疑似冻结")
-                            .map(|a| a.id)
-                            .collect();
-                    } else {
-                        let mut seen = HashSet::new();
-                        cfg.account_ids = cfg
-                            .account_ids
-                            .into_iter()
-                            .map(|id| id.trim().to_string())
-                            .filter(|id| healthy_ids.contains(id) && seen.insert(id.clone()))
-                            .collect();
-                    }
+                    let mut seen = HashSet::new();
+                    cfg.account_ids = cfg
+                        .account_ids
+                        .into_iter()
+                        .map(|id| id.trim().to_string())
+                        .filter(|id| healthy_ids.contains(id) && seen.insert(id.clone()))
+                        .collect();
                 }
                 if cfg.account_ids.is_empty() {
                     Err(crate::error::AppError::bad_request("当前无可养号的健康账号（已自动跳过登录失效与疑似冻结账号）"))
@@ -2546,6 +2959,28 @@ pub(crate) fn execute_scheduled_job(
                     cfg.account_interval = cfg.account_interval.min(86_400);
                     cfg.reaction_probability = cfg.reaction_probability.min(100);
                     cfg.graduate_after_runs = cfg.graduate_after_runs.min(365);
+                    cfg.graduate_remove_tag = cfg
+                        .graduate_remove_tag
+                        .trim()
+                        .trim_start_matches('#')
+                        .trim()
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(24)
+                        .collect::<String>()
+                        .trim()
+                        .to_string();
+                    cfg.graduate_add_tag = cfg
+                        .graduate_add_tag
+                        .trim()
+                        .trim_start_matches('#')
+                        .trim()
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(24)
+                        .collect::<String>()
+                        .trim()
+                        .to_string();
                     let total = cfg.account_ids.len();
                     let name = format!("[定时] {}", job.name);
                     serde_json::to_value(cfg)
@@ -2650,82 +3085,101 @@ pub(crate) fn execute_scheduled_job(
                         Err(crate::error::AppError::bad_request(
                             "定时追单无可用健康发送账号",
                         ))
+                    } else if pl.content.kind == "poll" {
+                        Err(crate::error::AppError::bad_request(
+                            "定时沉默追单不支持原生投票，请修改为文字/配图/附件/转发模式",
+                        ))
+                    } else if let Err(e) =
+                        crate::telegram::parser::validate_broadcast_content(&pl.content, true)
+                    {
+                        Err(e)
                     } else {
-                        let clean_tag_filter: String = pl
-                            .tag_filter
-                            .trim()
+                        let raw_tag_trim = pl.tag_filter.trim();
+                        let clean_tag_filter: String = raw_tag_trim
                             .trim_start_matches('#')
                             .trim()
                             .chars()
+                            .filter(|c| !c.is_control())
                             .take(40)
-                            .collect();
-                        let targets = select_due_silent_lead_targets(
-                            storage,
-                            pl.silent_hours.clamp(1, 24 * 365 * 10),
-                            pl.max_followups.min(100),
-                            &clean_tag_filter,
-                            pl.max_leads_per_run,
-                            Local::now().naive_local(),
-                        );
-                        if targets.is_empty() {
-                            Ok("本轮暂无满足沉默条件的待追单线索，已跳过".to_string())
+                            .collect::<String>()
+                            .trim()
+                            .to_string();
+                        if !raw_tag_trim.is_empty() && clean_tag_filter.is_empty() {
+                            Err(crate::error::AppError::bad_request(
+                                "定时沉默追单线索标签筛选无效（不能仅包含 # 或控制字符）",
+                            ))
                         } else {
-                            let total = targets.len();
-                            let primary_sender = sender_ids[0].clone();
-                            let clamped_interval = pl.interval.clamp(1, 3600);
-                            let dcfg = DirectTaskConfig {
-                                reader_account_id: primary_sender.clone(),
-                                sender_account_id: primary_sender,
-                                sender_account_ids: sender_ids,
-                                daily_limit_per_account: pl.daily_limit_per_account.min(100_000),
-                                group_id: 0,
-                                group_title: format!("定时沉默追单 ({total}人)"),
-                                extra_groups: Vec::new(),
-                                custom_targets: targets,
-                                content: pl.content,
-                                interval: clamped_interval,
-                                interval_max: pl
-                                    .interval_max
-                                    .filter(|&m| m > 0)
-                                    .map(|m| m.clamp(clamped_interval, 3600)),
-                                watch_options: None,
-                                use_dedup_ledger: true,
-                                active_start: pl.active_start,
-                                active_end: pl.active_end,
-                                alt_texts: pl.alt_texts,
-                                save_to_lead_pool: true,
-                                lead_tag: clean_tag_filter,
-                                capture_only: false,
-                                simulate_typing: pl.simulate_typing,
-                                followup_mode: true,
-                                followup_step_texts: pl
-                                    .followup_step_texts
-                                    .into_iter()
-                                    .take(10)
-                                    .map(|s| s.trim().to_string())
-                                    .collect(),
-                                standby_tag: pl
-                                    .standby_tag
-                                    .trim()
-                                    .trim_start_matches('#')
-                                    .trim()
-                                    .chars()
-                                    .take(40)
-                                    .collect(),
-                            };
-                            let name = format!("[定时追单] {} ({total}人)", job.name);
-                            serde_json::to_value(dcfg)
-                                .map_err(|e| {
-                                    crate::error::AppError::internal(format!(
-                                        "序列化定时追单配置失败: {e}"
-                                    ))
-                                })
-                                .and_then(|val| {
-                                    let tagged = tag_scheduled_payload(val, &job.id);
-                                    tasks
-                                        .start_task(name, TaskKind::DirectList, tagged, total)
-                                        .map(|t| format!("已启动沉默追单 {total} 人 ({})", short_task_id(&t.id)))
-                                })
+                            let targets = select_due_silent_lead_targets(
+                                storage,
+                                pl.silent_hours.clamp(1, 24 * 365 * 10),
+                                pl.max_followups.min(100),
+                                &clean_tag_filter,
+                                pl.max_leads_per_run,
+                                Local::now().naive_local(),
+                            );
+                            if targets.is_empty() {
+                                Ok("本轮暂无满足沉默条件的待追单线索，已跳过".to_string())
+                            } else {
+                                let total = targets.len();
+                                let primary_sender = sender_ids[0].clone();
+                                let clamped_interval = pl.interval.clamp(1, 3600);
+                                let dcfg = DirectTaskConfig {
+                                    reader_account_id: primary_sender.clone(),
+                                    sender_account_id: primary_sender,
+                                    sender_account_ids: sender_ids,
+                                    daily_limit_per_account: pl.daily_limit_per_account.min(100_000),
+                                    group_id: 0,
+                                    group_title: format!("定时沉默追单 ({total}人)"),
+                                    extra_groups: Vec::new(),
+                                    custom_targets: targets,
+                                    content: pl.content,
+                                    interval: clamped_interval,
+                                    interval_max: pl
+                                        .interval_max
+                                        .filter(|&m| m > 0)
+                                        .map(|m| m.clamp(clamped_interval, 3600)),
+                                    watch_options: None,
+                                    use_dedup_ledger: true,
+                                    active_start: pl.active_start,
+                                    active_end: pl.active_end,
+                                    alt_texts: pl.alt_texts.into_iter().take(50).collect(),
+                                    save_to_lead_pool: true,
+                                    lead_tag: clean_tag_filter,
+                                    capture_only: false,
+                                    simulate_typing: pl.simulate_typing,
+                                    followup_mode: true,
+                                    followup_step_texts: pl
+                                        .followup_step_texts
+                                        .into_iter()
+                                        .take(10)
+                                        .map(|s| s.trim().to_string())
+                                        .collect(),
+                                    standby_tag: pl
+                                        .standby_tag
+                                        .trim()
+                                        .trim_start_matches('#')
+                                        .trim()
+                                        .chars()
+                                        .filter(|c| !c.is_control())
+                                        .take(40)
+                                        .collect::<String>()
+                                        .trim()
+                                        .to_string(),
+                                };
+                                let name = format!("[定时追单] {} ({total}人)", job.name);
+                                serde_json::to_value(dcfg)
+                                    .map_err(|e| {
+                                        crate::error::AppError::internal(format!(
+                                            "序列化定时追单配置失败: {e}"
+                                        ))
+                                    })
+                                    .and_then(|val| {
+                                        let tagged = tag_scheduled_payload(val, &job.id);
+                                        tasks
+                                            .start_task(name, TaskKind::DirectList, tagged, total)
+                                            .map(|t| format!("已启动沉默追单 {total} 人 ({})", short_task_id(&t.id)))
+                                    })
+                            }
                         }
                     }
                 }
@@ -2744,28 +3198,67 @@ pub(crate) fn execute_scheduled_job(
                             "定时 Bot 广播未匹配到任何可用的托管 Bot",
                         ))
                     } else {
-                        let clean_buttons = crate::telegram::bot_ops::validate_inline_buttons(
-                            &pl.inline_buttons,
+                        let clean_buttons = crate::api::bots::validate_bot_broadcast_filters(
+                            &pl.scope,
+                            pl.tag_filter.as_deref(),
                         )
-                        .and_then(|btns| {
+                        .and_then(|(norm_scope, norm_tag)| {
+                            let pm = pl.parse_mode.trim().to_ascii_lowercase();
+                            if !pm.is_empty() && !matches!(pm.as_str(), "plain" | "markdown" | "html") {
+                                return Err(crate::error::AppError::bad_request(
+                                    "定时 Bot 广播富文本解析模式无效（仅支持 plain / markdown / html）",
+                                ));
+                            }
+                            if let Some(ref eid) = pl.message_effect_id {
+                                let raw = eid.trim();
+                                if !raw.is_empty()
+                                    && crate::telegram::bot_ops::normalize_bot_message_effect_id(raw)
+                                        .is_empty()
+                                {
+                                    return Err(crate::error::AppError::bad_request(
+                                        "定时 Bot 广播私聊动效 ID 无效",
+                                    ));
+                                }
+                            }
+                            crate::telegram::bot_ops::validate_bot_text_and_photo_url(
+                                &pl.text,
+                                pl.photo_url.as_deref(),
+                                "定时 Bot 广播消息内容或图片 URL 不能同时为空",
+                            )?;
+                            let btns = crate::telegram::bot_ops::validate_inline_buttons(
+                                &pl.inline_buttons,
+                            )?;
                             let kb_mode =
                                 crate::telegram::bot_ops::validate_bot_keyboard_mode_for_batch(
                                     &pl.keyboard_mode,
                                     &btns,
                                 )?;
-                            Ok((btns, kb_mode))
+                            Ok((btns, kb_mode, norm_scope, norm_tag))
                         });
                         match clean_buttons {
                             Err(e) => Err(e),
-                            Ok((buttons, kb_mode_norm)) => {
+                            Ok((buttons, kb_mode_norm, norm_scope, norm_tag)) => {
                                 let bot_cnt = matched_bots.len();
+                                let job_id_bg = job.id.clone();
                                 let job_name = job.name.clone();
                                 let st_bg = Arc::clone(storage);
                                 let tasks_bg = Arc::clone(tasks);
+                                let is_manual_run = manual;
                                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                                    let Some(run_guard) = try_acquire_bot_schedule_run(&job.id) else {
+                                        return Err("该定时 Bot 广播仍在运行中，已跳过重叠触发".to_string());
+                                    };
+                                    let (persist_tx, persist_rx) = tokio::sync::oneshot::channel::<()>();
+                                    initial_persist_tx = Some(persist_tx);
                                     handle.spawn(async move {
-                                        let settings = st_bg.get_settings().unwrap_or_default();
-                                        let scope = pl.scope.trim().to_ascii_lowercase();
+                                        let _run_guard = run_guard;
+                                        let st_sets = Arc::clone(&st_bg);
+                                        let settings = tokio::task::spawn_blocking(move || {
+                                            st_sets.get_settings().unwrap_or_default()
+                                        })
+                                        .await
+                                        .unwrap_or_default();
+                                        let scope = norm_scope;
                                         let delay = Duration::from_millis(
                                             pl.delay_ms.unwrap_or(80).clamp(50, 5000),
                                         );
@@ -2782,19 +3275,28 @@ pub(crate) fn execute_scheduled_job(
                                         let mut total_blocked = 0usize;
                                         let mut total_dedup_skipped = 0usize;
                                         let mut globally_delivered: HashSet<i64> = HashSet::new();
+                                        let mut interrupted_by_shutdown = false;
 
                                         for bot in matched_bots {
                                             if tasks_bg.is_shutting_down() {
+                                                interrupted_by_shutdown = true;
                                                 break;
                                             }
+                                            let st_subs = Arc::clone(&st_bg);
+                                            let bid_subs = bot.id.clone();
+                                            let raw_subs = tokio::task::spawn_blocking(move || {
+                                                st_subs
+                                                    .list_bot_subscribers(&bid_subs)
+                                                    .unwrap_or_default()
+                                            })
+                                            .await
+                                            .unwrap_or_default();
                                             let targets: Vec<crate::models::BotSubscriberRecord> =
                                                 crate::telegram::bot_ops::filter_bot_broadcast_targets_with_tag(
-                                                    st_bg
-                                                        .list_bot_subscribers(&bot.id)
-                                                        .unwrap_or_default(),
+                                                    raw_subs,
                                                     &scope,
                                                     pl.campaign_filter.as_deref(),
-                                                    pl.tag_filter.as_deref(),
+                                                    norm_tag.as_deref(),
                                                     None,
                                                 )
                                                 .into_iter()
@@ -2802,11 +3304,15 @@ pub(crate) fn execute_scheduled_job(
                                                 .collect();
                                             let auto_del_mins =
                                                 pl.auto_delete_after_mins.unwrap_or(0).min(1440);
+                                            let shutdown_tok = tasks_bg.shutdown_token();
                                             let mut bot_sent = 0usize;
                                             let mut bot_failed = 0usize;
                                             let mut bot_attempted = 0usize;
                                             for sub in targets {
-                                                if tasks_bg.is_shutting_down() {
+                                                if tasks_bg.is_shutting_down()
+                                                    || shutdown_tok.is_cancelled()
+                                                {
+                                                    interrupted_by_shutdown = true;
                                                     break;
                                                 }
                                                 total_targets += 1;
@@ -2819,36 +3325,69 @@ pub(crate) fn execute_scheduled_job(
                                                     continue;
                                                 }
                                                 if bot_attempted > 0 {
-                                                    tokio::time::sleep(delay).await;
+                                                    tokio::select! {
+                                                        biased;
+                                                        _ = shutdown_tok.cancelled() => {
+                                                            interrupted_by_shutdown = true;
+                                                            break;
+                                                        }
+                                                        _ = tokio::time::sleep(delay) => {}
+                                                    }
                                                 }
                                                 bot_attempted += 1;
-                                                let rendered = crate::telegram::bot_ops::render_bot_reply_template(
+                                                let rendered = crate::telegram::bot_ops::render_bot_reply_template_with_context_for_mode(
                                                     &pl.text,
                                                     &sub.title,
                                                     &sub.username,
                                                     sub.chat_id,
                                                     &bot.name,
+                                                    &sub.start_param,
+                                                    "",
+                                                    &pl.parse_mode,
+                                                );
+                                                let rendered_btns = crate::telegram::bot_ops::render_bot_rule_inline_buttons(
+                                                    &buttons,
+                                                    &sub.title,
+                                                    &sub.username,
+                                                    sub.chat_id,
+                                                    &bot.name,
+                                                    &sub.start_param,
+                                                    "",
                                                 );
                                                 let per_target_markup = crate::telegram::bot_ops::resolve_multi_bot_target_reply_markup(
-                                                    &buttons,
+                                                    &rendered_btns,
                                                     &kb_mode_norm,
                                                     &bot,
                                                     &sub.chat_type,
                                                 );
-                                                match crate::telegram::bot_ops::send_bot_message_with_markup(
-                                                    &settings,
-                                                    &bot.token,
-                                                    &sub.chat_id.to_string(),
-                                                    &rendered,
-                                                    &pl.parse_mode,
-                                                    pl.photo_url.as_deref(),
-                                                    per_target_markup,
-                                                    pl.disable_web_page_preview,
-                                                    pl.disable_notification,
-                                                    pl.protect_content,
-                                                )
-                                                .await
-                                                {
+                                                let target_chat_str = sub.chat_id.to_string();
+                                                let Some(send_res) =
+                                                    crate::api::bots::send_bot_with_429_retry(
+                                                        &shutdown_tok,
+                                                        || {
+                                                            crate::telegram::bot_ops::send_bot_message_full_with_effect(
+                                                                &settings,
+                                                                &bot.token,
+                                                                &target_chat_str,
+                                                                &rendered,
+                                                                &pl.parse_mode,
+                                                                pl.photo_url.as_deref(),
+                                                                per_target_markup.clone(),
+                                                                pl.disable_web_page_preview,
+                                                                pl.disable_notification,
+                                                                pl.protect_content,
+                                                                None,
+                                                                pl.has_spoiler,
+                                                                pl.message_effect_id.as_deref(),
+                                                            )
+                                                        },
+                                                    )
+                                                    .await
+                                                else {
+                                                    interrupted_by_shutdown = true;
+                                                    break;
+                                                };
+                                                match send_res {
                                                     Ok(mid) => {
                                                         bot_sent += 1;
                                                         total_sent += 1;
@@ -2856,13 +3395,12 @@ pub(crate) fn execute_scheduled_job(
                                                             globally_delivered.insert(sub.chat_id);
                                                         }
                                                         if auto_del_mins > 0 && mid > 0 {
-                                                            enqueue_pending_bot_auto_delete(
+                                                            enqueue_bot_auto_delete_async(
                                                                 &st_bg,
                                                                 PendingBotAutoDelete {
                                                                     bot_id: bot.id.clone(),
-                                                                    chat_target: sub
-                                                                        .chat_id
-                                                                        .to_string(),
+                                                                    chat_target: target_chat_str
+                                                                        .clone(),
                                                                     message_id: mid,
                                                                     delete_at_ts: chrono::Utc::now()
                                                                         .timestamp()
@@ -2870,53 +3408,93 @@ pub(crate) fn execute_scheduled_job(
                                                                             * 60,
                                                                     retry_count: 0,
                                                                 },
-                                                            );
+                                                            )
+                                                            .await;
                                                         }
                                                         if pl.pin_after_send
                                                             && sub.chat_type != "private"
                                                             && mid > 0
                                                         {
-                                                            let _ = crate::telegram::bot_ops::pin_bot_chat_message(
-                                                                &settings,
-                                                                &bot.token,
-                                                                &sub.chat_id.to_string(),
-                                                                mid,
-                                                            )
-                                                            .await;
+                                                            tokio::select! {
+                                                                biased;
+                                                                _ = shutdown_tok.cancelled() => {
+                                                                    interrupted_by_shutdown = true;
+                                                                    break;
+                                                                }
+                                                                _ = crate::telegram::bot_ops::pin_bot_chat_message(
+                                                                    &settings,
+                                                                    &bot.token,
+                                                                    &target_chat_str,
+                                                                    mid,
+                                                                ) => {}
+                                                            }
                                                         }
                                                     }
                                                     Err(err) => {
                                                         bot_failed += 1;
                                                         total_failed += 1;
-                                                        if err.code == 403 {
-                                                            total_blocked += 1;
-                                                            let _ = st_bg
-                                                                .mark_bot_subscriber_blocked(
-                                                                    &bot.id,
-                                                                    sub.chat_id,
-                                                                    true,
+                                                        if err.code == 401 {
+                                                            let st_401 = Arc::clone(&st_bg);
+                                                            let bid_401 = bot.id.clone();
+                                                            let err_desc = format!(
+                                                                "Bot Token 无效或已被吊销 ({})",
+                                                                err.description
+                                                            );
+                                                            let _ = tokio::task::spawn_blocking(move || {
+                                                                crate::api::bots::mark_bot_token_unauthorized(
+                                                                    &st_401,
+                                                                    &bid_401,
+                                                                    &err_desc,
                                                                 );
+                                                            })
+                                                            .await;
+                                                            break;
+                                                        } else if err.code == 403 {
+                                                            total_blocked += 1;
+                                                            let st_blk = Arc::clone(&st_bg);
+                                                            let bid_blk = bot.id.clone();
+                                                            let cid_blk = sub.chat_id;
+                                                            let _ = tokio::task::spawn_blocking(move || {
+                                                                let _ = st_blk
+                                                                    .mark_bot_subscriber_blocked(
+                                                                        &bid_blk,
+                                                                        cid_blk,
+                                                                        true,
+                                                                    );
+                                                            })
+                                                            .await;
                                                         } else if err.code == 429 {
                                                             let wait =
                                                                 err.retry_after.unwrap_or(3).min(15);
-                                                            tokio::time::sleep(
-                                                                Duration::from_secs(wait),
-                                                            )
-                                                            .await;
+                                                            tokio::select! {
+                                                                biased;
+                                                                _ = shutdown_tok.cancelled() => {
+                                                                    interrupted_by_shutdown = true;
+                                                                    break;
+                                                                }
+                                                                _ = tokio::time::sleep(Duration::from_secs(wait)) => {}
+                                                            }
                                                         }
                                                     }
                                                 }
                                             }
                                             if bot_sent > 0 {
-                                                let _ = st_bg.update_managed_bot_in_place(
-                                                    &bot.id,
-                                                    |b| {
-                                                        b.total_sent = b
-                                                            .total_sent
-                                                            .saturating_add(bot_sent as u64);
-                                                        b.updated_at = now_str();
-                                                    },
-                                                );
+                                                let st_upd = Arc::clone(&st_bg);
+                                                let bid_upd = bot.id.clone();
+                                                let _ = tokio::task::spawn_blocking(move || {
+                                                    let _ = st_upd.update_managed_bot_in_place(
+                                                        &bid_upd,
+                                                        |b| {
+                                                            b.total_sent = b
+                                                                .total_sent
+                                                                .saturating_add(bot_sent as u64);
+                                                            b.updated_at = now_str();
+                                                        },
+                                                    );
+                                                })
+                                                .await;
+                                            }
+                                            if bot_sent > 0 || bot_failed > 0 {
                                                 crate::telegram::bot_ops::BotRunnerManager::global()
                                                     .record_event(
                                                         crate::telegram::bot_ops::BotActivityEvent {
@@ -2937,28 +3515,51 @@ pub(crate) fn execute_scheduled_job(
                                                                 "定时广播完成：成功 {bot_sent} / 失败 {bot_failed}"
                                                             ),
                                                             created_at: now_str(),
+                                                            ..Default::default()
                                                         },
                                                     );
                                             }
                                         }
 
+                                        let final_summary = format!(
+                                            "{bot_cnt} 个 Bot · 目标 {total_targets} / 成功 {total_sent} / 失败 {total_failed}（新标拉黑 {total_blocked}{}）",
+                                            if total_dedup_skipped > 0 {
+                                                format!("，跨 Bot 去重跳过 {total_dedup_skipped}")
+                                            } else {
+                                                String::new()
+                                            }
+                                        );
                                         tasks_bg.append_log(
                                             "-",
                                             "定时 Bot 广播",
-                                            if total_sent > 0 || total_targets == 0 {
+                                            if !interrupted_by_shutdown
+                                                && (total_sent > 0 || total_failed == 0)
+                                            {
                                                 "成功"
                                             } else {
                                                 "失败"
                                             },
-                                            &format!(
-                                                "「{job_name}」· {bot_cnt} 个 Bot · 目标 {total_targets} / 成功 {total_sent} / 失败 {total_failed}（新标拉黑 {total_blocked}{}）",
-                                                if total_dedup_skipped > 0 {
-                                                    format!("，跨 Bot 去重跳过 {total_dedup_skipped}")
-                                                } else {
-                                                    String::new()
-                                                }
-                                            ),
+                                            &format!("「{job_name}」· {final_summary}"),
                                         );
+                                        // 等待外层完成初始「已启动…」状态落盘后再写终态摘要，彻底消除快速完成时的状态回写竞态
+                                        let _ = persist_rx.await;
+                                        let st_fin = Arc::clone(&st_bg);
+                                        let finished_at = now_str();
+                                        let status_text = if interrupted_by_shutdown {
+                                            format!("服务停止中断 ({finished_at}): {final_summary}")
+                                        } else if is_manual_run {
+                                            format!("手动试跑完成 ({finished_at}): {final_summary}")
+                                        } else {
+                                            format!("完成：{final_summary}")
+                                        };
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            let _ = st_fin.update_scheduled_job_last_status(
+                                                &job_id_bg,
+                                                &status_text,
+                                                &finished_at,
+                                            );
+                                        })
+                                        .await;
                                     });
                                 }
                                 Ok(format!("已启动定时 Bot 广播（{bot_cnt} 个 Bot）"))
@@ -2982,54 +3583,82 @@ pub(crate) fn execute_scheduled_job(
                         ))
                     } else {
                         let bot_cnt = matched_bots.len();
+                        let job_id_bg = job.id.clone();
                         let job_name = job.name.clone();
                         let st_bg = Arc::clone(storage);
                         let tasks_bg = Arc::clone(tasks);
+                        let is_manual_run = manual;
                         if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                            let Some(run_guard) = try_acquire_bot_schedule_run(&job.id) else {
+                                return Err("该定时 Bot 巡检仍在运行中，已跳过重叠触发".to_string());
+                            };
+                            let (persist_tx, persist_rx) = tokio::sync::oneshot::channel::<()>();
+                            initial_persist_tx = Some(persist_tx);
                             handle.spawn(async move {
-                                let settings = st_bg.get_settings().unwrap_or_default();
+                                let _run_guard = run_guard;
+                                let st_sets = Arc::clone(&st_bg);
+                                let settings = tokio::task::spawn_blocking(move || {
+                                    st_sets.get_settings().unwrap_or_default()
+                                })
+                                .await
+                                .unwrap_or_default();
                                 let mut ok_count = 0usize;
                                 let mut error_items: Vec<String> = Vec::new();
                                 let mut warn_items: Vec<String> = Vec::new();
                                 let mut total_pruned = 0usize;
+                                let mut interrupted_by_shutdown = false;
 
+                                let shutdown_tok = tasks_bg.shutdown_token();
                                 for (idx, bot) in matched_bots.into_iter().enumerate() {
-                                    if tasks_bg.is_shutting_down() {
+                                    if tasks_bg.is_shutting_down() || shutdown_tok.is_cancelled() {
+                                        interrupted_by_shutdown = true;
                                         break;
                                     }
                                     if idx > 0 {
-                                        tokio::time::sleep(Duration::from_millis(250)).await;
+                                        tokio::select! {
+                                            biased;
+                                            _ = shutdown_tok.cancelled() => {
+                                                interrupted_by_shutdown = true;
+                                                break;
+                                            }
+                                            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                                        }
                                     }
                                     let label = bot.display_label();
-                                    match crate::telegram::bot_ops::fetch_bot_full_snapshot(
-                                        &settings,
-                                        &bot.token,
-                                    )
-                                    .await
-                                    {
+                                    let snap_res = tokio::select! {
+                                        biased;
+                                        _ = shutdown_tok.cancelled() => {
+                                            interrupted_by_shutdown = true;
+                                            break;
+                                        }
+                                        r = crate::telegram::bot_ops::fetch_bot_full_snapshot(
+                                            &settings,
+                                            &bot.token,
+                                        ) => r,
+                                    };
+                                    match snap_res {
                                         Ok(snap) => {
                                             ok_count += 1;
                                             let pending = snap.webhook_pending_count;
                                             let wh_err = snap.webhook_last_error.clone();
-                                            let _ = st_bg.update_managed_bot_in_place(&bot.id, |x| {
-                                                x.bot_user_id = snap.bot_user_id;
-                                                x.username = snap.username;
-                                                x.name = snap.name;
-                                                x.short_description = snap.short_description;
-                                                x.description = snap.description;
-                                                x.can_join_groups = snap.can_join_groups;
-                                                x.can_read_all_group_messages =
-                                                    snap.can_read_all_group_messages;
-                                                x.supports_inline_queries =
-                                                    snap.supports_inline_queries;
-                                                x.webhook_url = snap.webhook_url;
-                                                x.webhook_pending_count = snap.webhook_pending_count;
-                                                x.webhook_last_error = snap.webhook_last_error;
-                                                x.commands = snap.commands;
-                                                x.status = "正常".to_string();
-                                                x.last_error.clear();
-                                                x.updated_at = now_str();
-                                            });
+                                            let st_upd = Arc::clone(&st_bg);
+                                            let bid_upd = bot.id.clone();
+                                            let stopped_polling = tokio::task::spawn_blocking(move || {
+                                                let mut disabled = false;
+                                                let _ = st_upd.update_managed_bot_in_place(
+                                                    &bid_upd,
+                                                    |x| {
+                                                        disabled = crate::telegram::bot_ops::apply_bot_live_snapshot(x, snap);
+                                                    },
+                                                );
+                                                disabled
+                                            })
+                                            .await
+                                            .unwrap_or(false);
+                                            if stopped_polling {
+                                                crate::telegram::bot_ops::BotRunnerManager::global()
+                                                    .stop_bot(&bot.id);
+                                            }
                                             if pending > 20 || !wh_err.trim().is_empty() {
                                                 warn_items.push(format!(
                                                     "{label}（待处理 {pending}{}{})",
@@ -3040,17 +3669,40 @@ pub(crate) fn execute_scheduled_job(
                                         }
                                         Err(e) => {
                                             let msg = e.to_string();
-                                            let _ = st_bg.update_managed_bot_in_place(&bot.id, |x| {
-                                                x.status = "Token异常".to_string();
-                                                x.last_error = msg.clone();
-                                                x.updated_at = now_str();
-                                            });
-                                            error_items.push(format!("{label}: {msg}"));
+                                            let err_status =
+                                                crate::telegram::bot_ops::classify_bot_sync_error_status(&msg);
+                                            let st_err = Arc::clone(&st_bg);
+                                            let bid_err = bot.id.clone();
+                                            let msg_b = msg.clone();
+                                            let _ = tokio::task::spawn_blocking(move || {
+                                                if err_status == "Token异常" {
+                                                    crate::api::bots::mark_bot_token_unauthorized(
+                                                        &st_err,
+                                                        &bid_err,
+                                                        &msg_b,
+                                                    );
+                                                } else {
+                                                    let _ = st_err.update_managed_bot_in_place(
+                                                        &bid_err,
+                                                        |x| {
+                                                            x.status = err_status.to_string();
+                                                            x.last_error = msg_b;
+                                                            x.updated_at = now_str();
+                                                        },
+                                                    );
+                                                }
+                                            })
+                                            .await;
+                                            error_items.push(format!("{label} [{err_status}]: {msg}"));
                                         }
                                     }
                                     if pl.prune_blocked_subscribers {
-                                        if let Ok((pruned, _)) =
-                                            st_bg.prune_blocked_bot_subscribers(&bot.id, "all")
+                                        let st_pr = Arc::clone(&st_bg);
+                                        let bid_pr = bot.id.clone();
+                                        if let Ok(Ok((pruned, _))) = tokio::task::spawn_blocking(
+                                            move || st_pr.prune_blocked_bot_subscribers(&bid_pr, "all"),
+                                        )
+                                        .await
                                         {
                                             total_pruned += pruned;
                                         }
@@ -3062,16 +3714,39 @@ pub(crate) fn execute_scheduled_job(
                                 } else {
                                     String::new()
                                 };
+                                let final_summary = format!(
+                                    "巡检 {bot_cnt} 个 Bot · 在线 {ok_count} / 异常 {} / Webhook预警 {}{prune_note}",
+                                    error_items.len(),
+                                    warn_items.len(),
+                                );
                                 tasks_bg.append_log(
                                     "-",
                                     "定时 Bot 矩阵巡检",
-                                    if error_items.is_empty() { "成功" } else { "失败" },
-                                    &format!(
-                                        "「{job_name}」· 巡检 {bot_cnt} 个 Bot · 在线 {ok_count} / Token异常 {} / Webhook预警 {}{prune_note}",
-                                        error_items.len(),
-                                        warn_items.len(),
-                                    ),
+                                    if error_items.is_empty() && !interrupted_by_shutdown {
+                                        "成功"
+                                    } else {
+                                        "失败"
+                                    },
+                                    &format!("「{job_name}」· {final_summary}"),
                                 );
+                                let _ = persist_rx.await;
+                                let st_fin = Arc::clone(&st_bg);
+                                let finished_at = now_str();
+                                let status_text = if interrupted_by_shutdown {
+                                    format!("服务停止中断 ({finished_at}): {final_summary}")
+                                } else if is_manual_run {
+                                    format!("手动试跑完成 ({finished_at}): {final_summary}")
+                                } else {
+                                    format!("完成：{final_summary}")
+                                };
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    let _ = st_fin.update_scheduled_job_last_status(
+                                        &job_id_bg,
+                                        &status_text,
+                                        &finished_at,
+                                    );
+                                })
+                                .await;
 
                                 if pl.alert_on_error
                                     && (!error_items.is_empty() || !warn_items.is_empty())
@@ -3151,9 +3826,15 @@ pub(crate) fn execute_scheduled_job(
             } else {
                 let _ = storage.mark_scheduled_job_ran(&job.id, &now, &msg, disable_after);
             }
+            if let Some(tx) = initial_persist_tx {
+                let _ = tx.send(());
+            }
             Ok(msg)
         }
         Err(e) => {
+            if let Some(tx) = initial_persist_tx {
+                let _ = tx.send(());
+            }
             if !manual && tasks.is_shutting_down() {
                 // 停机门闩导致的启动拒绝绝不标记 last_run_at 或禁用 once 计划，避免重启后永久丢失当日/单次任务
                 return Err("服务正在关闭，定时任务已顺延至下次启动执行".to_string());

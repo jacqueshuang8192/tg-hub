@@ -78,12 +78,19 @@ pub fn build_router(state: AppState) -> Router {
 
     let public_api = Router::new()
         .route("/health", get(health_handler))
-        .route("/auth/login", post(login_handler))
-        .route("/auth/logout", post(logout_handler))
+        .route(
+            "/auth/login",
+            post(login_handler).layer(RequestBodyLimitLayer::new(16 * 1024)),
+        )
+        .route(
+            "/auth/logout",
+            post(logout_handler).layer(RequestBodyLimitLayer::new(16 * 1024)),
+        )
         .route("/auth/me", get(me_handler))
         .route(
             "/webhooks/telegram-bot/{bot_id}",
-            post(bots::receive_telegram_bot_webhook_handler),
+            post(bots::receive_telegram_bot_webhook_handler)
+                .layer(RequestBodyLimitLayer::new(1024 * 1024)),
         )
         .with_state(state.clone());
 
@@ -743,19 +750,16 @@ pub fn is_csrf_request_allowed(method: &Method, headers: &HeaderMap, trust_proxy
             return true;
         }
     }
-    // 拒绝现代浏览器明确标记的跨站请求
-    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+    // 拒绝现代浏览器明确标记的跨站请求；任意非 UTF-8 畸形 Sec-Fetch-Site 头按 fail-closed 拦截
+    for hv in headers.get_all("sec-fetch-site") {
+        let Ok(sfs) = hv.to_str() else {
+            return false;
+        };
         if sfs.trim().eq_ignore_ascii_case("cross-site") {
             return false;
         }
     }
-    // 若存在 Origin 头，必须与当前服务 Host（或受信任反代转发 Host）匹配；
-    // 若缺少 Origin 但浏览器附带了 Referer（例如部分表单或降级客户端），同样做同源校验兜底
-    let source_url = headers
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        .or_else(|| headers.get(header::REFERER).and_then(|v| v.to_str().ok()));
-    if let Some(src) = source_url {
+    let matches_expected_host = |src: &str| -> bool {
         let host = headers
             .get(header::HOST)
             .and_then(|v| v.to_str().ok())
@@ -778,7 +782,30 @@ pub fn is_csrf_request_allowed(method: &Method, headers: &HeaderMap, trust_proxy
                 }
             }
         }
-        return false;
+        false
+    };
+    // 若存在任意 Origin 头（含多帧或畸形非 UTF-8），全部帧均须严格同源，绝不因首帧非 UTF-8 回退到 Referer 或放行
+    let mut saw_origin = false;
+    for hv in headers.get_all(header::ORIGIN) {
+        saw_origin = true;
+        let Ok(src) = hv.to_str() else {
+            return false;
+        };
+        if !matches_expected_host(src) {
+            return false;
+        }
+    }
+    if saw_origin {
+        return true;
+    }
+    // 缺少 Origin 但浏览器附带了 Referer（例如部分表单或降级客户端）时，同样对全部 Referer 帧执行 fail-closed 同源校验
+    for hv in headers.get_all(header::REFERER) {
+        let Ok(src) = hv.to_str() else {
+            return false;
+        };
+        if !matches_expected_host(src) {
+            return false;
+        }
     }
     true
 }
@@ -962,11 +989,32 @@ pub(crate) fn is_sse_principal_active(state: &AppState, principal: &AuthPrincipa
     }
 }
 
-/// 账号标签隔离模式下的单条 SSE 事件同步过滤与权限回收：
+/// 账号标签隔离模式下的单条 SSE 事件同步过滤与权限回收（无存储上下文版本，供纯内存单测兼容调用）。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn apply_scoped_sse_filter(
+    ev: SseEvent,
+    principal: &AuthPrincipal,
+    principal_user_lower: &str,
+    allowed_accounts: &mut HashMap<String, String>,
+    allowed_task_ids: &mut HashSet<String>,
+) -> Option<SseEvent> {
+    apply_scoped_sse_filter_with_storage(
+        None,
+        ev,
+        principal,
+        principal_user_lower,
+        allowed_accounts,
+        allowed_task_ids,
+    )
+}
+
+/// 带可选存储上下文的账号标签隔离 SSE 事件过滤与权限回收：
 /// - 使用 `allowed_accounts: HashMap<account_id, lowercase_phone>` 保持账号 ID 与手机号严格一致；
 /// - 当账号被移出当前子账号授权标签时，立刻从 `allowed_accounts` 移除（同步阻断后续同手机号日志泄露）
-///   并将事件转为 `AccountDeleted`，通知前端实时下线该账号卡片。
-pub(crate) fn apply_scoped_sse_filter(
+///   并将事件转为 `AccountDeleted`，通知前端实时下线该账号卡片；
+/// - 对 `ChannelRelay` 实时任务事件同步复核 `publish_bot_id` 所属 Bot 的分组标签权限，杜绝实时 SSE 跨租户泄露外组 Bot 搬运任务。
+pub(crate) fn apply_scoped_sse_filter_with_storage(
+    storage: Option<&Storage>,
     ev: SseEvent,
     principal: &AuthPrincipal,
     principal_user_lower: &str,
@@ -994,7 +1042,16 @@ pub(crate) fn apply_scoped_sse_filter(
         }
         SseEvent::TaskUpdated(task) => {
             let acc_id_set: HashSet<String> = allowed_accounts.keys().cloned().collect();
-            if system::task_allowed_for_principal(&task, principal, &acc_id_set) {
+            let allowed = match storage {
+                Some(st) => system::task_allowed_for_principal_with_storage(
+                    st,
+                    &task,
+                    principal,
+                    &acc_id_set,
+                ),
+                None => system::task_allowed_for_principal(&task, principal, &acc_id_set),
+            };
+            if allowed {
                 allowed_task_ids.insert(task.id.clone());
                 Some(SseEvent::TaskUpdated(task))
             } else {
@@ -1078,7 +1135,9 @@ async fn sse_handler(
             let task_ids: HashSet<String> = storage
                 .list_tasks(kind_filter)?
                 .into_iter()
-                .filter(|t| system::task_allowed_for_principal(t, &p_clone, &acc_ids))
+                .filter(|t| {
+                    system::task_allowed_for_principal_with_storage(&storage, t, &p_clone, &acc_ids)
+                })
                 .map(|t| t.id)
                 .collect();
             Ok((acc_map, task_ids))
@@ -1166,6 +1225,37 @@ async fn sse_handler(
                             }
                             // 账号标签分组隔离：过滤不属于当前子账号授权标签范围的事件并实时回收改标账号及其关联任务权限
                             let ev = if is_scoped {
+                                // 对需要持久化存储上下文校验的实时任务事件（ChannelRelay 协同 Bot 归属、Warmup 毕业删标跨租户防篡改），
+                                // 在阻塞线程池复用统一权威校验 `task_storage_constraints_allowed`，防止实时 SSE 跨租户泄露
+                                let task_storage_ok = match &ev {
+                                    SseEvent::TaskUpdated(t)
+                                        if t.kind == TaskKind::ChannelRelay
+                                            || (t.kind == TaskKind::Warmup
+                                                && t.config
+                                                    .get("graduate_after_runs")
+                                                    .and_then(|v| v.as_u64())
+                                                    .unwrap_or(0)
+                                                    > 0) =>
+                                    {
+                                        let st_chk = state.storage.clone();
+                                        let p_chk = principal.clone();
+                                        let t_chk = t.clone();
+                                        tokio::task::spawn_blocking(move || {
+                                            system::task_storage_constraints_allowed(
+                                                &st_chk, &t_chk, &p_chk,
+                                            )
+                                        })
+                                        .await
+                                        .unwrap_or(false)
+                                    }
+                                    _ => true,
+                                };
+                                if !task_storage_ok {
+                                    if let SseEvent::TaskUpdated(ref t) = ev {
+                                        allowed_task_ids.remove(&t.id);
+                                    }
+                                    continue;
+                                }
                                 let prev_acc_len = allowed_accounts.len();
                                 match apply_scoped_sse_filter(
                                     ev,
@@ -1191,7 +1281,8 @@ async fn sse_handler(
                                                     .list_tasks(kf)?
                                                     .into_iter()
                                                     .filter(|t| {
-                                                        system::task_allowed_for_principal(
+                                                        system::task_allowed_for_principal_with_storage(
+                                                            &st_sync,
                                                             t,
                                                             &p_sync,
                                                             &acc_ids_sync,

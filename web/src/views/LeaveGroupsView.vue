@@ -2,7 +2,7 @@
 /**
  * 批量退群视图：按自定义随机间隔跨账号批量退出已加群组/频道，后端自动跳过群主保护。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ChevronDown, FolderOpen, LogOut, RotateCcw, Sparkles, X } from 'lucide-vue-next'
 import {
   api,
@@ -13,6 +13,7 @@ import {
   type BroadcastTarget,
 } from '../api/client'
 import TargetPickerModal from '../components/TargetPickerModal.vue'
+import { useEscapeKey } from '../composables/useEscapeKey'
 import { askConfirm, store, toast } from '../stores/app'
 
 const pickerOpen = ref(false)
@@ -23,6 +24,18 @@ const intervalMax = ref<number | string>('')
 const starting = ref(false)
 const smartLoading = ref(false)
 const showSmartFillMenu = ref(false)
+let isUnmounted = false
+
+useEscapeKey(
+  () => showSmartFillMenu.value,
+  () => {
+    showSmartFillMenu.value = false
+  },
+)
+
+onBeforeUnmount(() => {
+  isUnmounted = true
+})
 
 /** 智能一键从群组资产库载入需清理目标（禁言/只读群、小群 <50 人、或低群发成功率死群），自动跳过群主保护。 */
 async function smartFillLeaveTargets(mode: 'readonly' | 'small' | 'low_health') {
@@ -30,6 +43,7 @@ async function smartFillLeaveTargets(mode: 'readonly' | 'small' | 'low_health') 
   smartLoading.value = true
   try {
     const res = await api.listGroupDirectory()
+    if (isUnmounted) return
     const entries = res.entries || []
     const existingKeys = new Set(targets.value.map((t) => `${t.account_id}:${t.group_id}`))
     let added = 0
@@ -68,9 +82,9 @@ async function smartFillLeaveTargets(mode: 'readonly' | 'small' | 'low_health') 
       toast(`当前群组资产库缓存中未发现新的${lbl}（请先刷新已加群缓存）`, 'info')
     }
   } catch (e: any) {
-    toast(e?.message || '智能筛选退群目标失败', 'error')
+    if (!isUnmounted) toast(e?.message || '智能筛选退群目标失败', 'error')
   } finally {
-    smartLoading.value = false
+    if (!isUnmounted) smartLoading.value = false
   }
 }
 
@@ -130,7 +144,7 @@ async function startLeave() {
       confirmText: '确认批量退群',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     const validAccIds = new Set(store.accounts.map((a) => a.id))
     const finalTargets = snapshotTargets.filter((t) => validAccIds.has(t.account_id))
     if (finalTargets.length === 0) {
@@ -143,14 +157,15 @@ async function startLeave() {
       interval: iv,
       interval_max: maxVal,
     })
+    if (isUnmounted) return
     targets.value = []
     taskName.value = ''
     toast('批量退群任务已启动', 'success')
     store.detailTaskId = task.id
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '启动批量退群失败', 'error')
   } finally {
-    starting.value = false
+    if (!isUnmounted) starting.value = false
   }
 }
 
@@ -161,9 +176,9 @@ async function stop(id: string) {
   try {
     await api.stopTask(id)
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '停止退群任务失败', 'error')
   } finally {
-    taskActionBusy.value = false
+    if (!isUnmounted) taskActionBusy.value = false
   }
 }
 async function resume(id: string) {
@@ -171,11 +186,11 @@ async function resume(id: string) {
   taskActionBusy.value = true
   try {
     await api.resumeTask(id)
-    toast('退群任务已恢复执行（已退群与结果未知项自动跳过）', 'success')
+    if (!isUnmounted) toast('退群任务已恢复执行（已退群与结果未知项自动跳过）', 'success')
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '恢复退群任务失败', 'error')
   } finally {
-    taskActionBusy.value = false
+    if (!isUnmounted) taskActionBusy.value = false
   }
 }
 async function retryFailed(id: string) {
@@ -183,12 +198,13 @@ async function retryFailed(id: string) {
   taskActionBusy.value = true
   try {
     const t = await api.retryFailedTask(id)
+    if (isUnmounted) return
     toast('已启动仅重跑退群失败目标', 'success')
     store.detailTaskId = t.id
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '重跑退群失败项失败', 'error')
   } finally {
-    taskActionBusy.value = false
+    if (!isUnmounted) taskActionBusy.value = false
   }
 }
 async function del(id: string) {
@@ -201,12 +217,12 @@ async function del(id: string) {
       confirmText: '确认删除',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     await api.deleteTask(id)
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '删除退群任务失败', 'error')
   } finally {
-    taskActionBusy.value = false
+    if (!isUnmounted) taskActionBusy.value = false
   }
 }
 </script>
@@ -317,6 +333,7 @@ async function del(id: string) {
               type="number"
               min="1"
               max="86400"
+              :disabled="starting"
               class="input tabular-nums !w-20"
             />
             <span>~</span>
@@ -325,6 +342,7 @@ async function del(id: string) {
               type="number"
               min="1"
               max="86400"
+              :disabled="starting"
               class="input tabular-nums !w-22"
               placeholder="随机上限"
               title="留空则为固定间隔"

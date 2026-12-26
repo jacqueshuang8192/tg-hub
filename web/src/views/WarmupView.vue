@@ -5,7 +5,7 @@
  * 支持多账号按标签快速勾选、模拟真实人类浏览公开频道并标记已读、随机发送正向 Emoji 表情互动、
  * 向自身收藏夹发送 Spintax 日常备忘保活，以及一键保存为每日定时养号计划。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   AlertTriangle,
   CalendarClock,
@@ -20,6 +20,7 @@ import {
   Square,
   Trash2,
   Upload,
+  X,
 } from 'lucide-vue-next'
 import {
   accountLabel,
@@ -166,6 +167,9 @@ async function startEngageNow() {
   if (engageEnableComment.value && comment_texts.length === 0) {
     return toast('开启讨论区评论时请至少填写一条评论话术', 'error')
   }
+  if (engageEnableComment.value && comment_texts.some((s) => s.length > 4096)) {
+    return toast('讨论区评论话术单条不能超过 4096 个 UTF-16 字符单位', 'error')
+  }
   const reaction_emojis = engageSendReaction.value
     ? engageEmojisText.value
         .split(/[\s,，]+/)
@@ -215,13 +219,14 @@ async function startEngageNow() {
       interval: baseIv,
       interval_max: maxVal !== null && maxVal > 0 ? Math.floor(maxVal) : null,
     })
+    if (isUnmounted) return
     engageTaskName.value = ''
     toast(`已启动定向帖子氛围组互动（${ids.length} 个账号）`, 'success')
     store.detailTaskId = task.id
   } catch (e: any) {
-    toast(e.message || '启动帖子互动失败', 'error')
+    if (!isUnmounted) toast(e?.message || '启动帖子互动失败', 'error')
   } finally {
-    startingEngage.value = false
+    if (!isUnmounted) startingEngage.value = false
   }
 }
 
@@ -276,6 +281,9 @@ const scheduleName = ref('')
 const scheduleJitter = ref(15)
 const scheduleWeekdays = ref<number[]>([])
 const scheduleTags = ref<Set<string>>(new Set())
+const editingScheduleId = ref('')
+const editingScheduleName = ref('')
+const editingScheduleEnabled = ref(true)
 const launching = ref(false)
 const savingSchedule = ref(false)
 
@@ -331,12 +339,21 @@ function validateScopedGraduation(payload: {
   graduate_remove_tag: string
   graduate_add_tag: string
 }): string | null {
-  if (!isAccountScoped.value || payload.graduate_after_runs <= 0) return null
-  const norm = (s: string) => s.trim().replace(/^#+/, '').trim().toLowerCase()
-  const addTag = norm(payload.graduate_add_tag)
-  const rmTag = norm(payload.graduate_remove_tag)
-  const allowedLowers = store.allowedTags.map(norm).filter(Boolean)
-  if (addTag && !allowedLowers.includes(addTag)) {
+  if (payload.graduate_after_runs <= 0) return null
+  const clean = (s: string) => s.trim().replace(/^#+/, '').replace(/[\u0000-\u001F\u007F]/g, '').trim()
+  const rawRm = payload.graduate_remove_tag.trim()
+  const rawAdd = payload.graduate_add_tag.trim()
+  const rmTag = clean(rawRm)
+  const addTag = clean(rawAdd)
+  if (rawRm && !rmTag) {
+    return '毕业移除旧标签格式无效（请勿仅包含 # 或控制字符；不移除请留空）'
+  }
+  if (rawAdd && !addTag) {
+    return '毕业晋升新标签格式无效（请勿仅包含 # 或控制字符；不添加请留空）'
+  }
+  if (!isAccountScoped.value) return null
+  const allowedLowers = store.allowedTags.map((t) => clean(t).toLowerCase()).filter(Boolean)
+  if (addTag && !allowedLowers.includes(addTag.toLowerCase())) {
     return `当前角色受账号分组隔离约束，晋升新标签仅限授权标签（${store.allowedTags.map((t) => `#${t}`).join(' / ')}）`
   }
   if (rmTag && !addTag) {
@@ -361,6 +378,21 @@ function toggleScheduleTag(t: string) {
 
 const warmupTasks = computed(() => store.tasks.filter((t) => t.kind === 'warmup'))
 const warmupSchedules = computed(() => store.schedules.filter((s) => s.job_type === 'warmup'))
+
+watch(warmupSchedules, (list) => {
+  if (editingScheduleId.value && !list.some((s) => s.id === editingScheduleId.value)) {
+    editingScheduleId.value = ''
+    editingScheduleName.value = ''
+    editingScheduleEnabled.value = true
+  }
+})
+
+function cancelEditSchedule() {
+  editingScheduleId.value = ''
+  editingScheduleName.value = ''
+  editingScheduleEnabled.value = true
+  scheduleName.value = ''
+}
 
 const parsedChannelLinksCount = computed(
   () =>
@@ -441,7 +473,11 @@ function loadWarmupFromSchedule(s: ScheduledJob) {
   scheduleJitter.value = typeof p.jitter_minutes === 'number' ? p.jitter_minutes : 0
   scheduleWeekdays.value = Array.isArray(p.weekdays) ? [...p.weekdays] : []
   scheduleName.value = s.name
-  toast(`已将养号计划「${s.name}」的全部参数载入左侧表单`, 'info')
+  editingScheduleId.value = s.id
+  editingScheduleName.value = s.name
+  editingScheduleEnabled.value = Boolean(s.enabled)
+  if (graduateAfterRuns.value > 0) showGraduateBox.value = true
+  toast(`已载入养号计划「${s.name}」进入编辑模式，修改后可原位更新或另存为新计划`, 'info')
   window.scrollTo({ top: 0, behavior: 'smooth' })
 }
 
@@ -528,15 +564,34 @@ function buildPayload() {
   }
 }
 
+let isUnmounted = false
+const activeReaders = new Set<FileReader>()
+
+onBeforeUnmount(() => {
+  isUnmounted = true
+  for (const r of activeReaders) {
+    try {
+      r.abort()
+    } catch {
+      /* ignore */
+    }
+  }
+  activeReaders.clear()
+})
+
 function onLoadChannelsFile(e: Event) {
-  const f = (e.target as HTMLInputElement).files?.[0]
-  if (!f) return
+  const input = e.target as HTMLInputElement
+  const f = input.files?.[0]
+  input.value = ''
+  if (!f || launching.value || savingSchedule.value) return
   if (f.size > 1024 * 1024) {
-    ;(e.target as HTMLInputElement).value = ''
     return toast('频道列表文件不能超过 1 MB', 'error')
   }
   const reader = new FileReader()
+  activeReaders.add(reader)
   reader.onload = () => {
+    activeReaders.delete(reader)
+    if (isUnmounted) return
     const content = typeof reader.result === 'string' ? reader.result : ''
     channelsText.value = channelsText.value.trim()
       ? `${channelsText.value.trim()}\n${content}`
@@ -544,10 +599,13 @@ function onLoadChannelsFile(e: Event) {
     toast(`已载入频道列表文件 ${f.name}`, 'info')
   }
   reader.onerror = () => {
-    toast(`读取频道列表文件「${f.name}」失败，请确认文件可读`, 'error')
+    activeReaders.delete(reader)
+    if (!isUnmounted) toast(`读取频道列表文件「${f.name}」失败，请确认文件可读`, 'error')
+  }
+  reader.onabort = () => {
+    activeReaders.delete(reader)
   }
   reader.readAsText(f)
-  ;(e.target as HTMLInputElement).value = ''
 }
 
 function validateWarmupIntervals(): string | null {
@@ -618,16 +676,17 @@ async function startNow() {
   launching.value = true
   try {
     const task = await api.startWarmup(payload)
+    if (isUnmounted) return
     toast(`已启动自动养号任务（${payload.account_ids.length} 个账号 · 并发 ${payload.concurrency}）`, 'success')
     store.detailTaskId = task.id
   } catch (e: any) {
-    toast(e.message || '启动养号失败', 'error')
+    if (!isUnmounted) toast(e?.message || '启动养号失败', 'error')
   } finally {
-    launching.value = false
+    if (!isUnmounted) launching.value = false
   }
 }
 
-async function saveDailySchedule() {
+async function saveDailySchedule(asNew = false) {
   if (savingSchedule.value) return
   if (!dailyTime.value.trim()) return toast('请选择每日触发时间', 'error')
   const ivErr = validateWarmupIntervals()
@@ -662,25 +721,37 @@ async function saveDailySchedule() {
     jitter_minutes: Math.max(0, Math.min(180, Math.floor(Number(scheduleJitter.value) || 0))),
     weekdays: [...scheduleWeekdays.value],
   }
+  const isUpdating = Boolean(editingScheduleId.value && !asNew)
   savingSchedule.value = true
   try {
     const scopeLabel =
       account_tags.length > 0 ? `标签 #${account_tags.join(',')}` : `${base.account_ids.length}号`
     await api.saveSchedule({
+      id: isUpdating ? editingScheduleId.value : undefined,
       name: scheduleName.value.trim() || `每日养号 ${dailyTime.value} (${scopeLabel})`,
       job_type: 'warmup',
       schedule_kind: 'daily',
       daily_time: dailyTime.value,
-      enabled: true,
+      enabled: isUpdating ? editingScheduleEnabled.value : true,
       payload,
     })
+    if (isUnmounted) return
+    editingScheduleId.value = ''
+    editingScheduleName.value = ''
+    editingScheduleEnabled.value = true
     scheduleName.value = ''
     await refreshSchedules()
-    toast(`已保存每日 ${dailyTime.value} 自动养号定时计划`, 'success')
+    if (isUnmounted) return
+    toast(
+      isUpdating
+        ? `已更新每日 ${dailyTime.value} 自动养号定时计划`
+        : `已保存每日 ${dailyTime.value} 自动养号定时计划`,
+      'success',
+    )
   } catch (e: any) {
-    toast(e.message || '保存定时计划失败', 'error')
+    if (!isUnmounted) toast(e?.message || '保存定时计划失败', 'error')
   } finally {
-    savingSchedule.value = false
+    if (!isUnmounted) savingSchedule.value = false
   }
 }
 
@@ -692,11 +763,12 @@ async function toggleSchedule(s: ScheduledJob) {
   schedBusyId.value = s.id
   try {
     await api.toggleSchedule(s.id, !s.enabled)
+    if (isUnmounted) return
     await refreshSchedules()
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '切换定时计划失败', 'error')
   } finally {
-    schedBusyId.value = ''
+    if (!isUnmounted) schedBusyId.value = ''
   }
 }
 
@@ -705,11 +777,12 @@ async function runScheduleNow(s: ScheduledJob) {
   schedBusyId.value = s.id
   try {
     const res = await api.runScheduleNow(s.id)
+    if (isUnmounted) return
     toast(res.message || '已触发执行', 'success')
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '触发定时计划失败', 'error')
   } finally {
-    schedBusyId.value = ''
+    if (!isUnmounted) schedBusyId.value = ''
   }
 }
 
@@ -723,13 +796,17 @@ async function deleteSchedule(s: ScheduledJob) {
       confirmText: '确认删除',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     await api.deleteSchedule(s.id)
+    if (isUnmounted) return
+    if (editingScheduleId.value === s.id) {
+      cancelEditSchedule()
+    }
     await refreshSchedules()
   } catch (e: any) {
-    toast(e.message, 'error')
+    if (!isUnmounted) toast(e?.message || '删除养号计划失败', 'error')
   } finally {
-    schedBusyId.value = ''
+    if (!isUnmounted) schedBusyId.value = ''
   }
 }
 
@@ -739,9 +816,9 @@ async function stopWarmupTask(id: string) {
   try {
     await api.stopTask(id)
   } catch (e: any) {
-    toast(e.message || '停止养号任务失败', 'error')
+    if (!isUnmounted) toast(e?.message || '停止养号任务失败', 'error')
   } finally {
-    taskActionBusyId.value = ''
+    if (!isUnmounted) taskActionBusyId.value = ''
   }
 }
 
@@ -750,11 +827,11 @@ async function resumeWarmupTask(id: string) {
   taskActionBusyId.value = id
   try {
     await api.resumeTask(id)
-    toast('任务已恢复执行（已处理项自动跳过）', 'success')
+    if (!isUnmounted) toast('任务已恢复执行（已处理项自动跳过）', 'success')
   } catch (e: any) {
-    toast(e.message || '恢复养号任务失败', 'error')
+    if (!isUnmounted) toast(e?.message || '恢复养号任务失败', 'error')
   } finally {
-    taskActionBusyId.value = ''
+    if (!isUnmounted) taskActionBusyId.value = ''
   }
 }
 
@@ -763,12 +840,13 @@ async function cloneWarmupTask(id: string) {
   taskActionBusyId.value = id
   try {
     const t = await api.cloneTask(id)
+    if (isUnmounted) return
     toast('已复用该任务参数并启动新任务', 'success')
     store.detailTaskId = t.id
   } catch (e: any) {
-    toast(e.message || '克隆任务失败', 'error')
+    if (!isUnmounted) toast(e?.message || '克隆任务失败', 'error')
   } finally {
-    taskActionBusyId.value = ''
+    if (!isUnmounted) taskActionBusyId.value = ''
   }
 }
 
@@ -777,12 +855,13 @@ async function retryFailedWarmupTask(id: string) {
   taskActionBusyId.value = id
   try {
     const t = await api.retryFailedTask(id)
+    if (isUnmounted) return
     toast('已启动仅重跑失败项任务', 'success')
     store.detailTaskId = t.id
   } catch (e: any) {
-    toast(e.message || '重跑失败项失败', 'error')
+    if (!isUnmounted) toast(e?.message || '重跑失败项失败', 'error')
   } finally {
-    taskActionBusyId.value = ''
+    if (!isUnmounted) taskActionBusyId.value = ''
   }
 }
 
@@ -796,12 +875,12 @@ async function deleteWarmupTask(id: string) {
       confirmText: '确认删除',
       danger: true,
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     await api.deleteTask(id)
   } catch (e: any) {
-    toast(e.message || '删除养号任务失败', 'error')
+    if (!isUnmounted) toast(e?.message || '删除养号任务失败', 'error')
   } finally {
-    taskActionBusyId.value = ''
+    if (!isUnmounted) taskActionBusyId.value = ''
   }
 }
 </script>
@@ -1227,15 +1306,45 @@ async function deleteWarmupTask(id: string) {
             </div>
           </div>
 
-          <div class="flex justify-end">
+          <div
+            v-if="editingScheduleId"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-[6px] border border-[var(--accent-ring)] bg-[var(--accent-soft)]/50 px-2.5 py-1.5 text-[11px] text-[var(--accent)]"
+          >
+            <span class="truncate font-medium">正在编辑计划「{{ editingScheduleName }}」</span>
+            <button
+              type="button"
+              class="inline-flex cursor-pointer items-center gap-0.5 text-[11px] hover:underline"
+              @click="cancelEditSchedule"
+            >
+              <X class="h-3 w-3" />
+              取消编辑
+            </button>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-end gap-1.5">
+            <button
+              v-if="editingScheduleId"
+              type="button"
+              class="btn btn-xs"
+              :disabled="savingSchedule || (selectedIds.size === 0 && scheduleTags.size === 0)"
+              @click="saveDailySchedule(true)"
+            >
+              另存为新计划
+            </button>
             <button
               type="button"
               class="btn btn-accent btn-xs"
               :disabled="savingSchedule || (selectedIds.size === 0 && scheduleTags.size === 0)"
-              @click="saveDailySchedule"
+              @click="saveDailySchedule(false)"
             >
               <CalendarClock class="h-3.5 w-3.5" />
-              {{ savingSchedule ? '保存中…' : '保存为每日养号计划' }}
+              {{
+                savingSchedule
+                  ? '保存中…'
+                  : editingScheduleId
+                    ? '更新当前计划'
+                    : '保存为每日养号计划'
+              }}
             </button>
           </div>
         </div>
@@ -1253,7 +1362,8 @@ async function deleteWarmupTask(id: string) {
           <div
             v-for="s in warmupSchedules"
             :key="s.id"
-            class="rounded-[6px] bg-[var(--surface-alt)] p-3 text-xs"
+            class="rounded-[6px] bg-[var(--surface-alt)] p-3 text-xs transition-shadow"
+            :class="editingScheduleId === s.id ? 'ring-1 ring-[var(--accent)]' : ''"
           >
             <div class="flex items-center justify-between gap-2">
               <div class="min-w-0">

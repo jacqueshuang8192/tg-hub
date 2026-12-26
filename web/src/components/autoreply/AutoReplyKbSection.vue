@@ -5,7 +5,7 @@
  * 支持知识条目 CRUD、常驻核心背景标记、JSON/Markdown 批量导入、JSON 导出以及
  * 在线关键词召回 + 大模型模拟最终回复测试；变更后自动同步最新启用条目数给父级页签徽标。
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   ArrowRightLeft,
   BookOpen,
@@ -24,7 +24,7 @@ import {
 } from 'lucide-vue-next'
 import { api, type KnowledgeBaseEntry } from '../../api/client'
 import { useEscapeKey } from '../../composables/useEscapeKey'
-import { askConfirm, store, toast } from '../../stores/app'
+import { askConfirm, refreshAutoReplyRules, store, toast } from '../../stores/app'
 
 const emit = defineEmits<{ (e: 'update:enabled-count', count: number): void }>()
 
@@ -63,6 +63,7 @@ const showKbImportModal = ref(false)
 const kbImportText = ref('')
 const kbImportCategory = ref('产品与定价')
 const kbImporting = ref(false)
+const kbAiExtracting = ref(false)
 const kbImportFileInput = ref<HTMLInputElement | null>(null)
 const isKbMutationBusy = computed(
   () =>
@@ -71,26 +72,46 @@ const isKbMutationBusy = computed(
     kbBatchToggling.value ||
     kbBatchDeleting.value ||
     kbCatBusy.value ||
-    kbImporting.value,
+    kbImporting.value ||
+    kbAiExtracting.value,
 )
 useEscapeKey(
   () => showKbImportModal.value || showKbCatModal.value,
   () => {
     if (showKbCatModal.value && !kbCatBusy.value) showKbCatModal.value = false
-    else if (showKbImportModal.value && !kbImporting.value) showKbImportModal.value = false
+    else if (showKbImportModal.value && !kbImporting.value && !kbAiExtracting.value) {
+      showKbImportModal.value = false
+    }
   },
 )
 
 // 知识库在线匹配模拟器状态
 const kbTestQuery = ref('')
+const kbTestCategories = ref<string[]>([])
 const kbTestWithAi = ref(false)
 const kbTestPrompt = ref('')
 const kbTesting = ref(false)
+let kbTestSeq = 0
+let isUnmounted = false
 const kbTestResult = ref<{
   matched: KnowledgeBaseEntry[]
   context: string
   ai_reply: string | null
 } | null>(null)
+
+onBeforeUnmount(() => {
+  isUnmounted = true
+  kbLoadSeq += 1
+  kbTestSeq += 1
+})
+
+function toggleKbTestCategory(cat: string) {
+  if (kbTestCategories.value.includes(cat)) {
+    kbTestCategories.value = kbTestCategories.value.filter((c) => c !== cat)
+  } else {
+    kbTestCategories.value = [...kbTestCategories.value, cat]
+  }
+}
 
 const enabledKbCount = computed(() => kbEntries.value.filter((k) => k.enabled).length)
 
@@ -167,15 +188,16 @@ async function batchToggleSelectedKb(enable: boolean) {
   kbBatchToggling.value = true
   try {
     const res = await api.batchToggleKb(enable, ids)
+    if (isUnmounted) return
     await loadKbEntries(true)
     toast(
       `已${enable ? '启用' : '停用'} ${res.updated} 条所选知识库条目`,
       res.updated > 0 ? 'success' : 'info',
     )
   } catch (e: any) {
-    toast(e.message || '批量切换状态失败', 'error')
+    if (!isUnmounted) toast(e?.message || '批量切换状态失败', 'error')
   } finally {
-    kbBatchToggling.value = false
+    if (!isUnmounted) kbBatchToggling.value = false
   }
 }
 
@@ -183,25 +205,26 @@ async function batchDeleteSelectedKb() {
   if (!canEditKb.value || isKbMutationBusy.value) return
   const targets = visibleSelectedKbEntries.value
   if (targets.length === 0) return
-  const ok = await askConfirm({
-    title: `批量删除 ${targets.length} 条知识库条目`,
-    message: `确定永久删除已勾选的 ${targets.length} 条企业知识库条目？删除后 AI 自动回复与统一收件箱草稿将不再引用这些知识。`,
-    confirmText: `确认删除 (${targets.length})`,
-    danger: true,
-  })
-  if (!ok) return
   kbBatchDeleting.value = true
   try {
+    const ok = await askConfirm({
+      title: `批量删除 ${targets.length} 条知识库条目`,
+      message: `确定永久删除已勾选的 ${targets.length} 条企业知识库条目？删除后 AI 自动回复与统一收件箱草稿将不再引用这些知识。`,
+      confirmText: `确认删除 (${targets.length})`,
+      danger: true,
+    })
+    if (!ok || isUnmounted) return
     const ids = targets.map((k) => k.id)
     const res = await api.batchDeleteKb(ids)
+    if (isUnmounted) return
     if (kbEditingId.value && ids.includes(kbEditingId.value)) resetKbForm()
     selectedKbIds.value = selectedKbIds.value.filter((id) => !ids.includes(id))
     await loadKbEntries(true)
     toast(`已批量删除 ${res.deleted} 条知识库条目`, res.deleted > 0 ? 'success' : 'info')
   } catch (e: any) {
-    toast(e.message || '批量删除知识库失败', 'error')
+    if (!isUnmounted) toast(e?.message || '批量删除知识库失败', 'error')
   } finally {
-    kbBatchDeleting.value = false
+    if (!isUnmounted) kbBatchDeleting.value = false
   }
 }
 
@@ -221,37 +244,75 @@ async function submitKbCatManage() {
   if (kbCatAction.value === 'rename') {
     if (!to) return toast('请输入改名或合并后的目标分类名称', 'error')
     if (to === from) return toast('目标分类与原分类相同，无需修改', 'error')
-  } else {
-    const ok = await askConfirm({
-      title: `清空知识库分类「${from}」`,
-      message: `确定清空该分类下所有条目的分类标签？知识条目的标题、关键词与正文将被完整保留。`,
-      confirmText: '确认清空分类',
-      danger: true,
-    })
-    if (!ok) return
   }
   kbCatBusy.value = true
   try {
+    if (kbCatAction.value !== 'rename') {
+      const ok = await askConfirm({
+        title: `清空知识库分类「${from}」`,
+        message: `确定清空该分类下所有条目的分类标签？知识条目的标题、关键词与正文将被完整保留。`,
+        confirmText: '确认清空分类',
+        danger: true,
+      })
+      if (!ok || isUnmounted) return
+    }
     const res = await api.manageKbCategory({
       action: kbCatAction.value,
       from_category: from,
       to_category: kbCatAction.value === 'rename' ? to : '',
     })
+    if (isUnmounted) return
     if (kbCategoryFilter.value && kbCategoryFilter.value.toLowerCase() === from.toLowerCase()) {
       kbCategoryFilter.value = kbCatAction.value === 'rename' ? res.to_category : ''
     }
+    if (kbTestCategories.value.length > 0) {
+      const nextCats: string[] = []
+      const seenLower = new Set<string>()
+      for (const c of kbTestCategories.value) {
+        const mapped =
+          c.toLowerCase() === from.toLowerCase()
+            ? kbCatAction.value === 'rename'
+              ? res.to_category
+              : ''
+            : c
+        if (mapped && !seenLower.has(mapped.toLowerCase())) {
+          seenLower.add(mapped.toLowerCase())
+          nextCats.push(mapped)
+        }
+      }
+      kbTestCategories.value = nextCats
+    }
     showKbCatModal.value = false
-    await loadKbEntries(true)
+    const updatedRules = res.updated_rules || 0
+    const updatedBots = res.updated_bots || 0
+    const postLoads: Promise<unknown>[] = [loadKbEntries(true)]
+    if (updatedRules > 0) postLoads.push(refreshAutoReplyRules().catch(() => {}))
+    if (updatedBots > 0 && store.role !== 'support') {
+      postLoads.push(
+        api
+          .listBots()
+          .then((r) => {
+            if (!isUnmounted) store.managedBots = r.bots || []
+          })
+          .catch(() => {}),
+      )
+    }
+    await Promise.all(postLoads)
+    if (isUnmounted) return
+    const linkedParts: string[] = []
+    if (updatedRules > 0) linkedParts.push(`${updatedRules} 条自动回复规则`)
+    if (updatedBots > 0) linkedParts.push(`${updatedBots} 个 Bot`)
+    const linkedSuffix = linkedParts.length > 0 ? `，同步更新 ${linkedParts.join('、')}` : ''
     toast(
       kbCatAction.value === 'rename'
-        ? `已将「${res.from_category}」统一为「${res.to_category}」（更新 ${res.updated} 条条目）`
-        : `已清空 ${res.updated} 条条目的分类「${res.from_category}」`,
-      res.updated > 0 ? 'success' : 'info',
+        ? `已将「${res.from_category}」统一为「${res.to_category}」（更新 ${res.updated} 条条目${linkedSuffix}）`
+        : `已清空 ${res.updated} 条条目的分类「${res.from_category}」${linkedSuffix ? `（${linkedSuffix.slice(1)}）` : ''}`,
+      res.updated > 0 || updatedRules > 0 || updatedBots > 0 ? 'success' : 'info',
     )
   } catch (e: any) {
-    toast(e.message || '知识库分类治理失败', 'error')
+    if (!isUnmounted) toast(e?.message || '知识库分类治理失败', 'error')
   } finally {
-    kbCatBusy.value = false
+    if (!isUnmounted) kbCatBusy.value = false
   }
 }
 
@@ -265,30 +326,31 @@ async function batchToggleVisibleKb(enable: boolean) {
   if (!canEditKb.value || isKbMutationBusy.value) return
   const targets = enable ? disabledVisibleKb.value : enabledVisibleKb.value
   if (targets.length === 0) return
-  const ok = await askConfirm({
-    title: enable ? `批量启用 ${targets.length} 条知识库条目` : `批量停用 ${targets.length} 条知识库条目`,
-    message: enable
-      ? `确定立即启用当前${hasKbFilters.value ? '筛选范围内的' : '全部已停用的'} ${targets.length} 条企业知识库条目？AI 自动回复与收件箱草稿将即时召回生效。`
-      : `确定立即停用当前${hasKbFilters.value ? '筛选范围内的' : '全部启用中的'} ${targets.length} 条企业知识库条目？（适用于活动下线或口径修订期间，可随时一键恢复）`,
-    confirmText: enable ? '确认全部启用' : '确认全部停用',
-    danger: !enable,
-  })
-  if (!ok) return
   kbBatchToggling.value = true
   try {
+    const ok = await askConfirm({
+      title: enable ? `批量启用 ${targets.length} 条知识库条目` : `批量停用 ${targets.length} 条知识库条目`,
+      message: enable
+        ? `确定立即启用当前${hasKbFilters.value ? '筛选范围内的' : '全部已停用的'} ${targets.length} 条企业知识库条目？AI 自动回复与收件箱草稿将即时召回生效。`
+        : `确定立即停用当前${hasKbFilters.value ? '筛选范围内的' : '全部启用中的'} ${targets.length} 条企业知识库条目？（适用于活动下线或口径修订期间，可随时一键恢复）`,
+      confirmText: enable ? '确认全部启用' : '确认全部停用',
+      danger: !enable,
+    })
+    if (!ok || isUnmounted) return
     const res = await api.batchToggleKb(
       enable,
       hasKbFilters.value ? targets.map((k) => k.id) : [],
     )
+    if (isUnmounted) return
     await loadKbEntries(true)
     toast(
       `已${enable ? '启用' : '停用'} ${res.updated} 条知识库条目`,
       res.updated > 0 ? 'success' : 'info',
     )
   } catch (e: any) {
-    toast(e.message || '批量切换知识库状态失败', 'error')
+    if (!isUnmounted) toast(e?.message || '批量切换知识库状态失败', 'error')
   } finally {
-    kbBatchToggling.value = false
+    if (!isUnmounted) kbBatchToggling.value = false
   }
 }
 
@@ -297,21 +359,31 @@ async function loadKbEntries(silent = false) {
   kbLoading.value = true
   try {
     const list = await api.listKb()
-    if (seq !== kbLoadSeq) return
+    if (isUnmounted || seq !== kbLoadSeq) return
     kbEntries.value = list
     const liveIds = new Set(list.map((k) => k.id))
     selectedKbIds.value = selectedKbIds.value.filter((id) => liveIds.has(id))
+    if (kbEditingId.value && !liveIds.has(kbEditingId.value)) {
+      kbEditingId.value = null
+    }
     if (
       kbCategoryFilter.value &&
       !list.some((k) => (k.category || '').trim() === kbCategoryFilter.value)
     ) {
       kbCategoryFilter.value = ''
     }
+    if (kbTestCategories.value.length > 0) {
+      const liveCats = new Set(list.map((k) => (k.category || '').trim()).filter(Boolean))
+      const pruned = kbTestCategories.value.filter((c) => liveCats.has(c))
+      if (pruned.length !== kbTestCategories.value.length) {
+        kbTestCategories.value = pruned
+      }
+    }
     emit('update:enabled-count', enabledKbCount.value)
   } catch (e: any) {
-    if (seq === kbLoadSeq && !silent) toast(e.message || '加载知识库失败', 'error')
+    if (!isUnmounted && seq === kbLoadSeq && !silent) toast(e?.message || '加载知识库失败', 'error')
   } finally {
-    if (seq === kbLoadSeq) kbLoading.value = false
+    if (!isUnmounted && seq === kbLoadSeq) kbLoading.value = false
   }
 }
 
@@ -351,7 +423,7 @@ function cloneKbEntry(entry: KnowledgeBaseEntry) {
 
 async function onLoadKbImportFile(e: Event) {
   const input = e.target as HTMLInputElement
-  if (kbImporting.value) {
+  if (kbImporting.value || kbAiExtracting.value) {
     input.value = ''
     return
   }
@@ -390,6 +462,7 @@ async function submitKbEntry() {
       ? Math.min(999, Math.floor(parsedKbPriority))
       : 10
   kbSaving.value = true
+  const wasEditing = Boolean(kbEditingId.value)
   try {
     await api.saveKb({
       id: kbEditingId.value || undefined,
@@ -401,13 +474,14 @@ async function submitKbEntry() {
       enabled: kbEnabled.value,
       priority: effectiveKbPriority,
     })
-    toast(kbEditingId.value ? '知识条目已更新（AI 自动回复与收件箱实时生效）' : '知识条目已添加', 'success')
+    if (isUnmounted) return
+    toast(wasEditing ? '知识条目已更新（AI 自动回复与收件箱实时生效）' : '知识条目已添加', 'success')
     resetKbForm()
     await loadKbEntries(true)
   } catch (e: any) {
-    toast(e.message || '保存知识条目失败', 'error')
+    if (!isUnmounted) toast(e?.message || '保存知识条目失败', 'error')
   } finally {
-    kbSaving.value = false
+    if (!isUnmounted) kbSaving.value = false
   }
 }
 
@@ -425,35 +499,37 @@ async function toggleKbEntry(entry: KnowledgeBaseEntry) {
       enabled: !entry.enabled,
       priority: entry.priority,
     })
+    if (isUnmounted) return
     await loadKbEntries(true)
     toast(`知识条目「${entry.title}」已${!entry.enabled ? '启用' : '停用'}`, 'info')
   } catch (e: any) {
-    toast(e.message || '切换失败', 'error')
+    if (!isUnmounted) toast(e?.message || '切换失败', 'error')
   } finally {
-    kbBusyId.value = ''
+    if (!isUnmounted) kbBusyId.value = ''
   }
 }
 
 async function removeKbEntry(entry: KnowledgeBaseEntry) {
   if (isKbMutationBusy.value) return
-  const ok = await askConfirm({
-    title: `删除知识条目「${entry.title}」`,
-    message: '删除后 AI 自动回复与统一收件箱 AI 草稿将不再引用该条知识。确认删除？',
-    confirmText: '确认删除',
-    danger: true,
-  })
-  if (!ok) return
   kbBusyId.value = entry.id
   try {
+    const ok = await askConfirm({
+      title: `删除知识条目「${entry.title}」`,
+      message: '删除后 AI 自动回复与统一收件箱 AI 草稿将不再引用该条知识。确认删除？',
+      confirmText: '确认删除',
+      danger: true,
+    })
+    if (!ok || isUnmounted) return
     await api.deleteKb(entry.id)
+    if (isUnmounted) return
     selectedKbIds.value = selectedKbIds.value.filter((id) => id !== entry.id)
     if (kbEditingId.value === entry.id) resetKbForm()
     await loadKbEntries(true)
     toast('知识条目已删除', 'success')
   } catch (e: any) {
-    toast(e.message || '删除失败', 'error')
+    if (!isUnmounted) toast(e?.message || '删除失败', 'error')
   } finally {
-    kbBusyId.value = ''
+    if (!isUnmounted) kbBusyId.value = ''
   }
 }
 
@@ -465,18 +541,18 @@ async function submitKbBulkImport() {
       raw_text: kbImportText.value,
       default_category: kbImportCategory.value.trim(),
     })
+    if (isUnmounted) return
     toast(`已批量导入 ${res.imported} 条企业知识库条目`, 'success')
     kbImportText.value = ''
     showKbImportModal.value = false
     await loadKbEntries(true)
   } catch (e: any) {
-    toast(e.message || '批量导入知识库失败', 'error')
+    if (!isUnmounted) toast(e?.message || '批量导入知识库失败', 'error')
   } finally {
-    kbImporting.value = false
+    if (!isUnmounted) kbImporting.value = false
   }
 }
 
-const kbAiExtracting = ref(false)
 async function runAiExtractKbFromRawDoc() {
   if (kbAiExtracting.value || kbImporting.value) return
   const raw = kbImportText.value.trim()
@@ -490,12 +566,13 @@ async function runAiExtractKbFromRawDoc() {
       default_category: kbImportCategory.value.trim(),
       max_count: 10,
     })
+    if (isUnmounted) return
     kbImportText.value = JSON.stringify(res.items, null, 2)
     toast(`AI 已拆解提炼 ${res.count} 条结构化 FAQ，核对无误后点击「确认批量导入」即可入库`, 'success')
   } catch (e: any) {
-    toast(e.message || 'AI 拆解文档失败', 'error')
+    if (!isUnmounted) toast(e?.message || 'AI 拆解文档失败', 'error')
   } finally {
-    kbAiExtracting.value = false
+    if (!isUnmounted) kbAiExtracting.value = false
   }
 }
 
@@ -525,17 +602,20 @@ function exportKbJson() {
 async function runKbTest() {
   if (kbTesting.value) return
   if (!kbTestQuery.value.trim()) return toast('请输入模拟客户提问内容', 'error')
+  const seq = ++kbTestSeq
   kbTesting.value = true
   try {
-    kbTestResult.value = await api.testKb({
+    const res = await api.testKb({
       query: kbTestQuery.value.trim(),
       with_ai: kbTestWithAi.value,
       rule_prompt: kbTestPrompt.value.trim() || undefined,
+      categories: kbTestCategories.value.length > 0 ? kbTestCategories.value : undefined,
     })
+    if (!isUnmounted && seq === kbTestSeq) kbTestResult.value = res
   } catch (e: any) {
-    toast(e.message || '模拟匹配失败', 'error')
+    if (!isUnmounted && seq === kbTestSeq) toast(e?.message || '模拟匹配失败', 'error')
   } finally {
-    kbTesting.value = false
+    if (!isUnmounted && seq === kbTestSeq) kbTesting.value = false
   }
 }
 </script>
@@ -904,6 +984,34 @@ async function runKbTest() {
           ></textarea>
         </div>
 
+        <div v-if="kbCategoriesWithCounts.length > 0" class="space-y-1.5">
+          <div class="flex items-center justify-between text-xs">
+            <span class="font-medium text-[var(--ink-secondary)]">
+              模拟限定知识库分类（留空=全库，验证 Bot / 规则分库隔离效果）
+            </span>
+            <button
+              v-if="kbTestCategories.length > 0"
+              type="button"
+              class="text-[11px] text-[var(--accent)] hover:underline"
+              @click="kbTestCategories = []"
+            >
+              清空筛选
+            </button>
+          </div>
+          <div class="flex flex-wrap gap-1.5">
+            <button
+              v-for="item in kbCategoriesWithCounts"
+              :key="item.category"
+              type="button"
+              class="btn btn-xs"
+              :class="kbTestCategories.includes(item.category) ? 'btn-primary' : ''"
+              @click="toggleKbTestCategory(item.category)"
+            >
+              {{ item.category }} ({{ item.count }})
+            </button>
+          </div>
+        </div>
+
         <label class="flex cursor-pointer items-center gap-2 text-xs text-[var(--ink)]">
           <input v-model="kbTestWithAi" type="checkbox" />
           <Sparkles class="h-3.5 w-3.5 text-violet-500" />
@@ -1087,7 +1195,7 @@ async function runKbTest() {
       class="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      @click.self="!kbImporting && (showKbImportModal = false)"
+      @click.self="!kbImporting && !kbAiExtracting && (showKbImportModal = false)"
     >
       <div class="modal-panel w-full max-w-xl space-y-4 p-6">
         <div>
@@ -1135,11 +1243,11 @@ async function runKbTest() {
           ></textarea>
         </div>
         <div class="flex justify-end gap-2">
-          <button type="button" class="btn" :disabled="kbImporting" @click="showKbImportModal = false">取消</button>
+          <button type="button" class="btn" :disabled="kbImporting || kbAiExtracting" @click="showKbImportModal = false">取消</button>
           <button
             type="button"
             class="btn btn-primary"
-            :disabled="kbImporting || !kbImportText.trim()"
+            :disabled="kbImporting || kbAiExtracting || !kbImportText.trim()"
             @click="submitKbBulkImport"
           >
             <Upload class="h-3.5 w-3.5" />

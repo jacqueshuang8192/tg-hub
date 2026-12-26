@@ -2,7 +2,7 @@
 /**
  * 账号安全管理弹窗组件（活跃登录设备查看/踢出 + 两步验证 2FA 云密码管理）。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { Ban, BookUser, Camera, Database, Download, Globe, KeyRound, Laptop, Megaphone, Search, ShieldCheck, Trash2, UserPlus } from 'lucide-vue-next'
 import {
   accountLabel,
@@ -173,10 +173,17 @@ const twoFaBusy = ref(false)
 const clearingDrafts = ref(false)
 let devicesSeq = 0
 let twoFaSeq = 0
+let isUnmounted = false
+
+const isCurrentAccountUnavailable = computed(
+  () =>
+    Boolean(props.account) &&
+    (props.account!.status === '登录失效' || props.account!.status === '疑似冻结'),
+)
 
 watch(
-  () => props.account,
-  (acc) => {
+  () => props.account?.id ?? null,
+  (accId) => {
     devicesSeq += 1
     twoFaSeq += 1
     blockedSeq += 1
@@ -186,7 +193,9 @@ watch(
     twoFaNewPass.value = ''
     twoFaHint.value = ''
     contactsSearch.value = ''
-    if (!acc) {
+    newContactPhone.value = ''
+    newContactName.value = ''
+    if (!accId) {
       devicesLoading.value = false
       twoFaLoading.value = false
       blockedLoading.value = false
@@ -196,6 +205,7 @@ watch(
     }
     activeTab.value = 'devices'
     devicesList.value = []
+    webSessionsList.value = []
     twoFaStatus.value = null
     blockedList.value = []
     blockedTotal.value = 0
@@ -205,9 +215,20 @@ watch(
     personalChannelChoice.value = ''
     showEditProfile.value = false
     contactsList.value = []
-    loadDevices()
+    if (!isCurrentAccountUnavailable.value) {
+      loadDevices()
+    }
   },
 )
+
+onBeforeUnmount(() => {
+  isUnmounted = true
+  devicesSeq += 1
+  twoFaSeq += 1
+  blockedSeq += 1
+  privacySeq += 1
+  contactsSeq += 1
+})
 
 /** 查询当前账号的 5 项核心 Telegram 隐私设置及实时个人资料快照。 */
 async function loadPrivacy() {
@@ -272,11 +293,11 @@ async function loadPrivacy() {
       noncontact_peers_paid_stars: Math.max(0, Math.min(10000, Number(res.noncontact_peers_paid_stars || 0))),
     }
   } catch (e: any) {
-    if (seq === privacySeq && props.account?.id === targetId) {
-      toast(e.message || '读取账号隐私设置失败', 'error')
+    if (!isUnmounted && seq === privacySeq && props.account?.id === targetId) {
+      toast(e?.message || '读取账号隐私设置失败', 'error')
     }
   } finally {
-    if (seq === privacySeq) privacyLoading.value = false
+    if (!isUnmounted && seq === privacySeq) privacyLoading.value = false
   }
 }
 
@@ -310,9 +331,22 @@ async function submitLiveProfileEdit(clearBirthday = false) {
   const ln = editProfLast.value.trim()
   const ab = editProfAbout.value.trim()
   const un = editProfUsername.value.trim().replace(/^@+/, '')
-  if (fn !== (cur.first_name || '')) payload.first_name = fn
-  if (ln !== (cur.last_name || '')) payload.last_name = ln
-  if (ab !== (cur.about || '')) payload.about = ab
+  const maxBioLen = cur.is_premium ? 140 : 70
+  if (fn !== (cur.first_name || '')) {
+    if (!fn) return toast('名字（First Name）不能为空', 'error')
+    if (fn.length > 64) return toast('名字长度不能超过 64 字符（按 Telegram UTF-16 计数）', 'error')
+    payload.first_name = fn
+  }
+  if (ln !== (cur.last_name || '')) {
+    if (ln.length > 64) return toast('姓氏长度不能超过 64 字符（按 Telegram UTF-16 计数）', 'error')
+    payload.last_name = ln
+  }
+  if (ab !== (cur.about || '')) {
+    if (ab.length > maxBioLen) {
+      return toast(`个人简介不能超过 ${maxBioLen} 字符（按 Telegram UTF-16 计数）`, 'error')
+    }
+    payload.about = ab
+  }
   if (un !== (cur.username || '')) payload.username = un
   if (clearBirthday) {
     payload.birthday = { clear: true }
@@ -323,7 +357,15 @@ async function submitLiveProfileEdit(clearBirthday = false) {
     if (bm || bd || by) {
       const mNum = Number(bm)
       const dNum = Number(bd)
-      const yNum = by ? Number(by) : null
+      let yNum: number | null = null
+      if (by) {
+        const parsedY = Number(by)
+        const maxYear = Math.max(2025, new Date().getFullYear())
+        if (!Number.isInteger(parsedY) || parsedY < 1900 || parsedY > maxYear) {
+          return toast(`生日年份请填写 1900–${maxYear} 之间的整数（或留空隐藏年份）`, 'error')
+        }
+        yNum = parsedY
+      }
       if (!Number.isInteger(mNum) || mNum < 1 || mNum > 12) {
         return toast('生日月份请填写 1–12', 'error')
       }
@@ -352,15 +394,16 @@ async function submitLiveProfileEdit(clearBirthday = false) {
   savingLiveProfile.value = true
   try {
     const res = await api.updateAccountLiveProfile(targetId, payload)
+    if (isUnmounted) return
     toast(res.message || '账号资料已同步更新', 'success')
-    showEditProfile.value = false
     if (props.account?.id === targetId) {
+      showEditProfile.value = false
       await loadPrivacy()
     }
   } catch (e: any) {
-    toast(e?.message || '修改在线资料失败', 'error')
+    if (!isUnmounted) toast(e?.message || '修改在线资料失败', 'error')
   } finally {
-    savingLiveProfile.value = false
+    if (!isUnmounted) savingLiveProfile.value = false
   }
 }
 
@@ -374,34 +417,37 @@ async function onSelectLiveAvatar(ev: Event) {
   updatingAvatar.value = true
   try {
     const res = await api.updateAccountAvatar(targetId, file, { clear_old: avatarClearOld.value })
+    if (isUnmounted) return
     toast(res.message || '账号头像已更新', 'success')
     if (props.account?.id === targetId) await loadPrivacy()
   } catch (e: any) {
-    toast(e?.message || '更换账号头像失败', 'error')
+    if (!isUnmounted) toast(e?.message || '更换账号头像失败', 'error')
   } finally {
-    updatingAvatar.value = false
+    if (!isUnmounted) updatingAvatar.value = false
   }
 }
 
 async function clearAccountAvatars() {
   if (!props.account || updatingAvatar.value) return
-  const ok = await askConfirm({
-    title: '清空历史头像',
-    message: `确定删除「${accountLabel(props.account)}」的全部 Telegram 历史头像？`,
-    confirmText: '确认清空',
-    danger: true,
-  })
-  if (!ok) return
   const targetId = props.account.id
+  const label = accountLabel(props.account)
   updatingAvatar.value = true
   try {
+    const ok = await askConfirm({
+      title: '清空历史头像',
+      message: `确定删除「${label}」的全部 Telegram 历史头像？`,
+      confirmText: '确认清空',
+      danger: true,
+    })
+    if (!ok || isUnmounted || props.account?.id !== targetId) return
     const res = await api.updateAccountAvatar(targetId, null, { remove: true, clear_old: true })
+    if (isUnmounted) return
     toast(res.message || '已清空历史头像', 'success')
     if (props.account?.id === targetId) await loadPrivacy()
   } catch (e: any) {
-    toast(e?.message || '清除头像失败', 'error')
+    if (!isUnmounted) toast(e?.message || '清除头像失败', 'error')
   } finally {
-    updatingAvatar.value = false
+    if (!isUnmounted) updatingAvatar.value = false
   }
 }
 
@@ -418,12 +464,13 @@ async function savePersonalChannel(forceUnbind = false) {
       channel_id: matched ? matched.id : null,
       access_hash: matched?.access_hash ?? null,
     })
+    if (isUnmounted) return
     toast(res.message || '主页展示频道已更新', 'success')
     if (props.account?.id === targetId) await loadPrivacy()
   } catch (e: any) {
-    toast(e?.message || '更新主页展示频道失败（需为该账号创建的公开频道）', 'error')
+    if (!isUnmounted) toast(e?.message || '更新主页展示频道失败（需为该账号创建的公开频道）', 'error')
   } finally {
-    savingPersonalChannel.value = false
+    if (!isUnmounted) savingPersonalChannel.value = false
   }
 }
 
@@ -455,14 +502,15 @@ async function submitPrivacyUpdate() {
         Math.min(10000, Math.floor(Number(privacyForm.value.noncontact_peers_paid_stars) || 0)),
       ),
     })
+    if (isUnmounted) return
     toast(res.message || '账号隐私设置已保存', 'success')
     if (props.account?.id === targetId) {
       await loadPrivacy()
     }
   } catch (e: any) {
-    toast(e.message || '保存隐私设置失败', 'error')
+    if (!isUnmounted) toast(e?.message || '保存隐私设置失败', 'error')
   } finally {
-    privacySaving.value = false
+    if (!isUnmounted) privacySaving.value = false
   }
 }
 
@@ -477,11 +525,11 @@ async function loadContacts() {
     if (seq !== contactsSeq || props.account?.id !== targetId) return
     contactsList.value = res.contacts || []
   } catch (e: any) {
-    if (seq === contactsSeq && props.account?.id === targetId) {
-      toast(e.message || '读取账号通讯录失败', 'error')
+    if (!isUnmounted && seq === contactsSeq && props.account?.id === targetId) {
+      toast(e?.message || '读取账号通讯录失败', 'error')
     }
   } finally {
-    if (seq === contactsSeq) contactsLoading.value = false
+    if (!isUnmounted && seq === contactsSeq) contactsLoading.value = false
   }
 }
 
@@ -518,7 +566,7 @@ function exportContactsCsv() {
   document.body.appendChild(a)
   a.click()
   document.body.removeChild(a)
-  URL.revokeObjectURL(url)
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
   toast(`已导出 ${rowsSrc.length} 条通讯录联系人 CSV`, 'success')
 }
 
@@ -526,6 +574,11 @@ async function syncContactsToCrmPool() {
   if (!props.account || contactsSyncing.value) return
   const src = filteredContacts.value.filter((c) => !c.is_bot)
   if (src.length === 0) return toast('当前筛选下没有可同步的非机器人联系人', 'info')
+  const rawSyncTag = contactsSyncTag.value.trim()
+  const cleanSyncTag = rawSyncTag.replace(/^#+/, '').replace(/[\u0000-\u001F\u007F]/g, '').trim()
+  if (rawSyncTag && !cleanSyncTag) {
+    return toast('同步标签格式无效（请勿仅包含 # 或控制字符；留空将使用默认「通讯录」）', 'error')
+  }
   contactsSyncing.value = true
   try {
     const label = `通讯录 · ${accountLabel(props.account)}`
@@ -541,12 +594,13 @@ async function syncContactsToCrmPool() {
       is_premium: c.is_premium,
       source_group: label,
     }))
-    const res = await api.saveLeadPool(payload, contactsSyncTag.value.trim() || '通讯录')
+    const res = await api.saveLeadPool(payload, cleanSyncTag || '通讯录')
+    if (isUnmounted) return
     toast(`已将 ${res.saved} 位通讯录联系人同步至 CRM 线索池（总计 ${res.total} 条）`, 'success')
   } catch (e: any) {
-    toast(e.message || '同步至 CRM 线索池失败', 'error')
+    if (!isUnmounted) toast(e?.message || '同步至 CRM 线索池失败', 'error')
   } finally {
-    contactsSyncing.value = false
+    if (!isUnmounted) contactsSyncing.value = false
   }
 }
 
@@ -560,8 +614,11 @@ async function submitAddContact() {
   addingContact.value = true
   try {
     const res = await api.addAccountContact(targetId, { phone, first_name: name })
-    newContactPhone.value = ''
-    newContactName.value = ''
+    if (isUnmounted) return
+    if (props.account?.id === targetId) {
+      newContactPhone.value = ''
+      newContactName.value = ''
+    }
     if (res.matched && res.contact) {
       toast(`已添加联系人「${res.contact.name}」${res.contact.username ? ` (@${res.contact.username})` : ''}`, 'success')
       if (props.account?.id === targetId) await loadContacts()
@@ -569,34 +626,37 @@ async function submitAddContact() {
       toast('已提交导入，但该手机号未匹配到公开注册的 Telegram 用户', 'info')
     }
   } catch (e: any) {
-    toast(e.message || '添加通讯录联系人失败', 'error')
+    if (!isUnmounted) toast(e?.message || '添加通讯录联系人失败', 'error')
   } finally {
-    addingContact.value = false
+    if (!isUnmounted) addingContact.value = false
   }
 }
 
 async function removeContact(c: AccountContactItem) {
   if (!props.account || deletingContactId.value !== null) return
   const targetId = props.account.id
-  const ok = await askConfirm({
-    title: '删除通讯录联系人',
-    message: `确定从当前账号的 Telegram 通讯录移除「${c.name}${c.username ? ` (@${c.username})` : ''}」？`,
-    confirmText: '确认删除',
-    danger: true,
-  })
-  if (!ok || !props.account || props.account.id !== targetId) return
   deletingContactId.value = c.user_id
   try {
+    const ok = await askConfirm({
+      title: '删除通讯录联系人',
+      message: `确定从当前账号的 Telegram 通讯录移除「${c.name}${c.username ? ` (@${c.username})` : ''}」？`,
+      confirmText: '确认删除',
+      danger: true,
+    })
+    if (!ok || isUnmounted || !props.account || props.account.id !== targetId) return
     await api.deleteAccountContact(targetId, {
       user_id: c.user_id,
       access_hash: c.access_hash,
     })
-    contactsList.value = contactsList.value.filter((x) => x.user_id !== c.user_id)
+    if (isUnmounted) return
+    if (props.account?.id === targetId) {
+      contactsList.value = contactsList.value.filter((x) => x.user_id !== c.user_id)
+    }
     toast(`已从通讯录删除「${c.name}」`, 'success')
   } catch (e: any) {
-    toast(e.message || '删除联系人失败', 'error')
+    if (!isUnmounted) toast(e?.message || '删除联系人失败', 'error')
   } finally {
-    if (deletingContactId.value === c.user_id) deletingContactId.value = null
+    if (!isUnmounted && deletingContactId.value === c.user_id) deletingContactId.value = null
   }
 }
 
@@ -612,11 +672,11 @@ async function loadBlockedPeers() {
     blockedList.value = res.items || []
     blockedTotal.value = res.total || blockedList.value.length
   } catch (e: any) {
-    if (seq === blockedSeq && props.account?.id === targetId) {
-      toast(e.message || '读取黑名单列表失败', 'error')
+    if (!isUnmounted && seq === blockedSeq && props.account?.id === targetId) {
+      toast(e?.message || '读取黑名单列表失败', 'error')
     }
   } finally {
-    if (seq === blockedSeq) {
+    if (!isUnmounted && seq === blockedSeq) {
       blockedLoading.value = false
     }
   }
@@ -626,26 +686,29 @@ async function loadBlockedPeers() {
 async function unblockPeer(item: BlockedPeerItem) {
   if (!props.account || unblockingPeerId.value !== null) return
   const targetId = props.account.id
-  const ok = await askConfirm({
-    title: '解除 Telegram 原生拉黑',
-    message: `确定将「${item.name}${item.username ? ` (@${item.username})` : ''}」移出当前账号的 Telegram 黑名单？`,
-    confirmText: '确认解除拉黑',
-  })
-  if (!ok || !props.account || props.account.id !== targetId) return
   unblockingPeerId.value = item.peer_id
   try {
+    const ok = await askConfirm({
+      title: '解除 Telegram 原生拉黑',
+      message: `确定将「${item.name}${item.username ? ` (@${item.username})` : ''}」移出当前账号的 Telegram 黑名单？`,
+      confirmText: '确认解除拉黑',
+    })
+    if (!ok || isUnmounted || !props.account || props.account.id !== targetId) return
     const res = await api.unblockAccountPeer(targetId, {
       peer_id: item.peer_id,
       peer_kind: item.peer_kind,
       access_hash: item.access_hash,
     })
-    blockedList.value = blockedList.value.filter((x) => x.peer_id !== item.peer_id)
-    blockedTotal.value = Math.max(0, blockedTotal.value - 1)
+    if (isUnmounted) return
+    if (props.account?.id === targetId) {
+      blockedList.value = blockedList.value.filter((x) => x.peer_id !== item.peer_id)
+      blockedTotal.value = Math.max(0, blockedTotal.value - 1)
+    }
     toast(res.message || '已解除拉黑', 'success')
   } catch (e: any) {
-    toast(e.message || '解除拉黑失败', 'error')
+    if (!isUnmounted) toast(e?.message || '解除拉黑失败', 'error')
   } finally {
-    if (unblockingPeerId.value === item.peer_id) unblockingPeerId.value = null
+    if (!isUnmounted && unblockingPeerId.value === item.peer_id) unblockingPeerId.value = null
   }
 }
 
@@ -668,11 +731,11 @@ async function loadDevices() {
     }
     webSessionsList.value = webRes.web_sessions || []
   } catch (e: any) {
-    if (seq === devicesSeq && props.account?.id === targetId) {
-      toast(e.message || '读取登录设备失败', 'error')
+    if (!isUnmounted && seq === devicesSeq && props.account?.id === targetId) {
+      toast(e?.message || '读取登录设备失败', 'error')
     }
   } finally {
-    if (seq === devicesSeq) {
+    if (!isUnmounted && seq === devicesSeq) {
       devicesLoading.value = false
     }
   }
@@ -685,37 +748,39 @@ async function saveAuthTtlDays() {
   savingAuthTtl.value = true
   try {
     const res = await api.setAccountDeviceTtl(targetId, days)
+    if (isUnmounted) return
     toast(res.message || `不活跃会话自动下线周期已设为 ${days} 天`, 'success')
   } catch (e: any) {
-    toast(e?.message || '更新不活跃会话下线周期失败', 'error')
+    if (!isUnmounted) toast(e?.message || '更新不活跃会话下线周期失败', 'error')
   } finally {
-    savingAuthTtl.value = false
+    if (!isUnmounted) savingAuthTtl.value = false
   }
 }
 
 async function kickWebSession(hash?: string | null) {
   if (!props.account || kickingWebSession.value) return
   const targetId = props.account.id
-  const ok = await askConfirm({
-    title: hash ? '断开该第三方网站授权' : '断开全部第三方网站授权',
-    message: hash
-      ? '确定撤销此账号在该网站的 Telegram Login 登录授权？'
-      : '确定断开该账号在所有第三方网站的 Telegram Login Widget 登录会话？',
-    confirmText: '确认断开',
-    danger: true,
-  })
-  if (!ok || !props.account || props.account.id !== targetId) return
   kickingWebSession.value = true
   try {
+    const ok = await askConfirm({
+      title: hash ? '断开该第三方网站授权' : '断开全部第三方网站授权',
+      message: hash
+        ? '确定撤销此账号在该网站的 Telegram Login 登录授权？'
+        : '确定断开该账号在所有第三方网站的 Telegram Login Widget 登录会话？',
+      confirmText: '确认断开',
+      danger: true,
+    })
+    if (!ok || isUnmounted || !props.account || props.account.id !== targetId) return
     const res = await api.kickAccountWebSessions(targetId, hash)
+    if (isUnmounted) return
     toast(res.message || '已断开第三方网站授权', 'success')
     if (props.account?.id === targetId) {
       await loadDevices()
     }
   } catch (e: any) {
-    toast(e?.message || '断开网站授权失败', 'error')
+    if (!isUnmounted) toast(e?.message || '断开网站授权失败', 'error')
   } finally {
-    kickingWebSession.value = false
+    if (!isUnmounted) kickingWebSession.value = false
   }
 }
 
@@ -723,26 +788,27 @@ async function kickWebSession(hash?: string | null) {
 async function kickDevice(hash?: string | null) {
   if (!props.account || kickingDevice.value) return
   const targetId = props.account.id
-  const ok = await askConfirm({
-    title: hash ? '踢出该登录设备' : '踢出全部其他设备',
-    message: hash
-      ? '确定强制下线该设备？此操作会立即撤销该设备的登录会话。'
-      : '确定下线除当前会话之外的所有其他登录设备？',
-    confirmText: '确认踢出',
-    danger: true,
-  })
-  if (!ok || !props.account || props.account.id !== targetId) return
   kickingDevice.value = true
   try {
+    const ok = await askConfirm({
+      title: hash ? '踢出该登录设备' : '踢出全部其他设备',
+      message: hash
+        ? '确定强制下线该设备？此操作会立即撤销该设备的登录会话。'
+        : '确定下线除当前会话之外的所有其他登录设备？',
+      confirmText: '确认踢出',
+      danger: true,
+    })
+    if (!ok || isUnmounted || !props.account || props.account.id !== targetId) return
     const res = await api.kickAccountDevices(targetId, hash)
+    if (isUnmounted) return
     toast(res.message, 'success')
     if (props.account?.id === targetId) {
       await loadDevices()
     }
   } catch (e: any) {
-    toast(e.message || '踢出设备失败', 'error')
+    if (!isUnmounted) toast(e?.message || '踢出设备失败', 'error')
   } finally {
-    kickingDevice.value = false
+    if (!isUnmounted) kickingDevice.value = false
   }
 }
 
@@ -758,11 +824,11 @@ async function loadTwoFa() {
     twoFaStatus.value = res
     twoFaHint.value = res.hint || ''
   } catch (e: any) {
-    if (seq === twoFaSeq && props.account?.id === targetId) {
-      toast(e.message || '读取 2FA 状态失败', 'error')
+    if (!isUnmounted && seq === twoFaSeq && props.account?.id === targetId) {
+      toast(e?.message || '读取 2FA 状态失败', 'error')
     }
   } finally {
-    if (seq === twoFaSeq) {
+    if (!isUnmounted && seq === twoFaSeq) {
       twoFaLoading.value = false
     }
   }
@@ -778,87 +844,104 @@ async function submitTwoFaUpdate(disable = false) {
   if (!disable && twoFaNewPass.value.trim().length < 4) {
     return toast('新两步验证密码至少 4 位字符', 'error')
   }
-  const ok = await askConfirm({
-    title: disable ? '关闭两步验证密码' : '更新两步验证密码',
-    message: disable
-      ? '确定清除该 Telegram 账号的两步验证云密码？'
-      : '确定为该账号设置 / 修改两步验证云密码？请妥善记录新密码。',
-    confirmText: disable ? '确认关闭' : '确认更新',
-    danger: disable,
-  })
-  if (!ok || !props.account || props.account.id !== targetId) return
   twoFaBusy.value = true
   try {
+    const ok = await askConfirm({
+      title: disable ? '关闭两步验证密码' : '更新两步验证密码',
+      message: disable
+        ? '确定清除该 Telegram 账号的两步验证云密码？'
+        : '确定为该账号设置 / 修改两步验证云密码？请妥善记录新密码。',
+      confirmText: disable ? '确认关闭' : '确认更新',
+      danger: disable,
+    })
+    if (!ok || isUnmounted || !props.account || props.account.id !== targetId) return
     const res = await api.updateAccountTwoFa(targetId, {
       current_password: twoFaCurPass.value,
       new_password: disable ? '' : twoFaNewPass.value,
       hint: disable ? '' : twoFaHint.value,
     })
+    if (isUnmounted) return
     toast(res.message, 'success')
-    twoFaCurPass.value = ''
-    twoFaNewPass.value = ''
     if (props.account?.id === targetId) {
+      twoFaCurPass.value = ''
+      twoFaNewPass.value = ''
       await loadTwoFa()
     }
   } catch (e: any) {
-    toast(e.message || '更新两步验证失败', 'error')
+    if (!isUnmounted) toast(e?.message || '更新两步验证失败', 'error')
   } finally {
-    twoFaBusy.value = false
+    if (!isUnmounted) twoFaBusy.value = false
   }
 }
 
 async function handleDeclineTwoFaReset() {
   if (!props.account || twoFaBusy.value) return
   const targetId = props.account.id
-  const ok = await askConfirm({
-    title: '立即中止 7 天 2FA 密码重置',
-    message:
-      '确定调用 Telegram 官方 account.declinePasswordReset 立刻撤销正在进行的 7 天强制重置 2FA 倒计时？',
-    confirmText: '立即中止重置',
-    danger: true,
-  })
-  if (!ok || !props.account || props.account.id !== targetId) return
   twoFaBusy.value = true
   try {
+    const ok = await askConfirm({
+      title: '立即中止 7 天 2FA 密码重置',
+      message:
+        '确定调用 Telegram 官方 account.declinePasswordReset 立刻撤销正在进行的 7 天强制重置 2FA 倒计时？',
+      confirmText: '立即中止重置',
+      danger: true,
+    })
+    if (!ok || isUnmounted || !props.account || props.account.id !== targetId) return
     const res = await api.declineAccountTwoFaReset(targetId)
+    if (isUnmounted) return
     toast(res.message || '已中止 2FA 强制重置', 'success')
-    await loadTwoFa()
+    if (props.account?.id === targetId) {
+      await loadTwoFa()
+    }
   } catch (e: any) {
-    toast(e?.message || '中止 2FA 重置失败', 'error')
+    if (!isUnmounted) toast(e?.message || '中止 2FA 重置失败', 'error')
   } finally {
-    twoFaBusy.value = false
+    if (!isUnmounted) twoFaBusy.value = false
   }
 }
 
 async function handleClearAllDrafts() {
   if (!props.account || clearingDrafts.value) return
   const targetId = props.account.id
-  const ok = await askConfirm({
-    title: '清空云端全部会话草稿',
-    message: `确定清空账号 ${props.account.phone} 在 Telegram 云端所有私聊/群聊中残留的未发送草稿？`,
-    confirmText: '清空草稿',
-  })
-  if (!ok || !props.account || props.account.id !== targetId) return
+  const phone = props.account.phone
   clearingDrafts.value = true
   try {
+    const ok = await askConfirm({
+      title: '清空云端全部会话草稿',
+      message: `确定清空账号 ${phone} 在 Telegram 云端所有私聊/群聊中残留的未发送草稿？`,
+      confirmText: '清空草稿',
+    })
+    if (!ok || isUnmounted || !props.account || props.account.id !== targetId) return
     const res = await api.clearAccountDrafts(targetId)
+    if (isUnmounted) return
     toast(res.message || '已清空云端全部草稿', 'success')
   } catch (e: any) {
-    toast(e?.message || '清空云端草稿失败', 'error')
+    if (!isUnmounted) toast(e?.message || '清空云端草稿失败', 'error')
   } finally {
-    clearingDrafts.value = false
+    if (!isUnmounted) clearingDrafts.value = false
   }
 }
 
+const isSecurityMutating = computed(
+  () =>
+    kickingDevice.value ||
+    kickingWebSession.value ||
+    savingAuthTtl.value ||
+    twoFaBusy.value ||
+    clearingDrafts.value ||
+    privacySaving.value ||
+    savingLiveProfile.value ||
+    updatingAvatar.value ||
+    savingPersonalChannel.value ||
+    contactsSyncing.value ||
+    addingContact.value ||
+    deletingContactId.value !== null ||
+    unblockingPeerId.value !== null,
+)
+
 /** 支持按 Escape 快捷键关闭账号安全弹窗（当上层确认框打开时由确认框优先消费 Escape）。 */
 useEscapeKey(
-  () =>
-    Boolean(props.account) &&
-    !kickingDevice.value &&
-    !twoFaBusy.value &&
-    !privacySaving.value &&
-    !contactsSyncing.value &&
-    unblockingPeerId.value === null,
+  () => Boolean(props.account) && !isSecurityMutating.value,
   () => emit('close'),
 )
 </script>
@@ -869,7 +952,7 @@ useEscapeKey(
     class="modal-backdrop"
     role="dialog"
     aria-modal="true"
-    @click.self="!kickingDevice && !twoFaBusy && !privacySaving && !contactsSyncing && unblockingPeerId === null && emit('close')"
+    @click.self="!isSecurityMutating && emit('close')"
   >
     <div class="modal-panel flex max-h-[88dvh] w-full max-w-3xl flex-col overflow-hidden">
       <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] px-6 py-4">
@@ -879,7 +962,14 @@ useEscapeKey(
           </h3>
           <p class="mt-0.5 text-xs text-[var(--muted)]">管理当前 Telegram 账号的活跃设备、2FA 云密码、隐私规则、原生黑名单与通讯录联系人</p>
         </div>
-        <button class="btn btn-xs" :disabled="kickingDevice || twoFaBusy || privacySaving || contactsSyncing || unblockingPeerId !== null" @click="emit('close')">关闭</button>
+        <button class="btn btn-xs" :disabled="isSecurityMutating" @click="emit('close')">关闭</button>
+      </div>
+
+      <div
+        v-if="isCurrentAccountUnavailable"
+        class="border-b border-amber-500/30 bg-amber-500/10 px-6 py-2.5 text-xs text-amber-800 dark:text-amber-300"
+      >
+        当前账号状态为「{{ account.status }}」，在线安全管理操作（设备 / 2FA / 隐私 / 黑名单 / 通讯录）需先在账号池完成登录检测恢复正常后方可执行。
       </div>
 
       <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] bg-[var(--surface-alt)] px-6 py-2.5">
@@ -888,7 +978,7 @@ useEscapeKey(
             type="button"
             class="segmented-btn"
             :class="activeTab === 'devices' ? 'segmented-btn-active' : ''"
-            :disabled="kickingDevice || twoFaBusy || privacySaving || contactsSyncing || unblockingPeerId !== null"
+            :disabled="isSecurityMutating"
             @click="
               () => {
                 activeTab = 'devices'
@@ -903,7 +993,7 @@ useEscapeKey(
             type="button"
             class="segmented-btn"
             :class="activeTab === '2fa' ? 'segmented-btn-active' : ''"
-            :disabled="kickingDevice || twoFaBusy || privacySaving || contactsSyncing || unblockingPeerId !== null"
+            :disabled="isSecurityMutating"
             @click="
               () => {
                 activeTab = '2fa'
@@ -918,7 +1008,7 @@ useEscapeKey(
             type="button"
             class="segmented-btn"
             :class="activeTab === 'privacy' ? 'segmented-btn-active' : ''"
-            :disabled="kickingDevice || twoFaBusy || privacySaving || contactsSyncing || unblockingPeerId !== null"
+            :disabled="isSecurityMutating"
             @click="
               () => {
                 activeTab = 'privacy'
@@ -933,7 +1023,7 @@ useEscapeKey(
             type="button"
             class="segmented-btn"
             :class="activeTab === 'blocked' ? 'segmented-btn-active' : ''"
-            :disabled="kickingDevice || twoFaBusy || privacySaving || contactsSyncing || unblockingPeerId !== null"
+            :disabled="isSecurityMutating"
             @click="
               () => {
                 activeTab = 'blocked'
@@ -948,7 +1038,7 @@ useEscapeKey(
             type="button"
             class="segmented-btn"
             :class="activeTab === 'contacts' ? 'segmented-btn-active' : ''"
-            :disabled="kickingDevice || twoFaBusy || privacySaving || contactsSyncing || unblockingPeerId !== null"
+            :disabled="isSecurityMutating"
             @click="
               () => {
                 activeTab = 'contacts'
@@ -1617,7 +1707,7 @@ useEscapeKey(
             </div>
           </div>
 
-          <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <form class="grid grid-cols-1 gap-3 sm:grid-cols-2" @submit.prevent="submitTwoFaUpdate(false)">
             <div v-if="twoFaStatus.has_password" class="sm:col-span-2">
               <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">当前两步验证密码（必填）</label>
               <input v-model="twoFaCurPass" type="password" autocomplete="current-password" class="input" placeholder="输入原 2FA 密码" />
@@ -1635,7 +1725,7 @@ useEscapeKey(
                 @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); submitTwoFaUpdate(false) } }"
               />
             </div>
-          </div>
+          </form>
 
           <div class="flex flex-wrap items-center justify-between gap-2 pt-2">
             <button

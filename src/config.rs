@@ -255,19 +255,28 @@ pub(crate) fn write_private_file_atomic(dest: &Path, data: &[u8]) -> std::io::Re
     Ok(())
 }
 
-/// 读取或原子生成 64 位十六进制持久化 JWT 签名密钥（Unix 下从创建伊始即以 `0600` 权限写入，零明文暴露窗口）。
+/// 读取或原子生成 64 位十六进制持久化 JWT 签名密钥（拒绝符号链接，且 Unix 下从创建伊始即以 `0600` 权限写入，零明文暴露窗口）。
 pub(crate) fn load_or_create_secret(path: &Path) -> anyhow::Result<String> {
-    if path.is_file() {
-        restrict_secret_file_permissions(path);
-        let content = std::fs::read_to_string(path)?;
-        let trimmed = content.trim();
-        if trimmed.len() >= 32 {
-            return Ok(trimmed.to_string());
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            anyhow::bail!(
+                "JWT 密钥路径 {} 不能为符号链接，请清理异常链接后重启",
+                path.display()
+            );
+        }
+        if meta.file_type().is_file() {
+            restrict_secret_file_permissions(path);
+            let content = std::fs::read_to_string(path)?;
+            let trimmed = content.trim();
+            if trimmed.len() >= 32 {
+                return Ok(trimmed.to_string());
+            }
         }
     }
     let mut bytes = [0u8; 32];
     rand::rng().fill(&mut bytes);
     let secret = hex::encode(bytes);
+    crate::telegram::account_ops::zeroize_slice(&mut bytes);
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let base_name = path
         .file_name()
@@ -355,9 +364,9 @@ pub(crate) fn resolve_database_url_from_parts(
         let h = host_raw.trim();
         if !h.is_empty() {
             if h.chars()
-                .any(|c| c.is_whitespace() || matches!(c, '@' | '/' | '?' | '#'))
+                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '@' | '/' | '?' | '#'))
             {
-                anyhow::bail!("MYSQL_HOST 格式无效，不能包含空白或 @/?# 特殊字符");
+                anyhow::bail!("MYSQL_HOST 格式无效，不能包含空白、控制字符或 @/?# 特殊字符");
             }
             let port_str = mysql_port
                 .map(str::trim)
@@ -380,8 +389,12 @@ pub(crate) fn resolve_database_url_from_parts(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("tg_panel")
                 .trim_start_matches('/');
-            if db.is_empty() || db.contains('/') || db.contains('?') || db.contains('#') {
-                anyhow::bail!("MYSQL_DATABASE 名称无效（'{db}'），不能包含斜杠或查询字符");
+            if db.is_empty()
+                || db
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#'))
+            {
+                anyhow::bail!("MYSQL_DATABASE 名称无效（'{db}'），不能包含空白、控制字符或 /?# 特殊字符");
             }
             let host_formatted = if h.contains(':') && !h.starts_with('[') && !h.ends_with(']') {
                 format!("[{h}]")
@@ -451,6 +464,9 @@ pub fn resolve_safe_upload_path(
     if trimmed.is_empty() {
         return Err(crate::error::AppError::bad_request("上传文件路径不能为空"));
     }
+    if trimmed.contains('\0') {
+        return Err(crate::error::AppError::bad_request("上传文件路径包含非法空字节"));
+    }
     let _ = std::fs::create_dir_all(uploads_dir);
     let canon_dir = std::fs::canonicalize(uploads_dir).map_err(|e| {
         crate::error::AppError::internal(format!("无法定位上传目录: {e}"))
@@ -471,35 +487,28 @@ pub fn validate_content_upload_paths(
     uploads_dir: &Path,
     content: &crate::models::BroadcastContent,
 ) -> crate::error::AppResult<()> {
-    match content.kind.as_str() {
-        "photo" => {
-            if content.image_paths.len() > 100 {
-                return Err(crate::error::AppError::bad_request(
-                    "图片轮播池最多支持 100 张图片",
-                ));
-            }
-            for p in &content.image_paths {
-                if !p.trim().is_empty() {
-                    let _ = resolve_safe_upload_path(uploads_dir, p)?;
-                }
-            }
-            if let Some(ref single) = content.image_path {
-                if !single.trim().is_empty() {
-                    let _ = resolve_safe_upload_path(uploads_dir, single)?;
-                }
-            }
-            Ok(())
-        }
-        "document" => {
-            if let Some(ref fp) = content.file_path {
-                if !fp.trim().is_empty() {
-                    let _ = resolve_safe_upload_path(uploads_dir, fp)?;
-                }
-            }
-            Ok(())
-        }
-        _ => Ok(()),
+    // 无论 content.kind 为何值，均统一校验全部非空本地上传路径字段，防止借非激活字段（如 kind="text" 夹带 image_path）绕过沙箱落库
+    if content.image_paths.len() > 100 {
+        return Err(crate::error::AppError::bad_request(
+            "图片轮播池最多支持 100 张图片",
+        ));
     }
+    for p in &content.image_paths {
+        if !p.trim().is_empty() {
+            let _ = resolve_safe_upload_path(uploads_dir, p)?;
+        }
+    }
+    if let Some(ref single) = content.image_path {
+        if !single.trim().is_empty() {
+            let _ = resolve_safe_upload_path(uploads_dir, single)?;
+        }
+    }
+    if let Some(ref fp) = content.file_path {
+        if !fp.trim().is_empty() {
+            let _ = resolve_safe_upload_path(uploads_dir, fp)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn validate_profile_upload_paths(

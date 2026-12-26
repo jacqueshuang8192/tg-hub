@@ -6,7 +6,7 @@
  * - 批量模式：对已勾选账号执行「追加」「覆盖」「移除」与「标签流转（原子切换）」；
  * - 全库治理模式：跨页一键重命名/合并相似标签（可选同步更新定时计划、子账号与 API Key 权限白名单）或全库移除失效标签。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ArrowRightLeft, Pencil, Tag, Trash2 } from 'lucide-vue-next'
 import { api, type AccountRecord } from '../../api/client'
 import { askConfirm, store, toast } from '../../stores/app'
@@ -36,6 +36,11 @@ const manageFromTag = ref('')
 const manageToTag = ref('')
 const syncReferences = ref(true)
 const manageBusy = ref(false)
+let isUnmounted = false
+
+onBeforeUnmount(() => {
+  isUnmounted = true
+})
 
 useEscapeKey(
   () => props.open && !tagBusy.value && !manageBusy.value,
@@ -87,11 +92,40 @@ watch(
   },
 )
 
+watch(
+  () => props.allTagsWithCounts,
+  (list) => {
+    if (
+      manageFromTag.value &&
+      !list.some((item) => item.tag.toLowerCase() === manageFromTag.value.trim().toLowerCase())
+    ) {
+      manageFromTag.value = ''
+      manageToTag.value = ''
+    }
+  },
+)
+
 function parseTagInput(raw: string): string[] {
-  return raw
-    .split(/[\n,，;；]+/)
-    .map((s) => s.trim())
-    .filter(Boolean)
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const seg of raw.split(/[\n,，;；]+/)) {
+    const clean = seg
+      .trim()
+      .replace(/^#+/, '')
+      .replace(/[\x00-\x1f\x7f]/g, '')
+      .trim()
+    if (!clean) continue
+    const lower = clean.toLowerCase()
+    if (!seen.has(lower)) {
+      seen.add(lower)
+      out.push(clean)
+    }
+  }
+  return out
+}
+
+function hasInvalidOnlyTagText(raw: string, parsed: string[]): boolean {
+  return raw.trim().length > 0 && parsed.length === 0
 }
 
 function appendTagChipToDraft(tag: string, target: 'main' | 'remove' = 'main') {
@@ -115,6 +149,12 @@ async function submitTagsModal() {
   }
   const tags = parseTagInput(tagDraftText.value)
   const removeTags = parseTagInput(tagRemoveDraftText.value)
+  if (hasInvalidOnlyTagText(tagDraftText.value, tags)) {
+    return toast('标签内容无效（不能仅包含 #、分隔符或控制字符；如需清空请留空输入框）', 'error')
+  }
+  if (!props.targetAccount && tagBatchMode.value === 'replace' && hasInvalidOnlyTagText(tagRemoveDraftText.value, removeTags)) {
+    return toast('待移除旧标签内容无效（不能仅包含 #、分隔符或控制字符）', 'error')
+  }
   if (!props.targetAccount && tagBatchMode.value === 'replace') {
     if (tags.length === 0 && removeTags.length === 0) {
       return toast('标签流转请至少填写要移除的旧标签或要追加的新标签', 'error')
@@ -122,20 +162,25 @@ async function submitTagsModal() {
   } else if (!props.targetAccount && tagBatchMode.value !== 'set' && tags.length === 0) {
     return toast('请输入至少一个标签名称', 'error')
   }
+  const targetAcc = props.targetAccount
+  const targetIds = [...props.selectedAccountIds]
+  const mode = tagBatchMode.value
   tagBusy.value = true
   try {
-    if (props.targetAccount) {
-      await api.updateAccountTags(props.targetAccount.id, tags)
-      toast(`已更新 ${props.targetAccount.phone} 的分组标签`, 'success')
+    if (targetAcc) {
+      await api.updateAccountTags(targetAcc.id, tags)
+      if (isUnmounted) return
+      toast(`已更新 ${targetAcc.phone} 的分组标签`, 'success')
     } else {
       const res = await api.batchUpdateTags(
-        props.selectedAccountIds,
-        tagBatchMode.value,
+        targetIds,
+        mode,
         tags,
-        tagBatchMode.value === 'replace' ? removeTags : [],
+        mode === 'replace' ? removeTags : [],
       )
+      if (isUnmounted) return
       toast(
-        tagBatchMode.value === 'replace'
+        mode === 'replace'
           ? `已完成 ${res.updated} 个账号的标签流转`
           : `已批量更新 ${res.updated} 个账号的分组标签`,
         'success',
@@ -143,9 +188,9 @@ async function submitTagsModal() {
     }
     emit('close')
   } catch (e: any) {
-    toast(e.message || '保存标签失败', 'error')
+    if (!isUnmounted) toast(e?.message || '保存标签失败', 'error')
   } finally {
-    tagBusy.value = false
+    if (!isUnmounted) tagBusy.value = false
   }
 }
 
@@ -164,7 +209,10 @@ async function submitRenameTag() {
       to_tag: to,
       sync_references: syncReferences.value,
     })
+    if (isUnmounted) return
     const extras: string[] = []
+    if ((res.updated_bots || 0) > 0) extras.push(`${res.updated_bots} 个托管 Bot`)
+    if ((res.updated_rules || 0) > 0) extras.push(`${res.updated_rules} 条自动回复规则`)
     if (res.updated_schedules > 0) extras.push(`${res.updated_schedules} 条定时计划`)
     if (res.updated_relay_presets > 0) extras.push(`${res.updated_relay_presets} 条搬运预设`)
     if (res.updated_users > 0) extras.push(`${res.updated_users} 个子账号权限`)
@@ -178,29 +226,32 @@ async function submitRenameTag() {
     manageFromTag.value = ''
     manageToTag.value = ''
   } catch (e: any) {
-    toast(e.message || '标签改名/合并失败', 'error')
+    if (!isUnmounted) toast(e?.message || '标签改名/合并失败', 'error')
   } finally {
-    manageBusy.value = false
+    if (!isUnmounted) manageBusy.value = false
   }
 }
 
 async function submitDeleteTag(tag: string, count: number) {
   if (manageBusy.value) return
-  const ok = await askConfirm({
-    title: `全库移除标签 #${tag}`,
-    message: `将从当前可见的 ${count} 个账号上移除分组标签 #${tag}（账号本身及其余标签不受影响）。\n为防权限意外扩大，本操作不会自动清空定时计划或子账号权限白名单。确认继续？`,
-    confirmText: '确认全库移除',
-    danger: true,
-  })
-  if (!ok) return
   manageBusy.value = true
   try {
+    const ok = await askConfirm({
+      title: `全库移除标签 #${tag}`,
+      message: `将从当前可见的 ${count} 个账号上移除分组标签 #${tag}（账号本身及其余标签不受影响）。\n为防权限意外扩大，本操作不会自动清空定时计划或子账号权限白名单。确认继续？`,
+      confirmText: '确认全库移除',
+      danger: true,
+    })
+    if (!ok || isUnmounted) return
     const res = await api.manageAccountTag({
       action: 'delete',
       from_tag: tag,
       sync_references: false,
     })
+    if (isUnmounted) return
     const warns: string[] = []
+    if ((res.remaining_bot_refs || 0) > 0) warns.push(`${res.remaining_bot_refs} 个托管 Bot`)
+    if ((res.remaining_rule_refs || 0) > 0) warns.push(`${res.remaining_rule_refs} 条自动回复规则`)
     if (res.remaining_schedule_refs > 0) warns.push(`${res.remaining_schedule_refs} 条定时计划`)
     if (res.remaining_relay_preset_refs > 0) warns.push(`${res.remaining_relay_preset_refs} 条搬运预设`)
     if (res.remaining_user_refs > 0) warns.push(`${res.remaining_user_refs} 个子账号权限`)
@@ -213,9 +264,9 @@ async function submitDeleteTag(tag: string, count: number) {
       manageToTag.value = ''
     }
   } catch (e: any) {
-    toast(e.message || '移除标签失败', 'error')
+    if (!isUnmounted) toast(e?.message || '移除标签失败', 'error')
   } finally {
-    manageBusy.value = false
+    if (!isUnmounted) manageBusy.value = false
   }
 }
 </script>

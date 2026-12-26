@@ -4,7 +4,7 @@
  *
  * 绑定外层 `draft` 对象中的缓存上限、保留天数、重启续跑与自动备份策略，随「保存全部设置」一并持久化。
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   Activity,
   ArrowRightLeft,
@@ -65,6 +65,23 @@ const mysqlDsn = ref('')
 const testingMysql = ref(false)
 const mysqlTestResult = ref<MysqlTestResult | null>(null)
 const migratingSqlite = ref(false)
+let mysqlTestSeq = 0
+let inspectBackupSeq = 0
+let isUnmounted = false
+
+onBeforeUnmount(() => {
+  isUnmounted = true
+  mysqlTestSeq += 1
+  inspectBackupSeq += 1
+})
+
+function switchMysqlInputMode(next: 'fields' | 'dsn') {
+  if (mysqlInputMode.value === next) return
+  mysqlTestSeq += 1
+  testingMysql.value = false
+  mysqlInputMode.value = next
+  mysqlTestResult.value = null
+}
 
 const isBackupMutationBusy = computed(
   () =>
@@ -86,7 +103,8 @@ function formatBytes(bytes: number): string {
 
 async function loadStorageStats() {
   try {
-    storageStats.value = await api.getStorageStats()
+    const stats = await api.getStorageStats()
+    if (!isUnmounted) storageStats.value = stats
   } catch {
     // ignore
   }
@@ -94,7 +112,9 @@ async function loadStorageStats() {
 
 async function loadLocalBackups() {
   try {
-    localBackups.value = await api.listLocalBackups()
+    const list = await api.listLocalBackups()
+    if (isUnmounted) return
+    localBackups.value = list
     const valid = new Set(localBackups.value.map((b) => b.filename))
     const next = new Set(Array.from(selectedBackupNames.value).filter((n) => valid.has(n)))
     if (next.size !== selectedBackupNames.value.size) selectedBackupNames.value = next
@@ -130,16 +150,17 @@ function toggleSelectAllBackups() {
 async function batchDeleteSelectedBackups() {
   if (isBackupMutationBusy.value || selectedBackupNames.value.size === 0) return
   const filenames = Array.from(selectedBackupNames.value)
-  const ok = await askConfirm({
-    title: `批量删除 ${filenames.length} 份本地快照`,
-    message: `确定永久删除已勾选的 ${filenames.length} 份服务端本地快照 ZIP？删除后不可恢复。`,
-    confirmText: '确认批量删除',
-    danger: true,
-  })
-  if (!ok) return
   batchDeletingBackups.value = true
   try {
+    const ok = await askConfirm({
+      title: `批量删除 ${filenames.length} 份本地快照`,
+      message: `确定永久删除已勾选的 ${filenames.length} 份服务端本地快照 ZIP？删除后不可恢复。`,
+      confirmText: '确认批量删除',
+      danger: true,
+    })
+    if (!ok || isUnmounted) return
     const res = await api.batchDeleteLocalBackups(filenames)
+    if (isUnmounted) return
     if (inspectedBackup.value && filenames.includes(inspectedBackup.value.filename)) {
       inspectedBackup.value = null
     }
@@ -152,9 +173,9 @@ async function batchDeleteSelectedBackups() {
     )
     await Promise.all([loadLocalBackups(), loadStorageStats()])
   } catch (e: any) {
-    toast(e.message || '批量删除快照失败', 'error')
+    if (!isUnmounted) toast(e?.message || '批量删除快照失败', 'error')
   } finally {
-    batchDeletingBackups.value = false
+    if (!isUnmounted) batchDeletingBackups.value = false
   }
 }
 
@@ -170,15 +191,16 @@ async function createLocalBackupNow() {
   runningLocalBackup.value = true
   try {
     const res = await api.runLocalBackup()
+    if (isUnmounted) return
     toast(
       `已生成服务端快照 ${res.filename}（${formatBytes(res.size_bytes)}${res.pruned_count > 0 ? `，清理 ${res.pruned_count} 份旧备份` : ''}）`,
       'success',
     )
     await Promise.all([loadLocalBackups(), loadStorageStats()])
   } catch (e: any) {
-    toast(e.message || '生成本地快照失败', 'error')
+    if (!isUnmounted) toast(e?.message || '生成本地快照失败', 'error')
   } finally {
-    runningLocalBackup.value = false
+    if (!isUnmounted) runningLocalBackup.value = false
   }
 }
 
@@ -190,11 +212,11 @@ async function downloadLocalBackupFile(filename: string) {
       `/api/system/backups/${encodeURIComponent(filename)}`,
       filename,
     )
-    toast(`已下载本地快照 ${res.filename}`, 'success')
+    if (!isUnmounted) toast(`已下载本地快照 ${res.filename}`, 'success')
   } catch (e: any) {
-    toast(e.message || '下载本地快照失败', 'error')
+    if (!isUnmounted) toast(e?.message || '下载本地快照失败', 'error')
   } finally {
-    downloadingLocalName.value = ''
+    if (!isUnmounted) downloadingLocalName.value = ''
   }
 }
 
@@ -205,6 +227,7 @@ function formatInspectSummary(r: BackupInspectReport): string {
     r.templates > 0 ? `模板 ${r.templates}` : '',
     r.target_presets > 0 ? `目标组 ${r.target_presets}` : '',
     r.relay_presets > 0 ? `搬运预设 ${r.relay_presets}` : '',
+    r.group_annotations > 0 ? `群标注 ${r.group_annotations}` : '',
     r.scheduled_jobs > 0 ? `定时计划 ${r.scheduled_jobs}` : '',
     r.auto_reply_rules > 0 ? `自动回复 ${r.auto_reply_rules}` : '',
     r.knowledge_base > 0 ? `知识库 ${r.knowledge_base}` : '',
@@ -215,7 +238,9 @@ function formatInspectSummary(r: BackupInspectReport): string {
     r.panel_users > 0 ? `子账号 ${r.panel_users}` : '',
     r.api_keys > 0 ? `API Key ${r.api_keys}` : '',
     r.pending_auto_deletes > 0 ? `待自毁 ${r.pending_auto_deletes}` : '',
+    (r.pending_bot_auto_deletes || 0) > 0 ? `Bot 待自毁 ${r.pending_bot_auto_deletes}` : '',
     (r.managed_bots || 0) > 0 ? `托管 Bot ${r.managed_bots}` : '',
+    (r.bot_subscribers || 0) > 0 ? `Bot 订阅者 ${r.bot_subscribers}` : '',
   ].filter(Boolean)
   const ts = r.exported_at ? ` · 导出于 ${r.exported_at}` : ''
   const detail = parts.length > 0 ? parts.join('、') : '仅基础空库结构'
@@ -228,14 +253,18 @@ async function inspectLocalBackupFile(filename: string) {
     inspectedBackup.value = null
     return
   }
+  const seq = ++inspectBackupSeq
   inspectingBackupName.value = filename
   try {
     const report = await api.inspectLocalBackup(filename)
+    if (isUnmounted || seq !== inspectBackupSeq) return
     inspectedBackup.value = { filename, report }
   } catch (e: any) {
-    toast(e.message || '预检本地快照失败', 'error')
+    if (!isUnmounted && seq === inspectBackupSeq) {
+      toast(e?.message || '预检本地快照失败', 'error')
+    }
   } finally {
-    inspectingBackupName.value = ''
+    if (seq === inspectBackupSeq) inspectingBackupName.value = ''
   }
 }
 
@@ -244,12 +273,13 @@ async function runCompactDb() {
   compactingDb.value = true
   try {
     const res = await api.compactStorageDb()
+    if (isUnmounted) return
     storageStats.value = res.stats
     toast(res.report.message || '数据库压缩整理完成', 'success')
   } catch (e: any) {
-    toast(e.message || '数据库整理失败', 'error')
+    if (!isUnmounted) toast(e?.message || '数据库整理失败', 'error')
   } finally {
-    compactingDb.value = false
+    if (!isUnmounted) compactingDb.value = false
   }
 }
 
@@ -261,16 +291,18 @@ async function restoreLocalBackupFile(filename: string) {
     if (inspectedBackup.value?.filename === filename) {
       previewNote = `\n预检内容：${formatInspectSummary(inspectedBackup.value.report)}`
     } else {
+      const seq = ++inspectBackupSeq
       inspectingBackupName.value = filename
       try {
         const rep = await api.inspectLocalBackup(filename)
+        if (isUnmounted || seq !== inspectBackupSeq) return
         inspectedBackup.value = { filename, report: rep }
         previewNote = `\n预检内容：${formatInspectSummary(rep)}`
       } catch (e: any) {
-        toast(e.message || '快照校验未通过，已取消恢复', 'error')
+        if (!isUnmounted) toast(e?.message || '快照校验未通过，已取消恢复', 'error')
         return
       } finally {
-        inspectingBackupName.value = ''
+        if (!isUnmounted && seq === inspectBackupSeq) inspectingBackupName.value = ''
       }
     }
     const ok = await askConfirm({
@@ -278,31 +310,33 @@ async function restoreLocalBackupFile(filename: string) {
       message: `确定从服务端备份「${filename}」恢复配置与业务数据？不会删除现有账号文件。${previewNote}`,
       confirmText: '确认恢复',
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     const res = await api.restoreLocalBackup(filename)
+    if (isUnmounted) return
     toast(res.message || '恢复完成', 'success')
     await refreshAll()
     await loadStorageStats()
-    emit('restored')
+    if (!isUnmounted) emit('restored')
   } catch (e: any) {
-    toast(e.message || '恢复失败', 'error')
+    if (!isUnmounted) toast(e?.message || '恢复失败', 'error')
   } finally {
-    busyBackupName.value = ''
+    if (!isUnmounted) busyBackupName.value = ''
   }
 }
 
 async function deleteLocalBackupFile(filename: string) {
   if (isBackupMutationBusy.value) return
-  const ok = await askConfirm({
-    title: '删除本地备份快照',
-    message: `确定永久删除服务端备份文件「${filename}」？`,
-    confirmText: '确认删除',
-    danger: true,
-  })
-  if (!ok) return
   busyBackupName.value = filename
   try {
+    const ok = await askConfirm({
+      title: '删除本地备份快照',
+      message: `确定永久删除服务端备份文件「${filename}」？`,
+      confirmText: '确认删除',
+      danger: true,
+    })
+    if (!ok || isUnmounted) return
     await api.deleteLocalBackup(filename)
+    if (isUnmounted) return
     if (inspectedBackup.value?.filename === filename) {
       inspectedBackup.value = null
     }
@@ -314,39 +348,40 @@ async function deleteLocalBackupFile(filename: string) {
     toast('已删除本地备份快照', 'success')
     await Promise.all([loadLocalBackups(), loadStorageStats()])
   } catch (e: any) {
-    toast(e.message || '删除失败', 'error')
+    if (!isUnmounted) toast(e?.message || '删除失败', 'error')
   } finally {
-    busyBackupName.value = ''
+    if (!isUnmounted) busyBackupName.value = ''
   }
 }
 
 async function runCleanStorage(clearAllMedia: boolean, clearUnusedUploads = false) {
   if (cleaningCache.value) return
-  if (clearUnusedUploads) {
-    const ok = await askConfirm({
-      title: '清理闲置上传素材',
-      message:
-        '将扫描并清理 data/uploads 中已无任何任务、定时计划或自动回复规则引用的闲置图片/附件；仍在使用的素材会自动受保护不被删除。确认清理？',
-      confirmText: '确认清理闲置素材',
-    })
-    if (!ok) return
-  } else if (clearAllMedia) {
-    const ok = await askConfirm({
-      title: '清空全部媒体缓存',
-      message: '清空 data/media_cache 下的全部历史图片与媒体缓存？下次查看图片时会重新从 Telegram 下载，不会影响账号或聊天记录。',
-      confirmText: '确认清空',
-    })
-    if (!ok) return
-  }
   cleaningCache.value = true
   try {
+    if (clearUnusedUploads) {
+      const ok = await askConfirm({
+        title: '清理闲置上传素材',
+        message:
+          '将扫描并清理 data/uploads 中已无任何任务、定时计划或自动回复规则引用的闲置图片/附件；仍在使用的素材会自动受保护不被删除。确认清理？',
+        confirmText: '确认清理闲置素材',
+      })
+      if (!ok || isUnmounted) return
+    } else if (clearAllMedia) {
+      const ok = await askConfirm({
+        title: '清空全部媒体缓存',
+        message: '清空 data/media_cache 下的全部历史图片与媒体缓存？下次查看图片时会重新从 Telegram 下载，不会影响账号或聊天记录。',
+        confirmText: '确认清空',
+      })
+      if (!ok || isUnmounted) return
+    }
     const res = await api.cleanStorage(clearAllMedia, clearUnusedUploads)
+    if (isUnmounted) return
     storageStats.value = res.stats
     toast(`清理完成：释放 ${res.removed_files} 个文件（${formatBytes(res.freed_bytes)}）`, 'success')
   } catch (e: any) {
-    toast(e.message || '清理失败', 'error')
+    if (!isUnmounted) toast(e?.message || '清理失败', 'error')
   } finally {
-    cleaningCache.value = false
+    if (!isUnmounted) cleaningCache.value = false
   }
 }
 
@@ -358,11 +393,11 @@ async function downloadBackup() {
       '/api/system/backup',
       `tg-panel-backup-${Date.now()}.zip`,
     )
-    toast(`已导出整库备份 ${res.filename}`, 'success')
+    if (!isUnmounted) toast(`已导出整库备份 ${res.filename}`, 'success')
   } catch (e: any) {
-    toast(e.message || '下载整库备份失败', 'error')
+    if (!isUnmounted) toast(e?.message || '下载整库备份失败', 'error')
   } finally {
-    downloadingBackup.value = false
+    if (!isUnmounted) downloadingBackup.value = false
   }
 }
 
@@ -384,9 +419,10 @@ async function onRestoreFileSelected(e: Event) {
     let previewSummary = ''
     try {
       const inspected = await api.inspectBackupZip(file)
+      if (isUnmounted) return
       previewSummary = `\n预检内容：${formatInspectSummary(inspected)}`
     } catch (err: any) {
-      toast(err.message || '备份 ZIP 校验失败，已中止恢复', 'error')
+      if (!isUnmounted) toast(err?.message || '备份 ZIP 校验失败，已中止恢复', 'error')
       return
     }
     const ok = await askConfirm({
@@ -394,16 +430,17 @@ async function onRestoreFileSelected(e: Event) {
       message: `将从「${file.name}」恢复配置与业务数据（不影响现有账号文件与运行中任务）。${previewSummary}\n确认开始恢复？`,
       confirmText: '开始恢复',
     })
-    if (!ok) return
+    if (!ok || isUnmounted) return
     const res = await api.restoreBackupZip(file)
+    if (isUnmounted) return
     toast(res.message || '恢复完成', 'success')
     await refreshAll()
     await loadStorageStats()
-    emit('restored')
+    if (!isUnmounted) emit('restored')
   } catch (err: any) {
-    toast(err.message || '恢复备份失败', 'error')
+    if (!isUnmounted) toast(err?.message || '恢复备份失败', 'error')
   } finally {
-    restoringBackup.value = false
+    if (!isUnmounted) restoringBackup.value = false
   }
 }
 
@@ -446,10 +483,11 @@ async function runMysqlTest() {
   if (mysqlInputMode.value === 'fields' && parsedMysqlPort() === null) {
     return toast('MySQL 端口需为 1–65535 之间的整数', 'error')
   }
+  const seq = ++mysqlTestSeq
   testingMysql.value = true
   mysqlTestResult.value = null
   try {
-    mysqlTestResult.value =
+    const res =
       mysqlInputMode.value === 'dsn'
         ? await api.testMysql({ dsn: mysqlDsn.value.trim() })
         : await api.testMysql({
@@ -459,16 +497,19 @@ async function runMysqlTest() {
             password: mysqlPass.value,
             database: mysqlDb.value.trim(),
           })
+    if (!isUnmounted && seq === mysqlTestSeq) mysqlTestResult.value = res
   } catch (e: any) {
-    mysqlTestResult.value = {
-      ok: false,
-      latency_ms: 0,
-      server_version: '',
-      database: '',
-      message: e.message || 'MySQL 连通测试失败',
+    if (!isUnmounted && seq === mysqlTestSeq) {
+      mysqlTestResult.value = {
+        ok: false,
+        latency_ms: 0,
+        server_version: '',
+        database: '',
+        message: e?.message || 'MySQL 连通测试失败',
+      }
     }
   } finally {
-    testingMysql.value = false
+    if (!isUnmounted && seq === mysqlTestSeq) testingMysql.value = false
   }
 }
 
@@ -516,24 +557,25 @@ async function copyCreateDbSql() {
 
 async function runSqliteMigration() {
   if (migratingSqlite.value) return
-  const ok = await askConfirm({
-    title: '从本地 SQLite 导入到当前 MySQL',
-    message:
-      '将只读读取数据目录中现有的 SQLite 数据库与日志文件，并幂等写入当前连接的 MySQL（已存在的防重与日志会自动去重，不会删除本地 SQLite 文件）。确认继续？',
-    confirmText: '开始导入',
-  })
-  if (!ok) return
   migratingSqlite.value = true
   try {
+    const ok = await askConfirm({
+      title: '从本地 SQLite 导入到当前 MySQL',
+      message:
+        '将只读读取数据目录中现有的 SQLite 数据库与日志文件，并幂等写入当前连接的 MySQL（已存在的防重与日志会自动去重，不会删除本地 SQLite 文件）。确认继续？',
+      confirmText: '开始导入',
+    })
+    if (!ok || isUnmounted) return
     const res = await api.migrateFromSqlite()
+    if (isUnmounted) return
     toast(res.message || '迁移完成', 'success')
     await refreshAll()
     await loadStorageStats()
-    emit('restored')
+    if (!isUnmounted) emit('restored')
   } catch (e: any) {
-    toast(e.message || '迁移失败', 'error')
+    if (!isUnmounted) toast(e?.message || '迁移失败', 'error')
   } finally {
-    migratingSqlite.value = false
+    if (!isUnmounted) migratingSqlite.value = false
   }
 }
 </script>
@@ -564,7 +606,7 @@ async function runSqliteMigration() {
             type="button"
             class="segmented-btn"
             :class="{ 'segmented-btn-active': mysqlInputMode === 'fields' }"
-            @click="mysqlInputMode = 'fields'; mysqlTestResult = null"
+            @click="switchMysqlInputMode('fields')"
           >
             分项参数
           </button>
@@ -572,7 +614,7 @@ async function runSqliteMigration() {
             type="button"
             class="segmented-btn"
             :class="{ 'segmented-btn-active': mysqlInputMode === 'dsn' }"
-            @click="mysqlInputMode = 'dsn'; mysqlTestResult = null"
+            @click="switchMysqlInputMode('dsn')"
           >
             完整 DSN
           </button>
@@ -610,10 +652,10 @@ async function runSqliteMigration() {
           <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">用户名</label>
           <input v-model="mysqlUser" class="input mono text-xs" placeholder="tgpanel" />
         </div>
-        <div>
+        <form @submit.prevent>
           <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">密码</label>
-          <input v-model="mysqlPass" type="password" class="input text-xs" placeholder="数据库密码" />
-        </div>
+          <input v-model="mysqlPass" type="password" autocomplete="new-password" class="input text-xs" placeholder="数据库密码" />
+        </form>
         <div class="col-span-2">
           <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">数据库名（需预先建库）</label>
           <input v-model="mysqlDb" class="input mono text-xs" placeholder="tg_panel" />
@@ -737,7 +779,7 @@ async function runSqliteMigration() {
       <div class="grid grid-cols-2 gap-3">
         <div>
           <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">缓存上限（MB）</label>
-          <input v-model.number="draft.media_cache_max_mb" type="number" min="20" max="20480" class="input tabular-nums" />
+          <input v-model.number="draft.media_cache_max_mb" type="number" min="20" max="51200" class="input tabular-nums" />
         </div>
         <div>
           <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">自动保留天数</label>

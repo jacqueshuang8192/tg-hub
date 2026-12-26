@@ -25,7 +25,9 @@ use crate::notify::rewrite_relay_text_with_ai;
 use crate::scheduler::is_within_active_window;
 use crate::storage::now_str;
 use crate::tasks::TaskManager;
-use crate::tasks::workers::auto_reply_tasks::compute_poll_flood_backoff_secs;
+use crate::tasks::workers::auto_reply_tasks::{
+    compute_poll_flood_backoff_secs, message_matches_forum_topic,
+};
 use crate::telegram::bot_ops::{
     BotActivityEvent, BotAlbumPhotoPart, BotRunnerManager, send_bot_document_bytes,
     send_bot_document_file_id, send_bot_media_group, send_bot_media_group_bytes,
@@ -136,6 +138,55 @@ pub struct ChannelRelayTaskConfig {
     pub publish_bot_auto_delete_after_mins: u64,
 }
 
+/// 渲染频道搬运 Bot 协同发布的贴底内联按钮：先展开按钮文案 Spintax，再单遍替换 `{{group_title}}` / `{source_title}` / `{date}` / `{time}`（杜绝源频道名触发二次注入）。
+pub(crate) fn render_relay_bot_buttons(
+    rows: &[Vec<BotInlineButton>],
+    source_title: &str,
+) -> Vec<Vec<BotInlineButton>> {
+    let clean_src = source_title.trim();
+    let now = chrono::Local::now();
+    let date_str = now.format("%Y-%m-%d").to_string();
+    let time_str = now.format("%H:%M").to_string();
+    let render_one = |raw: &str| {
+        let spun = crate::telegram::parser::render_spintax(raw);
+        crate::telegram::bot_ops::render_bot_tokens_single_pass(&spun, |key| match key {
+            "group_title" | "source_title" => Some(clean_src),
+            "date" => Some(date_str.as_str()),
+            "time" => Some(time_str.as_str()),
+            _ => None,
+        })
+    };
+    rows.iter()
+        .map(|row| {
+            row.iter()
+                .map(|b| {
+                    let mut out = b.clone();
+                    if !out.text.trim().is_empty() {
+                        let rendered_lbl = render_one(&out.text);
+                        let trimmed_lbl = crate::telegram::parser::truncate_telegram_text(
+                            rendered_lbl.trim(),
+                            64,
+                        )
+                        .into_owned();
+                        if !trimmed_lbl.is_empty() {
+                            out.text = trimmed_lbl;
+                        }
+                    }
+                    if !out.copy_text.trim().is_empty() {
+                        let rendered_copy = render_one(&out.copy_text);
+                        out.copy_text = crate::telegram::parser::truncate_telegram_text(
+                            rendered_copy.trim(),
+                            256,
+                        )
+                        .into_owned();
+                    }
+                    out
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// 归一化 Bot 频道搬运发布目标列表：支持 `-100...` 数字 Chat ID、`@username` 或 `t.me/username` 链接，自动去重并限制最多 50 个。
 pub fn normalize_bot_relay_targets(raw: &[String]) -> Vec<String> {
     let mut seen = HashSet::new();
@@ -148,21 +199,12 @@ pub fn normalize_bot_relay_targets(raw: &[String]) -> Vec<String> {
         let (base_raw, topic_opt) =
             crate::telegram::bot_ops::parse_bot_chat_target_and_thread(s);
         let base_norm = if let Ok(num) = base_raw.parse::<i64>() {
-            if num == 0 {
+            if num == 0 || num == i64::MIN {
                 continue;
             }
             num.to_string()
         } else {
-            let trimmed = base_raw
-                .trim_start_matches("https://")
-                .trim_start_matches("http://")
-                .trim_start_matches("t.me/")
-                .trim_start_matches("telegram.me/")
-                .trim_start_matches('@')
-                .split(['/', '?', '#'])
-                .next()
-                .unwrap_or("")
-                .trim();
+            let trimmed = crate::telegram::history_ops::normalize_telegram_username_input(&base_raw);
             if trimmed.len() < 3
                 || trimmed.len() > 64
                 || !trimmed
@@ -194,12 +236,20 @@ pub fn find_bot_relay_self_loop(
 ) -> Vec<String> {
     let mut src_ids: HashSet<i64> = HashSet::new();
     for s in sources {
+        if s.group_id == 0 || s.group_id == i64::MIN {
+            continue;
+        }
         let abs = s.group_id.abs();
         src_ids.insert(s.group_id);
         src_ids.insert(abs);
         src_ids.insert(-abs);
         if abs < 1_000_000_000_000 {
-            src_ids.insert(-(1_000_000_000_000i64 + abs));
+            if let Some(bot_id) = 1_000_000_000_000i64
+                .checked_add(abs)
+                .and_then(i64::checked_neg)
+            {
+                src_ids.insert(bot_id);
+            }
         } else if abs > 1_000_000_000_000 {
             src_ids.insert(abs - 1_000_000_000_000);
         }
@@ -210,6 +260,62 @@ pub fn find_bot_relay_self_loop(
         if let Ok(cid) = base_raw.parse::<i64>() {
             if src_ids.contains(&cid) {
                 overlaps.push(raw.trim().to_string());
+            }
+        }
+    }
+    overlaps
+}
+
+/// 结合持久化群组缓存检测 Bot 协同发布目标是否与监听源频道重叠：
+/// 同时拦截数字 Chat ID（含 `-100{id}`）与公开 `@channel_username`（含 `#topic_id` 后缀），彻底杜绝 7×24 自转发死循环。
+pub fn find_bot_relay_self_loop_with_storage(
+    storage: &crate::storage::Storage,
+    sources: &[BroadcastTarget],
+    bot_targets: &[String],
+) -> Vec<String> {
+    let mut overlaps = find_bot_relay_self_loop(sources, bot_targets);
+    let mut seen_overlaps: HashSet<String> = overlaps
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+
+    let mut src_usernames: HashSet<String> = HashSet::new();
+    let mut by_acc: HashMap<&str, HashSet<i64>> = HashMap::new();
+    for s in sources {
+        let aid = s.account_id.trim();
+        if !aid.is_empty() && s.group_id != 0 {
+            by_acc.entry(aid).or_default().insert(s.group_id);
+        }
+    }
+    for (aid, gids) in by_acc {
+        if let Ok(Some((_, _, _, groups))) = storage.get_joined_groups_cache(aid) {
+            for g in groups {
+                if gids.contains(&g.id) {
+                    let u = g.username.trim().trim_start_matches('@').to_ascii_lowercase();
+                    if !u.is_empty() {
+                        src_usernames.insert(u);
+                    }
+                }
+            }
+        }
+    }
+    if src_usernames.is_empty() {
+        return overlaps;
+    }
+
+    for raw in bot_targets {
+        let (base_raw, _) = crate::telegram::bot_ops::parse_bot_chat_target_and_thread(raw);
+        if base_raw.parse::<i64>().is_ok() {
+            continue;
+        }
+        let uname = base_raw
+            .trim()
+            .trim_start_matches('@')
+            .to_ascii_lowercase();
+        if !uname.is_empty() && src_usernames.contains(&uname) {
+            let trimmed = raw.trim().to_string();
+            if seen_overlaps.insert(trimmed.to_ascii_lowercase()) {
+                overlaps.push(trimmed);
             }
         }
     }
@@ -821,22 +927,71 @@ fn message_grouped_id(msg: &grammers_client::message::Message) -> Option<i64> {
     }
 }
 
-fn load_watermarks(stats: &serde_json::Value) -> HashMap<i64, i32> {
+/// 构造频道搬运源水位键：无子话题时沿用纯 `group_id` 字符串以 100% 兼容历史持久化水位，
+/// 绑定论坛子话题时编码为 `"{group_id}#t{topic_id}"` 实现同群多子话题独立水位跟踪。
+pub(crate) fn relay_watermark_key(group_id: i64, topic_id: Option<i32>) -> String {
+    match topic_id {
+        Some(tid) if tid > 0 => format!("{group_id}#t{tid}"),
+        _ => group_id.to_string(),
+    }
+}
+
+/// 解析持久化水位键（兼容旧版 `"-100123"` 与新版 `"-100123#t42"`）。
+pub(crate) fn parse_relay_watermark_key(key: &str) -> Option<(i64, Option<i32>)> {
+    if let Some((g, t)) = key.split_once("#t") {
+        let gid = g.parse::<i64>().ok()?;
+        let tid = t.parse::<i32>().ok()?;
+        if tid > 0 {
+            return Some((gid, Some(tid)));
+        }
+        return None;
+    }
+    key.parse::<i64>().ok().map(|gid| (gid, None))
+}
+
+/// 判定本轮频道搬运是否需要为托管 Bot 协同发布预下载媒体字节流：
+/// - 常规存活状态下直接需要；
+/// - 若此前曾因 HTTP 401 吊销暂停发布，但运维人员已在后台轮换为新非空 Token，则立即恢复预下载，
+///   避免恢复后的首条纯媒体/图文帖因 `downloaded_media` 为空被误跳过或丢失配图。
+pub(crate) fn should_preload_relay_media_for_bot(
+    has_bot_publish_targets: bool,
+    bot_publisher_alive: bool,
+    bot_revoked_token: Option<&str>,
+    current_bot_token: Option<&str>,
+) -> bool {
+    if !has_bot_publish_targets {
+        return false;
+    }
+    if bot_publisher_alive {
+        return true;
+    }
+    let Some(cur_tok) = current_bot_token.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    bot_revoked_token != Some(cur_tok)
+}
+
+/// 判定 Bot API 返回码是否属于 Token 被吊销/无效（HTTP 401 Unauthorized）。
+pub(crate) fn is_bot_token_unauthorized(status_code: u16) -> bool {
+    status_code == 401
+}
+
+pub(crate) fn load_watermarks(stats: &serde_json::Value) -> HashMap<String, i32> {
     let mut out = HashMap::new();
     if let Some(obj) = stats.get("watermarks").and_then(|v| v.as_object()) {
         for (k, v) in obj {
-            if let (Ok(gid), Some(mid)) = (k.parse::<i64>(), v.as_i64()) {
-                out.insert(gid, mid as i32);
+            if let (Some((gid, tid)), Some(mid)) = (parse_relay_watermark_key(k), v.as_i64()) {
+                out.insert(relay_watermark_key(gid, tid), mid as i32);
             }
         }
     }
     out
 }
 
-fn save_watermarks(stats: &mut serde_json::Value, wm: &HashMap<i64, i32>) {
+pub(crate) fn save_watermarks(stats: &mut serde_json::Value, wm: &HashMap<String, i32>) {
     let mut map = serde_json::Map::new();
     for (k, v) in wm {
-        map.insert(k.to_string(), serde_json::json!(v));
+        map.insert(k.clone(), serde_json::json!(v));
     }
     if let Some(obj) = stats.as_object_mut() {
         obj.insert("watermarks".into(), serde_json::Value::Object(map));
@@ -877,15 +1032,46 @@ enum WatermarkProbe {
     Transient(String),
 }
 
+/// 根据目标论坛子话题按倒序筛选出的消息 ID 列表、整群最新消息 ID 与回溯条数，计算初始高水位：
+/// - `backfill_count == 0`：优先对齐整群最新 ID（或匹配 ID 首条），不回溯任何历史帖；
+/// - `backfill_count > 0`：按目标子话题匹配 ID 列表截断第 `backfill_count` 条之后的水位，避免活跃论坛中其他子话题冲刷导致回溯失效。
+pub(crate) fn compute_topic_backfill_watermark(
+    matched_topic_ids: &[i32],
+    latest_any_id: Option<i32>,
+    backfill_count: usize,
+) -> i32 {
+    let bf = backfill_count.min(30);
+    if bf == 0 {
+        return latest_any_id
+            .or_else(|| matched_topic_ids.first().copied())
+            .unwrap_or(0);
+    }
+    if matched_topic_ids.is_empty() {
+        return latest_any_id.unwrap_or(0);
+    }
+    matched_topic_ids
+        .get(bf)
+        .copied()
+        .unwrap_or_else(|| matched_topic_ids.last().copied().unwrap_or(1).saturating_sub(1))
+}
+
 async fn probe_source_watermark(
     client: &Client,
     peer: PeerRef,
+    topic_id: Option<i32>,
     backfill_n: usize,
     cancel: &CancellationToken,
 ) -> WatermarkProbe {
-    let fetch_n = if backfill_n == 0 { 1 } else { backfill_n + 1 };
-    let mut iter = client.iter_messages(peer).limit(fetch_n);
-    let mut newest_ids = Vec::with_capacity(fetch_n);
+    let has_topic = topic_id.is_some_and(|t| t > 0);
+    let target_needed = if backfill_n == 0 { 1 } else { backfill_n + 1 };
+    let scan_limit = if has_topic && backfill_n > 0 {
+        (target_needed * 4).clamp(20, 100)
+    } else {
+        target_needed
+    };
+    let mut iter = client.iter_messages(peer).limit(scan_limit);
+    let mut newest_ids = Vec::with_capacity(target_needed);
+    let mut latest_any_id: Option<i32> = None;
     loop {
         if cancel.is_cancelled() {
             return WatermarkProbe::Stopped;
@@ -896,10 +1082,18 @@ async fn probe_source_watermark(
             res = tokio::time::timeout(Duration::from_secs(12), iter.next()) => res,
         };
         match next_res {
-            Ok(Ok(Some(m))) => newest_ids.push(m.id()),
-            Ok(Ok(None)) => {
-                return WatermarkProbe::Ready(compute_backfill_watermark(&newest_ids, backfill_n));
+            Ok(Ok(Some(m))) => {
+                if latest_any_id.is_none() {
+                    latest_any_id = Some(m.id());
+                }
+                if !has_topic || backfill_n == 0 || message_matches_forum_topic(&m.raw, topic_id) {
+                    newest_ids.push(m.id());
+                    if newest_ids.len() >= target_needed {
+                        break;
+                    }
+                }
             }
+            Ok(Ok(None)) => break,
             Ok(Err(e)) => {
                 if let Some(wk) = extract_wait_error(&e) {
                     return WatermarkProbe::FloodWait(wk);
@@ -915,6 +1109,69 @@ async fn probe_source_watermark(
             }
         }
     }
+    let wm = if has_topic {
+        compute_topic_backfill_watermark(&newest_ids, latest_any_id, backfill_n)
+    } else {
+        compute_backfill_watermark(&newest_ids, backfill_n)
+    };
+    WatermarkProbe::Ready(wm)
+}
+
+/// 判定频道搬运任务当前是否仍存在至少一个可投递发布通道：
+/// - 个人号发布目标中仍有属于当前读取号（同号）或持有活跃连接租约（跨号）的目标；
+/// - 或启用了托管 Bot 协同发布且目标 Bot 仍存活有效（支持纯 Bot 搬运与混合搬运，防止纯 Bot 搬运在发出首帖后误判失效中止）。
+pub(crate) fn has_deliverable_relay_target(
+    target_account_ids: &[&str],
+    reader_id: &str,
+    live_target_account_ids: &HashSet<&str>,
+    has_active_bot_publisher: bool,
+) -> bool {
+    has_active_bot_publisher
+        || target_account_ids
+            .iter()
+            .any(|aid| *aid == reader_id || live_target_account_ids.contains(aid))
+}
+
+/// 判定频道搬运当前是否真正存在**活跃**跨号个人发布目标（仅统计持有有效连接租约的非读取号发布目标），
+/// 避免已掉线发布号或热备切换残留目标误触发 25MB 媒体预下载浪费带宽与内存。
+pub(crate) fn has_live_cross_account_relay_target(
+    target_account_ids: &[&str],
+    reader_id: &str,
+    live_target_account_ids: &HashSet<&str>,
+) -> bool {
+    target_account_ids
+        .iter()
+        .any(|aid| *aid != reader_id && live_target_account_ids.contains(aid))
+}
+
+/// 读取号热备切换时同步重绑原读取号名下的目标频道，并将新热备号尚未加入的旧读取号孤儿目标从 `resolved_targets` 中裁剪移除，
+/// 杜绝旧读取号死目标残留列表导致后续每帖误判跨号或持续占位。返回被裁剪跳过的目标群名列表。
+pub(crate) fn rebind_and_prune_relay_reader_targets<P>(
+    resolved_targets: &mut Vec<(BroadcastTarget, P)>,
+    old_reader_id: &str,
+    standby_id: &str,
+    standby_label: &str,
+    mut resolve_peer: impl FnMut(&BroadcastTarget) -> Option<P>,
+) -> Vec<String> {
+    let mut unmatched_targets = Vec::new();
+    let mut kept = Vec::with_capacity(resolved_targets.len());
+    for (mut tgt, mut tgt_peer) in std::mem::take(resolved_targets) {
+        if tgt.account_id == old_reader_id {
+            if let Some(np) = resolve_peer(&tgt) {
+                tgt.account_id = standby_id.to_string();
+                tgt.account_label = standby_label.to_string();
+                tgt.access_hash = None;
+                tgt_peer = np;
+                kept.push((tgt, tgt_peer));
+            } else {
+                unmatched_targets.push(tgt.group_title);
+            }
+        } else {
+            kept.push((tgt, tgt_peer));
+        }
+    }
+    *resolved_targets = kept;
+    unmatched_targets
 }
 
 pub(crate) async fn run_channel_relay(
@@ -1021,9 +1278,14 @@ pub(crate) async fn run_channel_relay(
         return;
     }
 
-    // 解析各监听源 PeerRef
+    // 解析各监听源 PeerRef（按 (group_id, topic_id) 去重，避免重复配置导致每轮重复拉取同一源频道）
     let mut source_peers: Vec<(BroadcastTarget, PeerRef)> = Vec::new();
+    let mut seen_src_keys: HashSet<(i64, Option<i32>)> = HashSet::new();
     for src in &cfg.sources {
+        let norm_tid = src.topic_id.filter(|&t| t > 0);
+        if !seen_src_keys.insert((src.group_id, norm_tid)) {
+            continue;
+        }
         let pref = reader_dialogs
             .get(&src.group_id)
             .map(|(_, p)| *p)
@@ -1120,6 +1382,7 @@ pub(crate) async fn run_channel_relay(
 
     let source_gids: HashSet<i64> = source_peers.iter().map(|(s, _)| s.group_id).collect();
     let mut resolved_targets: Vec<(BroadcastTarget, PeerRef)> = Vec::new();
+    let mut seen_tgt_keys: HashSet<(String, i64, Option<i32>)> = HashSet::new();
     for t in &cfg.targets {
         // 运行期纵深防御：禁止将消息发布回任何正在监听的源 group_id，防止历史旧任务重启后形成死循环自转发
         if source_gids.contains(&t.group_id) {
@@ -1132,6 +1395,10 @@ pub(crate) async fn run_channel_relay(
                     t.group_title, t.group_id
                 ),
             );
+            continue;
+        }
+        let norm_tid = t.topic_id.filter(|&v| v > 0);
+        if !seen_tgt_keys.insert((t.account_id.clone(), t.group_id, norm_tid)) {
             continue;
         }
         let dm = if t.account_id == reader_id {
@@ -1148,15 +1415,18 @@ pub(crate) async fn run_channel_relay(
             }
         }
     }
-    // 运行期剔除与监听源重叠的 Bot 数字目标
-    let bot_self_loops: HashSet<String> = find_bot_relay_self_loop(&cfg.sources, &bot_targets_clean)
-        .into_iter()
-        .collect();
+    // 运行期剔除与监听源重叠的 Bot 数字目标与 @username 公开目标
+    let bot_self_loops: HashSet<String> =
+        find_bot_relay_self_loop_with_storage(&mgr.storage, &cfg.sources, &bot_targets_clean)
+            .into_iter()
+            .collect();
     let active_bot_targets: Vec<String> = bot_targets_clean
         .into_iter()
         .filter(|t| !bot_self_loops.contains(t))
         .collect();
     let has_bot_publish_targets = !bot_id_clean.is_empty() && !active_bot_targets.is_empty();
+    let mut bot_publisher_alive = has_bot_publish_targets;
+    let mut bot_revoked_token: Option<String> = None;
 
     if resolved_targets.is_empty() && !has_bot_publish_targets {
         mgr.finish_worker(
@@ -1181,12 +1451,21 @@ pub(crate) async fn run_channel_relay(
             mgr.finish_worker(task, "已停止", "搬运任务在初始化水位阶段被取消");
             return;
         }
-        if watermarks.contains_key(&src.group_id) {
+        let src_wm_key = relay_watermark_key(src.group_id, src.topic_id);
+        if watermarks.contains_key(&src_wm_key) {
             continue;
         }
-        match probe_source_watermark(reader_lease.client(), *pref, backfill_n, cancel).await {
+        match probe_source_watermark(
+            reader_lease.client(),
+            *pref,
+            src.topic_id,
+            backfill_n,
+            cancel,
+        )
+        .await
+        {
             WatermarkProbe::Ready(init_wm) => {
-                watermarks.insert(src.group_id, init_wm);
+                watermarks.insert(src_wm_key, init_wm);
             }
             WatermarkProbe::Stopped => {
                 mgr.finish_worker(task, "已停止", "搬运任务在初始化水位阶段被取消");
@@ -1231,18 +1510,19 @@ pub(crate) async fn run_channel_relay(
         }
     }
     save_watermarks(&mut task.stats, &watermarks);
+    let total_targets_count = resolved_targets.len() + active_bot_targets.len();
     task.summary = if backfill_n > 0 {
         format!(
             "监听中：{} 个源频道 → {} 个目标（冷启动回溯最近 {} 条历史帖，随后持续监听新帖）",
             source_peers.len(),
-            resolved_targets.len(),
+            total_targets_count,
             backfill_n
         )
     } else {
         format!(
             "监听中：{} 个源频道 → {} 个目标（已记录最新水位，等待新帖）",
             source_peers.len(),
-            resolved_targets.len()
+            total_targets_count
         )
     };
     mgr.save_task_snapshot(task);
@@ -1275,18 +1555,20 @@ pub(crate) async fn run_channel_relay(
                 if cancel.is_cancelled() {
                     break;
                 }
-                let prev_wm = match watermarks.get(&src.group_id).copied() {
+                let src_wm_key = relay_watermark_key(src.group_id, src.topic_id);
+                let prev_wm = match watermarks.get(&src_wm_key).copied() {
                     Some(w) => w,
                     None => match probe_source_watermark(
                         reader_lease.client(),
                         *src_peer,
+                        src.topic_id,
                         backfill_n,
                         cancel,
                     )
                     .await
                     {
                         WatermarkProbe::Ready(init_wm) => {
-                            watermarks.insert(src.group_id, init_wm);
+                            watermarks.insert(src_wm_key.clone(), init_wm);
                             save_watermarks(&mut task.stats, &watermarks);
                             mgr.save_task_snapshot(task);
                             reader_poll_any_ok = true;
@@ -1325,7 +1607,12 @@ pub(crate) async fn run_channel_relay(
                     },
                 };
                 let mut newer = Vec::new();
-                let poll_limit = backfill_n.max(20).min(35);
+                // 论坛子话题监听需放大单轮扫描窗口，避免活跃大群中其他话题消息刷屏挤出当前目标话题
+                let poll_limit = if src.topic_id.is_some_and(|t| t > 0) {
+                    backfill_n.max(40).min(80)
+                } else {
+                    backfill_n.max(20).min(35)
+                };
                 let mut iter = reader_lease.client().iter_messages(*src_peer).limit(poll_limit);
                 let mut src_ok = true;
                 loop {
@@ -1393,8 +1680,6 @@ pub(crate) async fn run_channel_relay(
                 newer.reverse();
                 let mut new_max_id = prev_wm;
                 let units = group_relay_units(newer, message_grouped_id);
-                let has_cross_account_target =
-                    resolved_targets.iter().any(|(t, _)| t.account_id != reader_id);
 
                 for unit in units {
                     if cancel.is_cancelled() || reader_fatal_reason.is_some() {
@@ -1404,15 +1689,28 @@ pub(crate) async fn run_channel_relay(
                     let primary_mid = unit_msg_ids[0];
                     let unit_max_id = unit_msg_ids.iter().copied().max().unwrap_or(prev_wm);
 
-                    // 取相册或单帖首个非空正文作为搬运文案
+                    // 跳过系统服务消息（如修改群头像/置顶/改群名等 MessageService）以及非目标论坛子话题消息，同时推进水位防止重复扫描
+                    if unit.iter().all(|m| m.action().is_some())
+                        || (src.topic_id.is_some()
+                            && !unit
+                                .iter()
+                                .any(|m| message_matches_forum_topic(&m.raw, src.topic_id)))
+                    {
+                        new_max_id = new_max_id.max(unit_max_id);
+                        continue;
+                    }
+
+                    // 取相册或单帖首个非空正文作为搬运文案（过滤混入的服务消息）
                     let raw_text = unit
                         .iter()
+                        .filter(|m| m.action().is_none())
                         .map(|m| m.text().trim())
                         .find(|t| !t.is_empty())
                         .unwrap_or("")
                         .to_string();
                     let unit_medias: Vec<(i32, Media)> = unit
                         .iter()
+                        .filter(|m| m.action().is_none())
                         .filter_map(|m| m.media().map(|med| (m.id(), med)))
                         .collect();
                     let has_media = !unit_medias.is_empty();
@@ -1563,9 +1861,40 @@ pub(crate) async fn run_channel_relay(
                         continue;
                     }
 
-                    // 若存在跨号发布目标或托管 Bot 发布目标且原帖含图片/视频/文件，由读取号提前下载一次供所有目标复用上传
+                    // 若存在活跃跨号发布目标或托管 Bot 发布目标且原帖含图片/视频/文件，由读取号提前下载一次供所有目标复用上传
+                    let cur_target_aids: Vec<&str> = resolved_targets
+                        .iter()
+                        .map(|(t, _)| t.account_id.as_str())
+                        .collect();
+                    let cur_live_leases: HashSet<&str> =
+                        target_leases.keys().map(String::as_str).collect();
+                    let has_cross_account_target = has_live_cross_account_relay_target(
+                        &cur_target_aids,
+                        &reader_id,
+                        &cur_live_leases,
+                    );
+                    let bot_media_needed = if has_bot_publish_targets {
+                        if bot_publisher_alive {
+                            true
+                        } else {
+                            let fresh_tok = mgr
+                                .storage
+                                .get_managed_bot(&bot_id_clean)
+                                .ok()
+                                .flatten()
+                                .map(|b| b.token);
+                            should_preload_relay_media_for_bot(
+                                has_bot_publish_targets,
+                                bot_publisher_alive,
+                                bot_revoked_token.as_deref(),
+                                fresh_tok.as_deref(),
+                            )
+                        }
+                    } else {
+                        false
+                    };
                     let mut downloaded_media: Vec<DownloadedRelayMedia> = Vec::new();
-                    if (has_cross_account_target || has_bot_publish_targets) && has_media {
+                    if (has_cross_account_target || bot_media_needed) && has_media {
                         for (m_id, med) in &unit_medias {
                             if cancel.is_cancelled() {
                                 break;
@@ -1636,7 +1965,8 @@ pub(crate) async fn run_channel_relay(
                         }
                         unit_attempted_any = true;
                         let send_client = &send_client_owned;
-                        let tkey = format!("relay:{tgt_group_id}");
+                        let tkey =
+                            crate::telegram::broadcast_ops::broadcast_slowmode_target_key(tgt_group_id);
                         let item_key = format_relay_item_key(
                             src.group_id,
                             primary_mid,
@@ -2089,14 +2419,25 @@ pub(crate) async fn run_channel_relay(
                         }
                     }
 
-                    // 托管 Bot 官方通道协同发布（支持贴底 CTA 按钮、防转发保护与跨频道 file_id 复用）
+                    // 托管 Bot 官方通道协同发布（支持贴底 CTA 按钮、Spintax/来源变量、防转发保护与跨频道 file_id 复用）
                     if !unit_aborted && has_bot_publish_targets {
-                        if let Ok(Some(pub_bot)) = mgr.storage.get_managed_bot(&bot_id_clean) {
+                        match mgr.storage.get_managed_bot(&bot_id_clean) {
+                            Ok(Some(pub_bot)) if !pub_bot.token.trim().is_empty() => {
+                            if bot_revoked_token.as_deref() == Some(pub_bot.token.trim()) {
+                                bot_publisher_alive = false;
+                            } else {
+                            bot_revoked_token = None;
+                            bot_publisher_alive = true;
                             let latest_settings = mgr.storage.get_settings().unwrap_or_default();
                             let bot_label = format!("🤖 {}", pub_bot.display_label());
+                            let rendered_bot_buttons = render_relay_bot_buttons(
+                                &cfg.publish_bot_buttons,
+                                &src.group_title,
+                            );
                             let mut bot_file_id_cache: HashMap<usize, String> = HashMap::new();
                             let mut bot_album_file_ids: Option<Vec<String>> = None;
                             let mut bot_sent_ok_count = 0u64;
+                            let mut bot_token_revoked = false;
 
                             for b_target in &active_bot_targets {
                                 if cancel.is_cancelled() {
@@ -2191,7 +2532,14 @@ pub(crate) async fn run_channel_relay(
                                             .await
                                         }
                                     };
-                                    let mut res = send_album().await;
+                                    let mut res = tokio::select! {
+                                        biased;
+                                        _ = cancel.cancelled() => {
+                                            unit_aborted = true;
+                                            break;
+                                        }
+                                        r = send_album() => r,
+                                    };
                                     if let Err(ref err) = res {
                                         if err.code == 429 {
                                             let wait = err.retry_after.unwrap_or(3).min(30);
@@ -2202,7 +2550,14 @@ pub(crate) async fn run_channel_relay(
                                             .await
                                             {
                                                 task.countdown.clear();
-                                                res = send_album().await;
+                                                res = tokio::select! {
+                                                    biased;
+                                                    _ = cancel.cancelled() => {
+                                                        unit_aborted = true;
+                                                        break;
+                                                    }
+                                                    r = send_album() => r,
+                                                };
                                             } else {
                                                 unit_aborted = true;
                                             }
@@ -2224,6 +2579,9 @@ pub(crate) async fn run_channel_relay(
                                             }
                                             Err(err) => {
                                                 bot_ok = false;
+                                                if is_bot_token_unauthorized(err.code) {
+                                                    bot_token_revoked = true;
+                                                }
                                                 bot_err_msg = Some(format!(
                                                     "Bot API {}: {}",
                                                     err.code, err.description
@@ -2243,7 +2601,7 @@ pub(crate) async fn run_channel_relay(
                                             ""
                                         };
                                         let btns: &[Vec<BotInlineButton>] = if m_idx == 0 {
-                                            &cfg.publish_bot_buttons
+                                            &rendered_bot_buttons
                                         } else {
                                             &[]
                                         };
@@ -2312,7 +2670,14 @@ pub(crate) async fn run_channel_relay(
                                                 .await
                                             }
                                         };
-                                        let mut res = send_attempt().await;
+                                        let mut res = tokio::select! {
+                                            biased;
+                                            _ = cancel.cancelled() => {
+                                                unit_aborted = true;
+                                                break;
+                                            }
+                                            r = send_attempt() => r,
+                                        };
                                         if let Err(ref err) = res {
                                             if err.code == 429 {
                                                 let wait = err.retry_after.unwrap_or(3).min(30);
@@ -2323,7 +2688,14 @@ pub(crate) async fn run_channel_relay(
                                                 .await
                                                 {
                                                     task.countdown.clear();
-                                                    res = send_attempt().await;
+                                                    res = tokio::select! {
+                                                        biased;
+                                                        _ = cancel.cancelled() => {
+                                                            unit_aborted = true;
+                                                            break;
+                                                        }
+                                                        r = send_attempt() => r,
+                                                    };
                                                 } else {
                                                     unit_aborted = true;
                                                     break;
@@ -2341,6 +2713,9 @@ pub(crate) async fn run_channel_relay(
                                             }
                                             Err(err) => {
                                                 bot_ok = false;
+                                                if is_bot_token_unauthorized(err.code) {
+                                                    bot_token_revoked = true;
+                                                }
                                                 bot_err_msg = Some(format!(
                                                     "Bot API {}: {}",
                                                     err.code, err.description
@@ -2358,14 +2733,21 @@ pub(crate) async fn run_channel_relay(
                                             &plain_text,
                                             "plain",
                                             None,
-                                            &cfg.publish_bot_buttons,
+                                            &rendered_bot_buttons,
                                             cfg.no_webpage,
                                             cfg.silent,
                                             cfg.publish_bot_protect_content,
                                         )
                                         .await
                                     };
-                                    let mut res = send_txt().await;
+                                    let mut res = tokio::select! {
+                                        biased;
+                                        _ = cancel.cancelled() => {
+                                            unit_aborted = true;
+                                            break;
+                                        }
+                                        r = send_txt() => r,
+                                    };
                                     if let Err(ref err) = res {
                                         if err.code == 429 {
                                             let wait = err.retry_after.unwrap_or(3).min(30);
@@ -2376,7 +2758,14 @@ pub(crate) async fn run_channel_relay(
                                             .await
                                             {
                                                 task.countdown.clear();
-                                                res = send_txt().await;
+                                                res = tokio::select! {
+                                                    biased;
+                                                    _ = cancel.cancelled() => {
+                                                        unit_aborted = true;
+                                                        break;
+                                                    }
+                                                    r = send_txt() => r,
+                                                };
                                             } else {
                                                 unit_aborted = true;
                                             }
@@ -2391,6 +2780,9 @@ pub(crate) async fn run_channel_relay(
                                             }
                                             Err(err) => {
                                                 bot_ok = false;
+                                                if is_bot_token_unauthorized(err.code) {
+                                                    bot_token_revoked = true;
+                                                }
                                                 bot_err_msg = Some(format!(
                                                     "Bot API {}: {}",
                                                     err.code, err.description
@@ -2414,14 +2806,16 @@ pub(crate) async fn run_channel_relay(
                                     let first_mid = published_mids.first().copied().unwrap_or(0);
                                     let mut pinned_ok = false;
                                     if cfg.publish_bot_pin_after_send && first_mid > 0 {
-                                        pinned_ok = crate::telegram::bot_ops::pin_bot_chat_message(
-                                            &latest_settings,
-                                            &pub_bot.token,
-                                            b_target,
-                                            first_mid,
-                                        )
-                                        .await
-                                        .is_ok();
+                                        pinned_ok = tokio::select! {
+                                            biased;
+                                            _ = cancel.cancelled() => false,
+                                            r = crate::telegram::bot_ops::pin_bot_chat_message(
+                                                &latest_settings,
+                                                &pub_bot.token,
+                                                b_target,
+                                                first_mid,
+                                            ) => r.is_ok(),
+                                        };
                                     }
                                     let auto_del_mins =
                                         cfg.publish_bot_auto_delete_after_mins.min(1440);
@@ -2499,6 +2893,7 @@ pub(crate) async fn run_channel_relay(
                                             }
                                         ),
                                         created_at: now_str(),
+                                        ..Default::default()
                                     });
                                 } else {
                                     task.failed = task.failed.saturating_add(1);
@@ -2519,6 +2914,19 @@ pub(crate) async fn run_channel_relay(
                                         "失败",
                                         &format!("{tgt_label} · {err_note}"),
                                     );
+                                    if bot_token_revoked {
+                                        bot_publisher_alive = false;
+                                        bot_revoked_token = Some(pub_bot.token.trim().to_string());
+                                        crate::api::bots::mark_bot_token_unauthorized(
+                                            &mgr.storage,
+                                            &pub_bot.id,
+                                            &err_note,
+                                        );
+                                        if !unit_any_delivered {
+                                            unit_aborted = true;
+                                        }
+                                        break;
+                                    }
                                 }
                             }
 
@@ -2528,13 +2936,17 @@ pub(crate) async fn run_channel_relay(
                                     b.updated_at = now_str();
                                 });
                             }
-                        } else {
-                            mgr.append_log(
-                                "-",
-                                "频道实时搬运",
-                                "失败",
-                                &format!("协同发布 Bot ({bot_id_clean}) 已被删除，跳过 Bot 推送"),
-                            );
+                            }
+                            }
+                            _ => {
+                                bot_publisher_alive = false;
+                                mgr.append_log(
+                                    "-",
+                                    "频道实时搬运",
+                                    "失败",
+                                    &format!("协同发布 Bot ({bot_id_clean}) 已被删除或 Token 为空，跳过 Bot 推送"),
+                                );
+                            }
                         }
                     }
 
@@ -2553,20 +2965,37 @@ pub(crate) async fn run_channel_relay(
                     if (!unit_aborted && unit_attempted_any) || unit_any_delivered {
                         new_max_id = new_max_id.max(unit_max_id);
                     }
-                    // 若全部跨号发布目标均已失去有效连接租约且无可用热备，立即中止任务防静默吞帖推进水位
-                    let any_deliverable_target = resolved_targets
+                    // 若全部个人号发布目标均已失去有效连接租约且无可用托管 Bot 协同发布通道，立即中止任务防静默吞帖推进水位
+                    let target_aids: Vec<&str> = resolved_targets
                         .iter()
-                        .any(|(t, _)| t.account_id == reader_id || target_leases.contains_key(&t.account_id));
+                        .map(|(t, _)| t.account_id.as_str())
+                        .collect();
+                    let live_target_aids: HashSet<&str> =
+                        target_leases.keys().map(String::as_str).collect();
+                    let any_deliverable_target = has_deliverable_relay_target(
+                        &target_aids,
+                        &reader_id,
+                        &live_target_aids,
+                        bot_publisher_alive,
+                    );
                     if !any_deliverable_target {
                         // 提前返回前先落盘本轮已成功搬运单元的水位，防止重启恢复后对已发帖重复搬运
                         if new_max_id > prev_wm {
-                            watermarks.insert(src.group_id, new_max_id);
+                            watermarks.insert(src_wm_key.clone(), new_max_id);
                             save_watermarks(&mut task.stats, &watermarks);
                         }
-                        let stop_note = "所有目标发布账号均已异常失效且无可用热备接管，搬运任务已自动停止以防漏帖";
+                        let stop_note = if has_bot_publish_targets && !bot_publisher_alive && resolved_targets.is_empty() {
+                            if bot_revoked_token.is_some() {
+                                "协同发布 Bot Token 已失效或被吊销（HTTP 401），且无其余个人号发布目标，搬运任务已自动停止"
+                            } else {
+                                "协同发布 Bot 已被删除或 Token 为空，且无其余个人号发布目标，搬运任务已自动停止"
+                            }
+                        } else {
+                            "所有目标发布账号均已异常失效且无可用热备接管，搬运任务已自动停止以防漏帖"
+                        };
                         mgr.notify_alert(
                             "account_error",
-                            format!("频道搬运全部发布号失效 ({})", task.name),
+                            format!("频道搬运全部发布通道失效 ({})", task.name),
                             stop_note.to_string(),
                         );
                         mgr.finish_worker(task, "账号异常停止", stop_note);
@@ -2578,7 +3007,7 @@ pub(crate) async fn run_channel_relay(
                 }
 
                 if new_max_id > prev_wm {
-                    watermarks.insert(src.group_id, new_max_id);
+                    watermarks.insert(src_wm_key, new_max_id);
                     save_watermarks(&mut task.stats, &watermarks);
                     task.summary = format!(
                         "监听中：已搬运 {} 条，跳过 {} 条，失败 {} 条",
@@ -2689,7 +3118,7 @@ pub(crate) async fn run_channel_relay(
                             if next_sources.is_empty() {
                                 continue;
                             }
-                            // 确认切换后仍至少保留 1 个可投递发布目标（避免单号场景切到未进任何目标频道的热备号导致后续静默漏发）
+                            // 确认切换后仍至少保留 1 个可投递发布通道（含托管 Bot 协同发布，避免单号/纯Bot场景误拒健康热备读取号）
                             let has_other_publisher = resolved_targets.iter().any(|(t, _)| {
                                 t.account_id != old_reader_id
                                     && target_leases.contains_key(&t.account_id)
@@ -2701,23 +3130,18 @@ pub(crate) async fn run_channel_relay(
                                         && resolve_standby_peer(&new_dm, t).is_some()
                                 })
                                 .count();
-                            if !has_other_publisher && new_reader_deliverable_cnt == 0 {
+                            if !has_other_publisher && new_reader_deliverable_cnt == 0 && !bot_publisher_alive {
                                 continue;
                             }
-                            // 将原本复用原读取号发送的目标同步切换到新读取号（严禁复用旧号频道 access_hash）
-                            let mut unmatched_targets = Vec::new();
-                            for (tgt, tgt_peer) in resolved_targets.iter_mut() {
-                                if tgt.account_id == old_reader_id {
-                                    if let Some(np) = resolve_standby_peer(&new_dm, tgt) {
-                                        tgt.account_id = standby_acc.id.clone();
-                                        tgt.account_label = standby_acc.display_label();
-                                        tgt.access_hash = None;
-                                        *tgt_peer = np;
-                                    } else {
-                                        unmatched_targets.push(tgt.group_title.clone());
-                                    }
-                                }
-                            }
+                            // 将原本复用原读取号发送的目标同步切换到新读取号（严禁复用旧号频道 access_hash），并裁剪新号未加入的旧读取号死目标
+                            let standby_label = standby_acc.display_label();
+                            let unmatched_targets = rebind_and_prune_relay_reader_targets(
+                                &mut resolved_targets,
+                                &old_reader_id,
+                                &standby_acc.id,
+                                &standby_label,
+                                |tgt| resolve_standby_peer(&new_dm, tgt),
+                            );
                             if !unmatched_targets.is_empty() {
                                 mgr.append_log(
                                     &standby_acc.phone,

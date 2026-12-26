@@ -35,7 +35,7 @@ use crate::models::{
 };
 use crate::storage::now_str;
 use crate::telegram::client::ManagedClient;
-use crate::telegram::history_ops::HistoryClientPool;
+use crate::telegram::history_ops::{AccountSessionLease, HistoryClientPool};
 use crate::telegram::limiter::{BroadcastLimiter, WaitOutcome, request_with_wait};
 use crate::telegram::session::{
     DeviceProfile, pick_random_device_profile, save_as_telethon_files_with_profile,
@@ -185,6 +185,10 @@ pub async fn check_account_login(
                 about: account.about.clone(),
                 note: safe_invocation_error(&e),
             };
+        }
+        Ok(Err(e)) if matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_)) => {
+            lease.invalidate().await;
+            account.about.clone()
         }
         _ => account.about.clone(),
     };
@@ -514,6 +518,19 @@ pub async fn check_account_restriction(
                             checked_at,
                         };
                     }
+                    if matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_)) {
+                        lease.invalidate().await;
+                        if replies.is_empty() {
+                            return RestrictionCheckResult {
+                                status: "检测失败".into(),
+                                note: safe_invocation_error(&e),
+                                raw: String::new(),
+                                until: String::new(),
+                                checked_at,
+                            };
+                        }
+                        break;
+                    }
                     break;
                 }
             }
@@ -598,10 +615,10 @@ pub fn parse_spambot_release_until_with_offset(raw: &str, tz_offset_secs: i32) -
         Some(dt.format("%Y-%m-%d %H:%M").to_string())
     };
 
-    // 1. "15 Apr 2026, 14:30 UTC" / "15 Apr 2026 at 14:30 UTC" / "15 апр 2026 в 14:30 UTC"
+    // 1. "15 Apr 2026, 14:30 UTC" / "15 Apr 2026, 14:30:00 UTC" / "15 Apr 2026 at 14:30 UTC" / "15 апр 2026 в 14:30 UTC"
     let re_dmy = RE_DMY_WORD.get_or_init(|| {
         Regex::new(
-            r"(?i)\b([0-3]?\d)\s+([A-Za-z\u{0400}-\u{04FF}]{3,12})\.?\s+(20\d{2})(?:[\s,]+(?:(?:at|в)\s+|于\s*)?([0-2]?\d):([0-5]\d))?(?:\s*(UTC|GMT))?",
+            r"(?i)\b([0-3]?\d)\s+([A-Za-z\u{0400}-\u{04FF}]{3,12})\.?\s+(20\d{2})(?:[\s,]+(?:(?:at|в)\s+|于\s*)?([0-2]?\d):([0-5]\d)(?::[0-5]\d)?)?(?:\s*(UTC|GMT))?",
         )
         .expect("valid dmy regex")
     });
@@ -620,10 +637,10 @@ pub fn parse_spambot_release_until_with_offset(raw: &str, tz_offset_secs: i32) -
         }
     }
 
-    // 2. "April 15, 2026, 14:30 UTC" / "April 15, 2026 at 14:30 UTC" / "Apr 15 2026"
+    // 2. "April 15, 2026, 14:30 UTC" / "April 15, 2026, 14:30:00 UTC" / "April 15, 2026 at 14:30 UTC" / "Apr 15 2026"
     let re_mdy = RE_MDY_WORD.get_or_init(|| {
         Regex::new(
-            r"(?i)\b([A-Za-z]{3,12})\.?\s+([0-3]?\d),?\s+(20\d{2})(?:[\s,]+(?:(?:at|в)\s+|于\s*)?([0-2]?\d):([0-5]\d))?(?:\s*(UTC|GMT))?",
+            r"(?i)\b([A-Za-z]{3,12})\.?\s+([0-3]?\d),?\s+(20\d{2})(?:[\s,]+(?:(?:at|в)\s+|于\s*)?([0-2]?\d):([0-5]\d)(?::[0-5]\d)?)?(?:\s*(UTC|GMT))?",
         )
         .expect("valid mdy regex")
     });
@@ -642,10 +659,10 @@ pub fn parse_spambot_release_until_with_offset(raw: &str, tz_offset_secs: i32) -
         }
     }
 
-    // 3. "2026-04-15 14:30" / "2026/04/15 14:30 UTC" / "2026年4月15日 于 14:30"
+    // 3. "2026-04-15 14:30" / "2026/04/15 14:30:00 UTC" / "2026-04-15T14:30:00Z" / "2026年4月15日 于 14:30"
     let re_ymd = RE_YMD_NUM.get_or_init(|| {
         Regex::new(
-            r"(?i)(20\d{2})[-/年]([01]?\d)[-/月]([0-3]?\d)日?(?:[\s,]+(?:(?:at|в)\s+|于\s*)?([0-2]?\d):([0-5]\d))?(?:\s*(UTC|GMT))?",
+            r"(?i)(20\d{2})[-/年]([01]?\d)[-/月]([0-3]?\d)日?(?:[\s,T]+(?:(?:at|в)\s+|于\s*)?([0-2]?\d):([0-5]\d)(?::[0-5]\d)?)?(?:\s*(UTC|GMT|Z)\b)?",
         )
         .expect("valid ymd regex")
     });
@@ -664,10 +681,10 @@ pub fn parse_spambot_release_until_with_offset(raw: &str, tz_offset_secs: i32) -
         }
     }
 
-    // 4. "15.04.2026, 14:30 UTC" / "15.04.2026 в 14:30 UTC"
+    // 4. "15.04.2026, 14:30 UTC" / "15.04.2026, 14:30:00 UTC" / "15.04.2026 в 14:30 UTC"
     let re_dot = RE_DMY_DOT.get_or_init(|| {
         Regex::new(
-            r"(?i)\b([0-3]?\d)\.([01]?\d)\.(20\d{2})(?:[\s,]+(?:(?:at|в)\s+|于\s*)?([0-2]?\d):([0-5]\d))?(?:\s*(UTC|GMT))?",
+            r"(?i)\b([0-3]?\d)\.([01]?\d)\.(20\d{2})(?:[\s,]+(?:(?:at|в)\s+|于\s*)?([0-2]?\d):([0-5]\d)(?::[0-5]\d)?)?(?:\s*(UTC|GMT))?",
         )
         .expect("valid dmy dot regex")
     });
@@ -1010,7 +1027,10 @@ pub async fn check_username_for_account(
             Err(WaitOutcome::Stopped) => return (false, candidate, "已停止".into()),
             Err(WaitOutcome::Error(e)) => {
                 let msg = safe_invocation_error(&e);
-                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                if is_auth_invalid_error(&e)
+                    || is_account_frozen_error(&e)
+                    || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                {
                     lease.invalidate().await;
                     return (false, candidate, msg);
                 }
@@ -1137,7 +1157,10 @@ where
                     return (None, false);
                 }
                 Err(WaitOutcome::Error(e)) => {
-                    if is_auth_invalid_error(&e) || crate::error::is_account_frozen_error(&e) {
+                    if is_auth_invalid_error(&e)
+                        || crate::error::is_account_frozen_error(&e)
+                        || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                    {
                         lease.invalidate().await;
                     }
                     emit(
@@ -1188,7 +1211,10 @@ where
             Err(WaitOutcome::Error(e)) => {
                 any_failed = true;
                 emit("姓名", "失败", &safe_invocation_error(&e));
-                if is_auth_invalid_error(&e) || crate::error::is_account_frozen_error(&e) {
+                if is_auth_invalid_error(&e)
+                    || crate::error::is_account_frozen_error(&e)
+                    || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                {
                     lease.invalidate().await;
                     return (None, true);
                 }
@@ -1232,7 +1258,10 @@ where
             Err(WaitOutcome::Error(e)) => {
                 any_failed = true;
                 emit("简介", "失败", &safe_invocation_error(&e));
-                if is_auth_invalid_error(&e) || crate::error::is_account_frozen_error(&e) {
+                if is_auth_invalid_error(&e)
+                    || crate::error::is_account_frozen_error(&e)
+                    || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                {
                     lease.invalidate().await;
                     return (None, true);
                 }
@@ -1315,7 +1344,13 @@ where
                         Err(WaitOutcome::Error(e)) => {
                             any_failed = true;
                             emit("清理旧头像", "失败", &safe_invocation_error(&e));
-                            if is_auth_invalid_error(&e) || crate::error::is_account_frozen_error(&e) {
+                            if is_auth_invalid_error(&e)
+                                || crate::error::is_account_frozen_error(&e)
+                                || matches!(
+                                    e,
+                                    InvocationError::Dropped(_) | InvocationError::Transport(_)
+                                )
+                            {
                                 lease.invalidate().await;
                                 return (None, true);
                             }
@@ -1330,7 +1365,10 @@ where
             Err(WaitOutcome::Error(e)) => {
                 any_failed = true;
                 emit("清理旧头像", "失败", &safe_invocation_error(&e));
-                if is_auth_invalid_error(&e) || crate::error::is_account_frozen_error(&e) {
+                if is_auth_invalid_error(&e)
+                    || crate::error::is_account_frozen_error(&e)
+                    || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                {
                     lease.invalidate().await;
                     return (None, true);
                 }
@@ -1393,7 +1431,13 @@ where
                     Err(WaitOutcome::Error(e)) => {
                         any_failed = true;
                         emit("头像", "失败", &safe_invocation_error(&e));
-                        if is_auth_invalid_error(&e) || crate::error::is_account_frozen_error(&e) {
+                        if is_auth_invalid_error(&e)
+                            || crate::error::is_account_frozen_error(&e)
+                            || matches!(
+                                e,
+                                InvocationError::Dropped(_) | InvocationError::Transport(_)
+                            )
+                        {
                             lease.invalidate().await;
                             return (None, true);
                         }
@@ -1407,6 +1451,7 @@ where
                 emit("头像", "失败", &format!("头像上传失败: {err_s}"));
                 if is_auth_invalid_error(&inv)
                     || is_account_frozen_error(&inv)
+                    || matches!(inv, InvocationError::Dropped(_) | InvocationError::Transport(_))
                     || matches!(classify_auth_check_error(&err_s), "登录失效" | "疑似冻结")
                 {
                     lease.invalidate().await;
@@ -1460,7 +1505,10 @@ where
                 Err(WaitOutcome::Error(e)) => {
                     any_failed = true;
                     emit("用户名", "失败", &safe_invocation_error(&e));
-                    if is_auth_invalid_error(&e) || crate::error::is_account_frozen_error(&e) {
+                    if is_auth_invalid_error(&e)
+                        || crate::error::is_account_frozen_error(&e)
+                        || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                    {
                         lease.invalidate().await;
                         return (None, true);
                     }
@@ -1473,10 +1521,22 @@ where
     let me_res = if cancel.is_cancelled() {
         None
     } else {
-        tokio::select! {
+        match tokio::select! {
             biased;
             _ = cancel.cancelled() => None,
-            r = tokio::time::timeout(Duration::from_secs(15), client.get_me()) => r.ok().and_then(|v| v.ok()),
+            r = tokio::time::timeout(Duration::from_secs(15), client.get_me()) => Some(r),
+        } {
+            Some(Ok(Ok(u))) => Some(u),
+            Some(Ok(Err(e))) => {
+                if is_auth_invalid_error(&e)
+                    || is_account_frozen_error(&e)
+                    || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                {
+                    lease.invalidate().await;
+                }
+                None
+            }
+            _ => None,
         }
     };
     let updated = if let Some(me) = me_res {
@@ -1579,13 +1639,14 @@ pub fn format_qr_login_url(token: &[u8]) -> String {
     format!("tg://login?token={encoded}")
 }
 
-/// 严格校验 Telegram 2FA SRP 模数与生成元参数，避免 `grammers-crypto` 内部 `pad_to_256` / `check_p_and_g` 发生 panic。
+/// 严格校验 Telegram 2FA SRP 模数、生成元与服务端公钥 `g_b` 参数（符合 Telegram SRP-6a 规范 `2^2047 < p < 2^2048` 且 `0 < g_b < p`），
+/// 避免 `grammers-crypto` 内部 `pad_to_256` / `check_p_and_g` 发生 panic 或接受退化群元素。
 pub(crate) fn validate_srp_algo_params(
     p: &[u8],
     g: i32,
     srp_b: Option<&[u8]>,
 ) -> AppResult<()> {
-    if p.len() != 256 || !(2..=7).contains(&g) {
+    if p.len() != 256 || (p[0] & 0x80) == 0 || !(2..=7).contains(&g) {
         return Err(AppError::bad_request(
             "Telegram 返回了异常的 2FA SRP 模数或生成元参数",
         ));
@@ -1596,6 +1657,13 @@ pub(crate) fn validate_srp_algo_params(
                 "Telegram 返回了异常的 2FA SRP 挑战参数 B",
             ));
         }
+        let big_p = BigUint::from_bytes_be(p);
+        let big_b = BigUint::from_bytes_be(b);
+        if big_b == BigUint::from(0u8) || big_b >= big_p {
+            return Err(AppError::bad_request(
+                "Telegram 返回了非法的 2FA SRP 挑战参数 B（需满足 0 < g_b < p）",
+            ));
+        }
     }
     if !grammers_crypto::two_factor_auth::check_p_and_g(p, &g) {
         return Err(AppError::bad_request(
@@ -1603,6 +1671,16 @@ pub(crate) fn validate_srp_algo_params(
         ));
     }
     Ok(())
+}
+
+/// 判断缓存的 2FA SRP 挑战参数提交 `auth.CheckPassword` 时遇到的 RPC 错误是否属于过期/失效挑战，
+/// 若命中且本次使用的是扫码阶段缓存的旧 `pending_password`，应自动调用 `account.GetPassword` 刷新一次后无感重试。
+pub(crate) fn is_retryable_cached_srp_error(err: &InvocationError) -> bool {
+    matches!(
+        err,
+        InvocationError::Rpc(rpc)
+            if matches!(rpc.name.as_str(), "SRP_ID_INVALID" | "SRP_PASSWORD_CHANGED")
+    )
 }
 
 /// 校验 `account.Password` 是否处于可用 2FA SRP 状态，并在阻塞线程池完成安全参数校验（防 `check_password` panic）。
@@ -1933,104 +2011,123 @@ impl PhoneLoginManager {
         }
 
         let user = if in_password_stage {
-            let pw = match guard.pending_password.take() {
-                Some(cached) => cached,
-                None => {
-                    // 拉取最新一次性 SRP 参数（校验参数合法性，避免 grammers-client check_password 内部 unwrap/panic）
-                    let pw_res = match tokio::time::timeout(
-                        Duration::from_secs(20),
-                        guard
-                            .managed
-                            .client
-                            .invoke(&tl::functions::account::GetPassword {}),
-                    )
-                    .await
-                    {
-                        Ok(Ok(r)) => r,
-                        Ok(Err(e)) => {
-                            if !guard.managed.is_alive() || is_auth_invalid_error(&e) {
-                                guard.completed = true;
-                                drop(guard);
-                                self.sessions.lock().await.remove(login_id);
+            let mut srp_attempt = 0u8;
+            loop {
+                let (pw, used_cached_pw) = match guard.pending_password.take() {
+                    Some(cached) => (cached, true),
+                    None => {
+                        // 拉取最新一次性 SRP 参数（校验参数合法性，避免 grammers-client check_password 内部 unwrap/panic）
+                        let pw_res = match tokio::time::timeout(
+                            Duration::from_secs(20),
+                            guard
+                                .managed
+                                .client
+                                .invoke(&tl::functions::account::GetPassword {}),
+                        )
+                        .await
+                        {
+                            Ok(Ok(r)) => r,
+                            Ok(Err(e)) => {
+                                if !guard.managed.is_alive() || is_auth_invalid_error(&e) {
+                                    guard.completed = true;
+                                    drop(guard);
+                                    self.sessions.lock().await.remove(login_id);
+                                }
+                                return Err(AppError::bad_request(safe_invocation_error(&e)));
                             }
-                            return Err(AppError::bad_request(safe_invocation_error(&e)));
-                        }
-                        Err(_) => {
-                            return Err(AppError::bad_request("刷新两步验证参数超时，请重试"));
-                        }
-                    };
-                    let tl::enums::account::Password::Password(pw) = pw_res;
-                    pw
-                }
-            };
-            let (algo, srp_id, srp_b) = extract_validated_srp_challenge(pw)?;
-            let pw_bytes = ZeroizeBytes::new(secret.as_bytes().to_vec());
-            // 将 10 万次 PBKDF2 + 2048-bit 模幂 + 素数校验完整下放阻塞线程池，避免卡死 Tokio 工作线程及规避 panic
-            let (m1, g_a) = tokio::task::spawn_blocking(move || -> AppResult<_> {
-                validate_srp_algo_params(&algo.p, algo.g, Some(&srp_b))?;
-                let mut a_rand = vec![0u8; 256];
-                rand::rng().fill(&mut a_rand[..]);
-                Ok(grammers_crypto::two_factor_auth::calculate_2fa(
-                    &algo.salt1,
-                    &algo.salt2,
-                    &algo.p,
-                    &algo.g,
-                    srp_b,
-                    a_rand,
-                    pw_bytes.as_slice(),
-                ))
-            })
-            .await
-            .map_err(|e| AppError::internal(format!("2FA SRP 校验计算线程异常: {e}")))??;
+                            Err(_) => {
+                                return Err(AppError::bad_request("刷新两步验证参数超时，请重试"));
+                            }
+                        };
+                        let tl::enums::account::Password::Password(pw) = pw_res;
+                        (pw, false)
+                    }
+                };
+                let (algo, srp_id, srp_b) = extract_validated_srp_challenge(pw)?;
+                let pw_bytes = ZeroizeBytes::new(secret.as_bytes().to_vec());
+                // 将 10 万次 PBKDF2 + 2048-bit 模幂 + 素数校验完整下放阻塞线程池，避免卡死 Tokio 工作线程及规避 panic
+                let (m1, g_a) = tokio::task::spawn_blocking(move || -> AppResult<_> {
+                    validate_srp_algo_params(&algo.p, algo.g, Some(&srp_b))?;
+                    let mut a_rand = vec![0u8; 256];
+                    rand::rng().fill(&mut a_rand[..]);
+                    Ok(grammers_crypto::two_factor_auth::calculate_2fa(
+                        &algo.salt1,
+                        &algo.salt2,
+                        &algo.p,
+                        &algo.g,
+                        srp_b,
+                        a_rand,
+                        pw_bytes.as_slice(),
+                    ))
+                })
+                .await
+                .map_err(|e| AppError::internal(format!("2FA SRP 校验计算线程异常: {e}")))??;
 
-            let check_req = tl::functions::auth::CheckPassword {
-                password: tl::enums::InputCheckPasswordSrp::Srp(tl::types::InputCheckPasswordSrp {
-                    srp_id,
-                    a: g_a.to_vec(),
-                    m1: m1.to_vec(),
-                }),
-            };
-            match tokio::time::timeout(
-                Duration::from_secs(25),
-                guard.managed.client.invoke(&check_req),
-            )
-            .await
-            {
-                Ok(Ok(auth)) => match extract_authorized_user(&guard.managed.client, auth).await {
-                    Ok(u) => u,
-                    Err(e) => {
-                        // auth.CheckPassword 已经在 Telegram 远端成功完成，即使后续拉取资料超时也必须立刻回收登录槽位防止泄漏
-                        guard.completed = true;
-                        drop(guard);
-                        self.sessions.lock().await.remove(login_id);
-                        return Err(e);
+                let check_req = tl::functions::auth::CheckPassword {
+                    password: tl::enums::InputCheckPasswordSrp::Srp(
+                        tl::types::InputCheckPasswordSrp {
+                            srp_id,
+                            a: g_a.to_vec(),
+                            m1: m1.to_vec(),
+                        },
+                    ),
+                };
+                match tokio::time::timeout(
+                    Duration::from_secs(25),
+                    guard.managed.client.invoke(&check_req),
+                )
+                .await
+                {
+                    Ok(Ok(auth)) => match extract_authorized_user(&guard.managed.client, auth).await
+                    {
+                        Ok(u) => break u,
+                        Err(e) => {
+                            // auth.CheckPassword 已经在 Telegram 远端成功完成，即使后续拉取资料超时也必须立刻回收登录槽位防止泄漏
+                            guard.completed = true;
+                            drop(guard);
+                            self.sessions.lock().await.remove(login_id);
+                            return Err(e);
+                        }
+                    },
+                    Ok(Err(ref e))
+                        if used_cached_pw
+                            && srp_attempt == 0
+                            && is_retryable_cached_srp_error(e) =>
+                    {
+                        // 扫码阶段预缓存的 SRP 挑战（srp_id）已过期：立刻现拉一次最新 GetPassword 并无感重试
+                        srp_attempt += 1;
+                        continue;
                     }
-                },
-                Ok(Err(InvocationError::Rpc(rpc))) if rpc.name == "PASSWORD_HASH_INVALID" => {
-                    return Err(AppError::bad_request("两步验证密码不正确，请重新输入。"));
-                }
-                Ok(Err(e)) => {
-                    let should_evict = !guard.managed.is_alive()
-                        || is_auth_invalid_error(&e)
-                        || matches!(
-                            &e,
-                            InvocationError::Rpc(rpc)
-                                if matches!(
-                                    rpc.name.as_str(),
-                                    "PHONE_CODE_EXPIRED"
-                                        | "CODE_HASH_EXPIRED"
-                                        | "PHONE_CODE_HASH_EMPTY"
-                                        | "AUTH_RESTART"
-                                )
-                        );
-                    if should_evict {
-                        guard.completed = true;
-                        drop(guard);
-                        self.sessions.lock().await.remove(login_id);
+                    Ok(Err(InvocationError::Rpc(rpc))) if rpc.name == "PASSWORD_HASH_INVALID" => {
+                        return Err(AppError::bad_request("两步验证密码不正确，请重新输入。"));
                     }
-                    return Err(AppError::bad_request(safe_invocation_error(&e)));
+                    Ok(Err(e)) => {
+                        let should_evict = !guard.managed.is_alive()
+                            || is_auth_invalid_error(&e)
+                            || matches!(
+                                &e,
+                                InvocationError::Rpc(rpc)
+                                    if matches!(
+                                        rpc.name.as_str(),
+                                        "PHONE_CODE_EXPIRED"
+                                            | "CODE_HASH_EXPIRED"
+                                            | "PHONE_CODE_HASH_EMPTY"
+                                            | "AUTH_RESTART"
+                                    )
+                            );
+                        if should_evict {
+                            guard.completed = true;
+                            drop(guard);
+                            self.sessions.lock().await.remove(login_id);
+                        }
+                        return Err(AppError::bad_request(safe_invocation_error(&e)));
+                    }
+                    Err(_) => {
+                        return Err(AppError::bad_request(
+                            "验证两步验证密码超时，可直接重试提交",
+                        ));
+                    }
                 }
-                Err(_) => return Err(AppError::bad_request("验证两步验证密码超时，可直接重试提交")),
             }
         } else if let Some(ref code_tok) = guard.login_token {
             let trimmed_code = secret.trim();
@@ -2159,10 +2256,10 @@ impl PhoneLoginManager {
         // 若当前默认 DC 要求迁移（303），立即切换 home DC 并重试一次
         if let Err(InvocationError::Rpc(ref err)) = token_res {
             if err.code == 303 {
-                if let Some(new_dc) = err.value {
+                if let Some(new_dc) = err.value.map(|v| v as i32).filter(|d| (1..=5).contains(d)) {
                     managed
                         .session
-                        .set_home_dc_id(new_dc as i32)
+                        .set_home_dc_id(new_dc)
                         .await
                         .map_err(|e| AppError::internal(format!("切换 DC 失败: {e}")))?;
                     token_res = tokio::time::timeout(
@@ -2181,6 +2278,12 @@ impl PhoneLoginManager {
                 (format_qr_login_url(&tok.token), tok.expires)
             }
             tl::enums::auth::LoginToken::MigrateTo(m) => {
+                if !(1..=5).contains(&m.dc_id) {
+                    return Err(AppError::bad_request(format!(
+                        "Telegram 返回了无效的目标 DC 编号（{}）",
+                        m.dc_id
+                    )));
+                }
                 managed
                     .session
                     .set_home_dc_id(m.dc_id)
@@ -2324,6 +2427,12 @@ impl PhoneLoginManager {
 
         let outcome = match poll_res {
             Ok(tl::enums::auth::LoginToken::MigrateTo(m)) => {
+                if !(1..=5).contains(&m.dc_id) {
+                    return Err(AppError::bad_request(format!(
+                        "Telegram 返回了无效的目标 DC 编号（{}）",
+                        m.dc_id
+                    )));
+                }
                 // 手机端扫码账号位于其他 DC：先切换 home_dc_id，再向目标 DC 提交 importLoginToken
                 guard
                     .managed
@@ -2385,7 +2494,10 @@ impl PhoneLoginManager {
                 })
             }
             Err(InvocationError::Rpc(rpc)) if rpc.name == "SESSION_PASSWORD_NEEDED" => {
-                let pw_res = tokio::time::timeout(
+                // 手机端已完成扫码确认，先拉取并校验 SRP 参数；仅当参数有效或遇到瞬时网络超时时锁入 2FA 密码阶段，
+                // 若账号 2FA 已被关闭或算法不支持则立即回滚/清理，防止会话永久卡死在 password_required 状态。
+                let mut hint: Option<String> = None;
+                match tokio::time::timeout(
                     Duration::from_secs(20),
                     guard
                         .managed
@@ -2393,13 +2505,32 @@ impl PhoneLoginManager {
                         .invoke(&tl::functions::account::GetPassword {}),
                 )
                 .await
-                .map_err(|_| AppError::bad_request("读取两步验证参数超时"))?
-                .map_err(|e| AppError::bad_request(safe_invocation_error(&e)))?;
-                let tl::enums::account::Password::Password(pw) = pw_res;
-                let hint = pw.hint.clone().filter(|s| !s.is_empty());
-                let _ = extract_validated_srp_challenge(pw.clone())?;
-                guard.pending_password = Some(pw);
-                guard.awaiting_password = true;
+                {
+                    Ok(Ok(tl::enums::account::Password::Password(pw))) => {
+                        if let Err(err) = extract_validated_srp_challenge(pw.clone()) {
+                            guard.awaiting_password = false;
+                            guard.pending_password = None;
+                            return Err(err);
+                        }
+                        guard.awaiting_password = true;
+                        hint = pw.hint.clone().filter(|s| !s.is_empty());
+                        guard.pending_password = Some(pw);
+                    }
+                    Ok(Err(e)) => {
+                        if !guard.managed.is_alive() || is_auth_invalid_error(&e) {
+                            guard.completed = true;
+                            drop(guard);
+                            self.sessions.lock().await.remove(login_id);
+                            return Err(AppError::bad_request(safe_invocation_error(&e)));
+                        }
+                        // 临时限流/网络波动：保留 awaiting_password = true，交由提交密码阶段重新拉取 SRP 参数
+                        guard.awaiting_password = true;
+                    }
+                    Err(_) => {
+                        // GetPassword 超时：保留 awaiting_password = true，无 hint 提示下直接进入密码输入框
+                        guard.awaiting_password = true;
+                    }
+                }
                 Ok(QrLoginStepResult {
                     login_id: login_id.to_string(),
                     stage: "password_required".into(),
@@ -2411,8 +2542,8 @@ impl PhoneLoginManager {
                 })
             }
             Err(InvocationError::Rpc(rpc)) if rpc.code == 303 => {
-                if let Some(new_dc) = rpc.value {
-                    let _ = guard.managed.session.set_home_dc_id(new_dc as i32).await;
+                if let Some(new_dc) = rpc.value.map(|v| v as i32).filter(|d| (1..=5).contains(d)) {
+                    let _ = guard.managed.session.set_home_dc_id(new_dc).await;
                 }
                 Ok(QrLoginStepResult {
                     login_id: login_id.to_string(),
@@ -3150,7 +3281,15 @@ pub async fn update_twofa_password(
                     ),
                 ),
                 new_password_hash: Some(new_hash),
-                hint: Some(hint.trim().chars().take(64).collect()),
+                hint: Some(
+                    hint.trim()
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(64)
+                        .collect::<String>()
+                        .trim()
+                        .to_string(),
+                ),
                 email: None,
                 new_secure_settings: None,
             },
@@ -3230,7 +3369,7 @@ pub async fn apply_account_privacy(
             Err(_) => return Err(AppError::bad_request("设置隐藏手机号超时")),
         }
 
-        if let Ok(Err(e)) = tokio::time::timeout(
+        match tokio::time::timeout(
             Duration::from_secs(15),
             lease.client().invoke(&tl::functions::account::SetPrivacy {
                 key: tl::enums::InputPrivacyKey::AddedByPhone,
@@ -3239,15 +3378,20 @@ pub async fn apply_account_privacy(
         )
         .await
         {
-            if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
-                lease.invalidate().await;
-                return Err(AppError::bad_request(format!(
-                    "设置手机号查找权限失败: {}",
-                    safe_invocation_error(&e)
-                )));
-            } else if matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_)) {
-                lease.invalidate().await;
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                if is_auth_invalid_error(&e)
+                    || is_account_frozen_error(&e)
+                    || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                {
+                    lease.invalidate().await;
+                    return Err(AppError::bad_request(format!(
+                        "设置手机号查找权限失败: {}",
+                        safe_invocation_error(&e)
+                    )));
+                }
             }
+            Err(_) => {}
         }
         applied.push("隐藏手机号".to_string());
     }
@@ -3349,26 +3493,7 @@ pub async fn apply_account_privacy(
         if !applied.is_empty() {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        let mut gp = match tokio::time::timeout(
-            Duration::from_secs(12),
-            lease
-                .client()
-                .invoke(&tl::functions::account::GetGlobalPrivacySettings {}),
-        )
-        .await
-        {
-            Ok(Ok(tl::enums::GlobalPrivacySettings::Settings(cur))) => cur,
-            _ => tl::types::GlobalPrivacySettings {
-                archive_and_mute_new_noncontact_peers: false,
-                keep_archived_unmuted: false,
-                keep_archived_folders: false,
-                hide_read_marks: false,
-                new_noncontact_peers_require_premium: false,
-                display_gifts_button: false,
-                noncontact_peers_paid_stars: None,
-                disallowed_gifts: None,
-            },
-        };
+        let mut gp = fetch_current_global_privacy_settings(&lease).await?;
         if archive_stranger_dms {
             gp.archive_and_mute_new_noncontact_peers = true;
         }
@@ -3498,15 +3623,20 @@ pub async fn apply_account_privacy(
             Ok(Ok(_)) => applied.push("解锁敏感内容过滤".to_string()),
             Ok(Err(e)) => {
                 let err_txt = safe_invocation_error(&e);
-                if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                if is_auth_invalid_error(&e)
+                    || is_account_frozen_error(&e)
+                    || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                {
                     lease.invalidate().await;
                     return Err(AppError::bad_request(format!("解锁敏感内容失败: {err_txt}")));
                 }
-                if !err_txt.to_ascii_uppercase().contains("SENSITIVE_CHANGE_FORBIDDEN") {
+                if is_sensitive_content_region_restricted(&err_txt) {
                     applied.push("敏感内容解锁跳过(受地区限制)".to_string());
+                } else {
+                    return Err(AppError::bad_request(format!("解锁敏感内容失败: {err_txt}")));
                 }
             }
-            Err(_) => {}
+            Err(_) => return Err(AppError::bad_request("解锁敏感内容超时")),
         }
     }
 
@@ -3574,14 +3704,20 @@ pub(crate) fn extract_blocked_peers_from_tl(
             user_map.insert(raw.id, raw);
         }
     }
-    let mut chat_map: HashMap<i64, &tl::enums::Chat> = HashMap::new();
+    let mut chat_map: HashMap<(bool, i64), &tl::enums::Chat> = HashMap::new();
     for c in &chats {
         match c {
             tl::enums::Chat::Channel(ch) => {
-                chat_map.insert(ch.id, c);
+                chat_map.insert((true, ch.id), c);
+            }
+            tl::enums::Chat::ChannelForbidden(ch) => {
+                chat_map.insert((true, ch.id), c);
             }
             tl::enums::Chat::Chat(ch) => {
-                chat_map.insert(ch.id, c);
+                chat_map.insert((false, ch.id), c);
+            }
+            tl::enums::Chat::Forbidden(ch) => {
+                chat_map.insert((false, ch.id), c);
             }
             _ => {}
         }
@@ -3635,16 +3771,21 @@ pub(crate) fn extract_blocked_peers_from_tl(
                 });
             }
             tl::enums::Peer::Channel(pc) => {
-                let (name, username, access_hash) = match chat_map.get(&pc.channel_id) {
+                let (name, username, access_hash) = match chat_map.get(&(true, pc.channel_id)) {
                     Some(tl::enums::Chat::Channel(ch)) => (
                         ch.title.clone(),
                         ch.username.clone().unwrap_or_default(),
                         ch.access_hash.map(|h| h.to_string()),
                     ),
+                    Some(tl::enums::Chat::ChannelForbidden(ch)) => (
+                        ch.title.clone(),
+                        String::new(),
+                        Some(ch.access_hash.to_string()),
+                    ),
                     _ => (format!("频道 {}", pc.channel_id), String::new(), None),
                 };
                 out.push(BlockedPeerItem {
-                    peer_id: -1_000_000_000_000i64 - pc.channel_id,
+                    peer_id: (-1_000_000_000_000i64).saturating_sub(pc.channel_id),
                     access_hash,
                     peer_kind: "channel".into(),
                     name,
@@ -3656,12 +3797,13 @@ pub(crate) fn extract_blocked_peers_from_tl(
                 });
             }
             tl::enums::Peer::Chat(pc) => {
-                let name = match chat_map.get(&pc.chat_id) {
+                let name = match chat_map.get(&(false, pc.chat_id)) {
                     Some(tl::enums::Chat::Chat(ch)) => ch.title.clone(),
+                    Some(tl::enums::Chat::Forbidden(ch)) => ch.title.clone(),
                     _ => format!("群组 {}", pc.chat_id),
                 };
                 out.push(BlockedPeerItem {
-                    peer_id: -pc.chat_id,
+                    peer_id: pc.chat_id.saturating_neg(),
                     access_hash: None,
                     peer_kind: "chat".into(),
                     name,
@@ -3717,8 +3859,9 @@ pub async fn unblock_account_peer(
     peer_kind: &str,
     access_hash: Option<i64>,
 ) -> AppResult<()> {
-    let lease = history_pool.acquire_task_session(account, settings).await?;
-    let mut resolved_ah = access_hash;
+    if peer_id == 0 || peer_id == i64::MIN {
+        return Err(AppError::bad_request("无效的目标对象 ID"));
+    }
     let kind_norm = peer_kind.trim().to_ascii_lowercase();
     let effective_kind = if matches!(kind_norm.as_str(), "user" | "channel" | "chat") {
         kind_norm.as_str()
@@ -3729,9 +3872,24 @@ pub async fn unblock_account_peer(
     } else {
         "chat"
     };
+    if effective_kind == "user" && peer_id <= 0 {
+        return Err(AppError::bad_request("无效的目标用户 ID"));
+    }
+    if effective_kind == "channel" {
+        let bare_check = if peer_id <= -1_000_000_000_000 {
+            (-peer_id).saturating_sub(1_000_000_000_000)
+        } else {
+            peer_id.abs()
+        };
+        if bare_check == 0 {
+            return Err(AppError::bad_request("无效的目标频道 ID"));
+        }
+    }
+    let lease = history_pool.acquire_task_session(account, settings).await?;
+    let mut resolved_ah = access_hash;
 
     if resolved_ah.is_none() && effective_kind != "chat" {
-        if let Ok(Ok(resp)) = tokio::time::timeout(
+        match tokio::time::timeout(
             Duration::from_secs(15),
             lease.client().invoke(&tl::functions::contacts::GetBlocked {
                 my_stories_from: false,
@@ -3741,10 +3899,21 @@ pub async fn unblock_account_peer(
         )
         .await
         {
-            let (_, items) = extract_blocked_peers_from_tl(resp);
-            if let Some(hit) = items.into_iter().find(|it| it.peer_id == peer_id) {
-                resolved_ah = hit.access_hash.and_then(|s| s.parse::<i64>().ok());
+            Ok(Ok(resp)) => {
+                let (_, items) = extract_blocked_peers_from_tl(resp);
+                if let Some(hit) = items.into_iter().find(|it| it.peer_id == peer_id) {
+                    resolved_ah = hit.access_hash.and_then(|s| s.parse::<i64>().ok());
+                }
             }
+            Ok(Err(e))
+                if is_auth_invalid_error(&e)
+                    || is_account_frozen_error(&e)
+                    || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_)) =>
+            {
+                lease.invalidate().await;
+                return Err(AppError::bad_request(safe_invocation_error(&e)));
+            }
+            _ => {}
         }
     }
 
@@ -3978,7 +4147,7 @@ pub async fn fetch_account_privacy(
     let mut require_premium = false;
     let mut noncontact_peers_paid_stars = 0i64;
     tokio::time::sleep(Duration::from_millis(80)).await;
-    if let Ok(Ok(tl::enums::GlobalPrivacySettings::Settings(gp))) = tokio::time::timeout(
+    match tokio::time::timeout(
         Duration::from_secs(12),
         lease
             .client()
@@ -3986,15 +4155,26 @@ pub async fn fetch_account_privacy(
     )
     .await
     {
-        archive_and_mute = gp.archive_and_mute_new_noncontact_peers;
-        hide_read_marks = gp.hide_read_marks;
-        require_premium = gp.new_noncontact_peers_require_premium;
-        noncontact_peers_paid_stars = gp.noncontact_peers_paid_stars.unwrap_or(0).max(0);
+        Ok(Ok(tl::enums::GlobalPrivacySettings::Settings(gp))) => {
+            archive_and_mute = gp.archive_and_mute_new_noncontact_peers;
+            hide_read_marks = gp.hide_read_marks;
+            require_premium = gp.new_noncontact_peers_require_premium;
+            noncontact_peers_paid_stars = gp.noncontact_peers_paid_stars.unwrap_or(0).max(0);
+        }
+        Ok(Err(e))
+            if is_auth_invalid_error(&e)
+                || is_account_frozen_error(&e)
+                || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_)) =>
+        {
+            lease.invalidate().await;
+            return Err(AppError::bad_request(safe_invocation_error(&e)));
+        }
+        _ => {}
     }
 
     let mut default_history_ttl_days = 0i32;
     tokio::time::sleep(Duration::from_millis(80)).await;
-    if let Ok(Ok(tl::enums::DefaultHistoryTtl::Ttl(ttl))) = tokio::time::timeout(
+    match tokio::time::timeout(
         Duration::from_secs(12),
         lease
             .client()
@@ -4002,12 +4182,23 @@ pub async fn fetch_account_privacy(
     )
     .await
     {
-        default_history_ttl_days = (ttl.period / 86_400).max(0);
+        Ok(Ok(tl::enums::DefaultHistoryTtl::Ttl(ttl))) => {
+            default_history_ttl_days = (ttl.period / 86_400).max(0);
+        }
+        Ok(Err(e))
+            if is_auth_invalid_error(&e)
+                || is_account_frozen_error(&e)
+                || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_)) =>
+        {
+            lease.invalidate().await;
+            return Err(AppError::bad_request(safe_invocation_error(&e)));
+        }
+        _ => {}
     }
 
     let mut account_ttl_days = 180i32;
     tokio::time::sleep(Duration::from_millis(80)).await;
-    if let Ok(Ok(tl::enums::AccountDaysTtl::Ttl(attl))) = tokio::time::timeout(
+    match tokio::time::timeout(
         Duration::from_secs(12),
         lease
             .client()
@@ -4015,13 +4206,24 @@ pub async fn fetch_account_privacy(
     )
     .await
     {
-        account_ttl_days = attl.days.max(30);
+        Ok(Ok(tl::enums::AccountDaysTtl::Ttl(attl))) => {
+            account_ttl_days = attl.days.max(30);
+        }
+        Ok(Err(e))
+            if is_auth_invalid_error(&e)
+                || is_account_frozen_error(&e)
+                || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_)) =>
+        {
+            lease.invalidate().await;
+            return Err(AppError::bad_request(safe_invocation_error(&e)));
+        }
+        _ => {}
     }
 
     let mut sensitive_enabled = false;
     let mut sensitive_can_change = true;
     tokio::time::sleep(Duration::from_millis(80)).await;
-    if let Ok(Ok(tl::enums::account::ContentSettings::Settings(cs))) = tokio::time::timeout(
+    match tokio::time::timeout(
         Duration::from_secs(12),
         lease
             .client()
@@ -4029,13 +4231,24 @@ pub async fn fetch_account_privacy(
     )
     .await
     {
-        sensitive_enabled = cs.sensitive_enabled;
-        sensitive_can_change = cs.sensitive_can_change;
+        Ok(Ok(tl::enums::account::ContentSettings::Settings(cs))) => {
+            sensitive_enabled = cs.sensitive_enabled;
+            sensitive_can_change = cs.sensitive_can_change;
+        }
+        Ok(Err(e))
+            if is_auth_invalid_error(&e)
+                || is_account_frozen_error(&e)
+                || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_)) =>
+        {
+            lease.invalidate().await;
+            return Err(AppError::bad_request(safe_invocation_error(&e)));
+        }
+        _ => {}
     }
 
     let mut contact_signup_silent = false;
     tokio::time::sleep(Duration::from_millis(80)).await;
-    if let Ok(Ok(silent)) = tokio::time::timeout(
+    match tokio::time::timeout(
         Duration::from_secs(12),
         lease
             .client()
@@ -4043,7 +4256,18 @@ pub async fn fetch_account_privacy(
     )
     .await
     {
-        contact_signup_silent = silent;
+        Ok(Ok(silent)) => {
+            contact_signup_silent = silent;
+        }
+        Ok(Err(e))
+            if is_auth_invalid_error(&e)
+                || is_account_frozen_error(&e)
+                || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_)) =>
+        {
+            lease.invalidate().await;
+            return Err(AppError::bad_request(safe_invocation_error(&e)));
+        }
+        _ => {}
     }
 
     Ok(AccountPrivacySnapshot {
@@ -4193,26 +4417,7 @@ pub async fn update_account_privacy(
         if !applied.is_empty() {
             tokio::time::sleep(Duration::from_millis(120)).await;
         }
-        let mut gp = match tokio::time::timeout(
-            Duration::from_secs(12),
-            lease
-                .client()
-                .invoke(&tl::functions::account::GetGlobalPrivacySettings {}),
-        )
-        .await
-        {
-            Ok(Ok(tl::enums::GlobalPrivacySettings::Settings(cur))) => cur,
-            _ => tl::types::GlobalPrivacySettings {
-                archive_and_mute_new_noncontact_peers: false,
-                keep_archived_unmuted: false,
-                keep_archived_folders: false,
-                hide_read_marks: false,
-                new_noncontact_peers_require_premium: false,
-                display_gifts_button: false,
-                noncontact_peers_paid_stars: None,
-                disallowed_gifts: None,
-            },
-        };
+        let mut gp = fetch_current_global_privacy_settings(&lease).await?;
         if let Some(v) = archive_and_mute_new_noncontact_peers {
             gp.archive_and_mute_new_noncontact_peers = v;
         }
@@ -4517,11 +4722,25 @@ pub async fn add_account_contact(
     last_name: &str,
 ) -> AppResult<Option<AccountContactItem>> {
     let clean_phone = normalize_phone(phone)?;
-    let fn_clean: String = first_name.trim().chars().take(64).collect();
+    let fn_clean: String = first_name
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(64)
+        .collect();
     if fn_clean.is_empty() {
         return Err(AppError::bad_request("请填写联系人名字（first_name）"));
     }
-    let ln_clean: String = last_name.trim().chars().take(64).collect();
+    let ln_clean: String = last_name
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(64)
+        .collect();
     let lease = history_pool.acquire_task_session(account, settings).await?;
     let req = tl::functions::contacts::ImportContacts {
         contacts: vec![tl::enums::InputContact::InputPhoneContact(
@@ -4588,10 +4807,13 @@ pub async fn delete_account_contact(
     user_id: i64,
     access_hash: Option<i64>,
 ) -> AppResult<()> {
+    if user_id <= 0 {
+        return Err(AppError::bad_request("无效的联系人用户 ID"));
+    }
     let lease = history_pool.acquire_task_session(account, settings).await?;
     let mut resolved_ah = access_hash;
     if resolved_ah.is_none() {
-        if let Ok(Ok(resp)) = tokio::time::timeout(
+        match tokio::time::timeout(
             Duration::from_secs(15),
             lease
                 .client()
@@ -4599,10 +4821,21 @@ pub async fn delete_account_contact(
         )
         .await
         {
-            let items = extract_account_contacts_from_tl(resp, chrono::Utc::now().timestamp());
-            if let Some(hit) = items.into_iter().find(|c| c.user_id == user_id) {
-                resolved_ah = hit.access_hash.and_then(|s| s.parse::<i64>().ok());
+            Ok(Ok(resp)) => {
+                let items = extract_account_contacts_from_tl(resp, chrono::Utc::now().timestamp());
+                if let Some(hit) = items.into_iter().find(|c| c.user_id == user_id) {
+                    resolved_ah = hit.access_hash.and_then(|s| s.parse::<i64>().ok());
+                }
             }
+            Ok(Err(e))
+                if is_auth_invalid_error(&e)
+                    || is_account_frozen_error(&e)
+                    || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_)) =>
+            {
+                lease.invalidate().await;
+                return Err(AppError::bad_request(safe_invocation_error(&e)));
+            }
+            _ => {}
         }
     }
     let ah = resolved_ah
@@ -4775,7 +5008,7 @@ pub async fn fetch_account_live_profile(
         Err(_) => return Err(AppError::bad_request("读取账号实时资料超时")),
     };
     let mut profile = extract_account_live_profile(res)?;
-    if let Ok(Ok(stars_status)) = tokio::time::timeout(
+    match tokio::time::timeout(
         Duration::from_secs(6),
         lease
             .client()
@@ -4786,14 +5019,24 @@ pub async fn fetch_account_live_profile(
     )
     .await
     {
-        let (bal, subs) = extract_stars_status_summary(&stars_status);
-        profile.stars_balance = Some(bal);
-        profile.stars_active_subscriptions = Some(subs);
+        Ok(Ok(stars_status)) => {
+            let (bal, subs) = extract_stars_status_summary(&stars_status);
+            profile.stars_balance = Some(bal);
+            profile.stars_active_subscriptions = Some(subs);
+        }
+        Ok(Err(e))
+            if is_auth_invalid_error(&e)
+                || is_account_frozen_error(&e)
+                || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_)) =>
+        {
+            lease.invalidate().await;
+        }
+        _ => {}
     }
     Ok(profile)
 }
 
-/// 校验单账号即时修改资料参数（姓名 ≤64 字符、简介 ≤140 字符以兼容 Premium，用户名留空表示清除或 5–32 位有效 handle）。
+/// 校验单账号即时修改资料参数（姓名 ≤64 UTF-16、简介 ≤140 UTF-16 以兼容 Premium，用户名留空表示清除或 5–32 位有效 handle）。
 pub(crate) fn validate_single_profile_patch(
     first_name: Option<&str>,
     last_name: Option<&str>,
@@ -4806,8 +5049,11 @@ pub(crate) fn validate_single_profile_patch(
             if t.is_empty() {
                 return Err(AppError::bad_request("名字（First Name）不能为空"));
             }
-            if t.chars().count() > 64 {
-                return Err(AppError::bad_request("名字长度不能超过 64 字符"));
+            if t.chars().any(char::is_control) {
+                return Err(AppError::bad_request("名字不能包含换行或控制字符"));
+            }
+            if t.encode_utf16().count() > 64 {
+                return Err(AppError::bad_request("名字长度不能超过 64 字符（按 Telegram UTF-16 计数）"));
             }
             Some(t.to_string())
         }
@@ -4816,8 +5062,11 @@ pub(crate) fn validate_single_profile_patch(
     let ln_opt = match last_name {
         Some(s) => {
             let t = s.trim();
-            if t.chars().count() > 64 {
-                return Err(AppError::bad_request("姓氏长度不能超过 64 字符"));
+            if t.chars().any(char::is_control) {
+                return Err(AppError::bad_request("姓氏不能包含换行或控制字符"));
+            }
+            if t.encode_utf16().count() > 64 {
+                return Err(AppError::bad_request("姓氏长度不能超过 64 字符（按 Telegram UTF-16 计数）"));
             }
             Some(t.to_string())
         }
@@ -4826,8 +5075,13 @@ pub(crate) fn validate_single_profile_patch(
     let about_opt = match about {
         Some(s) => {
             let t = s.trim();
-            if t.chars().count() > 140 {
-                return Err(AppError::bad_request("个人简介不能超过 140 字符（非会员上限 70 字符）"));
+            if t.chars().any(|c| c.is_control() && c != '\n' && c != '\r') {
+                return Err(AppError::bad_request("个人简介不能包含非法控制字符"));
+            }
+            if t.encode_utf16().count() > 140 {
+                return Err(AppError::bad_request(
+                    "个人简介不能超过 140 字符（非会员上限 70 字符，按 Telegram UTF-16 计数）",
+                ));
             }
             Some(t.to_string())
         }
@@ -4861,9 +5115,40 @@ pub(crate) fn validate_single_profile_patch(
     Ok((fn_opt, ln_opt, about_opt, uname_opt))
 }
 
-/// 在线即时更新单个 Telegram 账号的姓名、简介（`account.updateProfile`）与公开 `@username`（`account.updateUsername`）。
+/// 从 `account.updateProfile` 返回的 `tl::enums::User` 提取完整姓名（防止仅改名或仅改姓时本地缓存丢失另一半）。
+pub(crate) fn extract_full_name_from_tl_user(user: &tl::enums::User) -> Option<String> {
+    let tl::enums::User::User(raw) = user else {
+        return None;
+    };
+    let joined = [
+        raw.first_name.as_deref().unwrap_or(""),
+        raw.last_name.as_deref().unwrap_or(""),
+    ]
+    .into_iter()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .collect::<Vec<_>>()
+    .join(" ");
+    if joined.is_empty() {
+        None
+    } else {
+        Some(joined)
+    }
+}
+
+/// 单账号在线修改姓名/简介/用户名的分步执行结果（若前一步已落盘 Telegram 而后一步失败，仍上报已生效项供本地缓存同步）。
+pub struct LiveProfileUpdateResult {
+    pub updated: Vec<&'static str>,
+    pub profile_applied: bool,
+    pub username_applied: bool,
+    pub resolved_full_name: Option<String>,
+    pub error: Option<AppError>,
+}
+
+/// 在线即时更新单个 Telegram 账号的姓名、简介（`account.updateProfile`）与公开 `@username`（`account.updateUsername`），
+/// 在多步并发失败场景下保留前序成功状态以避免本地账号库与 Telegram 远端状态漂移。
 #[allow(clippy::too_many_arguments)]
-pub async fn update_account_live_profile(
+pub async fn update_account_live_profile_detailed(
     account: &AccountRecord,
     settings: &AppSettings,
     history_pool: &Arc<HistoryClientPool>,
@@ -4871,9 +5156,15 @@ pub async fn update_account_live_profile(
     last_name: Option<String>,
     about: Option<String>,
     username: Option<String>,
-) -> AppResult<Vec<&'static str>> {
+) -> AppResult<LiveProfileUpdateResult> {
     let lease = history_pool.acquire_task_session(account, settings).await?;
-    let mut updated = Vec::new();
+    let mut out = LiveProfileUpdateResult {
+        updated: Vec::new(),
+        profile_applied: false,
+        username_applied: false,
+        resolved_full_name: None,
+        error: None,
+    };
 
     if first_name.is_some() || last_name.is_some() || about.is_some() {
         let req = tl::functions::account::UpdateProfile {
@@ -4882,12 +5173,14 @@ pub async fn update_account_live_profile(
             about: about.clone(),
         };
         match tokio::time::timeout(Duration::from_secs(15), lease.client().invoke(&req)).await {
-            Ok(Ok(_)) => {
+            Ok(Ok(tl_user)) => {
+                out.profile_applied = true;
                 if first_name.is_some() || last_name.is_some() {
-                    updated.push("姓名");
+                    out.updated.push("姓名");
+                    out.resolved_full_name = extract_full_name_from_tl_user(&tl_user);
                 }
                 if about.is_some() {
-                    updated.push("简介");
+                    out.updated.push("简介");
                 }
             }
             Ok(Err(e)) => {
@@ -4897,14 +5190,18 @@ pub async fn update_account_live_profile(
                 {
                     lease.invalidate().await;
                 }
-                return Err(AppError::bad_request(safe_invocation_error(&e)));
+                out.error = Some(AppError::bad_request(safe_invocation_error(&e)));
+                return Ok(out);
             }
-            Err(_) => return Err(AppError::bad_request("修改账号姓名/简介超时")),
+            Err(_) => {
+                out.error = Some(AppError::bad_request("修改账号姓名/简介超时"));
+                return Ok(out);
+            }
         }
     }
 
     if let Some(uname) = username {
-        if !updated.is_empty() {
+        if !out.updated.is_empty() {
             tokio::time::sleep(Duration::from_millis(120)).await;
         }
         let req = tl::functions::account::UpdateUsername {
@@ -4912,7 +5209,16 @@ pub async fn update_account_live_profile(
         };
         match tokio::time::timeout(Duration::from_secs(15), lease.client().invoke(&req)).await {
             Ok(Ok(_)) => {
-                updated.push(if uname.is_empty() {
+                out.username_applied = true;
+                out.updated.push(if uname.is_empty() {
+                    "已清除用户名"
+                } else {
+                    "用户名"
+                });
+            }
+            Ok(Err(InvocationError::Rpc(ref rpc))) if rpc.name == "USERNAME_NOT_MODIFIED" => {
+                out.username_applied = true;
+                out.updated.push(if uname.is_empty() {
                     "已清除用户名"
                 } else {
                     "用户名"
@@ -4925,27 +5231,103 @@ pub async fn update_account_live_profile(
                 {
                     lease.invalidate().await;
                 }
-                return Err(AppError::bad_request(safe_invocation_error(&e)));
+                out.error = Some(AppError::bad_request(safe_invocation_error(&e)));
+                return Ok(out);
             }
-            Err(_) => return Err(AppError::bad_request("修改账号用户名超时")),
+            Err(_) => {
+                out.error = Some(AppError::bad_request("修改账号用户名超时"));
+                return Ok(out);
+            }
         }
     }
 
-    Ok(updated)
+    Ok(out)
 }
 
-/// 校验账号生日合法性（支持公历月份与闰年 2 月 29 日检查，年份可选且限制在 1900–2025）。
+/// 在线即时更新单个 Telegram 账号的姓名、简介（`account.updateProfile`）与公开 `@username`（`account.updateUsername`）。
+/// 返回 `(已更新字段中文标签列表, Telegram 确认后的完整姓名)`。
+#[allow(dead_code, clippy::too_many_arguments)]
+pub async fn update_account_live_profile(
+    account: &AccountRecord,
+    settings: &AppSettings,
+    history_pool: &Arc<HistoryClientPool>,
+    first_name: Option<String>,
+    last_name: Option<String>,
+    about: Option<String>,
+    username: Option<String>,
+) -> AppResult<(Vec<&'static str>, Option<String>)> {
+    let res = update_account_live_profile_detailed(
+        account,
+        settings,
+        history_pool,
+        first_name,
+        last_name,
+        about,
+        username,
+    )
+    .await?;
+    if let Some(err) = res.error {
+        return Err(err);
+    }
+    Ok((res.updated, res.resolved_full_name))
+}
+
+/// 判断 `account.setContentSettings` 错误是否属于 Telegram 官方地区限制（`SENSITIVE_CHANGE_FORBIDDEN`），
+/// 仅该错误应温和跳过并继续执行后续加固步骤，避免网络异常或风控错误被误报为受地区限制。
+pub(crate) fn is_sensitive_content_region_restricted(err_txt: &str) -> bool {
+    err_txt
+        .to_ascii_uppercase()
+        .contains("SENSITIVE_CHANGE_FORBIDDEN")
+}
+
+/// 读取账号当前的 `GlobalPrivacySettings`（fail-closed：读取失败或超时直接返回错误，
+/// 严禁以全 `false`/`None` 默认结构体覆盖线上已配置的 Stars 私聊收费、会员门禁与归档策略）。
+async fn fetch_current_global_privacy_settings(
+    lease: &AccountSessionLease,
+) -> AppResult<tl::types::GlobalPrivacySettings> {
+    match tokio::time::timeout(
+        Duration::from_secs(15),
+        lease
+            .client()
+            .invoke(&tl::functions::account::GetGlobalPrivacySettings {}),
+    )
+    .await
+    {
+        Ok(Ok(tl::enums::GlobalPrivacySettings::Settings(cur))) => Ok(cur),
+        Ok(Err(e)) => {
+            if is_auth_invalid_error(&e)
+                || is_account_frozen_error(&e)
+                || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+            {
+                lease.invalidate().await;
+            }
+            Err(AppError::bad_request(format!(
+                "读取当前全局隐私设置失败，已中止写入以防覆盖原有配置: {}",
+                safe_invocation_error(&e)
+            )))
+        }
+        Err(_) => Err(AppError::bad_request(
+            "读取当前全局隐私设置超时，已中止写入以防覆盖原有配置",
+        )),
+    }
+}
+
+/// 校验账号生日合法性（支持公历月份与闰年 2 月 29 日检查，年份可选且限制在 1900–当前年份）。
 pub(crate) fn validate_account_birthday(
     day: i32,
     month: i32,
     year: Option<i32>,
 ) -> AppResult<tl::types::Birthday> {
+    use chrono::Datelike;
     if !(1..=12).contains(&month) {
         return Err(AppError::bad_request("生日月份需在 1–12 之间"));
     }
+    let max_year = chrono::Utc::now().year().max(2025);
     if let Some(y) = year {
-        if !(1900..=2025).contains(&y) {
-            return Err(AppError::bad_request("生日年份需在 1900–2025 之间（或留空隐藏年份）"));
+        if !(1900..=max_year).contains(&y) {
+            return Err(AppError::bad_request(format!(
+                "生日年份需在 1900–{max_year} 之间（或留空隐藏年份）"
+            )));
         }
     }
     let is_leap = match year {
@@ -5094,7 +5476,19 @@ pub async fn update_account_live_avatar(
         .await
         {
             Ok(Ok(u)) => u,
-            Ok(Err(e)) => return Err(AppError::bad_request(format!("上传头像文件失败: {e}"))),
+            Ok(Err(e)) => {
+                let inv = crate::telegram::broadcast_ops::unwrap_upload_stream_error(e);
+                if is_auth_invalid_error(&inv)
+                    || is_account_frozen_error(&inv)
+                    || matches!(inv, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                {
+                    lease.invalidate().await;
+                }
+                return Err(AppError::bad_request(format!(
+                    "上传头像文件失败: {}",
+                    safe_invocation_error(&inv)
+                )));
+            }
             Err(_) => return Err(AppError::bad_request("上传头像文件超时")),
         };
         match tokio::time::timeout(
@@ -5135,6 +5529,9 @@ pub(crate) fn build_personal_channel_input(
     let Some(gid) = channel_id.filter(|&v| v != 0) else {
         return Ok(tl::enums::InputChannel::Empty);
     };
+    if gid == i64::MIN {
+        return Err(AppError::bad_request("无效的频道 ID"));
+    }
     let bare_id = if gid < 0 {
         let pid = grammers_session::types::PeerId::from_bot_api_dialog_id(gid)
             .ok_or_else(|| AppError::bad_request("无效的频道 ID"))?;

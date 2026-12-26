@@ -7,7 +7,8 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use crate::api::system::proxies::{
-    account_proxy_endpoint_key, compute_proxy_bound_counts, pick_least_loaded_proxy,
+    account_proxy_endpoint_key, compute_active_proxy_bound_counts,
+    is_account_active_for_proxy_routing, pick_least_loaded_proxy,
 };
 use crate::models::{AccountConnection, ConnectionMode, ProxyConfig, TaskItemRecord, TaskRecord};
 use crate::storage::now_str;
@@ -65,6 +66,40 @@ pub(crate) fn apply_restriction_check_outcome(
     acc.updated_at = now_str();
 }
 
+/// 原子持久化 `@SpamBot` 检测/申诉结论：仅定向更新运行状态与风控诊断列，
+/// 杜绝整行 `upsert_account` 覆写并发修改的备注/标签/代理配置或复活已删除账号。
+pub(crate) fn persist_restriction_check_outcome(
+    storage: &crate::storage::Storage,
+    account_id: &str,
+    status: &str,
+    checked_at: String,
+    note: &str,
+    raw: String,
+    until: String,
+) -> Option<crate::models::AccountRecord> {
+    let mut fresh_acc = storage.get_account(account_id).ok().flatten()?;
+    let is_transient = matches!(status, "检测失败" | "连接失败" | "连接超时");
+    apply_restriction_check_outcome(&mut fresh_acc, status, checked_at, note, raw, until);
+    let raw_arg = if is_transient {
+        None
+    } else {
+        Some(fresh_acc.restriction_raw.as_str())
+    };
+    storage
+        .update_account_runtime_status(
+            &fresh_acc.id,
+            &fresh_acc.status,
+            &fresh_acc.restriction_status,
+            &fresh_acc.restriction_checked_at,
+            &fresh_acc.restriction_note,
+            raw_arg,
+            &fresh_acc.restriction_until,
+            &fresh_acc.updated_at,
+        )
+        .ok()
+        .flatten()
+}
+
 /// 根据双向受限检测明细判断是否包含可重试的临时检测失败项（区分明确结论「正常/双向受限/永久受限/登录失效/疑似冻结」与「检测失败/连接超时」）。
 pub(crate) fn restriction_check_final_status(items: &[TaskItemRecord]) -> (&'static str, usize) {
     let retryable_failed = items
@@ -109,6 +144,13 @@ pub(crate) fn seed_username_check_state(
 }
 
 // ---------- 1. Login Check ----------
+
+/// 判断登录体检结果写回主状态时是否必须保护既有的「登录失效 / 疑似冻结」状态：
+/// - 体检通过（`valid == true`）或得到明确的平台鉴权/冻结结论（`登录失效` / `疑似冻结`）时允许正常覆写（支持重导恢复与冻结转封禁）；
+/// - 仅发生代理抖动/网络超时（`连接超时` / `连接失败`）时绝不可把已知死号/冻结号覆盖回临时连接失败，避免被调度或热备池误判为可恢复健康号。
+pub(crate) fn should_preserve_dead_status_on_login_check(valid: bool, new_status: &str) -> bool {
+    !valid && !matches!(new_status, "登录失效" | "疑似冻结")
+}
 
 /// 执行批量登录状态体检任务：支持可控多号并发（1..=5），逐号连接 Telegram 并回写姓名、用户名与可用状态。
 pub(super) async fn run_login_check(
@@ -226,17 +268,40 @@ pub(super) async fn run_login_check(
                 return;
             }
 
-            // 回写前重读最新记录：若体检期间账号已被用户删除，绝不通过 upsert 将僵尸记录复活回库
-            let log_phone = if let Ok(Some(mut fresh_acc)) = mgr.storage.get_account(&aid) {
-                fresh_acc.status = res.status.clone();
-                if res.valid {
-                    fresh_acc.name = res.name;
-                    fresh_acc.username = res.username;
-                    fresh_acc.phone = res.phone;
-                    fresh_acc.about = res.about;
-                }
-                fresh_acc.updated_at = now_str();
-                let _ = mgr.storage.upsert_account(&fresh_acc);
+            // 定向原子更新登录状态与资料列：若体检期间账号已被用户删除则绝不复活，且不覆盖并发修改的标签/备注/代理/风控列；
+            // 临时代理/网络超时绝不把已知的「登录失效/疑似冻结」账号覆盖回「连接超时/连接失败」
+            let now = now_str();
+            let preserve_dead = should_preserve_dead_status_on_login_check(res.valid, &res.status);
+            let updated_acc = if res.valid {
+                mgr.storage
+                    .update_account_profile_fields(
+                        &aid,
+                        Some(&res.name),
+                        Some(&res.username),
+                        Some(&res.phone),
+                        Some(res.about.as_deref()),
+                        Some(&res.status),
+                        false,
+                        &now,
+                    )
+                    .ok()
+                    .flatten()
+            } else {
+                mgr.storage
+                    .update_account_profile_fields(
+                        &aid,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(&res.status),
+                        preserve_dead,
+                        &now,
+                    )
+                    .ok()
+                    .flatten()
+            };
+            let log_phone = if let Some(fresh_acc) = updated_acc {
                 mgr.emit_account(&fresh_acc);
                 fresh_acc.phone
             } else {
@@ -352,16 +417,15 @@ pub(super) async fn run_restriction_check(
             let res = check_account_restriction(&acc, &settings, &mgr.history_pool, &cancel).await;
 
             let log_phone = if res.status != "已停止" {
-                if let Ok(Some(mut fresh_acc)) = mgr.storage.get_account(&aid) {
-                    apply_restriction_check_outcome(
-                        &mut fresh_acc,
-                        &res.status,
-                        res.checked_at,
-                        &res.note,
-                        res.raw,
-                        res.until,
-                    );
-                    let _ = mgr.storage.upsert_account(&fresh_acc);
+                if let Some(fresh_acc) = persist_restriction_check_outcome(
+                    &mgr.storage,
+                    &aid,
+                    &res.status,
+                    res.checked_at,
+                    &res.note,
+                    res.raw,
+                    res.until,
+                ) {
                     mgr.emit_account(&fresh_acc);
                     fresh_acc.phone
                 } else {
@@ -667,13 +731,16 @@ pub(super) async fn run_proxy_check(
             .filter(|p| p.status == "ok")
             .collect();
         let accounts = mgr.storage.list_accounts().unwrap_or_default();
-        let mut load_map = compute_proxy_bound_counts(&accounts);
+        let mut load_map = compute_active_proxy_bound_counts(&accounts);
         let now = now_str();
 
         for acc in accounts {
             if cancel.is_cancelled() {
                 failover_cancelled = true;
                 break;
+            }
+            if !is_account_active_for_proxy_routing(&acc) {
+                continue;
             }
             let Some(cur_ep) = account_proxy_endpoint_key(&acc.connection) else {
                 continue;
@@ -683,7 +750,7 @@ pub(super) async fn run_proxy_check(
             }
             if let Some(best) = pick_least_loaded_proxy(&healthy, &load_map) {
                 let next_ep = best.endpoint_key();
-                let Ok(Some(mut fresh_acc)) = mgr.storage.get_account(&acc.id) else {
+                let Ok(Some(fresh_acc)) = mgr.storage.get_account(&acc.id) else {
                     continue;
                 };
                 // 二次核验当前绑定代理未在并发期间被人工修改，避免覆盖运营员刚切好的新代理
@@ -692,7 +759,7 @@ pub(super) async fn run_proxy_check(
                 {
                     continue;
                 }
-                fresh_acc.connection = AccountConnection {
+                let next_conn = AccountConnection {
                     mode: ConnectionMode::Proxy,
                     proxy_type: best.proxy_type,
                     addr: best.addr.clone(),
@@ -701,19 +768,21 @@ pub(super) async fn run_proxy_check(
                     password: best.password.clone(),
                     password_required: false,
                 };
-                fresh_acc.updated_at = now.clone();
-                if mgr.storage.upsert_account(&fresh_acc).is_ok() {
-                    // 仅在持久化切换成功后再更新负载均衡计数，防止写库失败扭曲后续账号分配
+                if let Ok(Some(updated_acc)) =
+                    mgr.storage
+                        .update_account_connection(&fresh_acc.id, &next_conn, &now)
+                {
+                    // 仅在原子持久化切换成功后再更新负载均衡计数，防止写库失败或并发删号扭曲后续账号分配
                     if let Some(cnt) = load_map.get_mut(&cur_ep) {
                         *cnt = cnt.saturating_sub(1);
                     }
                     *load_map.entry(next_ep.clone()).or_insert(0) += 1;
-                    mgr.invalidate_account_session(&fresh_acc.id).await;
-                    mgr.emit_account(&fresh_acc);
+                    mgr.invalidate_account_session(&updated_acc.id).await;
+                    mgr.emit_account(&updated_acc);
                     switched_accounts += 1;
-                    switch_details.push(format!("{} → {}", fresh_acc.display_label(), next_ep));
+                    switch_details.push(format!("{} → {}", updated_acc.display_label(), next_ep));
                     mgr.append_log(
-                        &fresh_acc.phone,
+                        &updated_acc.phone,
                         "代理自动故障切换",
                         "成功",
                         &format!("失效代理 {cur_ep} 已自动切换至健康节点 {next_ep}"),
@@ -865,13 +934,30 @@ pub(crate) async fn run_security_harden(
         return;
     }
 
+    /// 进程内 2FA 明文密码 RAII 零化包装：所有 worker 释放 `Arc` 后立刻使用 volatile 写零擦除堆内存。
+    struct ZeroizingTwofaCreds {
+        current_pw: String,
+        new_pw: String,
+    }
+    impl Drop for ZeroizingTwofaCreds {
+        fn drop(&mut self) {
+            // SAFETY: 紧接着 clear() 并析构，不再作为 UTF-8 读取，擦除明文字节。
+            unsafe {
+                crate::telegram::account_ops::zeroize_slice(self.current_pw.as_bytes_mut());
+                crate::telegram::account_ops::zeroize_slice(self.new_pw.as_bytes_mut());
+            }
+            self.current_pw.clear();
+            self.new_pw.clear();
+        }
+    }
+
     let twofa_creds = if cfg.set_twofa {
         match cfg
             .twofa_secret_id
             .as_deref()
             .and_then(|tok| mgr.get_ephemeral_twofa_secret(tok))
         {
-            Some(pair) => Some(pair),
+            Some((current_pw, new_pw)) => Some(ZeroizingTwofaCreds { current_pw, new_pw }),
             None => {
                 mgr.finish_worker(
                     task,
@@ -1060,7 +1146,9 @@ pub(crate) async fn run_security_harden(
             if !account_fatal && !cancelled_mid_account && cfg_arc.set_twofa {
                 if cancel.is_cancelled() {
                     cancelled_mid_account = true;
-                } else if let Some((ref cur_pw, ref new_pw)) = *creds_arc {
+                } else if let Some(ref creds) = *creds_arc {
+                    let cur_pw = creds.current_pw.as_str();
+                    let new_pw = creds.new_pw.as_str();
                     let twofa_opt = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => {

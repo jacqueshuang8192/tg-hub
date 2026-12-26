@@ -4,7 +4,7 @@
  *
  * 内置初始标签赋值、独立代理配置与「导入后自动从代理资产池均衡分配健康节点」开关。
  */
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { Upload } from 'lucide-vue-next'
 import { api, type AccountConnection, type AccountRecord } from '../../api/client'
 import { store, toast } from '../../stores/app'
@@ -41,6 +41,10 @@ const importConn = ref<AccountConnection>({
 const importAutoAssignProxy = ref(false)
 const importAutoCheckLogin = ref(true)
 const importing = ref(false)
+let isUnmounted = false
+onBeforeUnmount(() => {
+  isUnmounted = true
+})
 
 /** 汇总所有已知账号标签（含受限子账号授权标签）供一键点选，避免手输拼写漂移。 */
 const quickImportTags = computed(() => {
@@ -58,8 +62,8 @@ const quickImportTags = computed(() => {
 
 function parsedImportTagList(): string[] {
   return importTagsText.value
-    .split(/[,，\n;]+/)
-    .map((s) => s.trim().replace(/^#/, ''))
+    .split(/[,，\n;；]+/)
+    .map((s) => s.trim().replace(/^#+/, '').replace(/[\u0000-\u001F\u007F]/g, '').trim())
     .filter(Boolean)
 }
 
@@ -93,6 +97,7 @@ watch(
     importErrors.value = []
     importFiles.value = []
     importStringText.value = ''
+    importRemark.value = ''
     // 标签隔离运营员打开导入弹窗时自动预填首个授权标签，防止导入后账号脱离视野
     importTagsText.value = store.allowedTags.length > 0 ? store.allowedTags[0] : ''
     importTab.value = 'files'
@@ -122,8 +127,24 @@ function onDropFiles(e: DragEvent) {
   }
 }
 
+function buildCleanImportConn(): AccountConnection {
+  const rawPort = Number(importConn.value.port)
+  const safePort = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 1080
+  return {
+    ...importConn.value,
+    addr: importConn.value.addr.trim(),
+    username: importConn.value.username.trim(),
+    port: safePort,
+  }
+}
+
 async function doImport() {
   if (importing.value) return
+  const rawTags = importTagsText.value.trim()
+  const parsedTags = parsedImportTagList()
+  if (rawTags && parsedTags.length === 0) {
+    return toast('初始分组标签格式无效（请勿仅包含 #、分隔符或控制字符；不打标签请留空）', 'error')
+  }
   if (importConn.value.mode === 'proxy') {
     if (!importConn.value.addr.trim()) {
       return toast('独立代理模式下请填写代理服务器 IP 或域名', 'error')
@@ -133,6 +154,7 @@ async function doImport() {
       return toast('代理端口需为 1–65535 之间的整数', 'error')
     }
   }
+  const cleanConn = buildCleanImportConn()
   importing.value = true
   importErrors.value = []
   try {
@@ -148,15 +170,11 @@ async function doImport() {
         toast('请粘贴至少一条 Telethon StringSession', 'error')
         return
       }
-      const parsedTags = importTagsText.value
-        .split(/[,，\n;]+/)
-        .map((s) => s.trim().replace(/^#/, ''))
-        .filter(Boolean)
       res = await api.importStringSessions({
         sessions_text: importStringText.value,
         remark: importRemark.value.trim(),
         tags: parsedTags,
-        connection: importConn.value,
+        connection: cleanConn,
         auto_assign_proxy: importAutoAssignProxy.value,
       })
     } else {
@@ -166,15 +184,16 @@ async function doImport() {
       }
       const fd = new FormData()
       fd.append('remark', importRemark.value.trim())
-      if (importTagsText.value.trim()) fd.append('tags', importTagsText.value.trim())
+      if (parsedTags.length > 0) fd.append('tags', parsedTags.join(','))
       if (importPasscode.value) fd.append('passcode', importPasscode.value)
-      fd.append('connection', JSON.stringify(importConn.value))
+      fd.append('connection', JSON.stringify(cleanConn))
       if (importAutoAssignProxy.value) fd.append('auto_assign_proxy', '1')
       for (const f of importFiles.value) {
         fd.append('files', f, f.name)
       }
       res = await api.importAccounts(fd)
     }
+    if (isUnmounted) return
     const proxyHint =
       res.auto_assigned_proxies && res.auto_assigned_proxies > 0
         ? `，已从代理池自动绑定 ${res.auto_assigned_proxies} 个节点`
@@ -186,12 +205,15 @@ async function doImport() {
       api
         .checkLogin(addedIds, undefined, Math.min(3, addedIds.length))
         .then((task) => {
+          if (isUnmounted) return
           toast(`已自动启动新导入 ${addedIds.length} 个账号的登录状态检测`, 'info')
           if (res.errors.length === 0) {
             store.detailTaskId = task.id
           }
         })
-        .catch(() => {})
+        .catch((err: any) => {
+          if (!isUnmounted) toast(`导入成功，但自动登录检测未能启动：${err?.message || '请手动触发检测'}`, 'info')
+        })
     }
     if (res.errors.length > 0) {
       importErrors.value = res.errors
@@ -203,9 +225,9 @@ async function doImport() {
       importTagsText.value = ''
     }
   } catch (e: any) {
-    toast(e.message || '导入失败', 'error')
+    if (!isUnmounted) toast(e?.message || '导入失败', 'error')
   } finally {
-    importing.value = false
+    if (!isUnmounted) importing.value = false
   }
 }
 </script>
@@ -259,10 +281,10 @@ async function doImport() {
             </span>
             <input type="file" multiple accept=".session,.json,.zip" class="hidden" :disabled="importing" @change="onPickFiles" />
           </label>
-          <div>
+          <form @submit.prevent>
             <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">tdata 本地密码（仅加密 tdata 需填，通常留空）</label>
-            <input v-model="importPasscode" type="password" class="input" placeholder="无本地密码留空" />
-          </div>
+            <input v-model="importPasscode" type="password" autocomplete="off" class="input" placeholder="无本地密码留空" />
+          </form>
         </template>
         <template v-else>
           <div>
@@ -330,7 +352,7 @@ async function doImport() {
           </div>
         </div>
 
-        <div v-if="importConn.mode === 'proxy'" class="surface-muted grid grid-cols-2 gap-2.5 p-3">
+        <form v-if="importConn.mode === 'proxy'" class="surface-muted grid grid-cols-2 gap-2.5 p-3" @submit.prevent>
           <AppSelect
             v-model="importConn.proxy_type"
             :options="[
@@ -340,9 +362,9 @@ async function doImport() {
           />
           <input v-model.number="importConn.port" type="number" class="input tabular-nums" placeholder="端口" />
           <input v-model="importConn.addr" class="input col-span-2" placeholder="代理 IP 或域名" />
-          <input v-model="importConn.username" class="input" placeholder="用户名（可选）" />
-          <input v-model="importConn.password" type="password" class="input" placeholder="密码（可选）" />
-        </div>
+          <input v-model="importConn.username" class="input" autocomplete="off" placeholder="用户名（可选）" />
+          <input v-model="importConn.password" type="password" autocomplete="new-password" class="input" placeholder="密码（可选）" />
+        </form>
 
         <label
           class="flex cursor-pointer items-center gap-2 rounded-[6px] bg-[var(--surface-alt)] px-3 py-2 text-xs text-[var(--ink-secondary)]"
