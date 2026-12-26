@@ -2247,6 +2247,19 @@ pub(crate) async fn run_direct(
                         cfg.followup_mode,
                         Some(&variant_label),
                     );
+                    if mgr.storage.get_lead_by_user_id(rec.user_id).ok().flatten().is_some() {
+                        let _ = mgr.storage.append_lead_timeline_event(
+                            rec.user_id,
+                            if cfg.followup_mode { "followup_sent" } else { "direct_sent" },
+                            if cfg.followup_mode {
+                                "沉默线索自动追单已发出"
+                            } else {
+                                "私信触达已发出"
+                            },
+                            &format!("任务「{}」 · 话术：{variant_label}", task.name),
+                            &sender_label,
+                        );
+                    }
                     let final_note = if cfg.followup_mode {
                         format!("[二次追单] {note}")
                     } else {

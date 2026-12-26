@@ -3,7 +3,7 @@
  * 任务恢复与定时计划视图：管理断点续跑、克隆、仅重跑失败项、一键清理已结束任务以及定时调度（含立即试跑）。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { Activity, CalendarClock, ChevronDown, ChevronUp, Copy, Download, History, Pause, Pencil, Play, Plus, RotateCcw, Search, Square, Trash2, Upload, X } from 'lucide-vue-next'
+import { Activity, ArrowUpRight, CalendarClock, ChevronDown, ChevronUp, Copy, Download, History, Pause, Pencil, Play, Plus, RotateCcw, Search, Square, Trash2, Upload, X } from 'lucide-vue-next'
 import {
   api,
   canResumeTask,
@@ -19,10 +19,14 @@ import AppSelect from '../components/AppSelect.vue'
 import { useEscapeKey } from '../composables/useEscapeKey'
 import { askConfirm, refreshSchedules, store, toast } from '../stores/app'
 
+const emit = defineEmits<{
+  (e: 'navigate', tab: string): void
+}>()
+
 const activeSection = ref<'tasks' | 'schedules'>('tasks')
 const enabledSchedulesTotal = computed(() => store.schedules.filter((j) => j.enabled).length)
 const kindFilter = ref<'all' | TaskKind>('all')
-const statusFilter = ref<'all' | 'running' | 'recoverable' | 'finished'>('all')
+const statusFilter = ref<'all' | 'running' | 'recoverable' | 'with_failures' | 'finished'>('all')
 const search = ref('')
 const schedSearch = ref('')
 const openTaskRowMenuId = ref<string | null>(null)
@@ -65,7 +69,31 @@ watch(
   },
   { immediate: true },
 )
-const schedStatusFilter = ref<'all' | 'enabled' | 'paused'>('all')
+const schedStatusFilter = ref<'all' | 'enabled' | 'paused' | 'failed'>('all')
+
+/** 与后端 is_scheduled_job_last_status_failed 对齐：精确识别真实失败/异常（自动排除「失败 0」「异常 0」健康摘要）。 */
+function isScheduleLastFailed(lastStatus?: string): boolean {
+  const s = (lastStatus || '').trim()
+  if (!s) return false
+  for (const kw of ['失败', '异常']) {
+    let idx = 0
+    while ((idx = s.indexOf(kw, idx)) !== -1) {
+      const after = s.slice(idx + kw.length).replace(/^[\s:：=]+/, '')
+      const m = after.match(/^(\d+)/)
+      if (m) {
+        if (Number(m[1]) > 0) return true
+      } else {
+        return true
+      }
+      idx += kw.length
+    }
+  }
+  return false
+}
+
+const failedSchedulesCount = computed(
+  () => store.schedules.filter((j) => isScheduleLastFailed(j.last_status)).length,
+)
 const schedTypeFilter = ref<'all' | ScheduledJob['job_type']>('all')
 const batchToggleSchedBusy = ref(false)
 const batchDeleteSchedBusy = ref(false)
@@ -698,6 +726,43 @@ const recoverableCount = computed(
 const finishedCount = computed(
   () => store.tasks.filter((t) => isFinishedStatus(t.status)).length,
 )
+const withFailuresCount = computed(
+  () =>
+    store.tasks.filter(
+      (t) => t.failed > 0 || t.status === '异常结束' || t.status === '完成（有失败）',
+    ).length,
+)
+
+function taskOriginRoleName(t: TaskRecord): string {
+  const rid = typeof t.config?.role_id === 'string' ? t.config.role_id.trim() : ''
+  if (rid) {
+    const found = store.accountRoles.find((r) => r.id === rid)
+    if (found) return found.name
+  }
+  return typeof t.config?.role_name === 'string' ? t.config.role_name.trim() : ''
+}
+
+function jumpToTaskRole(t: TaskRecord) {
+  const rName = taskOriginRoleName(t)
+  if (!rName || store.role === 'support') return
+  store.rolesPresetSearch = rName
+  emit('navigate', 'roles')
+}
+
+function taskOriginSchedule(t: TaskRecord): ScheduledJob | null {
+  const sid = typeof t.config?._scheduled_job_id === 'string' ? t.config._scheduled_job_id.trim() : ''
+  if (!sid) return null
+  return store.schedules.find((j) => j.id === sid) || null
+}
+
+function jumpToTaskSchedule(t: TaskRecord) {
+  const job = taskOriginSchedule(t)
+  if (!job) return
+  activeSection.value = 'schedules'
+  schedStatusFilter.value = 'all'
+  schedTypeFilter.value = 'all'
+  schedSearch.value = job.name
+}
 
 const filtered = computed(() => {
   const q = search.value.trim().toLowerCase()
@@ -705,15 +770,90 @@ const filtered = computed(() => {
     if (kindFilter.value !== 'all' && t.kind !== kindFilter.value) return false
     if (statusFilter.value === 'running' && !['执行中', '正在停止'].includes(t.status)) return false
     if (statusFilter.value === 'recoverable' && !canResumeTask(t)) return false
+    if (
+      statusFilter.value === 'with_failures' &&
+      !(t.failed > 0 || t.status === '异常结束' || t.status === '完成（有失败）')
+    ) {
+      return false
+    }
     if (statusFilter.value === 'finished' && !isFinishedStatus(t.status)) return false
     if (!q) return true
+    const roleName = taskOriginRoleName(t).toLowerCase()
+    const schedName = (taskOriginSchedule(t)?.name || '').toLowerCase()
     return (
       t.name.toLowerCase().includes(q) ||
       t.status.toLowerCase().includes(q) ||
-      t.summary.toLowerCase().includes(q)
+      t.summary.toLowerCase().includes(q) ||
+      roleName.includes(q) ||
+      schedName.includes(q)
     )
   })
 })
+
+function escapeCsvCell(val: string | number | undefined | null): string {
+  const raw = String(val ?? '').replace(/\r?\n/g, ' ')
+  const safe = /^[\s\uFEFF]*[=+\-@]/.test(raw) ? `'${raw}` : raw
+  if (/[",]/.test(safe)) return `"${safe.replace(/"/g, '""')}"`
+  return safe
+}
+
+function exportFilteredTasksCsv() {
+  const rows = selectedTasksList.value.length > 0 ? selectedTasksList.value : filtered.value
+  if (rows.length === 0) return toast('当前筛选下没有可导出的任务记录', 'info')
+  const header = [
+    'id',
+    'name',
+    'kind_label',
+    'status',
+    'origin_source',
+    'total',
+    'succeeded',
+    'skipped',
+    'failed',
+    'summary',
+    'created_at',
+    'updated_at',
+  ]
+  const lines = [header.join(',')]
+  for (const t of rows) {
+    const rName = taskOriginRoleName(t)
+    const sJob = taskOriginSchedule(t)
+    const origin = rName ? `角色:${rName}` : sJob ? `定时:${sJob.name}` : '手动发起'
+    lines.push(
+      [
+        t.id,
+        t.name,
+        taskKindName(t.kind),
+        t.status,
+        origin,
+        t.total,
+        t.succeeded,
+        t.skipped,
+        t.failed,
+        t.summary,
+        t.created_at,
+        t.updated_at || '',
+      ]
+        .map(escapeCsvCell)
+        .join(','),
+    )
+  }
+  const blob = new Blob(['\uFEFF' + lines.join('\r\n') + '\r\n'], {
+    type: 'text/csv;charset=utf-8',
+  })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `tasks-ledger-${new Date().toISOString().slice(0, 10)}.csv`
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+  toast(
+    `已导出 ${rows.length} 条任务执行台账 CSV${selectedTasksList.value.length > 0 ? '（仅所选任务）' : ''}`,
+    'success',
+  )
+}
 
 const taskTotalPages = computed(() => Math.max(1, Math.ceil(filtered.value.length / taskPageSize.value)))
 watch([activeSection, taskPage, () => store.detailTaskId], () => {
@@ -762,6 +902,9 @@ const selectedRunningIds = computed(() =>
 )
 const selectedResumableIds = computed(() =>
   selectedTasksList.value.filter((t) => canResumeTask(t)).map((t) => t.id),
+)
+const selectedRetryableFailedIds = computed(() =>
+  selectedTasksList.value.filter((t) => canRetryFailedTask(t)).map((t) => t.id),
 )
 const selectedDeletableIds = computed(() =>
   selectedTasksList.value.filter((t) => !['执行中', '正在停止'].includes(t.status)).map((t) => t.id),
@@ -839,6 +982,32 @@ async function batchResumeSelectedTasks() {
   }
 }
 
+async function batchRetryFailedSelectedTasks() {
+  const ids = selectedRetryableFailedIds.value.slice(0, 20)
+  if (ids.length === 0 || taskMutating.value) return
+  batchTaskBusy.value = true
+  try {
+    const ok = await askConfirm({
+      title: `批量仅重跑 ${ids.length} 条任务的失败项`,
+      message:
+        '将对所选已完结且含明确失败项的任务启动「仅重跑失败项」（自动跳过已成功与结果未知项，单批上限 20 条）。确认执行？',
+      confirmText: `确认重跑 (${ids.length})`,
+    })
+    if (!ok || isUnmounted) return
+    const res = await api.batchTasks('retry_failed', ids)
+    if (isUnmounted) return
+    toast(
+      `已对 ${res.succeeded} 条任务启动仅重跑失败项${res.skipped > 0 ? `（跳过无明确可重跑项 ${res.skipped} 条）` : ''}`,
+      res.succeeded > 0 ? 'success' : 'info',
+    )
+    selectedTaskIds.value = new Set()
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '批量重跑失败项失败', 'error')
+  } finally {
+    if (!isUnmounted) batchTaskBusy.value = false
+  }
+}
+
 async function batchDeleteSelectedTasks() {
   const ids = selectedDeletableIds.value
   if (ids.length === 0 || taskMutating.value) return
@@ -897,6 +1066,7 @@ const filteredSchedules = computed(() => {
   return store.schedules.filter((j) => {
     if (schedStatusFilter.value === 'enabled' && !j.enabled) return false
     if (schedStatusFilter.value === 'paused' && j.enabled) return false
+    if (schedStatusFilter.value === 'failed' && !isScheduleLastFailed(j.last_status)) return false
     if (schedTypeFilter.value !== 'all' && j.job_type !== schedTypeFilter.value) return false
     if (!q) return true
     const accTags = Array.isArray(j.payload?.account_tags) ? j.payload.account_tags.join(' ') : ''
@@ -1542,6 +1712,19 @@ onBeforeUnmount(() => {
             >
               已暂停
             </button>
+            <button
+              v-if="failedSchedulesCount > 0 || schedStatusFilter === 'failed'"
+              type="button"
+              class="segmented-btn !px-2.5 !py-0.5 !text-[11px]"
+              :class="{ 'segmented-btn-active': schedStatusFilter === 'failed' }"
+              title="筛选最近一次自动或手动执行结果包含失败/异常的定时计划"
+              @click="schedStatusFilter = 'failed'"
+            >
+              上次异常
+              <span class="ml-1 rounded bg-rose-600 px-1 py-0 text-[10px] font-bold text-white tabular-nums">
+                {{ failedSchedulesCount }}
+              </span>
+            </button>
           </div>
           <div class="relative w-52">
             <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
@@ -1730,7 +1913,7 @@ onBeforeUnmount(() => {
                 </span>
               </td>
               <td class="text-xs text-[var(--muted)]">
-                <div>
+                <div :class="isScheduleLastFailed(j.last_status) ? 'font-medium text-rose-600 dark:text-rose-400' : ''">
                   <span v-if="j.last_run_at">{{ j.last_run_at }} · {{ j.last_status }}</span>
                   <span v-else-if="j.last_status">{{ j.last_status }}</span>
                   <span v-else>等待首次触发</span>
@@ -1829,6 +2012,20 @@ onBeforeUnmount(() => {
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <button
+            v-if="filtered.length > 0"
+            type="button"
+            class="btn btn-sm"
+            :title="
+              selectedTasksList.length > 0
+                ? `导出已勾选的 ${selectedTasksList.length} 条任务执行台账 CSV`
+                : `导出当前筛选下的 ${filtered.length} 条任务执行台账 CSV`
+            "
+            @click="exportFilteredTasksCsv"
+          >
+            <Download class="h-3.5 w-3.5" />
+            导出台账 CSV（<span class="tabular-nums">{{ selectedTasksList.length > 0 ? selectedTasksList.length : filtered.length }}</span>）
+          </button>
+          <button
             v-if="store.role !== 'support'"
             class="btn btn-sm"
             :disabled="finishedCount === 0 || taskMutating"
@@ -1885,6 +2082,14 @@ onBeforeUnmount(() => {
             <button
               type="button"
               class="segmented-btn"
+              :class="{ 'segmented-btn-active': statusFilter === 'with_failures' }"
+              @click="statusFilter = 'with_failures'"
+            >
+              含失败 <span v-if="withFailuresCount > 0" class="ml-0.5 tabular-nums opacity-80">({{ withFailuresCount }})</span>
+            </button>
+            <button
+              type="button"
+              class="segmented-btn"
               :class="{ 'segmented-btn-active': statusFilter === 'finished' }"
               @click="statusFilter = 'finished'"
             >
@@ -1922,6 +2127,8 @@ onBeforeUnmount(() => {
               { value: 'direct_keyword', label: '关键词检测' },
               { value: 'direct_list', label: '名单私发' },
               { value: 'auto_reply', label: '私聊自动回复' },
+              { value: 'role_engage', label: '角色气氛活跃' },
+              { value: 'role_digest', label: '每日信息收集' },
               { value: 'warmup', label: '自动养号' },
               { value: 'post_engage', label: '帖子互动氛围' },
               { value: 'profile_edit', label: '批量修改资料' },
@@ -1975,6 +2182,17 @@ onBeforeUnmount(() => {
           >
             <Play class="h-3 w-3" />
             批量恢复 ({{ selectedResumableIds.length }})
+          </button>
+          <button
+            v-if="selectedRetryableFailedIds.length > 0"
+            type="button"
+            class="btn btn-xs"
+            :disabled="taskMutating"
+            title="对所选已完结任务批量重跑明确失败的目标项（上限 20 条）"
+            @click="batchRetryFailedSelectedTasks"
+          >
+            <RotateCcw class="h-3 w-3 text-amber-600 dark:text-amber-400" />
+            批量重跑失败 ({{ Math.min(20, selectedRetryableFailedIds.length) }})
           </button>
           <button
             v-if="selectedRunningIds.length > 0"
@@ -2059,7 +2277,34 @@ onBeforeUnmount(() => {
                   @change="toggleTaskRow(t.id)"
                 />
               </td>
-              <td class="font-medium text-[var(--ink)]">{{ t.name }}</td>
+              <td class="font-medium text-[var(--ink)]">
+                <div>{{ t.name }}</div>
+                <div
+                  v-if="(store.role !== 'support' && taskOriginRoleName(t)) || taskOriginSchedule(t)"
+                  class="mt-1 flex flex-wrap items-center gap-1"
+                >
+                  <button
+                    v-if="store.role !== 'support' && taskOriginRoleName(t)"
+                    type="button"
+                    class="inline-flex cursor-pointer items-center gap-0.5 rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--accent)] transition hover:opacity-85"
+                    :title="`直达账号角色方案「${taskOriginRoleName(t)}」`"
+                    @click="jumpToTaskRole(t)"
+                  >
+                    <span>角色：{{ taskOriginRoleName(t) }}</span>
+                    <ArrowUpRight class="h-2.5 w-2.5" />
+                  </button>
+                  <button
+                    v-if="taskOriginSchedule(t)"
+                    type="button"
+                    class="inline-flex cursor-pointer items-center gap-0.5 rounded bg-[var(--surface-alt)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--ink-secondary)] transition hover:text-[var(--accent)]"
+                    :title="`定位至来源定时计划「${taskOriginSchedule(t)?.name}」`"
+                    @click="jumpToTaskSchedule(t)"
+                  >
+                    <span>定时：{{ taskOriginSchedule(t)?.name }}</span>
+                    <ArrowUpRight class="h-2.5 w-2.5" />
+                  </button>
+                </div>
+              </td>
               <td><span class="badge badge-gray">{{ taskKindName(t.kind) }}</span></td>
               <td><span class="badge" :class="statusBadgeClass(t.status)">{{ t.status }}</span></td>
               <td class="tabular-nums text-xs">

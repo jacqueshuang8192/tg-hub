@@ -303,6 +303,13 @@ pub(crate) fn apply_rule_crm_and_assign_actions_with_admin(
         if next_tag.is_some() || next_status.is_some() {
             let _ = storage.update_lead_crm(uid, next_status, next_tag, None);
         }
+        let _ = storage.append_lead_timeline_event(
+            uid,
+            "auto_reply",
+            &format!("命中自动回复规则「{}」", rule.name),
+            &format!("标签={} · 阶段={}", rule_tag, next_status.unwrap_or("不变")),
+            account_label,
+        );
         if !rule_tag.is_empty() {
             actions.push(format!("CRM打标「{rule_tag}」"));
         }
@@ -1699,6 +1706,13 @@ pub(crate) async fn run_auto_reply(
                     continue;
                 }
                 if rules.is_empty() {
+                    let _ = mgr.storage.record_auto_reply_unmatched(
+                        &incoming_text,
+                        "dm",
+                        &sender_name,
+                        &sess.account_id,
+                        &sess.label,
+                    );
                     advance_dm_watermark(&mut sess.last_seen, uid, raw_last_mid);
                     continue;
                 }
@@ -1714,6 +1728,13 @@ pub(crate) async fn run_auto_reply(
                         .map(|kw| (rule, kw))
                 });
                 let Some((rule, matched_kw)) = matched_pair else {
+                    let _ = mgr.storage.record_auto_reply_unmatched(
+                        &incoming_text,
+                        "dm",
+                        &sender_name,
+                        &sess.account_id,
+                        &sess.label,
+                    );
                     advance_dm_watermark(&mut sess.last_seen, uid, raw_last_mid);
                     continue;
                 };

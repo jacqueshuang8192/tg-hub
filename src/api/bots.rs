@@ -1497,6 +1497,7 @@ pub async fn update_bot_handler(
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct BotDeleteCascadeSummary {
     pub cleaned_relay_presets: usize,
+    pub cleaned_account_roles: usize,
     pub updated_schedules: usize,
     pub paused_schedules: usize,
 }
@@ -1589,6 +1590,22 @@ pub(crate) fn cleanup_deleted_bot_references(
         summary.updated_schedules += 1;
     }
 
+    if let Ok(cleaned_roles) = storage.update_account_roles_batch(|roles| {
+        let mut changed = 0usize;
+        for role in roles.iter_mut() {
+            if !role.collector_notify_bot_id.trim().is_empty()
+                && deleted_ids.contains(role.collector_notify_bot_id.trim())
+            {
+                role.collector_notify_bot_id.clear();
+                role.updated_at = now.clone();
+                changed += 1;
+            }
+        }
+        changed
+    }) {
+        summary.cleaned_account_roles = cleaned_roles;
+    }
+
     Ok(summary)
 }
 
@@ -1616,6 +1633,9 @@ pub async fn delete_bot_handler(
     let mut extras = Vec::new();
     if cascade.cleaned_relay_presets > 0 {
         extras.push(format!("解绑 {} 条搬运预设", cascade.cleaned_relay_presets));
+    }
+    if cascade.cleaned_account_roles > 0 {
+        extras.push(format!("解绑 {} 条角色同步 Bot", cascade.cleaned_account_roles));
     }
     if cascade.paused_schedules > 0 {
         extras.push(format!("自动暂停 {} 条无目标 Bot 计划", cascade.paused_schedules));
@@ -4413,12 +4433,32 @@ pub async fn send_bot_local_photo_handler(
             b.updated_at = now_str();
         });
         let (parsed_cid_str, parsed_tid) = parse_bot_chat_target_and_thread(&chat_id);
+        let parsed_cid_num = parsed_cid_str.parse::<i64>().unwrap_or(0);
+        if parsed_cid_num != 0 {
+            let _ = state.storage.append_bot_chat_message(
+                crate::models::BotChatMessageRecord {
+                    id: format!("bcm_{}", uuid::Uuid::new_v4().simple()),
+                    bot_id: existing.id.clone(),
+                    chat_id: parsed_cid_num,
+                    chat_title: chat_id.clone(),
+                    username: String::new(),
+                    direction: "out".to_string(),
+                    sender_name: principal.username.clone(),
+                    kind: "agent_reply".to_string(),
+                    text: caption.chars().take(1000).collect(),
+                    media_label: format!("图片: {photo_filename}"),
+                    tg_message_id: if msg_id > 0 { Some(msg_id) } else { None },
+                    read: true,
+                    created_at: now_str(),
+                },
+            );
+        }
         BotRunnerManager::global().record_event(BotActivityEvent {
             id: uuid::Uuid::new_v4().to_string(),
             bot_id: existing.id.clone(),
             direction: "out".to_string(),
-            kind: "manual".to_string(),
-            chat_id: parsed_cid_str.parse::<i64>().unwrap_or(0),
+            kind: "agent_reply".to_string(),
+            chat_id: parsed_cid_num,
             message_id: msg_id,
             thread_id: parsed_tid.unwrap_or(0),
             group_chat_id: 0,
@@ -6146,12 +6186,32 @@ pub async fn send_bot_document_handler(
             b.updated_at = now_str();
         });
         let (parsed_doc_cid, parsed_doc_tid) = parse_bot_chat_target_and_thread(&chat_id);
+        let parsed_doc_num = parsed_doc_cid.parse::<i64>().unwrap_or(0);
+        if parsed_doc_num != 0 {
+            let _ = state.storage.append_bot_chat_message(
+                crate::models::BotChatMessageRecord {
+                    id: format!("bcm_{}", uuid::Uuid::new_v4().simple()),
+                    bot_id: existing.id.clone(),
+                    chat_id: parsed_doc_num,
+                    chat_title: chat_id.clone(),
+                    username: String::new(),
+                    direction: "out".to_string(),
+                    sender_name: principal.username.clone(),
+                    kind: "agent_reply".to_string(),
+                    text: caption.chars().take(1000).collect(),
+                    media_label: format!("附件: {doc_filename}"),
+                    tg_message_id: if msg_id > 0 { Some(msg_id) } else { None },
+                    read: true,
+                    created_at: now_str(),
+                },
+            );
+        }
         BotRunnerManager::global().record_event(BotActivityEvent {
             id: uuid::Uuid::new_v4().to_string(),
             bot_id: existing.id.clone(),
             direction: "out".to_string(),
-            kind: "manual".to_string(),
-            chat_id: parsed_doc_cid.parse::<i64>().unwrap_or(0),
+            kind: "agent_reply".to_string(),
+            chat_id: parsed_doc_num,
             message_id: msg_id,
             thread_id: parsed_doc_tid.unwrap_or(0),
             group_chat_id: 0,
@@ -6584,6 +6644,9 @@ pub async fn batch_delete_bots_handler(
     let mut extras = Vec::new();
     if cascade.cleaned_relay_presets > 0 {
         extras.push(format!("解绑 {} 条搬运预设", cascade.cleaned_relay_presets));
+    }
+    if cascade.cleaned_account_roles > 0 {
+        extras.push(format!("解绑 {} 条角色同步 Bot", cascade.cleaned_account_roles));
     }
     if cascade.paused_schedules > 0 {
         extras.push(format!("自动暂停 {} 条计划", cascade.paused_schedules));
@@ -7941,5 +8004,589 @@ pub async fn send_bot_media_group_upload_handler(
         "failed_chat_ids": failed_chat_ids,
         "reused_file_ids": cached_file_ids.is_some(),
         "errors": errors,
+    })))
+}
+
+// ============================================================================
+// Persistent Bot Live Chat Inbox (持久化双向客服对话台)
+// ============================================================================
+
+#[derive(Debug, Default, Deserialize)]
+pub struct BotInboxThreadsQuery {
+    #[serde(default)]
+    pub bot_id: Option<String>,
+    #[serde(default)]
+    pub unread_only: Option<bool>,
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// 读取跨 Bot 或单 Bot 的持久化双向客服会话列表（`GET /api/bots/inbox/threads`），按未读与最近活跃倒序排列。
+pub async fn list_bot_inbox_threads_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Query(query): Query<BotInboxThreadsQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    let storage = state.storage.clone();
+    let principal_b = principal.clone();
+    let res = tokio::task::spawn_blocking(move || -> AppResult<serde_json::Value> {
+        let bots: Vec<ManagedBotRecord> = storage
+            .list_managed_bots()?
+            .into_iter()
+            .filter(|b| principal_allows_bot(&principal_b, b))
+            .collect();
+        let bot_filter = query
+            .bot_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let bot_map: std::collections::HashMap<String, &ManagedBotRecord> = bots
+            .iter()
+            .filter(|b| bot_filter.is_none_or(|want| b.id == want))
+            .map(|b| (b.id.clone(), b))
+            .collect();
+        if bot_map.is_empty() {
+            return Ok(json!({
+                "threads": [],
+                "total_threads": 0,
+                "total_unread": 0,
+            }));
+        }
+
+        let all_subs = storage.list_all_bot_subscribers().unwrap_or_default();
+        let mut sub_map: std::collections::HashMap<(String, i64), crate::models::BotSubscriberRecord> =
+            std::collections::HashMap::new();
+        for s in all_subs {
+            if bot_map.contains_key(&s.bot_id) {
+                sub_map.insert((s.bot_id.clone(), s.chat_id), s);
+            }
+        }
+
+        let msgs = storage.list_all_bot_chat_messages()?;
+        let mut grouped: std::collections::HashMap<
+            (String, i64),
+            crate::models::BotChatThreadSummary,
+        > = std::collections::HashMap::new();
+
+        for m in msgs {
+            let Some(bot) = bot_map.get(&m.bot_id) else {
+                continue;
+            };
+            let key = (m.bot_id.clone(), m.chat_id);
+            let entry = grouped.entry(key.clone()).or_insert_with(|| {
+                let sub = sub_map.get(&key);
+                let title = sub
+                    .map(|s| s.title.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        let t = m.chat_title.trim();
+                        if t.is_empty() { None } else { Some(t.to_string()) }
+                    })
+                    .unwrap_or_else(|| format!("Chat {}", m.chat_id));
+                let uname = sub
+                    .map(|s| s.username.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| m.username.clone());
+                crate::models::BotChatThreadSummary {
+                    bot_id: bot.id.clone(),
+                    bot_name: bot.name.clone(),
+                    bot_username: bot.username.clone(),
+                    chat_id: m.chat_id,
+                    chat_title: title,
+                    username: uname,
+                    chat_type: sub
+                        .map(|s| s.chat_type.clone())
+                        .unwrap_or_else(|| {
+                            if m.chat_id < 0 { "group" } else { "private" }.to_string()
+                        }),
+                    tags: sub.map(|s| s.tags.clone()).unwrap_or_default(),
+                    blocked: sub.map(|s| s.blocked).unwrap_or(false),
+                    unread_count: 0,
+                    last_message: String::new(),
+                    last_direction: String::new(),
+                    last_at: String::new(),
+                    message_count: 0,
+                }
+            });
+            entry.message_count += 1;
+            if m.direction == "in" && !m.read {
+                entry.unread_count += 1;
+            }
+            if m.created_at >= entry.last_at {
+                entry.last_at = m.created_at.clone();
+                entry.last_direction = m.direction.clone();
+                entry.last_message = if !m.text.trim().is_empty() {
+                    m.text.chars().take(120).collect()
+                } else if !m.media_label.is_empty() {
+                    format!("[{}]", m.media_label)
+                } else {
+                    "(交互消息)".to_string()
+                };
+            }
+        }
+
+        // 将最近活跃但尚无持久化对话记录的私聊订阅者也补充为可主动开聊会话（最多补至 200 条）
+        for ((bid, cid), sub) in &sub_map {
+            if grouped.contains_key(&(bid.clone(), *cid)) || sub.chat_type != "private" {
+                continue;
+            }
+            let Some(bot) = bot_map.get(bid) else {
+                continue;
+            };
+            grouped.insert(
+                (bid.clone(), *cid),
+                crate::models::BotChatThreadSummary {
+                    bot_id: bot.id.clone(),
+                    bot_name: bot.name.clone(),
+                    bot_username: bot.username.clone(),
+                    chat_id: *cid,
+                    chat_title: if sub.title.trim().is_empty() {
+                        format!("User {cid}")
+                    } else {
+                        sub.title.clone()
+                    },
+                    username: sub.username.clone(),
+                    chat_type: sub.chat_type.clone(),
+                    tags: sub.tags.clone(),
+                    blocked: sub.blocked,
+                    unread_count: 0,
+                    last_message: String::new(),
+                    last_direction: String::new(),
+                    last_at: sub.last_seen_at.clone(),
+                    message_count: 0,
+                },
+            );
+        }
+
+        let unread_only = query.unread_only.unwrap_or(false);
+        let q_lower = query
+            .q
+            .as_deref()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let mut threads: Vec<_> = grouped.into_values().collect();
+        let total_unread: usize = threads.iter().map(|t| t.unread_count).sum();
+        threads.retain(|t| {
+            if unread_only && t.unread_count == 0 {
+                return false;
+            }
+            if let Some(ref ql) = q_lower {
+                let hit = t.chat_title.to_lowercase().contains(ql)
+                    || t.username.to_lowercase().contains(ql)
+                    || t.bot_name.to_lowercase().contains(ql)
+                    || t.bot_username.to_lowercase().contains(ql)
+                    || t.last_message.to_lowercase().contains(ql)
+                    || t.chat_id.to_string().contains(ql)
+                    || t.tags.iter().any(|tg| tg.to_lowercase().contains(ql));
+                if !hit {
+                    return false;
+                }
+            }
+            true
+        });
+        threads.sort_by(|a, b| {
+            let a_u = a.unread_count > 0;
+            let b_u = b.unread_count > 0;
+            b_u.cmp(&a_u)
+                .then_with(|| b.last_at.cmp(&a.last_at))
+                .then_with(|| b.message_count.cmp(&a.message_count))
+        });
+        let total_threads = threads.len();
+        let cap = query.limit.unwrap_or(100).clamp(1, 200);
+        threads.truncate(cap);
+        Ok(json!({
+            "threads": threads,
+            "total_threads": total_threads,
+            "total_unread": total_unread,
+        }))
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("加载 Bot 客服会话失败: {e}")))??;
+    Ok(Json(res))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct BotInboxMessagesQuery {
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// 读取指定 Bot × 指定客户会话的完整持久化气泡消息 + 订阅者档案 + CRM 线索关联（`GET /api/bots/{id}/inbox/{chat_id}/messages`）。
+pub async fn list_bot_inbox_messages_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((bot_id, chat_id)): Path<(String, i64)>,
+    Query(query): Query<BotInboxMessagesQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    let existing = load_authorized_bot(&state, &principal, &bot_id)?;
+    let storage = state.storage.clone();
+    let bid = existing.id.clone();
+    let lim = query.limit.unwrap_or(100).clamp(1, 120);
+    let res = tokio::task::spawn_blocking(move || -> AppResult<serde_json::Value> {
+        let messages = storage.list_bot_chat_messages(&bid, chat_id, lim)?;
+        let subscriber = storage
+            .list_bot_subscribers(&bid)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|s| s.chat_id == chat_id);
+        let crm_lead = if chat_id > 0 {
+            if let Some(lead) = storage.get_lead_by_user_id(chat_id).ok().flatten() {
+                let timeline = storage.list_lead_timeline(chat_id).unwrap_or_default();
+                let is_bl = storage.dedup_is_blacklisted(chat_id).unwrap_or(false);
+                let score = crate::models::compute_lead_intent_score(&lead, timeline.len(), is_bl);
+                let mut v = serde_json::to_value(&lead).unwrap_or_else(|_| json!({}));
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("intent_score".to_string(), json!(score));
+                    obj.insert("timeline_count".to_string(), json!(timeline.len()));
+                    let preview: Vec<_> = timeline.into_iter().take(8).collect();
+                    obj.insert("recent_timeline".to_string(), json!(preview));
+                }
+                Some(v)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Ok(json!({
+            "bot_id": bid,
+            "chat_id": chat_id,
+            "messages": messages,
+            "subscriber": subscriber,
+            "crm_lead": crm_lead,
+        }))
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("读取 Bot 会话记录失败: {e}")))??;
+    Ok(Json(res))
+}
+
+/// 将指定 Bot × 指定会话的全部未读客户来信标记为已读（`POST /api/bots/{id}/inbox/{chat_id}/read`）。
+pub async fn mark_bot_inbox_read_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((bot_id, chat_id)): Path<(String, i64)>,
+) -> AppResult<Json<serde_json::Value>> {
+    let existing = load_authorized_bot(&state, &principal, &bot_id)?;
+    let storage = state.storage.clone();
+    let bid = existing.id.clone();
+    let marked = tokio::task::spawn_blocking(move || storage.mark_bot_chat_read(&bid, chat_id))
+        .await
+        .map_err(|e| AppError::internal(format!("标记 Bot 会话已读失败: {e}")))??;
+    Ok(Json(json!({
+        "ok": true,
+        "marked": marked,
+    })))
+}
+
+/// 删除指定托管 Bot 下单个客户会话（`chat_id`）的持久化客服聊天记录（`DELETE /api/bots/{id}/inbox/{chat_id}`）。
+pub async fn delete_bot_inbox_thread_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((bot_id, chat_id)): Path<(String, i64)>,
+) -> AppResult<Json<serde_json::Value>> {
+    let existing = load_authorized_bot(&state, &principal, &bot_id)?;
+    let storage = state.storage.clone();
+    let bid = existing.id.clone();
+    let removed = tokio::task::spawn_blocking(move || storage.delete_bot_chat_thread(&bid, chat_id))
+        .await
+        .map_err(|e| AppError::internal(format!("删除 Bot 客服会话记录失败: {e}")))??;
+    if removed > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            "清理 Bot 客服会话",
+            "成功",
+            &format!("Bot {} 会话 {} 已清理 {removed} 条消息记录", existing.display_label(), chat_id),
+            &principal.username,
+        );
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "removed": removed,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct MarkAllBotInboxReadReq {
+    #[serde(default)]
+    pub bot_id: Option<String>,
+}
+
+/// 一键批量将指定托管 Bot（或调用方权限范围内的全部托管 Bot）未读入站客服消息清零标为已读（`POST /api/bots/inbox/read-all`）。
+pub async fn mark_all_bot_inbox_read_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<MarkAllBotInboxReadReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let target_ids: Vec<String> = if let Some(bid) = req
+        .bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let existing = load_authorized_bot(&state, &principal, bid)?;
+        vec![existing.id]
+    } else {
+        state
+            .storage
+            .list_managed_bots()?
+            .into_iter()
+            .filter(|b| principal_allows_bot(&principal, b))
+            .map(|b| b.id)
+            .collect()
+    };
+    let storage = state.storage.clone();
+    let (marked, threads_cleared) = tokio::task::spawn_blocking(move || {
+        let allowed_set: HashSet<&str> = target_ids.iter().map(String::as_str).collect();
+        storage.mark_all_bot_chat_read_for_bots(&allowed_set)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("批量标记 Bot 会话已读失败: {e}")))??;
+    if marked > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            "Bot 客服批量标已读",
+            "成功",
+            &format!("清理 {threads_cleared} 个会话共 {marked} 条未读消息"),
+            &principal.username,
+        );
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "marked": marked,
+        "threads_cleared": threads_cleared,
+    })))
+}
+
+fn default_bot_inbox_parse_mode() -> String {
+    "html".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BotInboxReplyReq {
+    pub text: String,
+    #[serde(default = "default_bot_inbox_parse_mode")]
+    pub parse_mode: String,
+    #[serde(default)]
+    pub reply_to_message_id: Option<i64>,
+    #[serde(default)]
+    pub photo_url: Option<String>,
+}
+
+/// 客服在 Bot 双向对话台直接回复客户（`POST /api/bots/{id}/inbox/{chat_id}/reply`），同步持久化消息、清零未读并记录 CRM 时间线。
+pub async fn reply_bot_inbox_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((bot_id, chat_id)): Path<(String, i64)>,
+    Json(req): Json<BotInboxReplyReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if chat_id == 0 {
+        return Err(AppError::bad_request("无效的目标会话 chat_id"));
+    }
+    let clean_text = req.text.trim();
+    let photo_url = req
+        .photo_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if clean_text.is_empty() && photo_url.is_none() {
+        return Err(AppError::bad_request("请输入回复正文或提供图片链接"));
+    }
+    if let Some(pu) = photo_url {
+        crate::notify::validate_webhook_url(pu)?;
+    }
+    let existing = load_authorized_bot(&state, &principal, &bot_id)?;
+    ensure_bot_token_usable(&existing)?;
+    let settings = state.storage.get_settings()?;
+    let target_str = chat_id.to_string();
+    let reply_to_mid = req.reply_to_message_id.filter(|&id| id > 0);
+    let msg_id = send_bot_message_ext(
+        &settings,
+        &existing.token,
+        &target_str,
+        clean_text,
+        &req.parse_mode,
+        photo_url,
+        None,
+        false,
+        false,
+        false,
+        reply_to_mid,
+        false,
+        None,
+        None,
+    )
+    .await
+    .map_err(|err| handle_single_bot_send_error(&state.storage, &existing.id, &target_str, err))?;
+
+    let _ = state.storage.update_managed_bot_in_place(&existing.id, |b| {
+        b.total_sent = b.total_sent.saturating_add(1);
+        b.updated_at = now_str();
+    });
+    let _ = state.storage.mark_bot_chat_read(&existing.id, chat_id);
+    let sub = state
+        .storage
+        .list_bot_subscribers(&existing.id)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|s| s.chat_id == chat_id);
+    let chat_title = sub
+        .as_ref()
+        .map(|s| s.title.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("Chat {chat_id}"));
+    let uname = sub.as_ref().map(|s| s.username.clone()).unwrap_or_default();
+
+    let saved = state.storage.append_bot_chat_message(
+        crate::models::BotChatMessageRecord {
+            id: format!("bcm_{}", uuid::Uuid::new_v4().simple()),
+            bot_id: existing.id.clone(),
+            chat_id,
+            chat_title: chat_title.clone(),
+            username: uname.clone(),
+            direction: "out".to_string(),
+            sender_name: principal.username.clone(),
+            kind: "agent_reply".to_string(),
+            text: clean_text.to_string(),
+            media_label: if photo_url.is_some() {
+                "图片".to_string()
+            } else {
+                String::new()
+            },
+            tg_message_id: if msg_id > 0 { Some(msg_id) } else { None },
+            read: true,
+            created_at: now_str(),
+        },
+    )?;
+
+    BotRunnerManager::global().record_event(BotActivityEvent {
+        id: saved.id.clone(),
+        bot_id: existing.id.clone(),
+        direction: "out".to_string(),
+        kind: "agent_reply".to_string(),
+        chat_id,
+        message_id: msg_id,
+        thread_id: 0,
+        group_chat_id: 0,
+        sender_user_id: 0,
+        business_connection_id: String::new(),
+        chat_type: if chat_id < 0 { "group" } else { "private" }.to_string(),
+        sender_name: chat_title,
+        username: uname,
+        text: clean_text.chars().take(160).collect(),
+        note: format!("坐席 {} 回复 (msg #{msg_id})", principal.username),
+        created_at: saved.created_at.clone(),
+    });
+
+    if chat_id > 0 && state.storage.get_lead_by_user_id(chat_id).ok().flatten().is_some() {
+        let _ = state.storage.append_lead_timeline_event(
+            chat_id,
+            "bot_interact",
+            "Bot 客服人工回复",
+            &clean_text.chars().take(120).collect::<String>(),
+            &format!("{} ({})", principal.username, existing.display_label()),
+        );
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "message_id": msg_id,
+        "message": saved,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct BotInboxAiDraftReq {
+    #[serde(default)]
+    pub hint: String,
+}
+
+/// 基于 Bot 持久化多轮对话 + 企业知识库 + Bot 人设提示词生成 AI 回复草稿（`POST /api/bots/{id}/inbox/{chat_id}/ai-draft`）。
+pub async fn ai_draft_bot_inbox_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((bot_id, chat_id)): Path<(String, i64)>,
+    Json(req): Json<BotInboxAiDraftReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let existing = load_authorized_bot(&state, &principal, &bot_id)?;
+    let settings = state.storage.get_settings()?;
+    if !settings.translate_enabled
+        || settings.translate_api_key.trim().is_empty()
+        || settings.translate_api_url.trim().is_empty()
+    {
+        return Err(AppError::bad_request(
+            "尚未在「系统设置」中开启并配置 AI 大模型接口密钥，无法生成 AI 回复草稿",
+        ));
+    }
+    let recent = state.storage.list_bot_chat_messages(&existing.id, chat_id, 10)?;
+    let last_in = recent
+        .iter()
+        .rev()
+        .find(|m| m.direction == "in" && !m.text.trim().is_empty());
+    let customer_text = last_in
+        .map(|m| m.text.as_str())
+        .unwrap_or("你好，想了解一下相关服务和报价");
+    let customer_name = last_in
+        .map(|m| m.chat_title.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("客户");
+    let customer_uname = last_in.map(|m| m.username.as_str()).unwrap_or("");
+
+    let kb_entries: Vec<crate::models::KnowledgeBaseEntry> = state
+        .storage
+        .list_kb_entries()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| {
+            e.enabled
+                && (existing.kb_categories.is_empty()
+                    || e.category.trim().is_empty()
+                    || existing
+                        .kb_categories
+                        .iter()
+                        .any(|c| c.trim().eq_ignore_ascii_case(e.category.trim())))
+        })
+        .collect();
+    let kb_ctx = crate::notify::format_kb_context(&kb_entries);
+    let mut sys_prompt = if !existing.ai_prompt.trim().is_empty() {
+        existing.ai_prompt.trim().to_string()
+    } else {
+        format!(
+            "你是 Telegram 托管机器人「{}」的人工客服辅助助手，请根据上下文拟定一段专业、礼貌、简短自然的中文回复草稿。",
+            existing.name
+        )
+    };
+    if !req.hint.trim().is_empty() {
+        sys_prompt.push_str("\n坐席补充意图：");
+        sys_prompt.push_str(req.hint.trim());
+    }
+    let history: Vec<(bool, String)> = recent
+        .iter()
+        .rev()
+        .take(8)
+        .rev()
+        .filter(|m| !m.text.trim().is_empty())
+        .map(|m| (m.direction == "out", m.text.trim().to_string()))
+        .collect();
+    let display_customer = if customer_uname.is_empty() {
+        customer_name.to_string()
+    } else {
+        format!("{customer_name} (@{customer_uname})")
+    };
+    let draft = crate::notify::generate_ai_auto_reply(
+        &settings,
+        &sys_prompt,
+        &kb_ctx,
+        &history,
+        &display_customer,
+        customer_text,
+    )
+    .await?;
+    Ok(Json(json!({
+        "ok": true,
+        "draft": draft.trim(),
     })))
 }

@@ -509,16 +509,49 @@ pub(crate) async fn run_leave_groups(
             return;
         }
     };
+    if cancel.is_cancelled() {
+        mgr.finish_worker(task, "已停止", "退群任务已停止");
+        return;
+    }
     let settings = mgr.storage.get_settings().unwrap_or_default();
     let acc_map = load_account_map(mgr);
     task.total = cfg.targets.len();
+    let protected_bindings = if cfg.force_leave_bound {
+        HashMap::new()
+    } else {
+        mgr.storage.collect_protected_group_bindings()
+    };
 
-    // Group targets by account_id to reuse each client connection
+    // Group targets by account_id to reuse each client connection; pre-skip business-bound memberships before opening MTProto sessions
     let mut by_account: Vec<(String, Vec<(usize, &BroadcastTarget)>)> = Vec::new();
     let mut order_idx: HashMap<String, usize> = HashMap::new();
+    let mut pre_skipped_protected = false;
     for (idx, t) in cfg.targets.iter().enumerate() {
         let key = format!("leave:{idx}");
         if skip_keys.contains(&key) {
+            continue;
+        }
+        if let Some(reasons) = protected_bindings.get(&(t.account_id.trim().to_string(), t.group_id))
+        {
+            let note = format!(
+                "业务安全护栏保护：已绑定{}，自动跳过退群",
+                reasons.join("、")
+            );
+            mgr.record_item(
+                &task.id,
+                &key,
+                idx as i64,
+                &t.account_label,
+                &t.group_title,
+                "跳过",
+                &note,
+            );
+            let phone = acc_map
+                .get(&t.account_id)
+                .map(|a| a.phone.as_str())
+                .unwrap_or(&t.account_label);
+            mgr.append_log(phone, &format!("退群 · {}", t.group_title), "跳过", &note);
+            pre_skipped_protected = true;
             continue;
         }
         if let Some(&pos) = order_idx.get(&t.account_id) {
@@ -527,6 +560,11 @@ pub(crate) async fn run_leave_groups(
             order_idx.insert(t.account_id.clone(), by_account.len());
             by_account.push((t.account_id.clone(), vec![(idx, t)]));
         }
+    }
+    if pre_skipped_protected {
+        mgr.recount_task_from_items(task);
+        task.summary = format!("已处理 {} / {}", task.processed, task.total);
+        mgr.save_task_snapshot(task);
     }
 
     let mut seen_pair = HashSet::new();

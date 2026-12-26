@@ -24,6 +24,7 @@ import {
   Shield,
   Tag,
   Trash2,
+  UserCheck,
   UserPlus,
   Users,
   X,
@@ -40,6 +41,7 @@ import {
   type GroupFullTelemetry,
   type GroupNativeStats,
   type JoinRequestItem,
+  type RelayPreset,
   type SupergroupMemberRow,
 } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
@@ -163,8 +165,111 @@ const liveSummary = computed(() => {
 
 const search = ref('')
 const scopeFilter = ref<
-  'all' | 'postable' | 'overlap' | 'groups' | 'channels' | 'forum' | 'low_health' | 'tagged' | 'untagged'
+  | 'all'
+  | 'postable'
+  | 'overlap'
+  | 'bound'
+  | 'groups'
+  | 'channels'
+  | 'forum'
+  | 'low_health'
+  | 'tagged'
+  | 'untagged'
 >('all')
+const relayPresetsLocal = ref<RelayPreset[]>([])
+
+function extractTgUsernameLower(raw?: string): string {
+  let s = (raw || '').trim()
+  if (!s) return ''
+  s = s.replace(/^https?:\/\/(?:www\.)?(?:t\.me|telegram\.me)\/(?:s\/)?/i, '')
+  s = s.replace(/^(?:t\.me|telegram\.me)\/(?:s\/)?/i, '')
+  const first = s.replace(/^@+/, '').split(/[/?#\s]/)[0]?.trim() || ''
+  if (!first || first.startsWith('+')) return ''
+  return first.toLowerCase()
+}
+
+/** 跨模块业务在用关系表：`account_id:group_id` -> 绑定的角色/搬运/定时群发名称列表（防精简或退群误伤）。 */
+const protectedPairReasonsMap = computed(() => {
+  const map = new Map<string, string[]>()
+  const push = (aid: string | undefined, gid: number | undefined, reason: string) => {
+    const cleanAid = (aid || '').trim()
+    const cleanGid = Number(gid || 0)
+    if (!cleanAid || !Number.isFinite(cleanGid) || cleanGid === 0) return
+    const key = `${cleanAid}:${cleanGid}`
+    const arr = map.get(key) || []
+    if (!arr.includes(reason) && arr.length < 6) {
+      arr.push(reason)
+      map.set(key, arr)
+    }
+  }
+  const unameToEntry = new Map<string, GroupDirectoryEntry>()
+  for (const e of liveEntries.value) {
+    const u = (e.username || '').trim().replace(/^@+/, '').toLowerCase()
+    if (u) unameToEntry.set(u, e)
+  }
+  for (const r of store.accountRoles) {
+    if (!r.enabled) continue
+    const targetGids = new Set<number>()
+    for (const t of r.target_groups || []) {
+      push(t.account_id, t.group_id, `角色「${r.name}」目标群`)
+      if (t.group_id) targetGids.add(t.group_id)
+    }
+    const invEntry = unameToEntry.get(extractTgUsernameLower(r.invite_group_link))
+    const colEntries = (r.collector_tg_channels || [])
+      .map((ch) => unameToEntry.get(extractTgUsernameLower(ch)))
+      .filter((x): x is GroupDirectoryEntry => Boolean(x))
+    for (const aid of r.account_ids || []) {
+      for (const gid of targetGids) {
+        push(aid, gid, `角色「${r.name}」执行号`)
+      }
+      if (invEntry && invEntry.covered_accounts.some((c) => c.account_id === aid)) {
+        push(aid, invEntry.group_id, `角色「${r.name}」拉群目标`)
+      }
+      for (const ce of colEntries) {
+        if (ce.covered_accounts.some((c) => c.account_id === aid)) {
+          push(aid, ce.group_id, `角色「${r.name}」采集源`)
+        }
+      }
+    }
+  }
+  for (const p of relayPresetsLocal.value) {
+    for (const s of p.sources || []) push(s.account_id, s.group_id, `搬运预设「${p.name}」源`)
+    for (const t of p.targets || []) push(t.account_id, t.group_id, `搬运预设「${p.name}」目标`)
+  }
+  for (const task of store.tasks) {
+    if (task.kind !== 'channel_relay') continue
+    if (!['执行中', '正在停止', '已中断，待继续'].includes(task.status)) continue
+    for (const s of Array.isArray(task.config?.sources) ? task.config.sources : []) {
+      push(s?.account_id, s?.group_id, `实时搬运「${task.name}」源`)
+    }
+    for (const t of Array.isArray(task.config?.targets) ? task.config.targets : []) {
+      push(t?.account_id, t?.group_id, `实时搬运「${task.name}」目标`)
+    }
+  }
+  for (const j of store.schedules) {
+    if (!j.enabled || j.job_type !== 'broadcast') continue
+    for (const t of Array.isArray(j.payload?.targets) ? j.payload.targets : []) {
+      push(t?.account_id, t?.group_id, `定时群发「${j.name}」`)
+    }
+  }
+  return map
+})
+
+const groupProtectedReasonsMap = computed(() => {
+  const byGroup = new Map<number, string[]>()
+  for (const [key, reasons] of protectedPairReasonsMap.value.entries()) {
+    const sep = key.lastIndexOf(':')
+    if (sep <= 0) continue
+    const gid = Number(key.slice(sep + 1))
+    if (!Number.isFinite(gid) || gid === 0) continue
+    const cur = byGroup.get(gid) || []
+    for (const r of reasons) {
+      if (!cur.includes(r) && cur.length < 6) cur.push(r)
+    }
+    byGroup.set(gid, cur)
+  }
+  return byGroup
+})
 const sortBy = ref<'coverage' | 'members' | 'sent' | 'rate'>('coverage')
 const tagFilter = ref('')
 const page = ref(1)
@@ -1576,6 +1681,14 @@ onMounted(() => {
   document.addEventListener('mousedown', onDocumentPointerDown)
   consumePresetFilter()
   loadDirectory(true)
+  if (store.role !== 'support') {
+    api
+      .listRelayPresets()
+      .then((list) => {
+        if (!isUnmounted) relayPresetsLocal.value = list || []
+      })
+      .catch(() => {})
+  }
 })
 
 watch(
@@ -1644,6 +1757,9 @@ const filtered = computed(() => {
   const list = liveEntries.value.filter((e) => {
     if (scopeFilter.value === 'postable' && !e.can_post_any) return false
     if (scopeFilter.value === 'overlap' && e.covered_accounts.length < 2) return false
+    if (scopeFilter.value === 'bound' && !groupProtectedReasonsMap.value.has(e.group_id)) {
+      return false
+    }
     if (scopeFilter.value === 'groups' && e.is_broadcast) return false
     if (scopeFilter.value === 'channels' && !e.is_broadcast) return false
     if (scopeFilter.value === 'forum' && !e.is_forum) return false
@@ -1997,21 +2113,24 @@ async function copyGroupId(groupId: number) {
   }
 }
 
-/** 选择重合群精简时的最佳保留账号（优先群主保护，其次按健康度 + 当前保留群数最少均衡保留，防单号垄断）。 */
+/** 选择重合群精简时的最佳保留账号（优先群主与业务绑定账号保护，其次按健康度 + 当前保留群数最少均衡保留，防单号垄断）。 */
 function pickKeeperAccount(
   entry: GroupDirectoryEntry,
   keeperLoad: Map<string, number>,
 ): GroupCoverageAccount | null {
   const list = entry.covered_accounts
   if (list.length === 0) return null
+  const isProtected = (c: GroupCoverageAccount) =>
+    protectedPairReasonsMap.value.has(`${c.account_id}:${entry.group_id}`)
   const tier = (c: GroupCoverageAccount) => {
     // 失效/冻结号（即便为群主）永远不能作为唯一保留号，否则会把唯一健康号退群导致永久失联
-    if (isAccountUnavailable(c.status)) return 5
+    if (isAccountUnavailable(c.status)) return 6
     if (c.is_creator) return 0
-    if (c.can_post && c.status === '可用') return 1
-    if (c.status === '可用') return 2
-    if (c.can_post) return 3
-    return 4
+    if (isProtected(c)) return 1
+    if (c.can_post && c.status === '可用') return 2
+    if (c.status === '可用') return 3
+    if (c.can_post) return 4
+    return 5
   }
   let best = list[0]
   let bestTier = tier(best)
@@ -2117,16 +2236,21 @@ async function submitBatchGroupSecurity() {
   }
 }
 
-/** 一键批量退出当前勾选群组的全部非群主覆盖账号（保护群主与跳过失效号）。 */
+/** 一键批量退出当前勾选群组的全部非群主、非业务绑定覆盖账号（自动保护群主与角色/搬运/定时在用关系）。 */
 async function leaveSelectedGroups() {
   if (leavingBusy.value || refreshingAll.value || selectedEntries.value.length === 0) return
   const targets: BroadcastTarget[] = []
   let skippedCreators = 0
+  let skippedProtected = 0
   let skippedInvalid = 0
   for (const e of selectedEntries.value) {
     for (const c of e.covered_accounts) {
       if (c.is_creator) {
         skippedCreators += 1
+        continue
+      }
+      if (protectedPairReasonsMap.value.has(`${c.account_id}:${e.group_id}`)) {
+        skippedProtected += 1
         continue
       }
       if (isAccountUnavailable(c.status)) {
@@ -2138,8 +2262,8 @@ async function leaveSelectedGroups() {
   }
   if (targets.length === 0) {
     toast(
-      skippedCreators > 0
-        ? `所选群组仅包含群主自建身份（已自动保护跳过 ${skippedCreators} 个），无可退目标`
+      skippedCreators > 0 || skippedProtected > 0
+        ? `所选群组均受安全护栏自动保护（群主身份 ${skippedCreators} 条，角色/搬运/定时在用绑定 ${skippedProtected} 条），无可退目标`
         : '所选群组没有可执行的在线覆盖账号',
       'info',
     )
@@ -2152,7 +2276,9 @@ async function leaveSelectedGroups() {
       title: '确认批量退出所选群组',
       message: `将启动后台退群任务，退出已选 ${selectedGroupCount} 个群组下的 ${targets.length} 条账号成员关系（随机间隔 4–10 秒）。${
         skippedCreators > 0 ? `已自动保护跳过 ${skippedCreators} 条群主身份；` : ''
-      }${skippedInvalid > 0 ? `跳过 ${skippedInvalid} 条失效号缓存。` : ''}确认继续？`,
+      }${skippedProtected > 0 ? `已自动保护跳过 ${skippedProtected} 条角色/搬运/定时在用绑定关系；` : ''}${
+        skippedInvalid > 0 ? `跳过 ${skippedInvalid} 条失效号缓存。` : ''
+      }确认继续？`,
       confirmText: '启动批量退群',
       danger: true,
     })
@@ -2190,6 +2316,7 @@ async function dedupOverlappingGroups() {
   const targets: BroadcastTarget[] = []
   let keptCount = 0
   let skippedCreators = 0
+  let skippedProtected = 0
   let skippedInvalid = 0
   let affectedGroups = 0
   const keeperLoad = new Map<string, number>()
@@ -2205,6 +2332,10 @@ async function dedupOverlappingGroups() {
         skippedCreators += 1
         continue
       }
+      if (protectedPairReasonsMap.value.has(`${c.account_id}:${e.group_id}`)) {
+        skippedProtected += 1
+        continue
+      }
       if (isAccountUnavailable(c.status)) {
         skippedInvalid += 1
         continue
@@ -2215,7 +2346,12 @@ async function dedupOverlappingGroups() {
     if (groupAdded > 0) affectedGroups += 1
   }
   if (targets.length === 0) {
-    toast('当前重合群均已仅剩群主或失效号，无需精简', 'info')
+    toast(
+      skippedProtected > 0
+        ? `当前重合群的多账号均被角色矩阵/搬运/定时任务在用保护（共保护 ${skippedProtected} 条在用关系），无需精简`
+        : '当前重合群均已仅剩群主或失效号，无需精简',
+      'info',
+    )
     return
   }
   leavingBusy.value = true
@@ -2224,7 +2360,9 @@ async function dedupOverlappingGroups() {
       title: '多号重合群精简（每群保留 1 健康号）',
       message: `共扫描 ${overlaps.length} 个重合群：将为每群保留 1 个最健康可发账号（共保留 ${keptCount} 个），并让 ${affectedGroups} 个群中多余的 ${targets.length} 条重复覆盖关系执行退群（间隔 4–10 秒）。${
         skippedCreators > 0 ? `已自动保护 ${skippedCreators} 条群主关系；` : ''
-      }${skippedInvalid > 0 ? `跳过 ${skippedInvalid} 条失效号。` : ''}确认执行？`,
+      }${skippedProtected > 0 ? `已自动保护 ${skippedProtected} 条角色/搬运/定时在用关系；` : ''}${
+        skippedInvalid > 0 ? `跳过 ${skippedInvalid} 条失效号。` : ''
+      }确认执行？`,
       confirmText: '启动重合群精简',
       danger: true,
     })
@@ -2287,6 +2425,19 @@ function sendSelectedToRelay(role: 'sources' | 'targets') {
   store.relayDraftSources = list
   toast(`已带入 ${list.length} 个监听源至「频道搬运」`, 'success')
   emit('navigate', 'channel_relay')
+}
+
+/** 将所选或当前筛选的可发言群组以防撞车配号方式一键带入「账号角色矩阵」（气氛活跃员或每日信息收集员）。 */
+function sendSelectedToAccountRoles(roleType: 'engager' | 'collector') {
+  const { targets, skippedNoPost } = buildAntiCollisionTargets()
+  if (targets.length === 0) {
+    return toast('所选群组均无具备发言权限的健康账号，无法设为角色目标群', 'info')
+  }
+  store.rolesDraftTargetGroups = { roleType, targets }
+  const roleLabel = roleType === 'engager' ? '气氛活跃员' : '每日信息收集员'
+  const skipHint = skippedNoPost > 0 ? `（跳过只读 ${skippedNoPost} 个）` : ''
+  toast(`已防撞车带入 ${targets.length} 个目标群至「账号角色 · ${roleLabel}」${skipHint}`, 'success')
+  emit('navigate', 'roles')
 }
 
 // 打包生成官方共享文件夹（t.me/addlist/...）弹窗
@@ -2601,6 +2752,26 @@ function exportDirectoryCsv() {
                     type="button"
                     class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-[var(--ink)] transition hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
                     :disabled="filtered.length === 0"
+                    title="按负载均衡防撞车配号，将所选可发言群一键带入「账号角色 · 气氛活跃员」负责暖群互动"
+                    @click="moreActionsOpen = false; sendSelectedToAccountRoles('engager')"
+                  >
+                    <UserCheck class="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                    <span>{{ selectedEntries.length > 0 ? `设为暖群活跃目标 (${selectedEntries.length})` : '带入角色：气氛活跃群' }}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-[var(--ink)] transition hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                    :disabled="filtered.length === 0"
+                    title="按负载均衡防撞车配号，将所选可发言群/频道一键带入「账号角色 · 每日信息收集员」作为日报发布群"
+                    @click="moreActionsOpen = false; sendSelectedToAccountRoles('collector')"
+                  >
+                    <UserCheck class="h-3.5 w-3.5 text-[var(--accent)]" />
+                    <span>{{ selectedEntries.length > 0 ? `设为每日早报发布群 (${selectedEntries.length})` : '带入角色：早报发布群' }}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-[var(--ink)] transition hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                    :disabled="filtered.length === 0"
                     title="将所选群组/频道（含只读频道）一键带入「频道搬运」作为监听源"
                     @click="moreActionsOpen = false; sendSelectedToRelay('sources')"
                   >
@@ -2704,6 +2875,7 @@ function exportDirectoryCsv() {
                 { value: 'all', label: '全部群组/频道' },
                 { value: 'postable', label: '仅可发言' },
                 { value: 'overlap', label: '多号重合 (≥2号)' },
+                { value: 'bound', label: `业务在用 (${groupProtectedReasonsMap.size})` },
                 { value: 'groups', label: '仅群聊' },
                 { value: 'channels', label: '仅频道' },
                 { value: 'forum', label: '仅话题群 (Forum)' },
@@ -2989,6 +3161,13 @@ function exportDirectoryCsv() {
                   <span class="text-xs font-semibold text-[var(--ink)]">{{ e.title }}</span>
                   <span class="badge badge-gray !text-[10.5px]">{{ e.group_type }}</span>
                   <span v-if="e.is_forum" class="badge badge-blue !text-[10px]">话题群</span>
+                  <span
+                    v-if="groupProtectedReasonsMap.get(e.group_id)?.length"
+                    class="rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-violet-700 dark:text-violet-300"
+                    :title="`该群已被在用业务绑定保护：${groupProtectedReasonsMap.get(e.group_id)?.join('、')}`"
+                  >
+                    业务绑定
+                  </span>
                 </div>
                 <div class="mono mt-0.5 flex flex-wrap items-center gap-1 text-[11px] text-[var(--muted)]">
                   <template v-if="e.username">

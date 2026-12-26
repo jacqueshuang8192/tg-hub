@@ -18,7 +18,7 @@ import {
   UserCheck,
   Users,
 } from 'lucide-vue-next'
-import { api } from '../../api/client'
+import { accountRoleTypeMeta, api } from '../../api/client'
 import {
   askConfirm,
   refreshDashboard,
@@ -87,6 +87,28 @@ const failureReasons = computed(() => store.dashboard?.failure_reasons || [])
 const topAutoReplyRules = computed(() => store.dashboard?.top_auto_reply_rules || [])
 const warmupSummary = computed(() => store.dashboard?.warmup_summary || null)
 const botsSummary = computed(() => store.dashboard?.bots_summary || null)
+const roleAnalytics = computed(() => store.roleAnalytics7d)
+const pendingRoleDraftsCount = computed(
+  () => (store.roleDigestDrafts || []).filter((d) => d.status === 'pending').length,
+)
+const scheduledRolesCount = computed(
+  () => store.accountRoles.filter((r) => r.enabled && r.schedule_enabled).length,
+)
+const rankedAccountRoles = computed(() => {
+  const per = roleAnalytics.value?.per_role || {}
+  return [...store.accountRoles]
+    .sort((a, b) => {
+      const ra = per[a.id]?.runs_7d ?? 0
+      const rb = per[b.id]?.runs_7d ?? 0
+      return rb - ra || (b.total_runs || 0) - (a.total_runs || 0)
+    })
+    .slice(0, 6)
+})
+
+function openRoleInMatrix(roleName?: string) {
+  if (roleName) store.rolesPresetSearch = roleName
+  emit('navigate', 'roles')
+}
 
 const maxRuleHits = computed(() =>
   Math.max(1, ...topAutoReplyRules.value.map((r) => r.hit_count || 0)),
@@ -752,6 +774,87 @@ async function leaveAllDeadGroups() {
               ></div>
             </div>
           </div>
+        </div>
+      </div>
+
+      <!-- 账号角色矩阵近 7 日运营效能（配置了拉群专员 / 气氛活跃员 / 每日信息收集员时呈现） -->
+      <div v-if="store.accountRoles.length > 0" class="p-5">
+        <div class="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <UserCheck class="h-3.5 w-3.5 text-[var(--accent)]" />
+            <h4 class="text-[13.5px] font-semibold text-[var(--ink)]">账号角色矩阵近 7 日运营效能</h4>
+            <span class="badge badge-blue !px-1.5 !py-0 !text-[10.5px] tabular-nums">
+              定时值守 {{ scheduledRolesCount }}/{{ store.accountRoles.length }} 套
+            </span>
+            <button
+              v-if="pendingRoleDraftsCount > 0"
+              type="button"
+              class="badge badge-amber cursor-pointer !px-1.5 !py-0 !text-[10.5px]"
+              @click="store.rolesOpenDrafts = true; emit('navigate', 'roles')"
+            >
+              待审日报草稿 {{ pendingRoleDraftsCount }}
+            </button>
+          </div>
+          <div class="flex items-center gap-3 text-[11.5px]">
+            <button
+              type="button"
+              class="font-medium text-[var(--muted)] hover:text-[var(--ink)] hover:underline"
+              @click="drillLogs({ quickPreset: 'roles', autoQuery: true })"
+            >
+              查看角色流水
+            </button>
+            <button
+              type="button"
+              class="font-medium text-[var(--accent)] hover:underline"
+              @click="openRoleInMatrix()"
+            >
+              进入角色矩阵
+            </button>
+          </div>
+        </div>
+        <div class="mb-3 flex flex-wrap items-center gap-x-6 gap-y-1.5 rounded-[9px] bg-[var(--surface-alt)] px-3.5 py-2.5 text-xs tabular-nums">
+          <div>
+            <span class="text-[var(--muted)]">近 7 日执行 </span>
+            <strong class="text-[var(--ink)]">{{ roleAnalytics?.total_runs ?? 0 }} 次</strong>
+          </div>
+          <div>
+            <span class="text-[var(--muted)]">成功 / 失败 </span>
+            <strong class="text-emerald-600 dark:text-emerald-400">{{ roleAnalytics?.total_succeeded ?? 0 }}</strong>
+            <span class="text-[var(--muted)]"> / </span>
+            <strong class="text-rose-600 dark:text-rose-400">{{ roleAnalytics?.total_failed ?? 0 }}</strong>
+          </div>
+          <div>
+            <span class="text-[var(--muted)]">综合成功率 </span>
+            <strong class="text-[var(--ink)]">{{ roleAnalytics?.success_rate_pct ?? 100 }}%</strong>
+          </div>
+        </div>
+        <div class="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+          <button
+            v-for="r in rankedAccountRoles"
+            :key="r.id"
+            type="button"
+            class="flex cursor-pointer items-center justify-between gap-2 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface)] px-3 py-2 text-left text-xs transition hover:border-[var(--accent)]"
+            @click="openRoleInMatrix(r.name)"
+          >
+            <div class="min-w-0">
+              <div class="flex items-center gap-1.5">
+                <span
+                  class="h-1.5 w-1.5 shrink-0 rounded-full"
+                  :class="r.enabled ? 'bg-emerald-500' : 'bg-zinc-400'"
+                ></span>
+                <span class="truncate font-medium text-[var(--ink)]">{{ r.name }}</span>
+              </div>
+              <div class="mt-0.5 text-[11px] text-[var(--muted)] tabular-nums">
+                {{ r.account_ids.length }} 号 · 近7日 {{ roleAnalytics?.per_role?.[r.id]?.runs_7d ?? 0 }} 次（{{ roleAnalytics?.per_role?.[r.id]?.success_rate_pct ?? 100 }}%）
+              </div>
+            </div>
+            <span
+              class="badge shrink-0 !px-1.5 !py-0 !text-[10px]"
+              :class="accountRoleTypeMeta(r.role_type).badgeClass"
+            >
+              {{ accountRoleTypeMeta(r.role_type).label }}
+            </span>
+          </button>
         </div>
       </div>
     </div>

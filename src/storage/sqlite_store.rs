@@ -66,6 +66,10 @@ pub struct SqliteSnapshot {
     pub pending_bot_auto_deletes: Vec<crate::scheduler::PendingBotAutoDelete>,
     pub managed_bots: Vec<crate::models::ManagedBotRecord>,
     pub bot_subscribers: Vec<crate::models::BotSubscriberRecord>,
+    pub bot_chat_messages: Vec<crate::models::BotChatMessageRecord>,
+    pub lead_timeline: HashMap<i64, Vec<crate::models::LeadTimelineEvent>>,
+    pub auto_reply_unmatched: Vec<crate::models::AutoReplyUnmatchedEntry>,
+    pub relay_source_health: Vec<crate::models::RelaySourceHealthRecord>,
 }
 
 /// 逐行宽容读取 JSONL 日志（使用字节级 `read_until(b'\n')` + `from_utf8_lossy`）：
@@ -610,6 +614,10 @@ impl SqliteStore {
             pending_bot_auto_deletes: Vec::new(),
             managed_bots: Vec::new(),
             bot_subscribers: Vec::new(),
+            bot_chat_messages: Vec::new(),
+            lead_timeline: HashMap::new(),
+            auto_reply_unmatched: Vec::new(),
+            relay_source_health: Vec::new(),
         };
 
         if db_path.is_file() {
@@ -1171,6 +1179,66 @@ impl SqliteStore {
                         serde_json::from_str::<Vec<crate::models::ManagedBotRecord>>(&raw_bots)
                     {
                         snap.managed_bots = list;
+                    }
+                }
+                if let Ok(Some(raw_bcm)) = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'bot_chat_messages_json'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                {
+                    if let Ok(list) =
+                        serde_json::from_str::<Vec<crate::models::BotChatMessageRecord>>(&raw_bcm)
+                    {
+                        snap.bot_chat_messages = list;
+                    }
+                }
+                if let Ok(Some(raw_ltl)) = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'lead_timeline_json'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                {
+                    if let Ok(map) =
+                        serde_json::from_str::<HashMap<i64, Vec<crate::models::LeadTimelineEvent>>>(
+                            &raw_ltl,
+                        )
+                    {
+                        snap.lead_timeline = map;
+                    }
+                }
+                if let Ok(Some(raw_unm)) = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'auto_reply_unmatched_json'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                {
+                    if let Ok(list) = serde_json::from_str::<
+                        Vec<crate::models::AutoReplyUnmatchedEntry>,
+                    >(&raw_unm)
+                    {
+                        snap.auto_reply_unmatched = list;
+                    }
+                }
+                if let Ok(Some(raw_rsh)) = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'relay_source_health_json'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                {
+                    if let Ok(list) = serde_json::from_str::<
+                        Vec<crate::models::RelaySourceHealthRecord>,
+                    >(&raw_rsh)
+                    {
+                        snap.relay_source_health = list;
                     }
                 }
                 if let Ok(Some(raw_subs)) = conn

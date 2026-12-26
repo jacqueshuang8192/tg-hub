@@ -8,6 +8,7 @@
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
+  AlertTriangle,
   Bell,
   BookOpen,
   Bot,
@@ -21,6 +22,7 @@ import {
   Play,
   Plus,
   Power,
+  RefreshCw,
   RotateCcw,
   Search,
   Sparkles,
@@ -41,6 +43,7 @@ import {
   matchesAccountQuery,
   statusBadgeClass,
   type AutoReplyRule,
+  type AutoReplyUnmatchedEntry,
   type BroadcastTarget,
   type ForumTopicInfo,
   type InboxAgentInfo,
@@ -182,16 +185,164 @@ const enabledKbCount = ref(0)
 
 // 规则列表排序、筛选、JSON 导入导出与命中统计清零
 const ruleSortMode = ref<'priority' | 'hits'>('priority')
-const ruleStatusFilter = ref<'all' | 'enabled' | 'disabled' | 'ai'>('all')
+const ruleStatusFilter = ref<'all' | 'enabled' | 'disabled' | 'ai' | 'conflict'>('all')
 const ruleSearchQuery = ref('')
 const rulesMenuOpen = ref(false)
 const rulesMenuRef = ref<HTMLElement | null>(null)
 const listenAccountSearch = ref('')
 
+// 未命中私信盲区雷达状态
+const unmatchedOpen = ref(false)
+const unmatchedLoading = ref(false)
+const unmatchedClearing = ref(false)
+const unmatchedItems = ref<AutoReplyUnmatchedEntry[]>([])
+const unmatchedTotalHits = ref(0)
+const kbDraftNormKey = ref('')
+const kbAnswerDraft = ref('')
+const savingKbFromRadar = ref(false)
+const draftingKbAiNormKey = ref('')
+
+async function draftKbAnswerWithAi(item: AutoReplyUnmatchedEntry) {
+  if (draftingKbAiNormKey.value) return
+  const q = (item.sample_text || '').trim()
+  if (!q) return
+  draftingKbAiNormKey.value = item.norm_key
+  try {
+    const res = await api.testKb({
+      query: q,
+      with_ai: true,
+      rule_prompt:
+        '请根据现有企业知识库上下文，针对客户这个高频问题拟定一段专业、准确、通用的标准 FAQ 解答（1-3 句话，不带特定客户称呼，便于直接存入企业知识库复用）。',
+    })
+    if (isUnmounted) return
+    if (res.ai_reply?.trim()) {
+      kbDraftNormKey.value = item.norm_key
+      kbAnswerDraft.value = res.ai_reply.trim()
+      toast('AI 已结合现有知识库生成 FAQ 标准解答草稿，确认后点击入库即可', 'success')
+    } else {
+      toast('AI 未返回有效草稿，请先检查系统设置中的 AI 接口配置', 'error')
+    }
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || 'AI 拟定 FAQ 解答失败', 'error')
+  } finally {
+    if (!isUnmounted) draftingKbAiNormKey.value = ''
+  }
+}
+
+async function loadUnmatchedRadar(silent = false) {
+  if (!silent) unmatchedLoading.value = true
+  try {
+    const res = await api.listAutoReplyUnmatched()
+    if (isUnmounted) return
+    unmatchedItems.value = Array.isArray(res.items) ? res.items : []
+    unmatchedTotalHits.value = res.total_hits || 0
+  } catch (e: any) {
+    if (!silent && !isUnmounted) toast(e?.message || '加载未命中盲区记录失败', 'error')
+  } finally {
+    if (!silent && !isUnmounted) unmatchedLoading.value = false
+  }
+}
+
+function openUnmatchedRadar() {
+  unmatchedOpen.value = true
+  void loadUnmatchedRadar(false)
+}
+
+function convertUnmatchedToRule(item: AutoReplyUnmatchedEntry) {
+  resetRuleForm(true)
+  activeTab.value = 'rules'
+  ruleEditorOpen.value = true
+  ruleScene.value = 'dm'
+  ruleMatchMode.value = 'contains'
+  const sample = (item.sample_text || '').trim()
+  ruleName.value = `盲区补全：${sample.slice(0, 24)}`
+  ruleKeywordsText.value = sample.slice(0, 80)
+  unmatchedOpen.value = false
+  toast('已将客户未命中问题带入规则编辑器，请填写回复话术并保存', 'info')
+  window.scrollTo({ top: 0, behavior: 'smooth' })
+}
+
+function startQuickKbFromUnmatched(item: AutoReplyUnmatchedEntry) {
+  if (kbDraftNormKey.value === item.norm_key) {
+    kbDraftNormKey.value = ''
+    kbAnswerDraft.value = ''
+    return
+  }
+  kbDraftNormKey.value = item.norm_key
+  kbAnswerDraft.value = ''
+}
+
+async function saveQuickKbFromUnmatched(item: AutoReplyUnmatchedEntry) {
+  if (savingKbFromRadar.value) return
+  const answer = kbAnswerDraft.value.trim()
+  if (!answer) return toast('请先输入该盲区问题的标准 FAQ 解答内容', 'error')
+  savingKbFromRadar.value = true
+  try {
+    const sample = (item.sample_text || '').trim()
+    await api.saveKb({
+      title: sample.slice(0, 80) || '客户高频提问',
+      category: '盲区补全',
+      keywords: [sample.slice(0, 40)].filter(Boolean),
+      content: answer,
+      enabled: true,
+      priority: 10,
+    })
+    await api.clearAutoReplyUnmatched(item.norm_key).catch(() => {})
+    if (isUnmounted) return
+    enabledKbCount.value += 1
+    if (!kbAvailableCategories.value.includes('盲区补全')) {
+      kbAvailableCategories.value = [...kbAvailableCategories.value, '盲区补全'].sort()
+    }
+    kbDraftNormKey.value = ''
+    kbAnswerDraft.value = ''
+    unmatchedItems.value = unmatchedItems.value.filter((x) => x.norm_key !== item.norm_key)
+    toast('已存入 AI 企业知识库并从盲区列表归档', 'success')
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '存入知识库失败', 'error')
+  } finally {
+    if (!isUnmounted) savingKbFromRadar.value = false
+  }
+}
+
+async function dismissUnmatchedItem(normKey: string) {
+  try {
+    await api.clearAutoReplyUnmatched(normKey)
+    if (isUnmounted) return
+    unmatchedItems.value = unmatchedItems.value.filter((x) => x.norm_key !== normKey)
+    unmatchedTotalHits.value = unmatchedItems.value.reduce((acc, x) => acc + (x.hit_count || 0), 0)
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '移除未命中记录失败', 'error')
+  }
+}
+
+async function clearAllUnmatched() {
+  if (unmatchedClearing.value || unmatchedItems.value.length === 0) return
+  unmatchedClearing.value = true
+  try {
+    const ok = await askConfirm({
+      title: '清空全部未命中盲区提问',
+      message: `确定清空当前 ${unmatchedItems.value.length} 类未命中客户提问记录？`,
+      confirmText: '确认清空',
+      danger: true,
+    })
+    if (!ok || isUnmounted) return
+    await api.clearAutoReplyUnmatched()
+    if (isUnmounted) return
+    unmatchedItems.value = []
+    unmatchedTotalHits.value = 0
+    toast('已清空未命中盲区记录', 'info')
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '清空失败', 'error')
+  } finally {
+    if (!isUnmounted) unmatchedClearing.value = false
+  }
+}
+
 useEscapeKey(
-  () => rulesMenuOpen.value,
+  () => rulesMenuOpen.value || unmatchedOpen.value,
   () => {
-    rulesMenuOpen.value = false
+    if (unmatchedOpen.value) unmatchedOpen.value = false
+    else rulesMenuOpen.value = false
   },
 )
 
@@ -254,12 +405,87 @@ watch(
 const totalRuleHits = computed(() =>
   store.autoReplyRules.reduce((sum, r) => sum + (r.hit_count || 0), 0),
 )
+
+function rulesOverlapScope(a: AutoReplyRule, b: AutoReplyRule): boolean {
+  const sa = a.scene || 'all'
+  const sb = b.scene || 'all'
+  if (sa !== 'all' && sb !== 'all' && sa !== sb) return false
+  const ta = (a.account_tags || []).map((t) => t.trim().replace(/^#+/, '').toLowerCase()).filter(Boolean)
+  const tb = (b.account_tags || []).map((t) => t.trim().replace(/^#+/, '').toLowerCase()).filter(Boolean)
+  if (ta.length === 0 || tb.length === 0) return true
+  const setA = new Set(ta)
+  return tb.some((t) => setA.has(t))
+}
+
+/**
+ * 自动回复规则优先级遮蔽与重词冲突体检：
+ * 1) `shadowedByCatchAll`：启用中的 `any`（兜底全匹配）规则优先级比某条关键词/正则规则更高或相同且排在前面（同场景/账号标签交集下会 100% 截胡）；
+ * 2) `dupKeywordsById`：两条启用中的 `contains` 规则在重叠作用域内共享完全相同的归一化关键词。
+ */
+const ruleConflictDiagnostics = computed(() => {
+  const enabledOrdered = [...store.autoReplyRules]
+    .filter((r) => r.enabled)
+    .sort((a, b) => a.priority - b.priority)
+  const catchAlls = enabledOrdered.filter(
+    (r) => r.match_mode === 'any' && (!r.exclude_keywords || r.exclude_keywords.length === 0),
+  )
+  const shadowedByCatchAll = new Map<string, string>()
+  for (let i = 0; i < enabledOrdered.length; i++) {
+    const r = enabledOrdered[i]
+    for (const ca of catchAlls) {
+      if (ca.id === r.id) continue
+      const caIdx = enabledOrdered.findIndex((x) => x.id === ca.id)
+      if (caIdx < i && ca.priority <= r.priority && rulesOverlapScope(ca, r)) {
+        shadowedByCatchAll.set(r.id, ca.name)
+        break
+      }
+    }
+  }
+  const dupKeywordsById = new Map<string, string[]>()
+  const containsRules = enabledOrdered.filter((r) => r.match_mode === 'contains')
+  for (let i = 0; i < containsRules.length; i++) {
+    for (let j = i + 1; j < containsRules.length; j++) {
+      const a = containsRules[i]
+      const b = containsRules[j]
+      if (!rulesOverlapScope(a, b)) continue
+      const setA = new Map<string, string>()
+      for (const kw of a.keywords || []) {
+        const clean = kw.trim()
+        if (clean) setA.set(clean.toLowerCase(), clean)
+      }
+      for (const kw of b.keywords || []) {
+        const norm = kw.trim().toLowerCase()
+        const disp = setA.get(norm)
+        if (!disp) continue
+        for (const id of [a.id, b.id]) {
+          const arr = dupKeywordsById.get(id) || []
+          if (!arr.includes(disp)) arr.push(disp)
+          dupKeywordsById.set(id, arr)
+        }
+      }
+    }
+  }
+  const conflictIds = new Set<string>([
+    ...shadowedByCatchAll.keys(),
+    ...dupKeywordsById.keys(),
+  ])
+  return {
+    shadowedByCatchAll,
+    dupKeywordsById,
+    conflictIds,
+    totalConflicts: conflictIds.size,
+  }
+})
+
 const sortedAutoReplyRules = computed(() => {
   const q = ruleSearchQuery.value.trim().toLowerCase()
   const filtered = store.autoReplyRules.filter((r) => {
     if (ruleStatusFilter.value === 'enabled' && !r.enabled) return false
     if (ruleStatusFilter.value === 'disabled' && r.enabled) return false
     if (ruleStatusFilter.value === 'ai' && !r.ai_enabled) return false
+    if (ruleStatusFilter.value === 'conflict' && !ruleConflictDiagnostics.value.conflictIds.has(r.id)) {
+      return false
+    }
     if (!q) return true
     return (
       r.name.toLowerCase().includes(q) ||
@@ -833,10 +1059,28 @@ watch(
   },
 )
 
+function consumeAutoReplyUnmatchedTrigger() {
+  if (!store.autoReplyOpenUnmatched) return
+  store.autoReplyOpenUnmatched = false
+  openUnmatchedRadar()
+}
+
+watch(
+  () => store.autoReplyOpenUnmatched,
+  (val) => {
+    if (val) consumeAutoReplyUnmatchedTrigger()
+  },
+)
+
 onMounted(() => {
   document.addEventListener('mousedown', onDocumentPointerDown)
   consumeAutoReplyPresetSearch()
   refreshAutoReplyRules()
+  if (store.autoReplyOpenUnmatched) {
+    consumeAutoReplyUnmatchedTrigger()
+  } else {
+    void loadUnmatchedRadar(true)
+  }
   api
     .listKb()
     .then((entries) => {
@@ -1364,27 +1608,47 @@ function crmStatusLabel(st?: string): string {
           支持关键词 / 正则 / AI 拟人自动应答与视频/PDF 附件回复；右侧「AI 企业知识库」实时共享注入 7×24 自动回复与收件箱 AI 草稿。
         </p>
       </div>
-      <div class="segmented">
+      <div class="flex flex-wrap items-center gap-2">
         <button
           type="button"
-          class="segmented-btn"
-          :class="{ 'segmented-btn-active': activeTab === 'rules' }"
-          @click="activeTab = 'rules'"
+          class="btn btn-sm"
+          title="查看私聊监听中未命中任何规则的高频客户真问题，支持一键转建规则或存入 AI 知识库"
+          @click="openUnmatchedRadar"
         >
-          <Bot class="mr-1 inline h-3.5 w-3.5" />
-          自动回复规则
-          <span class="badge badge-blue ml-1.5 tabular-nums">{{ enabledRuleCount }}</span>
+          <AlertTriangle
+            class="h-3.5 w-3.5"
+            :class="unmatchedItems.length > 0 ? 'text-amber-500' : 'text-[var(--muted)]'"
+          />
+          未命中盲区雷达
+          <span
+            v-if="unmatchedItems.length > 0"
+            class="badge badge-amber ml-0.5 tabular-nums"
+          >
+            {{ unmatchedItems.length }}
+          </span>
         </button>
-        <button
-          type="button"
-          class="segmented-btn"
-          :class="{ 'segmented-btn-active': activeTab === 'kb' }"
-          @click="activeTab = 'kb'"
-        >
-          <BookOpen class="mr-1 inline h-3.5 w-3.5" />
-          AI 企业知识库 (FAQ)
-          <span class="badge badge-green ml-1.5 tabular-nums">{{ enabledKbCount }}</span>
-        </button>
+        <div class="segmented">
+          <button
+            type="button"
+            class="segmented-btn"
+            :class="{ 'segmented-btn-active': activeTab === 'rules' }"
+            @click="activeTab = 'rules'"
+          >
+            <Bot class="mr-1 inline h-3.5 w-3.5" />
+            自动回复规则
+            <span class="badge badge-blue ml-1.5 tabular-nums">{{ enabledRuleCount }}</span>
+          </button>
+          <button
+            type="button"
+            class="segmented-btn"
+            :class="{ 'segmented-btn-active': activeTab === 'kb' }"
+            @click="activeTab = 'kb'"
+          >
+            <BookOpen class="mr-1 inline h-3.5 w-3.5" />
+            AI 企业知识库 (FAQ)
+            <span class="badge badge-green ml-1.5 tabular-nums">{{ enabledKbCount }}</span>
+          </button>
+        </div>
       </div>
     </div>
 
@@ -1914,6 +2178,40 @@ function crmStatusLabel(st?: string): string {
             </div>
           </div>
 
+          <!-- 规则优先级遮蔽与重词冲突警示条（无异常时零噪音隐藏） -->
+          <div
+            v-if="ruleConflictDiagnostics.totalConflicts > 0"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200"
+          >
+            <div class="flex flex-wrap items-center gap-2">
+              <AlertTriangle class="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span>
+                规则体检：发现 <strong>{{ ruleConflictDiagnostics.totalConflicts }}</strong> 条启用规则存在
+                <template v-if="ruleConflictDiagnostics.shadowedByCatchAll.size > 0">
+                  兜底越位截胡（{{ ruleConflictDiagnostics.shadowedByCatchAll.size }} 条永远不会触发）
+                </template>
+                <template
+                  v-if="
+                    ruleConflictDiagnostics.shadowedByCatchAll.size > 0 &&
+                    ruleConflictDiagnostics.dupKeywordsById.size > 0
+                  "
+                >
+                  与
+                </template>
+                <template v-if="ruleConflictDiagnostics.dupKeywordsById.size > 0">
+                  跨规则同词抢答
+                </template>
+              </span>
+            </div>
+            <button
+              type="button"
+              class="btn btn-xs"
+              @click="ruleStatusFilter = ruleStatusFilter === 'conflict' ? 'all' : 'conflict'"
+            >
+              {{ ruleStatusFilter === 'conflict' ? '显示全部规则' : `仅看冲突 (${ruleConflictDiagnostics.totalConflicts})` }}
+            </button>
+          </div>
+
           <!-- 规则检索与状态筛选栏 -->
           <div
             v-if="store.autoReplyRules.length > 0"
@@ -1926,6 +2224,9 @@ function crmStatusLabel(st?: string): string {
                   { k: 'enabled', l: '已启用' },
                   { k: 'disabled', l: '已停用' },
                   { k: 'ai', l: '含 AI' },
+                  ...(ruleConflictDiagnostics.totalConflicts > 0
+                    ? [{ k: 'conflict', l: `冲突 (${ruleConflictDiagnostics.totalConflicts})` }]
+                    : []),
                 ]"
                 :key="tab.k"
                 type="button"
@@ -2147,6 +2448,20 @@ function crmStatusLabel(st?: string): string {
                   />
                   <span class="badge badge-gray mono">P{{ r.priority }}</span>
                   <span class="font-semibold text-[var(--ink)]">{{ r.name }}</span>
+                  <span
+                    v-if="ruleConflictDiagnostics.shadowedByCatchAll.has(r.id)"
+                    class="badge badge-red"
+                    :title="`优先级数字不小于兜底全匹配规则「${ruleConflictDiagnostics.shadowedByCatchAll.get(r.id)}」，客户消息会被兜底规则提前截胡，请调小本规则优先级或调大兜底规则优先级（如 P999）`"
+                  >
+                    被兜底「{{ ruleConflictDiagnostics.shadowedByCatchAll.get(r.id) }}」遮蔽
+                  </span>
+                  <span
+                    v-else-if="ruleConflictDiagnostics.dupKeywordsById.has(r.id)"
+                    class="badge badge-amber"
+                    :title="`与同作用域内其他启用规则存在重复关键词：${ruleConflictDiagnostics.dupKeywordsById.get(r.id)?.join('、')}`"
+                  >
+                    重词：{{ ruleConflictDiagnostics.dupKeywordsById.get(r.id)?.slice(0, 2).join('、') }}
+                  </span>
                   <span
                     v-if="!canManageRule(r)"
                     class="badge badge-gray"
@@ -2710,5 +3025,145 @@ function crmStatusLabel(st?: string): string {
       @close="showGroupPicker = false"
       @confirm="onConfirmGroupTargets"
     />
+
+    <!-- 未命中私信盲区雷达弹窗 -->
+    <div
+      v-if="unmatchedOpen"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs"
+      @click.self="unmatchedOpen = false"
+    >
+      <div class="card flex max-h-[84vh] w-full max-w-3xl flex-col overflow-hidden">
+        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] px-5 py-3.5">
+          <div>
+            <h4 class="text-sm font-semibold text-[var(--ink)]">
+              未命中私信盲区雷达（{{ unmatchedItems.length }} 类高频问题 · 累计 {{ unmatchedTotalHits }} 次未命中）
+            </h4>
+            <p class="mt-0.5 text-xs text-[var(--muted)]">
+              自动归并 7×24 私聊监听中未命中任何规则的真实客户提问（已过滤纯符号/单字噪音），可一键转建回复规则或补入知识库。
+            </p>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              class="btn btn-xs"
+              :disabled="unmatchedLoading"
+              @click="loadUnmatchedRadar(false)"
+            >
+              <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': unmatchedLoading }" />
+              刷新
+            </button>
+            <button
+              v-if="unmatchedItems.length > 0"
+              type="button"
+              class="btn btn-danger btn-xs"
+              :disabled="unmatchedClearing"
+              @click="clearAllUnmatched"
+            >
+              <Trash2 class="h-3.5 w-3.5" />
+              清空全部
+            </button>
+            <button type="button" class="btn btn-ghost btn-xs" @click="unmatchedOpen = false">
+              <X class="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        <div class="flex-1 divide-y divide-[var(--line-subtle)] overflow-y-auto px-5 py-2">
+          <div v-if="unmatchedLoading && unmatchedItems.length === 0" class="py-12 text-center text-xs text-[var(--muted)]">
+            正在分析未命中盲区提问…
+          </div>
+          <div v-else-if="unmatchedItems.length === 0" class="py-12 text-center text-xs text-[var(--muted)]">
+            当前暂无未命中规则的私信盲区问题，规则覆盖率表现良好。
+          </div>
+          <div
+            v-for="item in unmatchedItems"
+            :key="item.norm_key"
+            class="space-y-2 py-3 text-xs"
+          >
+            <div class="flex flex-wrap items-start justify-between gap-3">
+              <div class="min-w-0 flex-1 space-y-1">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="badge badge-amber tabular-nums">未命中 {{ item.hit_count }} 次</span>
+                  <span v-if="item.last_account_label" class="badge badge-gray">
+                    接待号: {{ item.last_account_label }}
+                  </span>
+                  <span v-if="item.last_sender" class="text-[11px] text-[var(--muted)]">
+                    最近提问人: {{ item.last_sender }}
+                  </span>
+                  <span class="tabular-nums text-[11px] text-[var(--muted)]">
+                    · {{ item.last_seen_at }}
+                  </span>
+                </div>
+                <p class="whitespace-pre-wrap break-words font-medium text-[var(--ink)]">
+                  {{ item.sample_text }}
+                </p>
+              </div>
+              <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  class="btn btn-primary btn-xs"
+                  @click="convertUnmatchedToRule(item)"
+                >
+                  <Plus class="h-3 w-3" />
+                  转建回复规则
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  @click="startQuickKbFromUnmatched(item)"
+                >
+                  <BookOpen class="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                  {{ kbDraftNormKey === item.norm_key ? '收起' : '存入知识库' }}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-xs text-[var(--muted)]"
+                  title="忽略并移除此条记录"
+                  @click="dismissUnmatchedItem(item.norm_key)"
+                >
+                  忽略
+                </button>
+              </div>
+            </div>
+
+            <div
+              v-if="kbDraftNormKey === item.norm_key"
+              class="space-y-2 rounded-[7px] bg-[var(--surface-alt)] p-2.5"
+            >
+              <textarea
+                v-model="kbAnswerDraft"
+                rows="2"
+                maxlength="1200"
+                class="textarea w-full !bg-[var(--surface)] text-xs"
+                placeholder="输入该问题的标准解答（保存后将实时赋能 AI 自动回复与收件箱 AI 拟稿），或点击下方「AI 拟答」自动生成…"
+              ></textarea>
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  :disabled="Boolean(draftingKbAiNormKey) || savingKbFromRadar"
+                  title="结合现有企业知识库上下文，由 AI 大模型自动拟定一段标准 FAQ 解答草稿"
+                  @click="draftKbAnswerWithAi(item)"
+                >
+                  <Sparkles
+                    class="h-3 w-3 text-violet-500"
+                    :class="{ 'animate-spin': draftingKbAiNormKey === item.norm_key }"
+                  />
+                  {{ draftingKbAiNormKey === item.norm_key ? 'AI 拟答中…' : 'AI 结合知识库拟答' }}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-primary btn-xs shrink-0"
+                  :disabled="savingKbFromRadar || !kbAnswerDraft.trim()"
+                  @click="saveQuickKbFromUnmatched(item)"
+                >
+                  {{ savingKbFromRadar ? '入库中…' : '确认存入知识库' }}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
 </template>

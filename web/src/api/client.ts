@@ -280,6 +280,17 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ dead_proxy_id }),
     }),
+  migrateProxiesBatch: (proxy_ids: string[], exclude_proxy_ids?: string[]) =>
+    request<{
+      replaced: number
+      details: { account_id: string; phone: string; from: string; to: string }[]
+    }>('/api/proxies/migrate-batch', {
+      method: 'POST',
+      body: JSON.stringify({
+        proxy_ids,
+        ...(exclude_proxy_ids && exclude_proxy_ids.length > 0 ? { exclude_proxy_ids } : {}),
+      }),
+    }),
   rebalanceOverloadedProxies: (max_per_proxy = 4) =>
     request<{
       rebalanced: number
@@ -598,10 +609,12 @@ export const api = {
     interval?: number
     interval_max?: number | null
   }) =>
-    request<{ task: TaskRecord; target_count: number; skipped_creators: number }>(
-      '/api/presets/leave-dead-groups',
-      { method: 'POST', body: JSON.stringify(payload) },
-    ),
+    request<{
+      task: TaskRecord
+      target_count: number
+      skipped_creators: number
+      skipped_protected?: number
+    }>('/api/presets/leave-dead-groups', { method: 'POST', body: JSON.stringify(payload) }),
   listSchedules: () => request<ScheduledJob[]>('/api/schedules'),
   saveSchedule: (payload: {
     id?: string
@@ -651,7 +664,7 @@ export const api = {
       phone?: string
       state?: string
       operator?: string
-      preset?: 'errors' | 'audit' | 'bot'
+      preset?: 'errors' | 'audit' | 'bot' | 'roles' | 'nurture'
       date_from?: string
       date_to?: string
       q?: string
@@ -683,7 +696,7 @@ export const api = {
   retryFailedTask: (id: string) =>
     request<TaskRecord>(`/api/tasks/${encodeURIComponent(id)}/retry-failed`, { method: 'POST' }),
   deleteTask: (id: string) => request<{ ok: boolean }>(`/api/tasks/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  batchTasks: (action: 'stop' | 'delete' | 'resume', task_ids: string[]) =>
+  batchTasks: (action: 'stop' | 'delete' | 'resume' | 'retry_failed', task_ids: string[]) =>
     request<{ action: string; succeeded: number; skipped: number; not_found: number }>('/api/tasks/batch', {
       method: 'POST',
       body: JSON.stringify({ action, task_ids }),
@@ -1762,12 +1775,25 @@ export const api = {
     clear_tag?: boolean
     clear_note?: boolean
   }) =>
-    request<{ ok: boolean; status: LeadCrmStatus; lead?: LeadPoolEntry | null }>('/api/inbox/quick-lead', {
+    request<{
+      ok: boolean
+      status: LeadCrmStatus
+      lead?: LeadPoolEntry | null
+      intent_score?: number
+      timeline_count?: number
+      recent_timeline?: import('./types').LeadTimelineEvent[]
+    }>('/api/inbox/quick-lead', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
   getInboxLead: (user_id: number) =>
-    request<{ lead: LeadPoolEntry | null; blacklisted?: boolean }>(`/api/inbox/lead/${user_id}`),
+    request<{
+      lead: LeadPoolEntry | null
+      blacklisted?: boolean
+      intent_score?: number
+      timeline_count?: number
+      recent_timeline?: import('./types').LeadTimelineEvent[]
+    }>(`/api/inbox/lead/${user_id}`),
   listInboxAgents: () => request<{ agents: InboxAgentInfo[] }>('/api/inbox/agents'),
   quickBlacklistInboxUser: (user_id: number, title = '') =>
     request<{ ok: boolean; blacklisted?: boolean; lead?: LeadPoolEntry | null }>(
@@ -2366,6 +2392,7 @@ export const api = {
     targets: BroadcastTarget[]
     interval?: number
     interval_max?: number | null
+    force_leave_bound?: boolean
   }) =>
     request<TaskRecord>('/api/groups/leave', { method: 'POST', body: JSON.stringify(payload) }),
   startEngageTask: (payload: {
@@ -2866,9 +2893,12 @@ export const api = {
     )
   },
   dedupAddBlacklist: (user_ids_text: string, account_id?: string) =>
-    request<{ added: number; resolved_usernames?: number; failed_usernames?: string[] }>(
-      '/api/direct/dedup/blacklist',
-      {
+    request<{
+      added: number
+      crm_ignored?: number
+      resolved_usernames?: number
+      failed_usernames?: string[]
+    }>('/api/direct/dedup/blacklist', {
         method: 'POST',
         body: JSON.stringify({ user_ids_text, account_id }),
       },
@@ -3996,6 +4026,10 @@ export const api = {
         method: 'DELETE',
       },
     ),
+  clearProcessedRoleDigestDrafts: () =>
+    request<{ ok: boolean; cleared: number }>('/api/roles/drafts/clear-processed', {
+      method: 'POST',
+    }),
   exportAccountRoles: () =>
     request<{ ok: boolean; exported_at: string; count: number; roles: AccountRoleProfile[] }>(
       '/api/roles/export',
@@ -4008,5 +4042,123 @@ export const api = {
         body: JSON.stringify({ roles, fallback_account_ids }),
       },
     ),
+  // Persistent Bot Live Chat Inbox
+  listBotInboxThreads: (params?: {
+    bot_id?: string
+    unread_only?: boolean
+    q?: string
+    limit?: number
+  }) => {
+    const qs = new URLSearchParams()
+    if (params?.bot_id) qs.set('bot_id', params.bot_id)
+    if (params?.unread_only) qs.set('unread_only', 'true')
+    if (params?.q) qs.set('q', params.q)
+    if (params?.limit) qs.set('limit', String(params.limit))
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<import('./types').BotInboxThreadsResponse>(`/api/bots/inbox/threads${suffix}`)
+  },
+  listBotInboxMessages: (botId: string, chatId: number, limit = 100) =>
+    request<import('./types').BotInboxMessagesResponse>(
+      `/api/bots/${encodeURIComponent(botId)}/inbox/${encodeURIComponent(String(chatId))}/messages?limit=${limit}`,
+    ),
+  markBotInboxRead: (botId: string, chatId: number) =>
+    request<{ ok: boolean; marked: number }>(
+      `/api/bots/${encodeURIComponent(botId)}/inbox/${encodeURIComponent(String(chatId))}/read`,
+      { method: 'POST' },
+    ),
+  deleteBotInboxThread: (botId: string, chatId: number) =>
+    request<{ ok: boolean; removed: number }>(
+      `/api/bots/${encodeURIComponent(botId)}/inbox/${encodeURIComponent(String(chatId))}`,
+      { method: 'DELETE' },
+    ),
+  markAllBotInboxRead: (botId?: string) =>
+    request<{ ok: boolean; marked: number; threads_cleared: number }>('/api/bots/inbox/read-all', {
+      method: 'POST',
+      body: JSON.stringify({ bot_id: botId || undefined }),
+    }),
+  replyBotInbox: (
+    botId: string,
+    chatId: number,
+    payload: { text: string; parse_mode?: string; reply_to_message_id?: number; photo_url?: string },
+  ) =>
+    request<{ ok: boolean; message_id: number; message: import('./types').BotChatMessageRecord }>(
+      `/api/bots/${encodeURIComponent(botId)}/inbox/${encodeURIComponent(String(chatId))}/reply`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
+  aiDraftBotInbox: (botId: string, chatId: number, hint = '') =>
+    request<{ ok: boolean; draft: string }>(
+      `/api/bots/${encodeURIComponent(botId)}/inbox/${encodeURIComponent(String(chatId))}/ai-draft`,
+      { method: 'POST', body: JSON.stringify({ hint }) },
+    ),
+  // CRM Lead Timeline
+  listLeadTimeline: (userId: number) =>
+    request<import('./types').LeadTimelineResponse>(
+      `/api/direct/leads/${encodeURIComponent(String(userId))}/timeline`,
+    ),
+  addLeadTimelineNote: (
+    userId: number,
+    payload: { detail: string; title?: string; sync_note?: boolean },
+  ) =>
+    request<{ ok: boolean; event: import('./types').LeadTimelineEvent }>(
+      `/api/direct/leads/${encodeURIComponent(String(userId))}/timeline`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
+  // Progressive New-Account Auto-Nurture & Auto-Graduation
+  runAccountNurtureCheck: (trigger_warmup = false) =>
+    request<import('./types').NurtureRunResult>('/api/accounts/nurture/run-check', {
+      method: 'POST',
+      body: JSON.stringify({ trigger_warmup }),
+    }),
+  // Risk Attribution & Executive Report Export
+  getSystemRiskReport: (days = 7) =>
+    request<import('./types').RiskAttributionReport>(`/api/system/risk-report?days=${days}`),
+  exportExecutiveReportUrl: (days = 7, format: 'md' | 'csv' = 'md') =>
+    `/api/system/report/export?days=${days}&format=${format}`,
+  // Auto-Reply Unmatched Query Radar
+  listAutoReplyUnmatched: () =>
+    request<import('./types').AutoReplyUnmatchedListResponse>('/api/auto-reply/unmatched'),
+  clearAutoReplyUnmatched: (normKey?: string) => {
+    const qs = normKey ? `?norm_key=${encodeURIComponent(normKey)}` : ''
+    return request<{ ok: boolean; removed: number }>(`/api/auto-reply/unmatched${qs}`, {
+      method: 'DELETE',
+    })
+  },
+  // Broadcast Pre-flight Health Precheck
+  precheckBroadcastTargets: (payload: {
+    targets: BroadcastTarget[]
+    dedup_group_across_accounts?: boolean
+    daily_limit_per_account?: number
+  }) =>
+    request<import('./types').BroadcastPrecheckResult>('/api/broadcast/precheck', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  // Direct List Pre-flight Dedup / Blacklist / CRM / Quota Precheck
+  precheckDirectListTargets: (payload: {
+    targets: string[]
+    sender_account_ids?: string[]
+    use_dedup_ledger?: boolean
+    followup_mode?: boolean
+    daily_limit_per_account?: number
+  }) =>
+    request<import('./types').DirectListPrecheckResult>('/api/direct/list-precheck', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  // Inbox & Bot Live Chat AI Draft Tone Polish
+  aiPolishInboxDraft: (text: string, style: import('./types').AiPolishStyle = 'professional') =>
+    request<{ ok: boolean; style: string; polished: string }>('/api/inbox/ai-polish', {
+      method: 'POST',
+      body: JSON.stringify({ text, style }),
+    }),
+  // 7x24 Channel Relay Upstream Source Health & Silence Diagnostics
+  listRelaySourceHealth: () =>
+    request<import('./types').RelaySourceHealthResponse>('/api/relay/source-health'),
+  clearRelaySourceHealth: (sourceKey?: string) => {
+    const qs = sourceKey ? `?source_key=${encodeURIComponent(sourceKey)}` : ''
+    return request<{ ok: boolean; removed: number }>(`/api/relay/source-health${qs}`, {
+      method: 'DELETE',
+    })
+  },
 }
 

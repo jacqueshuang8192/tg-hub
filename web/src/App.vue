@@ -335,6 +335,9 @@ const dueFollowUpsCount = computed(() => store.dashboard?.due_follow_ups || 0)
 const pendingRoleDraftsCount = computed(
   () => (store.roleDigestDrafts || []).filter((d) => d.status === 'pending').length,
 )
+const botInboxUnreadCount = computed(
+  () => store.dashboard?.bots_summary?.inbox_unread_count || 0,
+)
 
 function readTabFromHash(): string {
   const raw = window.location.hash.replace(/^#\/?/, '').trim()
@@ -672,6 +675,19 @@ onBeforeUnmount(() => {
                 class="hidden h-2 w-2 rounded-full bg-amber-500 lg:absolute lg:right-2.5 lg:top-2.5 lg:block"
                 :title="`${pendingRoleDraftsCount} 份每日简报草稿待审核发布`"
               ></span>
+              <span
+                v-if="item.key === 'bots' && botInboxUnreadCount > 0"
+                class="tabular-nums rounded-full bg-amber-600 px-1.5 py-0.5 text-[10px] font-bold text-white dark:bg-amber-400 dark:text-[#1c1200]"
+                :class="railCollapsed ? 'lg:hidden' : ''"
+                :title="`${botInboxUnreadCount} 条托管 Bot 客服消息待读`"
+              >
+                {{ botInboxUnreadCount > 99 ? '99+' : botInboxUnreadCount }}
+              </span>
+              <span
+                v-if="item.key === 'bots' && botInboxUnreadCount > 0 && railCollapsed"
+                class="hidden h-2 w-2 rounded-full bg-amber-500 lg:absolute lg:right-2.5 lg:top-2.5 lg:block"
+                :title="`${botInboxUnreadCount} 条托管 Bot 客服消息待读`"
+              ></span>
             </button>
           </div>
         </div>
@@ -877,9 +893,9 @@ onBeforeUnmount(() => {
             key="roles"
             @navigate="selectTab"
           />
-          <BotsView v-else-if="activeTab === 'bots'" key="bots" />
+          <BotsView v-else-if="activeTab === 'bots'" key="bots" @navigate="selectTab" />
           <ProfileView v-else-if="activeTab === 'profile'" key="profile" />
-          <WarmupView v-else-if="activeTab === 'warmup'" key="warmup" />
+          <WarmupView v-else-if="activeTab === 'warmup'" key="warmup" @navigate="selectTab" />
           <HistoryView v-else-if="activeTab === 'history'" key="history" @navigate="selectTab" />
           <AutoReplyView v-else-if="activeTab === 'auto_reply'" key="auto_reply" />
           <GroupDirectoryView
@@ -888,17 +904,17 @@ onBeforeUnmount(() => {
             @navigate="selectTab"
           />
           <JoinGroupsView v-else-if="activeTab === 'join'" key="join" />
-          <BroadcastView v-else-if="activeTab === 'broadcast'" key="broadcast" />
+          <BroadcastView v-else-if="activeTab === 'broadcast'" key="broadcast" @navigate="selectTab" />
           <ChannelRelayView v-else-if="activeTab === 'channel_relay'" key="channel_relay" />
           <LeaveGroupsView v-else-if="activeTab === 'leave'" key="leave" />
           <LeadScrapeView v-else-if="activeTab === 'leads'" key="leads" @navigate="selectTab" />
-          <DirectView v-else-if="activeTab === 'direct_list'" key="direct_list" mode="list" />
-          <DirectView v-else-if="activeTab === 'direct_batch'" key="direct_batch" mode="batch" />
-          <DirectView v-else-if="activeTab === 'direct_watch'" key="direct_watch" mode="watch" />
-          <DirectView v-else-if="activeTab === 'direct_keyword'" key="direct_keyword" mode="keyword" />
-          <TasksRecoveryView v-else-if="activeTab === 'tasks'" key="tasks" />
-          <LogsView v-else-if="activeTab === 'logs'" key="logs" />
-          <SettingsView v-else-if="activeTab === 'settings'" key="settings" />
+          <DirectView v-else-if="activeTab === 'direct_list'" key="direct_list" mode="list" @navigate="selectTab" />
+          <DirectView v-else-if="activeTab === 'direct_batch'" key="direct_batch" mode="batch" @navigate="selectTab" />
+          <DirectView v-else-if="activeTab === 'direct_watch'" key="direct_watch" mode="watch" @navigate="selectTab" />
+          <DirectView v-else-if="activeTab === 'direct_keyword'" key="direct_keyword" mode="keyword" @navigate="selectTab" />
+          <TasksRecoveryView v-else-if="activeTab === 'tasks'" key="tasks" @navigate="selectTab" />
+          <LogsView v-else-if="activeTab === 'logs'" key="logs" @navigate="selectTab" />
+          <SettingsView v-else-if="activeTab === 'settings'" key="settings" @navigate="selectTab" />
         </Transition>
       </main>
     </div>

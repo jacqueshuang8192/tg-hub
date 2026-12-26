@@ -9,6 +9,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   AlertTriangle,
   CalendarClock,
+  CheckCircle2,
   ChevronDown,
   Copy,
   Flame,
@@ -17,6 +18,7 @@ import {
   Play,
   Power,
   RotateCcw,
+  Sparkles,
   Square,
   Trash2,
   Upload,
@@ -35,7 +37,14 @@ import {
 } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
 import AccountTagQuickSelect from '../components/accounts/AccountTagQuickSelect.vue'
-import { askConfirm, refreshSchedules, store, toast } from '../stores/app'
+import { askConfirm, refreshAll, refreshSchedules, store, toast } from '../stores/app'
+
+const emit = defineEmits<{ (e: 'navigate', tab: string): void }>()
+
+function jumpToNurtureLogs() {
+  store.logsPresetFilter = { quickPreset: 'nurture', autoQuery: true }
+  emit('navigate', 'logs')
+}
 
 const initialWarmupTab = store.warmupOpenTab || 'warmup'
 if (store.warmupOpenTab) store.warmupOpenTab = ''
@@ -253,6 +262,79 @@ const warmupAccountSearch = ref('')
 const filteredWarmupAccounts = computed(() =>
   store.accounts.filter((a) => matchesAccountQuery(a, warmupAccountSearch.value)),
 )
+
+// 新号渐进式自动孵化与满天毕业流水线概览
+const runningNurtureCheck = ref(false)
+const nurtureTag = computed(
+  () => (store.settings?.auto_nurture_tag || '孵化中').trim().replace(/^#+/, '') || '孵化中',
+)
+const nurtureGraduateDays = computed(() =>
+  Math.max(1, Math.floor(Number(store.settings?.auto_nurture_graduate_days) || 7)),
+)
+const nurtureGraduateTag = computed(() =>
+  (store.settings?.auto_nurture_graduate_tag || '主力号').trim().replace(/^#+/, ''),
+)
+const nurturePipeline = computed(() => {
+  const tagLower = nurtureTag.value.toLowerCase()
+  const gradDays = nurtureGraduateDays.value
+  const nowMs = Date.now()
+  let silentCount = 0
+  let lightCount = 0
+  let readyCount = 0
+  const allIds: string[] = []
+  const healthyIds: string[] = []
+  for (const a of store.accounts) {
+    const hasTag = (a.tags || []).some((t) => t.trim().replace(/^#+/, '').toLowerCase() === tagLower)
+    if (!hasTag) continue
+    allIds.push(a.id)
+    if (!isAccountUnavailable(a.status)) healthyIds.push(a.id)
+    const ts = Date.parse((a.created_at || '').trim().replace(' ', 'T'))
+    const ageDays = Number.isFinite(ts) ? Math.max(0, Math.floor((nowMs - ts) / 86400000)) : 0
+    if (ageDays >= gradDays) readyCount += 1
+    else if (ageDays <= 2) silentCount += 1
+    else lightCount += 1
+  }
+  return {
+    total: allIds.length,
+    healthyIds,
+    silentCount,
+    lightCount,
+    readyCount,
+  }
+})
+
+function selectNurtureAccountsOnly() {
+  if (nurturePipeline.value.healthyIds.length === 0) {
+    return toast(`当前没有可用的 #${nurtureTag.value} 账号`, 'info')
+  }
+  selectedIds.value = new Set(nurturePipeline.value.healthyIds)
+  toast(`已勾选 ${nurturePipeline.value.healthyIds.length} 个 #${nurtureTag.value} 孵化期账号`, 'success')
+}
+
+async function runNurtureGraduationNow() {
+  if (runningNurtureCheck.value) return
+  runningNurtureCheck.value = true
+  try {
+    const res = await api.runAccountNurtureCheck(false)
+    if (isUnmounted) return
+    await refreshAll()
+    if (res.graduated_count > 0) {
+      toast(
+        `已为 ${res.graduated_count} 个满 ${res.graduate_days} 天健康新号自动毕业转正${res.graduate_tag ? `（换标 #${res.graduate_tag}）` : ''}`,
+        'success',
+      )
+    } else {
+      toast(
+        `巡检完成：暂无满 ${res.graduate_days} 天且健康无受限的待转正账号（剩余孵化中 ${res.remaining_nurture_count} 号）`,
+        'info',
+      )
+    }
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '执行孵化转正验收失败', 'error')
+  } finally {
+    if (!isUnmounted) runningNurtureCheck.value = false
+  }
+}
 const channelsText = ref('@telegram\n@durov\n@tginfoen')
 const channelsPerRun = ref(0)
 const readMessages = ref(true)
@@ -919,6 +1001,62 @@ async function deleteWarmupTask(id: string) {
     </div>
 
     <template v-if="activeTab === 'warmup'">
+    <!-- 新号渐进式自动孵化与满天转正流水线横幅（当池内存在 #孵化中 账号或启用了自动孵化时展示） -->
+    <div
+      v-if="nurturePipeline.total > 0 || store.settings?.auto_nurture_enabled"
+      class="card flex flex-wrap items-center justify-between gap-3 border-emerald-400/35 bg-emerald-500/[0.05] px-5 py-3 text-xs"
+    >
+      <div class="flex flex-wrap items-center gap-2">
+        <Sparkles class="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+        <span class="font-semibold text-[var(--ink)]">
+          新号渐进孵化流水线（#{{ nurtureTag }} 共 {{ nurturePipeline.total }} 号）
+        </span>
+        <span class="badge badge-gray tabular-nums" title="导入 0–2 天：仅做静默阅读与收藏夹保活，零点赞防新号风控">
+          0–2d 静默期 {{ nurturePipeline.silentCount }}
+        </span>
+        <span class="badge badge-blue tabular-nums" :title="`导入 3–${Math.max(3, nurtureGraduateDays - 1)} 天：轻度频道阅读 + 低概率正向点赞`">
+          成长期 {{ nurturePipeline.lightCount }}
+        </span>
+        <span
+          class="badge tabular-nums"
+          :class="nurturePipeline.readyCount > 0 ? 'badge-amber' : 'badge-green'"
+          :title="`已满 ${nurtureGraduateDays} 天：校验存活与无双向限制后自动移除 #${nurtureTag}${nurtureGraduateTag ? ` 并晋升为 #${nurtureGraduateTag}` : ''}`"
+        >
+          满 {{ nurtureGraduateDays }}d 待转正 {{ nurturePipeline.readyCount }}
+        </span>
+        <span class="text-[11px] text-[var(--muted)]">
+          · {{ store.settings?.auto_nurture_enabled ? `每日 ${store.settings?.auto_nurture_daily_time || '10:30'} 自动巡检养号` : '可在系统设置开启每日自动孵化' }}
+        </span>
+      </div>
+      <div class="flex flex-wrap items-center gap-1.5">
+        <button
+          type="button"
+          class="btn btn-xs"
+          title="直达审计日志并按「养号孵化流水」检索历史转正与保活记录"
+          @click="jumpToNurtureLogs"
+        >
+          养号/孵化流水
+        </button>
+        <button
+          v-if="nurturePipeline.healthyIds.length > 0"
+          type="button"
+          class="btn btn-xs"
+          @click="selectNurtureAccountsOnly"
+        >
+          仅勾选孵化中账号 ({{ nurturePipeline.healthyIds.length }})
+        </button>
+        <button
+          type="button"
+          class="btn btn-primary btn-xs"
+          :disabled="runningNurtureCheck"
+          @click="runNurtureGraduationNow"
+        >
+          <CheckCircle2 class="h-3.5 w-3.5" />
+          {{ runningNurtureCheck ? '验收中…' : '立即验收转正' }}
+        </button>
+      </div>
+    </div>
+
     <div class="grid grid-cols-1 gap-3.5 xl:grid-cols-12">
       <!-- 左 7 列：养号动作与账号选择 -->
       <div class="card space-y-4 p-5 xl:col-span-7">

@@ -15,6 +15,7 @@ import AppSelect from '../AppSelect.vue'
 const props = defineProps<{
   open: boolean
   selectedAccountIds: string[]
+  initialSearch?: string
 }>()
 
 const emit = defineEmits<{
@@ -88,7 +89,7 @@ const summary = ref<{
 const importLines = ref('')
 const importType = ref<ProxyType>('socks5')
 const importNote = ref('')
-const statusFilter = ref<'all' | 'ok' | 'failed' | 'untested' | 'unbound' | 'overloaded'>('all')
+const statusFilter = ref<'all' | 'ok' | 'failed' | 'untested' | 'unbound' | 'overloaded' | 'duplicate_ip'>('all')
 const sortBy = ref<'default' | 'latency_asc' | 'bound_desc' | 'bound_asc' | 'failed_first'>('default')
 const searchQuery = ref('')
 const editingNoteId = ref<string | null>(null)
@@ -116,6 +117,44 @@ const isAccountScoped = computed(
 )
 const unboundCount = computed(() => proxies.value.filter((p) => p.bound_accounts === 0).length)
 const overloadedCount = computed(() => proxies.value.filter((p) => p.bound_accounts >= 4).length)
+const duplicateIpProxyIdSet = computed(() => {
+  const ids = new Set<string>()
+  for (const g of duplicateExitIpGroups.value) {
+    for (const pid of g.proxy_ids || []) ids.add(pid)
+  }
+  return ids
+})
+const duplicateIpProxyCount = computed(() =>
+  proxies.value.filter((p) => duplicateIpProxyIdSet.value.has(p.id)).length,
+)
+const duplicateIpRedundantPlan = computed(() => {
+  const byId = new Map(proxies.value.map((p) => [p.id, p]))
+  const redundantIds: string[] = []
+  const keptIds: string[] = []
+  let redundantBoundAccounts = 0
+  for (const g of duplicateExitIpGroups.value) {
+    const groupProxies = (g.proxy_ids || [])
+      .map((id) => byId.get(id))
+      .filter((p): p is ProxyPoolItem => Boolean(p))
+    if (groupProxies.length < 2) continue
+    // 优先保留健康可用、已绑号（减少不必要搬迁）且延迟最低的 1 条作为该出口 IP 唯一代表节点
+    const sorted = [...groupProxies].sort((a, b) => {
+      const sa = a.status === 'ok' ? 0 : a.status === 'untested' ? 1 : 2
+      const sb = b.status === 'ok' ? 0 : b.status === 'untested' ? 1 : 2
+      if (sa !== sb) return sa - sb
+      if (a.bound_accounts !== b.bound_accounts) return b.bound_accounts - a.bound_accounts
+      const la = a.latency_ms > 0 ? a.latency_ms : Number.MAX_SAFE_INTEGER
+      const lb = b.latency_ms > 0 ? b.latency_ms : Number.MAX_SAFE_INTEGER
+      return la - lb
+    })
+    keptIds.push(sorted[0].id)
+    for (const extra of sorted.slice(1)) {
+      redundantIds.push(extra.id)
+      redundantBoundAccounts += extra.bound_accounts
+    }
+  }
+  return { redundantIds, keptIds, redundantBoundAccounts }
+})
 
 const hasProxyFilters = computed(
   () => Boolean(searchQuery.value.trim() || statusFilter.value !== 'all' || sortBy.value !== 'default'),
@@ -134,6 +173,8 @@ const filteredProxies = computed(() => {
       if (p.bound_accounts !== 0) return false
     } else if (statusFilter.value === 'overloaded') {
       if (p.bound_accounts < 4) return false
+    } else if (statusFilter.value === 'duplicate_ip') {
+      if (!duplicateIpProxyIdSet.value.has(p.id)) return false
     } else if (statusFilter.value !== 'all' && p.status !== statusFilter.value) {
       return false
     }
@@ -362,6 +403,9 @@ watch(
       selectedProxyIds.value = []
       batchNoteDraft.value = ''
       resetProxyFilters()
+      if (props.initialSearch?.trim()) {
+        searchQuery.value = props.initialSearch.trim()
+      }
       loadProxies()
     } else {
       loadProxySeq += 1
@@ -571,6 +615,69 @@ async function replaceFailed(deadProxyId?: string) {
     }
   } catch (e: any) {
     if (!isUnmounted) toast(e?.message || '切换失败', 'error')
+  } finally {
+    if (!isUnmounted) replacing.value = false
+  }
+}
+
+async function isolateDuplicateExitIpAccounts() {
+  if (replacing.value) return
+  const plan = duplicateIpRedundantPlan.value
+  if (plan.redundantIds.length === 0) {
+    return toast('当前未检测到需要隔离的撞 IP 冗余代理节点', 'info')
+  }
+  if (plan.redundantBoundAccounts === 0) {
+    statusFilter.value = 'duplicate_ip'
+    return toast('冗余撞 IP 节点上暂无绑定账号，已为您筛选出所有撞 IP 节点以便批量清理', 'info')
+  }
+  replacing.value = true
+  try {
+    const ok = await askConfirm({
+      title: '一键分流冗余撞 IP 绑定账号',
+      message: `每组相同真实公网出口 IP 仅保留 1 条主节点，将其余 ${plan.redundantIds.length} 条冗余撞 IP 节点上的 ${plan.redundantBoundAccounts} 个绑定账号自动分流至其他独立出口的健康代理（并严格避开同出口保留节点）。确认执行？`,
+      confirmText: `立即隔离分流 (${plan.redundantBoundAccounts} 号)`,
+    })
+    if (!ok || isUnmounted) return
+    const res = await api.migrateProxiesBatch(plan.redundantIds, plan.keptIds)
+    if (isUnmounted) return
+    if (res.replaced === 0) {
+      toast('当前没有可迁移的活跃绑定账号', 'info')
+    } else {
+      toast(`已将 ${res.replaced} 个账号从冗余撞 IP 节点平滑隔离至独立健康代理`, 'success')
+      if (props.open) await loadProxies()
+    }
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '分流冗余撞 IP 账号失败', 'error')
+  } finally {
+    if (!isUnmounted) replacing.value = false
+  }
+}
+
+async function batchMigrateSelectedProxies() {
+  if (replacing.value) return
+  const targets = visibleSelectedProxies.value.filter((p) => p.bound_accounts > 0)
+  if (targets.length === 0) {
+    return toast('当前勾选的代理节点上没有绑定账号需要迁移', 'info')
+  }
+  const boundSum = targets.reduce((acc, p) => acc + p.bound_accounts, 0)
+  replacing.value = true
+  try {
+    const ok = await askConfirm({
+      title: `批量迁出 ${targets.length} 条节点上的绑定账号`,
+      message: `将所选 ${targets.length} 条代理节点绑定的 ${boundSum} 个账号平滑迁移至池内其他未勾选的健康代理，并断开旧连接。确认执行？`,
+      confirmText: `确认迁移 (${boundSum} 号)`,
+    })
+    if (!ok || isUnmounted) return
+    const res = await api.migrateProxiesBatch(targets.map((p) => p.id))
+    if (isUnmounted) return
+    if (res.replaced === 0) {
+      toast('所选节点上没有活跃账号需要迁移', 'info')
+    } else {
+      toast(`已批量迁移 ${res.replaced} 个账号至其他健康代理`, 'success')
+      if (props.open) await loadProxies()
+    }
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '批量迁移绑定账号失败', 'error')
   } finally {
     if (!isUnmounted) replacing.value = false
   }
@@ -906,6 +1013,7 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
               { k: 'untested', l: `未测 (${summary.untested})` },
               { k: 'unbound', l: `闲置 (${unboundCount})` },
               ...(overloadedCount > 0 ? [{ k: 'overloaded', l: `高密度≥4 (${overloadedCount})` }] : []),
+              ...(duplicateIpProxyCount > 0 ? [{ k: 'duplicate_ip', l: `撞IP (${duplicateIpProxyCount})` }] : []),
             ]"
             :key="tab.k"
             type="button"
@@ -1055,6 +1163,17 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
             查出口 IP ({{ visibleSelectedProxies.length }})
           </button>
           <button
+            v-if="visibleSelectedProxies.some((p) => p.bound_accounts > 0)"
+            type="button"
+            class="btn btn-xs"
+            :disabled="replacing"
+            title="将已勾选节点上的全部绑定账号平滑迁出至池中其他健康代理（便于下架/删除该批代理）"
+            @click="batchMigrateSelectedProxies"
+          >
+            <ArrowRightLeft class="h-3 w-3" />
+            {{ replacing ? '迁移中…' : '批量迁出绑号' }}
+          </button>
+          <button
             type="button"
             class="btn btn-xs"
             title="仅导出当前勾选的代理节点 CSV 台账"
@@ -1107,14 +1226,45 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
         v-if="duplicateExitIpGroups.length > 0"
         class="space-y-1 border-b border-amber-300/70 bg-amber-50/85 px-6 py-2.5 text-xs text-amber-950 dark:border-amber-500/35 dark:bg-amber-500/12 dark:text-amber-100"
       >
-        <div class="flex items-center justify-between gap-2 font-semibold">
+        <div class="flex flex-wrap items-center justify-between gap-2 font-semibold">
           <span class="flex items-center gap-1.5">
-            <ShieldAlert class="h-4 w-4 text-amber-600 dark:text-amber-400" />
-            检测到 {{ duplicateExitIpGroups.length }} 组不同代理端口共用相同真实公网出口 IP（建议拆分供应商避免连坐封号）
+            <ShieldAlert class="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            检测到 {{ duplicateExitIpGroups.length }} 组不同代理端口共用相同真实公网出口 IP（建议隔离冗余节点避免连坐封号）
           </span>
-          <button type="button" class="text-[11px] underline opacity-80" @click="duplicateExitIpGroups = []">
-            收起提示
-          </button>
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              class="btn btn-xs !border-amber-400/70 !bg-white/80 !text-amber-950 dark:!border-amber-400/40 dark:!bg-amber-950/40 dark:!text-amber-100"
+              @click="statusFilter = statusFilter === 'duplicate_ip' ? 'all' : 'duplicate_ip'"
+            >
+              {{ statusFilter === 'duplicate_ip' ? '显示全部节点' : `筛选撞 IP 节点 (${duplicateIpProxyCount})` }}
+            </button>
+            <button
+              v-if="duplicateIpRedundantPlan.redundantBoundAccounts > 0"
+              type="button"
+              class="btn btn-primary btn-xs"
+              :disabled="replacing"
+              title="每组相同出口 IP 保留 1 条主节点，将其余冗余节点绑定的账号一键分流至其他独立出口健康代理"
+              @click="isolateDuplicateExitIpAccounts"
+            >
+              <ArrowRightLeft class="h-3 w-3" />
+              {{
+                replacing
+                  ? '隔离分流中…'
+                  : `一键分流冗余撞 IP 绑号 (${duplicateIpRedundantPlan.redundantBoundAccounts} 号)`
+              }}
+            </button>
+            <button
+              type="button"
+              class="text-[11px] underline opacity-80"
+              @click="
+                if (statusFilter === 'duplicate_ip') statusFilter = 'all';
+                duplicateExitIpGroups = []
+              "
+            >
+              收起提示
+            </button>
+          </div>
         </div>
         <div class="flex flex-wrap gap-1.5 pt-0.5">
           <span

@@ -290,13 +290,21 @@ pub(crate) fn cleanup_deleted_account_references(
         summary.updated_schedules += 1;
     }
 
-    // 同步清理账号角色矩阵中已删账号的悬空绑定，若某角色账号清空则自动暂停定时执行
+    // 同步清理账号角色矩阵中已删账号的悬空绑定（移除已删执行账号，并擦除 target_groups 上指向已删账号的悬空 account_id / access_hash，同时完整保留目标群列表便于一键换绑新号）
     let _ = storage.update_account_roles_batch(|roles| {
         let mut changed = 0usize;
         for role in roles.iter_mut() {
-            let before = role.account_ids.len();
+            let before_accs = role.account_ids.len();
             role.account_ids.retain(|id| !deleted_ids.contains(id.trim()));
-            if role.account_ids.len() != before {
+            let mut cleared_tgt_owner = false;
+            for t in role.target_groups.iter_mut() {
+                if deleted_ids.contains(t.account_id.trim()) {
+                    t.account_id.clear();
+                    t.access_hash = None;
+                    cleared_tgt_owner = true;
+                }
+            }
+            if role.account_ids.len() != before_accs || cleared_tgt_owner {
                 if role.account_ids.is_empty() && role.schedule_enabled {
                     role.schedule_enabled = false;
                     role.last_status = "关联账号已删除，定时已自动暂停".to_string();
@@ -1696,5 +1704,49 @@ pub async fn manage_account_tag(
         "remaining_user_refs": remaining_user_refs,
         "remaining_api_key_refs": remaining_api_key_refs,
     })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RunNurtureCheckReq {
+    #[serde(default)]
+    pub trigger_warmup: bool,
+}
+
+/// 立即执行一轮新号自动孵化毕业验收（并可选触发渐进式养号任务，`POST /api/accounts/nurture/run-check`）。
+pub async fn run_account_nurture_check_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<RunNurtureCheckReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if !principal.allowed_tags.is_empty() && principal.role != "admin" {
+        return Err(AppError::forbidden(
+            "分组隔离角色暂不支持触发全局新号自动毕业验收，请联系管理员操作",
+        ));
+    }
+    let st = state.storage.clone();
+    let tasks = state.tasks.clone();
+    let trigger_warmup = req.trigger_warmup;
+    let res = tokio::task::spawn_blocking(move || {
+        crate::scheduler::run_auto_nurture_cycle(
+            &st,
+            &tasks,
+            trigger_warmup,
+            chrono::Local::now().naive_local(),
+        )
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("执行新号孵化验收线程异常: {e}")))??;
+    state.tasks.append_audit_log(
+        "-",
+        "手动触发新号孵化验收",
+        "成功",
+        &format!(
+            "毕业 {} 个，待孵化 {} 个",
+            res["graduated_count"].as_u64().unwrap_or(0),
+            res["remaining_nurture_count"].as_u64().unwrap_or(0)
+        ),
+        &principal.username,
+    );
+    Ok(Json(res))
 }
 

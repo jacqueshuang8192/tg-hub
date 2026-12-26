@@ -682,15 +682,32 @@ function accountHealthScore(aid: string): number {
  * 对当前已选目标（或当已选为空时对已拉取缓存的全部健康账号符合筛选条件的群组）按 `group_id` 分组，
  * 每个唯一群组仅分配给 1 个健康度最高且当前负载最轻的账号，避免多号同时轰炸同一群被批量踢出。
  */
-function dedupAndBalanceTargets() {
+async function dedupAndBalanceTargets() {
   let pool: BroadcastTarget[] = Object.values(selectedMap.value)
   let fromAllLoaded = false
   if (pool.length === 0) {
     fromAllLoaded = true
+    // 自动预热本地数据库已有的各健康账号群组缓存（零 Telegram 网络请求），无需手动逐个点击账号或跑重型在线刷新
+    const healthyAccs = filteredAccounts.value.filter((a) => !isAccountUnavailable(a.status))
+    const uncached = healthyAccs.filter((a) => !groupsByAccount.value[a.id])
+    if (uncached.length > 0) {
+      await Promise.all(
+        uncached.map(async (acc) => {
+          try {
+            const res = await api.getJoinedGroups(acc.id)
+            if (!isUnmounted && props.open) {
+              groupsByAccount.value[acc.id] = res
+            }
+          } catch {
+            // ignore single cache miss
+          }
+        }),
+      )
+      if (isUnmounted || !props.open) return
+    }
     const q = search.value.trim().toLowerCase()
     const minM = Number(minMembers.value) || 0
-    for (const acc of filteredAccounts.value) {
-      if (isAccountUnavailable(acc.status)) continue
+    for (const acc of healthyAccs) {
       const meta = groupsByAccount.value[acc.id]
       if (!meta?.groups?.length) continue
       for (const g of meta.groups) {

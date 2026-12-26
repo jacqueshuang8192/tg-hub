@@ -100,6 +100,12 @@ pub struct SqliteMigrationReport {
     pub bot_subscribers: usize,
     #[serde(default)]
     pub account_roles: usize,
+    #[serde(default)]
+    pub role_digest_drafts: usize,
+    #[serde(default)]
+    pub bot_chat_messages: usize,
+    #[serde(default)]
+    pub lead_timeline_events: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -140,6 +146,12 @@ pub struct BackupRestoreReport {
     pub bot_subscribers: usize,
     #[serde(default)]
     pub account_roles: usize,
+    #[serde(default)]
+    pub role_digest_drafts: usize,
+    #[serde(default)]
+    pub bot_chat_messages: usize,
+    #[serde(default)]
+    pub lead_timeline_events: usize,
 }
 
 /// 数据库在线整理与碎片压缩报告（SQLite 执行 WAL 截断 + VACUUM + optimize；MySQL 执行核心表 ANALYZE TABLE）。
@@ -187,6 +199,12 @@ pub struct BackupInspectReport {
     pub managed_bots: usize,
     #[serde(default)]
     pub bot_subscribers: usize,
+    #[serde(default)]
+    pub role_digest_drafts: usize,
+    #[serde(default)]
+    pub bot_chat_messages: usize,
+    #[serde(default)]
+    pub lead_timeline_events: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -314,6 +332,12 @@ pub const LOG_AUDIT_OP_KEYWORDS: &[&str] = &[
 /// 服务端「Bot 矩阵流水」快捷日志预设匹配的操作关键词集合（忽略大小写）。
 pub const LOG_BOT_OP_KEYWORDS: &[&str] = &["bot", "webhook"];
 
+/// 服务端「账号角色流水」快捷日志预设匹配的操作关键词集合（忽略大小写）。
+pub const LOG_ROLE_OP_KEYWORDS: &[&str] = &["角色", "信息收集", "早报联动", "拉群"];
+
+/// 服务端「养号孵化流水」快捷日志预设匹配的操作关键词集合（忽略大小写）。
+pub const LOG_NURTURE_OP_KEYWORDS: &[&str] = &["养号", "孵化", "毕业", "氛围组"];
+
 #[derive(Debug, Clone, Default)]
 pub struct LogFilter {
     pub phone: Option<String>,
@@ -381,6 +405,24 @@ impl LogFilter {
                 "bot" => {
                     let op_lower = l.op.to_ascii_lowercase();
                     if !LOG_BOT_OP_KEYWORDS.iter().any(|kw| op_lower.contains(kw)) {
+                        return false;
+                    }
+                }
+                "roles" => {
+                    let op_lower = l.op.to_lowercase();
+                    if !LOG_ROLE_OP_KEYWORDS
+                        .iter()
+                        .any(|kw| op_lower.contains(&kw.to_lowercase()))
+                    {
+                        return false;
+                    }
+                }
+                "nurture" => {
+                    let op_lower = l.op.to_lowercase();
+                    if !LOG_NURTURE_OP_KEYWORDS
+                        .iter()
+                        .any(|kw| op_lower.contains(&kw.to_lowercase()))
+                    {
                         return false;
                     }
                 }
@@ -759,6 +801,22 @@ impl Storage {
                     .get_meta_value("bot_subscribers_json")?
                     .and_then(|s| serde_json::from_str(&s).ok())
                     .unwrap_or_default();
+                let bot_chat_messages: Vec<crate::models::BotChatMessageRecord> = mysql
+                    .get_meta_value("bot_chat_messages_json")?
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                let lead_timeline: HashMap<i64, Vec<crate::models::LeadTimelineEvent>> = mysql
+                    .get_meta_value("lead_timeline_json")?
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                let auto_reply_unmatched: Vec<crate::models::AutoReplyUnmatchedEntry> = mysql
+                    .get_meta_value("auto_reply_unmatched_json")?
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                let relay_source_health: Vec<crate::models::RelaySourceHealthRecord> = mysql
+                    .get_meta_value("relay_source_health_json")?
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
 
                 let meta = serde_json::json!({
                     "engine": "mysql",
@@ -840,6 +898,10 @@ impl Storage {
                     write_json(&mut zw, opts, "role_digest_seen.json", &role_digest_seen)?;
                     write_json(&mut zw, opts, "role_invite_ledger.json", &role_invite_ledger)?;
                     write_json(&mut zw, opts, "role_digest_drafts.json", &role_digest_drafts)?;
+                    write_json(&mut zw, opts, "bot_chat_messages.json", &bot_chat_messages)?;
+                    write_json(&mut zw, opts, "lead_timeline.json", &lead_timeline)?;
+                    write_json(&mut zw, opts, "auto_reply_unmatched.json", &auto_reply_unmatched)?;
+                    write_json(&mut zw, opts, "relay_source_health.json", &relay_source_health)?;
                     write_json(&mut zw, opts, "warmup_runs.json", &warmup_runs)?;
                     write_json(
                         &mut zw,
@@ -2174,6 +2236,17 @@ impl Storage {
                 count_json_array(read_entry(&mut archive, "managed_bots.json")?);
             report.bot_subscribers =
                 count_json_array(read_entry(&mut archive, "bot_subscribers.json")?);
+            report.role_digest_drafts =
+                count_json_array(read_entry(&mut archive, "role_digest_drafts.json")?);
+            report.bot_chat_messages =
+                count_json_array(read_entry(&mut archive, "bot_chat_messages.json")?);
+            if let Some(bytes) = read_entry(&mut archive, "lead_timeline.json")? {
+                if let Ok(map) =
+                    serde_json::from_slice::<HashMap<String, Vec<serde_json::Value>>>(&bytes)
+                {
+                    report.lead_timeline_events = map.values().map(|v| v.len()).sum();
+                }
+            }
             report.total_uncompressed_bytes = total_extracted;
             return Ok(report);
         }
@@ -2234,6 +2307,9 @@ impl Storage {
         report.pending_bot_auto_deletes = snap.pending_bot_auto_deletes.len();
         report.managed_bots = snap.managed_bots.len();
         report.bot_subscribers = snap.bot_subscribers.len();
+        report.role_digest_drafts = snap.role_digest_drafts.len();
+        report.bot_chat_messages = snap.bot_chat_messages.len();
+        report.lead_timeline_events = snap.lead_timeline.values().map(|v| v.len()).sum();
         Ok(report)
     }
 
@@ -2474,6 +2550,10 @@ impl Storage {
                     let valid: Vec<_> = list
                         .into_iter()
                         .filter(|r| !r.id.trim().is_empty() && !r.name.trim().is_empty())
+                        .map(|mut r| {
+                            Self::remap_account_role_bot_id(&mut r, &bot_id_remap);
+                            r
+                        })
                         .collect();
                     report.account_roles += self.merge_account_roles(valid).unwrap_or(0);
                 }
@@ -2496,7 +2576,45 @@ impl Storage {
                 if let Ok(list) =
                     serde_json::from_slice::<Vec<crate::models::RoleDigestDraft>>(&bytes)
                 {
-                    let _ = self.merge_role_digest_drafts(list);
+                    report.role_digest_drafts += self.merge_role_digest_drafts(list).unwrap_or(0);
+                }
+            }
+            if let Some(bytes) = read_entry(&mut archive, "bot_chat_messages.json")? {
+                if let Ok(mut list) =
+                    serde_json::from_slice::<Vec<crate::models::BotChatMessageRecord>>(&bytes)
+                {
+                    if !bot_id_remap.is_empty() {
+                        for m in &mut list {
+                            if let Some(canonical) = bot_id_remap.get(m.bot_id.trim()) {
+                                m.bot_id = canonical.clone();
+                            }
+                        }
+                    }
+                    report.bot_chat_messages += self.merge_bot_chat_messages(list).unwrap_or(0);
+                }
+            }
+            if let Some(bytes) = read_entry(&mut archive, "lead_timeline.json")? {
+                if let Ok(map) = serde_json::from_slice::<
+                    HashMap<i64, Vec<crate::models::LeadTimelineEvent>>,
+                >(&bytes)
+                {
+                    report.lead_timeline_events += self.merge_lead_timeline_map(map).unwrap_or(0);
+                }
+            }
+            if let Some(bytes) = read_entry(&mut archive, "auto_reply_unmatched.json")? {
+                if let Ok(list) = serde_json::from_slice::<
+                    Vec<crate::models::AutoReplyUnmatchedEntry>,
+                >(&bytes)
+                {
+                    let _ = self.merge_auto_reply_unmatched(list);
+                }
+            }
+            if let Some(bytes) = read_entry(&mut archive, "relay_source_health.json")? {
+                if let Ok(list) = serde_json::from_slice::<
+                    Vec<crate::models::RelaySourceHealthRecord>,
+                >(&bytes)
+                {
+                    let _ = self.merge_relay_source_health(list);
                 }
             }
             if let Some(bytes) = read_entry(&mut archive, "bot_subscribers.json")? {
@@ -2755,6 +2873,10 @@ impl Storage {
                 .account_roles
                 .into_iter()
                 .filter(|r| !r.id.trim().is_empty() && !r.name.trim().is_empty())
+                .map(|mut r| {
+                    Self::remap_account_role_bot_id(&mut r, &bot_id_remap);
+                    r
+                })
                 .collect();
             report.account_roles += self.merge_account_roles(valid_roles).unwrap_or(0);
         }
@@ -2765,7 +2887,31 @@ impl Storage {
             let _ = self.merge_role_invite_ledger_map(snap.role_invite_ledger);
         }
         if !snap.role_digest_drafts.is_empty() {
-            let _ = self.merge_role_digest_drafts(snap.role_digest_drafts);
+            report.role_digest_drafts += self
+                .merge_role_digest_drafts(snap.role_digest_drafts)
+                .unwrap_or(0);
+        }
+        if !snap.bot_chat_messages.is_empty() {
+            let mut msgs = snap.bot_chat_messages;
+            if !bot_id_remap.is_empty() {
+                for m in &mut msgs {
+                    if let Some(canonical) = bot_id_remap.get(m.bot_id.trim()) {
+                        m.bot_id = canonical.clone();
+                    }
+                }
+            }
+            report.bot_chat_messages += self.merge_bot_chat_messages(msgs).unwrap_or(0);
+        }
+        if !snap.lead_timeline.is_empty() {
+            report.lead_timeline_events += self
+                .merge_lead_timeline_map(snap.lead_timeline)
+                .unwrap_or(0);
+        }
+        if !snap.auto_reply_unmatched.is_empty() {
+            let _ = self.merge_auto_reply_unmatched(snap.auto_reply_unmatched);
+        }
+        if !snap.relay_source_health.is_empty() {
+            let _ = self.merge_relay_source_health(snap.relay_source_health);
         }
         if !snap.warmup_runs.is_empty() {
             let _ = self.merge_warmup_runs(&snap.warmup_runs);
@@ -2873,6 +3019,34 @@ impl Storage {
         static ROLE_SOURCE_HEALTH_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
             std::sync::OnceLock::new();
         ROLE_SOURCE_HEALTH_LOCK.get_or_init(|| std::sync::Mutex::new(()))
+    }
+
+    /// 全局互斥锁：协调持久化 Bot 双向客服对话消息读写与清理。
+    pub(crate) fn bot_chat_messages_lock() -> &'static std::sync::Mutex<()> {
+        static BOT_CHAT_MESSAGES_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        BOT_CHAT_MESSAGES_LOCK.get_or_init(|| std::sync::Mutex::new(()))
+    }
+
+    /// 全局互斥锁：协调 CRM 线索全周期跟进时间线读写与清理。
+    pub(crate) fn lead_timeline_lock() -> &'static std::sync::Mutex<()> {
+        static LEAD_TIMELINE_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        LEAD_TIMELINE_LOCK.get_or_init(|| std::sync::Mutex::new(()))
+    }
+
+    /// 全局互斥锁：协调自动回复未命中盲区问题雷达台账。
+    pub(crate) fn auto_reply_unmatched_lock() -> &'static std::sync::Mutex<()> {
+        static AUTO_REPLY_UNMATCHED_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        AUTO_REPLY_UNMATCHED_LOCK.get_or_init(|| std::sync::Mutex::new(()))
+    }
+
+    /// 全局互斥锁：协调 7×24 频道搬运监听源健康度与断更台账。
+    pub(crate) fn relay_source_health_lock() -> &'static std::sync::Mutex<()> {
+        static RELAY_SOURCE_HEALTH_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        RELAY_SOURCE_HEALTH_LOCK.get_or_init(|| std::sync::Mutex::new(()))
     }
 
     /// 读取全部账号的累计养号成功次数台账（供账号资产页进度展示与自动毕业判断共用）。
@@ -3525,6 +3699,7 @@ impl Storage {
         };
         if removed {
             let _ = self.delete_bot_subscribers_for_bot(id);
+            let _ = self.delete_bot_chat_messages_for_bot(id);
             let _ = crate::scheduler::prune_pending_bot_auto_deletes_for_bot(self, id);
         }
         Ok(removed)
@@ -4341,6 +4516,21 @@ impl Storage {
         Ok(Some(updated))
     }
 
+    pub(crate) fn remap_account_role_bot_id(
+        role: &mut crate::models::AccountRoleProfile,
+        remap: &HashMap<String, String>,
+    ) {
+        if remap.is_empty() {
+            return;
+        }
+        let bid = role.collector_notify_bot_id.trim();
+        if !bid.is_empty() {
+            if let Some(canonical) = remap.get(bid) {
+                role.collector_notify_bot_id = canonical.clone();
+            }
+        }
+    }
+
     pub fn delete_account_role(&self, id: &str) -> AppResult<bool> {
         let want = id.trim();
         if want.is_empty() {
@@ -4356,6 +4546,13 @@ impl Storage {
             if list.len() == before {
                 false
             } else {
+                let ts = now_str();
+                for r in list.iter_mut() {
+                    if r.collector_followup_role_id.trim() == want {
+                        r.collector_followup_role_id.clear();
+                        r.updated_at = ts.clone();
+                    }
+                }
                 let raw = serde_json::to_string(&list)
                     .map_err(|e| AppError::internal(format!("序列化账号角色配置失败: {e}")))?;
                 self.set_meta_value("account_roles_json", &raw)?;
@@ -4454,6 +4651,22 @@ impl Storage {
             .map_err(|e| AppError::internal(format!("序列化资讯去重指纹失败: {e}")))?;
         self.set_meta_value("role_digest_seen_json", &raw)?;
         Ok(added)
+    }
+
+    /// 统计指定收集员角色近 7 天内仍在有效期内的资讯去重指纹数量（供卡片展示与一键清空提示）。
+    pub fn count_role_digest_seen(&self, role_id: &str) -> usize {
+        let want = role_id.trim();
+        if want.is_empty() {
+            return 0;
+        }
+        let _guard = Self::role_digest_seen_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cutoff = chrono::Utc::now().timestamp() - Self::ROLE_DIGEST_SEEN_TTL_SECS;
+        let map = self.load_role_digest_seen_map();
+        map.get(want)
+            .map(|entries| entries.iter().filter(|(_, ts)| *ts >= cutoff).count())
+            .unwrap_or(0)
     }
 
     /// 清空指定收集员角色的跨运行资讯去重历史（便于运营手动重新发布测试或重推日报）。
@@ -4689,6 +4902,36 @@ impl Storage {
         Ok(removed)
     }
 
+    /// 批量清理已处理（`status != "pending"`，即已发布或已丢弃）的历史日报草稿，严格保留待审草稿与其他租户草稿。
+    pub fn clear_processed_role_digest_drafts(
+        &self,
+        visible_role_ids: Option<&HashSet<String>>,
+    ) -> AppResult<usize> {
+        let _guard = Self::role_digest_drafts_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut list = self.list_role_digest_drafts()?;
+        let before = list.len();
+        list.retain(|d| {
+            if d.status == "pending" {
+                return true;
+            }
+            if let Some(vis) = visible_role_ids {
+                if !vis.contains(&d.role_id) {
+                    return true;
+                }
+            }
+            false
+        });
+        let removed = before.saturating_sub(list.len());
+        if removed > 0 {
+            let raw = serde_json::to_string(&list)
+                .map_err(|e| AppError::internal(format!("序列化日报草稿失败: {e}")))?;
+            self.set_meta_value("role_digest_drafts_json", &raw)?;
+        }
+        Ok(removed)
+    }
+
     // ---- 信息收集员单源健康度追踪 ----
 
     pub fn list_all_role_source_health(
@@ -4775,6 +5018,37 @@ impl Storage {
         Ok(())
     }
 
+    /// 当收集员角色更新了配置的信息源列表时，自动剔除已被移除源的陈旧报错记录。
+    pub fn retain_role_source_health(
+        &self,
+        role_id: &str,
+        active_keys_lower: &HashSet<String>,
+    ) -> AppResult<usize> {
+        let rid = role_id.trim();
+        if rid.is_empty() {
+            return Ok(0);
+        }
+        let _guard = Self::role_source_health_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut map = self.list_all_role_source_health()?;
+        let Some(bucket) = map.get_mut(rid) else {
+            return Ok(0);
+        };
+        let before = bucket.len();
+        bucket.retain(|r| active_keys_lower.contains(&r.source_key.trim().to_ascii_lowercase()));
+        let removed = before.saturating_sub(bucket.len());
+        if bucket.is_empty() {
+            map.remove(rid);
+        }
+        if removed > 0 {
+            let raw = serde_json::to_string(&map)
+                .map_err(|e| AppError::internal(format!("序列化信息源健康状态失败: {e}")))?;
+            self.set_meta_value("role_source_health_json", &raw)?;
+        }
+        Ok(removed)
+    }
+
     pub fn merge_role_digest_seen_map(
         &self,
         incoming: HashMap<String, Vec<(String, i64)>>,
@@ -4859,6 +5133,164 @@ impl Storage {
         Ok(added)
     }
 
+    /// 汇总当前所有处于启用或运行中的业务模块（账号角色矩阵、7×24 频道搬运预设/运行中搬运任务、启用中的定时群发）
+    /// 所绑定的 `(account_id, group_id) -> 业务用途说明列表`，供批量退群、重合群精简与死群清理作防误退护栏保护。
+    pub fn collect_protected_group_bindings(&self) -> HashMap<(String, i64), Vec<String>> {
+        let mut map: HashMap<(String, i64), Vec<String>> = HashMap::new();
+        let mut push_reason = |account_id: &str, group_id: i64, reason: String| {
+            let aid = account_id.trim();
+            if aid.is_empty() || group_id == 0 || group_id == i64::MIN {
+                return;
+            }
+            let entry = map.entry((aid.to_string(), group_id)).or_default();
+            if !entry.contains(&reason) && entry.len() < 6 {
+                entry.push(reason);
+            }
+        };
+
+        let extract_tg_uname = |raw: &str| -> Option<String> {
+            let mut s = raw.trim();
+            if s.is_empty() {
+                return None;
+            }
+            for prefix in [
+                "https://t.me/s/",
+                "http://t.me/s/",
+                "https://t.me/",
+                "http://t.me/",
+                "t.me/s/",
+                "t.me/",
+                "https://telegram.me/",
+                "telegram.me/",
+            ] {
+                if let Some(rest) = s.strip_prefix(prefix) {
+                    s = rest;
+                    break;
+                }
+            }
+            let first = s
+                .trim_start_matches('@')
+                .split(['/', '?', '#', ' '])
+                .next()
+                .unwrap_or("")
+                .trim();
+            if first.is_empty() || first.starts_with('+') {
+                None
+            } else {
+                Some(first.to_ascii_lowercase())
+            }
+        };
+
+        if let Ok(roles) = self.list_account_roles() {
+            let enabled_roles: Vec<_> = roles.into_iter().filter(|r| r.enabled).collect();
+            let mut role_acc_uname_gids: HashMap<(String, String), i64> = HashMap::new();
+            let mut loaded_accs: HashSet<String> = HashSet::new();
+            for r in &enabled_roles {
+                if r.invite_group_link.trim().is_empty() && r.collector_tg_channels.is_empty() {
+                    continue;
+                }
+                for aid in &r.account_ids {
+                    let clean_aid = aid.trim();
+                    if clean_aid.is_empty() || !loaded_accs.insert(clean_aid.to_string()) {
+                        continue;
+                    }
+                    if let Ok(Some((_, _, _, groups))) = self.get_joined_groups_cache(clean_aid) {
+                        for g in groups {
+                            let uname = g.username.trim().trim_start_matches('@');
+                            if !uname.is_empty() {
+                                role_acc_uname_gids
+                                    .insert((clean_aid.to_string(), uname.to_ascii_lowercase()), g.id);
+                            }
+                        }
+                    }
+                }
+            }
+
+            for r in enabled_roles {
+                let mut distinct_target_gids: Vec<i64> = Vec::new();
+                for t in &r.target_groups {
+                    push_reason(&t.account_id, t.group_id, format!("角色「{}」目标群", r.name));
+                    if t.group_id != 0
+                        && t.group_id != i64::MIN
+                        && !distinct_target_gids.contains(&t.group_id)
+                    {
+                        distinct_target_gids.push(t.group_id);
+                    }
+                }
+                for aid in &r.account_ids {
+                    let clean_aid = aid.trim();
+                    for &gid in &distinct_target_gids {
+                        push_reason(clean_aid, gid, format!("角色「{}」执行号", r.name));
+                    }
+                    if let Some(inv_uname) = extract_tg_uname(&r.invite_group_link) {
+                        if let Some(&gid) =
+                            role_acc_uname_gids.get(&(clean_aid.to_string(), inv_uname))
+                        {
+                            push_reason(clean_aid, gid, format!("角色「{}」拉群目标", r.name));
+                        }
+                    }
+                    for ch in &r.collector_tg_channels {
+                        if let Some(ch_uname) = extract_tg_uname(ch) {
+                            if let Some(&gid) =
+                                role_acc_uname_gids.get(&(clean_aid.to_string(), ch_uname))
+                            {
+                                push_reason(clean_aid, gid, format!("角色「{}」采集源", r.name));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Ok(relay_presets) = self.list_relay_presets() {
+            for p in relay_presets {
+                for s in &p.sources {
+                    push_reason(&s.account_id, s.group_id, format!("搬运预设「{}」监听源", p.name));
+                }
+                for t in &p.targets {
+                    push_reason(&t.account_id, t.group_id, format!("搬运预设「{}」发布群", p.name));
+                }
+            }
+        }
+
+        if let Ok(tasks) = self.list_tasks(Some(&[crate::models::TaskKind::ChannelRelay])) {
+            for task in tasks {
+                if !matches!(task.status.as_str(), "执行中" | "正在停止" | "已中断，待继续") {
+                    continue;
+                }
+                for (field, tag) in [("sources", "监听源"), ("targets", "发布群")] {
+                    if let Some(arr) = task.config.get(field).and_then(|v| v.as_array()) {
+                        for item in arr {
+                            let aid = item
+                                .get("account_id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let gid = item.get("group_id").and_then(|v| v.as_i64()).unwrap_or(0);
+                            push_reason(aid, gid, format!("实时搬运「{}」{tag}", task.name));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Ok(jobs) = self.list_scheduled_jobs() {
+            for j in jobs.into_iter().filter(|j| j.enabled && j.job_type == "broadcast") {
+                if let Some(arr) = j.payload.get("targets").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        let aid = item
+                            .get("account_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let gid = item.get("group_id").and_then(|v| v.as_i64()).unwrap_or(0);
+                        push_reason(aid, gid, format!("定时群发「{}」", j.name));
+                    }
+                }
+            }
+        }
+
+        map
+    }
+
     pub fn merge_role_digest_drafts(
         &self,
         incoming: Vec<crate::models::RoleDigestDraft>,
@@ -4940,6 +5372,728 @@ impl Storage {
             .map_err(|e| AppError::internal(format!("序列化账号角色配置失败: {e}")))?;
         self.set_meta_value("account_roles_json", &raw)?;
         Ok(changed)
+    }
+
+    const MAX_BOT_CHAT_MESSAGES_TOTAL: usize = 4000;
+    const MAX_BOT_CHAT_MESSAGES_PER_THREAD: usize = 120;
+    const MAX_LEAD_TIMELINE_LEADS: usize = 5000;
+    const MAX_LEAD_TIMELINE_PER_LEAD: usize = 40;
+
+    fn load_bot_chat_messages_unlocked(&self) -> Vec<crate::models::BotChatMessageRecord> {
+        self.get_meta_value("bot_chat_messages_json")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    /// 追加一条持久化的托管 Bot 双向对话消息（跨重启留存，按会话与全局双层上限滚动裁剪）。
+    pub fn append_bot_chat_message(
+        &self,
+        mut msg: crate::models::BotChatMessageRecord,
+    ) -> AppResult<crate::models::BotChatMessageRecord> {
+        if msg.bot_id.trim().is_empty() || msg.chat_id == 0 {
+            return Err(AppError::bad_request("Bot 对话消息缺少 bot_id 或 chat_id"));
+        }
+        if msg.id.trim().is_empty() {
+            msg.id = format!("bcm_{}", uuid::Uuid::new_v4().simple());
+        }
+        if msg.created_at.trim().is_empty() {
+            msg.created_at = now_str();
+        }
+        msg.text = msg.text.chars().take(2000).collect();
+        msg.chat_title = msg.chat_title.chars().take(120).collect();
+        msg.sender_name = msg.sender_name.chars().take(120).collect();
+        msg.username = msg.username.trim().trim_start_matches('@').chars().take(64).collect();
+        if msg.direction == "out" {
+            msg.read = true;
+        }
+
+        let _guard = Self::bot_chat_messages_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut list = self.load_bot_chat_messages_unlocked();
+        // 当人工坐席/手机端客服群/商业号主回复客户时，自动将同一会话此前的未读入站消息清零为已读
+        if msg.direction == "out" && msg.kind == "agent_reply" {
+            for m in &mut list {
+                if m.bot_id == msg.bot_id && m.chat_id == msg.chat_id && m.direction == "in" && !m.read {
+                    m.read = true;
+                }
+            }
+        }
+        list.push(msg.clone());
+
+        // 单会话上限裁剪（保留最新 120 条）
+        let mut thread_count = 0usize;
+        for m in &list {
+            if m.bot_id == msg.bot_id && m.chat_id == msg.chat_id {
+                thread_count += 1;
+            }
+        }
+        if thread_count > Self::MAX_BOT_CHAT_MESSAGES_PER_THREAD {
+            let mut to_drop = thread_count - Self::MAX_BOT_CHAT_MESSAGES_PER_THREAD;
+            list.retain(|m| {
+                if to_drop > 0 && m.bot_id == msg.bot_id && m.chat_id == msg.chat_id {
+                    to_drop -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if list.len() > Self::MAX_BOT_CHAT_MESSAGES_TOTAL {
+            let drop_n = list.len() - Self::MAX_BOT_CHAT_MESSAGES_TOTAL;
+            list.drain(0..drop_n);
+        }
+        let raw = serde_json::to_string(&list)
+            .map_err(|e| AppError::internal(format!("序列化 Bot 对话消息失败: {e}")))?;
+        self.set_meta_value("bot_chat_messages_json", &raw)?;
+        Ok(msg)
+    }
+
+    pub fn list_all_bot_chat_messages(&self) -> AppResult<Vec<crate::models::BotChatMessageRecord>> {
+        let _guard = Self::bot_chat_messages_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Ok(self.load_bot_chat_messages_unlocked())
+    }
+
+    /// 统计给定授权 Bot ID 集合当前共有多少条未读客户入站消息（供驾驶舱与侧边栏全局角标使用）。
+    pub fn count_bot_chat_unread_for_bots(&self, allowed_bot_ids: &HashSet<&str>) -> usize {
+        if allowed_bot_ids.is_empty() {
+            return 0;
+        }
+        let _guard = Self::bot_chat_messages_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.load_bot_chat_messages_unlocked()
+            .into_iter()
+            .filter(|m| {
+                m.direction == "in"
+                    && !m.read
+                    && allowed_bot_ids.contains(m.bot_id.as_str())
+            })
+            .count()
+    }
+
+    pub fn list_bot_chat_messages(
+        &self,
+        bot_id: &str,
+        chat_id: i64,
+        limit: usize,
+    ) -> AppResult<Vec<crate::models::BotChatMessageRecord>> {
+        let _guard = Self::bot_chat_messages_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cap = limit.clamp(1, Self::MAX_BOT_CHAT_MESSAGES_PER_THREAD);
+        let mut filtered: Vec<_> = self
+            .load_bot_chat_messages_unlocked()
+            .into_iter()
+            .filter(|m| m.bot_id == bot_id && m.chat_id == chat_id)
+            .collect();
+        if filtered.len() > cap {
+            let drop_n = filtered.len() - cap;
+            filtered.drain(0..drop_n);
+        }
+        Ok(filtered)
+    }
+
+    /// 将指定 Bot 某会话的全部未读入站消息标为已读。
+    pub fn mark_bot_chat_read(&self, bot_id: &str, chat_id: i64) -> AppResult<usize> {
+        let _guard = Self::bot_chat_messages_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut list = self.load_bot_chat_messages_unlocked();
+        let mut marked = 0usize;
+        for m in &mut list {
+            if m.bot_id == bot_id && m.chat_id == chat_id && m.direction == "in" && !m.read {
+                m.read = true;
+                marked += 1;
+            }
+        }
+        if marked > 0 {
+            let raw = serde_json::to_string(&list)
+                .map_err(|e| AppError::internal(format!("序列化 Bot 已读状态失败: {e}")))?;
+            self.set_meta_value("bot_chat_messages_json", &raw)?;
+        }
+        Ok(marked)
+    }
+
+    /// 批量将给定授权 Bot ID 集合下的全部未读入站客服消息一键标为已读，返回 `(已标记消息数, 涉及会话数)`。
+    pub fn mark_all_bot_chat_read_for_bots(
+        &self,
+        allowed_bot_ids: &HashSet<&str>,
+    ) -> AppResult<(usize, usize)> {
+        if allowed_bot_ids.is_empty() {
+            return Ok((0, 0));
+        }
+        let _guard = Self::bot_chat_messages_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut list = self.load_bot_chat_messages_unlocked();
+        let mut marked = 0usize;
+        let mut threads: HashSet<(String, i64)> = HashSet::new();
+        for m in &mut list {
+            if m.direction == "in" && !m.read && allowed_bot_ids.contains(m.bot_id.as_str()) {
+                m.read = true;
+                marked += 1;
+                threads.insert((m.bot_id.clone(), m.chat_id));
+            }
+        }
+        if marked > 0 {
+            let raw = serde_json::to_string(&list)
+                .map_err(|e| AppError::internal(format!("序列化 Bot 批量已读状态失败: {e}")))?;
+            self.set_meta_value("bot_chat_messages_json", &raw)?;
+        }
+        Ok((marked, threads.len()))
+    }
+
+    pub fn delete_bot_chat_messages_for_bot(&self, bot_id: &str) -> AppResult<usize> {
+        let _guard = Self::bot_chat_messages_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut list = self.load_bot_chat_messages_unlocked();
+        let before = list.len();
+        list.retain(|m| m.bot_id != bot_id);
+        let removed = before.saturating_sub(list.len());
+        if removed > 0 {
+            let raw = serde_json::to_string(&list)
+                .map_err(|e| AppError::internal(format!("序列化 Bot 消息清理结果失败: {e}")))?;
+            self.set_meta_value("bot_chat_messages_json", &raw)?;
+        }
+        Ok(removed)
+    }
+
+    /// 删除指定 Bot 下某个单聊/群会话（`chat_id`）的全部持久化客服对话消息记录。
+    pub fn delete_bot_chat_thread(&self, bot_id: &str, chat_id: i64) -> AppResult<usize> {
+        let _guard = Self::bot_chat_messages_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut list = self.load_bot_chat_messages_unlocked();
+        let before = list.len();
+        list.retain(|m| !(m.bot_id == bot_id && m.chat_id == chat_id));
+        let removed = before.saturating_sub(list.len());
+        if removed > 0 {
+            let raw = serde_json::to_string(&list)
+                .map_err(|e| AppError::internal(format!("序列化 Bot 会话删除结果失败: {e}")))?;
+            self.set_meta_value("bot_chat_messages_json", &raw)?;
+        }
+        Ok(removed)
+    }
+
+    pub fn merge_bot_chat_messages(
+        &self,
+        incoming: Vec<crate::models::BotChatMessageRecord>,
+    ) -> AppResult<usize> {
+        if incoming.is_empty() {
+            return Ok(0);
+        }
+        let _guard = Self::bot_chat_messages_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut list = self.load_bot_chat_messages_unlocked();
+        let mut seen: HashSet<String> = list.iter().map(|m| m.id.clone()).collect();
+        let mut added = 0usize;
+        for m in incoming {
+            if m.id.trim().is_empty() || m.bot_id.trim().is_empty() || m.chat_id == 0 {
+                continue;
+            }
+            if seen.insert(m.id.clone()) {
+                list.push(m);
+                added += 1;
+            }
+        }
+        if added > 0 {
+            list.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+            if list.len() > Self::MAX_BOT_CHAT_MESSAGES_TOTAL {
+                let drop_n = list.len() - Self::MAX_BOT_CHAT_MESSAGES_TOTAL;
+                list.drain(0..drop_n);
+            }
+            let raw = serde_json::to_string(&list)
+                .map_err(|e| AppError::internal(format!("序列化 Bot 合并消息失败: {e}")))?;
+            self.set_meta_value("bot_chat_messages_json", &raw)?;
+        }
+        Ok(added)
+    }
+
+    fn load_lead_timeline_map_unlocked(&self) -> HashMap<i64, Vec<crate::models::LeadTimelineEvent>> {
+        self.get_meta_value("lead_timeline_json")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    /// 追加一条 CRM 线索全周期跟进时间线事件（自动去噪、单线索保留最近 40 条）。
+    pub fn append_lead_timeline_event(
+        &self,
+        user_id: i64,
+        event_type: &str,
+        title: &str,
+        detail: &str,
+        actor: &str,
+    ) -> AppResult<crate::models::LeadTimelineEvent> {
+        if user_id == 0 {
+            return Err(AppError::bad_request("无效的线索 user_id"));
+        }
+        let ev = crate::models::LeadTimelineEvent {
+            id: format!("lt_{}", uuid::Uuid::new_v4().simple()),
+            user_id,
+            event_type: event_type.trim().chars().take(32).collect(),
+            title: title.trim().chars().take(120).collect(),
+            detail: detail.trim().chars().take(360).collect(),
+            actor: actor.trim().chars().take(80).collect(),
+            created_at: now_str(),
+        };
+        let _guard = Self::lead_timeline_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut map = self.load_lead_timeline_map_unlocked();
+        let bucket = map.entry(user_id).or_default();
+        bucket.push(ev.clone());
+        if bucket.len() > Self::MAX_LEAD_TIMELINE_PER_LEAD {
+            let drop_n = bucket.len() - Self::MAX_LEAD_TIMELINE_PER_LEAD;
+            bucket.drain(0..drop_n);
+        }
+        if map.len() > Self::MAX_LEAD_TIMELINE_LEADS {
+            // 按最旧事件淘汰最不活跃线索的时间线桶，保持总容量可控
+            if let Some((&oldest_uid, _)) = map.iter().min_by(|a, b| {
+                let ta = a.1.last().map(|x| x.created_at.as_str()).unwrap_or("");
+                let tb = b.1.last().map(|x| x.created_at.as_str()).unwrap_or("");
+                ta.cmp(tb)
+            }) {
+                if oldest_uid != user_id {
+                    map.remove(&oldest_uid);
+                }
+            }
+        }
+        let raw = serde_json::to_string(&map)
+            .map_err(|e| AppError::internal(format!("序列化 CRM 时间线失败: {e}")))?;
+        self.set_meta_value("lead_timeline_json", &raw)?;
+        Ok(ev)
+    }
+
+    /// 读取指定线索的完整时间线（按时间倒序，最新事件在最前）。
+    pub fn list_lead_timeline(&self, user_id: i64) -> AppResult<Vec<crate::models::LeadTimelineEvent>> {
+        let _guard = Self::lead_timeline_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut items = self
+            .load_lead_timeline_map_unlocked()
+            .remove(&user_id)
+            .unwrap_or_default();
+        items.reverse();
+        Ok(items)
+    }
+
+    /// 返回每条线索的累计时间线事件条数映射（用于列表页 O(1) 计算意向评分）。
+    pub fn lead_timeline_counts(&self) -> HashMap<i64, usize> {
+        let _guard = Self::lead_timeline_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.load_lead_timeline_map_unlocked()
+            .into_iter()
+            .map(|(uid, evs)| (uid, evs.len()))
+            .collect()
+    }
+
+    pub fn delete_lead_timelines(&self, user_ids: &[i64]) -> AppResult<usize> {
+        if user_ids.is_empty() {
+            return Ok(0);
+        }
+        let _guard = Self::lead_timeline_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut map = self.load_lead_timeline_map_unlocked();
+        let mut removed = 0usize;
+        for uid in user_ids {
+            if map.remove(uid).is_some() {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            let raw = serde_json::to_string(&map)
+                .map_err(|e| AppError::internal(format!("序列化 CRM 时间线清理结果失败: {e}")))?;
+            self.set_meta_value("lead_timeline_json", &raw)?;
+        }
+        Ok(removed)
+    }
+
+    pub fn clear_lead_timelines(&self) -> AppResult<()> {
+        let _guard = Self::lead_timeline_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.set_meta_value("lead_timeline_json", "{}")?;
+        Ok(())
+    }
+
+    pub fn merge_lead_timeline_map(
+        &self,
+        incoming: HashMap<i64, Vec<crate::models::LeadTimelineEvent>>,
+    ) -> AppResult<usize> {
+        if incoming.is_empty() {
+            return Ok(0);
+        }
+        let _guard = Self::lead_timeline_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut map = self.load_lead_timeline_map_unlocked();
+        let mut added = 0usize;
+        for (uid, events) in incoming {
+            if uid == 0 {
+                continue;
+            }
+            let bucket = map.entry(uid).or_default();
+            for ev in events {
+                if ev.id.trim().is_empty() || bucket.iter().any(|x| x.id == ev.id) {
+                    continue;
+                }
+                bucket.push(ev);
+                added += 1;
+            }
+            if bucket.len() > Self::MAX_LEAD_TIMELINE_PER_LEAD {
+                bucket.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+                let drop_n = bucket.len() - Self::MAX_LEAD_TIMELINE_PER_LEAD;
+                bucket.drain(0..drop_n);
+            }
+        }
+        if added > 0 {
+            let raw = serde_json::to_string(&map)
+                .map_err(|e| AppError::internal(format!("序列化 CRM 时间线合并结果失败: {e}")))?;
+            self.set_meta_value("lead_timeline_json", &raw)?;
+        }
+        Ok(added)
+    }
+
+    const MAX_AUTO_REPLY_UNMATCHED: usize = 100;
+
+    fn load_auto_reply_unmatched_unlocked(&self) -> Vec<crate::models::AutoReplyUnmatchedEntry> {
+        self.get_meta_value("auto_reply_unmatched_json")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    /// 记录一条未命中任何自动回复规则的真实客户提问（自动去噪归并，保留高频 Top 100）。
+    pub fn record_auto_reply_unmatched(
+        &self,
+        text: &str,
+        scene: &str,
+        sender: &str,
+        account_id: &str,
+        account_label: &str,
+    ) -> AppResult<bool> {
+        let Some(norm_key) = crate::models::normalize_unmatched_query_key(text) else {
+            return Ok(false);
+        };
+        let now = now_str();
+        let sample: String = text.trim().chars().take(240).collect();
+        let _guard = Self::auto_reply_unmatched_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut list = self.load_auto_reply_unmatched_unlocked();
+        if let Some(pos) = list.iter().position(|x| x.norm_key == norm_key) {
+            list[pos].hit_count = list[pos].hit_count.saturating_add(1);
+            list[pos].sample_text = sample;
+            list[pos].scene = scene.trim().chars().take(16).collect();
+            list[pos].last_sender = sender.trim().chars().take(80).collect();
+            list[pos].last_account_id = account_id.trim().chars().take(64).collect();
+            list[pos].last_account_label = account_label.trim().chars().take(80).collect();
+            list[pos].last_seen_at = now;
+        } else {
+            if list.len() >= Self::MAX_AUTO_REPLY_UNMATCHED {
+                // 淘汰频次最低且最久未出现的条目
+                if let Some((drop_idx, _)) = list.iter().enumerate().min_by(|a, b| {
+                    a.1.hit_count
+                        .cmp(&b.1.hit_count)
+                        .then_with(|| a.1.last_seen_at.cmp(&b.1.last_seen_at))
+                }) {
+                    list.remove(drop_idx);
+                }
+            }
+            list.push(crate::models::AutoReplyUnmatchedEntry {
+                norm_key,
+                sample_text: sample,
+                hit_count: 1,
+                scene: scene.trim().chars().take(16).collect(),
+                last_sender: sender.trim().chars().take(80).collect(),
+                last_account_id: account_id.trim().chars().take(64).collect(),
+                last_account_label: account_label.trim().chars().take(80).collect(),
+                first_seen_at: now.clone(),
+                last_seen_at: now,
+            });
+        }
+        let raw = serde_json::to_string(&list)
+            .map_err(|e| AppError::internal(format!("序列化未命中盲区问题失败: {e}")))?;
+        self.set_meta_value("auto_reply_unmatched_json", &raw)?;
+        Ok(true)
+    }
+
+    pub fn list_auto_reply_unmatched(&self) -> AppResult<Vec<crate::models::AutoReplyUnmatchedEntry>> {
+        let _guard = Self::auto_reply_unmatched_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut list = self.load_auto_reply_unmatched_unlocked();
+        list.sort_by(|a, b| {
+            b.hit_count
+                .cmp(&a.hit_count)
+                .then_with(|| b.last_seen_at.cmp(&a.last_seen_at))
+        });
+        Ok(list)
+    }
+
+    /// 移除单条或清空指定集合的未命中盲区问题（`norm_key == None` 且 `allowed_acc_ids == None` 时全库清空）。
+    pub fn remove_auto_reply_unmatched(
+        &self,
+        norm_key: Option<&str>,
+        allowed_acc_ids: Option<&HashSet<String>>,
+    ) -> AppResult<usize> {
+        let _guard = Self::auto_reply_unmatched_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut list = self.load_auto_reply_unmatched_unlocked();
+        let before = list.len();
+        list.retain(|item| {
+            let in_scope = match allowed_acc_ids {
+                None => true,
+                Some(set) => !item.last_account_id.is_empty() && set.contains(&item.last_account_id),
+            };
+            if !in_scope {
+                return true;
+            }
+            match norm_key {
+                Some(want) => item.norm_key != want,
+                None => false,
+            }
+        });
+        let removed = before.saturating_sub(list.len());
+        if removed > 0 {
+            let raw = serde_json::to_string(&list)
+                .map_err(|e| AppError::internal(format!("序列化盲区问题清理结果失败: {e}")))?;
+            self.set_meta_value("auto_reply_unmatched_json", &raw)?;
+        }
+        Ok(removed)
+    }
+
+    pub fn merge_auto_reply_unmatched(
+        &self,
+        incoming: Vec<crate::models::AutoReplyUnmatchedEntry>,
+    ) -> AppResult<usize> {
+        if incoming.is_empty() {
+            return Ok(0);
+        }
+        let _guard = Self::auto_reply_unmatched_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut list = self.load_auto_reply_unmatched_unlocked();
+        let mut applied = 0usize;
+        for item in incoming {
+            if item.norm_key.trim().is_empty() {
+                continue;
+            }
+            if let Some(existing) = list.iter_mut().find(|x| x.norm_key == item.norm_key) {
+                existing.hit_count = existing.hit_count.max(item.hit_count);
+                if item.last_seen_at > existing.last_seen_at {
+                    existing.last_seen_at = item.last_seen_at;
+                    existing.sample_text = item.sample_text;
+                }
+                applied += 1;
+            } else if list.len() < Self::MAX_AUTO_REPLY_UNMATCHED {
+                list.push(item);
+                applied += 1;
+            }
+        }
+        if applied > 0 {
+            let raw = serde_json::to_string(&list)
+                .map_err(|e| AppError::internal(format!("序列化未命中盲区问题合并失败: {e}")))?;
+            self.set_meta_value("auto_reply_unmatched_json", &raw)?;
+        }
+        Ok(applied)
+    }
+
+    const MAX_RELAY_SOURCE_HEALTH_ENTRIES: usize = 200;
+
+    fn load_relay_source_health_unlocked(&self) -> Vec<crate::models::RelaySourceHealthRecord> {
+        self.get_meta_value("relay_source_health_json")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    /// 记录一次频道搬运监听源轮询结果（`error == None` 表示连接/拉取正常并累加产出计数；`error == Some(...)` 累加连续报错计数）。
+    pub fn record_relay_source_poll(
+        &self,
+        src: &crate::models::BroadcastTarget,
+        account_id: &str,
+        account_label: &str,
+        relayed_delta: u64,
+        skipped_delta: u64,
+        error: Option<&str>,
+    ) -> AppResult<()> {
+        if src.group_id == 0 {
+            return Ok(());
+        }
+        let norm_tid = src.topic_id.filter(|&t| t > 0);
+        let skey = crate::models::relay_source_health_key(src.group_id, norm_tid);
+        let now = now_str();
+        let clean_title: String = src.group_title.trim().chars().take(120).collect();
+        let clean_aid: String = account_id.trim().chars().take(64).collect();
+        let clean_albl: String = account_label.trim().chars().take(80).collect();
+        let clean_err: Option<String> = error
+            .map(|e| e.trim().chars().take(240).collect::<String>())
+            .filter(|e| !e.is_empty());
+
+        let _guard = Self::relay_source_health_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut list = self.load_relay_source_health_unlocked();
+        if let Some(rec) = list.iter_mut().find(|x| x.source_key == skey) {
+            if !clean_title.is_empty() {
+                rec.group_title = clean_title;
+            }
+            if !clean_aid.is_empty() {
+                rec.account_id = clean_aid;
+            }
+            if !clean_albl.is_empty() {
+                rec.account_label = clean_albl;
+            }
+            rec.last_checked_at = now.clone();
+            if let Some(err_msg) = clean_err {
+                rec.consecutive_errors = rec.consecutive_errors.saturating_add(1);
+                rec.last_error = err_msg;
+            } else {
+                rec.consecutive_errors = 0;
+                rec.last_error.clear();
+                rec.relayed_count = rec.relayed_count.saturating_add(relayed_delta);
+                rec.skipped_count = rec.skipped_count.saturating_add(skipped_delta);
+                if relayed_delta > 0 {
+                    rec.last_post_at = now;
+                }
+            }
+        } else {
+            if list.len() >= Self::MAX_RELAY_SOURCE_HEALTH_ENTRIES {
+                if let Some((drop_idx, _)) = list
+                    .iter()
+                    .enumerate()
+                    .min_by(|a, b| a.1.last_checked_at.cmp(&b.1.last_checked_at))
+                {
+                    list.remove(drop_idx);
+                }
+            }
+            list.push(crate::models::RelaySourceHealthRecord {
+                source_key: skey,
+                group_id: src.group_id,
+                topic_id: norm_tid,
+                group_title: clean_title,
+                account_id: clean_aid,
+                account_label: clean_albl,
+                relayed_count: if clean_err.is_none() { relayed_delta } else { 0 },
+                skipped_count: if clean_err.is_none() { skipped_delta } else { 0 },
+                consecutive_errors: if clean_err.is_some() { 1 } else { 0 },
+                last_post_at: if clean_err.is_none() && relayed_delta > 0 {
+                    now.clone()
+                } else {
+                    String::new()
+                },
+                last_checked_at: now,
+                last_error: clean_err.unwrap_or_default(),
+            });
+        }
+        let raw = serde_json::to_string(&list)
+            .map_err(|e| AppError::internal(format!("序列化频道搬运源健康度失败: {e}")))?;
+        self.set_meta_value("relay_source_health_json", &raw)?;
+        Ok(())
+    }
+
+    pub fn list_relay_source_health(
+        &self,
+    ) -> AppResult<Vec<crate::models::RelaySourceHealthRecord>> {
+        let _guard = Self::relay_source_health_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut list = self.load_relay_source_health_unlocked();
+        list.sort_by(|a, b| {
+            b.consecutive_errors
+                .cmp(&a.consecutive_errors)
+                .then_with(|| b.relayed_count.cmp(&a.relayed_count))
+                .then_with(|| b.last_checked_at.cmp(&a.last_checked_at))
+        });
+        Ok(list)
+    }
+
+    pub fn remove_relay_source_health(
+        &self,
+        source_key: Option<&str>,
+        allowed_acc_ids: Option<&HashSet<String>>,
+    ) -> AppResult<usize> {
+        let _guard = Self::relay_source_health_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut list = self.load_relay_source_health_unlocked();
+        let before = list.len();
+        list.retain(|item| {
+            let in_scope = match allowed_acc_ids {
+                None => true,
+                Some(set) => !item.account_id.is_empty() && set.contains(&item.account_id),
+            };
+            if !in_scope {
+                return true;
+            }
+            match source_key {
+                Some(want) => item.source_key != want,
+                None => false,
+            }
+        });
+        let removed = before.saturating_sub(list.len());
+        if removed > 0 {
+            let raw = serde_json::to_string(&list)
+                .map_err(|e| AppError::internal(format!("序列化频道搬运源健康度清理结果失败: {e}")))?;
+            self.set_meta_value("relay_source_health_json", &raw)?;
+        }
+        Ok(removed)
+    }
+
+    pub fn merge_relay_source_health(
+        &self,
+        incoming: Vec<crate::models::RelaySourceHealthRecord>,
+    ) -> AppResult<usize> {
+        if incoming.is_empty() {
+            return Ok(0);
+        }
+        let _guard = Self::relay_source_health_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut list = self.load_relay_source_health_unlocked();
+        let mut applied = 0usize;
+        for item in incoming {
+            if item.source_key.trim().is_empty() {
+                continue;
+            }
+            if let Some(existing) = list.iter_mut().find(|x| x.source_key == item.source_key) {
+                existing.relayed_count = existing.relayed_count.max(item.relayed_count);
+                existing.skipped_count = existing.skipped_count.max(item.skipped_count);
+                if item.last_post_at > existing.last_post_at {
+                    existing.last_post_at = item.last_post_at;
+                }
+                if item.last_checked_at > existing.last_checked_at {
+                    existing.last_checked_at = item.last_checked_at;
+                    existing.consecutive_errors = item.consecutive_errors;
+                    existing.last_error = item.last_error;
+                }
+                applied += 1;
+            } else if list.len() < Self::MAX_RELAY_SOURCE_HEALTH_ENTRIES {
+                list.push(item);
+                applied += 1;
+            }
+        }
+        if applied > 0 {
+            let raw = serde_json::to_string(&list)
+                .map_err(|e| AppError::internal(format!("序列化频道搬运源健康度合并失败: {e}")))?;
+            self.set_meta_value("relay_source_health_json", &raw)?;
+        }
+        Ok(applied)
     }
 
     /// 轮询负载均衡选人（Round-Robin / Least-Loaded）：从已启用的团队客服/运营成员中挑出当前在手活跃会话最少的坐席用户名。
@@ -5353,17 +6507,23 @@ impl Storage {
     }
 
     pub fn delete_leads(&self, user_ids: &[i64]) -> AppResult<usize> {
-        match &self.backend {
-            DbBackend::Sqlite(s) => s.delete_leads(user_ids),
-            DbBackend::Mysql(m) => m.delete_leads(user_ids),
+        let deleted = match &self.backend {
+            DbBackend::Sqlite(s) => s.delete_leads(user_ids)?,
+            DbBackend::Mysql(m) => m.delete_leads(user_ids)?,
+        };
+        if deleted > 0 && !user_ids.is_empty() {
+            let _ = self.delete_lead_timelines(user_ids);
         }
+        Ok(deleted)
     }
 
     pub fn clear_leads(&self) -> AppResult<usize> {
-        match &self.backend {
-            DbBackend::Sqlite(s) => s.clear_leads(),
-            DbBackend::Mysql(m) => m.clear_leads(),
-        }
+        let deleted = match &self.backend {
+            DbBackend::Sqlite(s) => s.clear_leads()?,
+            DbBackend::Mysql(m) => m.clear_leads()?,
+        };
+        let _ = self.clear_lead_timelines();
+        Ok(deleted)
     }
 
     /// 汇总全库 CRM 线索池非空标签分布（清洗 `#` 前缀并按忽略大小写归并，按数量降序排列）。

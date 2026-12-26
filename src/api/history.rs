@@ -3651,11 +3651,32 @@ pub async fn get_inbox_lead(
     Path(user_id): Path<i64>,
 ) -> AppResult<Json<serde_json::Value>> {
     if user_id <= 0 {
-        return Ok(Json(json!({ "lead": serde_json::Value::Null, "blacklisted": false })));
+        return Ok(Json(json!({
+            "lead": serde_json::Value::Null,
+            "blacklisted": false,
+            "intent_score": 0,
+            "timeline_count": 0,
+            "recent_timeline": [],
+        })));
     }
     let lead = state.storage.get_lead_by_user_id(user_id)?;
     let blacklisted = state.storage.dedup_is_blacklisted(user_id)?;
-    Ok(Json(json!({ "lead": lead, "blacklisted": blacklisted })))
+    let (intent_score, timeline_count, recent_timeline) = if let Some(ref l) = lead {
+        let evs = state.storage.list_lead_timeline(user_id).unwrap_or_default();
+        let sc = crate::models::compute_lead_intent_score(l, evs.len(), blacklisted);
+        let cnt = evs.len();
+        let rec: Vec<_> = evs.into_iter().take(5).collect();
+        (sc, cnt, rec)
+    } else {
+        (0, 0, Vec::new())
+    };
+    Ok(Json(json!({
+        "lead": lead,
+        "blacklisted": blacklisted,
+        "intent_score": intent_score,
+        "timeline_count": timeline_count,
+        "recent_timeline": recent_timeline,
+    })))
 }
 
 /// 返回可用于对话转派的活跃团队成员清单（仅公开用户名与角色标签，且按标签隔离租户过滤，绝不暴露跨组名单或敏感信息）。
@@ -3834,6 +3855,13 @@ pub async fn quick_save_inbox_lead(
         .update_lead_crm(req.user_id, Some(status), tag_update, note_update)?;
     let saved_lead = state.storage.get_lead_by_user_id(req.user_id)?;
     if prev_lead.is_none() {
+        let _ = state.storage.append_lead_timeline_event(
+            req.user_id,
+            "created",
+            &format!("收件箱快捷入池（阶段：{status}）"),
+            &clean_note,
+            &principal.username,
+        );
         crate::notify::emit_business_event_async(
             state.storage.clone(),
             "lead_created",
@@ -3848,6 +3876,13 @@ pub async fn quick_save_inbox_lead(
             }),
         );
     } else if prev_lead.as_ref().map(|l| l.status.as_str()) != Some(status) {
+        let _ = state.storage.append_lead_timeline_event(
+            req.user_id,
+            "status_changed",
+            &format!("收件箱推进阶段为「{status}」"),
+            &clean_note,
+            &principal.username,
+        );
         crate::notify::emit_business_event_async(
             state.storage.clone(),
             "lead_status_changed",
@@ -3860,7 +3895,25 @@ pub async fn quick_save_inbox_lead(
                 "operator": principal.username,
             }),
         );
+    } else if !clean_note.is_empty() && prev_lead.as_ref().map(|l| l.note.as_str()) != Some(clean_note.as_str()) {
+        let _ = state.storage.append_lead_timeline_event(
+            req.user_id,
+            "note_updated",
+            "收件箱更新客户档案备注",
+            &clean_note,
+            &principal.username,
+        );
     }
+    let blacklisted = state.storage.dedup_is_blacklisted(req.user_id).unwrap_or(false);
+    let (intent_score, timeline_count, recent_timeline) = if let Some(ref l) = saved_lead {
+        let evs = state.storage.list_lead_timeline(req.user_id).unwrap_or_default();
+        let sc = crate::models::compute_lead_intent_score(l, evs.len(), blacklisted);
+        let cnt = evs.len();
+        let rec: Vec<_> = evs.into_iter().take(5).collect();
+        (sc, cnt, rec)
+    } else {
+        (0, 0, Vec::new())
+    };
     state.tasks.append_audit_log(
         "-",
         "收件箱快捷线索建档",
@@ -3868,7 +3921,14 @@ pub async fn quick_save_inbox_lead(
         &format!("用户 {} ({}) · 状态={status}", clean_name, req.user_id),
         &principal.username,
     );
-    Ok(Json(json!({ "ok": true, "status": status, "lead": saved_lead })))
+    Ok(Json(json!({
+        "ok": true,
+        "status": status,
+        "lead": saved_lead,
+        "intent_score": intent_score,
+        "timeline_count": timeline_count,
+        "recent_timeline": recent_timeline,
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -4925,5 +4985,47 @@ pub async fn get_dialog_media_counts_handler(
     Ok(Json(json!({
         "ok": true,
         "counts": counts,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AiPolishInboxReq {
+    pub text: String,
+    #[serde(default)]
+    pub style: String,
+}
+
+/// 纯函数：规范化客服草稿 AI 润色风格枚举。
+pub fn normalize_ai_polish_style(raw: &str) -> AppResult<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "professional" => Ok("professional"),
+        "persuasive" => Ok("persuasive"),
+        "concise" => Ok("concise"),
+        "polite_decline" => Ok("polite_decline"),
+        other => Err(AppError::bad_request(format!(
+            "不支持的润色风格「{other}」（仅支持 professional / persuasive / concise / polite_decline）"
+        ))),
+    }
+}
+
+/// 客服收件箱与 Bot 对话台 AI 草稿润色接口（`POST /api/inbox/ai-polish`，对 admin / operator / support 开放）。
+pub async fn ai_polish_inbox_draft_handler(
+    State(state): State<AppState>,
+    Json(req): Json<AiPolishInboxReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let trimmed = req.text.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::bad_request("请先输入需要润色的回复草稿"));
+    }
+    if trimmed.chars().count() > 4000 {
+        return Err(AppError::bad_request("单次润色草稿长度不能超过 4000 字符"));
+    }
+    let style = normalize_ai_polish_style(&req.style)?;
+    let settings = state.storage.get_settings()?;
+    let polished = crate::notify::polish_support_draft_with_ai(&settings, trimmed, style).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "style": style,
+        "polished": polished,
     })))
 }

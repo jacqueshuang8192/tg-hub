@@ -142,7 +142,9 @@ function closeAccountOtp() {
   otpError.value = ''
 }
 
-function handoffSelectedTo(target: 'warmup' | 'profile' | 'join' | 'auto_reply' | 'roles') {
+function handoffSelectedTo(
+  target: 'warmup' | 'profile' | 'join' | 'auto_reply' | 'direct_list' | 'direct_batch' | 'roles',
+) {
   const ids = Array.from(selectedIds.value)
   if (ids.length === 0) return toast('请先勾选至少一个账号', 'info')
   showHandoffMenu.value = false
@@ -193,7 +195,17 @@ useEscapeKey(
 )
 
 const search = ref('')
-const statusFilter = ref<'all' | 'valid' | 'restricted' | 'invalid' | 'unchecked' | 'low_health'>('all')
+const statusFilter = ref<
+  | 'all'
+  | 'valid'
+  | 'restricted'
+  | 'invalid'
+  | 'unchecked'
+  | 'low_health'
+  | 'role_conflict'
+  | 'crowded_proxy'
+  | 'quota_high'
+>('all')
 const roleFilter = ref<'' | 'inviter' | 'engager' | 'collector' | '__unassigned__'>('')
 const sortBy = ref<'default' | 'health_asc' | 'health_desc' | 'warmup_desc' | 'quota_desc'>('default')
 const tagFilter = ref('')
@@ -257,21 +269,45 @@ function exportFilteredCsv() {
     return `"${safe.replace(/"/g, '""')}"`
   }
   const rows = [
-    ['phone', 'name', 'username', 'status', 'restriction_status', 'restriction_until', 'warmup_runs', 'tags', 'proxy', 'remark'].join(','),
-    ...filtered.value.map((a) =>
-      [
+    [
+      'phone',
+      'name',
+      'username',
+      'status',
+      'health_score',
+      'restriction_status',
+      'restriction_until',
+      'warmup_runs',
+      'today_quota',
+      'assigned_roles',
+      'tags',
+      'proxy',
+      'remark',
+    ].join(','),
+    ...filtered.value.map((a) => {
+      const q = todayQuotaMap.value.get(a.id)
+      const quotaStr = q
+        ? `D:${q.direct_sent} B:${q.broadcast_sent} J:${q.group_joins} I:${q.group_invites || 0}`
+        : 'D:0 B:0 J:0 I:0'
+      const rolesStr = (store.accountRolesMap[a.id] || [])
+        .map((r) => `${r.name}${r.enabled ? '' : '(停用)'}`)
+        .join(' / ')
+      return [
         esc(a.phone),
         esc(a.name),
         esc(a.username ? `@${a.username}` : ''),
         esc(a.status),
+        esc(String(accountHealth(a).score)),
         esc(a.restriction_status || ''),
         esc(a.restriction_until || ''),
         esc(String(a.warmup_runs || 0)),
+        esc(quotaStr),
+        esc(rolesStr),
         esc((a.tags || []).join(' ')),
         esc(connectionLabel(a.connection)),
         esc(a.remark || ''),
-      ].join(','),
-    ),
+      ].join(',')
+    }),
   ]
   const blob = new Blob(['\uFEFF' + rows.join('\n')], { type: 'text/csv;charset=utf-8' })
   const url = URL.createObjectURL(blob)
@@ -524,6 +560,8 @@ function resetFilters() {
   page.value = 1
 }
 
+const proxyPoolInitialSearch = ref('')
+
 function consumePresetFilter() {
   const preset = store.accountsPresetFilter
   if (!preset) return
@@ -535,6 +573,7 @@ function consumePresetFilter() {
   sortBy.value = preset.sortBy ?? 'default'
   page.value = 1
   if (preset.openProxyPool) {
+    proxyPoolInitialSearch.value = preset.proxyPoolSearch?.trim() || ''
     showProxyPool.value = true
   }
 }
@@ -572,6 +611,16 @@ const filtered = computed(() => {
       return false
     if (statusFilter.value === 'unchecked' && a.status !== '未检测') return false
     if (statusFilter.value === 'low_health' && accountHealth(a).score >= 65) return false
+    if (statusFilter.value === 'role_conflict' && !roleConflictByAccountId.value.has(a.id)) {
+      return false
+    }
+    if (statusFilter.value === 'crowded_proxy') {
+      const ep = proxyEndpointKey(a)
+      if (isAccountUnavailable(a.status) || !ep || (proxyDensityMap.value.get(ep) || 0) < 4) {
+        return false
+      }
+    }
+    if (statusFilter.value === 'quota_high' && accountTodayQuotaTotal(a) < 15) return false
     if (tagFilter.value === '__untagged__') {
       if ((a.tags || []).length > 0) return false
     } else if (tagFilter.value) {
@@ -1481,6 +1530,22 @@ function openJoinedGroups(a: AccountRecord) {
               </button>
               <button
                 type="button"
+                class="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                @click="handoffSelectedTo('direct_list')"
+              >
+                <span>带入名单私发号池</span>
+                <ArrowUpRight class="h-3 w-3 text-[var(--muted)]" />
+              </button>
+              <button
+                type="button"
+                class="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                @click="handoffSelectedTo('direct_batch')"
+              >
+                <span>带入群成员私信</span>
+                <ArrowUpRight class="h-3 w-3 text-[var(--muted)]" />
+              </button>
+              <button
+                type="button"
                 class="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left font-medium text-[var(--accent)] hover:bg-[var(--surface-alt)]"
                 @click="handoffSelectedTo('roles')"
               >
@@ -1525,9 +1590,12 @@ function openJoinedGroups(a: AccountRecord) {
               { value: 'restricted', label: '双向 / 永久受限' },
               { value: 'invalid', label: '登录失效 / 疑似冻结 / 连接失败' },
               { value: 'unchecked', label: '尚未检测' },
+              { value: 'role_conflict', label: `角色职责冲突 (${store.roleConflicts.length})` },
+              { value: 'crowded_proxy', label: '过密代理共用 (≥4号)' },
+              { value: 'quota_high', label: '今日高配额负载 (≥15次)' },
             ]"
             fit
-            :menu-min-width="180"
+            :menu-min-width="196"
             @change="page = 1"
           />
           <AppSelect
@@ -2035,7 +2103,8 @@ function openJoinedGroups(a: AccountRecord) {
     <ProxyPoolModal
       :open="showProxyPool"
       :selected-account-ids="Array.from(selectedIds)"
-      @close="showProxyPool = false"
+      :initial-search="proxyPoolInitialSearch"
+      @close="showProxyPool = false; proxyPoolInitialSearch = ''"
       @filter-proxy="
         (ep) => {
           showProxyPool = false

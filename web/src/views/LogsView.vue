@@ -3,17 +3,26 @@
  * 操作流水日志视图：支持按手机号、状态、日期区间与关键字组合查询，并提供 CSV / JSON 导出与清空。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { ChevronDown, Copy, Download, FileSpreadsheet, RefreshCw, Search, Trash2, X } from 'lucide-vue-next'
+import { ArrowUpRight, ChevronDown, Copy, Download, FileSpreadsheet, RefreshCw, Search, Trash2, X } from 'lucide-vue-next'
 import { api, downloadAuthenticatedFile, statusBadgeClass } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
 import { useEscapeKey } from '../composables/useEscapeKey'
 import { askConfirm, store, toast } from '../stores/app'
 
+const emit = defineEmits<{ (e: 'navigate', tab: string): void }>()
+
+function jumpToAccountFromLog(phone: string) {
+  const clean = (phone || '').trim()
+  if (!clean || clean === '-' || store.role === 'support') return
+  store.accountsPresetFilter = { search: clean }
+  emit('navigate', 'accounts')
+}
+
 const search = ref('')
 const phoneFilter = ref('')
 const stateFilter = ref('')
 const operatorFilter = ref('')
-const quickPreset = ref<'all' | 'errors' | 'mine' | 'audit' | 'bot'>('all')
+const quickPreset = ref<'all' | 'errors' | 'mine' | 'audit' | 'bot' | 'roles' | 'nurture'>('all')
 const dateFrom = ref('')
 const dateTo = ref('')
 const page = ref(1)
@@ -120,6 +129,12 @@ const baseFiltered = computed(() => {
       return false
     }
     if (quickPreset.value === 'bot' && !/(bot|webhook)/i.test(l.op)) {
+      return false
+    }
+    if (quickPreset.value === 'roles' && !/(角色|信息收集|早报联动|拉群)/i.test(l.op)) {
+      return false
+    }
+    if (quickPreset.value === 'nurture' && !/(养号|孵化|毕业|氛围组)/i.test(l.op)) {
       return false
     }
     if (phoneFilter.value === '-') {
@@ -272,7 +287,7 @@ function clearServerSnapshot() {
   reloading.value = false
 }
 
-function setQuickPreset(preset: 'all' | 'errors' | 'mine' | 'audit' | 'bot') {
+function setQuickPreset(preset: 'all' | 'errors' | 'mine' | 'audit' | 'bot' | 'roles' | 'nurture') {
   quickPreset.value = preset
   if (preset === 'mine') {
     operatorFilter.value = ''
@@ -401,7 +416,13 @@ function buildExportQuery(): string {
   if (stateFilter.value) qs.set('state', stateFilter.value)
   const effectiveOp = operatorFilter.value || (quickPreset.value === 'mine' ? store.username || '' : '')
   if (effectiveOp) qs.set('operator', effectiveOp)
-  if (quickPreset.value === 'errors' || quickPreset.value === 'audit' || quickPreset.value === 'bot') {
+  if (
+    quickPreset.value === 'errors' ||
+    quickPreset.value === 'audit' ||
+    quickPreset.value === 'bot' ||
+    quickPreset.value === 'roles' ||
+    quickPreset.value === 'nurture'
+  ) {
     qs.set('preset', quickPreset.value)
   }
   if (dateFrom.value) qs.set('date_from', dateFrom.value)
@@ -420,7 +441,11 @@ async function reload() {
   try {
     const effectiveOp = operatorFilter.value || (quickPreset.value === 'mine' ? store.username || '' : '')
     const effectivePreset =
-      quickPreset.value === 'errors' || quickPreset.value === 'audit' || quickPreset.value === 'bot'
+      quickPreset.value === 'errors' ||
+      quickPreset.value === 'audit' ||
+      quickPreset.value === 'bot' ||
+      quickPreset.value === 'roles' ||
+      quickPreset.value === 'nurture'
         ? quickPreset.value
         : undefined
     const rows = await api.listLogs(1500, {
@@ -797,6 +822,30 @@ async function exportCsv() {
           >
             Bot 矩阵流水
           </button>
+          <button
+            type="button"
+            class="cursor-pointer rounded-[4px] px-2.5 py-0.5 text-[11.5px] font-medium transition-colors"
+            :class="
+              quickPreset === 'roles'
+                ? 'bg-violet-600 text-white'
+                : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
+            "
+            @click="setQuickPreset('roles')"
+          >
+            账号角色流水
+          </button>
+          <button
+            type="button"
+            class="cursor-pointer rounded-[4px] px-2.5 py-0.5 text-[11.5px] font-medium transition-colors"
+            :class="
+              quickPreset === 'nurture'
+                ? 'bg-emerald-600 text-white'
+                : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
+            "
+            @click="setQuickPreset('nurture')"
+          >
+            养号孵化流水
+          </button>
         </div>
         <div class="flex flex-wrap items-center gap-2.5 tabular-nums text-[11.5px] text-[var(--muted)]">
           <span>成功 <strong class="text-emerald-700 dark:text-emerald-400">{{ filteredSummary.ok }}</strong></span>
@@ -849,16 +898,26 @@ async function exportCsv() {
             <tr v-for="l in pageRows" :key="l.id">
               <td class="tabular-nums text-xs text-[var(--muted)]">{{ l.time }}</td>
               <td class="mono text-xs font-medium text-[var(--ink)]">
-                <button
-                  v-if="l.phone && l.phone.trim() !== '-'"
-                  type="button"
-                  class="cursor-pointer rounded px-1 py-0.5 text-left transition hover:bg-[var(--surface-hover)] hover:text-[var(--accent)]"
-                  :class="phoneFilter === l.phone ? 'bg-[var(--accent-soft)] text-[var(--accent)]' : ''"
-                  :title="phoneFilter === l.phone ? '点击取消按该账号筛选' : '点击仅查看该账号的日志'"
-                  @click="togglePhoneFilter(l.phone)"
-                >
-                  {{ l.phone }}
-                </button>
+                <div v-if="l.phone && l.phone.trim() !== '-'" class="group/ph inline-flex items-center gap-1">
+                  <button
+                    type="button"
+                    class="cursor-pointer rounded px-1 py-0.5 text-left transition hover:bg-[var(--surface-hover)] hover:text-[var(--accent)]"
+                    :class="phoneFilter === l.phone ? 'bg-[var(--accent-soft)] text-[var(--accent)]' : ''"
+                    :title="phoneFilter === l.phone ? '点击取消按该账号筛选' : '点击仅查看该账号的日志'"
+                    @click="togglePhoneFilter(l.phone)"
+                  >
+                    {{ l.phone }}
+                  </button>
+                  <button
+                    v-if="store.role !== 'support'"
+                    type="button"
+                    class="cursor-pointer rounded p-0.5 text-[var(--muted)] opacity-0 transition hover:bg-[var(--surface-hover)] hover:text-[var(--accent)] group-hover/ph:opacity-100"
+                    title="跳转至账号列表定位并排查该账号"
+                    @click="jumpToAccountFromLog(l.phone)"
+                  >
+                    <ArrowUpRight class="h-3 w-3" />
+                  </button>
+                </div>
                 <button
                   v-else
                   type="button"

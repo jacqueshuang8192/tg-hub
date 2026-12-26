@@ -329,6 +329,8 @@ pub struct StartLeaveReq {
     pub targets: Vec<BroadcastTarget>,
     pub interval: Option<u64>,
     pub interval_max: Option<u64>,
+    #[serde(default)]
+    pub force_leave_bound: bool,
 }
 
 pub async fn start_leave_task(
@@ -380,6 +382,7 @@ pub async fn start_leave_task(
         targets,
         interval,
         interval_max: req.interval_max,
+        force_leave_bound: req.force_leave_bound,
     };
     let name = req
         .name

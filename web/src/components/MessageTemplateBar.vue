@@ -458,9 +458,8 @@ async function translateCampaignCopy(targetLang: string, label: string) {
   }
 }
 
-/** 实时检测单花括号 Spintax 是否存在未闭合或多余的 `{` / `}`（自动跳过 `{{var}}` 模板变量），防错发乱码。 */
-const spintaxBraceWarning = computed<string>(() => {
-  const src = props.modelValue || ''
+function checkSpintaxBraceBalance(rawText: string): string {
+  const src = rawText || ''
   if (!src.includes('{') && !src.includes('}')) return ''
   const strippedVars = src.replace(/\{\{[a-zA-Z0-9_]+\}\}/g, '')
   let depth = 0
@@ -483,7 +482,43 @@ const spintaxBraceWarning = computed<string>(() => {
     return `Spintax 语法提醒：存在 ${extraClose} 个多余的 "}"，请检查括号配对`
   }
   return ''
+}
+
+/** 实时检测单花括号 Spintax 是否存在未闭合或多余的 `{` / `}`（自动跳过 `{{var}}` 模板变量），防错发乱码。 */
+const spintaxBraceWarning = computed<string>(() => checkSpintaxBraceBalance(props.modelValue || ''))
+const tplContentBraceWarning = computed<string>(() => checkSpintaxBraceBalance(tplContent.value || ''))
+
+const tplModalVariableChips = computed<{ token: string; label: string }[]>(() => {
+  if (tplCategory.value === 'broadcast') {
+    return [
+      { token: '{{group_title}}', label: '群名' },
+      { token: '{{date}}', label: '日期' },
+      { token: '{{time}}', label: '时间' },
+      { token: '{{rand4}}', label: '随机4码' },
+    ]
+  }
+  if (tplCategory.value === 'direct') {
+    return [
+      { token: '{{name}}', label: '对方昵称' },
+      { token: '{{username}}', label: '@用户名' },
+      { token: '{{date}}', label: '日期' },
+      { token: '{{time}}', label: '时间' },
+      { token: '{{rand4}}', label: '随机4码' },
+    ]
+  }
+  return [
+    { token: '{{name}}', label: '昵称' },
+    { token: '{{username}}', label: '@用户' },
+    { token: '{{group_title}}', label: '群名' },
+    { token: '{{date}}', label: '日期' },
+    { token: '{{time}}', label: '时间' },
+    { token: '{{rand4}}', label: '随机4码' },
+  ]
 })
+
+function insertModalToken(token: string) {
+  tplContent.value = `${tplContent.value || ''}${token}`
+}
 </script>
 
 <template>
@@ -686,7 +721,30 @@ const spintaxBraceWarning = computed<string>(() => {
             </div>
           </div>
           <div>
-            <label class="mb-1.5 block text-xs font-medium text-[var(--ink-secondary)]">模板文案内容</label>
+            <div class="mb-1.5 flex flex-wrap items-center justify-between gap-1">
+              <label class="block text-xs font-medium text-[var(--ink-secondary)]">模板文案内容</label>
+              <button
+                type="button"
+                class="cursor-pointer text-[11px] font-medium text-[var(--accent)] hover:underline"
+                title="插入 Spintax 随机问候示例"
+                @click="insertModalToken('{你好|您好|Hi}，')"
+              >
+                + 插入 {词A|词B}
+              </button>
+            </div>
+            <div class="mb-1.5 flex flex-wrap items-center gap-1">
+              <button
+                v-for="v in tplModalVariableChips"
+                :key="v.token"
+                type="button"
+                class="cursor-pointer rounded-[4px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-1.5 py-0.5 text-[10.5px] text-[var(--ink-secondary)] transition hover:border-[var(--accent)] hover:text-[var(--accent)]"
+                :title="`插入变量 ${v.token}`"
+                @click="insertModalToken(v.token)"
+              >
+                <code class="mono">{{ v.token }}</code>
+                <span class="ml-0.5 text-[10px] text-[var(--muted)]">{{ v.label }}</span>
+              </button>
+            </div>
             <textarea
               v-model="tplContent"
               rows="4"
@@ -694,6 +752,12 @@ const spintaxBraceWarning = computed<string>(() => {
               class="textarea text-xs"
               placeholder="支持 {你好|您好} Spintax 随机词与 {{rand4}} 随机后缀"
             ></textarea>
+            <div
+              v-if="tplContentBraceWarning"
+              class="mt-1.5 rounded-[5px] border border-amber-300/80 bg-amber-50/80 px-2 py-1 text-[11px] font-medium text-amber-800 dark:border-amber-500/35 dark:bg-amber-500/10 dark:text-amber-200"
+            >
+              ⚠ {{ tplContentBraceWarning }}
+            </div>
           </div>
         </div>
         <div class="mt-5 flex justify-end gap-2">

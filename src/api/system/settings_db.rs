@@ -309,6 +309,57 @@ pub async fn save_settings(
     if settings.new_account_protect_days > 365 {
         return Err(AppError::bad_request("新号孵化保护天数不能超过 365 天"));
     }
+    settings.auto_nurture_tag = settings
+        .auto_nurture_tag
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(40)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if settings.auto_nurture_tag.is_empty() {
+        settings.auto_nurture_tag = "孵化中".to_string();
+    }
+    settings.auto_nurture_graduate_tag = settings
+        .auto_nurture_graduate_tag
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(40)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    settings.auto_nurture_graduate_days = settings.auto_nurture_graduate_days.clamp(1, 90);
+    settings.auto_nurture_daily_time = settings.auto_nurture_daily_time.trim().to_string();
+    if settings.auto_nurture_enabled || !settings.auto_nurture_daily_time.is_empty() {
+        settings.auto_nurture_daily_time = parse_strict_hhmm(
+            &settings.auto_nurture_daily_time,
+            "新号自动孵化每日执行时间格式无效，请使用 HH:MM",
+        )?;
+    }
+    settings.auto_nurture_channels = settings
+        .auto_nurture_channels
+        .into_iter()
+        .map(|s| {
+            s.trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(128)
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .take(30)
+        .collect();
+    if settings.auto_nurture_channels.is_empty() {
+        settings.auto_nurture_channels = vec!["@telegram".to_string(), "@durov".to_string()];
+    }
     if !(10..=100).contains(&settings.new_account_quota_percent) {
         return Err(AppError::bad_request("新号保护配额折算比例需在 10%–100% 之间"));
     }
@@ -939,11 +990,23 @@ pub async fn migrate_from_sqlite_handler(
     }
 
     let mut bot_parts: Vec<String> = Vec::new();
+    if report.account_roles > 0 {
+        bot_parts.push(format!("账号角色 {} 个", report.account_roles));
+    }
+    if report.role_digest_drafts > 0 {
+        bot_parts.push(format!("日报草稿 {} 条", report.role_digest_drafts));
+    }
     if report.managed_bots > 0 {
         bot_parts.push(format!("托管 Bot {} 个", report.managed_bots));
     }
     if report.bot_subscribers > 0 {
         bot_parts.push(format!("Bot 订阅者 {} 条", report.bot_subscribers));
+    }
+    if report.bot_chat_messages > 0 {
+        bot_parts.push(format!("Bot 客服消息 {} 条", report.bot_chat_messages));
+    }
+    if report.lead_timeline_events > 0 {
+        bot_parts.push(format!("跟进轨迹 {} 条", report.lead_timeline_events));
     }
     if report.pending_bot_auto_deletes > 0 {
         bot_parts.push(format!("Bot 待自毁 {} 条", report.pending_bot_auto_deletes));

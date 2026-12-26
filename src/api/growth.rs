@@ -10,6 +10,7 @@ use std::collections::HashSet;
 use axum::Json;
 use axum::extract::{Extension, Path, State};
 use serde::Deserialize;
+use serde_json::json;
 
 use crate::api::AppState;
 use crate::auth::AuthPrincipal;
@@ -1553,4 +1554,117 @@ pub async fn start_clean_dialogs_task(
         &principal.username,
     );
     Ok(Json(task))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RelaySourceHealthQuery {
+    #[serde(default)]
+    pub source_key: Option<String>,
+}
+
+/// 查询 7×24 频道搬运各监听源的运行健康度、累计产出、过滤数与断更静默时长（`GET /api/relay/source-health`）。
+pub async fn list_relay_source_health_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> AppResult<Json<serde_json::Value>> {
+    let storage = state.storage.clone();
+    let principal_b = principal.clone();
+    let res = tokio::task::spawn_blocking(move || -> AppResult<serde_json::Value> {
+        let raw = storage.list_relay_source_health()?;
+        let filtered: Vec<crate::models::RelaySourceHealthRecord> =
+            if principal_b.is_account_scoped() {
+                let allowed_ids: std::collections::HashSet<String> = storage
+                    .list_accounts()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|a| principal_b.allows_account(a))
+                    .map(|a| a.id)
+                    .collect();
+                raw.into_iter()
+                    .filter(|x| !x.account_id.is_empty() && allowed_ids.contains(&x.account_id))
+                    .collect()
+            } else {
+                raw
+            };
+        let now_dt = chrono::Local::now().naive_local();
+        let mut error_sources = 0usize;
+        let mut silent_24h_sources = 0usize;
+        let mut items = Vec::with_capacity(filtered.len());
+        for rec in filtered {
+            if rec.consecutive_errors >= 2 {
+                error_sources += 1;
+            }
+            let ref_ts = if !rec.last_post_at.trim().is_empty() {
+                rec.last_post_at.trim()
+            } else {
+                rec.last_checked_at.trim()
+            };
+            let silent_hours =
+                chrono::NaiveDateTime::parse_from_str(ref_ts, "%Y-%m-%d %H:%M:%S")
+                    .ok()
+                    .map(|dt| (now_dt - dt).num_hours().max(0));
+            if rec.consecutive_errors == 0 && silent_hours.is_some_and(|h| h >= 24) {
+                silent_24h_sources += 1;
+            }
+            items.push(json!({
+                "source_key": rec.source_key,
+                "group_id": rec.group_id,
+                "topic_id": rec.topic_id,
+                "group_title": rec.group_title,
+                "account_id": rec.account_id,
+                "account_label": rec.account_label,
+                "relayed_count": rec.relayed_count,
+                "skipped_count": rec.skipped_count,
+                "consecutive_errors": rec.consecutive_errors,
+                "last_post_at": rec.last_post_at,
+                "last_checked_at": rec.last_checked_at,
+                "last_error": rec.last_error,
+                "silent_hours": silent_hours,
+            }));
+        }
+        Ok(json!({
+            "ok": true,
+            "total_sources": items.len(),
+            "error_sources": error_sources,
+            "silent_24h_sources": silent_24h_sources,
+            "items": items,
+        }))
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("加载频道搬运源健康度失败: {e}")))??;
+    Ok(Json(res))
+}
+
+/// 清理单条或全部已归档的频道搬运源健康记录（`DELETE /api/relay/source-health?source_key=...`）。
+pub async fn clear_relay_source_health_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    axum::extract::Query(q): axum::extract::Query<RelaySourceHealthQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    let storage = state.storage.clone();
+    let principal_b = principal.clone();
+    let removed = tokio::task::spawn_blocking(move || -> AppResult<usize> {
+        let scope_set: Option<std::collections::HashSet<String>> =
+            if principal_b.is_account_scoped() {
+                Some(
+                    storage
+                        .list_accounts()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|a| principal_b.allows_account(a))
+                        .map(|a| a.id)
+                        .collect(),
+                )
+            } else {
+                None
+            };
+        let sk = q.source_key.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        storage.remove_relay_source_health(sk, scope_set.as_ref())
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("清理频道搬运源健康度失败: {e}")))??;
+    Ok(Json(json!({
+        "ok": true,
+        "removed": removed,
+    })))
 }

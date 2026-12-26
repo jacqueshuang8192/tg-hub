@@ -257,6 +257,8 @@ pub struct LeaveGroupsTaskConfig {
     pub interval: u64,
     #[serde(default)]
     pub interval_max: Option<u64>,
+    #[serde(default)]
+    pub force_leave_bound: bool,
 }
 
 /// 一键静音并归档对话任务配置（支持单账号与多账号批量静音归档）。

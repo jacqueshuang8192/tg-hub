@@ -8213,6 +8213,7 @@ pub struct BotRunnerManager {
     active: Mutex<HashMap<String, CancellationToken>>,
     event_seq: AtomicU64,
     events: Mutex<HashMap<String, VecDeque<(u64, BotActivityEvent)>>>,
+    storage: Mutex<Option<Arc<Storage>>>,
     flood_windows: Mutex<HashMap<(String, i64, i64), VecDeque<i64>>>,
     rule_cooldowns: Mutex<HashMap<(String, i64, String), i64>>,
     ai_memory: Mutex<HashMap<(String, i64), VecDeque<(bool, String)>>>,
@@ -8231,6 +8232,7 @@ impl BotRunnerManager {
                 active: Mutex::new(HashMap::new()),
                 event_seq: AtomicU64::new(1),
                 events: Mutex::new(HashMap::new()),
+                storage: Mutex::new(None),
                 flood_windows: Mutex::new(HashMap::new()),
                 rule_cooldowns: Mutex::new(HashMap::new()),
                 ai_memory: Mutex::new(HashMap::new()),
@@ -8249,6 +8251,7 @@ impl BotRunnerManager {
             active: Mutex::new(HashMap::new()),
             event_seq: AtomicU64::new(1),
             events: Mutex::new(HashMap::new()),
+            storage: Mutex::new(None),
             flood_windows: Mutex::new(HashMap::new()),
             rule_cooldowns: Mutex::new(HashMap::new()),
             ai_memory: Mutex::new(HashMap::new()),
@@ -8421,14 +8424,114 @@ impl BotRunnerManager {
         q.len() > threshold
     }
 
+    /// 绑定持久化存储实例，使所有 Bot 双向对话自动落盘留存（跨重启不丢失）。
+    pub fn attach_storage(&self, storage: Arc<Storage>) {
+        let mut guard = self.storage.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(storage);
+    }
+
     pub fn record_event(&self, ev: BotActivityEvent) {
         const MAX_EVENTS_PER_BOT: usize = 100;
+        let persist_msg = if ev.chat_id != 0
+            && ev.kind != "agent_reply"
+            && matches!(
+                ev.kind.as_str(),
+                "message"
+                    | "callback"
+                    | "reply"
+                    | "ai_reply"
+                    | "manual"
+                    | "admin_reply"
+                    | "business_owner"
+                    | "relay"
+                    | "payment"
+                    | "join_request"
+                    | "business_in"
+                    | "business_out"
+                    | "off_hours"
+            )
+        {
+            let norm_kind = match ev.kind.as_str() {
+                "reply" | "off_hours" => "auto_reply",
+                "manual" | "business_out" | "admin_reply" | "business_owner" | "relay" => {
+                    "agent_reply"
+                }
+                "business_in" => "message",
+                other => other,
+            };
+            let body = if !ev.text.trim().is_empty() {
+                ev.text.clone()
+            } else {
+                ev.note.clone()
+            };
+            let media_lbl = match ev.chat_type.as_str() {
+                "photo" => "图片".to_string(),
+                "document" => "附件".to_string(),
+                "poll" => "投票".to_string(),
+                _ => String::new(),
+            };
+            Some(crate::models::BotChatMessageRecord {
+                id: ev.id.clone(),
+                bot_id: ev.bot_id.clone(),
+                chat_id: ev.chat_id,
+                chat_title: ev.sender_name.clone(),
+                username: ev.username.clone(),
+                direction: ev.direction.clone(),
+                sender_name: if ev.direction == "out" {
+                    if norm_kind == "ai_reply" {
+                        "Bot AI 客服".to_string()
+                    } else if norm_kind == "auto_reply" {
+                        "Bot 自动回复".to_string()
+                    } else if ev.kind == "admin_reply" {
+                        "客服群代回".to_string()
+                    } else if ev.kind == "business_owner" {
+                        "商业号主".to_string()
+                    } else {
+                        "人工坐席".to_string()
+                    }
+                } else {
+                    ev.sender_name.clone()
+                },
+                kind: norm_kind.to_string(),
+                text: body,
+                media_label: media_lbl,
+                tg_message_id: if ev.message_id > 0 {
+                    Some(ev.message_id)
+                } else {
+                    None
+                },
+                read: ev.direction == "out",
+                created_at: ev.created_at.clone(),
+            })
+        } else {
+            None
+        };
+
         let seq = self.event_seq.fetch_add(1, Ordering::Relaxed);
-        let mut guard = self.events.lock().unwrap_or_else(|e| e.into_inner());
-        let q = guard.entry(ev.bot_id.clone()).or_default();
-        q.push_front((seq, ev));
-        while q.len() > MAX_EVENTS_PER_BOT {
-            q.pop_back();
+        {
+            let mut guard = self.events.lock().unwrap_or_else(|e| e.into_inner());
+            let q = guard.entry(ev.bot_id.clone()).or_default();
+            q.push_front((seq, ev));
+            while q.len() > MAX_EVENTS_PER_BOT {
+                q.pop_back();
+            }
+        }
+
+        if let Some(record) = persist_msg {
+            let st_opt = self
+                .storage
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(st) = st_opt {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn_blocking(move || {
+                        let _ = st.append_bot_chat_message(record);
+                    });
+                } else {
+                    let _ = st.append_bot_chat_message(record);
+                }
+            }
         }
     }
 
@@ -8908,6 +9011,7 @@ impl BotRunnerManager {
         storage: Arc<Storage>,
         shutdown_cancel: CancellationToken,
     ) {
+        self.attach_storage(Arc::clone(&storage));
         let Ok(bots) = storage.list_managed_bots() else {
             return;
         };
@@ -9367,6 +9471,7 @@ pub async fn process_bot_updates_batch_with_mode(
     if updates.is_empty() {
         return;
     }
+    BotRunnerManager::global().attach_storage(Arc::clone(storage));
     let bot_id = bot.id.clone();
     let mut max_uid = bot.last_update_id;
     let mut received_delta = 0u64;
@@ -10022,6 +10127,13 @@ pub async fn process_bot_updates_batch_with_mode(
                                     created_at: now.clone(),
                                     updated_at: now.clone(),
                                 }]);
+                                let _ = storage.append_lead_timeline_event(
+                                    user_id,
+                                    "bot_interact",
+                                    "Bot 入群申请自动入池",
+                                    &format!("申请加入「{req_chat_title}」"),
+                                    &bot.display_label(),
+                                );
                             }
 
                             let jr_photo = {
@@ -10571,6 +10683,13 @@ pub async fn process_bot_updates_batch_with_mode(
                                 created_at: now.clone(),
                                 updated_at: now.clone(),
                             }]);
+                            let _ = storage.append_lead_timeline_event(
+                                uid,
+                                "stars_paid",
+                                "Telegram Stars 支付成交",
+                                &format!("{total_amount} {currency} · {inv_payload}"),
+                                &bot.display_label(),
+                            );
                         }
                         if pay_chat_id != 0 && !bot.stars_fulfillment_text.trim().is_empty() {
                             let rendered = render_bot_payment_fulfillment_template_for_mode(

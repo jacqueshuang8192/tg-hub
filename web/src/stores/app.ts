@@ -50,16 +50,26 @@ export interface ConfirmOptions {
 }
 
 export interface AccountsPresetFilter {
-  status?: 'all' | 'valid' | 'restricted' | 'invalid' | 'unchecked' | 'low_health'
+  status?:
+    | 'all'
+    | 'valid'
+    | 'restricted'
+    | 'invalid'
+    | 'unchecked'
+    | 'low_health'
+    | 'role_conflict'
+    | 'crowded_proxy'
+    | 'quota_high'
   tag?: string
   proxyHost?: string
   search?: string
   sortBy?: 'default' | 'health_asc' | 'health_desc' | 'warmup_desc' | 'quota_desc'
   openProxyPool?: boolean
+  proxyPoolSearch?: string
 }
 
 export interface LogsPresetFilter {
-  quickPreset?: 'all' | 'errors' | 'mine' | 'audit' | 'bot'
+  quickPreset?: 'all' | 'errors' | 'mine' | 'audit' | 'bot' | 'roles' | 'nurture'
   operator?: string
   phone?: string
   search?: string
@@ -68,7 +78,7 @@ export interface LogsPresetFilter {
 
 export interface GroupDirPresetFilter {
   search?: string
-  scope?: 'all' | 'postable' | 'overlap' | 'groups' | 'channels' | 'forum' | 'low_health'
+  scope?: 'all' | 'postable' | 'overlap' | 'bound' | 'groups' | 'channels' | 'forum' | 'low_health'
   tag?: string
 }
 
@@ -141,6 +151,7 @@ export const store = reactive({
   accountRolesMap: {} as Record<string, AccountRoleBadge[]>,
   runningRoleIds: [] as string[],
   roleInviteLedgerCounts: {} as Record<string, number>,
+  roleDigestSeenCounts: {} as Record<string, number>,
   roleConflicts: [] as AccountRoleConflict[],
   roleSourceHealthMap: {} as Record<string, RoleSourceHealthRecord[]>,
   roleDigestDrafts: [] as RoleDigestDraft[],
@@ -202,21 +213,40 @@ export const store = reactive({
     name: string
     config: Record<string, any>
   } | null,
-  /** 由「账号管理」勾选批量账号一键带入养号/改资料/加群/自动回复的一次性账号 ID 载体 */
+  /** 由「账号管理」勾选批量账号一键带入养号/改资料/加群/自动回复/私信发送号池的一次性账号 ID 载体 */
   preselectedAccounts: null as {
-    target: 'warmup' | 'profile' | 'join' | 'auto_reply'
+    target: 'warmup' | 'profile' | 'join' | 'auto_reply' | 'direct_list' | 'direct_batch'
     ids: string[]
   } | null,
   /** 由「账号管理」勾选批量账号一键带入「账号角色矩阵」新建角色的一次性账号 ID 载体 */
   rolesDraftAccountIds: [] as string[],
+  /** 由「CRM 线索池」一键转交高意向线索给「账号角色矩阵 · 拉群专员」的一次性载体 */
+  rolesDraftInvite: null as { targets: string[]; leadTag?: string } | null,
+  /** 由「群组资产库」防撞车一键带入「账号角色矩阵 · 气氛活跃员 / 每日信息收集员」的目标群载体 */
+  rolesDraftTargetGroups: null as {
+    roleType: 'engager' | 'collector'
+    targets: import('../api/client').BroadcastTarget[]
+  } | null,
   /** 由「运营驾驶舱」点击「立即审核日报草稿」直达「账号角色矩阵」并自动打开草稿箱弹窗 */
   rolesOpenDrafts: false as boolean,
+  /** 由「任务详情弹窗」点击「直达所属角色」定位指定角色方案的一次性搜索词 */
+  rolesPresetSearch: '' as string,
+  /** 由「全站运维体检」点击「修复角色」直达「需关注 / 异常」角色列表的一次性状态筛选 */
+  rolesPresetStatus: '' as '' | 'all' | 'scheduled' | 'degraded' | 'disabled',
+  /** 由 ⌘K 或运维体检直达「自动回复 → 未命中私信盲区雷达」弹窗 */
+  autoReplyOpenUnmatched: false as boolean,
+  /** 由 ⌘K 或运维体检直达「频道搬运 → 监听源健康度与断更诊断」弹窗 */
+  relayOpenSourceHealth: false as boolean,
+  /** 由 ⌘K 直达「运营驾驶舱 → 全渠道经营复盘报告 & 毒代理风控溯源」弹窗 */
+  dashboardOpenRiskReport: false as boolean,
   /** ⌘K 命令面板直达指定托管 Bot 或多 Bot 全局大屏的一次性跳转指令 */
   botsPresetAction: null as {
     botId?: string
     openGlobalFeed?: boolean
     openMatrixAnalytics?: boolean
     openSubSearch?: boolean
+    openChatInbox?: boolean
+    chatInboxAllUnread?: boolean
   } | null,
   confirmDialog: null as ConfirmOptions | null,
 })
@@ -261,6 +291,7 @@ export function clearSessionState() {
   store.accountRolesMap = {}
   store.runningRoleIds = []
   store.roleInviteLedgerCounts = {}
+  store.roleDigestSeenCounts = {}
   store.roleConflicts = []
   store.roleSourceHealthMap = {}
   store.roleDigestDrafts = []
@@ -299,7 +330,14 @@ export function clearSessionState() {
   store.taskEditLoad = null
   store.preselectedAccounts = null
   store.rolesDraftAccountIds = []
+  store.rolesDraftInvite = null
+  store.rolesDraftTargetGroups = null
   store.rolesOpenDrafts = false
+  store.rolesPresetSearch = ''
+  store.rolesPresetStatus = ''
+  store.autoReplyOpenUnmatched = false
+  store.relayOpenSourceHealth = false
+  store.dashboardOpenRiskReport = false
   store.botsPresetAction = null
   if (confirmResolver) {
     confirmResolver(false)
@@ -467,6 +505,7 @@ export async function refreshAll() {
     store.accountRolesMap = accountRolesRes.account_roles_map || {}
     store.runningRoleIds = accountRolesRes.running_role_ids || []
     store.roleInviteLedgerCounts = accountRolesRes.invite_ledger_counts || {}
+    store.roleDigestSeenCounts = accountRolesRes.digest_seen_counts || {}
     store.roleConflicts = accountRolesRes.conflicts || []
     store.roleSourceHealthMap = accountRolesRes.source_health_map || {}
     store.roleDigestDrafts = accountRolesRes.drafts || []
@@ -553,6 +592,7 @@ export async function refreshAccountRoles() {
     store.accountRolesMap = {}
     store.runningRoleIds = []
     store.roleInviteLedgerCounts = {}
+    store.roleDigestSeenCounts = {}
     store.roleConflicts = []
     store.roleSourceHealthMap = {}
     store.roleDigestDrafts = []
@@ -567,6 +607,7 @@ export async function refreshAccountRoles() {
     store.accountRolesMap = next.account_roles_map || {}
     store.runningRoleIds = next.running_role_ids || []
     store.roleInviteLedgerCounts = next.invite_ledger_counts || {}
+    store.roleDigestSeenCounts = next.digest_seen_counts || {}
     store.roleConflicts = next.conflicts || []
     store.roleSourceHealthMap = next.source_health_map || {}
     store.roleDigestDrafts = next.drafts || []

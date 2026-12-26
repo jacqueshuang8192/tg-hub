@@ -859,8 +859,8 @@ pub async fn leave_dead_groups(
     // 将全账号群缓存与预设反查卸载至阻塞线程池，避免在大号池场景阻塞 Tokio 异步工作线程
     let storage = state.storage.clone();
     let principal_for_blocking = principal.clone();
-    let (targets, skipped_creators) =
-        tokio::task::spawn_blocking(move || -> AppResult<(Vec<BroadcastTarget>, usize)> {
+    let (targets, skipped_creators, skipped_protected) =
+        tokio::task::spawn_blocking(move || -> AppResult<(Vec<BroadcastTarget>, usize, usize)> {
             let accounts: Vec<crate::models::AccountRecord> = storage
                 .list_accounts()?
                 .into_iter()
@@ -870,6 +870,8 @@ pub async fn leave_dead_groups(
                 std::collections::HashSet::new();
             let mut targets: Vec<BroadcastTarget> = Vec::new();
             let mut skipped_creators = 0usize;
+            let mut skipped_protected = 0usize;
+            let protected_bindings = storage.collect_protected_group_bindings();
 
             for acc in &accounts {
                 if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
@@ -889,6 +891,11 @@ pub async fn leave_dead_groups(
                             skipped_creators += 1;
                             continue;
                         }
+                        if protected_bindings.contains_key(&(acc.id.clone(), g.id)) {
+                            seen_pairs.insert((acc.id.clone(), g.id));
+                            skipped_protected += 1;
+                            continue;
+                        }
                         if seen_pairs.insert((acc.id.clone(), g.id)) {
                             targets.push(BroadcastTarget {
                                 account_id: acc.id.clone(),
@@ -901,7 +908,7 @@ pub async fn leave_dead_groups(
                                 topic_id: None,
                             });
                             if targets.len() >= 10_000 {
-                                return Ok((targets, skipped_creators));
+                                return Ok((targets, skipped_creators, skipped_protected));
                             }
                         }
                     }
@@ -924,25 +931,36 @@ pub async fn leave_dead_groups(
                         let matched = id_set.contains(&t.group_id)
                             || (!norm_titles.is_empty()
                                 && norm_titles.contains(&t.group_title.trim().to_lowercase()));
-                        if matched && seen_pairs.insert((t.account_id.clone(), t.group_id)) {
+                        if !matched {
+                            continue;
+                        }
+                        if protected_bindings.contains_key(&(t.account_id.clone(), t.group_id)) {
+                            if seen_pairs.insert((t.account_id.clone(), t.group_id)) {
+                                skipped_protected += 1;
+                            }
+                            continue;
+                        }
+                        if seen_pairs.insert((t.account_id.clone(), t.group_id)) {
                             let mut target = t;
                             target.topic_id = None;
                             targets.push(target);
                             if targets.len() >= 10_000 {
-                                return Ok((targets, skipped_creators));
+                                return Ok((targets, skipped_creators, skipped_protected));
                             }
                         }
                     }
                 }
             }
-            Ok((targets, skipped_creators))
+            Ok((targets, skipped_creators, skipped_protected))
         })
         .await
         .map_err(|e| AppError::internal(format!("检索待退死群线程异常: {e}")))??;
 
     if targets.is_empty() {
-        return Err(AppError::bad_request(if skipped_creators > 0 {
-            format!("命中的 {skipped_creators} 个死群均为当前账号自建群主，已自动跳过保护")
+        return Err(AppError::bad_request(if skipped_creators > 0 || skipped_protected > 0 {
+            format!(
+                "命中的死群均已受安全护栏自动跳过保护（自建群主 {skipped_creators} 个，角色/搬运/定时在用绑定 {skipped_protected} 个）"
+            )
         } else {
             "未在已加群缓存或目标预设中匹配到可退出的死群（请先在账号管理刷新已加群列表）".to_string()
         }));
@@ -955,6 +973,7 @@ pub async fn leave_dead_groups(
         targets,
         interval,
         interval_max,
+        force_leave_bound: false,
     };
     let task_name = format!(
         "[死群治理] 批量退群 {} 个 · {}",
@@ -972,13 +991,16 @@ pub async fn leave_dead_groups(
         "-",
         "一键退出死群",
         "成功",
-        &format!("已启动批量退群任务（{target_count} 个目标，跳过群主 {skipped_creators} 个）"),
+        &format!(
+            "已启动批量退群任务（{target_count} 个目标，跳过群主 {skipped_creators} 个、在用绑定 {skipped_protected} 个）"
+        ),
         &principal.username,
     );
     Ok(Json(json!({
         "task": task,
         "target_count": target_count,
         "skipped_creators": skipped_creators,
+        "skipped_protected": skipped_protected,
     })))
 }
 

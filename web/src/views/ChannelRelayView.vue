@@ -6,7 +6,7 @@
  * 顺序文本替换（如替换 @handle）、自动剥离外链水印、无痕复制转发、追加自有尾部文案以及 AI 自动洗稿。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { AlertTriangle, Bookmark, Bot, ChevronDown, CopyPlus, Download, FlaskConical, FolderOpen, Pencil, Play, Plus, Repeat, Save, Sparkles, Square, Trash2, Upload, X } from 'lucide-vue-next'
+import { Activity, AlertTriangle, Bookmark, Bot, ChevronDown, CopyPlus, Download, FlaskConical, FolderOpen, Pencil, Play, Plus, RefreshCw, Repeat, Save, Sparkles, Square, Trash2, Upload, X } from 'lucide-vue-next'
 import {
   api,
   buildStandbyTagOptions,
@@ -19,11 +19,13 @@ import {
   type ForumTopicInfo,
   type ManagedBotView,
   type RelayPreset,
+  type RelaySourceHealthItem,
   type TaskRecord,
   type TextReplacementRule,
 } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
 import TargetPickerModal from '../components/TargetPickerModal.vue'
+import { useEscapeKey } from '../composables/useEscapeKey'
 import { askConfirm, store, toast } from '../stores/app'
 
 const taskName = ref('')
@@ -270,6 +272,118 @@ const presetBusy = computed(
 let relayPresetsSeq = 0
 let previewSeq = 0
 
+// 7×24 频道搬运监听源运行健康度与断更诊断
+const sourceHealthOpen = ref(false)
+const sourceHealthLoading = ref(false)
+const sourceHealthClearing = ref(false)
+const sourceHealthItems = ref<RelaySourceHealthItem[]>([])
+const relayErrorSourceCount = ref(0)
+const relaySilentSourceCount = ref(0)
+
+useEscapeKey(
+  () => sourceHealthOpen.value,
+  () => {
+    sourceHealthOpen.value = false
+  },
+)
+
+async function loadRelaySourceHealth(silent = false) {
+  if (!silent) sourceHealthLoading.value = true
+  try {
+    const res = await api.listRelaySourceHealth()
+    if (isUnmounted) return
+    sourceHealthItems.value = Array.isArray(res.items) ? res.items : []
+    relayErrorSourceCount.value = res.error_sources || 0
+    relaySilentSourceCount.value = res.silent_24h_sources || 0
+  } catch (e: any) {
+    if (!silent && !isUnmounted) toast(e?.message || '读取搬运监听源健康度失败', 'error')
+  } finally {
+    if (!silent && !isUnmounted) sourceHealthLoading.value = false
+  }
+}
+
+function openRelaySourceHealthModal() {
+  sourceHealthOpen.value = true
+  void loadRelaySourceHealth(false)
+}
+
+function relayComposerSourceMatchesHealth(src: BroadcastTarget, item: RelaySourceHealthItem): boolean {
+  const srcTopic = src.topic_id && Number(src.topic_id) > 0 ? Math.floor(Number(src.topic_id)) : 0
+  const itemTopic = item.topic_id && Number(item.topic_id) > 0 ? Math.floor(Number(item.topic_id)) : 0
+  return src.group_id === item.group_id && srcTopic === itemTopic
+}
+
+function isHealthSourceInComposer(item: RelaySourceHealthItem): boolean {
+  return sources.value.some((s) => relayComposerSourceMatchesHealth(s, item))
+}
+
+function removeHealthSourceFromComposer(item: RelaySourceHealthItem) {
+  const before = sources.value.length
+  sources.value = sources.value.filter((s) => !relayComposerSourceMatchesHealth(s, item))
+  if (sources.value.length < before) {
+    toast(`已从当前搬运表单移除监听源「${item.group_title || item.group_id}」`, 'info')
+  }
+}
+
+const faultySourcesInComposerCount = computed(() => {
+  const faultyItems = sourceHealthItems.value.filter(
+    (it) => it.consecutive_errors >= 2 || (it.silent_hours != null && it.silent_hours >= 72),
+  )
+  if (faultyItems.length === 0 || sources.value.length === 0) return 0
+  return sources.value.filter((s) =>
+    faultyItems.some((it) => relayComposerSourceMatchesHealth(s, it)),
+  ).length
+})
+
+function pruneFaultySourcesFromComposer() {
+  const faultyItems = sourceHealthItems.value.filter(
+    (it) => it.consecutive_errors >= 2 || (it.silent_hours != null && it.silent_hours >= 72),
+  )
+  if (faultyItems.length === 0) return
+  const before = sources.value.length
+  sources.value = sources.value.filter(
+    (s) => !faultyItems.some((it) => relayComposerSourceMatchesHealth(s, it)),
+  )
+  const removed = before - sources.value.length
+  if (removed > 0) {
+    toast(`已从当前搬运表单一键剔除 ${removed} 个连续报错/长期断更监听源`, 'success')
+  }
+}
+
+async function dismissRelaySourceHealth(sourceKey: string) {
+  try {
+    await api.clearRelaySourceHealth(sourceKey)
+    if (isUnmounted) return
+    await loadRelaySourceHealth(true)
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '移除监听源健康记录失败', 'error')
+  }
+}
+
+async function clearAllRelaySourceHealth() {
+  if (sourceHealthClearing.value || sourceHealthItems.value.length === 0) return
+  sourceHealthClearing.value = true
+  try {
+    const ok = await askConfirm({
+      title: '清空监听源健康历史',
+      message: `确定清空全部 ${sourceHealthItems.value.length} 个搬运监听源的累计产出与巡检记录？在跑任务将在下一轮轮询自动重新建档。`,
+      confirmText: '确认清空',
+      danger: true,
+    })
+    if (!ok || isUnmounted) return
+    await api.clearRelaySourceHealth()
+    if (isUnmounted) return
+    sourceHealthItems.value = []
+    relayErrorSourceCount.value = 0
+    relaySilentSourceCount.value = 0
+    toast('已清空搬运监听源健康台账', 'info')
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '清空失败', 'error')
+  } finally {
+    if (!isUnmounted) sourceHealthClearing.value = false
+  }
+}
+
 async function loadRelayPresets(silent = true) {
   const seq = ++relayPresetsSeq
   try {
@@ -331,9 +445,27 @@ function consumeRelayDraftHandoffs() {
   }
 }
 
+function consumeRelaySourceHealthTrigger() {
+  if (!store.relayOpenSourceHealth) return
+  store.relayOpenSourceHealth = false
+  openRelaySourceHealthModal()
+}
+
+watch(
+  () => store.relayOpenSourceHealth,
+  (val) => {
+    if (val) consumeRelaySourceHealthTrigger()
+  },
+)
+
 onMounted(() => {
   loadRelayPresets(true)
   loadAvailableBots()
+  if (store.relayOpenSourceHealth) {
+    consumeRelaySourceHealthTrigger()
+  } else {
+    void loadRelaySourceHealth(true)
+  }
   consumeRelayTaskEditLoad()
   consumeRelayDraftHandoffs()
 })
@@ -1132,7 +1264,34 @@ async function del(id: string) {
             持续监听源频道/源群新帖（支持多图相册组与跨号媒体直传）；容器重启自动断点续传，支持无痕复制、外链剥离、品牌词替换与大模型自动洗稿翻译。
           </p>
         </div>
-        <div class="flex shrink-0 items-center gap-2">
+        <div class="flex shrink-0 flex-wrap items-center gap-2">
+          <button
+            type="button"
+            class="btn"
+            title="查看各监听源频道的累计搬运产出、连续拉取报错与 >24h 断更静默状态"
+            @click="openRelaySourceHealthModal"
+          >
+            <Activity
+              class="h-3.5 w-3.5"
+              :class="
+                relayErrorSourceCount > 0
+                  ? 'text-rose-500'
+                  : relaySilentSourceCount > 0
+                    ? 'text-amber-500'
+                    : 'text-emerald-600 dark:text-emerald-400'
+              "
+            />
+            监听源健康诊断
+            <span v-if="relayErrorSourceCount > 0" class="badge badge-red tabular-nums">
+              异常 {{ relayErrorSourceCount }}
+            </span>
+            <span v-else-if="relaySilentSourceCount > 0" class="badge badge-amber tabular-nums">
+              断更 {{ relaySilentSourceCount }}
+            </span>
+            <span v-else-if="sourceHealthItems.length > 0" class="badge badge-gray tabular-nums">
+              {{ sourceHealthItems.length }}
+            </span>
+          </button>
           <button type="button" class="btn" @click="showPreviewBox = !showPreviewBox">
             <FlaskConical class="h-3.5 w-3.5 text-[var(--accent)]" />
             {{ showPreviewBox ? '收起规则预览' : '测试过滤与洗稿' }}
@@ -2018,5 +2177,122 @@ async function del(id: string) {
       @close="targetPickerOpen = false"
       @confirm="onPickTargets"
     />
+
+    <!-- 7×24 频道搬运监听源健康度与断更诊断弹窗 -->
+    <div
+      v-if="sourceHealthOpen"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs"
+      @click.self="sourceHealthOpen = false"
+    >
+      <div class="card flex max-h-[82vh] w-full max-w-3xl flex-col overflow-hidden">
+        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] px-5 py-3.5">
+          <div>
+            <h4 class="text-sm font-semibold text-[var(--ink)]">
+              监听源健康度与断更诊断（共 {{ sourceHealthItems.length }} 个监听源）
+            </h4>
+            <p class="mt-0.5 text-xs text-[var(--muted)]">
+              实时追踪各上游源频道的成功搬运产出、过滤跳过量、失联报错与超过 24 小时断更静默状态，及时剔除死源或更换读取号。
+            </p>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button
+              v-if="faultySourcesInComposerCount > 0"
+              type="button"
+              class="btn btn-primary btn-xs"
+              title="将连续报错 ≥2 次或断更 ≥72 小时的异常监听源从当前搬运表单中一键剔除"
+              @click="pruneFaultySourcesFromComposer"
+            >
+              表单剔除异常源 ({{ faultySourcesInComposerCount }})
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs"
+              :disabled="sourceHealthLoading"
+              @click="loadRelaySourceHealth(false)"
+            >
+              <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': sourceHealthLoading }" />
+              刷新
+            </button>
+            <button
+              v-if="sourceHealthItems.length > 0"
+              type="button"
+              class="btn btn-danger btn-xs"
+              :disabled="sourceHealthClearing"
+              @click="clearAllRelaySourceHealth"
+            >
+              <Trash2 class="h-3.5 w-3.5" />
+              清空记录
+            </button>
+            <button type="button" class="btn btn-ghost btn-xs" @click="sourceHealthOpen = false">
+              <X class="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        <div class="flex-1 divide-y divide-[var(--line-subtle)] overflow-y-auto px-5 py-2 text-xs">
+          <div v-if="sourceHealthLoading && sourceHealthItems.length === 0" class="py-12 text-center text-[var(--muted)]">
+            正在读取监听源运行指标…
+          </div>
+          <div v-else-if="sourceHealthItems.length === 0" class="py-12 text-center text-[var(--muted)]">
+            暂无监听源巡检记录，启动 7×24 实时搬运任务后将自动采集各源产出与健康度。
+          </div>
+          <div
+            v-for="item in sourceHealthItems"
+            :key="item.source_key"
+            class="flex flex-wrap items-center justify-between gap-3 py-2.5"
+          >
+            <div class="min-w-0 flex-1 space-y-1">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="font-semibold text-[var(--ink)]">
+                  {{ item.group_title || `频道 ${item.group_id}` }}
+                  <template v-if="item.topic_id"> #{{ item.topic_id }}</template>
+                </span>
+                <span v-if="item.consecutive_errors >= 2" class="badge badge-red tabular-nums">
+                  连续报错 {{ item.consecutive_errors }} 次
+                </span>
+                <span
+                  v-else-if="item.silent_hours != null && item.silent_hours >= 24"
+                  class="badge badge-amber tabular-nums"
+                >
+                  断更静默 {{ item.silent_hours }}h
+                </span>
+                <span v-else class="badge badge-green">监听正常</span>
+                <span v-if="item.account_label" class="badge badge-gray">
+                  读取号: {{ item.account_label }}
+                </span>
+              </div>
+              <div class="flex flex-wrap items-center gap-3 tabular-nums text-[11px] text-[var(--muted)]">
+                <span>已搬运 <strong class="text-emerald-700 dark:text-emerald-400">{{ item.relayed_count }}</strong> 帖</span>
+                <span>过滤跳过 {{ item.skipped_count }} 帖</span>
+                <span v-if="item.last_post_at">最近出帖: {{ item.last_post_at }}</span>
+                <span v-if="item.last_checked_at">最近巡检: {{ item.last_checked_at }}</span>
+              </div>
+              <p v-if="item.last_error" class="text-[11px] text-rose-600 dark:text-rose-400">
+                最近报错：{{ item.last_error }}
+              </p>
+            </div>
+            <div class="flex shrink-0 items-center gap-1.5">
+              <button
+                v-if="isHealthSourceInComposer(item)"
+                type="button"
+                class="btn btn-xs"
+                title="将该监听源从上方当前搬运表单中移除"
+                @click="removeHealthSourceFromComposer(item)"
+              >
+                从表单移除
+              </button>
+              <button
+                type="button"
+                class="btn btn-ghost btn-xs text-[var(--muted)]"
+                title="移除此条历史记录"
+                @click="dismissRelaySourceHealth(item.source_key)"
+              >
+                移除记录
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
   </div>
 </template>

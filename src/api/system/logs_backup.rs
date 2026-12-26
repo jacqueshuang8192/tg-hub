@@ -23,7 +23,7 @@ pub struct LogsQuery {
     pub phone: Option<String>,
     pub state: Option<String>,
     pub operator: Option<String>,
-    /// 可选快捷视图预设：`"errors"`（仅异常/失败）、`"audit"`（管理审计）或 `"bot"`（Bot 矩阵流水）
+    /// 可选快捷视图预设：`"errors"`（仅异常/失败）、`"audit"`（管理审计）、`"bot"`（Bot 矩阵流水）、`"roles"`（账号角色流水）或 `"nurture"`（养号孵化流水）
     pub preset: Option<String>,
     pub date_from: Option<String>,
     pub date_to: Option<String>,
@@ -36,8 +36,10 @@ fn normalize_log_preset(raw: Option<&str>) -> AppResult<Option<String>> {
         Some("errors") => Ok(Some("errors".to_string())),
         Some("audit") => Ok(Some("audit".to_string())),
         Some("bot") => Ok(Some("bot".to_string())),
+        Some("roles") => Ok(Some("roles".to_string())),
+        Some("nurture") => Ok(Some("nurture".to_string())),
         Some(other) => Err(AppError::bad_request(format!(
-            "不支持的日志预设视图「{other}」，仅允许 errors / audit / bot"
+            "不支持的日志预设视图「{other}」，仅允许 errors / audit / bot / roles / nurture"
         ))),
     }
 }
@@ -192,6 +194,8 @@ pub async fn export_logs(
         Some("errors") => "（仅异常）",
         Some("audit") => "（管理审计）",
         Some("bot") => "（Bot 矩阵）",
+        Some("roles") => "（账号角色）",
+        Some("nurture") => "（养号孵化）",
         _ => "",
     };
     let filename = match preset_slug.as_deref() {
@@ -258,6 +262,8 @@ pub async fn export_logs_csv(
         Some("errors") => "（仅异常）",
         Some("audit") => "（管理审计）",
         Some("bot") => "（Bot 矩阵）",
+        Some("roles") => "（账号角色）",
+        Some("nurture") => "（养号孵化）",
         _ => "",
     };
     let filename = match preset_slug.as_deref() {
@@ -635,11 +641,23 @@ pub async fn restore_backup_zip(
     }
 
     let mut extra_parts: Vec<String> = Vec::new();
+    if report.account_roles > 0 {
+        extra_parts.push(format!("账号角色 {} 个", report.account_roles));
+    }
+    if report.role_digest_drafts > 0 {
+        extra_parts.push(format!("日报草稿 {} 条", report.role_digest_drafts));
+    }
     if report.managed_bots > 0 {
         extra_parts.push(format!("托管 Bot {} 个", report.managed_bots));
     }
     if report.bot_subscribers > 0 {
         extra_parts.push(format!("Bot 订阅者 {} 条", report.bot_subscribers));
+    }
+    if report.bot_chat_messages > 0 {
+        extra_parts.push(format!("Bot 客服消息 {} 条", report.bot_chat_messages));
+    }
+    if report.lead_timeline_events > 0 {
+        extra_parts.push(format!("跟进轨迹 {} 条", report.lead_timeline_events));
     }
     if report.pending_auto_deletes > 0 {
         extra_parts.push(format!("待自毁队列 {} 条", report.pending_auto_deletes));
@@ -1102,11 +1120,23 @@ pub async fn restore_local_backup(
         .await;
     }
     let mut extra_parts: Vec<String> = Vec::new();
+    if report.account_roles > 0 {
+        extra_parts.push(format!("账号角色 {}", report.account_roles));
+    }
+    if report.role_digest_drafts > 0 {
+        extra_parts.push(format!("日报草稿 {}", report.role_digest_drafts));
+    }
     if report.managed_bots > 0 {
         extra_parts.push(format!("托管 Bot {}", report.managed_bots));
     }
     if report.bot_subscribers > 0 {
         extra_parts.push(format!("Bot 订阅者 {}", report.bot_subscribers));
+    }
+    if report.bot_chat_messages > 0 {
+        extra_parts.push(format!("Bot 客服消息 {}", report.bot_chat_messages));
+    }
+    if report.lead_timeline_events > 0 {
+        extra_parts.push(format!("跟进轨迹 {}", report.lead_timeline_events));
     }
     if report.pending_auto_deletes > 0 {
         extra_parts.push(format!("待自毁 {}", report.pending_auto_deletes));
@@ -1202,6 +1232,12 @@ pub struct SystemMetricsSnapshot {
     pub bots_high_churn: usize,
     pub bot_subscribers_total: usize,
     pub pending_bot_auto_deletes: usize,
+    pub bot_inbox_unread_total: usize,
+    pub account_roles_total: usize,
+    pub account_roles_scheduled: usize,
+    pub role_pending_drafts_total: usize,
+    pub auto_reply_unmatched_queries_total: usize,
+    pub relay_broken_sources_total: usize,
 }
 
 /// 将运行时监控快照格式化为标准 Prometheus / OpenMetrics 文本格式（0 第三方依赖）。
@@ -1287,7 +1323,23 @@ pub(crate) fn format_prometheus_metrics(m: &SystemMetricsSnapshot) -> String {
          tghub_bot_subscribers_total {}\n\
          # HELP tghub_pending_bot_auto_deletes Queued durable Bot self-destruct message deletions.\n\
          # TYPE tghub_pending_bot_auto_deletes gauge\n\
-         tghub_pending_bot_auto_deletes {}\n",
+         tghub_pending_bot_auto_deletes {}\n\
+         # HELP tghub_bot_inbox_unread_total Unread customer chat messages across managed Bots.\n\
+         # TYPE tghub_bot_inbox_unread_total gauge\n\
+         tghub_bot_inbox_unread_total {}\n\
+         # HELP tghub_account_roles_total Configured account role playbooks by scheduling state.\n\
+         # TYPE tghub_account_roles_total gauge\n\
+         tghub_account_roles_total{{state=\"all\"}} {}\n\
+         tghub_account_roles_total{{state=\"scheduled\"}} {}\n\
+         # HELP tghub_role_pending_drafts_total Pending daily digest drafts awaiting operator review.\n\
+         # TYPE tghub_role_pending_drafts_total gauge\n\
+         tghub_role_pending_drafts_total {}\n\
+         # HELP tghub_auto_reply_unmatched_queries_total High-frequency unanswered incoming query clusters (hits >= 2).\n\
+         # TYPE tghub_auto_reply_unmatched_queries_total gauge\n\
+         tghub_auto_reply_unmatched_queries_total {}\n\
+         # HELP tghub_relay_broken_sources_total Channel relay sources with consecutive fetch failures (>= 2).\n\
+         # TYPE tghub_relay_broken_sources_total gauge\n\
+         tghub_relay_broken_sources_total {}\n",
         m.uptime_seconds,
         m.accounts_total,
         m.accounts_valid,
@@ -1327,6 +1379,12 @@ pub(crate) fn format_prometheus_metrics(m: &SystemMetricsSnapshot) -> String {
         m.bots_high_churn,
         m.bot_subscribers_total,
         m.pending_bot_auto_deletes,
+        m.bot_inbox_unread_total,
+        m.account_roles_total,
+        m.account_roles_scheduled,
+        m.role_pending_drafts_total,
+        m.auto_reply_unmatched_queries_total,
+        m.relay_broken_sources_total,
     )
 }
 
@@ -1440,6 +1498,33 @@ pub async fn system_metrics(
         .high_churn_bots;
         let pending_bot_auto_deletes =
             crate::scheduler::list_pending_bot_auto_deletes(&storage).len();
+        let all_bot_ids: std::collections::HashSet<&str> =
+            managed_bots.iter().map(|b| b.id.as_str()).collect();
+        let bot_inbox_unread_total = storage.count_bot_chat_unread_for_bots(&all_bot_ids);
+        let account_roles = storage.list_account_roles().unwrap_or_default();
+        let account_roles_total = account_roles.len();
+        let account_roles_scheduled = account_roles
+            .iter()
+            .filter(|r| r.enabled && r.schedule_enabled)
+            .count();
+        let role_pending_drafts_total = storage
+            .list_role_digest_drafts()
+            .unwrap_or_default()
+            .iter()
+            .filter(|d| d.status == "pending")
+            .count();
+        let auto_reply_unmatched_queries_total = storage
+            .list_auto_reply_unmatched()
+            .unwrap_or_default()
+            .iter()
+            .filter(|u| u.hit_count >= 2)
+            .count();
+        let relay_broken_sources_total = storage
+            .list_relay_source_health()
+            .unwrap_or_default()
+            .iter()
+            .filter(|s| s.consecutive_errors >= 2)
+            .count();
 
         Ok(SystemMetricsSnapshot {
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -1487,6 +1572,12 @@ pub async fn system_metrics(
             bots_high_churn,
             bot_subscribers_total,
             pending_bot_auto_deletes,
+            bot_inbox_unread_total,
+            account_roles_total,
+            account_roles_scheduled,
+            role_pending_drafts_total,
+            auto_reply_unmatched_queries_total,
+            relay_broken_sources_total,
         })
     })
     .await

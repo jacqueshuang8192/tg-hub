@@ -20,7 +20,54 @@ import { askConfirm, store, toast } from '../stores/app'
 
 const selectedIds = ref<Set<string>>(new Set())
 const search = ref('')
+const completenessFilter = ref<'all' | 'no_username' | 'no_about' | 'incomplete'>('all')
 const showPersonaMenu = ref(false)
+
+function isBareAccountName(rawName?: string): boolean {
+  const s = (rawName || '').trim()
+  if (!s) return true
+  return /^[+\d\s()-]+$/.test(s)
+}
+
+function isAccountProfileIncomplete(a: { name?: string; username?: string; about?: string | null }): boolean {
+  return !a.username?.trim() || !(a.about || '').trim() || isBareAccountName(a.name)
+}
+
+const profileAuditCounts = computed(() => {
+  let noUsername = 0
+  let noAbout = 0
+  let incomplete = 0
+  let healthyIncomplete = 0
+  for (const a of store.accounts) {
+    const missU = !a.username?.trim()
+    const missA = !(a.about || '').trim()
+    const missN = isBareAccountName(a.name)
+    if (missU) noUsername += 1
+    if (missA) noAbout += 1
+    if (missU || missA || missN) {
+      incomplete += 1
+      if (!isAccountUnavailable(a.status)) healthyIncomplete += 1
+    }
+  }
+  return { noUsername, noAbout, incomplete, healthyIncomplete }
+})
+
+function selectHealthyIncompleteAccounts() {
+  const list = store.accounts.filter(
+    (a) => !isAccountUnavailable(a.status) && isAccountProfileIncomplete(a),
+  )
+  if (list.length === 0) {
+    return toast('当前所有可用账号的姓名、@用户名与简介均已齐备', 'success')
+  }
+  selectedIds.value = new Set(list.map((a) => a.id))
+  if (list.some((a) => !a.username?.trim())) enableUsername.value = true
+  if (list.some((a) => !(a.about || '').trim())) enableAbout.value = true
+  if (list.some((a) => isBareAccountName(a.name))) enableName.value = true
+  toast(
+    `已勾选 ${list.length} 个资料残缺可用号，并自动勾选需补全的资料模块`,
+    'success',
+  )
+}
 
 useEscapeKey(
   () => showPersonaMenu.value,
@@ -269,6 +316,9 @@ watch(
 const filteredAccounts = computed(() => {
   const q = search.value.trim().toLowerCase()
   return store.accounts.filter((a) => {
+    if (completenessFilter.value === 'no_username' && Boolean(a.username?.trim())) return false
+    if (completenessFilter.value === 'no_about' && Boolean((a.about || '').trim())) return false
+    if (completenessFilter.value === 'incomplete' && !isAccountProfileIncomplete(a)) return false
     if (!q) return true
     return (
       a.phone.toLowerCase().includes(q) ||
@@ -731,6 +781,73 @@ async function deleteProfileTask(id: string) {
         <AccountTagQuickSelect @select-ids="(ids) => (selectedIds = new Set(ids))" />
       </div>
 
+      <!-- 裸号 / 资料完整度智能诊断筛选栏 -->
+      <div
+        v-if="store.accounts.length > 0"
+        class="mt-2.5 flex flex-wrap items-center justify-between gap-1.5 rounded-[7px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/75 px-2.5 py-2 text-[11px]"
+      >
+        <div class="flex flex-wrap items-center gap-1">
+          <button
+            type="button"
+            class="cursor-pointer rounded px-2 py-0.5 font-medium transition"
+            :class="
+              completenessFilter === 'all'
+                ? 'bg-[var(--ink-field)] text-[var(--ink-field-text)]'
+                : 'bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)]'
+            "
+            @click="completenessFilter = 'all'"
+          >
+            全部 ({{ store.accounts.length }})
+          </button>
+          <button
+            type="button"
+            class="cursor-pointer rounded px-2 py-0.5 font-medium transition tabular-nums"
+            :class="
+              completenessFilter === 'incomplete'
+                ? 'bg-amber-500 text-white'
+                : 'bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)]'
+            "
+            title="筛选缺少 @用户名、缺少个人简介或姓名为空/纯数字的裸号"
+            @click="completenessFilter = 'incomplete'"
+          >
+            残缺裸号 ({{ profileAuditCounts.incomplete }})
+          </button>
+          <button
+            type="button"
+            class="cursor-pointer rounded px-2 py-0.5 font-medium transition tabular-nums"
+            :class="
+              completenessFilter === 'no_username'
+                ? 'bg-[var(--ink-field)] text-[var(--ink-field-text)]'
+                : 'bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)]'
+            "
+            @click="completenessFilter = 'no_username'"
+          >
+            无用户名 ({{ profileAuditCounts.noUsername }})
+          </button>
+          <button
+            type="button"
+            class="cursor-pointer rounded px-2 py-0.5 font-medium transition tabular-nums"
+            :class="
+              completenessFilter === 'no_about'
+                ? 'bg-[var(--ink-field)] text-[var(--ink-field-text)]'
+                : 'bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)]'
+            "
+            @click="completenessFilter = 'no_about'"
+          >
+            无简介 ({{ profileAuditCounts.noAbout }})
+          </button>
+        </div>
+        <button
+          v-if="profileAuditCounts.healthyIncomplete > 0"
+          type="button"
+          class="cursor-pointer font-semibold text-[var(--accent)] hover:underline"
+          title="一键勾选所有健康可用的资料残缺号，并自动开启右侧需补全模块"
+          @click="selectHealthyIncompleteAccounts"
+        >
+          一键勾选补全 ({{ profileAuditCounts.healthyIncomplete }})
+        </button>
+      </div>
+
       <div class="mt-3 max-h-[560px] flex-1 space-y-1.5 overflow-y-auto pr-1">
         <div
           v-if="filteredAccounts.length === 0"
@@ -763,8 +880,14 @@ async function deleteProfileTask(id: string) {
             <input type="checkbox" :checked="selectedIds.has(a.id)" @change="toggle(a.id)" />
             <div class="min-w-0">
               <div class="truncate font-semibold text-[var(--ink)]">{{ accountLabel(a) }}</div>
-              <div class="mt-0.5 text-[var(--muted)]">
-                {{ a.name || '未读姓名' }} · <span class="mono">{{ a.username ? '@' + a.username : '无用户名' }}</span>
+              <div class="mt-0.5 flex flex-wrap items-center gap-1 text-[var(--muted)]">
+                <span>{{ a.name || '未读姓名' }} · <span class="mono">{{ a.username ? '@' + a.username : '无用户名' }}</span></span>
+                <span
+                  v-if="!(a.about || '').trim()"
+                  class="rounded bg-amber-500/15 px-1 text-[10px] font-medium text-amber-800 dark:text-amber-300"
+                >
+                  缺简介
+                </span>
               </div>
               <div v-if="candidates[a.id]" class="mono mt-0.5 text-[var(--accent)]">
                 候选：@{{ candidates[a.id] }}

@@ -18,6 +18,7 @@ import {
   Download,
   FileSpreadsheet,
   FolderOpen,
+  History,
   MessageSquare,
   Pencil,
   RefreshCw,
@@ -29,6 +30,7 @@ import {
   Tag,
   Trash2,
   Upload,
+  UserCheck,
   UserPlus,
   X,
 } from 'lucide-vue-next'
@@ -40,6 +42,7 @@ import {
   type LeadCrmStatus,
   type LeadFunnelStats,
   type LeadPoolEntry,
+  type LeadTimelineEvent,
   type ScrapedLead,
   type ScrapeStats,
 } from '../api/client'
@@ -98,6 +101,7 @@ const poolSearch = ref('')
 const poolExcludeDedup = ref(false)
 const poolPremiumOnly = ref(false)
 const poolRequireUsername = ref(false)
+const poolHighIntentOnly = ref(false)
 const poolSilentHours = ref<number>(0)
 const poolMaxFollowups = ref<number>(-1)
 const selectedPoolIds = ref<Set<number>>(new Set())
@@ -114,9 +118,10 @@ const poolActionsMenuRef = ref<HTMLElement | null>(null)
 const removingLeadId = ref<number | null>(null)
 const poolPage = ref(1)
 const poolPageSize = ref(20)
-const poolSort = ref<'updated_desc' | 'contacted_desc' | 'activity_desc' | 'followups_desc' | 'premium_first'>('updated_desc')
+const poolSort = ref<'updated_desc' | 'score_desc' | 'contacted_desc' | 'activity_desc' | 'followups_desc' | 'premium_first'>('updated_desc')
 const POOL_SORT_OPTIONS = [
   { value: 'updated_desc', label: '最近更新' },
+  { value: 'score_desc', label: '意向分最高' },
   { value: 'contacted_desc', label: '最近触达' },
   { value: 'activity_desc', label: '活跃度优先' },
   { value: 'followups_desc', label: '追单最多' },
@@ -126,6 +131,15 @@ const knownPoolTags = ref<{ tag: string; count: number }[]>([])
 const editingNoteLead = ref<LeadPoolEntry | null>(null)
 const editingNoteDraft = ref('')
 const editingTagDraft = ref('')
+// CRM 线索跟进时间线弹窗
+const timelineLead = ref<LeadPoolEntry | null>(null)
+const timelineEvents = ref<LeadTimelineEvent[]>([])
+const timelineScore = ref<number>(0)
+const timelineLoading = ref(false)
+const timelineNewDetail = ref('')
+const timelineSyncNote = ref(true)
+const timelineSubmitting = ref(false)
+let timelineReqSeq = 0
 // CRM 线索全库标签治理弹窗（改名 / 合并 / 移除 + 自动回复/定时追单联动同步）
 const showLeadTagModal = ref(false)
 const manageLeadFromTag = ref('')
@@ -142,9 +156,10 @@ const showMaxFollowups = computed(
 )
 
 useEscapeKey(
-  () => Boolean(showLeadTagModal.value || editingNoteLead.value || poolActionsMenuOpen.value),
+  () => Boolean(showLeadTagModal.value || editingNoteLead.value || timelineLead.value || poolActionsMenuOpen.value),
   () => {
     if (poolActionsMenuOpen.value) poolActionsMenuOpen.value = false
+    else if (timelineLead.value && !timelineSubmitting.value) timelineLead.value = null
     else if (showLeadTagModal.value && !manageLeadTagBusy.value) showLeadTagModal.value = false
     else if (editingNoteLead.value && !savingNote.value) editingNoteLead.value = null
   },
@@ -337,9 +352,29 @@ function activityRank(label?: string): number {
   return 1
 }
 
+const highIntentPendingCount = computed(
+  () =>
+    poolEntries.value.filter(
+      (e) => (e.intent_score ?? 0) >= 60 && e.status !== 'converted' && e.status !== 'ignored',
+    ).length,
+)
+
+function onToggleHighIntentOnly() {
+  if (poolHighIntentOnly.value) {
+    poolSort.value = 'score_desc'
+  }
+  poolPage.value = 1
+}
+
 const sortedPoolEntries = computed(() => {
-  const list = [...poolEntries.value]
+  const list = poolHighIntentOnly.value
+    ? poolEntries.value.filter(
+        (e) => (e.intent_score ?? 0) >= 60 && e.status !== 'converted' && e.status !== 'ignored',
+      )
+    : [...poolEntries.value]
   switch (poolSort.value) {
+    case 'score_desc':
+      return list.sort((a, b) => (b.intent_score ?? 0) - (a.intent_score ?? 0) || (b.updated_at || '').localeCompare(a.updated_at || ''))
     case 'contacted_desc':
       return list.sort((a, b) => (b.last_contacted_at || '').localeCompare(a.last_contacted_at || '') || (b.updated_at || '').localeCompare(a.updated_at || ''))
     case 'activity_desc':
@@ -387,7 +422,8 @@ const hasActivePoolFilters = computed(
         (showMaxFollowups.value && poolMaxFollowups.value >= 0) ||
         poolExcludeDedup.value ||
         poolPremiumOnly.value ||
-        poolRequireUsername.value,
+        poolRequireUsername.value ||
+        poolHighIntentOnly.value,
     ),
 )
 
@@ -400,6 +436,7 @@ function resetPoolFilters() {
   poolExcludeDedup.value = false
   poolPremiumOnly.value = false
   poolRequireUsername.value = false
+  poolHighIntentOnly.value = false
   poolPage.value = 1
   loadLeadPool(false)
 }
@@ -417,6 +454,7 @@ function consumeLeadsPresetFilter(): boolean {
   poolExcludeDedup.value = false
   poolPremiumOnly.value = false
   poolRequireUsername.value = false
+  poolHighIntentOnly.value = false
   poolPage.value = 1
   loadLeadPool(false)
   return true
@@ -662,7 +700,7 @@ function toggleCurrentPoolPage() {
 
 function selectAllPoolEntries() {
   const next = new Set(selectedPoolIds.value)
-  for (const e of poolEntries.value) next.add(e.user_id)
+  for (const e of sortedPoolEntries.value) next.add(e.user_id)
   selectedPoolIds.value = next
 }
 
@@ -707,6 +745,96 @@ function openChatWithLead(e: LeadPoolEntry) {
   store.historyAccountId = acc.id
   store.historyResolveUsername = uname
   emit('navigate', 'history')
+}
+
+function intentScoreBadgeClass(score?: number): string {
+  const s = score ?? 0
+  if (s >= 75) return 'badge-green'
+  if (s >= 50) return 'badge-blue'
+  if (s >= 30) return 'badge-amber'
+  return 'badge-gray'
+}
+
+async function openLeadTimeline(e: LeadPoolEntry) {
+  timelineLead.value = e
+  timelineEvents.value = []
+  timelineScore.value = e.intent_score ?? 0
+  timelineNewDetail.value = ''
+  const seq = ++timelineReqSeq
+  timelineLoading.value = true
+  try {
+    const res = await api.listLeadTimeline(e.user_id)
+    if (isUnmounted || seq !== timelineReqSeq) return
+    timelineEvents.value = res.events || []
+    timelineScore.value = res.intent_score ?? (e.intent_score ?? 0)
+  } catch (err: any) {
+    if (!isUnmounted && seq === timelineReqSeq) {
+      toast(err?.message || '加载线索跟进时间线失败', 'error')
+    }
+  } finally {
+    if (!isUnmounted && seq === timelineReqSeq) timelineLoading.value = false
+  }
+}
+
+async function submitLeadTimelineNote() {
+  const target = timelineLead.value
+  if (!target || timelineSubmitting.value) return
+  const detail = timelineNewDetail.value.trim()
+  if (!detail) return toast('请输入跟进记录内容', 'error')
+  timelineSubmitting.value = true
+  try {
+    const res = await api.addLeadTimelineNote(target.user_id, {
+      detail,
+      title: '人工跟进记录',
+      sync_note: timelineSyncNote.value,
+    })
+    if (isUnmounted) return
+    timelineNewDetail.value = ''
+    timelineEvents.value = [res.event, ...timelineEvents.value]
+    if (timelineSyncNote.value) {
+      target.note = detail
+    }
+    target.timeline_count = (target.timeline_count ?? 0) + 1
+    toast('已追加跟进记录到客户时间线', 'success')
+  } catch (err: any) {
+    if (!isUnmounted) toast(err?.message || '追加时间线记录失败', 'error')
+  } finally {
+    if (!isUnmounted) timelineSubmitting.value = false
+  }
+}
+
+function handoffPoolToRoleInviter() {
+  const sourceList =
+    selectedPoolIds.value.size > 0
+      ? sortedPoolEntries.value.filter((e) => selectedPoolIds.value.has(e.user_id))
+      : sortedPoolEntries.value
+  const handles = sourceList
+    .map((e) => (e.username || '').trim().replace(/^@/, ''))
+    .filter(Boolean)
+    .map((u) => `@${u}`)
+  const uniqueHandles = Array.from(new Set(handles)).slice(0, 500)
+  const tag = poolTagFilter.value.trim().replace(/^#/, '')
+  if (uniqueHandles.length === 0 && !tag) {
+    return toast('当前选中/筛选的线索中暂无带 @用户名 的客户，请先勾选或筛选带用户名的线索', 'info')
+  }
+  store.rolesDraftInvite = {
+    targets: uniqueHandles,
+    leadTag: tag || undefined,
+  }
+  emit('navigate', 'roles')
+}
+
+function handoffSingleLeadToRoleInviter(e: LeadPoolEntry) {
+  const uname = (e.username || '').trim().replace(/^@/, '')
+  if (!uname) {
+    return toast('该线索无 @用户名，暂不支持直接带入拉群专员', 'info')
+  }
+  timelineLead.value = null
+  store.rolesDraftInvite = {
+    targets: [`@${uname}`],
+    leadTag: e.tag?.trim().replace(/^#/, '') || undefined,
+  }
+  emit('navigate', 'roles')
 }
 
 function openNoteEditor(e: LeadPoolEntry) {
@@ -814,6 +942,8 @@ function exportSelectedPoolCsv() {
     'last_contacted_at',
     'note',
     'updated_at',
+    'intent_score',
+    'timeline_count',
   ]
   const rows = [
     header.join(','),
@@ -831,6 +961,8 @@ function exportSelectedPoolCsv() {
         e.last_contacted_at || '',
         e.note || '',
         e.updated_at || '',
+        e.intent_score ?? 0,
+        e.timeline_count ?? 0,
       ]
         .map(esc)
         .join(','),
@@ -1644,6 +1776,15 @@ function activityBadgeClass(label?: string): string {
                     <UserPlus class="h-3.5 w-3.5 text-[var(--muted)]" />
                     <span>带入批量拉人进群</span>
                   </button>
+                  <button
+                    type="button"
+                    class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-[var(--ink)] transition hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                    :disabled="poolEntries.length === 0"
+                    @click="poolActionsMenuOpen = false; handoffPoolToRoleInviter()"
+                  >
+                    <UserCheck class="h-3.5 w-3.5 text-blue-500" />
+                    <span>转交「拉群专员」角色</span>
+                  </button>
                   <div class="my-1 border-t border-[var(--line-subtle)]" />
                   <button
                     type="button"
@@ -1694,18 +1835,25 @@ function activityBadgeClass(label?: string): string {
                 <input v-model="poolRequireUsername" type="checkbox" @change="loadLeadPool(false)" />
                 <span>仅有 @用户名</span>
               </label>
+              <label
+                class="flex cursor-pointer items-center gap-1.5 font-medium text-emerald-700 dark:text-emerald-300"
+                title="一键聚焦意向分 ≥ 60 且尚未成交/忽略的高潜力待转化客户，自动按意向分降序排列"
+              >
+                <input v-model="poolHighIntentOnly" type="checkbox" @change="onToggleHighIntentOnly" />
+                <span>高意向待转化 ≥60分 ({{ highIntentPendingCount }})</span>
+              </label>
             </div>
             <div class="flex flex-wrap items-center gap-3">
               <button
-                v-if="poolEntries.length > poolPageRows.length && selectedPoolEntries.length < poolEntries.length"
+                v-if="sortedPoolEntries.length > poolPageRows.length && selectedPoolEntries.length < sortedPoolEntries.length"
                 type="button"
                 class="cursor-pointer text-xs font-medium text-[var(--accent)] hover:underline"
                 @click="selectAllPoolEntries"
               >
-                全选结果 ({{ poolEntries.length }})
+                全选结果 ({{ sortedPoolEntries.length }})
               </button>
               <span class="text-xs text-[var(--muted)] tabular-nums">
-                展示 {{ poolEntries.length }} / 总计 {{ poolTotal }} 条
+                展示 {{ sortedPoolEntries.length }} / 总计 {{ poolTotal }} 条
               </span>
             </div>
           </div>
@@ -1934,9 +2082,19 @@ function activityBadgeClass(label?: string): string {
                     {{ e.source_group }}
                   </button>
                   <div v-else class="text-xs text-[var(--muted)]">—</div>
-                  <span class="badge mt-0.5" :class="activityBadgeClass(e.last_seen_label)">
-                    {{ e.last_seen_label || '未知' }}
-                  </span>
+                  <div class="mt-0.5 flex flex-wrap items-center gap-1">
+                    <span class="badge" :class="activityBadgeClass(e.last_seen_label)">
+                      {{ e.last_seen_label || '未知' }}
+                    </span>
+                    <span
+                      v-if="e.intent_score !== undefined"
+                      class="badge tabular-nums"
+                      :class="intentScoreBadgeClass(e.intent_score)"
+                      :title="`综合意向度评分 ${e.intent_score}/100（基于状态、活跃度、会员与 ${e.timeline_count ?? 0} 条互动轨迹）`"
+                    >
+                      意向 {{ e.intent_score }}
+                    </span>
+                  </div>
                 </td>
                 <td class="max-w-[220px]">
                   <div class="flex flex-wrap items-center gap-1">
@@ -1970,6 +2128,10 @@ function activityBadgeClass(label?: string): string {
                       @click="openChatWithLead(e)"
                     >
                       <MessageSquare class="h-3 w-3" />
+                    </button>
+                    <button class="btn btn-xs" title="查看客户全周期跟进时间线" @click="openLeadTimeline(e)">
+                      <History class="h-3 w-3 text-[var(--accent)]" />
+                      <span v-if="(e.timeline_count ?? 0) > 0" class="tabular-nums text-[10px]">{{ e.timeline_count }}</span>
                     </button>
                     <button class="btn btn-xs" title="编辑标签与跟进备注" @click="openNoteEditor(e)">
                       <Pencil class="h-3 w-3" />
@@ -2029,6 +2191,133 @@ function activityBadgeClass(label?: string): string {
       @close="showImportModal = false"
       @imported="onLeadsImported"
     />
+
+    <!-- CRM 客户全周期跟进时间线弹窗 -->
+    <div
+      v-if="timelineLead"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      @click.self="!timelineSubmitting && (timelineLead = null)"
+    >
+      <div class="modal-panel flex max-h-[84vh] w-full max-w-xl flex-col overflow-hidden">
+        <div class="flex items-start justify-between gap-3 border-b border-[var(--line-subtle)] px-5 py-3.5">
+          <div class="min-w-0">
+            <div class="flex flex-wrap items-center gap-2">
+              <h3 class="truncate text-[15px] font-semibold text-[var(--ink)]">
+                客户跟进时间线 · {{ timelineLead.name || timelineLead.user_id }}
+              </h3>
+              <span class="badge tabular-nums" :class="intentScoreBadgeClass(timelineScore)">
+                意向分 {{ timelineScore }} / 100
+              </span>
+            </div>
+            <p class="mt-0.5 text-xs text-[var(--muted)]">
+              {{ timelineLead.username ? `@${timelineLead.username} · ` : '' }}来源：{{ timelineLead.source_group || timelineLead.source || '手动录入' }}
+            </p>
+          </div>
+          <button type="button" class="btn btn-ghost btn-xs" @click="timelineLead = null">
+            <X class="h-4 w-4" />
+          </button>
+        </div>
+
+        <div class="flex-1 space-y-3 overflow-y-auto px-5 py-4 text-xs">
+          <!-- 追加人工跟进记录表单 -->
+          <div class="space-y-2 rounded-[9px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/55 p-3">
+            <textarea
+              v-model="timelineNewDetail"
+              rows="2"
+              class="input w-full text-xs"
+              placeholder="记录本次沟通进展、客户需求或下一步跟进计划…"
+            ></textarea>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <label class="flex cursor-pointer items-center gap-1.5 text-[11.5px] text-[var(--ink-secondary)]">
+                <input v-model="timelineSyncNote" type="checkbox" />
+                <span>同步更新为客户主备注</span>
+              </label>
+              <button
+                type="button"
+                class="btn btn-primary btn-xs"
+                :disabled="timelineSubmitting || !timelineNewDetail.trim()"
+                @click="submitLeadTimelineNote"
+              >
+                {{ timelineSubmitting ? '写入中…' : '追加跟进记录' }}
+              </button>
+            </div>
+          </div>
+
+          <div v-if="timelineLoading" class="py-10 text-center text-[var(--muted)]">
+            正在加载客户历史轨迹…
+          </div>
+          <div
+            v-else-if="timelineEvents.length === 0"
+            class="rounded-[9px] border border-dashed border-[var(--line)] py-8 text-center text-[var(--muted)]"
+          >
+            暂无历史跟进轨迹；后续的私信触达、追单、自动回复、Bot 交互、拉群入群与人工备注均会自动沉淀于此。
+          </div>
+          <div v-else class="space-y-2 border-l-2 border-[var(--line)] pl-3.5">
+            <div
+              v-for="ev in timelineEvents"
+              :key="ev.id"
+              class="relative rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface)] p-2.5"
+            >
+              <span class="absolute -left-[21px] top-3 h-2.5 w-2.5 rounded-full border-2 border-[var(--surface)] bg-[var(--accent)]"></span>
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="font-semibold text-[var(--ink)]">{{ ev.title }}</span>
+                <span class="tabular-nums text-[10.5px] text-[var(--muted)]">{{ ev.created_at }}</span>
+              </div>
+              <p v-if="ev.detail" class="mt-1 whitespace-pre-wrap text-[11.5px] leading-relaxed text-[var(--ink-secondary)]">
+                {{ ev.detail }}
+              </p>
+              <div v-if="ev.actor" class="mt-1 text-[10.5px] text-[var(--muted)]">
+                执行方：{{ ev.actor }}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line-subtle)] bg-[var(--surface-alt)]/45 px-5 py-3 text-xs">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="text-[11px] text-[var(--muted)]">跟进阶段</span>
+            <AppSelect
+              :model-value="timelineLead.status"
+              :options="CRM_STATUS_OPTIONS.map((o) => ({ value: o.value, label: o.label }))"
+              size="xs"
+              surface="card"
+              fit
+              :menu-min-width="110"
+              @update:model-value="(val) => updateLeadStatus(timelineLead!, val as LeadCrmStatus)"
+            />
+            <button
+              v-if="timelineLead.username"
+              type="button"
+              class="btn btn-xs"
+              title="直接跳转聊天收件箱向该客户发起私聊"
+              @click="
+                () => {
+                  const target = timelineLead!
+                  timelineLead = null
+                  openChatWithLead(target)
+                }
+              "
+            >
+              <MessageSquare class="h-3 w-3" />
+              去私聊
+            </button>
+            <button
+              v-if="timelineLead.username"
+              type="button"
+              class="btn btn-xs"
+              title="一键将该客户 @用户名 转交给账号角色矩阵 · 拉群专员"
+              @click="handoffSingleLeadToRoleInviter(timelineLead!)"
+            >
+              <UserPlus class="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+              转交拉群
+            </button>
+          </div>
+          <button type="button" class="btn btn-sm" @click="timelineLead = null">关闭</button>
+        </div>
+      </div>
+    </div>
 
     <!-- 编辑单个线索标签与备注弹窗 -->
     <div

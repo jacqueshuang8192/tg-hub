@@ -5,7 +5,7 @@
  * 支持按用户 ID / 状态检索防重记录、导出 CSV、手动粘贴或从 TXT/CSV 文件批量载入黑名单（支持 @用户名自动解析），以及逐条移除记录。
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { Ban, Copy, Download, Search, Trash2, Upload, X } from 'lucide-vue-next'
+import { Ban, Copy, Download, ExternalLink, Search, Trash2, Upload, X } from 'lucide-vue-next'
 import { api, downloadAuthenticatedFile, type DedupEntry } from '../../api/client'
 import { askConfirm, refreshDashboard, store, toast } from '../../stores/app'
 import { useEscapeKey } from '../../composables/useEscapeKey'
@@ -14,9 +14,16 @@ const props = defineProps<{
   open: boolean
 }>()
 
-const emit = defineEmits<{ (e: 'close'): void }>()
+const emit = defineEmits<{
+  (e: 'close'): void
+  (e: 'open-in-crm', query: string): void
+}>()
 const isMutating = computed(
-  () => blacklistBusy.value || batchRemoving.value || removingUserId.value !== null,
+  () =>
+    blacklistBusy.value ||
+    batchRemoving.value ||
+    removingUserId.value !== null ||
+    blacklistingUserId.value !== null,
 )
 useEscapeKey(
   () => props.open && !isMutating.value,
@@ -30,6 +37,7 @@ const dedupLoading = ref(false)
 const blacklistInput = ref('')
 const blacklistBusy = ref(false)
 const removingUserId = ref<number | null>(null)
+const blacklistingUserId = ref<number | null>(null)
 const selectedUserIds = ref<number[]>([])
 const batchRemoving = ref(false)
 const exportingCsv = ref(false)
@@ -62,6 +70,9 @@ const visibleDedupEntries = computed(() => {
 const selectedIdSet = computed(() => new Set(selectedUserIds.value))
 const visibleSelectedEntries = computed(() =>
   visibleDedupEntries.value.filter((e) => selectedIdSet.value.has(e.user_id)),
+)
+const visibleSelectedSentEntries = computed(() =>
+  visibleSelectedEntries.value.filter((e) => e.status !== 'blacklist'),
 )
 const allVisibleSelected = computed(
   () =>
@@ -219,12 +230,74 @@ async function addBlacklist() {
       res.failed_usernames && res.failed_usernames.length > 0
         ? `；未能解析：${res.failed_usernames.slice(0, 5).join(', ')}`
         : ''
+    const crmNote =
+      res.crm_ignored && res.crm_ignored > 0
+        ? `（同步标记 CRM 已忽略 ${res.crm_ignored} 条）`
+        : ''
     toast(
-      `已加入 ${res.added} 条黑名单用户${resolvedNote}${failedNote}`,
+      `已加入 ${res.added} 条黑名单用户${resolvedNote}${crmNote}${failedNote}`,
       res.failed_usernames && res.failed_usernames.length > 0 ? 'info' : 'success',
     )
   } catch (e: any) {
     if (!isUnmounted) toast(e?.message || '加入黑名单失败', 'error')
+  } finally {
+    if (!isUnmounted) blacklistBusy.value = false
+  }
+}
+
+async function convertSentToBlacklist(entry: DedupEntry) {
+  if (isAccountScoped.value || isMutating.value || entry.status === 'blacklist') return
+  blacklistingUserId.value = entry.user_id
+  try {
+    const label = entry.username ? `@${entry.username} (${entry.user_id})` : String(entry.user_id)
+    const ok = await askConfirm({
+      title: '转为全局黑名单',
+      message: `确定将已触达用户 ${label} 转为全局私信黑名单？后续私信与追单将永久跳过，且若存在于 CRM 线索池会同步标记为「已忽略」。`,
+      confirmText: '确认拉黑',
+      danger: true,
+    })
+    if (!ok || isUnmounted) return
+    const res = await api.dedupAddBlacklist(String(entry.user_id))
+    if (isUnmounted) return
+    await Promise.all([loadDedupList(), refreshDashboard()])
+    if (!isUnmounted) {
+      toast(
+        `已将 ${label} 转为全局黑名单${res.crm_ignored ? '（CRM 线索已同步忽略）' : ''}`,
+        'success',
+      )
+    }
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '转为黑名单失败', 'error')
+  } finally {
+    if (!isUnmounted) blacklistingUserId.value = null
+  }
+}
+
+async function batchBlacklistSelectedDedup() {
+  if (isAccountScoped.value || isMutating.value) return
+  const targets = [...visibleSelectedSentEntries.value]
+  if (targets.length === 0) return
+  blacklistBusy.value = true
+  try {
+    const ok = await askConfirm({
+      title: `批量将 ${targets.length} 条记录转为黑名单`,
+      message: `确定将已勾选的 ${targets.length} 个用户转为全局私信黑名单？后续私信、沉默追单与 CRM 拉新均会永久跳过他们。`,
+      confirmText: `确认批量拉黑 (${targets.length})`,
+      danger: true,
+    })
+    if (!ok || isUnmounted) return
+    const res = await api.dedupAddBlacklist(targets.map((e) => e.user_id).join(' '))
+    if (isUnmounted) return
+    selectedUserIds.value = []
+    await Promise.all([loadDedupList(), refreshDashboard()])
+    if (!isUnmounted) {
+      toast(
+        `已批量将 ${res.added} 条记录转为全局黑名单${res.crm_ignored ? `（同步忽略 CRM 线索 ${res.crm_ignored} 条）` : ''}`,
+        'success',
+      )
+    }
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '批量转黑名单失败', 'error')
   } finally {
     if (!isUnmounted) blacklistBusy.value = false
   }
@@ -377,7 +450,7 @@ async function exportDedupCsv() {
             <input
               v-model="dedupSearch"
               class="input !bg-[var(--surface)] !pl-8 !pr-7 !text-xs"
-              placeholder="按用户 ID 或发送者 ID 搜索（支持叠加状态筛选）…"
+              placeholder="按用户 ID、@用户名、客户昵称或发送者 ID 搜索…"
               @keydown.enter="(e) => { if (!e.isComposing && e.keyCode !== 229) { e.preventDefault(); loadDedupList() } }"
             />
             <button
@@ -430,11 +503,21 @@ async function exportDedupCsv() {
           <span class="font-medium text-[var(--ink)]">
             已勾选 <strong class="tabular-nums">{{ visibleSelectedEntries.length }}</strong> 条记录
           </span>
-          <div class="flex items-center gap-1.5">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button
+              v-if="visibleSelectedSentEntries.length > 0"
+              type="button"
+              class="btn btn-xs"
+              :disabled="isMutating"
+              @click="batchBlacklistSelectedDedup"
+            >
+              <Ban class="h-3 w-3 text-rose-600 dark:text-rose-400" />
+              批量转黑名单 ({{ visibleSelectedSentEntries.length }})
+            </button>
             <button
               type="button"
               class="btn btn-danger btn-xs"
-              :disabled="batchRemoving"
+              :disabled="isMutating"
               @click="batchRemoveSelectedDedup"
             >
               <Trash2 class="h-3 w-3" />
@@ -469,11 +552,11 @@ async function exportDedupCsv() {
                   @change="toggleSelectAllVisible"
                 />
               </th>
-              <th>目标用户 ID</th>
+              <th>目标客户 / User ID</th>
               <th>状态</th>
               <th>发送账号 ID</th>
               <th>更新时间</th>
-              <th class="w-20 text-right">操作</th>
+              <th class="w-36 text-right">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -488,16 +571,31 @@ async function exportDedupCsv() {
                   @change="toggleSelectRow(e.user_id)"
                 />
               </td>
-              <td class="mono text-xs font-semibold text-[var(--ink)]">
-                <button
-                  type="button"
-                  class="inline-flex cursor-pointer items-center gap-1 hover:text-[var(--accent)]"
-                  title="点击复制用户 ID"
-                  @click="copyDedupUserId(e.user_id)"
-                >
-                  <span>{{ e.user_id }}</span>
-                  <Copy class="h-3 w-3 opacity-50" />
-                </button>
+              <td class="text-xs">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    class="mono inline-flex cursor-pointer items-center gap-1 font-semibold text-[var(--ink)] hover:text-[var(--accent)]"
+                    title="点击复制用户 ID"
+                    @click="copyDedupUserId(e.user_id)"
+                  >
+                    <span>{{ e.user_id }}</span>
+                    <Copy class="h-3 w-3 opacity-50" />
+                  </button>
+                  <span v-if="e.username" class="mono text-[11px] text-[var(--accent)]">@{{ e.username }}</span>
+                  <span v-if="e.name" class="truncate text-[11px] text-[var(--ink-secondary)]">{{ e.name }}</span>
+                  <span v-if="e.crm_tag" class="badge badge-blue !py-0 !text-[10px]">#{{ e.crm_tag }}</span>
+                  <button
+                    v-if="store.role !== 'support' && (e.crm_status || e.crm_tag || e.username)"
+                    type="button"
+                    class="inline-flex cursor-pointer items-center gap-0.5 rounded bg-[var(--surface-alt)] px-1.5 py-0 text-[10px] font-medium text-[var(--accent)] hover:opacity-85"
+                    title="跳转至线索 CRM 查看该客户完整档案"
+                    @click="emit('open-in-crm', e.username ? `@${e.username}` : String(e.user_id))"
+                  >
+                    <span>CRM</span>
+                    <ExternalLink class="h-2.5 w-2.5" />
+                  </button>
+                </div>
               </td>
               <td>
                 <span
@@ -517,15 +615,27 @@ async function exportDedupCsv() {
                 {{ e.sender_id > 0 ? e.sender_id : e.status === 'blacklist' ? '手动/系统拉黑' : '—' }}
               </td>
               <td class="tabular-nums text-xs text-[var(--muted)]">{{ e.updated }}</td>
-              <td class="text-right">
-                <button
-                  v-if="!isAccountScoped"
-                  class="btn btn-ghost btn-xs"
-                  :disabled="removingUserId !== null || batchRemoving"
-                  @click="removeDedupItem(e)"
-                >
-                  移除
-                </button>
+              <td class="whitespace-nowrap text-right">
+                <div v-if="!isAccountScoped" class="inline-flex items-center justify-end gap-1">
+                  <button
+                    v-if="e.status !== 'blacklist'"
+                    type="button"
+                    class="btn btn-ghost btn-xs text-rose-600 hover:text-rose-700 dark:text-rose-400"
+                    :disabled="isMutating"
+                    title="将该用户一键转为全局私信黑名单并同步忽略 CRM 线索"
+                    @click="convertSentToBlacklist(e)"
+                  >
+                    拉黑
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-xs"
+                    :disabled="isMutating"
+                    @click="removeDedupItem(e)"
+                  >
+                    移除
+                  </button>
+                </div>
                 <span v-else class="text-[11px] text-[var(--muted)]">只读</span>
               </td>
             </tr>

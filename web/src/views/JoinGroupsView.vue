@@ -3,7 +3,7 @@
  * 批量加群视图：支持公开链接、私有邀请码、共享文件夹与主号群组同步，自动暂存草稿至 sessionStorage。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { CalendarClock, ChevronDown, Copy, FolderSync, RotateCcw, Search, SearchCheck, Sparkles, Trash2, Upload, UserPlus, Users, X } from 'lucide-vue-next'
+import { CalendarClock, ChevronDown, Copy, Database, FolderSync, RotateCcw, Search, SearchCheck, Sparkles, Trash2, Upload, UserPlus, Users, X } from 'lucide-vue-next'
 import {
   accountLabel,
   api,
@@ -186,6 +186,53 @@ const parsedInviteTargets = computed(() => parsedInviteStats.value.targets)
 const skippedInviteTokensCount = computed(() => parsedInviteStats.value.skipped)
 
 const inviteTasks = computed(() => store.tasks.filter((t) => t.kind === 'invite_group'))
+
+// 从 CRM 线索池按意向分/阶段/标签一键提取 @用户名
+const showCrmPullBar = ref(false)
+const crmPullMinScore = ref<number>(45)
+const crmPullStatus = ref<'all' | 'new' | 'contacted' | 'replied' | 'converted'>('all')
+const crmPullTag = ref('')
+const pullingCrmLeads = ref(false)
+
+async function pullInviteTargetsFromCrm() {
+  if (pullingCrmLeads.value) return
+  pullingCrmLeads.value = true
+  try {
+    const res = await api.listLeadPool({
+      status: crmPullStatus.value === 'all' ? undefined : crmPullStatus.value,
+      tag: crmPullTag.value.trim().replace(/^#+/, '') || undefined,
+      require_username: true,
+      limit: 1000,
+    })
+    if (isUnmounted) return
+    const minScore = Math.max(0, Number(crmPullMinScore.value) || 0)
+    const existingSet = new Set(parsedInviteTargets.value.map((u) => u.toLowerCase()))
+    const added: string[] = []
+    for (const lead of res.entries || []) {
+      if (lead.status === 'ignored') continue
+      if ((lead.intent_score ?? 0) < minScore) continue
+      const u = extractInviteUsername(lead.username || '')
+      if (!u) continue
+      const key = u.toLowerCase()
+      if (!existingSet.has(key)) {
+        existingSet.add(key)
+        added.push(u)
+      }
+    }
+    if (added.length === 0) {
+      toast('未从 CRM 线索池找到符合筛选条件的新增 @用户名线索', 'info')
+    } else {
+      const cur = inviteTargetsText.value.trim()
+      inviteTargetsText.value = cur ? `${cur}\n${added.join('\n')}` : added.join('\n')
+      showCrmPullBar.value = false
+      toast(`已从 CRM 线索池提取并去重填入 ${added.length} 个高优 @用户名`, 'success')
+    }
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '从 CRM 线索池提取失败', 'error')
+  } finally {
+    if (!isUnmounted) pullingCrmLeads.value = false
+  }
+}
 
 function toggleInviteAccount(id: string) {
   const next = new Set(inviteSelectedIds.value)
@@ -1649,7 +1696,17 @@ async function del(id: string) {
               <label class="text-xs font-medium text-[var(--ink-secondary)]">
                 待拉人名单（每行一个 @username 或 t.me/username）
               </label>
-              <div class="flex items-center gap-1.5">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  :class="showCrmPullBar ? '!border-[var(--accent)] !text-[var(--accent)]' : ''"
+                  title="按意向评分、跟进阶段或标签一键从 CRM 线索池提取有 @用户名的客户"
+                  @click="showCrmPullBar = !showCrmPullBar"
+                >
+                  <Database class="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                  从 CRM 提取
+                </button>
                 <label class="btn btn-xs cursor-pointer" title="从本地 TXT 或 CSV 文件载入待拉人用户名名单">
                   <Upload class="h-3 w-3" />
                   载入 TXT/CSV
@@ -1664,6 +1721,50 @@ async function del(id: string) {
                   已忽略 {{ skippedInviteTokensCount }} 项非用户名
                 </span>
               </div>
+            </div>
+
+            <div
+              v-if="showCrmPullBar"
+              class="mb-2 flex flex-wrap items-center gap-2 rounded-[7px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-2.5 text-xs"
+            >
+              <span class="font-medium text-[var(--ink-secondary)]">CRM 提取条件：</span>
+              <AppSelect
+                v-model="crmPullMinScore"
+                :options="[
+                  { value: 0, label: '不限意向分' },
+                  { value: 45, label: '中意向及以上 (≥45分)' },
+                  { value: 70, label: '高意向优先 (≥70分)' },
+                ]"
+                size="xs"
+                fit
+              />
+              <AppSelect
+                v-model="crmPullStatus"
+                :options="[
+                  { value: 'all', label: '全部有效阶段' },
+                  { value: 'replied', label: '仅已回复' },
+                  { value: 'contacted', label: '仅已触达' },
+                  { value: 'new', label: '仅未触达新线索' },
+                  { value: 'converted', label: '仅已转化客户' },
+                ]"
+                size="xs"
+                fit
+              />
+              <input
+                v-model="crmPullTag"
+                maxlength="40"
+                class="input !h-7 !w-32 !bg-[var(--surface)] text-xs"
+                placeholder="标签过滤(选填)"
+                @keydown.enter.prevent="pullInviteTargetsFromCrm"
+              />
+              <button
+                type="button"
+                class="btn btn-primary btn-xs"
+                :disabled="pullingCrmLeads"
+                @click="pullInviteTargetsFromCrm"
+              >
+                {{ pullingCrmLeads ? '提取中…' : '提取并去重填入' }}
+              </button>
             </div>
             <textarea
               v-model="inviteTargetsText"

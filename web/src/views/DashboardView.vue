@@ -7,7 +7,7 @@
  * 3. 主工作区：趋势柱图（左）+ 实时任务与高频快捷入口（右）；
  * 4. 深度分析分页签工作台（账号与风控 / 转化与 ROI / 活跃与养号 / 客服与自动回复）。
  */
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   Activity,
   AlertTriangle,
@@ -15,12 +15,15 @@ import {
   Bell,
   Bot,
   Crosshair,
+  Download,
+  FileText,
   Flame,
   FolderKanban,
   Inbox,
   Radio,
   Repeat,
   Send,
+  ShieldAlert,
   ShieldCheck,
   Shuffle,
   UserCheck,
@@ -32,10 +35,12 @@ import {
   api,
   computeAccountHealthScore,
   computeActiveProxyDensity,
+  downloadAuthenticatedFile,
   isAccountUnavailable,
   resolveAccountProxyEndpointKey,
   statusBadgeClass,
   taskKindName,
+  type RiskAttributionReport,
   type SystemDiagnosticsReport,
 } from '../api/client'
 import { useEscapeKey } from '../composables/useEscapeKey'
@@ -64,6 +69,14 @@ const diagModalOpen = ref(false)
 const diagLoading = ref(false)
 const diagReport = ref<SystemDiagnosticsReport | null>(null)
 let diagSeq = 0
+
+// 经营复盘报告与毒代理/号段风控溯源弹窗
+const riskModalOpen = ref(false)
+const riskLoading = ref(false)
+const riskExporting = ref(false)
+const riskDays = ref<number>(7)
+const riskReport = ref<RiskAttributionReport | null>(null)
+let riskSeq = 0
 let isUnmounted = false
 
 function closeDiagnosticsModal() {
@@ -72,16 +85,78 @@ function closeDiagnosticsModal() {
   diagModalOpen.value = false
 }
 
+function closeRiskModal() {
+  riskSeq += 1
+  riskLoading.value = false
+  riskModalOpen.value = false
+}
+
+async function openRiskReportModal(days?: number) {
+  if (days) riskDays.value = days
+  const seq = ++riskSeq
+  riskModalOpen.value = true
+  riskLoading.value = true
+  try {
+    const res = await api.getSystemRiskReport(riskDays.value)
+    if (isUnmounted || seq !== riskSeq) return
+    riskReport.value = res
+  } catch (e: any) {
+    if (!isUnmounted && seq === riskSeq) {
+      toast(e?.message || '加载风控溯源与经营报告失败', 'error')
+    }
+  } finally {
+    if (seq === riskSeq) riskLoading.value = false
+  }
+}
+
+async function exportExecutiveReport(format: 'md' | 'csv') {
+  if (riskExporting.value) return
+  riskExporting.value = true
+  try {
+    const today = new Date().toISOString().slice(0, 10)
+    await downloadAuthenticatedFile(
+      api.exportExecutiveReportUrl(riskDays.value, format),
+      `tg-ops-report-${riskDays.value}d-${today}.${format}`,
+    )
+    if (!isUnmounted) {
+      toast(`已导出近 ${riskDays.value} 天经营复盘报告 (${format.toUpperCase()})`, 'success')
+    }
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '导出经营复盘报告失败', 'error')
+  } finally {
+    if (!isUnmounted) riskExporting.value = false
+  }
+}
+
 useEscapeKey(
-  () => diagModalOpen.value,
+  () => diagModalOpen.value || riskModalOpen.value,
   () => {
-    closeDiagnosticsModal()
+    if (riskModalOpen.value) closeRiskModal()
+    else if (diagModalOpen.value) closeDiagnosticsModal()
+  },
+)
+
+onMounted(() => {
+  if (store.dashboardOpenRiskReport) {
+    store.dashboardOpenRiskReport = false
+    void openRiskReportModal(7)
+  }
+})
+
+watch(
+  () => store.dashboardOpenRiskReport,
+  (val) => {
+    if (val) {
+      store.dashboardOpenRiskReport = false
+      void openRiskReportModal(7)
+    }
   },
 )
 
 onBeforeUnmount(() => {
   isUnmounted = true
   diagSeq += 1
+  riskSeq += 1
 })
 
 async function openDiagnosticsModal() {
@@ -101,9 +176,65 @@ async function openDiagnosticsModal() {
   }
 }
 
-function jumpFromDiagnostic(tab: string) {
+function jumpFromDiagnostic(tab: string, checkKey?: string, checkLevel?: string) {
   closeDiagnosticsModal()
-  if (tab) emit('navigate', tab)
+  if (!tab) return
+  if (checkKey === 'live_ops_radar') {
+    if (tab === 'channel_relay') store.relayOpenSourceHealth = true
+    else if (tab === 'bots') store.botsPresetAction = { openChatInbox: true, chatInboxAllUnread: true }
+    else if (tab === 'auto_reply') store.autoReplyOpenUnmatched = true
+  } else if (checkKey === 'proxy_density' && tab === 'accounts') {
+    store.accountsPresetFilter = { openProxyPool: true }
+  } else if (checkKey === 'account_roles_health' && tab === 'roles') {
+    if (checkLevel === 'error') {
+      store.rolesPresetStatus = 'degraded'
+    } else if (pendingRoleDrafts.value > 0) {
+      store.rolesOpenDrafts = true
+    } else if (checkLevel === 'warn') {
+      store.rolesPresetStatus = 'degraded'
+    }
+  }
+  emit('navigate', tab)
+}
+
+function drillProxyBatchFromRiskReport(groupLabel: string) {
+  closeRiskModal()
+  if (groupLabel.includes('直连')) {
+    drillAccounts({ sortBy: 'health_asc' })
+    return
+  }
+  if (groupLabel.includes('全局代理')) {
+    drillAccounts({ proxyHost: ' (全局)', sortBy: 'health_asc' })
+    return
+  }
+  const cleanSearch = groupLabel.includes('未备注') ? '' : groupLabel
+  drillAccounts({ openProxyPool: true, proxyPoolSearch: cleanSearch })
+}
+
+function drillTagFromRiskReport(tag: string) {
+  closeRiskModal()
+  const isUntagged = tag === '未打标签' || tag === '未分组' || !tag.trim()
+  drillAccounts({
+    tag: isUntagged ? '__untagged__' : tag,
+    sortBy: 'health_asc',
+  })
+}
+
+function jumpFromRiskReportBacklog(kind: 'bot_unread' | 'role_drafts' | 'unmatched' | 'broken_relay') {
+  closeRiskModal()
+  if (kind === 'bot_unread') {
+    store.botsPresetAction = { openChatInbox: true, chatInboxAllUnread: true }
+    emit('navigate', 'bots')
+  } else if (kind === 'role_drafts') {
+    store.rolesOpenDrafts = true
+    emit('navigate', 'roles')
+  } else if (kind === 'unmatched') {
+    store.autoReplyOpenUnmatched = true
+    emit('navigate', 'auto_reply')
+  } else {
+    store.relayOpenSourceHealth = true
+    emit('navigate', 'channel_relay')
+  }
 }
 
 const isSupportRole = computed(() => store.role === 'support')
@@ -131,6 +262,12 @@ const todayQuotas = computed(() => store.dashboard?.today_quotas || [])
 const proxyOverloads = computed(() => store.dashboard?.proxy_overloads || [])
 const topAutoReplyRules = computed(() => store.dashboard?.top_auto_reply_rules || [])
 const botsSummary = computed(() => store.dashboard?.bots_summary || null)
+const botInboxUnread = computed(() => botsSummary.value?.inbox_unread_count || 0)
+
+function openBotChatInbox() {
+  store.botsPresetAction = { openChatInbox: true, chatInboxAllUnread: botInboxUnread.value > 0 }
+  emit('navigate', 'bots')
+}
 
 const currentDays = computed(() => store.dashboard?.days || store.dashboardDays || 7)
 const maxDailyTotal = computed(() => Math.max(1, ...dailyStats.value.map((d) => d.total)))
@@ -278,6 +415,27 @@ async function rebalanceOverloadedProxies() {
     </div>
 
     <div
+      v-if="!isSupportRole && botInboxUnread > 0"
+      class="flex flex-wrap items-center justify-between gap-3 rounded-[11px] border border-amber-300/70 bg-amber-500/[0.08] px-4 py-2.5 text-xs text-amber-900 dark:border-amber-400/35 dark:bg-amber-500/10 dark:text-amber-200"
+    >
+      <div class="flex items-center gap-2.5">
+        <Bot class="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-300" />
+        <span>
+          <strong class="font-semibold">有 {{ botInboxUnread }} 条托管 Bot 客服消息尚未阅读或人工回复</strong>
+          <span class="ml-1.5 opacity-80">支持跨矩阵统一回复、引用气泡、发图片/文件与一键录入 CRM</span>
+        </span>
+      </div>
+      <button
+        type="button"
+        class="btn btn-xs !border-amber-500/60 !bg-amber-600 !text-white hover:!bg-amber-700"
+        @click="openBotChatInbox"
+      >
+        <Bot class="h-3.5 w-3.5" />
+        进入 Bot 客服台
+      </button>
+    </div>
+
+    <div
       v-if="!isSupportRole && (pendingRoleDrafts > 0 || highRiskRoleConflicts > 0)"
       class="flex flex-wrap items-center justify-between gap-3 rounded-[11px] border border-amber-300/70 bg-amber-500/[0.08] px-4 py-2.5 text-xs text-amber-900 dark:border-amber-400/35 dark:bg-amber-500/10 dark:text-amber-200"
     >
@@ -303,6 +461,14 @@ async function rebalanceOverloadedProxies() {
           @click="openPendingRoleDrafts"
         >
           立即审核草稿
+        </button>
+        <button
+          v-if="highRiskRoleConflicts > 0"
+          type="button"
+          class="btn btn-xs"
+          @click="drillAccounts({ status: 'role_conflict' })"
+        >
+          定位冲突号
         </button>
         <button type="button" class="btn btn-xs" @click="emit('navigate', 'roles')">
           查看角色矩阵
@@ -422,6 +588,10 @@ async function rebalanceOverloadedProxies() {
           </button>
         </template>
         <template v-else>
+          <button type="button" class="btn btn-sm" @click="openRiskReportModal(currentDays)">
+            <FileText class="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+            风控溯源 / 周报
+          </button>
           <button type="button" class="btn btn-sm" @click="openDiagnosticsModal">
             <ShieldCheck class="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
             运行体检
@@ -847,6 +1017,278 @@ async function rebalanceOverloadedProxies() {
       @navigate="emit('navigate', $event)"
     />
 
+    <!-- 经营复盘周报 & 毒代理/号段风控溯源弹窗 -->
+    <div
+      v-if="riskModalOpen"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      @click.self="closeRiskModal"
+    >
+      <div class="modal-panel flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden">
+        <div class="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--line-subtle)] px-5 py-4">
+          <div>
+            <h3 class="flex items-center gap-2 text-[15px] font-semibold text-[var(--ink)]">
+              <ShieldAlert class="h-4.5 w-4.5 text-amber-500" />
+              <span>全渠道经营复盘 & 毒代理 / 号段风控溯源</span>
+            </h3>
+            <p class="mt-0.5 text-xs text-[var(--muted)]">
+              按代理批次与账号标签号段量化存活率、受限率与掉线率，支持一键导出团队复盘周报
+            </p>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <div class="segmented">
+              <button
+                v-for="d in ([7, 14, 30] as const)"
+                :key="d"
+                type="button"
+                class="segmented-btn !px-2 !py-1 !text-[11px]"
+                :class="{ 'segmented-btn-active': riskDays === d }"
+                :disabled="riskLoading"
+                @click="openRiskReportModal(d)"
+              >
+                {{ d }}天
+              </button>
+            </div>
+            <button
+              type="button"
+              class="btn btn-primary btn-xs"
+              :disabled="riskExporting"
+              @click="exportExecutiveReport('md')"
+            >
+              <Download class="h-3.5 w-3.5" />
+              导出 Markdown 周报
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs"
+              :disabled="riskExporting"
+              @click="exportExecutiveReport('csv')"
+            >
+              <Download class="h-3.5 w-3.5" />
+              导出 CSV
+            </button>
+            <button type="button" class="btn btn-ghost btn-xs" @click="closeRiskModal">
+              <X class="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        <div class="flex-1 space-y-4 overflow-y-auto px-5 py-4 text-xs">
+          <div v-if="riskLoading && !riskReport" class="py-14 text-center text-[var(--muted)]">
+            正在聚合全渠道业务数据与代理/号段风控指标…
+          </div>
+          <template v-else-if="riskReport">
+            <!-- 概览摘要卡片 -->
+            <div class="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+              <div class="rounded-[9px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/55 p-3">
+                <div class="text-[11px] text-[var(--muted)]">整体账号健康存活率</div>
+                <div class="mt-1 text-lg font-bold tabular-nums text-[var(--ink)]">
+                  {{ riskReport.overall_survival_pct }}%
+                </div>
+                <div class="text-[10.5px] text-[var(--muted)] tabular-nums">
+                  健康 {{ riskReport.healthy_accounts }} / 受限 {{ riskReport.restricted_accounts }} / 失效 {{ riskReport.dead_accounts }}
+                </div>
+              </div>
+              <div class="rounded-[9px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/55 p-3">
+                <div class="text-[11px] text-[var(--muted)]">近 {{ riskReport.days }} 天群发 / 私信成功</div>
+                <div class="mt-1 text-lg font-bold tabular-nums text-[var(--ink)]">
+                  {{ (riskReport.channel_summary.broadcast_succeeded || 0) + (riskReport.channel_summary.direct_succeeded || 0) }}
+                </div>
+                <div class="text-[10.5px] text-[var(--muted)] tabular-nums">
+                  群发 {{ riskReport.channel_summary.broadcast_succeeded || 0 }} · 私信 {{ riskReport.channel_summary.direct_succeeded || 0 }}
+                </div>
+              </div>
+              <div class="rounded-[9px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/55 p-3">
+                <div class="text-[11px] text-[var(--muted)]">拉群引流 / 角色矩阵产出</div>
+                <div class="mt-1 text-lg font-bold tabular-nums text-[var(--ink)]">
+                  {{ (riskReport.channel_summary.invite_succeeded || 0) + (riskReport.channel_summary.role_succeeded || 0) }}
+                </div>
+                <div class="text-[10.5px] text-[var(--muted)] tabular-nums">
+                  拉群 {{ riskReport.channel_summary.invite_succeeded || 0 }} · 角色 {{ riskReport.channel_summary.role_runs || 0 }} 次
+                </div>
+              </div>
+              <div class="rounded-[9px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/55 p-3">
+                <div class="text-[11px] text-[var(--muted)]">Bot 矩阵活跃订阅 / 累计收发</div>
+                <div class="mt-1 text-lg font-bold tabular-nums text-[var(--ink)]">
+                  {{ riskReport.channel_summary.bots_active_subscribers || 0 }}
+                </div>
+                <div class="text-[10.5px] text-[var(--muted)] tabular-nums">
+                  收 {{ riskReport.channel_summary.bots_total_received || 0 }} / 发 {{ riskReport.channel_summary.bots_total_sent || 0 }}
+                </div>
+              </div>
+            </div>
+
+            <!-- 实时运维待办与盲区直达条（存在待办时自动高亮） -->
+            <div
+              v-if="
+                (riskReport.channel_summary.bot_inbox_unread || 0) > 0 ||
+                (riskReport.channel_summary.pending_role_drafts || 0) > 0 ||
+                (riskReport.channel_summary.unmatched_high_freq_queries || 0) > 0 ||
+                (riskReport.channel_summary.broken_relay_sources || 0) > 0
+              "
+              class="flex flex-wrap items-center justify-between gap-2 rounded-[9px] border border-amber-400/45 bg-amber-50/80 px-3.5 py-2.5 text-xs text-amber-950 dark:border-amber-500/35 dark:bg-amber-500/12 dark:text-amber-100"
+            >
+              <span class="font-semibold">实时待办与盲区快跳：</span>
+              <div class="flex flex-wrap items-center gap-2">
+                <button
+                  v-if="(riskReport.channel_summary.bot_inbox_unread || 0) > 0"
+                  type="button"
+                  class="btn btn-xs !bg-white/85 dark:!bg-amber-950/45"
+                  @click="jumpFromRiskReportBacklog('bot_unread')"
+                >
+                  Bot 未读待回 ({{ riskReport.channel_summary.bot_inbox_unread }}) →
+                </button>
+                <button
+                  v-if="(riskReport.channel_summary.pending_role_drafts || 0) > 0"
+                  type="button"
+                  class="btn btn-xs !bg-white/85 dark:!bg-amber-950/45"
+                  @click="jumpFromRiskReportBacklog('role_drafts')"
+                >
+                  待审简报草稿 ({{ riskReport.channel_summary.pending_role_drafts }}) →
+                </button>
+                <button
+                  v-if="(riskReport.channel_summary.unmatched_high_freq_queries || 0) > 0"
+                  type="button"
+                  class="btn btn-xs !bg-white/85 dark:!bg-amber-950/45"
+                  @click="jumpFromRiskReportBacklog('unmatched')"
+                >
+                  高频未命中盲区 ({{ riskReport.channel_summary.unmatched_high_freq_queries }}) →
+                </button>
+                <button
+                  v-if="(riskReport.channel_summary.broken_relay_sources || 0) > 0"
+                  type="button"
+                  class="btn btn-xs !bg-white/85 dark:!bg-amber-950/45"
+                  @click="jumpFromRiskReportBacklog('broken_relay')"
+                >
+                  报错搬运源 ({{ riskReport.channel_summary.broken_relay_sources }}) →
+                </button>
+              </div>
+            </div>
+
+            <!-- 表 1：代理批次风控溯源排行 -->
+            <div class="space-y-2">
+              <div class="font-semibold text-[var(--ink)]">
+                1. 代理批次风控溯源排行（按受限 + 失效风险率从高到低）
+              </div>
+              <div class="overflow-x-auto rounded-[9px] border border-[var(--line-subtle)]">
+                <table class="w-full text-left text-xs">
+                  <thead class="bg-[var(--surface-alt)] text-[11px] text-[var(--muted)]">
+                    <tr>
+                      <th class="px-3 py-2">代理批次 / 备注</th>
+                      <th class="px-3 py-2 text-right">节点(坏)</th>
+                      <th class="px-3 py-2 text-right">绑号</th>
+                      <th class="px-3 py-2 text-right">健康</th>
+                      <th class="px-3 py-2 text-right">受限</th>
+                      <th class="px-3 py-2 text-right">失效冻结</th>
+                      <th class="px-3 py-2 text-right">风险率</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-[var(--line-subtle)]">
+                    <tr v-if="riskReport.proxy_batch_risk.length === 0">
+                      <td colspan="7" class="px-3 py-6 text-center text-[var(--muted)]">暂无代理绑定记录</td>
+                    </tr>
+                    <tr
+                      v-for="row in riskReport.proxy_batch_risk"
+                      :key="row.group_label"
+                      class="hover:bg-[var(--surface-hover)]"
+                    >
+                      <td class="px-3 py-2 font-medium text-[var(--ink)]">
+                        <button
+                          type="button"
+                          class="inline-flex cursor-pointer items-center gap-1 text-left hover:text-[var(--accent)] hover:underline"
+                          title="点击直达代理资产池定位并迁移该代理批次"
+                          @click="drillProxyBatchFromRiskReport(row.group_label)"
+                        >
+                          <span>{{ row.group_label }}</span>
+                          <ArrowUpRight class="h-3 w-3 opacity-65" />
+                        </button>
+                      </td>
+                      <td class="px-3 py-2 text-right tabular-nums text-[var(--muted)]">{{ row.proxy_count }} ({{ row.failed_proxies }})</td>
+                      <td class="px-3 py-2 text-right tabular-nums">{{ row.bound_accounts }}</td>
+                      <td class="px-3 py-2 text-right tabular-nums text-emerald-600 dark:text-emerald-400">{{ row.healthy_accounts }}</td>
+                      <td class="px-3 py-2 text-right tabular-nums text-amber-600 dark:text-amber-400">{{ row.restricted_accounts }}</td>
+                      <td class="px-3 py-2 text-right tabular-nums text-rose-600 dark:text-rose-400">{{ row.dead_accounts }}</td>
+                      <td class="px-3 py-2 text-right tabular-nums">
+                        <span
+                          class="badge"
+                          :class="row.risk_rate_pct >= 30 ? 'badge-red' : row.risk_rate_pct >= 15 ? 'badge-amber' : 'badge-green'"
+                        >
+                          {{ row.risk_rate_pct }}%
+                        </span>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- 表 2：账号分组号段存活率排行 -->
+            <div class="space-y-2">
+              <div class="font-semibold text-[var(--ink)]">
+                2. 账号分组号段存活率排行（按存活率从低到高，优先排查异常号段）
+              </div>
+              <div class="overflow-x-auto rounded-[9px] border border-[var(--line-subtle)]">
+                <table class="w-full text-left text-xs">
+                  <thead class="bg-[var(--surface-alt)] text-[11px] text-[var(--muted)]">
+                    <tr>
+                      <th class="px-3 py-2">账号标签号段</th>
+                      <th class="px-3 py-2 text-right">总数</th>
+                      <th class="px-3 py-2 text-right">健康</th>
+                      <th class="px-3 py-2 text-right">受限</th>
+                      <th class="px-3 py-2 text-right">失效冻结</th>
+                      <th class="px-3 py-2 text-right">平均号龄(天)</th>
+                      <th class="px-3 py-2 text-right">存活率</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-[var(--line-subtle)]">
+                    <tr v-if="riskReport.tag_survival_risk.length === 0">
+                      <td colspan="7" class="px-3 py-6 text-center text-[var(--muted)]">暂无账号数据</td>
+                    </tr>
+                    <tr
+                      v-for="row in riskReport.tag_survival_risk"
+                      :key="row.tag"
+                      class="hover:bg-[var(--surface-hover)]"
+                    >
+                      <td class="px-3 py-2 font-medium text-[var(--ink)]">
+                        <button
+                          type="button"
+                          class="inline-flex cursor-pointer items-center gap-1 text-left hover:text-[var(--accent)] hover:underline"
+                          title="点击钻取到账号列表筛选该标签号段（按健康分从低到高排列）"
+                          @click="drillTagFromRiskReport(row.tag)"
+                        >
+                          <span>#{{ row.tag }}</span>
+                          <ArrowUpRight class="h-3 w-3 opacity-65" />
+                        </button>
+                      </td>
+                      <td class="px-3 py-2 text-right tabular-nums">{{ row.total_accounts }}</td>
+                      <td class="px-3 py-2 text-right tabular-nums text-emerald-600 dark:text-emerald-400">{{ row.healthy_accounts }}</td>
+                      <td class="px-3 py-2 text-right tabular-nums text-amber-600 dark:text-amber-400">{{ row.restricted_accounts }}</td>
+                      <td class="px-3 py-2 text-right tabular-nums text-rose-600 dark:text-rose-400">{{ row.dead_accounts }}</td>
+                      <td class="px-3 py-2 text-right tabular-nums text-[var(--muted)]">{{ row.avg_age_days }}</td>
+                      <td class="px-3 py-2 text-right tabular-nums">
+                        <span
+                          class="badge"
+                          :class="row.survival_rate_pct < 60 ? 'badge-red' : row.survival_rate_pct < 85 ? 'badge-amber' : 'badge-green'"
+                        >
+                          {{ row.survival_rate_pct }}%
+                        </span>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </template>
+        </div>
+
+        <div class="flex items-center justify-between border-t border-[var(--line-subtle)] bg-[var(--surface-alt)]/45 px-5 py-3 text-[11px] text-[var(--muted)]">
+          <span>{{ riskReport ? `统计快照生成于 ${riskReport.generated_at}` : '' }}</span>
+          <button type="button" class="btn btn-sm" @click="closeRiskModal">关闭</button>
+        </div>
+      </div>
+    </div>
+
     <!-- 全站 8 维一键运维健康体检报告弹窗 -->
     <div
       v-if="diagModalOpen"
@@ -966,7 +1408,7 @@ async function rebalanceOverloadedProxies() {
                   type="button"
                   class="btn btn-xs shrink-0"
                   :class="item.level === 'error' ? 'btn-danger' : item.level === 'warn' ? 'btn-primary' : ''"
-                  @click="jumpFromDiagnostic(item.action_tab)"
+                  @click="jumpFromDiagnostic(item.action_tab, item.key, item.level)"
                 >
                   {{ item.action_label || '前往处理' }}
                   <ArrowUpRight class="h-3 w-3" />

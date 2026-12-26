@@ -110,6 +110,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/proxies/test", post(system::test_proxies))
         .route("/proxies/assign", post(system::assign_proxies_from_pool))
         .route("/proxies/replace-failed", post(system::replace_failed_proxies))
+        .route("/proxies/migrate-batch", post(system::migrate_proxies_batch))
         .route("/proxies/rebalance", post(system::rebalance_overloaded_proxies))
         .route(
             "/proxies/sync-from-accounts",
@@ -163,6 +164,8 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/system/metrics", get(system::system_metrics))
         .route("/system/diagnostics", get(system::system_diagnostics_handler))
+        .route("/system/risk-report", get(system::system_risk_report_handler))
+        .route("/system/report/export", get(system::export_executive_report_handler))
         .route("/openapi.json", get(system::get_openapi_spec))
         .route(
             "/system/auto-deletes",
@@ -243,6 +246,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/accounts/batch-test-proxy", post(accounts::batch_test_proxy))
         .route("/accounts/batch-refresh-groups", post(accounts::batch_refresh_groups))
         .route("/accounts/warmup", post(accounts::start_warmup_task))
+        .route(
+            "/accounts/nurture/run-check",
+            post(accounts::run_account_nurture_check_handler),
+        )
         // Account Roles & Automated Playbooks (Inviter / Engager / Daily Collector)
         .route(
             "/roles",
@@ -255,6 +262,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/roles/export", get(roles::export_account_roles_handler))
         .route("/roles/import", post(roles::import_account_roles_handler))
         .route("/roles/drafts", get(roles::list_role_digest_drafts_handler))
+        .route(
+            "/roles/drafts/clear-processed",
+            post(roles::clear_processed_role_digest_drafts_handler),
+        )
         .route(
             "/roles/drafts/{draft_id}/publish",
             post(roles::publish_role_digest_draft_handler),
@@ -457,6 +468,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/inbox/translate", post(history::translate_inbox_text))
         .route("/inbox/ai-draft", post(history::ai_draft_inbox_reply))
+        .route("/inbox/ai-polish", post(history::ai_polish_inbox_draft_handler))
         .route("/inbox/summarize", post(history::summarize_inbox_dialog))
         .route("/accounts/{id}/dialogs", get(history::list_dialogs))
         .route(
@@ -542,8 +554,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/broadcast/image", post(broadcast::upload_image))
         .route("/broadcast/media", post(broadcast::upload_media))
         .route("/broadcast/test-send", post(broadcast::test_send_to_saved_messages))
+        .route("/broadcast/precheck", post(broadcast::precheck_broadcast_targets_handler))
         .route("/broadcast/tasks", post(broadcast::create_task))
         .route("/relay/preview", post(growth::preview_relay_pipeline))
+        .route(
+            "/relay/source-health",
+            get(growth::list_relay_source_health_handler)
+                .delete(growth::clear_relay_source_health_handler),
+        )
         .route("/relay/presets", get(growth::list_relay_presets).post(growth::save_relay_preset))
         .route("/relay/presets/{id}", delete(growth::delete_relay_preset))
         // Multi-Bot Management Matrix
@@ -555,6 +573,31 @@ pub fn build_router(state: AppState) -> Router {
         .route("/bots/batch-webhook", post(bots::batch_bot_webhook_handler))
         .route("/bots/batch-delete", post(bots::batch_delete_bots_handler))
         .route("/bots/events/all", get(bots::list_all_bots_events_handler))
+        .route("/bots/inbox/threads", get(bots::list_bot_inbox_threads_handler))
+        .route(
+            "/bots/inbox/read-all",
+            post(bots::mark_all_bot_inbox_read_handler),
+        )
+        .route(
+            "/bots/{id}/inbox/{chat_id}",
+            delete(bots::delete_bot_inbox_thread_handler),
+        )
+        .route(
+            "/bots/{id}/inbox/{chat_id}/messages",
+            get(bots::list_bot_inbox_messages_handler),
+        )
+        .route(
+            "/bots/{id}/inbox/{chat_id}/read",
+            post(bots::mark_bot_inbox_read_handler),
+        )
+        .route(
+            "/bots/{id}/inbox/{chat_id}/reply",
+            post(bots::reply_bot_inbox_handler),
+        )
+        .route(
+            "/bots/{id}/inbox/{chat_id}/ai-draft",
+            post(bots::ai_draft_bot_inbox_handler),
+        )
         .route(
             "/bots/analytics/matrix",
             get(bots::get_bot_matrix_analytics_handler),
@@ -674,6 +717,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/relay/tasks", post(growth::create_relay_task))
         // Direct messages, lead scraping, persistent lead pool, auto-reply & dedup ledger
         .route("/direct/tasks", post(direct::create_task))
+        .route("/direct/list-precheck", post(direct::precheck_direct_list_targets_handler))
         .route("/direct/keyword-test", post(direct::test_direct_keywords))
         .route("/direct/scrape", post(direct::scrape_leads))
         .route(
@@ -688,6 +732,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/direct/leads/delete", post(direct::delete_lead_pool))
         .route("/direct/leads/export", get(direct::export_lead_pool_csv))
         .route("/direct/leads/{user_id}", patch(direct::update_lead_pool_item))
+        .route(
+            "/direct/leads/{user_id}/timeline",
+            get(direct::list_lead_timeline_handler).post(direct::add_lead_timeline_note_handler),
+        )
         .route("/direct/dedup", get(direct::dedup_stats).delete(direct::dedup_clear))
         .route("/direct/dedup/list", get(direct::dedup_list))
         .route("/direct/dedup/export", get(direct::dedup_export_csv))
@@ -701,6 +749,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/auto-reply/rules/reset-stats", post(direct::reset_auto_reply_rule_stats_handler))
         .route("/auto-reply/rules/{id}/toggle", patch(direct::toggle_auto_reply_rule))
         .route("/auto-reply/rules/{id}", delete(direct::delete_auto_reply_rule))
+        .route(
+            "/auto-reply/unmatched",
+            get(direct::list_auto_reply_unmatched_handler)
+                .delete(direct::clear_auto_reply_unmatched_handler),
+        )
         .route("/auto-reply/tasks", post(direct::start_auto_reply_task))
         .layer(middleware::from_fn_with_state(
             state.clone(),

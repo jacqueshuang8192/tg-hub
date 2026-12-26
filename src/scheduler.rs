@@ -109,6 +109,234 @@ pub fn find_expired_restricted_accounts(
         .collect()
 }
 
+/// 纯函数：根据新号当前孵化天数与毕业周期，计算渐进式养号强度 `(浏览频道数, 点赞表态概率%)`：
+/// - 第 0–2 天（静默期）：仅浏览 2 个频道、0% 点赞表态；
+/// - 第 3 天至半程（轻度期）：浏览 3 个频道、25% 轻度点赞表态；
+/// - 后期至毕业前（成熟期）：浏览 4 个频道、50% 正常互动。
+pub fn compute_progressive_nurture_stage(age_days: i64, graduate_days: u32) -> (usize, u8) {
+    let grad = i64::from(graduate_days.clamp(1, 90));
+    if age_days <= 2 {
+        (2, 0)
+    } else if age_days < (grad / 2).max(4) {
+        (3, 25)
+    } else {
+        (4, 50)
+    }
+}
+
+/// 纯函数：筛选携带孵化标签、已连续健康运行满 `auto_nurture_graduate_days` 天且无登录失效/冻结/双向受限的新号，准备自动毕业转正。
+pub fn find_accounts_ready_to_graduate(
+    accounts: &[AccountRecord],
+    settings: &crate::models::AppSettings,
+    now_dt: NaiveDateTime,
+) -> Vec<AccountRecord> {
+    let nurture_tag = settings.auto_nurture_tag.trim().trim_start_matches('#').trim();
+    if nurture_tag.is_empty() {
+        return Vec::new();
+    }
+    let need_days = i64::from(settings.auto_nurture_graduate_days.clamp(1, 90));
+    accounts
+        .iter()
+        .filter(|a| {
+            a.status == "可用"
+                && !crate::models::is_restricted_account_status(&a.restriction_status)
+                && a.tags.iter().any(|t| {
+                    t.trim()
+                        .trim_start_matches('#')
+                        .trim()
+                        .eq_ignore_ascii_case(nurture_tag)
+                })
+                && NaiveDateTime::parse_from_str(a.created_at.trim(), "%Y-%m-%d %H:%M:%S")
+                    .map(|created| (now_dt - created).num_days() >= need_days)
+                    .unwrap_or(false)
+        })
+        .cloned()
+        .collect()
+}
+
+/// 执行一轮「新号渐进式孵化与满天自动毕业验收」：
+/// 1. 将满足健康天数要求的新号自动摘除 `#孵化中` 标签并挂上 `#已转正` 标签；
+/// 2. 若 `trigger_warmup == true` 且仍有健康孵化中账号且当前无在跑养号任务，按最保守龄段自动启动渐进式养号任务。
+pub fn run_auto_nurture_cycle(
+    storage: &Storage,
+    tasks: &Arc<TaskManager>,
+    trigger_warmup: bool,
+    now_dt: NaiveDateTime,
+) -> crate::error::AppResult<serde_json::Value> {
+    let settings = storage.get_settings()?;
+    let nurture_tag = settings
+        .auto_nurture_tag
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .to_string();
+    let grad_tag = settings
+        .auto_nurture_graduate_tag
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .to_string();
+    let accounts = storage.list_accounts()?;
+    let ready = find_accounts_ready_to_graduate(&accounts, &settings, now_dt);
+
+    let mut graduated_ids: Vec<String> = Vec::new();
+    let mut graduated_labels: Vec<String> = Vec::new();
+    let now_s = now_str();
+    for mut acc in ready {
+        acc.tags.retain(|t| {
+            !t.trim()
+                .trim_start_matches('#')
+                .trim()
+                .eq_ignore_ascii_case(&nurture_tag)
+        });
+        if !grad_tag.is_empty()
+            && !acc
+                .tags
+                .iter()
+                .any(|t| t.trim().trim_start_matches('#').trim().eq_ignore_ascii_case(&grad_tag))
+            && acc.tags.len() < 12
+        {
+            acc.tags.push(grad_tag.clone());
+        }
+        acc.updated_at = now_s.clone();
+        if storage.upsert_account(&acc).is_ok() {
+            tasks.emit_account(&acc);
+            graduated_labels.push(acc.display_label());
+            graduated_ids.push(acc.id.clone());
+        }
+    }
+    if !graduated_ids.is_empty() {
+        let note = format!(
+            "{} 个新号满 {} 天健康无受限，已自动摘除 #{} {}：{}",
+            graduated_ids.len(),
+            settings.auto_nurture_graduate_days.clamp(1, 90),
+            nurture_tag,
+            if grad_tag.is_empty() {
+                "转正毕业".to_string()
+            } else {
+                format!("并转正打标 #{grad_tag}")
+            },
+            graduated_labels
+                .iter()
+                .take(8)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("、")
+        );
+        tasks.append_log("-", "新号自动毕业转正", "成功", &note);
+        tasks.notify_alert("task_done", "新号孵化自动转正毕业".to_string(), note);
+        crate::notify::emit_business_event_async(
+            Arc::clone(&tasks.storage),
+            "account_graduated",
+            json!({
+                "source": "auto_nurture",
+                "graduated_count": graduated_ids.len(),
+                "graduated_ids": graduated_ids,
+                "graduated_labels": graduated_labels,
+                "nurture_tag": nurture_tag,
+                "graduate_tag": grad_tag,
+                "graduate_days": settings.auto_nurture_graduate_days.clamp(1, 90),
+            }),
+        );
+    }
+
+    // 筛选仍处于孵化期且健康的账号
+    let refreshed = storage.list_accounts()?;
+    let mut remaining_ids: Vec<String> = Vec::new();
+    let mut min_age_days: i64 = 999;
+    for a in &refreshed {
+        if matches!(a.status.as_str(), "登录失效" | "疑似冻结") {
+            continue;
+        }
+        let has_nurture = !nurture_tag.is_empty()
+            && a.tags.iter().any(|t| {
+                t.trim()
+                    .trim_start_matches('#')
+                    .trim()
+                    .eq_ignore_ascii_case(&nurture_tag)
+            });
+        if has_nurture {
+            remaining_ids.push(a.id.clone());
+            let age = NaiveDateTime::parse_from_str(a.created_at.trim(), "%Y-%m-%d %H:%M:%S")
+                .map(|c| (now_dt - c).num_days().max(0))
+                .unwrap_or(0);
+            if age < min_age_days {
+                min_age_days = age;
+            }
+        }
+    }
+    if remaining_ids.is_empty() {
+        min_age_days = 0;
+    }
+    let (stage_channels, stage_react_prob) =
+        compute_progressive_nurture_stage(min_age_days, settings.auto_nurture_graduate_days);
+
+    let mut warmup_task_id: Option<String> = None;
+    if trigger_warmup && !remaining_ids.is_empty() {
+        let warmup_running = storage
+            .list_tasks(None)
+            .unwrap_or_default()
+            .into_iter()
+            .any(|t| {
+                t.kind == TaskKind::Warmup
+                    && matches!(t.status.as_str(), "执行中" | "等待中" | "正在停止")
+            });
+        if !warmup_running {
+            let channels = if settings.auto_nurture_channels.is_empty() {
+                vec!["@telegram".to_string(), "@durov".to_string()]
+            } else {
+                settings.auto_nurture_channels.clone()
+            };
+            let cfg = WarmupTaskConfig {
+                account_ids: remaining_ids.clone(),
+                account_tags: Vec::new(),
+                channel_links: channels,
+                channels_per_run: stage_channels,
+                read_messages: true,
+                send_reactions: stage_react_prob > 0,
+                reaction_probability: stage_react_prob,
+                reaction_emojis: vec!["👍".into(), "🔥".into(), "❤️".into(), "👏".into()],
+                browse_joined_groups: min_age_days >= 3,
+                save_note_to_self: false,
+                self_messages: Vec::new(),
+                enable_p2p_chat: false,
+                p2p_messages: Vec::new(),
+                concurrency: 1,
+                action_interval_min: 6,
+                action_interval_max: 15,
+                account_interval: 10,
+                graduate_after_runs: 0,
+                graduate_remove_tag: String::new(),
+                graduate_add_tag: String::new(),
+            };
+            if let Ok(val) = serde_json::to_value(&cfg) {
+                let tname = format!(
+                    "[自动孵化] 渐进养号 ({}号 · 浏览{}频道/表态{}%)",
+                    remaining_ids.len(),
+                    stage_channels,
+                    stage_react_prob
+                );
+                if let Ok(t) = tasks.start_task(tname, TaskKind::Warmup, val, remaining_ids.len()) {
+                    warmup_task_id = Some(t.id);
+                }
+            }
+        }
+    }
+
+    Ok(json!({
+        "ok": true,
+        "nurture_tag": nurture_tag,
+        "graduate_tag": grad_tag,
+        "graduate_days": settings.auto_nurture_graduate_days.clamp(1, 90),
+        "graduated_count": graduated_ids.len(),
+        "graduated_ids": graduated_ids,
+        "remaining_nurture_count": remaining_ids.len(),
+        "stage_channels": stage_channels,
+        "stage_react_prob": stage_react_prob,
+        "warmup_task_id": warmup_task_id,
+    }))
+}
+
 /// 解析客服会话回访提醒时间（支持 `YYYY-MM-DD HH:MM`、`YYYY-MM-DDTHH:MM`、`YYYY-MM-DD HH:MM:SS` 与 `YYYY-MM-DD`）。
 pub fn parse_follow_up_at(raw: &str) -> Option<NaiveDateTime> {
     let trimmed = raw.trim();
@@ -1794,13 +2022,32 @@ pub fn spawn_scheduler(
                     }
                 }
 
-                Some((settings, trigger_backup, trigger_digest))
+                let mut trigger_nurture = false;
+                if settings.auto_nurture_enabled {
+                    let target_hm = settings.auto_nurture_daily_time.trim();
+                    let already_ran = st_daily
+                        .get_meta_value("last_auto_nurture_day")
+                        .ok()
+                        .flatten()
+                        .map(|d| d == today_str)
+                        .unwrap_or(false);
+                    if !already_ran
+                        && NaiveTime::parse_from_str(target_hm, "%H:%M")
+                            .map(|target| now_dt.time() >= target)
+                            .unwrap_or(false)
+                    {
+                        let _ = st_daily.set_meta_value("last_auto_nurture_day", &today_str);
+                        trigger_nurture = true;
+                    }
+                }
+
+                Some((settings, trigger_backup, trigger_digest, trigger_nurture))
             })
             .await
             .ok()
             .flatten();
 
-            if let Some((settings, trigger_backup, trigger_digest)) = daily_tick {
+            if let Some((settings, trigger_backup, trigger_digest, trigger_nurture)) = daily_tick {
                 if trigger_backup {
                     let st_bak = Arc::clone(&storage);
                     let cfg_bak = cfg.clone();
@@ -1887,6 +2134,25 @@ pub fn spawn_scheduler(
                             }
                             Ok(Err(e)) => warn!("生成每日运营战报失败: {e}"),
                             Err(e) => warn!("生成每日运营战报线程异常: {e}"),
+                        }
+                    });
+                }
+
+                if trigger_nurture {
+                    let st_nur = Arc::clone(&storage);
+                    let tasks_nur = Arc::clone(&tasks);
+                    tokio::spawn(async move {
+                        let res = tokio::task::spawn_blocking(move || {
+                            run_auto_nurture_cycle(
+                                &st_nur,
+                                &tasks_nur,
+                                true,
+                                Local::now().naive_local(),
+                            )
+                        })
+                        .await;
+                        if let Ok(Err(e)) = res {
+                            warn!("新号每日自动孵化巡检失败: {e}");
                         }
                     });
                 }

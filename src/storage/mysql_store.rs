@@ -3613,6 +3613,24 @@ impl MysqlStore {
                         params.push(escape_like_pattern(kw).into());
                     }
                 }
+                "roles" => {
+                    let kw_clauses =
+                        vec!["LOWER(op) LIKE ? ESCAPE '!'"; super::LOG_ROLE_OP_KEYWORDS.len()]
+                            .join(" OR ");
+                    sql.push_str(&format!(" AND ({kw_clauses})"));
+                    for kw in super::LOG_ROLE_OP_KEYWORDS {
+                        params.push(escape_like_pattern(&kw.to_lowercase()).into());
+                    }
+                }
+                "nurture" => {
+                    let kw_clauses =
+                        vec!["LOWER(op) LIKE ? ESCAPE '!'"; super::LOG_NURTURE_OP_KEYWORDS.len()]
+                            .join(" OR ");
+                    sql.push_str(&format!(" AND ({kw_clauses})"));
+                    for kw in super::LOG_NURTURE_OP_KEYWORDS {
+                        params.push(escape_like_pattern(&kw.to_lowercase()).into());
+                    }
+                }
                 _ => {}
             }
         }
@@ -4080,10 +4098,11 @@ impl MysqlStore {
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default();
             let mut added_roles = 0usize;
-            for role in snap.account_roles {
+            for mut role in snap.account_roles {
                 if role.id.trim().is_empty() || role.name.trim().is_empty() {
                     continue;
                 }
+                Storage::remap_account_role_bot_id(&mut role, &bot_id_remap);
                 if let Some(pos) = merged.iter().position(|x| x.id == role.id) {
                     merged[pos] = role;
                     added_roles += 1;
@@ -4151,16 +4170,156 @@ impl MysqlStore {
                 .get_meta_value("role_digest_drafts_json")?
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default();
+            let mut added_drafts = 0usize;
             for draft in snap.role_digest_drafts {
-                if draft.id.trim().is_empty() || merged.iter().any(|d| d.id == draft.id) {
+                if draft.id.trim().is_empty()
+                    || draft.role_id.trim().is_empty()
+                    || merged.iter().any(|d| d.id == draft.id)
+                {
                     continue;
                 }
-                if merged.len() < 60 {
-                    merged.push(draft);
+                merged.push(draft);
+                added_drafts += 1;
+            }
+            if added_drafts > 0 {
+                merged.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+                if merged.len() > 60 {
+                    merged.truncate(60);
+                }
+                if let Ok(raw) = serde_json::to_string(&merged) {
+                    let _ = self.set_meta_value("role_digest_drafts_json", &raw);
+                    report.role_digest_drafts += added_drafts;
+                }
+            }
+        }
+        if !snap.bot_chat_messages.is_empty() {
+            let _guard = Storage::bot_chat_messages_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut merged: Vec<crate::models::BotChatMessageRecord> = self
+                .get_meta_value("bot_chat_messages_json")?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            let mut seen_ids: std::collections::HashSet<String> =
+                merged.iter().map(|m| m.id.clone()).collect();
+            let mut added_msgs = 0usize;
+            for mut msg in snap.bot_chat_messages {
+                if msg.id.trim().is_empty()
+                    || msg.bot_id.trim().is_empty()
+                    || msg.chat_id == 0
+                    || seen_ids.contains(&msg.id)
+                {
+                    continue;
+                }
+                if let Some(canonical) = bot_id_remap.get(msg.bot_id.trim()) {
+                    msg.bot_id = canonical.clone();
+                }
+                seen_ids.insert(msg.id.clone());
+                merged.push(msg);
+                added_msgs += 1;
+            }
+            if added_msgs > 0 {
+                merged.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+                if merged.len() > 4000 {
+                    let drop_n = merged.len() - 4000;
+                    merged.drain(0..drop_n);
+                }
+                if let Ok(raw) = serde_json::to_string(&merged) {
+                    let _ = self.set_meta_value("bot_chat_messages_json", &raw);
+                    report.bot_chat_messages += added_msgs;
+                }
+            }
+        }
+        if !snap.lead_timeline.is_empty() {
+            let _guard = Storage::lead_timeline_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut merged: HashMap<i64, Vec<crate::models::LeadTimelineEvent>> = self
+                .get_meta_value("lead_timeline_json")?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            let mut added_events = 0usize;
+            for (uid, events) in snap.lead_timeline {
+                if uid == 0 {
+                    continue;
+                }
+                let bucket = merged.entry(uid).or_default();
+                for ev in events {
+                    if ev.id.trim().is_empty() || bucket.iter().any(|x| x.id == ev.id) {
+                        continue;
+                    }
+                    bucket.push(ev);
+                    added_events += 1;
+                }
+                if bucket.len() > 40 {
+                    bucket.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+                    let drop_n = bucket.len() - 40;
+                    bucket.drain(0..drop_n);
+                }
+            }
+            if added_events > 0 {
+                if let Ok(raw) = serde_json::to_string(&merged) {
+                    let _ = self.set_meta_value("lead_timeline_json", &raw);
+                    report.lead_timeline_events += added_events;
+                }
+            }
+        }
+        if !snap.auto_reply_unmatched.is_empty() {
+            let _guard = Storage::auto_reply_unmatched_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut merged: Vec<crate::models::AutoReplyUnmatchedEntry> = self
+                .get_meta_value("auto_reply_unmatched_json")?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            for item in snap.auto_reply_unmatched {
+                if item.norm_key.trim().is_empty() {
+                    continue;
+                }
+                if let Some(existing) = merged.iter_mut().find(|x| x.norm_key == item.norm_key) {
+                    existing.hit_count = existing.hit_count.max(item.hit_count);
+                    if item.last_seen_at > existing.last_seen_at {
+                        existing.last_seen_at = item.last_seen_at;
+                        existing.sample_text = item.sample_text;
+                    }
+                } else if merged.len() < 100 {
+                    merged.push(item);
                 }
             }
             if let Ok(raw) = serde_json::to_string(&merged) {
-                let _ = self.set_meta_value("role_digest_drafts_json", &raw);
+                let _ = self.set_meta_value("auto_reply_unmatched_json", &raw);
+            }
+        }
+        if !snap.relay_source_health.is_empty() {
+            let _guard = Storage::relay_source_health_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut merged: Vec<crate::models::RelaySourceHealthRecord> = self
+                .get_meta_value("relay_source_health_json")?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            for item in snap.relay_source_health {
+                if item.source_key.trim().is_empty() {
+                    continue;
+                }
+                if let Some(existing) = merged.iter_mut().find(|x| x.source_key == item.source_key)
+                {
+                    existing.relayed_count = existing.relayed_count.max(item.relayed_count);
+                    existing.skipped_count = existing.skipped_count.max(item.skipped_count);
+                    if item.last_post_at > existing.last_post_at {
+                        existing.last_post_at = item.last_post_at;
+                    }
+                    if item.last_checked_at > existing.last_checked_at {
+                        existing.last_checked_at = item.last_checked_at;
+                        existing.consecutive_errors = item.consecutive_errors;
+                        existing.last_error = item.last_error;
+                    }
+                } else if merged.len() < 200 {
+                    merged.push(item);
+                }
+            }
+            if let Ok(raw) = serde_json::to_string(&merged) {
+                let _ = self.set_meta_value("relay_source_health_json", &raw);
             }
         }
         if !snap.warmup_runs.is_empty() {

@@ -980,6 +980,15 @@ pub(crate) async fn run_invite_group(
                                     None,
                                 );
                             }
+                            if mgr.storage.get_lead_by_user_id(uid).ok().flatten().is_some() {
+                                let _ = mgr.storage.append_lead_timeline_event(
+                                    uid,
+                                    "role_invited",
+                                    "拉群专员成功拉入目标群",
+                                    &format!("目标群：{group_raw}"),
+                                    &slot_label,
+                                );
+                            }
                         }
                     }
                     target_done = true;

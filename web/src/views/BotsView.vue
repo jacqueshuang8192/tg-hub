@@ -81,10 +81,13 @@ import {
   type MatrixBroadcastBotReport,
 } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
+import BotChatInboxPanel from '../components/bots/BotChatInboxPanel.vue'
 import { renderQrSvg } from '../utils/qrSvg'
 import MessageTemplateBar from '../components/MessageTemplateBar.vue'
 import { useEscapeKey } from '../composables/useEscapeKey'
 import { askConfirm, refreshSchedules, store, toast } from '../stores/app'
+
+const emit = defineEmits<{ (e: 'navigate', tab: string): void }>()
 
 const bots = ref<ManagedBotView[]>([])
 const summary = ref({ total: 0, online: 0, polling: 0, total_subscribers: 0 })
@@ -110,7 +113,9 @@ const subGovMenuPos = ref<{ top: number; right: number; openUp: boolean }>({
 })
 const eventDirectionFilter = ref<'all' | 'in' | 'out' | 'alerts' | 'business'>('all')
 const selectedBotId = ref('')
-const activeSubTab = ref<'profile' | 'config' | 'autoreply' | 'send' | 'subscribers' | 'events' | 'analytics'>('profile')
+const activeSubTab = ref<'profile' | 'config' | 'autoreply' | 'send' | 'subscribers' | 'chat_inbox' | 'events' | 'analytics'>('profile')
+const botInboxUnreadTotal = ref(0)
+const chatInboxAllUnreadTrigger = ref(0)
 
 // 添加 / 批量导入弹窗
 const addModalOpen = ref(false)
@@ -1813,6 +1818,12 @@ function consumeBotsPresetAction() {
   if (act.botId && bots.value.some((b) => b.id === act.botId)) {
     selectedBotId.value = act.botId
   }
+  if (act.openChatInbox) {
+    activeSubTab.value = 'chat_inbox'
+    if (act.chatInboxAllUnread) {
+      chatInboxAllUnreadTrigger.value += 1
+    }
+  }
   if (act.openGlobalFeed) {
     void openGlobalBotFeedModal()
   } else if (act.openMatrixAnalytics) {
@@ -2926,6 +2937,162 @@ async function runTestBotWebhook() {
 }
 
 // 自动回复规则与内联键盘编辑器
+function normalizeBotScope(raw?: string): 'all' | 'private' | 'group' {
+  const v = (raw || '').trim().toLowerCase()
+  if (v === 'private' || v === 'dm') return 'private'
+  if (v === 'group' || v === 'groups' || v === 'supergroup') return 'group'
+  return 'all'
+}
+
+function botScopesOverlap(a?: string, b?: string): boolean {
+  const sa = normalizeBotScope(a)
+  const sb = normalizeBotScope(b)
+  return sa === 'all' || sb === 'all' || sa === sb
+}
+
+const botRuleDiagnostics = computed(() => {
+  const enabledRules = editRules.value
+    .map((r, index) => ({ rule: r, index }))
+    .filter(({ rule }) => rule.enabled)
+
+  // 1. 收集所有已启用内联按钮中配置了自定义 callback_data 的回调键（排除 __ 系统内置前缀）
+  const handledCallbacks = new Set<string>()
+  for (const { rule } of enabledRules) {
+    if (rule.match_type === 'callback' && rule.pattern.trim()) {
+      handledCallbacks.add(rule.pattern.trim())
+    }
+  }
+  const orphanMap = new Map<string, { data: string; label: string; source: string }>()
+  const collectButtonsFromRows = (rows: BotInlineButton[][] | undefined, sourceLabel: string) => {
+    for (const row of rows || []) {
+      for (const btn of row || []) {
+        const text = (btn.text || '').trim()
+        if (!text) continue
+        if (btn.url?.trim() || btn.web_app_url?.trim() || btn.copy_text?.trim()) continue
+        const cb = (btn.callback_data || '').trim()
+        if (!cb || cb.startsWith('__')) continue
+        if (!handledCallbacks.has(cb) && !orphanMap.has(cb)) {
+          orphanMap.set(cb, { data: cb, label: text, source: sourceLabel })
+        }
+      }
+    }
+  }
+  for (const { rule, index } of enabledRules) {
+    collectButtonsFromRows(rule.inline_buttons, `规则 #${index + 1}`)
+  }
+  if (autoApproveJoinRequests.value && joinRequestWelcomeText.value.trim()) {
+    collectButtonsFromRows(joinRequestWelcomeButtons.value, '入群申请欢迎卡')
+  }
+  if (groupWelcomeEnabled.value) {
+    collectButtonsFromRows(groupWelcomeButtons.value, '群新成员欢迎卡')
+  }
+  if (channelAutoButtonsEnabled.value) {
+    collectButtonsFromRows(channelAutoButtons.value, '频道新帖按钮')
+  }
+  if (starsFulfillmentText.value.trim()) {
+    collectButtonsFromRows(starsFulfillmentButtons.value, 'Stars 自动发货卡')
+  }
+  for (const art of editInlineArticles.value) {
+    if (art.enabled) {
+      collectButtonsFromRows(art.inline_buttons, `内联卡片「${art.title || art.id}」`)
+    }
+  }
+  const orphanCallbacks = Array.from(orphanMap.values())
+
+  // 2. 检测静态 fallback 规则劫持私聊 AI 知识库兜底
+  const privateFallbackIdx = enabledRules.find(
+    ({ rule }) => rule.match_type === 'fallback' && normalizeBotScope(rule.chat_scope) !== 'group',
+  )?.index
+  const fallbackHijacksAi = aiFallbackEnabled.value && privateFallbackIdx !== undefined
+
+  // 3. 检测顺序遮蔽与重复触发词（规则按从上到下优先命中）
+  const shadowWarnings: string[] = []
+  for (let i = 0; i < enabledRules.length; i++) {
+    const upper = enabledRules[i]
+    const upType = upper.rule.match_type
+    const upPat = upper.rule.pattern.trim()
+    if (!upPat && upType !== 'fallback') continue
+
+    for (let j = i + 1; j < enabledRules.length; j++) {
+      const lower = enabledRules[j]
+      const loType = lower.rule.match_type
+      const loPat = lower.rule.pattern.trim()
+      if (!botScopesOverlap(upper.rule.chat_scope, lower.rule.chat_scope)) continue
+
+      if (upType === 'callback' && loType === 'callback' && upPat === loPat) {
+        shadowWarnings.push(`回调「${loPat}」在规则 #${upper.index + 1} 与 #${lower.index + 1} 中重复，后者永不触发`)
+      } else if (
+        upType === 'command' &&
+        loType === 'command' &&
+        upPat.replace(/^\//, '').toLowerCase() === loPat.replace(/^\//, '').toLowerCase()
+      ) {
+        shadowWarnings.push(`命令「${loPat}」在规则 #${upper.index + 1} 与 #${lower.index + 1} 中重复`)
+      } else if (upType === 'exact' && loType === 'exact' && upPat.toLowerCase() === loPat.toLowerCase()) {
+        shadowWarnings.push(`精确词「${loPat}」在规则 #${upper.index + 1} 与 #${lower.index + 1} 中重复`)
+      } else if (upType === 'contains' && (loType === 'exact' || loType === 'contains') && loPat) {
+        const upKws = upPat
+          .split(/[|,，\n]/)
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean)
+        const loKws =
+          loType === 'exact'
+            ? [loPat.toLowerCase()]
+            : loPat
+                .split(/[|,，\n]/)
+                .map((s) => s.trim().toLowerCase())
+                .filter(Boolean)
+        if (loKws.length > 0 && loKws.every((lk) => upKws.some((uk) => lk.includes(uk)))) {
+          shadowWarnings.push(
+            `规则 #${lower.index + 1}（${loPat}）被上方规则 #${upper.index + 1} 的包含词「${upPat}」完全遮蔽`,
+          )
+        }
+      }
+      if (shadowWarnings.length >= 6) break
+    }
+    if (shadowWarnings.length >= 6) break
+  }
+
+  return {
+    orphanCallbacks,
+    fallbackHijacksAi,
+    privateFallbackRuleNum: privateFallbackIdx !== undefined ? privateFallbackIdx + 1 : null,
+    shadowWarnings,
+    hasIssues:
+      orphanCallbacks.length > 0 || fallbackHijacksAi || shadowWarnings.length > 0,
+  }
+})
+
+function createMissingCallbackRules() {
+  const orphans = botRuleDiagnostics.value.orphanCallbacks
+  if (orphans.length === 0) return
+  const now = Date.now()
+  for (let i = 0; i < orphans.length; i++) {
+    const item = orphans[i]
+    editRules.value.push({
+      id: `rule_cb_${now}_${i}`,
+      match_type: 'callback',
+      pattern: item.data,
+      reply_text: `<b>${item.label}</b>\n请在此填写点击「${item.label}」按钮后的回复内容…`,
+      photo_url: '',
+      auto_tag: '',
+      react_emoji: '',
+      parse_mode: 'html',
+      inline_buttons: [],
+      reply_keyboard: [],
+      chat_scope: 'all',
+      cooldown_secs: 0,
+      reply_to_trigger: false,
+      auto_delete_after_mins: 0,
+      edit_in_place: false,
+      callback_toast: '',
+      message_effect_id: '',
+      enabled: true,
+      hit_count: 0,
+    })
+  }
+  toast(`已自动补齐 ${orphans.length} 条按钮回调（callback）规则草稿，填写文案后点击右上角保存即可生效`, 'success')
+}
+
 function addAutoReplyRule() {
   editRules.value.push({
     id: `rule_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
@@ -5873,6 +6040,25 @@ async function copyText(val: string, label = '内容') {
               type="button"
               class="inline-flex shrink-0 cursor-pointer items-center gap-1.5 border-b-2 px-3 py-2.5 text-xs font-medium transition"
               :class="
+                activeSubTab === 'chat_inbox'
+                  ? 'border-[var(--accent)] text-[var(--accent)]'
+                  : 'border-transparent text-[var(--muted)] hover:text-[var(--ink)]'
+              "
+              @click="activeSubTab = 'chat_inbox'"
+            >
+              <MessageSquare class="h-3.5 w-3.5" />
+              <span>客服对话台</span>
+              <span
+                v-if="botInboxUnreadTotal > 0"
+                class="rounded-full bg-amber-500 px-1.5 py-0 text-[10px] font-bold tabular-nums text-white"
+              >
+                {{ botInboxUnreadTotal }}
+              </span>
+            </button>
+            <button
+              type="button"
+              class="inline-flex shrink-0 cursor-pointer items-center gap-1.5 border-b-2 px-3 py-2.5 text-xs font-medium transition"
+              :class="
                 activeSubTab === 'events'
                   ? 'border-[var(--accent)] text-[var(--accent)]'
                   : 'border-transparent text-[var(--muted)] hover:text-[var(--ink)]'
@@ -7780,6 +7966,50 @@ async function copyText(val: string, label = '内容') {
                     <Plus class="h-3 w-3" />
                     新增规则
                   </button>
+                </div>
+              </div>
+
+              <!-- Bot 规则遮蔽、AI 兜底冲突与孤立按钮回调实时诊断条 -->
+              <div
+                v-if="botRuleDiagnostics.hasIssues"
+                class="space-y-1.5 rounded-[8px] border border-amber-300/75 bg-amber-50/85 px-3.5 py-2.5 text-xs text-amber-950 dark:border-amber-500/35 dark:bg-amber-500/12 dark:text-amber-100"
+              >
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <span class="flex items-center gap-1.5 font-semibold">
+                    <Shield class="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+                    Bot 规则编排冲突与孤立按钮回调诊断
+                  </span>
+                  <button
+                    v-if="botRuleDiagnostics.orphanCallbacks.length > 0"
+                    type="button"
+                    class="btn btn-primary btn-xs"
+                    @click="createMissingCallbackRules"
+                  >
+                    <Plus class="h-3 w-3" />
+                    一键补齐回调规则 ({{ botRuleDiagnostics.orphanCallbacks.length }})
+                  </button>
+                </div>
+                <div v-if="botRuleDiagnostics.orphanCallbacks.length > 0" class="text-[11.5px] leading-relaxed">
+                  • 检测到 <strong>{{ botRuleDiagnostics.orphanCallbacks.length }}</strong> 个内联按钮绑定了
+                  <code class="mono">callback_data</code> 却缺少对应启用的「内联按钮回调」规则（用户点击将无响应）：
+                  <span
+                    v-for="oc in botRuleDiagnostics.orphanCallbacks"
+                    :key="oc.data"
+                    class="mono mr-1.5 inline-block rounded bg-amber-200/80 px-1.5 py-0 text-[11px] dark:bg-amber-500/25"
+                    :title="`来自 ${oc.source} 的按钮「${oc.label}」`"
+                  >
+                    {{ oc.label }} → {{ oc.data }}
+                  </span>
+                </div>
+                <div v-if="botRuleDiagnostics.fallbackHijacksAi" class="text-[11.5px] leading-relaxed">
+                  • <strong>静态兜底遮蔽 AI 知识库</strong>：当前已开启「AI 大模型 + 企业知识库私聊兜底」，但规则 #{{ botRuleDiagnostics.privateFallbackRuleNum }} 同时启用了私聊生效的「未命中兜底回复 (fallback)」，导致所有未命中消息优先走静态兜底，AI 知识库永远不会被调用（建议停用该 fallback 规则或改为仅群聊）。
+                </div>
+                <div
+                  v-for="(warn, wIdx) in botRuleDiagnostics.shadowWarnings"
+                  :key="wIdx"
+                  class="text-[11.5px] leading-relaxed"
+                >
+                  • {{ warn }}
                 </div>
               </div>
             <div v-if="editRules.length === 0" class="rounded-[10px] border border-dashed border-[var(--line)] py-8 text-center text-[var(--muted)]">
@@ -10306,6 +10536,16 @@ async function copyText(val: string, label = '内容') {
           </div>
 
           <!-- Tab 6: 实时收信 / 回调 / 自动回复消息流 + 内联快速回复 -->
+          <div v-else-if="activeSubTab === 'chat_inbox'" class="flex flex-1 flex-col overflow-hidden">
+            <BotChatInboxPanel
+              :bot-id="selectedBot.id"
+              :bot-name="selectedBot.name"
+              :all-unread-trigger="chatInboxAllUnreadTrigger"
+              @unread-change="(n) => (botInboxUnreadTotal = n)"
+              @navigate="(tab) => emit('navigate', tab)"
+            />
+          </div>
+
           <div v-else-if="activeSubTab === 'events'" class="flex flex-1 flex-col overflow-hidden text-xs">
             <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] px-5 py-3">
               <div class="flex flex-wrap items-center gap-2.5">

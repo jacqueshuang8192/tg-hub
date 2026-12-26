@@ -1037,11 +1037,34 @@ pub async fn list_lead_pool(
     Query(q): Query<LeadPoolQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
     let storage = state.storage.clone();
-    let (entries, funnel, tag_counts) = tokio::task::spawn_blocking(move || -> AppResult<_> {
+    let (entries_json, funnel, tag_counts) = tokio::task::spawn_blocking(move || -> AppResult<_> {
         let entries = filter_lead_pool_entries(&storage, &q, 500)?;
+        let tl_counts = storage.lead_timeline_counts();
+        let ids: Vec<i64> = entries.iter().map(|e| e.user_id).collect();
+        let dedup_map = if !ids.is_empty() {
+            storage.dedup_lookup_statuses(&ids).unwrap_or_default()
+        } else {
+            std::collections::HashMap::new()
+        };
+        let enriched: Vec<serde_json::Value> = entries
+            .into_iter()
+            .map(|e| {
+                let tl_cnt = tl_counts.get(&e.user_id).copied().unwrap_or(0);
+                let is_bl = dedup_map
+                    .get(&e.user_id)
+                    .is_some_and(|s| s == "blacklist");
+                let sc = crate::models::compute_lead_intent_score(&e, tl_cnt, is_bl);
+                let mut v = serde_json::to_value(&e).unwrap_or_else(|_| json!({}));
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("intent_score".to_string(), json!(sc));
+                    obj.insert("timeline_count".to_string(), json!(tl_cnt));
+                }
+                v
+            })
+            .collect();
         let funnel = storage.lead_funnel_stats()?;
         let tag_counts = storage.list_lead_tag_counts()?;
-        Ok((entries, funnel, tag_counts))
+        Ok((enriched, funnel, tag_counts))
     })
     .await
     .map_err(|e| AppError::internal(format!("查询线索池线程异常: {e}")))??;
@@ -1050,7 +1073,7 @@ pub async fn list_lead_pool(
         .map(|(tag, count)| json!({ "tag": tag, "count": count }))
         .collect();
     Ok(Json(json!({
-        "entries": entries,
+        "entries": entries_json,
         "total": funnel.total,
         "funnel": funnel,
         "tag_counts": tag_counts_json,
@@ -1996,6 +2019,13 @@ pub async fn update_lead_pool_item(
         &principal.username,
     );
     if let Some(st) = status {
+        let _ = state.storage.append_lead_timeline_event(
+            user_id,
+            "status_changed",
+            &format!("阶段更新为「{st}」"),
+            note.as_deref().unwrap_or(""),
+            &principal.username,
+        );
         crate::notify::emit_business_event_async(
             state.storage.clone(),
             "lead_status_changed",
@@ -2007,8 +2037,119 @@ pub async fn update_lead_pool_item(
                 "operator": principal.username,
             }),
         );
+    } else if let Some(ref nt) = note {
+        if !nt.trim().is_empty() {
+            let _ = state.storage.append_lead_timeline_event(
+                user_id,
+                "note_updated",
+                "更新客户跟进备注",
+                nt,
+                &principal.username,
+            );
+        }
+    } else if let Some(ref tg) = tag {
+        let tag_title = if tg.is_empty() {
+            "清空分组标签".to_string()
+        } else {
+            format!("标签变更为 #{tg}")
+        };
+        let _ = state.storage.append_lead_timeline_event(
+            user_id,
+            "tag_updated",
+            &tag_title,
+            "",
+            &principal.username,
+        );
     }
     Ok(Json(json!({ "ok": true, "funnel": funnel })))
+}
+
+/// 读取指定 CRM 线索的完整跟进时间线与当前意向度评分（`GET /api/direct/leads/{user_id}/timeline`）。
+pub async fn list_lead_timeline_handler(
+    State(state): State<AppState>,
+    Path(user_id): Path<i64>,
+) -> AppResult<Json<serde_json::Value>> {
+    if user_id <= 0 {
+        return Err(AppError::bad_request("无效的线索用户 ID"));
+    }
+    let storage = state.storage.clone();
+    let res = tokio::task::spawn_blocking(move || -> AppResult<serde_json::Value> {
+        let Some(lead) = storage.get_lead_by_user_id(user_id)? else {
+            return Err(AppError::not_found("线索记录不存在"));
+        };
+        let events = storage.list_lead_timeline(user_id)?;
+        let is_bl = storage.dedup_is_blacklisted(user_id).unwrap_or(false);
+        let intent_score =
+            crate::models::compute_lead_intent_score(&lead, events.len(), is_bl);
+        Ok(json!({
+            "user_id": user_id,
+            "lead": lead,
+            "intent_score": intent_score,
+            "is_blacklisted": is_bl,
+            "events": events,
+        }))
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("加载线索时间线失败: {e}")))??;
+    Ok(Json(res))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AddLeadTimelineNoteReq {
+    pub detail: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub sync_note: bool,
+}
+
+/// 手动为指定 CRM 线索追加一条跟进记录到时间线（`POST /api/direct/leads/{user_id}/timeline`）。
+pub async fn add_lead_timeline_note_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(user_id): Path<i64>,
+    Json(req): Json<AddLeadTimelineNoteReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if user_id <= 0 {
+        return Err(AppError::bad_request("无效的线索用户 ID"));
+    }
+    let detail: String = req
+        .detail
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .take(360)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if detail.is_empty() {
+        return Err(AppError::bad_request("请输入跟进记录内容"));
+    }
+    if state.storage.get_lead_by_user_id(user_id)?.is_none() {
+        return Err(AppError::not_found("线索记录不存在"));
+    }
+    let title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("人工跟进记录");
+    let ev = state.storage.append_lead_timeline_event(
+        user_id,
+        "note_updated",
+        title,
+        &detail,
+        &principal.username,
+    )?;
+    if req.sync_note {
+        let _ = state
+            .storage
+            .update_lead_crm(user_id, None, None, Some(&detail));
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "event": ev,
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -2534,10 +2675,22 @@ pub async fn export_lead_pool_csv(
                 rows.truncate(50_000);
             }
             let count = rows.len();
-            let mut out = String::from("\u{feff}user_id,username,name,phone,source_group,source,activity,premium,tag,status,follow_up_count,last_contacted_at,last_variant,note,updated_at\n");
+            let tl_counts = storage.lead_timeline_counts();
+            let ids: Vec<i64> = rows.iter().map(|r| r.user_id).collect();
+            let dedup_map = if !ids.is_empty() {
+                storage.dedup_lookup_statuses(&ids).unwrap_or_default()
+            } else {
+                std::collections::HashMap::new()
+            };
+            let mut out = String::from("\u{feff}user_id,username,name,phone,source_group,source,activity,premium,tag,status,follow_up_count,last_contacted_at,last_variant,note,updated_at,intent_score,timeline_count\n");
             for r in rows {
+                let tl_cnt = tl_counts.get(&r.user_id).copied().unwrap_or(0);
+                let is_bl = dedup_map
+                    .get(&r.user_id)
+                    .is_some_and(|s| s == "blacklist");
+                let sc = crate::models::compute_lead_intent_score(&r, tl_cnt, is_bl);
                 out.push_str(&format!(
-                    "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+                    "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
                     r.user_id,
                     csv_escape_cell(&r.username),
                     csv_escape_cell(&r.name),
@@ -2553,6 +2706,8 @@ pub async fn export_lead_pool_csv(
                     csv_escape_cell(&r.last_variant),
                     csv_escape_cell(&r.note),
                     csv_escape_cell(&r.updated_at),
+                    sc,
+                    tl_cnt,
                 ));
             }
             Ok((out, count, truncated))
@@ -3928,10 +4083,70 @@ pub async fn dedup_list(
     let status_filter = normalize_dedup_status_filter(q.status.as_deref())?;
     let limit = q.limit.unwrap_or(200).clamp(1, 2000);
     let (entries, sent, pending) = tokio::task::spawn_blocking(move || -> AppResult<_> {
-        let entries =
-            storage.dedup_list_filtered(query_text.as_deref(), status_filter.as_deref(), limit)?;
+        let clean_q = query_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut raw_entries =
+            storage.dedup_list_filtered(clean_q, status_filter.as_deref(), limit)?;
+        if let Some(q_str) = clean_q {
+            let stripped = q_str.trim_start_matches(['@', '#']).trim();
+            if !stripped.is_empty()
+                && raw_entries.len() < limit
+                && !stripped.chars().all(|c| c.is_ascii_digit())
+            {
+                let mut seen_uids: std::collections::HashSet<i64> =
+                    raw_entries.iter().map(|e| e.user_id).collect();
+                if let Ok(matched_leads) = storage.list_leads(None, None, Some(stripped), 300) {
+                    for lead in matched_leads {
+                        if raw_entries.len() >= limit {
+                            break;
+                        }
+                        if seen_uids.contains(&lead.user_id) {
+                            continue;
+                        }
+                        let uid_s = lead.user_id.to_string();
+                        if let Ok(rows) =
+                            storage.dedup_list_filtered(Some(&uid_s), status_filter.as_deref(), 8)
+                        {
+                            for row in rows {
+                                if row.user_id == lead.user_id && seen_uids.insert(row.user_id) {
+                                    raw_entries.push(row);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    raw_entries.sort_by(|a, b| b.updated.cmp(&a.updated));
+                    raw_entries.truncate(limit);
+                }
+            }
+        }
+        let enriched: Vec<serde_json::Value> = raw_entries
+            .into_iter()
+            .map(|e| {
+                let mut v = serde_json::to_value(&e).unwrap_or_else(|_| json!({}));
+                if let Ok(Some(lead)) = storage.get_lead_by_user_id(e.user_id) {
+                    if let Some(obj) = v.as_object_mut() {
+                        if !lead.username.trim().is_empty() {
+                            obj.insert("username".to_string(), json!(lead.username));
+                        }
+                        if !lead.name.trim().is_empty() {
+                            obj.insert("name".to_string(), json!(lead.name));
+                        }
+                        if !lead.tag.trim().is_empty() {
+                            obj.insert("crm_tag".to_string(), json!(lead.tag));
+                        }
+                        if !lead.status.trim().is_empty() {
+                            obj.insert("crm_status".to_string(), json!(lead.status));
+                        }
+                    }
+                }
+                v
+            })
+            .collect();
         let (sent, pending) = storage.dedup_stats()?;
-        Ok((entries, sent, pending))
+        Ok((enriched, sent, pending))
     })
     .await
     .map_err(|e| AppError::internal(format!("查询防重账本线程异常: {e}")))??;
@@ -4254,18 +4469,55 @@ pub async fn dedup_add_blacklist(
         }));
     }
     let storage = state.storage.clone();
-    let added = tokio::task::spawn_blocking(move || storage.dedup_add_blacklist(&ids))
-        .await
-        .map_err(|e| AppError::internal(format!("批量写入黑名单线程异常: {e}")))??;
-    if added > 0 {
+    let is_scoped = principal.is_account_scoped();
+    let actor_name = principal.username.clone();
+    let (added, crm_ignored) = tokio::task::spawn_blocking(move || -> AppResult<(usize, usize)> {
+        let added = storage.dedup_add_blacklist(&ids)?;
+        let mut crm_ignored = 0usize;
+        if !is_scoped {
+            if ids.len() <= 50 {
+                for &uid in &ids {
+                    if let Ok(Some(prev)) = storage.get_lead_by_user_id(uid) {
+                        if prev.status != "ignored"
+                            && storage
+                                .update_lead_crm(uid, Some("ignored"), None, None)
+                                .unwrap_or(false)
+                        {
+                            crm_ignored += 1;
+                            let _ = storage.append_lead_timeline_event(
+                                uid,
+                                "status_changed",
+                                "加入全局黑名单",
+                                "由私信防重账本导入拉黑，CRM 状态自动同步为已忽略",
+                                &actor_name,
+                            );
+                        }
+                    }
+                }
+            } else {
+                crm_ignored = storage
+                    .batch_update_leads_crm_with_note(&ids, Some("ignored"), None, None, "append")
+                    .unwrap_or(0);
+            }
+        }
+        Ok((added, crm_ignored))
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("批量写入黑名单线程异常: {e}")))??;
+    if added > 0 || crm_ignored > 0 {
         state.tasks.append_audit_log(
             "-",
             "批量导入防重黑名单",
             "成功",
             &format!(
-                "写入 {added} 条黑名单记录{}",
+                "写入 {added} 条黑名单记录{}{}",
                 if resolved_usernames > 0 {
                     format!("（含在线解析 @{resolved_usernames} 个）")
+                } else {
+                    String::new()
+                },
+                if crm_ignored > 0 {
+                    format!("，同步忽略 CRM 线索 {crm_ignored} 条")
                 } else {
                     String::new()
                 }
@@ -4275,6 +4527,7 @@ pub async fn dedup_add_blacklist(
     }
     Ok(Json(json!({
         "added": added,
+        "crm_ignored": crm_ignored,
         "resolved_usernames": resolved_usernames,
         "failed_usernames": failed_usernames,
     })))
@@ -4348,4 +4601,374 @@ pub async fn dedup_batch_remove(
         );
     }
     Ok(Json(json!({ "removed": removed })))
+}
+
+// ============================================================================
+// 自动回复「未命中高频盲区问题雷达」（Unmatched Customer Queries Radar）
+// ============================================================================
+
+#[derive(Debug, Default, Deserialize)]
+pub struct AutoReplyUnmatchedQuery {
+    #[serde(default)]
+    pub norm_key: Option<String>,
+}
+
+/// 读取自动回复未命中高频盲区提问排行（`GET /api/auto-reply/unmatched`，严格遵守多租户账号标签隔离）。
+pub async fn list_auto_reply_unmatched_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> AppResult<Json<serde_json::Value>> {
+    let storage = state.storage.clone();
+    let principal_b = principal.clone();
+    let items = tokio::task::spawn_blocking(move || -> AppResult<Vec<crate::models::AutoReplyUnmatchedEntry>> {
+        let raw = storage.list_auto_reply_unmatched()?;
+        if !principal_b.is_account_scoped() {
+            return Ok(raw);
+        }
+        let allowed_ids: HashSet<String> = storage
+            .list_accounts()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|a| principal_b.allows_account(a))
+            .map(|a| a.id)
+            .collect();
+        Ok(raw
+            .into_iter()
+            .filter(|x| !x.last_account_id.is_empty() && allowed_ids.contains(&x.last_account_id))
+            .collect())
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("加载未命中盲区问题失败: {e}")))??;
+
+    let total_hits: u64 = items.iter().map(|x| x.hit_count).sum();
+    Ok(Json(json!({
+        "items": items,
+        "total_items": items.len(),
+        "total_hits": total_hits,
+    })))
+}
+
+/// 忽略单条或清空当前可见范围的未命中盲区提问（`DELETE /api/auto-reply/unmatched?norm_key=...`）。
+pub async fn clear_auto_reply_unmatched_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Query(q): Query<AutoReplyUnmatchedQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    let storage = state.storage.clone();
+    let principal_b = principal.clone();
+    let removed = tokio::task::spawn_blocking(move || -> AppResult<usize> {
+        let scope_set: Option<HashSet<String>> = if principal_b.is_account_scoped() {
+            Some(
+                storage
+                    .list_accounts()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|a| principal_b.allows_account(a))
+                    .map(|a| a.id)
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let nk = q.norm_key.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        storage.remove_auto_reply_unmatched(nk, scope_set.as_ref())
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("清理未命中盲区问题失败: {e}")))??;
+    Ok(Json(json!({
+        "ok": true,
+        "removed": removed,
+    })))
+}
+
+// ============================================================================
+// 指定名单私发（direct_list）起跑前防重 / 黑名单 / CRM 状态 / 发送池配额秒级预检
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+pub struct PrecheckDirectListReq {
+    #[serde(default)]
+    pub targets: Vec<String>,
+    #[serde(default)]
+    pub sender_account_ids: Vec<String>,
+    #[serde(default = "default_true_direct")]
+    pub use_dedup_ledger: bool,
+    #[serde(default)]
+    pub followup_mode: bool,
+    #[serde(default)]
+    pub daily_limit_per_account: Option<usize>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DirectListPrecheckIssue {
+    pub raw: String,
+    /// `"invalid"` | `"duplicate"` | `"blacklisted"` | `"already_sent"` | `"crm_completed"`
+    pub code: String,
+    pub reason: String,
+}
+
+/// 纯本地秒级预检：对粘贴的 `@username` / `t.me/...` / 数字 `user_id` 名单做语法校验、保序去重、
+/// 防重账本与黑名单碰撞检测、CRM 线索阶段过滤（二次追单跳过已回复/已成交/已忽略），并核算发送号池今日剩余私信配额。
+pub fn evaluate_direct_list_precheck(
+    storage: &crate::storage::Storage,
+    principal: &AuthPrincipal,
+    targets: &[String],
+    sender_account_ids: &[String],
+    use_dedup_ledger: bool,
+    followup_mode: bool,
+    task_daily_limit: usize,
+) -> AppResult<serde_json::Value> {
+    use std::collections::HashMap;
+
+    let settings = storage.get_settings().unwrap_or_default();
+    let now_dt = chrono::Local::now().naive_local();
+    let today_str = now_dt.format("%Y-%m-%d").to_string();
+
+    // 1. 解析并保序去重输入名单
+    let mut total_lines = 0usize;
+    let mut invalid_count = 0usize;
+    let mut duplicate_count = 0usize;
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    // (canonical_display, Option<numeric_uid>, Option<lower_username>)
+    let mut parsed_unique: Vec<(String, Option<i64>, Option<String>)> = Vec::new();
+    let mut issues: Vec<DirectListPrecheckIssue> = Vec::new();
+
+    for raw_line in targets {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        total_lines += 1;
+        let Some(tok) = crate::tasks::workers::parse_direct_list_target(trimmed) else {
+            invalid_count += 1;
+            if issues.len() < 80 {
+                issues.push(DirectListPrecheckIssue {
+                    raw: trimmed.chars().take(80).collect(),
+                    code: "invalid".into(),
+                    reason: "无法识别为有效的 @username 或正整数用户 ID".into(),
+                });
+            }
+            continue;
+        };
+        if let Ok(uid) = tok.parse::<i64>() {
+            if uid <= 0 {
+                invalid_count += 1;
+                if issues.len() < 80 {
+                    issues.push(DirectListPrecheckIssue {
+                        raw: trimmed.chars().take(80).collect(),
+                        code: "invalid".into(),
+                        reason: "数字用户 ID 必须为正整数".into(),
+                    });
+                }
+                continue;
+            }
+            let key = format!("id:{uid}");
+            if !seen_keys.insert(key) {
+                duplicate_count += 1;
+                continue;
+            }
+            parsed_unique.push((uid.to_string(), Some(uid), None));
+        } else {
+            let valid_uname = tok.len() >= 4
+                && tok.len() <= 32
+                && tok.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+                && tok.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            if !valid_uname {
+                invalid_count += 1;
+                if issues.len() < 80 {
+                    issues.push(DirectListPrecheckIssue {
+                        raw: trimmed.chars().take(80).collect(),
+                        code: "invalid".into(),
+                        reason: "Telegram 用户名需字母开头且为 4–32 位字母/数字/下划线".into(),
+                    });
+                }
+                continue;
+            }
+            let lower = tok.to_ascii_lowercase();
+            let key = format!("u:{lower}");
+            if !seen_keys.insert(key) {
+                duplicate_count += 1;
+                continue;
+            }
+            parsed_unique.push((format!("@{tok}"), None, Some(lower)));
+        }
+    }
+
+    // 2. 结合本地 CRM 线索池映射已知 @username -> user_id + 阶段状态，并批量查询防重/黑名单账本
+    let all_leads = storage.list_leads(None, None, None, 20_000).unwrap_or_default();
+    let mut lead_by_uid: HashMap<i64, LeadPoolEntry> = HashMap::new();
+    let mut lead_by_uname: HashMap<String, LeadPoolEntry> = HashMap::new();
+    for l in all_leads {
+        let u = l.username.trim().trim_start_matches('@').to_ascii_lowercase();
+        if !u.is_empty() {
+            lead_by_uname.insert(u, l.clone());
+        }
+        if l.user_id > 0 {
+            lead_by_uid.insert(l.user_id, l);
+        }
+    }
+
+    let mut lookup_uids: Vec<i64> = Vec::new();
+    for (_, maybe_uid, maybe_uname) in &parsed_unique {
+        if let Some(uid) = *maybe_uid {
+            lookup_uids.push(uid);
+        } else if let Some(uname) = maybe_uname {
+            if let Some(lead) = lead_by_uname.get(uname) {
+                if lead.user_id > 0 {
+                    lookup_uids.push(lead.user_id);
+                }
+            }
+        }
+    }
+    let dedup_statuses = if lookup_uids.is_empty() {
+        HashMap::new()
+    } else {
+        storage.dedup_lookup_statuses(&lookup_uids).unwrap_or_default()
+    };
+
+    let mut blacklisted_count = 0usize;
+    let mut already_sent_count = 0usize;
+    let mut crm_completed_count = 0usize;
+    let mut clean_targets: Vec<String> = Vec::new();
+
+    for (display, maybe_uid, maybe_uname) in parsed_unique {
+        let matched_lead = maybe_uid
+            .and_then(|uid| lead_by_uid.get(&uid))
+            .or_else(|| maybe_uname.as_ref().and_then(|u| lead_by_uname.get(u)));
+        let resolved_uid = maybe_uid.or_else(|| matched_lead.map(|l| l.user_id).filter(|&u| u > 0));
+        let dedup_st = resolved_uid
+            .and_then(|uid| dedup_statuses.get(&uid))
+            .map(String::as_str);
+
+        // 全局黑名单在常规冷发（开启账本时）与受控追单模式下均严格拦截
+        if (followup_mode || use_dedup_ledger) && dedup_st == Some("blacklist") {
+            blacklisted_count += 1;
+            if issues.len() < 80 {
+                issues.push(DirectListPrecheckIssue {
+                    raw: display,
+                    code: "blacklisted".into(),
+                    reason: "位于全局私信黑名单，已自动拦截".into(),
+                });
+            }
+            continue;
+        }
+
+        if followup_mode {
+            if let Some(lead) = matched_lead {
+                if matches!(lead.status.as_str(), "replied" | "converted" | "ignored") {
+                    crm_completed_count += 1;
+                    if issues.len() < 80 {
+                        issues.push(DirectListPrecheckIssue {
+                            raw: display,
+                            code: "crm_completed".into(),
+                            reason: format!("CRM 状态为「{}」，追单模式自动跳过防打扰", lead.status),
+                        });
+                    }
+                    continue;
+                }
+            }
+        } else if use_dedup_ledger && matches!(dedup_st, Some("sent" | "sending")) {
+            already_sent_count += 1;
+            if issues.len() < 80 {
+                issues.push(DirectListPrecheckIssue {
+                    raw: display,
+                    code: "already_sent".into(),
+                    reason: "全局私信防重账本中已存在触达记录".into(),
+                });
+            }
+            continue;
+        }
+
+        clean_targets.push(display);
+    }
+
+    // 3. 核算所选发送号池今日剩余私信配额容量
+    let acc_map: HashMap<String, crate::models::AccountRecord> = storage
+        .list_accounts()?
+        .into_iter()
+        .filter(|a| principal.allows_account(a))
+        .map(|a| (a.id.clone(), a))
+        .collect();
+    let quota_map = storage.get_daily_quotas_for_day(&today_str).unwrap_or_default();
+    let mut sender_healthy_count = 0usize;
+    let mut sender_unlimited = false;
+    let mut sender_remaining_quota = 0usize;
+    let mut seen_senders: HashSet<&str> = HashSet::new();
+    for raw_aid in sender_account_ids {
+        let aid = raw_aid.trim();
+        if aid.is_empty() || !seen_senders.insert(aid) {
+            continue;
+        }
+        let Some(acc) = acc_map.get(aid) else {
+            continue;
+        };
+        if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+            continue;
+        }
+        sender_healthy_count += 1;
+        let eff_lim = crate::models::effective_account_daily_limit(
+            task_daily_limit,
+            settings.global_daily_direct_limit,
+            acc,
+            &settings,
+            now_dt,
+        );
+        if eff_lim == 0 {
+            sender_unlimited = true;
+        } else {
+            let used = quota_map.get(&acc.id).map(|q| q.direct_sent).unwrap_or(0);
+            sender_remaining_quota = sender_remaining_quota.saturating_add(eff_lim.saturating_sub(used));
+        }
+    }
+
+    Ok(json!({
+        "ok": true,
+        "total_lines": total_lines,
+        "valid_unique": clean_targets.len() + blacklisted_count + already_sent_count + crm_completed_count,
+        "invalid_count": invalid_count,
+        "duplicate_count": duplicate_count,
+        "blacklisted_count": blacklisted_count,
+        "already_sent_count": already_sent_count,
+        "crm_completed_count": crm_completed_count,
+        "clean_count": clean_targets.len(),
+        "clean_targets": clean_targets,
+        "sender_healthy_count": sender_healthy_count,
+        "sender_unlimited": sender_unlimited,
+        "sender_remaining_quota": if sender_unlimited { serde_json::Value::Null } else { json!(sender_remaining_quota) },
+        "issues": issues,
+    }))
+}
+
+/// 指定名单私发起跑前防重/黑名单/配额预检接口（`POST /api/direct/list-precheck`）。
+pub async fn precheck_direct_list_targets_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<PrecheckDirectListReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if req.targets.is_empty() {
+        return Err(AppError::bad_request("请先粘贴至少 1 条目标 @用户名或用户 ID"));
+    }
+    if req.targets.len() > 20_000 {
+        return Err(AppError::bad_request("单次预检名单不能超过 20000 行"));
+    }
+    let storage = state.storage.clone();
+    let targets = req.targets;
+    let senders = req.sender_account_ids;
+    let use_ledger = req.use_dedup_ledger;
+    let followup = req.followup_mode;
+    let daily_lim = req.daily_limit_per_account.unwrap_or(0);
+    let res = tokio::task::spawn_blocking(move || {
+        evaluate_direct_list_precheck(
+            &storage,
+            &principal,
+            &targets,
+            &senders,
+            use_ledger,
+            followup,
+            daily_lim,
+        )
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("名单预检线程异常: {e}")))??;
+    Ok(Json(res))
 }

@@ -241,7 +241,10 @@ function formatInspectSummary(r: BackupInspectReport): string {
     (r.pending_bot_auto_deletes || 0) > 0 ? `Bot 待自毁 ${r.pending_bot_auto_deletes}` : '',
     (r.managed_bots || 0) > 0 ? `托管 Bot ${r.managed_bots}` : '',
     (r.bot_subscribers || 0) > 0 ? `Bot 订阅者 ${r.bot_subscribers}` : '',
+    (r.bot_chat_messages || 0) > 0 ? `Bot 客服消息 ${r.bot_chat_messages}` : '',
     (r.account_roles || 0) > 0 ? `账号角色 ${r.account_roles}` : '',
+    (r.role_digest_drafts || 0) > 0 ? `日报草稿 ${r.role_digest_drafts}` : '',
+    (r.lead_timeline_events || 0) > 0 ? `跟进轨迹 ${r.lead_timeline_events}` : '',
   ].filter(Boolean)
   const ts = r.exported_at ? ` · 导出于 ${r.exported_at}` : ''
   const detail = parts.length > 0 ? parts.join('、') : '仅基础空库结构'

@@ -11,6 +11,7 @@ import {
   ArrowDown,
   Bookmark,
   CheckCheck,
+  CheckCircle2,
   CheckSquare,
   ChevronDown,
   ChevronUp,
@@ -57,6 +58,7 @@ import {
   type InboxAgentInfo,
   type InboxSummaryResult,
   type LeadPoolEntry,
+  type LeadTimelineEvent,
   type PostCommentItem,
   type PostCommentsThread,
   type ScheduledMessageItem,
@@ -826,6 +828,9 @@ function onChatScroll() {
 const dialogNotesMap = ref<Record<string, DialogNoteRecord>>({})
 const inboxAgents = ref<InboxAgentInfo[]>([])
 const activeLead = ref<LeadPoolEntry | null>(null)
+const activeLeadIntentScore = ref(0)
+const activeLeadTimelineCount = ref(0)
+const activeLeadRecentTimeline = ref<LeadTimelineEvent[]>([])
 const activeLeadBlacklisted = ref(false)
 const loadingActiveLead = ref(false)
 const showCrmBar = ref(false)
@@ -910,6 +915,9 @@ let leadLoadSeq = 0
 async function loadActiveLead(userId: number | null) {
   const reqSeq = ++leadLoadSeq
   activeLead.value = null
+  activeLeadIntentScore.value = 0
+  activeLeadTimelineCount.value = 0
+  activeLeadRecentTimeline.value = []
   activeLeadBlacklisted.value = false
   if (!userId || userId <= 0) {
     loadingActiveLead.value = false
@@ -920,11 +928,17 @@ async function loadActiveLead(userId: number | null) {
     const res = await api.getInboxLead(userId)
     if (!isUnmounted && reqSeq === leadLoadSeq && activeDialog.value?.dialog_id === userId) {
       activeLead.value = res.lead || null
+      activeLeadIntentScore.value = res.intent_score ?? res.lead?.intent_score ?? 0
+      activeLeadTimelineCount.value = res.timeline_count ?? res.lead?.timeline_count ?? 0
+      activeLeadRecentTimeline.value = Array.isArray(res.recent_timeline) ? res.recent_timeline : []
       activeLeadBlacklisted.value = Boolean(res.blacklisted)
     }
   } catch {
     if (!isUnmounted && reqSeq === leadLoadSeq && activeDialog.value?.dialog_id === userId) {
       activeLead.value = null
+      activeLeadIntentScore.value = 0
+      activeLeadTimelineCount.value = 0
+      activeLeadRecentTimeline.value = []
       activeLeadBlacklisted.value = false
     }
   } finally {
@@ -932,6 +946,22 @@ async function loadActiveLead(userId: number | null) {
       loadingActiveLead.value = false
     }
   }
+}
+
+function handoffActiveCustomerToRoleInviter() {
+  if (!activeDialog.value || store.role === 'support') return
+  const uname = (activeDialog.value.username || activeLead.value?.username || '')
+    .trim()
+    .replace(/^@+/, '')
+  if (!uname) {
+    toast('当前客户未公开 @username，暂无法直接转交拉群专员', 'info')
+    return
+  }
+  store.rolesDraftInvite = {
+    targets: [`@${uname}`],
+    leadTag: activeLead.value?.tag || '',
+  }
+  emit('navigate', 'roles')
 }
 
 function openActiveLeadInCrm() {
@@ -1082,6 +1112,58 @@ async function toggleClaimDialog() {
     toast(alreadyMine ? '已取消认领该对话' : `已认领该对话（跟进人：${saved.assignee}）`, 'success')
   } catch (e: any) {
     if (!isUnmounted) toast(e?.message || '操作失败', 'error')
+  } finally {
+    crmSaving.value = false
+  }
+}
+
+async function toggleResolveDialog(andNextUnread = false) {
+  if (!selectedAccountId.value || !activeDialog.value || isCrmNoteBusy.value) return
+  const reqAccId = selectedAccountId.value
+  const reqDialogId = activeDialog.value.dialog_id
+  const reqAccessHash = activeDialog.value.access_hash
+  const reqLastMsgId = activeDialog.value.last_message_id
+  const hadUnread = (activeDialog.value.unread_count || 0) > 0
+  const cur = activeDialogNote.value
+  const isResolved = cur?.status === 'resolved'
+  const nextStatus = isResolved ? 'following' : 'resolved'
+  crmSaving.value = true
+  try {
+    const saved = await api.saveInboxNote({
+      account_id: reqAccId,
+      dialog_id: reqDialogId,
+      assignee: cur?.assignee || '__self__',
+      note: cur?.note || '',
+      status: nextStatus,
+      // 办结会话时自动解除未触发的回访闹钟，避免已结单客户继续刷出超时回访告警
+      follow_up_at: nextStatus === 'resolved' ? '' : (cur?.follow_up_at || undefined),
+    })
+    if (isUnmounted) return
+    notesLoadSeq += 1
+    dialogNotesMap.value[`${saved.account_id}:${saved.dialog_id}`] = saved
+    if (nextStatus === 'resolved' && hadUnread) {
+      if (selectedAccountId.value === reqAccId && activeDialog.value?.dialog_id === reqDialogId) {
+        activeDialog.value.unread_count = 0
+        const inList = dialogs.value.find((x) => x.dialog_id === reqDialogId)
+        if (inList) inList.unread_count = 0
+      }
+      sidebarRef.value?.syncInboxItemUnread?.(reqAccId, reqDialogId, 0, reqLastMsgId, false)
+      void api.markDialogRead(reqAccId, reqDialogId, reqAccessHash, reqLastMsgId).catch(() => {})
+    }
+    if (andNextUnread && nextStatus === 'resolved') {
+      const moved = sidebarRef.value?.stepNextUnread?.()
+      toast(
+        moved ? '已办结当前会话并自动切至下一条未读对话' : '已办结当前会话（当前列表已无更多未读对话）',
+        'success',
+      )
+    } else {
+      toast(
+        nextStatus === 'resolved' ? '已将该对话标记为「已办结」（换班交接与到期回访将自动跳过）' : '已重新开启该对话跟进状态',
+        'success',
+      )
+    }
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '更新办结状态失败', 'error')
   } finally {
     crmSaving.value = false
   }
@@ -2489,6 +2571,9 @@ function onInboxKeydown(e: KeyboardEvent) {
   } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'n') {
     e.preventDefault()
     jumpToNextUnreadDialog()
+  } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'r' && activeDialog.value) {
+    e.preventDefault()
+    void toggleResolveDialog(remainingUnreadCount.value > 0 && activeDialogNote.value?.status !== 'resolved')
   } else if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'f' && activeDialog.value) {
     e.preventDefault()
     showFilterBar.value = true
@@ -2690,6 +2775,36 @@ onBeforeUnmount(() => {
             >
               <UserCheck class="h-3 w-3" />
               {{ activeDialogNote?.assignee ? `跟进:${activeDialogNote.assignee}` : '认领' }}
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs"
+              :class="
+                activeDialogNote?.status === 'resolved'
+                  ? '!border-emerald-400/60 !bg-emerald-50 !text-emerald-800 dark:!border-emerald-500/35 dark:!bg-emerald-500/20 dark:!text-emerald-200'
+                  : ''
+              "
+              :disabled="isCrmNoteBusy"
+              :title="
+                activeDialogNote?.status === 'resolved'
+                  ? '当前会话已办结（换班交接默认跳过，点击重新开启跟进；快捷键 Alt+R）'
+                  : '将当前对话标为「已办结」并同步清除已读/回访闹钟（快捷键 Alt+R）'
+              "
+              @click="toggleResolveDialog(false)"
+            >
+              <CheckCircle2 class="h-3 w-3" />
+              {{ activeDialogNote?.status === 'resolved' ? '已办结' : '办结' }}
+            </button>
+            <button
+              v-if="remainingUnreadCount > 0 && activeDialogNote?.status !== 'resolved'"
+              type="button"
+              class="btn btn-xs !border-emerald-400/60 !bg-emerald-50/80 !text-emerald-800 dark:!border-emerald-500/35 dark:!bg-emerald-500/15 dark:!text-emerald-200"
+              :disabled="isCrmNoteBusy"
+              title="一键将当前会话标为已办结（同步标已读）并立即跳转到下一条未读对话（快捷键 Alt+R）"
+              @click="toggleResolveDialog(true)"
+            >
+              <CheckCheck class="h-3 w-3" />
+              <span class="tabular-nums">办结下一条</span>
             </button>
             <AppSelect
               v-if="inboxAgents.length > 1"
@@ -3014,6 +3129,9 @@ onBeforeUnmount(() => {
           :dialog="activeDialog"
           :dialog-note="activeDialogNote"
           :active-lead="activeLead"
+          :intent-score="activeLeadIntentScore"
+          :timeline-count="activeLeadTimelineCount"
+          :recent-timeline="activeLeadRecentTimeline"
           :blacklisted="activeLeadBlacklisted"
           :loading-active-lead="loadingActiveLead"
           :is-private-customer="isPrivateCustomerDialog"
@@ -3024,6 +3142,8 @@ onBeforeUnmount(() => {
           @note-cleared="onCrmNoteCleared"
           @note-saving="(v) => (crmPanelSaving = v)"
           @lead-updated="activeLead = $event"
+          @timeline-updated="(p) => { activeLeadIntentScore = p.intentScore; activeLeadTimelineCount = p.timelineCount; activeLeadRecentTimeline = p.recentTimeline }"
+          @handoff-role-inviter="handoffActiveCustomerToRoleInviter"
           @blacklisted-changed="activeLeadBlacklisted = $event"
           @open-in-crm="openActiveLeadInCrm"
           @reload-lead="loadActiveLead"

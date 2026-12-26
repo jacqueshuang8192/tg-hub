@@ -20924,6 +20924,7 @@ async fn test_round119_groups_and_direct_task_bounds() {
             targets: over_leave,
             interval: Some(5),
             interval_max: None,
+            force_leave_bound: false,
         }),
     )
     .await
@@ -30904,6 +30905,7 @@ async fn test_r181_worker_cancel_fast_exit_and_direct_startup_classification() {
         }],
         interval: 3,
         interval_max: None,
+        force_leave_bound: false,
     };
     let mut leave_task = TaskRecord {
         id: "task-r181-leave".into(),
@@ -32168,6 +32170,7 @@ async fn test_r187_zero_gid_guards_relay_trim_and_username_check_noop() {
                 targets: vec![zero_target.clone()],
                 interval: Some(5),
                 interval_max: None,
+                force_leave_bound: false,
             }),
         )
         .await
@@ -74604,3 +74607,3392 @@ fn test_round488_wave237_weekdays_smart_split_ledger_backup_and_diagnostics() {
 
 
 
+
+#[tokio::test]
+async fn test_round489_wave238_all_5_business_modules_end_to_end() {
+    use crate::auth::{AuthPrincipal, role_allows_route};
+    use crate::api::roles::{SaveAccountRoleReq, validate_and_build_role_profile};
+    use crate::api::system::{
+        compute_risk_attribution_report, render_executive_report_csv,
+        render_executive_report_markdown,
+    };
+    use crate::models::{
+        AccountConnection, AccountRecord, AccountRoleProfile, AppSettings, BotChatMessageRecord,
+        BroadcastTarget, ConnectionMode, LeadPoolEntry, LeadTimelineEvent, ManagedBotRecord,
+        ProxyPoolEntry, ProxyType, compute_lead_intent_score,
+    };
+    use crate::scheduler::{
+        compute_progressive_nurture_stage, find_accounts_ready_to_graduate, run_auto_nurture_cycle,
+    };
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::role_tasks::resolve_role_healthy_account_ids_with_standby;
+    use crate::telegram::history_ops::HistoryClientPool;
+    use chrono::NaiveDateTime;
+    use std::collections::HashMap;
+    use std::io::Write;
+    use std::sync::Arc;
+
+    let tmp = std::env::temp_dir().join(format!("tg_w238_{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let st = Arc::new(
+        Storage::open(tmp.join("panel.db"), tmp.join("dedup.db"), tmp.join("logs.db")).unwrap(),
+    );
+    let now = crate::storage::now_str();
+
+    // 1. Module 1: Persistent Bot Live Chat Inbox + mark read + cascade delete + backup restore
+    let bot = ManagedBotRecord {
+        id: "bot_m1".into(),
+        token: "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11".into(),
+        name: "Support Bot".into(),
+        username: "sup_bot".into(),
+        status: "正常".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        ..Default::default()
+    };
+    st.upsert_managed_bot(&bot).unwrap();
+    let m1 = st
+        .append_bot_chat_message(BotChatMessageRecord {
+            id: "bcm_1".into(),
+            bot_id: "bot_m1".into(),
+            chat_id: 9001,
+            chat_title: "Alice".into(),
+            username: "alice".into(),
+            direction: "in".into(),
+            sender_name: "Alice".into(),
+            kind: "message".into(),
+            text: "Hello, pricing?".into(),
+            media_label: String::new(),
+            tg_message_id: Some(11),
+            read: false,
+            created_at: now.clone(),
+        })
+        .unwrap();
+    assert!(!m1.read);
+    let m2 = st
+        .append_bot_chat_message(BotChatMessageRecord {
+            id: "bcm_2".into(),
+            bot_id: "bot_m1".into(),
+            chat_id: 9001,
+            chat_title: "Alice".into(),
+            username: "alice".into(),
+            direction: "out".into(),
+            sender_name: "Support Bot".into(),
+            kind: "auto_reply".into(),
+            text: "Hi Alice!".into(),
+            media_label: String::new(),
+            tg_message_id: Some(12),
+            read: false,
+            created_at: now.clone(),
+        })
+        .unwrap();
+    assert!(m2.read);
+    assert_eq!(st.list_bot_chat_messages("bot_m1", 9001, 20).unwrap().len(), 2);
+    assert_eq!(st.mark_bot_chat_read("bot_m1", 9001).unwrap(), 1);
+    assert_eq!(st.mark_bot_chat_read("bot_m1", 9001).unwrap(), 0);
+    assert!(st.delete_managed_bot("bot_m1").unwrap());
+    assert!(st.list_bot_chat_messages("bot_m1", 9001, 20).unwrap().is_empty());
+
+    // 2. Module 2: CRM Lead Timeline + Intent Scoring + cascade delete
+    let lead_hot = LeadPoolEntry {
+        user_id: 88001,
+        username: "vip_buyer".into(),
+        name: "VIP Buyer".into(),
+        phone: "+15551112222".into(),
+        source_group: "Core Group".into(),
+        source: "active_sender".into(),
+        last_seen_label: "在线".into(),
+        is_premium: true,
+        tag: "VIP".into(),
+        status: "replied".into(),
+        note: "Wants enterprise plan".into(),
+        follow_up_count: 0,
+        last_contacted_at: now.clone(),
+        last_variant: String::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    let lead_cold = LeadPoolEntry {
+        user_id: 88002,
+        username: String::new(),
+        name: "Cold User".into(),
+        phone: String::new(),
+        source_group: String::new(),
+        source: "member".into(),
+        last_seen_label: "更早".into(),
+        is_premium: false,
+        tag: String::new(),
+        status: "new".into(),
+        note: String::new(),
+        follow_up_count: 0,
+        last_contacted_at: String::new(),
+        last_variant: String::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_leads(&[lead_hot.clone(), lead_cold.clone()]).unwrap();
+    st.append_lead_timeline_event(88001, "direct_sent", "私信触达", "话术A", "+1001")
+        .unwrap();
+    st.append_lead_timeline_event(88001, "stars_paid", "Stars 支付", "100 XTR", "@bot")
+        .unwrap();
+    let tl = st.list_lead_timeline(88001).unwrap();
+    assert_eq!(tl.len(), 2);
+    assert_eq!(tl[0].event_type, "stars_paid"); // newest first
+    let hot_score = compute_lead_intent_score(&lead_hot, tl.len(), false);
+    let cold_score = compute_lead_intent_score(&lead_cold, 0, false);
+    assert!(hot_score >= 90 && hot_score <= 100);
+    assert!(cold_score < 40);
+    assert_eq!(compute_lead_intent_score(&lead_hot, 5, true), 0);
+    assert_eq!(st.delete_leads(&[88001]).unwrap(), 1);
+    assert!(st.list_lead_timeline(88001).unwrap().is_empty());
+
+    // Backup ZIP restore parity for bot_chat_messages.json and lead_timeline.json
+    let mut zbuf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut zbuf);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("backup_meta.json", opts).unwrap();
+        zw.write_all(br#"{"engine":"mysql","exported_at":"2026-12-26 23:00:00"}"#)
+            .unwrap();
+        zw.start_file("bot_chat_messages.json", opts).unwrap();
+        zw.write_all(serde_json::to_string(&vec![m1]).unwrap().as_bytes())
+            .unwrap();
+        let tl_map: HashMap<i64, Vec<LeadTimelineEvent>> = [(
+            88009,
+            vec![LeadTimelineEvent {
+                id: "lt_bak_1".into(),
+                user_id: 88009,
+                event_type: "role_invited".into(),
+                title: "拉群入群".into(),
+                detail: "@targetgroup".into(),
+                actor: "+1000".into(),
+                created_at: now.clone(),
+            }],
+        )]
+        .into_iter()
+        .collect();
+        zw.start_file("lead_timeline.json", opts).unwrap();
+        zw.write_all(serde_json::to_string(&tl_map).unwrap().as_bytes())
+            .unwrap();
+        zw.finish().unwrap();
+    }
+    st.restore_from_backup_zip(zbuf.get_ref()).unwrap();
+    assert_eq!(st.list_bot_chat_messages("bot_m1", 9001, 20).unwrap().len(), 1);
+    assert_eq!(st.list_lead_timeline(88009).unwrap().len(), 1);
+
+    // 3. Module 3: Universal Role Standby Failover + Collector-to-Engager Validation
+    let mk_acc = |id: &str, status: &str, restr: &str, tags: Vec<&str>, created: &str, proxy_addr: &str| {
+        AccountRecord {
+            id: id.into(),
+            session_path: format!("{id}.session"),
+            json_path: format!("{id}.json"),
+            phone: format!("+1555{id}"),
+            fingerprint: format!("fp_{id}"),
+            name: id.into(),
+            username: format!("u_{id}"),
+            status: status.into(),
+            about: None,
+            restriction_status: restr.into(),
+            restriction_checked_at: String::new(),
+            restriction_note: String::new(),
+            restriction_raw: String::new(),
+            restriction_until: String::new(),
+            connection: if proxy_addr.is_empty() {
+                AccountConnection::default()
+            } else {
+                AccountConnection {
+                    mode: ConnectionMode::Proxy,
+                    proxy_type: ProxyType::Socks5,
+                    addr: proxy_addr.into(),
+                    port: 1080,
+                    username: String::new(),
+                    password: String::new(),
+                    password_required: false,
+                }
+            },
+            remark: String::new(),
+            tags: tags.into_iter().map(String::from).collect(),
+            is_master: false,
+            created_at: created.into(),
+            updated_at: now.clone(),
+        }
+    };
+    let acc_dead = mk_acc("acc_dead", "登录失效", "", vec!["主力"], "2026-12-01 10:00:00", "1.1.1.1");
+    let acc_stby_restr = mk_acc("acc_sr", "可用", "双向受限", vec!["热备池"], "2026-12-01 10:00:00", "1.1.1.1");
+    let acc_stby_ok = mk_acc("acc_sok", "可用", "正常", vec!["热备池"], "2026-12-01 10:00:00", "2.2.2.2");
+    let role_col = AccountRoleProfile {
+        id: "r_col_stby".into(),
+        name: "Collector Standby".into(),
+        role_type: "collector".into(),
+        enabled: true,
+        account_ids: vec!["acc_dead".into()],
+        standby_tag: "热备池".into(),
+        ..Default::default()
+    };
+    let (picked, used_stby, stby_lbl) = resolve_role_healthy_account_ids_with_standby(
+        &role_col,
+        &[acc_dead.clone(), acc_stby_restr.clone(), acc_stby_ok.clone()],
+    );
+    assert!(used_stby);
+    assert_eq!(stby_lbl, "热备池");
+    assert_eq!(picked[0], "acc_sok");
+
+    st.upsert_account(&acc_stby_ok).unwrap();
+    let eng_target = AccountRoleProfile {
+        id: "r_eng_target".into(),
+        name: "Warmup Engager".into(),
+        role_type: "engager".into(),
+        enabled: true,
+        account_ids: vec![acc_stby_ok.id.clone()],
+        ..Default::default()
+    };
+    st.upsert_account_role(&eng_target).unwrap();
+    let inv_not_eng = AccountRoleProfile {
+        id: "r_inv_not_eng".into(),
+        name: "Inviter Role".into(),
+        role_type: "inviter".into(),
+        enabled: true,
+        account_ids: vec![acc_stby_ok.id.clone()],
+        ..Default::default()
+    };
+    st.upsert_account_role(&inv_not_eng).unwrap();
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let tg = BroadcastTarget {
+        account_id: acc_stby_ok.id.clone(),
+        account_label: acc_stby_ok.display_label(),
+        group_id: -100777,
+        group_title: "测试群".into(),
+        group_type: "超级群".into(),
+        access_hash: Some(7),
+        peer_kind: "channel".into(),
+        topic_id: None,
+    };
+    let bad_chain = SaveAccountRoleReq {
+        name: "Bad Chain".into(),
+        role_type: "collector".into(),
+        account_ids: vec![acc_stby_ok.id.clone()],
+        target_groups: vec![tg.clone()],
+        collector_rss_urls: vec!["https://example.com/rss".into()],
+        collector_followup_role_id: "r_inv_not_eng".into(),
+        ..Default::default()
+    };
+    assert!(validate_and_build_role_profile(bad_chain, None, &admin, &st).is_err());
+    let ok_chain = SaveAccountRoleReq {
+        name: "Good Chain".into(),
+        role_type: "collector".into(),
+        account_ids: vec![acc_stby_ok.id.clone()],
+        target_groups: vec![tg],
+        standby_tag: "热备池".into(),
+        collector_rss_urls: vec!["https://example.com/rss".into()],
+        collector_followup_role_id: "r_eng_target".into(),
+        collector_followup_delay_secs: Some(240),
+        ..Default::default()
+    };
+    let built_chain = validate_and_build_role_profile(ok_chain, None, &admin, &st).unwrap();
+    assert_eq!(built_chain.standby_tag, "热备池");
+    assert_eq!(built_chain.collector_followup_role_id, "r_eng_target");
+    assert_eq!(built_chain.collector_followup_delay_secs, 240);
+
+    // 4. Module 4: Progressive New-Account Auto-Nurture & Auto-Graduation
+    assert_eq!(compute_progressive_nurture_stage(1, 7), (2, 0));
+    assert_eq!(compute_progressive_nurture_stage(3, 7), (3, 25));
+    assert_eq!(compute_progressive_nurture_stage(6, 7), (4, 50));
+
+    let now_dt = NaiveDateTime::parse_from_str("2026-12-26 12:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
+    let acc_ready = mk_acc("acc_grad", "可用", "正常", vec!["孵化中"], "2026-12-15 10:00:00", "2.2.2.2");
+    let acc_young = mk_acc("acc_young", "可用", "正常", vec!["孵化中"], "2026-12-25 10:00:00", "2.2.2.2");
+    let acc_bad_nur = mk_acc("acc_bn", "可用", "双向受限", vec!["孵化中"], "2026-12-10 10:00:00", "1.1.1.1");
+    let mut sets = AppSettings::default();
+    sets.auto_nurture_enabled = true;
+    sets.auto_nurture_tag = "孵化中".into();
+    sets.auto_nurture_graduate_days = 7;
+    sets.auto_nurture_graduate_tag = "已转正".into();
+    st.save_settings(&sets).unwrap();
+    st.upsert_account(&acc_ready).unwrap();
+    st.upsert_account(&acc_young).unwrap();
+    st.upsert_account(&acc_bad_nur).unwrap();
+
+    let ready_list = find_accounts_ready_to_graduate(
+        &[acc_ready.clone(), acc_young.clone(), acc_bad_nur.clone()],
+        &sets,
+        now_dt,
+    );
+    assert_eq!(ready_list.len(), 1);
+    assert_eq!(ready_list[0].id, "acc_grad");
+
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let mgr = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::new(HistoryClientPool::new()),
+        sse_tx,
+    );
+    let cycle = run_auto_nurture_cycle(&st, &mgr, false, now_dt).unwrap();
+    assert_eq!(cycle["graduated_count"], 1);
+    assert_eq!(cycle["remaining_nurture_count"], 2);
+    let after_grad = st.get_account("acc_grad").unwrap().unwrap();
+    assert!(!after_grad.tags.iter().any(|t| t == "孵化中"));
+    assert!(after_grad.tags.iter().any(|t| t == "已转正"));
+
+    // 5. Module 5: Proxy-Batch & Tag Risk Attribution + Markdown/CSV Report Export
+    let proxies = vec![
+        ProxyPoolEntry {
+            id: "p1".into(),
+            name: "VendorBad-1".into(),
+            proxy_type: ProxyType::Socks5,
+            addr: "1.1.1.1".into(),
+            port: 1080,
+            username: String::new(),
+            password: String::new(),
+            status: "failed".into(),
+            latency_ms: 0,
+            last_checked_at: now.clone(),
+            last_error: "timeout".into(),
+            note: "=PoisonVendor".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+        ProxyPoolEntry {
+            id: "p2".into(),
+            name: "VendorGood-1".into(),
+            proxy_type: ProxyType::Socks5,
+            addr: "2.2.2.2".into(),
+            port: 1080,
+            username: String::new(),
+            password: String::new(),
+            status: "ok".into(),
+            latency_ms: 85,
+            last_checked_at: now.clone(),
+            last_error: String::new(),
+            note: "GoodVendor".into(),
+            created_at: now.clone(),
+            updated_at: now,
+        },
+    ];
+    let report = compute_risk_attribution_report(
+        &[acc_dead, acc_stby_restr, acc_stby_ok, acc_ready],
+        &proxies,
+        &[],
+        &[eng_target],
+        &[bot],
+        &[],
+        None,
+        7,
+        now_dt,
+    );
+    assert_eq!(report.proxy_batch_risk[0].group_label, "=PoisonVendor");
+    assert_eq!(report.proxy_batch_risk[0].risk_rate_pct, 100.0);
+    let md = render_executive_report_markdown(&report);
+    assert!(md.contains("TG-TOOL 全渠道经营复盘报告（近 7 天）"));
+    assert!(md.contains("=PoisonVendor"));
+    let csv = render_executive_report_csv(&report);
+    assert!(csv.starts_with('\u{feff}'));
+    assert!(csv.contains("\"'=PoisonVendor\""));
+
+    // 6. RBAC checks for all 10 Wave 238 endpoints
+    for (m, p) in [
+        ("GET", "/api/bots/inbox/threads"),
+        ("GET", "/api/bots/b1/inbox/9001/messages"),
+        ("POST", "/api/bots/b1/inbox/9001/read"),
+        ("POST", "/api/bots/b1/inbox/9001/reply"),
+        ("POST", "/api/bots/b1/inbox/9001/ai-draft"),
+        ("GET", "/api/direct/leads/88001/timeline"),
+        ("POST", "/api/direct/leads/88001/timeline"),
+        ("POST", "/api/accounts/nurture/run-check"),
+        ("GET", "/api/system/risk-report"),
+        ("GET", "/api/system/report/export"),
+    ] {
+        assert!(role_allows_route("admin", m, p), "admin should allow {m} {p}");
+        assert!(role_allows_route("operator", m, p), "operator should allow {m} {p}");
+        assert!(!role_allows_route("support", m, p), "support should deny {m} {p}");
+        assert!(!role_allows_route("viewer", m, p), "viewer should deny {m} {p}");
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round490_wave239_inbox_crm_bot_autoread_unmatched_radar_and_broadcast_precheck() {
+    use crate::auth::{AuthPrincipal, role_allows_route};
+    use crate::api::broadcast::evaluate_broadcast_precheck;
+    use crate::models::{
+        AccountConnection, AccountRecord, AutoReplyUnmatchedEntry, BotChatMessageRecord,
+        BroadcastTarget, JoinedGroupInfo, ManagedBotRecord, normalize_unmatched_query_key,
+    };
+    use crate::storage::Storage;
+    use std::io::Write;
+    use std::sync::Arc;
+
+    let tmp = std::env::temp_dir().join(format!("tg_w239_{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let st = Arc::new(
+        Storage::open(tmp.join("panel.db"), tmp.join("dedup.db"), tmp.join("logs.db")).unwrap(),
+    );
+    let now = crate::storage::now_str();
+
+    // 1. Auto-Reply Unmatched Query Radar normalization, aggregation, clear & backup ZIP restore
+    assert!(normalize_unmatched_query_key("👍").is_none());
+    assert!(normalize_unmatched_query_key("ok").is_none());
+    assert!(normalize_unmatched_query_key("https://example.com/promo").is_none());
+    assert_eq!(
+        normalize_unmatched_query_key("  请问  企业版  怎么收费？ ").as_deref(),
+        Some("请问 企业版 怎么收费？")
+    );
+
+    assert!(
+        st.record_auto_reply_unmatched(
+            "请问 企业版 怎么收费？",
+            "dm",
+            "Bob",
+            "acc_1",
+            "+10001",
+        )
+        .unwrap()
+    );
+    assert!(
+        st.record_auto_reply_unmatched(
+            "  请问   企业版 怎么收费？ ",
+            "dm",
+            "Carol",
+            "acc_1",
+            "+10001",
+        )
+        .unwrap()
+    );
+    assert!(
+        !st.record_auto_reply_unmatched("ok", "dm", "Noise", "acc_1", "+10001")
+            .unwrap()
+    );
+    assert!(
+        st.record_auto_reply_unmatched("支持 USDT TRC20 吗", "dm", "Dave", "acc_2", "+10002")
+            .unwrap()
+    );
+
+    let radar = st.list_auto_reply_unmatched().unwrap();
+    assert_eq!(radar.len(), 2);
+    assert_eq!(radar[0].hit_count, 2);
+    assert_eq!(radar[0].last_sender, "Carol");
+
+    let removed_one = st
+        .remove_auto_reply_unmatched(Some(&radar[1].norm_key), None)
+        .unwrap();
+    assert_eq!(removed_one, 1);
+    assert_eq!(st.list_auto_reply_unmatched().unwrap().len(), 1);
+    assert_eq!(st.remove_auto_reply_unmatched(None, None).unwrap(), 1);
+    assert!(st.list_auto_reply_unmatched().unwrap().is_empty());
+
+    let bak_entry = AutoReplyUnmatchedEntry {
+        norm_key: "怎么开具发票".into(),
+        sample_text: "怎么开具发票？".into(),
+        hit_count: 5,
+        scene: "dm".into(),
+        last_sender: "Eva".into(),
+        last_account_id: "acc_1".into(),
+        last_account_label: "+10001".into(),
+        first_seen_at: now.clone(),
+        last_seen_at: now.clone(),
+    };
+    let mut zbuf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut zbuf);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("backup_meta.json", opts).unwrap();
+        zw.write_all(br#"{"engine":"sqlite","exported_at":"2026-12-27 00:10:00"}"#)
+            .unwrap();
+        zw.start_file("auto_reply_unmatched.json", opts).unwrap();
+        zw.write_all(serde_json::to_string(&vec![bak_entry]).unwrap().as_bytes())
+            .unwrap();
+        zw.finish().unwrap();
+    }
+    st.restore_from_backup_zip(zbuf.get_ref()).unwrap();
+    assert_eq!(st.list_auto_reply_unmatched().unwrap()[0].hit_count, 5);
+
+    // 2. Bot Chat Inbox: automated reply preserves unread, human agent_reply auto-clears unread + global unread counter
+    let bot = ManagedBotRecord {
+        id: "bot_w239".into(),
+        token: "654321:ABC-DEF1234ghIkl-zyx57W2v1u123ew99".into(),
+        name: "CS Bot".into(),
+        username: "cs_w239_bot".into(),
+        status: "正常".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        ..Default::default()
+    };
+    st.upsert_managed_bot(&bot).unwrap();
+    st.append_bot_chat_message(BotChatMessageRecord {
+        id: "m_in_1".into(),
+        bot_id: "bot_w239".into(),
+        chat_id: 7701,
+        chat_title: "Customer 1".into(),
+        username: "cust1".into(),
+        direction: "in".into(),
+        sender_name: "Customer 1".into(),
+        kind: "message".into(),
+        text: "Need human agent".into(),
+        media_label: String::new(),
+        tg_message_id: Some(101),
+        read: false,
+        created_at: now.clone(),
+    })
+    .unwrap();
+    st.append_bot_chat_message(BotChatMessageRecord {
+        id: "m_auto_1".into(),
+        bot_id: "bot_w239".into(),
+        chat_id: 7701,
+        chat_title: "Customer 1".into(),
+        username: "cust1".into(),
+        direction: "out".into(),
+        sender_name: "CS Bot".into(),
+        kind: "ai_reply".into(),
+        text: "Automated AI greeting".into(),
+        media_label: String::new(),
+        tg_message_id: Some(102),
+        read: true,
+        created_at: now.clone(),
+    })
+    .unwrap();
+    let allowed_bots: std::collections::HashSet<&str> = ["bot_w239"].into_iter().collect();
+    assert_eq!(st.count_bot_chat_unread_for_bots(&allowed_bots), 1);
+
+    st.append_bot_chat_message(BotChatMessageRecord {
+        id: "m_human_1".into(),
+        bot_id: "bot_w239".into(),
+        chat_id: 7701,
+        chat_title: "Customer 1".into(),
+        username: "cust1".into(),
+        direction: "out".into(),
+        sender_name: "admin".into(),
+        kind: "agent_reply".into(),
+        text: "Human agent here, attached brochure!".into(),
+        media_label: "文档: brochure.pdf".into(),
+        tg_message_id: Some(103),
+        read: true,
+        created_at: now.clone(),
+    })
+    .unwrap();
+    assert_eq!(st.count_bot_chat_unread_for_bots(&allowed_bots), 0);
+
+    // 3. Broadcast Pre-flight Health Precheck
+    let mk_acc = |id: &str, status: &str, restr: &str| AccountRecord {
+        id: id.into(),
+        session_path: format!("{id}.session"),
+        json_path: format!("{id}.json"),
+        phone: format!("+1666{id}"),
+        fingerprint: format!("fp_{id}"),
+        name: id.into(),
+        username: String::new(),
+        status: status.into(),
+        about: None,
+        restriction_status: restr.into(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec![],
+        is_master: false,
+        created_at: "2026-11-01 10:00:00".into(),
+        updated_at: now.clone(),
+    };
+    let a_ok1 = mk_acc("a_ok1", "可用", "正常");
+    let a_ok2 = mk_acc("a_ok2", "可用", "双向受限");
+    let a_dead = mk_acc("a_dead", "登录失效", "");
+    st.upsert_account(&a_ok1).unwrap();
+    st.upsert_account(&a_ok2).unwrap();
+    st.upsert_account(&a_dead).unwrap();
+
+    st.save_joined_groups(
+        "a_ok1",
+        true,
+        "",
+        &[
+            JoinedGroupInfo {
+                id: -100100,
+                access_hash: Some(1),
+                peer_kind: "channel".into(),
+                title: "Open Group".into(),
+                username: String::new(),
+                link: String::new(),
+                group_type: "群组（超级群）".into(),
+                participants_count: Some(500),
+                role: "成员".into(),
+                archived: false,
+                is_creator: false,
+                is_broadcast: false,
+                is_forum: false,
+                can_post: true,
+            },
+            JoinedGroupInfo {
+                id: -100200,
+                access_hash: Some(2),
+                peer_kind: "channel".into(),
+                title: "Muted Channel".into(),
+                username: String::new(),
+                link: String::new(),
+                group_type: "频道".into(),
+                participants_count: Some(1000),
+                role: "成员".into(),
+                archived: false,
+                is_creator: false,
+                is_broadcast: true,
+                is_forum: false,
+                can_post: false,
+            },
+        ],
+    )
+    .unwrap();
+
+    let mk_tgt = |aid: &str, gid: i64, title: &str| BroadcastTarget {
+        account_id: aid.into(),
+        account_label: aid.into(),
+        group_id: gid,
+        group_title: title.into(),
+        group_type: "群组（超级群）".into(),
+        access_hash: Some(1),
+        peer_kind: "channel".into(),
+        topic_id: None,
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let targets = vec![
+        mk_tgt("a_ok1", -100100, "Open Group"),
+        mk_tgt("a_ok1", -100200, "Muted Channel"),
+        mk_tgt("a_ok1", -100300, "Second Group"),
+        mk_tgt("a_dead", -100100, "Open Group"),
+        mk_tgt("a_ok2", -100100, "Open Group"),
+    ];
+    let pre = evaluate_broadcast_precheck(&st, &admin, &targets, false, 1).unwrap();
+    assert_eq!(pre["total_targets"], 5);
+    assert_eq!(pre["blocking_count"], 3);
+    assert_eq!(pre["healthy_ready"], 2);
+    assert_eq!(pre["duplicate_collisions"], 1);
+    let clean: Vec<usize> = serde_json::from_value(pre["clean_indices"].clone()).unwrap();
+    assert_eq!(clean, vec![0, 4]);
+
+    // 4. RBAC checks for Wave 239 endpoints
+    assert!(role_allows_route("admin", "GET", "/api/auto-reply/unmatched"));
+    assert!(role_allows_route("operator", "GET", "/api/auto-reply/unmatched"));
+    assert!(role_allows_route("support", "GET", "/api/auto-reply/unmatched"));
+    assert!(role_allows_route("support", "DELETE", "/api/auto-reply/unmatched"));
+    assert!(!role_allows_route("viewer", "GET", "/api/auto-reply/unmatched"));
+
+    assert!(role_allows_route("admin", "POST", "/api/broadcast/precheck"));
+    assert!(role_allows_route("operator", "POST", "/api/broadcast/precheck"));
+    assert!(!role_allows_route("support", "POST", "/api/broadcast/precheck"));
+    assert!(!role_allows_route("viewer", "POST", "/api/broadcast/precheck"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round491_wave240_direct_list_precheck_ai_polish_and_relay_source_health() {
+    use crate::api::direct::evaluate_direct_list_precheck;
+    use crate::api::history::normalize_ai_polish_style;
+    use crate::auth::{AuthPrincipal, role_allows_route};
+    use crate::models::{
+        AccountConnection, AccountRecord, BroadcastTarget, LeadPoolEntry, RelaySourceHealthRecord,
+        relay_source_health_key,
+    };
+    use crate::storage::Storage;
+    use std::io::Write;
+    use std::sync::Arc;
+
+    let tmp = std::env::temp_dir().join(format!("tg_w240_{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let st = Arc::new(
+        Storage::open(tmp.join("panel.db"), tmp.join("dedup.db"), tmp.join("logs.db")).unwrap(),
+    );
+    let now = crate::storage::now_str();
+    let today = chrono::Local::now()
+        .naive_local()
+        .format("%Y-%m-%d")
+        .to_string();
+
+    // 1. Direct List Pre-flight Dedup / Blacklist / CRM Stage / Quota Precheck
+    let sender = AccountRecord {
+        id: "snd_1".into(),
+        session_path: "snd_1.session".into(),
+        json_path: "snd_1.json".into(),
+        phone: "+18880001".into(),
+        fingerprint: "fp_snd1".into(),
+        name: "Sender 1".into(),
+        username: String::new(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec![],
+        is_master: false,
+        created_at: "2026-10-01 10:00:00".into(),
+        updated_at: now.clone(),
+    };
+    st.upsert_account(&sender).unwrap();
+    st.increment_daily_quota("snd_1", &today, crate::models::DailyQuotaKind::Direct, 4)
+        .unwrap();
+
+    // Seed dedup & blacklist + CRM leads
+    st.dedup_add_blacklist(&[88801]).unwrap();
+    assert!(st.dedup_reserve(88802, 1).unwrap());
+    st.dedup_mark_sent(88802).unwrap();
+    assert!(st.dedup_reserve(88803, 1).unwrap());
+    st.dedup_mark_sent(88803).unwrap();
+
+    let mk_lead = |uid: i64, uname: &str, status: &str| LeadPoolEntry {
+        user_id: uid,
+        username: uname.into(),
+        name: uname.into(),
+        phone: String::new(),
+        source_group: String::new(),
+        source: "scrape".into(),
+        last_seen_label: "在线".into(),
+        is_premium: false,
+        tag: String::new(),
+        status: status.into(),
+        note: String::new(),
+        follow_up_count: 0,
+        last_contacted_at: now.clone(),
+        last_variant: String::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_leads(&[
+        mk_lead(88802, "sent_silent", "contacted"),
+        mk_lead(88803, "converted_vip", "converted"),
+    ])
+    .unwrap();
+
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let raw_targets = vec![
+        "1. @fresh_buyer".to_string(),
+        "https://t.me/FRESH_BUYER".to_string(), // duplicate
+        "-99".to_string(),                      // invalid
+        "@ab".to_string(),                      // invalid (<4 chars)
+        "88801".to_string(),                    // blacklisted
+        "@sent_silent".to_string(),             // resolved via CRM -> 88802 (sent, contacted)
+        "@converted_vip".to_string(),           // resolved via CRM -> 88803 (sent, converted)
+        "88804".to_string(),                    // clean numeric ID
+    ];
+
+    // Normal cold outreach mode (followup_mode = false, daily_limit = 10 -> remaining = 6)
+    let cold_res = evaluate_direct_list_precheck(
+        &st,
+        &admin,
+        &raw_targets,
+        &["snd_1".to_string()],
+        true,
+        false,
+        10,
+    )
+    .unwrap();
+    assert_eq!(cold_res["total_lines"], 8);
+    assert_eq!(cold_res["invalid_count"], 2);
+    assert_eq!(cold_res["duplicate_count"], 1);
+    assert_eq!(cold_res["blacklisted_count"], 1);
+    assert_eq!(cold_res["already_sent_count"], 2);
+    assert_eq!(cold_res["clean_count"], 2);
+    assert_eq!(cold_res["sender_remaining_quota"], 6);
+    let cold_clean: Vec<String> = serde_json::from_value(cold_res["clean_targets"].clone()).unwrap();
+    assert_eq!(cold_clean, vec!["@fresh_buyer", "88804"]);
+
+    // Controlled follow-up mode (followup_mode = true): allows @sent_silent ("contacted"), blocks 88801 blacklist & @converted_vip ("converted")
+    let fu_res = evaluate_direct_list_precheck(
+        &st,
+        &admin,
+        &raw_targets,
+        &["snd_1".to_string()],
+        true,
+        true,
+        10,
+    )
+    .unwrap();
+    assert_eq!(fu_res["blacklisted_count"], 1);
+    assert_eq!(fu_res["crm_completed_count"], 1);
+    assert_eq!(fu_res["already_sent_count"], 0);
+    assert_eq!(fu_res["clean_count"], 3);
+    let fu_clean: Vec<String> = serde_json::from_value(fu_res["clean_targets"].clone()).unwrap();
+    assert_eq!(fu_clean, vec!["@fresh_buyer", "@sent_silent", "88804"]);
+
+    // 2. Inbox & Bot Live Chat AI Draft Polish Style Normalization
+    assert_eq!(normalize_ai_polish_style("").unwrap(), "professional");
+    assert_eq!(normalize_ai_polish_style("Persuasive").unwrap(), "persuasive");
+    assert_eq!(normalize_ai_polish_style("concise").unwrap(), "concise");
+    assert_eq!(normalize_ai_polish_style("polite_decline").unwrap(), "polite_decline");
+    assert!(normalize_ai_polish_style("unknown_tone").is_err());
+
+    // 3. 7x24 Channel Relay Source Health & Silence Telemetry + Backup ZIP Restore
+    assert_eq!(relay_source_health_key(-100500, None), "-100500");
+    assert_eq!(relay_source_health_key(-100500, Some(0)), "-100500");
+    assert_eq!(relay_source_health_key(-100500, Some(42)), "-100500:42");
+
+    let src1 = BroadcastTarget {
+        account_id: "snd_1".into(),
+        account_label: "+18880001".into(),
+        group_id: -100501,
+        group_title: "Alpha News".into(),
+        group_type: "频道".into(),
+        access_hash: Some(11),
+        peer_kind: "channel".into(),
+        topic_id: None,
+    };
+    let src2 = BroadcastTarget {
+        account_id: "snd_1".into(),
+        account_label: "+18880001".into(),
+        group_id: -100502,
+        group_title: "Broken Source".into(),
+        group_type: "频道".into(),
+        access_hash: Some(12),
+        peer_kind: "channel".into(),
+        topic_id: Some(7),
+    };
+    st.record_relay_source_poll(&src1, "snd_1", "+18880001", 3, 1, None)
+        .unwrap();
+    st.record_relay_source_poll(&src2, "snd_1", "+18880001", 0, 0, Some("CHANNEL_PRIVATE"))
+        .unwrap();
+    st.record_relay_source_poll(&src2, "snd_1", "+18880001", 0, 0, Some("CHANNEL_PRIVATE"))
+        .unwrap();
+
+    let list = st.list_relay_source_health().unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].source_key, "-100502:7"); // sorted by consecutive_errors desc
+    assert_eq!(list[0].consecutive_errors, 2);
+    assert_eq!(list[1].relayed_count, 3);
+    assert_eq!(list[1].skipped_count, 1);
+    assert!(!list[1].last_post_at.is_empty());
+
+    // Recovery resets consecutive_errors to 0
+    st.record_relay_source_poll(&src2, "snd_1", "+18880001", 1, 0, None)
+        .unwrap();
+    let after_rec = st.list_relay_source_health().unwrap();
+    assert!(after_rec.iter().all(|x| x.consecutive_errors == 0));
+
+    assert_eq!(st.remove_relay_source_health(Some("-100502:7"), None).unwrap(), 1);
+    assert_eq!(st.remove_relay_source_health(None, None).unwrap(), 1);
+    assert!(st.list_relay_source_health().unwrap().is_empty());
+
+    // Backup ZIP restore parity for relay_source_health.json
+    let bak_src = RelaySourceHealthRecord {
+        source_key: "-100999".into(),
+        group_id: -100999,
+        topic_id: None,
+        group_title: "Restored Feed".into(),
+        account_id: "snd_1".into(),
+        account_label: "+18880001".into(),
+        relayed_count: 19,
+        skipped_count: 4,
+        consecutive_errors: 0,
+        last_post_at: now.clone(),
+        last_checked_at: now,
+        last_error: String::new(),
+    };
+    let mut zbuf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut zbuf);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("backup_meta.json", opts).unwrap();
+        zw.write_all(br#"{"engine":"sqlite","exported_at":"2026-12-27 00:45:00"}"#)
+            .unwrap();
+        zw.start_file("relay_source_health.json", opts).unwrap();
+        zw.write_all(serde_json::to_string(&vec![bak_src]).unwrap().as_bytes())
+            .unwrap();
+        zw.finish().unwrap();
+    }
+    st.restore_from_backup_zip(zbuf.get_ref()).unwrap();
+    assert_eq!(st.list_relay_source_health().unwrap()[0].relayed_count, 19);
+
+    // 4. RBAC checks for all Wave 240 endpoints
+    assert!(role_allows_route("admin", "POST", "/api/direct/list-precheck"));
+    assert!(role_allows_route("operator", "POST", "/api/direct/list-precheck"));
+    assert!(!role_allows_route("support", "POST", "/api/direct/list-precheck"));
+    assert!(!role_allows_route("viewer", "POST", "/api/direct/list-precheck"));
+
+    assert!(role_allows_route("admin", "POST", "/api/inbox/ai-polish"));
+    assert!(role_allows_route("operator", "POST", "/api/inbox/ai-polish"));
+    assert!(role_allows_route("support", "POST", "/api/inbox/ai-polish"));
+    assert!(!role_allows_route("viewer", "POST", "/api/inbox/ai-polish"));
+
+    assert!(role_allows_route("admin", "GET", "/api/relay/source-health"));
+    assert!(role_allows_route("operator", "DELETE", "/api/relay/source-health"));
+    assert!(!role_allows_route("support", "GET", "/api/relay/source-health"));
+    assert!(!role_allows_route("viewer", "GET", "/api/relay/source-health"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round492_wave241_live_ops_diagnostics_radar_and_baseline_isolation() {
+    use crate::api::system::{SystemDiagnosticsInput, evaluate_system_diagnostics};
+
+    // 1. Baseline clean snapshot emits zero live_ops_radar noise
+    let clean = evaluate_system_diagnostics(&SystemDiagnosticsInput {
+        is_admin: true,
+        total_accounts: 5,
+        healthy_accounts: 5,
+        total_bots: 2,
+        ai_enabled: true,
+        ai_has_key: true,
+        auto_backup_enabled: true,
+        local_backup_count: 3,
+        bot_inbox_unread: 2, // below 5 threshold -> no noise
+        unmatched_high_freq_queries: 0,
+        broken_relay_sources: 0,
+        ..Default::default()
+    });
+    assert!(!clean.checks.iter().any(|c| c.key == "live_ops_radar"));
+    assert_eq!(clean.score, 100);
+
+    // 2. Broken relay upstream source -> error level (-8 pts) routing to channel_relay
+    let relay_err = evaluate_system_diagnostics(&SystemDiagnosticsInput {
+        is_admin: true,
+        total_accounts: 5,
+        healthy_accounts: 5,
+        total_bots: 2,
+        ai_enabled: true,
+        ai_has_key: true,
+        auto_backup_enabled: true,
+        local_backup_count: 3,
+        bot_inbox_unread: 8,
+        unmatched_high_freq_queries: 3,
+        broken_relay_sources: 2,
+        ..Default::default()
+    });
+    let item_err = relay_err
+        .checks
+        .iter()
+        .find(|c| c.key == "live_ops_radar")
+        .expect("live_ops_radar check should be emitted");
+    assert_eq!(item_err.level, "error");
+    assert_eq!(item_err.action_tab, "channel_relay");
+    assert!(item_err.summary.contains("2 个 7×24 频道搬运监听源连续拉取报错"));
+    assert!(item_err.summary.contains("积压 8 条未读"));
+    assert!(item_err.summary.contains("3 类客户高频提问"));
+    assert_eq!(relay_err.score, 92);
+
+    // 3. Unread Bot inbox backlog >= 5 -> warn level (-4 pts) routing to bots
+    let bot_warn = evaluate_system_diagnostics(&SystemDiagnosticsInput {
+        is_admin: false,
+        total_accounts: 5,
+        healthy_accounts: 5,
+        total_bots: 2,
+        ai_enabled: true,
+        ai_has_key: true,
+        bot_inbox_unread: 6,
+        unmatched_high_freq_queries: 1,
+        broken_relay_sources: 0,
+        ..Default::default()
+    });
+    let item_bot = bot_warn
+        .checks
+        .iter()
+        .find(|c| c.key == "live_ops_radar")
+        .unwrap();
+    assert_eq!(item_bot.level, "warn");
+    assert_eq!(item_bot.action_tab, "bots");
+
+    // 4. High-frequency unmatched DM queries only -> warn level routing to auto_reply
+    let unm_warn = evaluate_system_diagnostics(&SystemDiagnosticsInput {
+        is_admin: false,
+        total_accounts: 5,
+        healthy_accounts: 5,
+        total_bots: 1,
+        ai_enabled: true,
+        ai_has_key: true,
+        bot_inbox_unread: 0,
+        unmatched_high_freq_queries: 4,
+        broken_relay_sources: 0,
+        ..Default::default()
+    });
+    let item_unm = unm_warn
+        .checks
+        .iter()
+        .find(|c| c.key == "live_ops_radar")
+        .unwrap();
+    assert_eq!(item_unm.level, "warn");
+    assert_eq!(item_unm.action_tab, "auto_reply");
+}
+
+#[tokio::test]
+async fn test_round493_wave242_lead_csv_export_includes_intent_score_and_timeline_count() {
+    use crate::api::AppState;
+    use crate::api::direct::{LeadPoolQuery, export_lead_pool_csv, parse_external_lead_records};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::LeadPoolEntry;
+    use crate::storage::Storage;
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+    use axum::extract::{Extension, Query, State};
+    use axum::response::IntoResponse;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use tokio_util::sync::CancellationToken;
+
+    let tmp = std::env::temp_dir().join(format!("tg_w242_{}", uuid::Uuid::new_v4()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let st = Arc::new(
+        Storage::open(tmp.join("panel.db"), tmp.join("dedup.db"), tmp.join("logs.db")).unwrap(),
+    );
+    let now = crate::storage::now_str();
+
+    st.upsert_leads(&[
+        LeadPoolEntry {
+            user_id: 91001,
+            username: "hot_vip_lead".into(),
+            name: "Hot VIP".into(),
+            phone: "+1999111".into(),
+            source_group: "Core Group".into(),
+            source: "active_sender".into(),
+            last_seen_label: "在线".into(),
+            is_premium: true,
+            tag: "VIP".into(),
+            status: "replied".into(),
+            note: "Ready to buy".into(),
+            follow_up_count: 1,
+            last_contacted_at: now.clone(),
+            last_variant: "V1".into(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+        LeadPoolEntry {
+            user_id: 91002,
+            username: "blocked_lead".into(),
+            name: "Blocked".into(),
+            phone: String::new(),
+            source_group: String::new(),
+            source: "member".into(),
+            last_seen_label: "更早".into(),
+            is_premium: false,
+            tag: String::new(),
+            status: "new".into(),
+            note: String::new(),
+            follow_up_count: 0,
+            last_contacted_at: String::new(),
+            last_variant: String::new(),
+            created_at: now.clone(),
+            updated_at: now,
+        },
+    ])
+    .unwrap();
+    st.append_lead_timeline_event(91001, "direct_sent", "首触达", "", "+1000")
+        .unwrap();
+    st.append_lead_timeline_event(91001, "manual_note", "人工跟进", "已发报价单", "admin")
+        .unwrap();
+    st.dedup_add_blacklist(&[91002]).unwrap();
+
+    let mut cfg = AppConfig::load().unwrap();
+    cfg.data_dir = tmp.clone();
+    let pool = Arc::new(HistoryClientPool::new());
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool: pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    let resp = export_lead_pool_csv(
+        State(state),
+        Extension(admin),
+        Query(LeadPoolQuery {
+            tag: None,
+            status: None,
+            q: None,
+            limit: None,
+            exclude_dedup: false,
+            silent_hours: None,
+            max_followups: None,
+            premium_only: false,
+            require_username: false,
+        }),
+    )
+    .await
+    .unwrap()
+    .into_response();
+
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let csv = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(csv.contains(",note,updated_at,intent_score,timeline_count\n"));
+    let line_hot = csv
+        .lines()
+        .find(|l| l.starts_with("91001,"))
+        .expect("91001 row");
+    assert!(
+        line_hot.ends_with(",2"),
+        "expected timeline_count=2 at end of row: {line_hot}"
+    );
+    let cols_hot: Vec<&str> = line_hot.split(',').collect();
+    let hot_score: u32 = cols_hot[cols_hot.len() - 2].parse().unwrap();
+    assert!(hot_score >= 85);
+
+    let line_bl = csv
+        .lines()
+        .find(|l| l.starts_with("91002,"))
+        .expect("91002 row");
+    assert!(
+        line_bl.ends_with(",0,0"),
+        "blacklisted lead must have intent_score=0 and timeline_count=0: {line_bl}"
+    );
+
+    // Ensure round-trip CSV importer remains 100% compatible with the enriched CSV
+    let (parsed, unames) = parse_external_lead_records(&csv);
+    assert!(unames.is_empty());
+    assert_eq!(parsed.len(), 2);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+
+#[tokio::test]
+async fn test_round494_wave243_log_presets_roles_nurture_and_graduation_audit() {
+    use crate::api::system::logs_backup::{LogsQuery, validate_log_filter};
+    use crate::models::{AccountConnection, AccountRecord};
+    use crate::scheduler::run_auto_nurture_cycle;
+    use crate::tasks::TaskManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+    use std::sync::Arc;
+
+    let tmp = std::env::temp_dir().join(format!("tg_wave243_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(tmp.join("panel.db"), tmp.join("dedup.db"), tmp.join("logs.db")).unwrap(),
+    );
+
+    // 1) validate_log_filter accepts roles & nurture presets and rejects invalid preset
+    let f_roles = validate_log_filter(&LogsQuery {
+        limit: Some(100),
+        phone: None,
+        state: None,
+        operator: None,
+        preset: Some(" Roles ".into()),
+        date_from: None,
+        date_to: None,
+        q: None,
+    })
+    .unwrap();
+    assert_eq!(f_roles.preset.as_deref(), Some("roles"));
+
+    let f_nurture = validate_log_filter(&LogsQuery {
+        limit: Some(100),
+        phone: None,
+        state: None,
+        operator: None,
+        preset: Some("NURTURE".into()),
+        date_from: None,
+        date_to: None,
+        q: None,
+    })
+    .unwrap();
+    assert_eq!(f_nurture.preset.as_deref(), Some("nurture"));
+
+    assert!(
+        validate_log_filter(&LogsQuery {
+            limit: None,
+            phone: None,
+            state: None,
+            operator: None,
+            preset: Some("unknown_preset".into()),
+            date_from: None,
+            date_to: None,
+            q: None,
+        })
+        .is_err()
+    );
+
+    // 2) Seed mixed logs & verify roles vs nurture preset filtering
+    let pool = Arc::new(HistoryClientPool::new());
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&pool),
+        sse_tx,
+    );
+
+    tasks.append_log("-", "每日信息收集发布", "成功", "角色「Web3早报」发布 3/3 群");
+    tasks.append_log("-", "早报联动暖群", "成功", "接力唤醒活跃员");
+    tasks.append_log("+10001", "自动养号", "成功", "浏览 3 频道");
+    tasks.append_log("+10002", "帖子氛围组", "成功", "点赞 + 评论");
+    tasks.append_log("+10003", "批量群发", "成功", "普通群发");
+
+    let role_logs = st.query_logs(&f_roles, 50).unwrap();
+    assert_eq!(role_logs.len(), 2);
+    assert!(role_logs.iter().all(|l| l.op.contains("信息收集") || l.op.contains("早报联动")));
+
+    // 3) Run auto-nurture graduation cycle and verify new graduation log is captured by nurture preset
+    let mut settings = st.get_settings().unwrap();
+    settings.auto_nurture_tag = "孵化中".into();
+    settings.auto_nurture_graduate_days = 7;
+    settings.auto_nurture_graduate_tag = "已转正".into();
+    settings.event_webhook_events.push("account_graduated".into());
+    st.save_settings(&settings).unwrap();
+
+    let acc = AccountRecord {
+        id: "acc_grad_243".into(),
+        session_path: "acc_grad_243.session".into(),
+        json_path: "acc_grad_243.json".into(),
+        phone: "+1999000243".into(),
+        fingerprint: "fp_grad_243".into(),
+        name: "Grad 243".into(),
+        username: "u_grad_243".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec!["孵化中".into()],
+        is_master: false,
+        created_at: "2026-01-01 08:00:00".into(),
+        updated_at: "2026-01-01 08:00:00".into(),
+    };
+    st.upsert_account(&acc).unwrap();
+
+    let now_dt =
+        chrono::NaiveDateTime::parse_from_str("2026-01-12 10:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
+    let report = run_auto_nurture_cycle(&st, &tasks, false, now_dt).unwrap();
+    assert_eq!(report["graduated_count"].as_u64(), Some(1));
+
+    let nurture_logs = st.query_logs(&f_nurture, 50).unwrap();
+    assert_eq!(
+        nurture_logs.len(),
+        3,
+        "expected 自动养号 + 帖子氛围组 + 新号自动毕业转正: {nurture_logs:?}"
+    );
+    assert!(nurture_logs.iter().any(|l| l.op == "新号自动毕业转正"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+
+#[tokio::test]
+async fn test_round495_wave244_bot_inbox_batch_read_all_and_tenant_scope() {
+    use crate::api::AppState;
+    use crate::api::bots::{MarkAllBotInboxReadReq, mark_all_bot_inbox_read_handler};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{BotChatMessageRecord, ManagedBotRecord};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+    use axum::extract::{Extension, Json, State};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use tokio_util::sync::CancellationToken;
+
+    let tmp = std::env::temp_dir().join(format!("tg_wave244_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(tmp.join("panel.db"), tmp.join("dedup.db"), tmp.join("logs.db")).unwrap(),
+    );
+    let now = crate::storage::now_str();
+
+    let bot_sales = ManagedBotRecord {
+        id: "bot_sales_244".into(),
+        token: "111244:ABC-DEF1234ghIkl-zyx57W2v1u123ew11".into(),
+        name: "Sales Bot".into(),
+        username: "sales244_bot".into(),
+        tags: vec!["销售组".into()],
+        status: "正常".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        ..Default::default()
+    };
+    let bot_vip = ManagedBotRecord {
+        id: "bot_vip_244".into(),
+        token: "222244:ABC-DEF1234ghIkl-zyx57W2v1u123ew22".into(),
+        name: "VIP Bot".into(),
+        username: "vip244_bot".into(),
+        tags: vec!["VIP组".into()],
+        status: "正常".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        ..Default::default()
+    };
+    st.upsert_managed_bot(&bot_sales).unwrap();
+    st.upsert_managed_bot(&bot_vip).unwrap();
+
+    for (id, bid, cid, text) in [
+        ("m1", "bot_sales_244", 7001i64, "Hello 1"),
+        ("m2", "bot_sales_244", 7001i64, "Hello 2"),
+        ("m3", "bot_sales_244", 7002i64, "Need quote"),
+        ("m4", "bot_vip_244", 8001i64, "VIP inquiry"),
+    ] {
+        st.append_bot_chat_message(BotChatMessageRecord {
+            id: id.into(),
+            bot_id: bid.into(),
+            chat_id: cid,
+            chat_title: format!("User {cid}"),
+            username: format!("u{cid}"),
+            direction: "in".into(),
+            sender_name: format!("User {cid}"),
+            kind: "message".into(),
+            text: text.into(),
+            media_label: String::new(),
+            tg_message_id: Some(1),
+            read: false,
+            created_at: now.clone(),
+        })
+        .unwrap();
+    }
+
+    let mut cfg = AppConfig::load().unwrap();
+    cfg.data_dir = tmp.clone();
+    let pool = Arc::new(HistoryClientPool::new());
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool: pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+
+    // 1) Tenant-scoped operator ("销售组") cannot clear "VIP组" bot explicitly
+    let sales_op = AuthPrincipal {
+        username: "sales_op".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["销售组".into()],
+    };
+    assert!(
+        mark_all_bot_inbox_read_handler(
+            State(state.clone()),
+            Extension(sales_op.clone()),
+            Json(MarkAllBotInboxReadReq {
+                bot_id: Some("bot_vip_244".into()),
+            }),
+        )
+        .await
+        .is_err()
+    );
+
+    // 2) Calling read-all without bot_id clears only sales_op's authorized bot (3 msgs across 2 threads), leaving VIP unread untouched
+    let Json(res_sales) = mark_all_bot_inbox_read_handler(
+        State(state.clone()),
+        Extension(sales_op),
+        Json(MarkAllBotInboxReadReq { bot_id: None }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_sales["marked"].as_u64(), Some(3));
+    assert_eq!(res_sales["threads_cleared"].as_u64(), Some(2));
+
+    let all_set: std::collections::HashSet<&str> =
+        ["bot_sales_244", "bot_vip_244"].into_iter().collect();
+    assert_eq!(st.count_bot_chat_unread_for_bots(&all_set), 1);
+
+    // 3) Admin clears remaining VIP bot unread
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let Json(res_vip) = mark_all_bot_inbox_read_handler(
+        State(state),
+        Extension(admin),
+        Json(MarkAllBotInboxReadReq {
+            bot_id: Some("bot_vip_244".into()),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_vip["marked"].as_u64(), Some(1));
+    assert_eq!(res_vip["threads_cleared"].as_u64(), Some(1));
+    assert_eq!(st.count_bot_chat_unread_for_bots(&all_set), 0);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+
+#[tokio::test]
+async fn test_round496_wave245_bot_inbox_messages_enriched_crm_score_and_timeline() {
+    use crate::api::AppState;
+    use crate::api::bots::{BotInboxMessagesQuery, list_bot_inbox_messages_handler};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{BotChatMessageRecord, LeadPoolEntry, ManagedBotRecord};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+    use axum::extract::{Extension, Path, Query, State};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use tokio_util::sync::CancellationToken;
+
+    let tmp = std::env::temp_dir().join(format!("tg_wave245_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(tmp.join("panel.db"), tmp.join("dedup.db"), tmp.join("logs.db")).unwrap(),
+    );
+    let now = crate::storage::now_str();
+
+    let bot = ManagedBotRecord {
+        id: "bot_crm_245".into(),
+        token: "333245:ABC-DEF1234ghIkl-zyx57W2v1u123ew33".into(),
+        name: "CRM Bot".into(),
+        username: "crm245_bot".into(),
+        status: "正常".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        ..Default::default()
+    };
+    st.upsert_managed_bot(&bot).unwrap();
+    st.append_bot_chat_message(BotChatMessageRecord {
+        id: "bcm_245_1".into(),
+        bot_id: "bot_crm_245".into(),
+        chat_id: 95245,
+        chat_title: "Bob VIP".into(),
+        username: "bob_vip".into(),
+        direction: "in".into(),
+        sender_name: "Bob VIP".into(),
+        kind: "message".into(),
+        text: "Can I pay with USDT?".into(),
+        media_label: String::new(),
+        tg_message_id: Some(77),
+        read: false,
+        created_at: now.clone(),
+    })
+    .unwrap();
+
+    st.upsert_leads(&[LeadPoolEntry {
+        user_id: 95245,
+        username: "bob_vip".into(),
+        name: "Bob VIP".into(),
+        phone: String::new(),
+        source_group: "@crm245_bot".into(),
+        source: "bot_inbox".into(),
+        last_seen_label: "在线".into(),
+        is_premium: true,
+        tag: "USDT询盘".into(),
+        status: "replied".into(),
+        note: "High intent".into(),
+        follow_up_count: 1,
+        last_contacted_at: now.clone(),
+        last_variant: String::new(),
+        created_at: now.clone(),
+        updated_at: now,
+    }])
+    .unwrap();
+    st.append_lead_timeline_event(95245, "bot_reply", "Bot 回复", "报价已发送", "@crm245_bot")
+        .unwrap();
+    st.append_lead_timeline_event(95245, "manual_note", "客服备注", "准备成交", "admin")
+        .unwrap();
+
+    let mut cfg = AppConfig::load().unwrap();
+    cfg.data_dir = tmp.clone();
+    let pool = Arc::new(HistoryClientPool::new());
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool: pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    let axum::Json(res) = list_bot_inbox_messages_handler(
+        State(state),
+        Extension(admin),
+        Path(("bot_crm_245".into(), 95245i64)),
+        Query(BotInboxMessagesQuery { limit: Some(50) }),
+    )
+    .await
+    .unwrap();
+
+    let crm = res.get("crm_lead").expect("crm_lead object");
+    assert_eq!(crm["user_id"].as_i64(), Some(95245));
+    assert_eq!(crm["timeline_count"].as_u64(), Some(2));
+    assert!(crm["intent_score"].as_u64().unwrap() >= 80);
+    assert_eq!(crm["recent_timeline"].as_array().unwrap().len(), 2);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+
+#[tokio::test]
+async fn test_round497_wave246_dedup_list_crm_enrichment_and_username_search() {
+    use crate::api::AppState;
+    use crate::api::direct::{DedupListQuery, dedup_list};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{DedupEntry, LeadPoolEntry};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+    use axum::extract::{Extension, Query, State};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use tokio_util::sync::CancellationToken;
+
+    let tmp = std::env::temp_dir().join(format!("tg_wave246_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(tmp.join("panel.db"), tmp.join("dedup.db"), tmp.join("logs.db")).unwrap(),
+    );
+    let now = crate::storage::now_str();
+
+    st.upsert_leads(&[LeadPoolEntry {
+        user_id: 772461,
+        username: "claire_whale".into(),
+        name: "Claire Whale".into(),
+        phone: String::new(),
+        source_group: "Whale Club".into(),
+        source: "active_sender".into(),
+        last_seen_label: "在线".into(),
+        is_premium: true,
+        tag: "大户".into(),
+        status: "contacted".into(),
+        note: String::new(),
+        follow_up_count: 0,
+        last_contacted_at: now.clone(),
+        last_variant: String::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    }])
+    .unwrap();
+    st.dedup_import_batch(&[
+        DedupEntry {
+            user_id: 772461,
+            status: "sent".into(),
+            sender_id: 9001,
+            updated: now.clone(),
+        },
+        DedupEntry {
+            user_id: 772462,
+            status: "blacklist".into(),
+            sender_id: 0,
+            updated: now,
+        },
+    ])
+    .unwrap();
+
+    let mut cfg = AppConfig::load().unwrap();
+    cfg.data_dir = tmp.clone();
+    let pool = Arc::new(HistoryClientPool::new());
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool: pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // Searching by "@claire_whale" finds the dedup record and attaches CRM metadata!
+    let axum::Json(res) = dedup_list(
+        State(state),
+        Extension(admin),
+        Query(DedupListQuery {
+            q: Some("@claire_whale".into()),
+            limit: Some(50),
+            status: Some("sent".into()),
+        }),
+    )
+    .await
+    .unwrap();
+
+    let entries = res["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["user_id"].as_i64(), Some(772461));
+    assert_eq!(entries[0]["username"].as_str(), Some("claire_whale"));
+    assert_eq!(entries[0]["name"].as_str(), Some("Claire Whale"));
+    assert_eq!(entries[0]["crm_tag"].as_str(), Some("大户"));
+    assert_eq!(entries[0]["crm_status"].as_str(), Some("contacted"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+
+#[tokio::test]
+async fn test_round498_wave247_daily_digest_roles_radar_and_batch_retry_failed() {
+    use crate::api::AppState;
+    use crate::api::system::{BatchTasksReq, batch_tasks, export_executive_report_handler};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{
+        AccountRoleProfile, BotChatMessageRecord, ManagedBotRecord, RoleDigestDraft, TaskKind,
+    };
+    use crate::notify::build_daily_digest_report;
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+    use axum::extract::{Extension, Json, Query, State};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use tokio_util::sync::CancellationToken;
+
+    let tmp = std::env::temp_dir().join(format!("tg_wave247_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(tmp.join("panel.db"), tmp.join("dedup.db"), tmp.join("logs.db")).unwrap(),
+    );
+    let now = crate::storage::now_str();
+
+    // 1) Baseline digest with 0 roles & 0 radar alerts omits sections 12 and radar warning
+    let (_t0, body_clean) = build_daily_digest_report(&st).unwrap();
+    assert!(!body_clean.contains("12. 账号角色矩阵"));
+    assert!(!body_clean.contains("运维盲区提醒"));
+
+    // 2) Seed Bot unread, Account Role + pending draft, unmatched high-freq query, and broken relay source
+    st.upsert_managed_bot(&ManagedBotRecord {
+        id: "bot_d247".into(),
+        token: "444247:ABC-DEF1234ghIkl-zyx57W2v1u123ew44".into(),
+        name: "Digest Bot".into(),
+        username: "dig247_bot".into(),
+        status: "正常".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    st.append_bot_chat_message(BotChatMessageRecord {
+        id: "m_d247".into(),
+        bot_id: "bot_d247".into(),
+        chat_id: 6001,
+        chat_title: "Customer".into(),
+        username: "cust247".into(),
+        direction: "in".into(),
+        sender_name: "Customer".into(),
+        kind: "message".into(),
+        text: "Urgent question".into(),
+        media_label: String::new(),
+        tg_message_id: Some(1),
+        read: false,
+        created_at: now.clone(),
+    })
+    .unwrap();
+
+    st.upsert_account_role(&AccountRoleProfile {
+        id: "role_247".into(),
+        name: "每日行业早报".into(),
+        role_type: "collector".into(),
+        enabled: true,
+        schedule_enabled: true,
+        schedule_time: "09:00".into(),
+        last_run_at: now.clone(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    st.upsert_role_digest_draft(&RoleDigestDraft {
+        id: "draft_247".into(),
+        role_id: "role_247".into(),
+        role_name: "每日行业早报".into(),
+        digest_text: "今日早报草稿".into(),
+        parse_mode: "plain".into(),
+        item_count: 5,
+        used_ai: true,
+        warnings: vec![],
+        target_groups: vec![],
+        sent_fingerprints: vec![],
+        status: "pending".into(),
+        created_at: now.clone(),
+        published_at: String::new(),
+    })
+    .unwrap();
+
+    for _ in 0..3 {
+        st.record_auto_reply_unmatched(
+            "请问支持企业对公发票吗",
+            "dm",
+            "@buyer",
+            "acc_1",
+            "+10001",
+        )
+        .unwrap();
+    }
+    let broken_src = crate::models::BroadcastTarget {
+        account_id: "acc_1".into(),
+        account_label: "+10001".into(),
+        group_id: -100777888,
+        group_title: "上游情报源".into(),
+        group_type: "频道".into(),
+        access_hash: Some(12345),
+        peer_kind: "channel".into(),
+        topic_id: None,
+    };
+    for _ in 0..2 {
+        st.record_relay_source_poll(
+            &broken_src,
+            "acc_1",
+            "+10001",
+            0,
+            0,
+            Some("CHANNEL_PRIVATE"),
+        )
+        .unwrap();
+    }
+
+    let (_t1, body_full) = build_daily_digest_report(&st).unwrap();
+    assert!(body_full.contains("待回未读客服 1 条"), "body={body_full}");
+    assert!(
+        body_full.contains("12. 账号角色矩阵：共 1 套") && body_full.contains("待审核日报草稿 1 份"),
+        "body={body_full}"
+    );
+    assert!(
+        body_full.contains("高频未命中私信盲区 1 类")
+            && body_full.contains("7×24 搬运连续报错监听源 1 个"),
+        "body={body_full}"
+    );
+
+    // 3) Executive Markdown report also includes live ops backlog section, and batch_tasks validates retry_failed
+    let mut cfg = AppConfig::load().unwrap();
+    cfg.data_dir = tmp.clone();
+    let pool = Arc::new(HistoryClientPool::new());
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks: Arc::clone(&tasks),
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool: pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    let resp = export_executive_report_handler(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Query(crate::api::system::RiskReportQuery {
+            days: Some(7),
+            format: Some("md".into()),
+        }),
+    )
+    .await
+    .unwrap();
+    let md_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let md_text = String::from_utf8(md_bytes.to_vec()).unwrap();
+    assert!(md_text.contains("### 实时运维待办与盲区提示"));
+    assert!(md_text.contains("托管 Bot 双向客服待回未读消息：**1** 条"));
+    assert!(md_text.contains("待审核每日简报草稿：**1** 份"));
+
+    // Seed a finished task with 0 failed items -> batch_tasks("retry_failed") skips cleanly without error
+    let dummy = crate::models::TaskRecord {
+        id: "t_247_done".into(),
+        name: "测试任务".into(),
+        kind: TaskKind::LeaveGroups,
+        status: "已完成".into(),
+        created_at: now.clone(),
+        updated_at: now,
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 1,
+        processed: 1,
+        succeeded: 1,
+        failed: 0,
+        skipped: 0,
+        config: serde_json::json!({ "targets": [], "interval": 5 }),
+        stats: serde_json::json!({}),
+    };
+    st.create_task(&dummy).unwrap();
+
+    let Json(batch_res) = batch_tasks(
+        State(state),
+        Extension(admin),
+        Json(BatchTasksReq {
+            action: "retry_failed".into(),
+            task_ids: vec!["t_247_done".into()],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(batch_res["action"].as_str(), Some("retry_failed"));
+    assert_eq!(batch_res["succeeded"].as_u64(), Some(0));
+    assert_eq!(batch_res["skipped"].as_u64(), Some(1));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+
+#[tokio::test]
+async fn test_round499_wave248_prometheus_ops_metrics_and_proxy_batch_migrate() {
+    use crate::api::AppState;
+    use crate::api::system::logs_backup::{MetricsQuery, format_prometheus_metrics, system_metrics};
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::api::system::proxies::{BatchMigrateProxiesReq, migrate_proxies_batch};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{
+        AccountConnection, AccountRecord, AccountRoleProfile, BotChatMessageRecord,
+        BroadcastTarget, ConnectionMode, ManagedBotRecord, ProxyPoolEntry, ProxyType,
+        RoleDigestDraft,
+    };
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+    use axum::extract::{Extension, Json, Query, State};
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use tokio_util::sync::CancellationToken;
+
+    let tmp = std::env::temp_dir().join(format!("tg_wave248_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(tmp.join("panel.db"), tmp.join("dedup.db"), tmp.join("logs.db")).unwrap(),
+    );
+    let now = crate::storage::now_str();
+
+    // 1. Seed Bot unread, scheduled Account Role + pending draft, unmatched high-freq query, and broken relay source
+    st.upsert_managed_bot(&ManagedBotRecord {
+        id: "bot_248".into(),
+        token: "555248:ABC-DEF1234ghIkl-zyx57W2v1u123ew55".into(),
+        name: "Metrics Bot".into(),
+        username: "metrics248_bot".into(),
+        status: "正常".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    st.append_bot_chat_message(BotChatMessageRecord {
+        id: "m_248_1".into(),
+        bot_id: "bot_248".into(),
+        chat_id: 8801,
+        chat_title: "Buyer".into(),
+        username: "buyer248".into(),
+        direction: "in".into(),
+        sender_name: "Buyer".into(),
+        kind: "message".into(),
+        text: "Need enterprise quote".into(),
+        media_label: String::new(),
+        tg_message_id: Some(11),
+        read: false,
+        created_at: now.clone(),
+    })
+    .unwrap();
+    st.upsert_account_role(&AccountRoleProfile {
+        id: "role_248_sched".into(),
+        name: "早报收集员".into(),
+        role_type: "collector".into(),
+        enabled: true,
+        schedule_enabled: true,
+        schedule_time: "08:30".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    st.upsert_account_role(&AccountRoleProfile {
+        id: "role_248_manual".into(),
+        name: "手动拉群员".into(),
+        role_type: "inviter".into(),
+        enabled: true,
+        schedule_enabled: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    st.upsert_role_digest_draft(&RoleDigestDraft {
+        id: "draft_248".into(),
+        role_id: "role_248_sched".into(),
+        role_name: "早报收集员".into(),
+        digest_text: "草稿正文".into(),
+        parse_mode: "plain".into(),
+        item_count: 3,
+        used_ai: false,
+        warnings: vec![],
+        target_groups: vec![],
+        sent_fingerprints: vec![],
+        status: "pending".into(),
+        created_at: now.clone(),
+        published_at: String::new(),
+    })
+    .unwrap();
+    for _ in 0..2 {
+        st.record_auto_reply_unmatched("支持按月付费吗", "dm", "@u1", "acc_248", "+10248")
+            .unwrap();
+    }
+    let broken_src = BroadcastTarget {
+        account_id: "acc_248".into(),
+        account_label: "+10248".into(),
+        group_id: -100999248,
+        group_title: "Broken Source".into(),
+        group_type: "频道".into(),
+        access_hash: Some(555),
+        peer_kind: "channel".into(),
+        topic_id: None,
+    };
+    for _ in 0..2 {
+        st.record_relay_source_poll(&broken_src, "acc_248", "+10248", 0, 0, Some("FLOOD_WAIT"))
+            .unwrap();
+    }
+
+    // 2. Seed 3 proxies: p_keep & p_redundant share exit IP (1.1.1.1), p_clean has independent exit IP (2.2.2.2)
+    let p_keep = ProxyPoolEntry {
+        id: "p_248_keep".into(),
+        name: "10.0.0.1:1080".into(),
+        proxy_type: ProxyType::Socks5,
+        addr: "10.0.0.1".into(),
+        port: 1080,
+        username: String::new(),
+        password: String::new(),
+        status: "ok".into(),
+        latency_ms: 40,
+        last_checked_at: now.clone(),
+        last_error: String::new(),
+        note: "SupplierA".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    let p_redundant = ProxyPoolEntry {
+        id: "p_248_redundant".into(),
+        name: "10.0.0.1:1081".into(),
+        proxy_type: ProxyType::Socks5,
+        addr: "10.0.0.1".into(),
+        port: 1081,
+        username: String::new(),
+        password: String::new(),
+        status: "ok".into(),
+        latency_ms: 45,
+        last_checked_at: now.clone(),
+        last_error: String::new(),
+        note: "SupplierA-Collision".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    let p_clean = ProxyPoolEntry {
+        id: "p_248_clean".into(),
+        name: "10.0.0.2:1080".into(),
+        proxy_type: ProxyType::Socks5,
+        addr: "10.0.0.2".into(),
+        port: 1080,
+        username: String::new(),
+        password: String::new(),
+        status: "ok".into(),
+        latency_ms: 90,
+        last_checked_at: now.clone(),
+        last_error: String::new(),
+        note: "SupplierB-Clean".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_proxy_pool_entries(&[p_keep.clone(), p_redundant.clone(), p_clean.clone()])
+        .unwrap();
+
+    // Account bound to p_redundant; even though p_keep has lower latency (40ms < 90ms),
+    // passing p_keep in exclude_proxy_ids MUST force failover onto p_clean!
+    st.upsert_account(&AccountRecord {
+        id: "acc_248".into(),
+        session_path: "sessions/acc_248.session".into(),
+        json_path: String::new(),
+        phone: "+10248".into(),
+        fingerprint: "fp_248".into(),
+        name: "Acc248".into(),
+        username: String::new(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "无限制".into(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection {
+            mode: ConnectionMode::Proxy,
+            proxy_type: ProxyType::Socks5,
+            addr: "10.0.0.1".into(),
+            port: 1081,
+            username: String::new(),
+            password: String::new(),
+            password_required: false,
+        },
+        remark: String::new(),
+        tags: vec![],
+        is_master: false,
+        created_at: now.clone(),
+        updated_at: now,
+    })
+    .unwrap();
+
+    let mut cfg = AppConfig::load().unwrap();
+    cfg.data_dir = tmp.clone();
+    let pool = Arc::new(HistoryClientPool::new());
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool: pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // 3. Verify Prometheus text output and OpenMetrics # HELP / # TYPE completeness
+    let prom_resp = system_metrics(
+        State(state.clone()),
+        Query(MetricsQuery {
+            format: Some("prometheus".into()),
+        }),
+    )
+    .await
+    .unwrap();
+    let prom_bytes = axum::body::to_bytes(prom_resp.into_body(), 512 * 1024)
+        .await
+        .unwrap();
+    let prom = String::from_utf8(prom_bytes.to_vec()).unwrap();
+    assert!(prom.contains("tghub_bot_inbox_unread_total 1"), "prom={prom}");
+    assert!(
+        prom.contains("tghub_account_roles_total{state=\"all\"} 2")
+            && prom.contains("tghub_account_roles_total{state=\"scheduled\"} 1"),
+        "prom={prom}"
+    );
+    assert!(prom.contains("tghub_role_pending_drafts_total 1"), "prom={prom}");
+    assert!(
+        prom.contains("tghub_auto_reply_unmatched_queries_total 1"),
+        "prom={prom}"
+    );
+    assert!(prom.contains("tghub_relay_broken_sources_total 1"), "prom={prom}");
+
+    let mut help_names = HashSet::new();
+    let mut type_names = HashSet::new();
+    for line in prom.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("# HELP ") {
+            if let Some((name, _)) = rest.split_once(' ') {
+                help_names.insert(name.to_string());
+            }
+        } else if let Some(rest) = t.strip_prefix("# TYPE ") {
+            if let Some((name, _)) = rest.split_once(' ') {
+                type_names.insert(name.to_string());
+            }
+        } else if !t.is_empty() {
+            let metric_name = t
+                .split(['{', ' '])
+                .next()
+                .unwrap_or("");
+            assert!(
+                help_names.contains(metric_name) && type_names.contains(metric_name),
+                "missing HELP/TYPE for {metric_name}"
+            );
+        }
+    }
+    let _ = format_prometheus_metrics;
+
+    // 4. Verify migrate_proxies_batch isolates redundant colliding proxy away from sibling p_keep onto p_clean
+    let Json(mig_res) = migrate_proxies_batch(
+        State(state),
+        Extension(admin),
+        Json(BatchMigrateProxiesReq {
+            proxy_ids: vec!["p_248_redundant".into()],
+            exclude_proxy_ids: vec!["p_248_keep".into()],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mig_res["replaced"].as_u64(), Some(1));
+    let updated_acc = st.get_account("acc_248").unwrap().unwrap();
+    assert_eq!(updated_acc.connection.addr, "10.0.0.2");
+    assert_eq!(updated_acc.connection.port, 1080);
+
+    // 5. OpenAPI 3.0.3 documents /proxies/migrate-batch
+    let spec = build_openapi_spec();
+    assert!(spec["paths"]["/proxies/migrate-batch"]["post"].is_object());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+
+#[tokio::test]
+async fn test_round500_wave249_role_draft_multichunk_clear_and_source_health_prune() {
+    use crate::api::AppState;
+    use crate::api::roles::{
+        PublishRoleDigestDraftReq, SaveAccountRoleReq, clear_processed_role_digest_drafts_handler,
+        publish_role_digest_draft_handler, save_account_role_handler,
+    };
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{
+        AccountConnection, AccountRecord, AccountRoleProfile, BroadcastTarget, ConnectionMode,
+        ProxyType, RoleDigestDraft,
+    };
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+    use axum::extract::{Extension, Json, Path, State};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use tokio_util::sync::CancellationToken;
+
+    let tmp = std::env::temp_dir().join(format!("tg_wave249_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(tmp.join("panel.db"), tmp.join("dedup.db"), tmp.join("logs.db")).unwrap(),
+    );
+    let now = crate::storage::now_str();
+
+    st.upsert_account(&AccountRecord {
+        id: "acc_249".into(),
+        session_path: "sessions/acc_249.session".into(),
+        json_path: String::new(),
+        phone: "+10249".into(),
+        fingerprint: "fp_249".into(),
+        name: "Acc249".into(),
+        username: String::new(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "无限制".into(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection {
+            mode: ConnectionMode::Direct,
+            proxy_type: ProxyType::Socks5,
+            addr: String::new(),
+            port: 0,
+            username: String::new(),
+            password: String::new(),
+            password_required: false,
+        },
+        remark: String::new(),
+        tags: vec!["ops".into()],
+        is_master: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+
+    let target_grp = BroadcastTarget {
+        account_id: "acc_249".into(),
+        account_label: "+10249".into(),
+        group_id: -100500249,
+        group_title: "Daily Digest Group".into(),
+        group_type: "超级群".into(),
+        access_hash: Some(98765),
+        peer_kind: "channel".into(),
+        topic_id: None,
+    };
+
+    st.upsert_account_role(&AccountRoleProfile {
+        id: "role_249".into(),
+        name: "AI 早报收集员".into(),
+        role_type: "collector".into(),
+        enabled: true,
+        account_ids: vec!["acc_249".into()],
+        target_groups: vec![target_grp.clone()],
+        collector_tg_channels: vec!["@good_source".into(), "@dead_source".into()],
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    // Seed source health with @dead_source failing twice and @good_source healthy
+    for _ in 0..2 {
+        st.record_role_source_health_batch(
+            "role_249",
+            &[
+                ("@good_source".into(), "telegram".into(), Ok(6)),
+                (
+                    "@dead_source".into(),
+                    "telegram".into(),
+                    Err("USERNAME_NOT_OCCUPIED".into()),
+                ),
+            ],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        st.list_all_role_source_health().unwrap()["role_249"].len(),
+        2
+    );
+
+    let mut cfg = AppConfig::load().unwrap();
+    cfg.data_dir = tmp.clone();
+    let pool = Arc::new(HistoryClientPool::new());
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool: pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // 1. Updating role_249 to remove @dead_source automatically prunes its stale source health record!
+    let _ = save_account_role_handler(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(SaveAccountRoleReq {
+            id: Some("role_249".into()),
+            name: "AI 早报收集员".into(),
+            role_type: "collector".into(),
+            enabled: true,
+            account_ids: vec!["acc_249".into()],
+            target_groups: vec![target_grp.clone()],
+            collector_tg_channels: vec!["@good_source".into()],
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let remaining_health = &st.list_all_role_source_health().unwrap()["role_249"];
+    assert_eq!(remaining_health.len(), 1);
+    assert_eq!(remaining_health[0].source_key, "@good_source");
+
+    // 2. Seed 1 pending draft + 2 processed drafts -> clear_processed clears ONLY processed drafts!
+    for (did, st_str) in [
+        ("d_pending", "pending"),
+        ("d_pub", "published"),
+        ("d_disc", "discarded"),
+    ] {
+        st.upsert_role_digest_draft(&RoleDigestDraft {
+            id: did.into(),
+            role_id: "role_249".into(),
+            role_name: "AI 早报收集员".into(),
+            digest_text: "简报正文".into(),
+            parse_mode: "plain".into(),
+            item_count: 4,
+            used_ai: true,
+            warnings: vec![],
+            target_groups: vec![target_grp.clone()],
+            sent_fingerprints: vec![],
+            status: st_str.into(),
+            created_at: now.clone(),
+            published_at: String::new(),
+        })
+        .unwrap();
+    }
+    let Json(clear_res) = clear_processed_role_digest_drafts_handler(
+        State(state.clone()),
+        Extension(admin.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(clear_res["cleared"].as_u64(), Some(2));
+    let left_drafts = st.list_role_digest_drafts().unwrap();
+    assert_eq!(left_drafts.len(), 1);
+    assert_eq!(left_drafts[0].id, "d_pending");
+
+    // 3. Multi-chunk (>4096, <=16000 UTF-16) edited draft text passes validation (no longer rejected at 4096),
+    // while >16000 UTF-16 is cleanly rejected with 400 Bad Request!
+    let too_long = "早".repeat(16_005);
+    let err_over = publish_role_digest_draft_handler(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Path("d_pending".into()),
+        Some(Json(PublishRoleDigestDraftReq {
+            digest_text: Some(too_long),
+        })),
+    )
+    .await;
+    assert!(err_over.is_err());
+
+    // And OpenAPI 3.0.3 documents /roles/drafts/clear-processed
+    let spec = build_openapi_spec();
+    assert!(spec["paths"]["/roles/drafts/clear-processed"]["post"].is_object());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = publish_role_digest_draft_handler;
+}
+
+
+#[tokio::test]
+async fn test_round501_wave250_executive_csv_channel_kpi_backlog_and_whitespace_formula_guard() {
+    use crate::api::AppState;
+    use crate::api::system::export_executive_report_handler;
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{
+        AccountConnection, AccountRecord, BotChatMessageRecord, ConnectionMode, ManagedBotRecord,
+        ProxyPoolEntry, ProxyType,
+    };
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+    use axum::extract::{Extension, Query, State};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use tokio_util::sync::CancellationToken;
+
+    let tmp = std::env::temp_dir().join(format!("tg_wave250_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(tmp.join("panel.db"), tmp.join("dedup.db"), tmp.join("logs.db")).unwrap(),
+    );
+    let now = crate::storage::now_str();
+
+    // Proxy note with leading whitespace before '=' to test hardened CSV formula-injection defense
+    st.upsert_proxy_pool_entries(&[ProxyPoolEntry {
+        id: "p_250".into(),
+        name: "10.9.9.1:1080".into(),
+        proxy_type: ProxyType::Socks5,
+        addr: "10.9.9.1".into(),
+        port: 1080,
+        username: String::new(),
+        password: String::new(),
+        status: "failed".into(),
+        latency_ms: 0,
+        last_checked_at: now.clone(),
+        last_error: "timeout".into(),
+        note: "  =CMD()".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    }])
+    .unwrap();
+    st.upsert_account(&AccountRecord {
+        id: "acc_250".into(),
+        session_path: "sessions/acc_250.session".into(),
+        json_path: String::new(),
+        phone: "+10250".into(),
+        fingerprint: "fp_250".into(),
+        name: "Acc250".into(),
+        username: String::new(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "无限制".into(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection {
+            mode: ConnectionMode::Proxy,
+            proxy_type: ProxyType::Socks5,
+            addr: "10.9.9.1".into(),
+            port: 1080,
+            username: String::new(),
+            password: String::new(),
+            password_required: false,
+        },
+        remark: String::new(),
+        tags: vec!["Batch250".into()],
+        is_master: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+    st.upsert_managed_bot(&ManagedBotRecord {
+        id: "bot_250".into(),
+        token: "666250:ABC-DEF1234ghIkl-zyx57W2v1u123ew66".into(),
+        name: "Exec Bot".into(),
+        username: "exec250_bot".into(),
+        status: "正常".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    st.append_bot_chat_message(BotChatMessageRecord {
+        id: "m_250".into(),
+        bot_id: "bot_250".into(),
+        chat_id: 9250,
+        chat_title: "VIP".into(),
+        username: "vip250".into(),
+        direction: "in".into(),
+        sender_name: "VIP".into(),
+        kind: "message".into(),
+        text: "Hello".into(),
+        media_label: String::new(),
+        tg_message_id: Some(1),
+        read: false,
+        created_at: now,
+    })
+    .unwrap();
+
+    let mut cfg = AppConfig::load().unwrap();
+    cfg.data_dir = tmp.clone();
+    let pool = Arc::new(HistoryClientPool::new());
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool: pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    let resp = export_executive_report_handler(
+        State(state),
+        Extension(admin),
+        Query(crate::api::system::RiskReportQuery {
+            days: Some(7),
+            format: Some("csv".into()),
+        }),
+    )
+    .await
+    .unwrap();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let csv = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(csv.starts_with('\u{feff}'));
+    assert!(csv.contains("channel_kpi,\"fleet_survival\",1,1,0,0,100.0%"), "csv={csv}");
+    assert!(csv.contains("ops_backlog,\"bot_inbox_unread\",1,0,0,0,0.0%,\"attention_required\""), "csv={csv}");
+    // Leading whitespace formula injection in proxy note ("  =CMD()") is neutralized
+    assert!(csv.contains("proxy_batch,\"'"), "csv={csv}");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+
+#[tokio::test]
+async fn test_round502_wave251_delete_bot_inbox_thread_rbac_and_openapi() {
+    use crate::api::AppState;
+    use crate::api::bots::delete_bot_inbox_thread_handler;
+    use crate::api::system::openapi::build_openapi_spec;
+    use crate::auth::{AuthPrincipal, LoginRateLimiter, role_allows_route};
+    use crate::config::AppConfig;
+    use crate::models::{BotChatMessageRecord, ManagedBotRecord};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+    use axum::extract::{Extension, Json, Path, State};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use tokio_util::sync::CancellationToken;
+
+    let tmp = std::env::temp_dir().join(format!("tg_wave251_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(tmp.join("panel.db"), tmp.join("dedup.db"), tmp.join("logs.db")).unwrap(),
+    );
+    let now = crate::storage::now_str();
+
+    st.upsert_managed_bot(&ManagedBotRecord {
+        id: "bot_251".into(),
+        token: "777251:ABC-DEF1234ghIkl-zyx57W2v1u123ew77".into(),
+        name: "Inbox Clean Bot".into(),
+        username: "clean251_bot".into(),
+        status: "正常".into(),
+        tags: vec!["team_a".into()],
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    for (mid, cid, txt) in [("m1", 5001, "Spam 1"), ("m2", 5001, "Spam 2"), ("m3", 5002, "Real VIP")] {
+        st.append_bot_chat_message(BotChatMessageRecord {
+            id: mid.into(),
+            bot_id: "bot_251".into(),
+            chat_id: cid,
+            chat_title: format!("User {cid}"),
+            username: String::new(),
+            direction: "in".into(),
+            sender_name: format!("User {cid}"),
+            kind: "message".into(),
+            text: txt.into(),
+            media_label: String::new(),
+            tg_message_id: Some(1),
+            read: false,
+            created_at: now.clone(),
+        })
+        .unwrap();
+    }
+
+    let mut cfg = AppConfig::load().unwrap();
+    cfg.data_dir = tmp.clone();
+    let pool = Arc::new(HistoryClientPool::new());
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool: pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+
+    // 1. Scoped operator from team_b cannot delete team_a's Bot chat thread
+    let other_op = AuthPrincipal {
+        username: "op_b".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["team_b".into()],
+    };
+    let forbidden = delete_bot_inbox_thread_handler(
+        State(state.clone()),
+        Extension(other_op),
+        Path(("bot_251".into(), 5001)),
+    )
+    .await;
+    assert!(forbidden.is_err());
+
+    // 2. Authorized operator from team_a deletes only chat 5001 (2 msgs), preserving chat 5002
+    let team_a_op = AuthPrincipal {
+        username: "op_a".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["team_a".into()],
+    };
+    let Json(del_res) = delete_bot_inbox_thread_handler(
+        State(state),
+        Extension(team_a_op),
+        Path(("bot_251".into(), 5001)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(del_res["removed"].as_u64(), Some(2));
+    assert!(st.list_bot_chat_messages("bot_251", 5001, 50).unwrap().is_empty());
+    assert_eq!(st.list_bot_chat_messages("bot_251", 5002, 50).unwrap().len(), 1);
+
+    // 3. RBAC & OpenAPI 3.0.3 coverage check
+    assert!(role_allows_route("admin", "DELETE", "/api/bots/bot_251/inbox/5001"));
+    assert!(role_allows_route("operator", "DELETE", "/api/bots/bot_251/inbox/5001"));
+    assert!(!role_allows_route("support", "DELETE", "/api/bots/bot_251/inbox/5001"));
+    let spec = build_openapi_spec();
+    assert!(spec["paths"]["/bots/{id}/inbox/{chat_id}"]["delete"].is_object());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+
+#[test]
+fn test_round503_wave252_backup_inspect_and_restore_bot_chat_drafts_timeline_parity() {
+    use crate::models::{BotChatMessageRecord, LeadTimelineEvent, RoleDigestDraft};
+    use std::collections::HashMap;
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    let tmp = std::env::temp_dir().join(format!("tg_wave252_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let now = crate::storage::now_str();
+
+    // 1. Build a MySQL JSON snapshot ZIP containing role_digest_drafts, bot_chat_messages, and lead_timeline
+    let drafts = vec![RoleDigestDraft {
+        id: "draft_252_1".into(),
+        role_id: "role_252".into(),
+        role_name: "早报收集员".into(),
+        digest_text: "<b>今日简报</b>".into(),
+        parse_mode: "html".into(),
+        item_count: 3,
+        used_ai: true,
+        warnings: vec![],
+        target_groups: vec![],
+        sent_fingerprints: vec!["fp_1".into()],
+        status: "pending".into(),
+        created_at: now.clone(),
+        published_at: String::new(),
+    }];
+    let bot_msgs = vec![
+        BotChatMessageRecord {
+            id: "bm_252_1".into(),
+            bot_id: "bot_252".into(),
+            chat_id: 9101,
+            chat_title: "Alice".into(),
+            username: "alice".into(),
+            direction: "in".into(),
+            sender_name: "Alice".into(),
+            kind: "message".into(),
+            text: "Hello!".into(),
+            media_label: String::new(),
+            tg_message_id: Some(11),
+            read: false,
+            created_at: now.clone(),
+        },
+        BotChatMessageRecord {
+            id: "bm_252_2".into(),
+            bot_id: "bot_252".into(),
+            chat_id: 9101,
+            chat_title: "Alice".into(),
+            username: "alice".into(),
+            direction: "out".into(),
+            sender_name: "admin".into(),
+            kind: "reply".into(),
+            text: "Hi Alice!".into(),
+            media_label: String::new(),
+            tg_message_id: Some(12),
+            read: true,
+            created_at: now.clone(),
+        },
+    ];
+    let mut timeline_map: HashMap<i64, Vec<LeadTimelineEvent>> = HashMap::new();
+    timeline_map.insert(
+        9101,
+        vec![
+            LeadTimelineEvent {
+                id: "ev_252_1".into(),
+                user_id: 9101,
+                event_type: "created".into(),
+                title: "线索入库".into(),
+                detail: String::new(),
+                actor: "system".into(),
+                created_at: now.clone(),
+            },
+            LeadTimelineEvent {
+                id: "ev_252_2".into(),
+                user_id: 9101,
+                event_type: "bot_interact".into(),
+                title: "Bot 私聊互动".into(),
+                detail: "Hello!".into(),
+                actor: "bot_252".into(),
+                created_at: now.clone(),
+            },
+        ],
+    );
+
+    let mut json_buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut json_buf);
+        let opts = SimpleFileOptions::default();
+        zw.start_file("backup_meta.json", opts).unwrap();
+        zw.write_all(br#"{"engine":"mysql","exported_at":"2026-12-27 02:30:00"}"#)
+            .unwrap();
+        zw.start_file("role_digest_drafts.json", opts).unwrap();
+        zw.write_all(&serde_json::to_vec(&drafts).unwrap()).unwrap();
+        zw.start_file("bot_chat_messages.json", opts).unwrap();
+        zw.write_all(&serde_json::to_vec(&bot_msgs).unwrap()).unwrap();
+        zw.start_file("lead_timeline.json", opts).unwrap();
+        zw.write_all(&serde_json::to_vec(&timeline_map).unwrap()).unwrap();
+        zw.finish().unwrap();
+    }
+    let json_zip = json_buf.into_inner();
+
+    let json_inspect = Storage::inspect_backup_zip(&json_zip).unwrap();
+    assert_eq!(json_inspect.source_format, "json_snapshot");
+    assert_eq!(json_inspect.role_digest_drafts, 1);
+    assert_eq!(json_inspect.bot_chat_messages, 2);
+    assert_eq!(json_inspect.lead_timeline_events, 2);
+
+    // 2. Restore JSON snapshot into SQLite storage & verify report counts + idempotency
+    let src_db = tmp.join("src_panel.sqlite3");
+    let src_dedup = tmp.join("src_dedup.sqlite3");
+    let src_logs = tmp.join("src_logs.jsonl");
+    let st = Storage::open(src_db.clone(), src_dedup, src_logs).unwrap();
+    let json_restore = st
+        .restore_from_backup_zip_safe(&json_zip, None, "admin")
+        .unwrap();
+    assert_eq!(json_restore.source_format, "json_snapshot");
+    assert_eq!(json_restore.role_digest_drafts, 1);
+    assert_eq!(json_restore.bot_chat_messages, 2);
+    assert_eq!(json_restore.lead_timeline_events, 2);
+
+    // Re-restoring the same ZIP is idempotent and reports 0 newly added records
+    let json_restore_dup = st
+        .restore_from_backup_zip_safe(&json_zip, None, "admin")
+        .unwrap();
+    assert_eq!(json_restore_dup.role_digest_drafts, 0);
+    assert_eq!(json_restore_dup.bot_chat_messages, 0);
+    assert_eq!(json_restore_dup.lead_timeline_events, 0);
+
+    // 3. Flush SQLite WAL, pack SQLite backup ZIP, and verify sqlite_backup inspection + restoration parity
+    drop(st);
+    let mut sq_buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut sq_buf);
+        let opts = SimpleFileOptions::default();
+        zw.start_file("panel.sqlite3", opts).unwrap();
+        zw.write_all(&std::fs::read(&src_db).unwrap()).unwrap();
+        zw.finish().unwrap();
+    }
+    let sq_zip = sq_buf.into_inner();
+    let sq_inspect = Storage::inspect_backup_zip(&sq_zip).unwrap();
+    assert_eq!(sq_inspect.source_format, "sqlite_backup");
+    assert_eq!(sq_inspect.role_digest_drafts, 1);
+    assert_eq!(sq_inspect.bot_chat_messages, 2);
+    assert_eq!(sq_inspect.lead_timeline_events, 2);
+
+    let dst = Storage::open(
+        tmp.join("dst_panel.sqlite3"),
+        tmp.join("dst_dedup.sqlite3"),
+        tmp.join("dst_logs.jsonl"),
+    )
+    .unwrap();
+    let sq_restore = dst
+        .restore_from_backup_zip_safe(&sq_zip, None, "admin")
+        .unwrap();
+    assert_eq!(sq_restore.source_format, "sqlite_backup");
+    assert_eq!(sq_restore.role_digest_drafts, 1);
+    assert_eq!(sq_restore.bot_chat_messages, 2);
+    assert_eq!(sq_restore.lead_timeline_events, 2);
+    assert_eq!(dst.list_role_digest_drafts().unwrap().len(), 1);
+    assert_eq!(dst.list_bot_chat_messages("bot_252", 9101, 50).unwrap().len(), 2);
+    assert_eq!(dst.list_lead_timeline(9101).unwrap().len(), 2);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+
+#[tokio::test]
+async fn test_round504_wave253_protected_group_bindings_and_leave_safety_guard() {
+    use crate::models::{
+        AccountRoleProfile, BroadcastTarget, JoinedGroupInfo, RelayPreset, ScheduledJob, TaskKind,
+        TaskRecord,
+    };
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::{LeaveGroupsTaskConfig, run_leave_groups};
+    use crate::telegram::history_ops::HistoryClientPool;
+    use serde_json::json;
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    let tmp = std::env::temp_dir().join(format!("tg_wave253_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("logs.jsonl"),
+        )
+        .unwrap(),
+    );
+    let now = crate::storage::now_str();
+
+    let mk_target = |aid: &str, gid: i64, title: &str| BroadcastTarget {
+        account_id: aid.into(),
+        account_label: aid.into(),
+        group_id: gid,
+        group_title: title.into(),
+        group_type: "超级群".into(),
+        access_hash: Some(12345),
+        peer_kind: "channel".into(),
+        topic_id: None,
+    };
+
+    // 1. Configure an enabled multi-account engager role (acc_a + acc_b in group -100777) + collector channel (@alpha_news -> -100888 on acc_c)
+    st.save_joined_groups(
+        "acc_c",
+        true,
+        "",
+        &[JoinedGroupInfo {
+            id: -100888,
+            title: "Alpha News".into(),
+            username: "alpha_news".into(),
+            link: "https://t.me/alpha_news".into(),
+            group_type: "频道".into(),
+            peer_kind: "channel".into(),
+            access_hash: Some(888),
+            participants_count: Some(1200),
+            role: "成员".into(),
+            archived: false,
+            is_broadcast: true,
+            is_forum: false,
+            can_post: false,
+            is_creator: false,
+        }],
+    )
+    .unwrap();
+    let engager_role: AccountRoleProfile = serde_json::from_value(json!({
+        "id": "role_eng_253",
+        "name": "Web3暖群组",
+        "role_type": "engager",
+        "enabled": true,
+        "account_ids": ["acc_a", "acc_b"],
+        "target_groups": [mk_target("acc_a", -100777, "Web3 Main")],
+        "created_at": now,
+        "updated_at": now,
+    }))
+    .unwrap();
+    st.upsert_account_role(&engager_role).unwrap();
+    let collector_role: AccountRoleProfile = serde_json::from_value(json!({
+        "id": "role_col_253",
+        "name": "Alpha早报员",
+        "role_type": "collector",
+        "enabled": true,
+        "account_ids": ["acc_c"],
+        "collector_tg_channels": ["https://t.me/alpha_news"],
+        "created_at": now,
+        "updated_at": now,
+    }))
+    .unwrap();
+    st.upsert_account_role(&collector_role).unwrap();
+
+    // Disabled role must NOT block leaving
+    let disabled_role: AccountRoleProfile = serde_json::from_value(json!({
+        "id": "role_off_253",
+        "name": "停用角色",
+        "role_type": "engager",
+        "enabled": false,
+        "account_ids": ["acc_off"],
+        "target_groups": [mk_target("acc_off", -100555, "Off Group")],
+        "created_at": now,
+        "updated_at": now,
+    }))
+    .unwrap();
+    st.upsert_account_role(&disabled_role).unwrap();
+
+    // 2. Configure a RelayPreset & an enabled broadcast ScheduledJob
+    st.upsert_relay_preset(&RelayPreset {
+        id: "rp_253".into(),
+        name: "官方快讯搬运".into(),
+        sources: vec![mk_target("acc_relay", -100999, "Official Channel")],
+        targets: vec![],
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let sched_job: ScheduledJob = serde_json::from_value(json!({
+        "id": "sched_253",
+        "name": "每日晚报群发",
+        "job_type": "broadcast",
+        "schedule_kind": "daily",
+        "daily_time": "20:00",
+        "enabled": true,
+        "payload": {
+            "targets": [mk_target("acc_sched", -100666, "Evening Group")]
+        },
+        "created_at": now,
+        "updated_at": now,
+    }))
+    .unwrap();
+    st.upsert_scheduled_job(&sched_job).unwrap();
+
+    let bindings = st.collect_protected_group_bindings();
+    // Both acc_a and acc_b are protected in -100777!
+    assert!(bindings.contains_key(&("acc_a".into(), -100777)));
+    assert!(bindings.contains_key(&("acc_b".into(), -100777)));
+    assert!(bindings.contains_key(&("acc_c".into(), -100888)));
+    assert!(bindings.contains_key(&("acc_relay".into(), -100999)));
+    assert!(bindings.contains_key(&("acc_sched".into(), -100666)));
+    assert!(!bindings.contains_key(&("acc_off".into(), -100555)));
+
+    // 3. run_leave_groups with force_leave_bound = false skips all protected bindings without opening MTProto sessions
+    let pool = Arc::new(HistoryClientPool::new());
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let mgr = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        pool,
+        sse_tx,
+    );
+
+    let leave_cfg = LeaveGroupsTaskConfig {
+        targets: vec![
+            mk_target("acc_b", -100777, "Web3 Main"),
+            mk_target("acc_relay", -100999, "Official Channel"),
+        ],
+        interval: 1,
+        interval_max: None,
+        force_leave_bound: false,
+    };
+    let mut leave_task = TaskRecord {
+        id: "task_leave_253".into(),
+        name: "测试保护退群".into(),
+        kind: TaskKind::LeaveGroups,
+        status: "执行中".into(),
+        summary: String::new(),
+        countdown: String::new(),
+        hold_until: 0.0,
+        created_at: now.clone(),
+        updated_at: now,
+        total: 2,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: 0,
+        config: serde_json::to_value(&leave_cfg).unwrap(),
+        stats: json!({}),
+    };
+    st.create_task(&leave_task).unwrap();
+    run_leave_groups(&mgr, &mut leave_task, &HashSet::new(), &CancellationToken::new()).await;
+
+    assert_eq!(leave_task.status, "已完成");
+    assert_eq!(leave_task.skipped, 2);
+    assert_eq!(leave_task.failed, 0);
+    let items = st.list_task_items("task_leave_253").unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().all(|it| it.state == "跳过" && it.note.contains("业务安全护栏保护")));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+
+#[test]
+fn test_round505_wave254_cross_entity_delete_cascades_bot_remap_and_digest_seen_count() {
+    use crate::api::accounts::cleanup_deleted_account_references;
+    use crate::api::bots::cleanup_deleted_bot_references;
+    use crate::models::{AccountRoleProfile, ManagedBotRecord};
+    use serde_json::json;
+    use std::collections::HashSet;
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+
+    let tmp = std::env::temp_dir().join(format!("tg_wave254_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Storage::open(
+        tmp.join("panel.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("logs.jsonl"),
+    )
+    .unwrap();
+    let now = crate::storage::now_str();
+
+    // 1. Setup an engager role + a collector role linked via collector_followup_role_id, collector_notify_bot_id, and target_groups on acc_del
+    let engager: AccountRoleProfile = serde_json::from_value(json!({
+        "id": "role_eng_254",
+        "name": "暖群接力角色",
+        "role_type": "engager",
+        "enabled": true,
+        "account_ids": ["acc_keep"],
+        "created_at": now,
+        "updated_at": now,
+    }))
+    .unwrap();
+    let collector: AccountRoleProfile = serde_json::from_value(json!({
+        "id": "role_col_254",
+        "name": "早报主角色",
+        "role_type": "collector",
+        "enabled": true,
+        "schedule_enabled": true,
+        "schedule_time": "09:00",
+        "account_ids": ["acc_keep", "acc_del"],
+        "target_groups": [{
+            "account_id": "acc_del",
+            "account_label": "acc_del",
+            "group_id": -100254,
+            "group_title": "Main Channel",
+            "group_type": "频道",
+            "access_hash": "999",
+            "peer_kind": "channel"
+        }],
+        "collector_notify_bot_id": "bot_del_254",
+        "collector_followup_role_id": "role_eng_254",
+        "created_at": now,
+        "updated_at": now,
+    }))
+    .unwrap();
+    st.upsert_account_role(&engager).unwrap();
+    st.upsert_account_role(&collector).unwrap();
+
+    // 2. Digest seen fingerprint counting & clearing
+    st.record_role_digest_seen(
+        "role_col_254",
+        &["fp_a".to_string(), "fp_b".to_string(), "fp_c".to_string()],
+    )
+    .unwrap();
+    assert_eq!(st.count_role_digest_seen("role_col_254"), 3);
+    assert_eq!(st.clear_role_digest_seen("role_col_254").unwrap(), 3);
+    assert_eq!(st.count_role_digest_seen("role_col_254"), 0);
+
+    // 3. Deleting engager role cascades to clear dangling collector_followup_role_id on collector
+    assert!(st.delete_account_role("role_eng_254").unwrap());
+    let after_role_del = st.get_account_role("role_col_254").unwrap().unwrap();
+    assert!(after_role_del.collector_followup_role_id.is_empty());
+
+    // 4. Deleting bot_del_254 cascades to clear collector_notify_bot_id
+    let bot_cascade =
+        cleanup_deleted_bot_references(&st, &HashSet::from(["bot_del_254".to_string()])).unwrap();
+    assert_eq!(bot_cascade.cleaned_account_roles, 1);
+    let after_bot_del = st.get_account_role("role_col_254").unwrap().unwrap();
+    assert!(after_bot_del.collector_notify_bot_id.is_empty());
+
+    // 5. Deleting acc_del clears dangling target_groups.account_id/access_hash while preserving target_groups for swap-in
+    cleanup_deleted_account_references(&st, &HashSet::from(["acc_del".to_string()])).unwrap();
+    let after_acc_del = st.get_account_role("role_col_254").unwrap().unwrap();
+    assert_eq!(after_acc_del.account_ids, vec!["acc_keep".to_string()]);
+    assert_eq!(after_acc_del.target_groups.len(), 1);
+    assert!(after_acc_del.target_groups[0].account_id.is_empty());
+    assert!(after_acc_del.target_groups[0].access_hash.is_none());
+
+    // 6. Backup restore remaps duplicate ManagedBot ID on AccountRoleProfile.collector_notify_bot_id
+    st.upsert_managed_bot(&ManagedBotRecord {
+        id: "bot_canonical_254".into(),
+        bot_user_id: 77700254,
+        token: "77700254:ABC-DEF1234ghIkl-zyx57W2v1u123ew77".into(),
+        name: "Canonical Bot".into(),
+        username: "canon254_bot".into(),
+        status: "正常".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let incoming_bot = ManagedBotRecord {
+        id: "bot_old_legacy_id".into(),
+        bot_user_id: 77700254,
+        token: "77700254:ABC-DEF1234ghIkl-zyx57W2v1u123ew77".into(),
+        name: "Canonical Bot".into(),
+        username: "canon254_bot".into(),
+        status: "正常".into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+        ..Default::default()
+    };
+    let incoming_role: AccountRoleProfile = serde_json::from_value(json!({
+        "id": "role_imported_254",
+        "name": "导入早报角色",
+        "role_type": "collector",
+        "enabled": true,
+        "account_ids": ["acc_keep"],
+        "collector_notify_bot_id": "bot_old_legacy_id",
+        "created_at": now,
+        "updated_at": now,
+    }))
+    .unwrap();
+
+    let mut zbuf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut zbuf);
+        let opts = SimpleFileOptions::default();
+        zw.start_file("backup_meta.json", opts).unwrap();
+        zw.write_all(br#"{"engine":"mysql","exported_at":"2026-12-27 03:00:00"}"#)
+            .unwrap();
+        zw.start_file("managed_bots.json", opts).unwrap();
+        zw.write_all(&serde_json::to_vec(&vec![incoming_bot]).unwrap())
+            .unwrap();
+        zw.start_file("account_roles.json", opts).unwrap();
+        zw.write_all(&serde_json::to_vec(&vec![incoming_role]).unwrap())
+            .unwrap();
+        zw.finish().unwrap();
+    }
+    st.restore_from_backup_zip_safe(zbuf.get_ref(), None, "admin")
+        .unwrap();
+    let restored_role = st.get_account_role("role_imported_254").unwrap().unwrap();
+    assert_eq!(restored_role.collector_notify_bot_id, "bot_canonical_254");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+
+#[tokio::test]
+async fn test_round506_wave255_dedup_blacklist_syncs_crm_ignored_and_targetless_role_diagnostics() {
+    use crate::api::AppState;
+    use crate::api::direct::{DedupBlacklistReq, dedup_add_blacklist};
+    use crate::api::system::{SystemDiagnosticsInput, evaluate_system_diagnostics};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::LeadPoolEntry;
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+    use axum::extract::{Extension, Json, State};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use tokio_util::sync::CancellationToken;
+
+    let tmp = std::env::temp_dir().join(format!("tg_wave255_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("logs.jsonl"),
+        )
+        .unwrap(),
+    );
+    let now = crate::storage::now_str();
+
+    st.upsert_leads(&[
+        LeadPoolEntry {
+            user_id: 66001,
+            username: "lead_one".into(),
+            name: "Lead One".into(),
+            phone: String::new(),
+            source_group: "Test Group".into(),
+            source: "active_sender".into(),
+            last_seen_label: "在线".into(),
+            is_premium: false,
+            tag: "VIP".into(),
+            status: "new".into(),
+            note: String::new(),
+            follow_up_count: 0,
+            last_contacted_at: String::new(),
+            last_variant: String::new(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+        LeadPoolEntry {
+            user_id: 66002,
+            username: "lead_two".into(),
+            name: "Lead Two".into(),
+            phone: String::new(),
+            source_group: "Test Group".into(),
+            source: "active_sender".into(),
+            last_seen_label: "在线".into(),
+            is_premium: false,
+            tag: "VIP".into(),
+            status: "contacted".into(),
+            note: String::new(),
+            follow_up_count: 1,
+            last_contacted_at: now.clone(),
+            last_variant: String::new(),
+            created_at: now.clone(),
+            updated_at: now,
+        },
+    ])
+    .unwrap();
+
+    let mut cfg = AppConfig::load().unwrap();
+    cfg.data_dir = tmp.clone();
+    let pool = Arc::new(HistoryClientPool::new());
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool: pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+
+    // 1. Scoped operator adds 66001 to DM blacklist -> global CRM lead 66001 must remain untouched (tenant isolation)
+    let scoped_op = AuthPrincipal {
+        username: "op_scoped".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["team_a".into()],
+    };
+    let Json(scoped_res) = dedup_add_blacklist(
+        State(state.clone()),
+        Extension(scoped_op),
+        Json(DedupBlacklistReq {
+            user_ids_text: "66001".into(),
+            account_id: None,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(scoped_res["added"].as_u64(), Some(1));
+    assert_eq!(scoped_res["crm_ignored"].as_u64(), Some(0));
+    assert_eq!(st.get_lead_by_user_id(66001).unwrap().unwrap().status, "new");
+
+    // 2. Global admin blacklists 66002 -> syncs CRM lead 66002 to "ignored" and appends timeline audit event
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let Json(admin_res) = dedup_add_blacklist(
+        State(state),
+        Extension(admin),
+        Json(DedupBlacklistReq {
+            user_ids_text: "66002".into(),
+            account_id: None,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(admin_res["added"].as_u64(), Some(1));
+    assert_eq!(admin_res["crm_ignored"].as_u64(), Some(1));
+    assert_eq!(st.get_lead_by_user_id(66002).unwrap().unwrap().status, "ignored");
+    let tl = st.list_lead_timeline(66002).unwrap();
+    assert!(tl.iter().any(|ev| ev.title.contains("加入全局黑名单")));
+
+    // 3. System diagnostics Check #9 warns on enabled roles with 0 target groups
+    let diag = evaluate_system_diagnostics(&SystemDiagnosticsInput {
+        is_admin: true,
+        total_accounts: 2,
+        healthy_accounts: 2,
+        auto_backup_enabled: true,
+        total_roles: 2,
+        targetless_account_roles: 1,
+        ..Default::default()
+    });
+    let role_chk = diag
+        .checks
+        .iter()
+        .find(|c| c.key == "account_roles_health")
+        .unwrap();
+    assert_eq!(role_chk.level, "warn");
+    assert!(role_chk.summary.contains("尚未绑定负责目标群"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

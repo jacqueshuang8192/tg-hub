@@ -310,6 +310,17 @@ pub(crate) async fn persist_logged_in_account(
                 }
             }
         }
+        if let Ok(cur_settings) = state.storage.get_settings() {
+            let ntag = cur_settings.auto_nurture_tag.trim().trim_start_matches('#').trim();
+            if cur_settings.auto_nurture_enabled
+                && !ntag.is_empty()
+                && principal.allows_tag(ntag)
+                && !new_acc.tags.iter().any(|t| t.eq_ignore_ascii_case(ntag))
+                && new_acc.tags.len() < 12
+            {
+                new_acc.tags.push(ntag.to_string());
+            }
+        }
         if let Err(err) = super::ensure_no_cross_tenant_tag_tampering(
             &state.storage,
             principal,

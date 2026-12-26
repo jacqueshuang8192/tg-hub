@@ -796,6 +796,25 @@ pub struct AppSettings {
     /// 新号保护配额折算百分比（10–100，默认 40%，至少保留 1 次）
     #[serde(default = "default_new_account_quota_pct")]
     pub new_account_quota_percent: u8,
+    // Progressive new-account auto-nurture & auto-graduation pipeline
+    /// 开启新号渐进式自动孵化与满天自动转正毕业流水线
+    #[serde(default)]
+    pub auto_nurture_enabled: bool,
+    /// 新导入账号自动挂载及每日孵化监听的标签（默认 `"孵化中"`）
+    #[serde(default = "default_auto_nurture_tag")]
+    pub auto_nurture_tag: String,
+    /// 连续健康无异常满 N 天后自动转正毕业（1–90，默认 7 天）
+    #[serde(default = "default_auto_nurture_graduate_days")]
+    pub auto_nurture_graduate_days: u32,
+    /// 毕业转正后自动赋予的新标签（默认 `"已转正"`；留空则仅摘除孵化标签）
+    #[serde(default = "default_auto_nurture_graduate_tag")]
+    pub auto_nurture_graduate_tag: String,
+    /// 每日渐进式自动养号的目标公开频道列表（默认 `@telegram`, `@durov`）
+    #[serde(default = "default_auto_nurture_channels")]
+    pub auto_nurture_channels: Vec<String>,
+    /// 每日执行渐进式养号与毕业验收的本地时间（`HH:MM`，默认 `"11:00"`）
+    #[serde(default = "default_auto_nurture_daily_time")]
+    pub auto_nurture_daily_time: String,
     // Scheduled daily operations digest notification (Telegram Bot / Webhook)
     #[serde(default)]
     pub daily_digest_enabled: bool,
@@ -823,6 +842,21 @@ fn default_event_webhook_events() -> Vec<String> {
 
 fn default_new_account_quota_pct() -> u8 {
     40
+}
+fn default_auto_nurture_tag() -> String {
+    "孵化中".to_string()
+}
+fn default_auto_nurture_graduate_days() -> u32 {
+    7
+}
+fn default_auto_nurture_graduate_tag() -> String {
+    "已转正".to_string()
+}
+fn default_auto_nurture_channels() -> Vec<String> {
+    vec!["@telegram".to_string(), "@durov".to_string()]
+}
+fn default_auto_nurture_daily_time() -> String {
+    "11:00".to_string()
 }
 fn default_daily_digest_time() -> String {
     "21:30".to_string()
@@ -938,6 +972,12 @@ impl Default for AppSettings {
             global_daily_invite_limit: 0,
             new_account_protect_days: 0,
             new_account_quota_percent: default_new_account_quota_pct(),
+            auto_nurture_enabled: false,
+            auto_nurture_tag: default_auto_nurture_tag(),
+            auto_nurture_graduate_days: default_auto_nurture_graduate_days(),
+            auto_nurture_graduate_tag: default_auto_nurture_graduate_tag(),
+            auto_nurture_channels: default_auto_nurture_channels(),
+            auto_nurture_daily_time: default_auto_nurture_daily_time(),
             daily_digest_enabled: false,
             daily_digest_time: default_daily_digest_time(),
             event_webhook_url: String::new(),
@@ -958,9 +998,11 @@ pub fn is_account_new_protected(
     if settings.new_account_protect_days == 0 {
         return false;
     }
+    let nurture_tag = settings.auto_nurture_tag.trim().trim_start_matches('#');
     let has_new_tag = acc.tags.iter().any(|t| {
-        let low = t.trim().to_ascii_lowercase();
-        matches!(low.as_str(), "新号" | "new" | "warmup" | "孵化" | "养号")
+        let low = t.trim().trim_start_matches('#').to_ascii_lowercase();
+        matches!(low.as_str(), "新号" | "new" | "warmup" | "孵化" | "孵化中" | "养号")
+            || (!nurture_tag.is_empty() && low.eq_ignore_ascii_case(nurture_tag))
     });
     if has_new_tag {
         return true;
@@ -1477,6 +1519,66 @@ pub struct LeadFunnelStats {
     pub ignored: usize,
     pub reply_rate_pct: f64,
     pub conversion_rate_pct: f64,
+}
+
+/// CRM 线索全周期跟进时间线事件（自动记录入池、私信触达、自动回复、Bot 互动/付费、拉群入群与人工跟进留痕）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeadTimelineEvent {
+    pub id: String,
+    pub user_id: i64,
+    /// `"created"` | `"direct_sent"` | `"followup_sent"` | `"auto_reply"` | `"bot_interact"` | `"stars_paid"` | `"role_invited"` | `"status_changed"` | `"note_updated"` | `"tag_updated"`
+    pub event_type: String,
+    pub title: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub actor: String,
+    pub created_at: String,
+}
+
+/// 纯函数：计算 CRM 线索综合意向度评分（0–100），用于按高意向优先排序与精准派单。
+pub fn compute_lead_intent_score(
+    lead: &LeadPoolEntry,
+    timeline_count: usize,
+    is_blacklisted: bool,
+) -> u8 {
+    if is_blacklisted || lead.status == "ignored" {
+        return 0;
+    }
+    let mut score: i32 = match lead.status.as_str() {
+        "converted" => 88,
+        "replied" => 68,
+        "contacted" => 40,
+        _ => 26,
+    };
+    if lead.is_premium {
+        score += 10;
+    }
+    match lead.last_seen_label.trim() {
+        "在线" => score += 12,
+        "近期活跃" => score += 8,
+        "一周内" => score += 4,
+        _ => {}
+    }
+    if !lead.username.trim().is_empty() {
+        score += 4;
+    }
+    if !lead.phone.trim().is_empty() {
+        score += 4;
+    }
+    if !lead.tag.trim().is_empty() {
+        score += 3;
+    }
+    if !lead.note.trim().is_empty() {
+        score += 3;
+    }
+    // 互动轨迹丰富度加分（上限 +12）
+    score += (timeline_count.min(6) as i32) * 2;
+    // 多次追单仍停留在 contacted 说明响应意愿偏低，轻微衰减
+    if lead.status == "contacted" && lead.follow_up_count >= 2 {
+        score -= ((lead.follow_up_count - 1).min(4) as i32) * 4;
+    }
+    score.clamp(5, 100) as u8
 }
 
 /// 客服聚合收件箱对话认领与跟进备注记录（防多客服同时抢答同一客户，支持回访提醒时间）。
@@ -2221,6 +2323,9 @@ pub struct AccountRoleProfile {
     pub target_groups: Vec<BroadcastTarget>,
     #[serde(default)]
     pub remark: String,
+    /// 全角色通用异常热备替补账号标签（当绑定账号全部掉线/受限时自动从该标签池拉起健康号接管）
+    #[serde(default)]
+    pub standby_tag: String,
 
     // ---- 每日定时自动调度 ----
     #[serde(default)]
@@ -2347,6 +2452,12 @@ pub struct AccountRoleProfile {
     /// 可选：每日简报附带的公网 HTTPS 封面头图 URL（留空发纯文）
     #[serde(default)]
     pub collector_cover_image_url: String,
+    /// 可选：收集员发完日报后自动接力唤醒的气氛活跃员角色 ID（留空不联动）
+    #[serde(default)]
+    pub collector_followup_role_id: String,
+    /// 收集员发完日报后延迟多少秒再唤醒气氛活跃员暖场（默认 180 秒，范围 30–1800）
+    #[serde(default = "default_role_collector_followup_delay")]
+    pub collector_followup_delay_secs: u64,
 
     // ---- 运行态统计 ----
     #[serde(default)]
@@ -2374,6 +2485,7 @@ impl Default for AccountRoleProfile {
             persona_prompt: String::new(),
             target_groups: Vec::new(),
             remark: String::new(),
+            standby_tag: String::new(),
             schedule_enabled: false,
             schedule_time: String::new(),
             schedule_jitter_mins: 0,
@@ -2423,6 +2535,8 @@ impl Default for AccountRoleProfile {
             collector_notify_webhook: false,
             collector_notify_bot_id: String::new(),
             collector_cover_image_url: String::new(),
+            collector_followup_role_id: String::new(),
+            collector_followup_delay_secs: default_role_collector_followup_delay(),
             last_run_at: String::new(),
             last_run_slot: String::new(),
             last_status: String::new(),
@@ -2485,6 +2599,170 @@ pub struct CollectedInfoItem {
     pub url: String,
     pub published_at: String,
     pub published_ts: i64,
+}
+
+fn default_role_collector_followup_delay() -> u64 {
+    180
+}
+
+/// 持久化托管 Bot 双向客服对话消息记录（跨重启留存，支持未读角标与按会话气泡展示）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotChatMessageRecord {
+    pub id: String,
+    pub bot_id: String,
+    pub chat_id: i64,
+    #[serde(default)]
+    pub chat_title: String,
+    #[serde(default)]
+    pub username: String,
+    /// `"in"`（客户来信）| `"out"`（Bot 自动/AI/客服发出）
+    pub direction: String,
+    #[serde(default)]
+    pub sender_name: String,
+    /// `"message"` | `"callback"` | `"command"` | `"auto_reply"` | `"ai_reply"` | `"agent_reply"` | `"payment"` | `"join_request"`
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub media_label: String,
+    #[serde(default)]
+    pub tg_message_id: Option<i64>,
+    #[serde(default)]
+    pub read: bool,
+    pub created_at: String,
+}
+
+/// 托管 Bot 双向客服对话台会话列表摘要项。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotChatThreadSummary {
+    pub bot_id: String,
+    pub bot_name: String,
+    pub bot_username: String,
+    pub chat_id: i64,
+    pub chat_title: String,
+    pub username: String,
+    pub chat_type: String,
+    pub tags: Vec<String>,
+    pub blocked: bool,
+    pub unread_count: usize,
+    pub last_message: String,
+    pub last_direction: String,
+    pub last_at: String,
+    pub message_count: usize,
+}
+
+/// 自动回复「未命中高频盲区问题」聚合记录（用于驱动 FAQ 知识库补全与新关键词规则沉淀）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoReplyUnmatchedEntry {
+    pub norm_key: String,
+    pub sample_text: String,
+    pub hit_count: u64,
+    #[serde(default)]
+    pub scene: String,
+    #[serde(default)]
+    pub last_sender: String,
+    #[serde(default)]
+    pub last_account_id: String,
+    #[serde(default)]
+    pub last_account_label: String,
+    pub first_seen_at: String,
+    pub last_seen_at: String,
+}
+
+/// 7×24 频道搬运监听源运行健康度与产出/断更追踪记录（持久化于 `meta.relay_source_health_json`）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RelaySourceHealthRecord {
+    pub source_key: String,
+    pub group_id: i64,
+    #[serde(default)]
+    pub topic_id: Option<i32>,
+    #[serde(default)]
+    pub group_title: String,
+    #[serde(default)]
+    pub account_id: String,
+    #[serde(default)]
+    pub account_label: String,
+    #[serde(default)]
+    pub relayed_count: u64,
+    #[serde(default)]
+    pub skipped_count: u64,
+    #[serde(default)]
+    pub consecutive_errors: u32,
+    #[serde(default)]
+    pub last_post_at: String,
+    #[serde(default)]
+    pub last_checked_at: String,
+    #[serde(default)]
+    pub last_error: String,
+}
+
+/// 纯函数：生成频道搬运监听源唯一健康度键（普通群/频道为 `"{group_id}"`，论坛子话题为 `"{group_id}:{topic_id}"`）。
+pub fn relay_source_health_key(group_id: i64, topic_id: Option<i32>) -> String {
+    match topic_id.filter(|&t| t > 0) {
+        Some(tid) => format!("{group_id}:{tid}"),
+        None => group_id.to_string(),
+    }
+}
+
+/// 纯函数：将客户未命中的提问文本清洗为去噪聚合键（过滤纯符号/单字口头禅/纯链接，折叠空白并转小写）。
+pub fn normalize_unmatched_query_key(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower_trim = trimmed.to_ascii_lowercase();
+    if (lower_trim.starts_with("http://") || lower_trim.starts_with("https://"))
+        && !trimmed.contains(char::is_whitespace)
+    {
+        return None;
+    }
+    let meaningful_chars = trimmed
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .count();
+    if meaningful_chars < 2 || trimmed.chars().all(|c| c.is_ascii_digit() || c.is_whitespace()) {
+        return None;
+    }
+    let collapsed: String = trimmed
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+        .chars()
+        .take(64)
+        .collect();
+    let bare = collapsed
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .trim();
+    if matches!(
+        bare,
+        "ok" | "okay"
+            | "hi"
+            | "hey"
+            | "hello"
+            | "yes"
+            | "no"
+            | "thx"
+            | "thanks"
+            | "thank you"
+            | "好的"
+            | "好滴"
+            | "收到"
+            | "谢谢"
+            | "多谢"
+            | "感谢"
+            | "嗯嗯"
+            | "哦哦"
+            | "哈哈"
+    ) {
+        return None;
+    }
+    if collapsed.chars().count() < 2 {
+        None
+    } else {
+        Some(collapsed)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -14,9 +14,11 @@ import {
   Clock,
   Database,
   ExternalLink,
+  History,
   Pencil,
   ShieldCheck,
   Sparkles,
+  UserPlus,
   X,
 } from 'lucide-vue-next'
 import {
@@ -26,6 +28,7 @@ import {
   type InboxSummaryResult,
   type LeadCrmStatus,
   type LeadPoolEntry,
+  type LeadTimelineEvent,
 } from '../../api/client'
 import { askConfirm, store, toast } from '../../stores/app'
 import AppSelect from '../AppSelect.vue'
@@ -35,6 +38,9 @@ const props = defineProps<{
   dialog: DialogSummary
   dialogNote: DialogNoteRecord | null
   activeLead: LeadPoolEntry | null
+  intentScore?: number
+  timelineCount?: number
+  recentTimeline?: LeadTimelineEvent[]
   blacklisted?: boolean
   loadingActiveLead: boolean
   isPrivateCustomer: boolean
@@ -48,6 +54,11 @@ const emit = defineEmits<{
   (e: 'note-cleared', payload: { accountId: string; dialogId: number }): void
   (e: 'note-saving', val: boolean): void
   (e: 'lead-updated', lead: LeadPoolEntry): void
+  (
+    e: 'timeline-updated',
+    payload: { intentScore: number; timelineCount: number; recentTimeline: LeadTimelineEvent[] },
+  ): void
+  (e: 'handoff-role-inviter'): void
   (e: 'blacklisted-changed', val: boolean): void
   (e: 'open-in-crm'): void
   (e: 'reload-lead', userId: number): void
@@ -71,8 +82,9 @@ watch(crmSaving, (val) => emit('note-saving', val))
 const quickSavingLead = ref(false)
 const blacklisting = ref(false)
 const savingSummaryToCrm = ref(false)
-// 已建档线索的行内 CRM 标签/备注编辑态
+// 已建档线索的行内 CRM 标签/备注编辑态与跟进轨迹展开态
 const editingLeadProfile = ref(false)
+const showRecentTimeline = ref(false)
 const leadTagDraft = ref('')
 const leadNoteDraft = ref('')
 let isUnmounted = false
@@ -119,6 +131,13 @@ async function saveLeadProfileInline() {
       editingLeadProfile.value = false
       if (res.lead) emit('lead-updated', res.lead)
       else emit('reload-lead', reqDialogId)
+      if (Array.isArray(res.recent_timeline)) {
+        emit('timeline-updated', {
+          intentScore: res.intent_score ?? props.intentScore ?? 0,
+          timelineCount: res.timeline_count ?? res.recent_timeline.length,
+          recentTimeline: res.recent_timeline,
+        })
+      }
     }
     if (!isUnmounted) toast('已更新该客户的 CRM 标签与档案备注', 'success')
   } catch (e: any) {
@@ -175,6 +194,7 @@ watch(
   () => `${props.accountId}:${props.dialog.dialog_id}`,
   () => {
     editingLeadProfile.value = false
+    showRecentTimeline.value = false
     crmQuickTagDraft.value = ''
   },
 )
@@ -317,6 +337,13 @@ async function quickSaveCustomerToPool(status: LeadCrmStatus, preserveExistingNo
       } else {
         emit('reload-lead', reqDialogId)
       }
+      if (Array.isArray(res.recent_timeline)) {
+        emit('timeline-updated', {
+          intentScore: res.intent_score ?? props.intentScore ?? 0,
+          timelineCount: res.timeline_count ?? res.recent_timeline.length,
+          recentTimeline: res.recent_timeline,
+        })
+      }
     }
     const labelMap: Record<LeadCrmStatus, string> = {
       new: '未触达',
@@ -410,6 +437,13 @@ async function applyAiSummaryToCrm() {
     if (`${props.accountId}:${props.dialog.dialog_id}` === reqKey) {
       if (res.lead) emit('lead-updated', res.lead)
       else emit('reload-lead', reqDialogId)
+      if (Array.isArray(res.recent_timeline)) {
+        emit('timeline-updated', {
+          intentScore: res.intent_score ?? props.intentScore ?? 0,
+          timelineCount: res.timeline_count ?? res.recent_timeline.length,
+          recentTimeline: res.recent_timeline,
+        })
+      }
     }
     toast('已将 AI 对话摘要、意向标签与建议阶段写入 CRM 档案', 'success')
   } catch (e: any) {
@@ -429,6 +463,18 @@ function intentLabel(level: string): string {
   if (level === 'high') return '高意向'
   if (level === 'low') return '低意向'
   return '中意向'
+}
+
+const displayIntentScore = computed(
+  () => props.intentScore ?? props.activeLead?.intent_score ?? 0,
+)
+const displayTimelineCount = computed(
+  () => props.timelineCount ?? props.activeLead?.timeline_count ?? (props.recentTimeline?.length || 0),
+)
+function scoreBadgeClass(score: number): string {
+  if (score >= 75) return 'badge-green'
+  if (score >= 45) return 'badge-amber'
+  return 'badge-gray'
 }
 </script>
 
@@ -462,6 +508,13 @@ function intentLabel(level: string): string {
         {{ blacklisting ? '处理中…' : '移出黑名单' }}
       </button>
       <template v-if="activeLead">
+        <span
+          class="badge !py-0.5 !text-[10.5px] tabular-nums"
+          :class="scoreBadgeClass(displayIntentScore)"
+          title="基于跟进阶段、标签、回访互动与近期触达轨迹自动计算的客户意向评分 (0–100)"
+        >
+          意向分 {{ displayIntentScore }}
+        </span>
         <span v-if="activeLead.source_group" class="badge badge-gray !py-0.5 !text-[10.5px]">
           来源: {{ activeLead.source_group }}
         </span>
@@ -474,7 +527,22 @@ function intentLabel(level: string): string {
         >
           已追单 {{ activeLead.follow_up_count }} 次
         </span>
-        <span v-if="activeLead.note" class="truncate max-w-[240px] text-[var(--ink-secondary)]" :title="activeLead.note">
+        <button
+          v-if="displayTimelineCount > 0 && (recentTimeline?.length || 0) > 0"
+          type="button"
+          class="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-medium transition"
+          :class="
+            showRecentTimeline
+              ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
+              : 'bg-[var(--surface)] text-[var(--ink-secondary)] hover:text-[var(--ink)]'
+          "
+          title="展开/收起该客户最近的跨渠道跟进时间线"
+          @click="showRecentTimeline = !showRecentTimeline"
+        >
+          <History class="h-3 w-3" />
+          轨迹 ({{ displayTimelineCount }})
+        </button>
+        <span v-if="activeLead.note" class="truncate max-w-[220px] text-[var(--ink-secondary)]" :title="activeLead.note">
           · {{ activeLead.note }}
         </span>
       </template>
@@ -491,6 +559,16 @@ function intentLabel(level: string): string {
       >
         <Pencil class="h-3 w-3" />
         {{ editingLeadProfile ? '收起编辑' : '标签/备注' }}
+      </button>
+      <button
+        v-if="store.role !== 'support' && dialog.username"
+        type="button"
+        class="btn btn-xs !bg-[var(--surface)]"
+        title="一键将该客户 @username 转交给「账号角色矩阵 · 拉群专员」执行拉群"
+        @click="emit('handoff-role-inviter')"
+      >
+        <UserPlus class="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+        转交拉群
       </button>
       <button
         v-if="store.role !== 'support'"
@@ -516,6 +594,16 @@ function intentLabel(level: string): string {
       />
     </div>
     <div v-else-if="!loadingActiveLead" class="flex shrink-0 flex-wrap items-center gap-1.5">
+      <button
+        v-if="store.role !== 'support' && dialog.username"
+        type="button"
+        class="btn btn-xs !bg-[var(--surface)]"
+        title="一键将该客户 @username 转交给「账号角色矩阵 · 拉群专员」执行拉群"
+        @click="emit('handoff-role-inviter')"
+      >
+        <UserPlus class="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+        转交拉群
+      </button>
       <input
         v-model="crmQuickTagDraft"
         maxlength="40"
@@ -539,6 +627,38 @@ function intentLabel(level: string): string {
       >
         直接标已转化
       </button>
+    </div>
+  </div>
+
+  <!-- 客户最近跨渠道跟进轨迹速览条 -->
+  <div
+    v-if="isPrivateCustomer && activeLead && showRecentTimeline && (recentTimeline?.length || 0) > 0"
+    class="space-y-1 border-b border-[var(--line-subtle)] bg-[var(--surface-alt)]/85 px-4 py-2 text-[11px]"
+  >
+    <div class="flex items-center justify-between gap-2 text-[10.5px] font-medium text-[var(--muted)]">
+      <span>最近 {{ recentTimeline!.length }} 条全渠道触达与状态变更轨迹（共 {{ displayTimelineCount }} 条）</span>
+      <button
+        type="button"
+        class="cursor-pointer hover:text-[var(--ink)]"
+        @click="showRecentTimeline = false"
+      >
+        收起
+      </button>
+    </div>
+    <div class="divide-y divide-[var(--line-subtle)]/60">
+      <div
+        v-for="ev in recentTimeline"
+        :key="ev.id"
+        class="flex flex-wrap items-baseline justify-between gap-2 py-1"
+      >
+        <div class="min-w-0 flex-1">
+          <span class="font-semibold text-[var(--ink)]">{{ ev.title }}</span>
+          <span v-if="ev.detail" class="ml-1.5 text-[var(--ink-secondary)]">· {{ ev.detail }}</span>
+        </div>
+        <span class="shrink-0 tabular-nums text-[10px] text-[var(--muted)]">
+          {{ ev.actor ? `@${ev.actor} · ` : '' }}{{ ev.created_at.slice(5, 16) }}
+        </span>
+      </div>
     </div>
   </div>
 

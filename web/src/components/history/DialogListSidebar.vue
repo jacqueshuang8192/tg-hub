@@ -421,7 +421,7 @@ const inboxUnreadOnly = ref(false)
 const inboxPrivateOnly = ref(true)
 const inboxIncludeArchived = ref(false)
 const inboxScopeFilter = ref('')
-const inboxClaimFilter = ref<'all' | 'unread' | 'unclaimed' | 'mine' | 'followup'>('all')
+const inboxClaimFilter = ref<'all' | 'unread' | 'unclaimed' | 'mine' | 'followup' | 'sla_critical'>('all')
 const inboxSortMode = ref<'newest' | 'sla_wait'>('newest')
 const autoAssigning = ref(false)
 const handoverOpen = ref(false)
@@ -639,6 +639,9 @@ const filteredInbox = computed(() => {
     if (inboxClaimFilter.value === 'unclaimed' && assignee) return false
     if (inboxClaimFilter.value === 'mine' && (!meLower || assignee.toLowerCase() !== meLower)) return false
     if (inboxClaimFilter.value === 'followup' && !dn?.follow_up_at?.trim()) return false
+    if (inboxClaimFilter.value === 'sla_critical' && slaWaitInfo(item).level !== 'critical') {
+      return false
+    }
     if (!q) return true
     return (
       item.title.toLowerCase().includes(q) ||
@@ -2063,26 +2066,40 @@ defineExpose({
 
         <!-- SLA 等待排序切换 & 一键均衡轮询派单 -->
         <div class="flex flex-wrap items-center justify-between gap-1.5">
-          <button
-            type="button"
-            class="btn btn-xs"
-            :class="
-              inboxSortMode === 'sla_wait'
-                ? '!bg-amber-100 !text-amber-800 dark:!bg-amber-500/20 dark:!text-amber-200'
-                : ''
-            "
-            title="开启后将回访到期及等待最久的未读客户自动置顶（SLA 超时优先响应）"
-            @click="inboxSortMode = inboxSortMode === 'sla_wait' ? 'newest' : 'sla_wait'"
-          >
-            <ArrowUpDown class="h-3 w-3" />
-            {{ inboxSortMode === 'sla_wait' ? '等待最久优先' : '最新消息排序' }}
-            <span
-              v-if="inboxClaimCounts.slaCritical > 0"
-              class="ml-0.5 rounded-[3px] bg-rose-600 px-1 py-0 text-[9.5px] font-semibold text-white tabular-nums"
+          <div class="flex items-center gap-1">
+            <button
+              type="button"
+              class="btn btn-xs"
+              :class="
+                inboxSortMode === 'sla_wait'
+                  ? '!bg-amber-100 !text-amber-800 dark:!bg-amber-500/20 dark:!text-amber-200'
+                  : ''
+              "
+              title="开启后将回访到期及等待最久的未读客户自动置顶（SLA 超时优先响应）"
+              @click="inboxSortMode = inboxSortMode === 'sla_wait' ? 'newest' : 'sla_wait'"
             >
-              {{ inboxClaimCounts.slaCritical }} 超时
-            </span>
-          </button>
+              <ArrowUpDown class="h-3 w-3" />
+              {{ inboxSortMode === 'sla_wait' ? '等待最久优先' : '最新消息排序' }}
+            </button>
+            <button
+              v-if="inboxClaimCounts.slaCritical > 0 || inboxClaimFilter === 'sla_critical'"
+              type="button"
+              class="btn btn-xs tabular-nums"
+              :class="
+                inboxClaimFilter === 'sla_critical'
+                  ? '!border-rose-500 !bg-rose-600 !text-white'
+                  : '!border-rose-300/70 !bg-rose-50 !text-rose-700 dark:!border-rose-500/40 dark:!bg-rose-500/15 dark:!text-rose-300'
+              "
+              title="仅筛选客户未读等待已满 30 分钟的 SLA 超时紧急会话，并自动按等待最久置顶"
+              @click="
+                inboxClaimFilter = inboxClaimFilter === 'sla_critical' ? 'all' : 'sla_critical';
+                if (inboxClaimFilter === 'sla_critical') inboxSortMode = 'sla_wait'
+              "
+            >
+              <Clock class="h-3 w-3" />
+              超时待回 ({{ inboxClaimCounts.slaCritical }})
+            </button>
+          </div>
           <div class="flex items-center gap-1">
             <button
               type="button"

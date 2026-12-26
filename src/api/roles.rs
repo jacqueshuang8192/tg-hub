@@ -148,6 +148,8 @@ pub struct SaveAccountRoleReq {
     #[serde(default)]
     pub remark: String,
     #[serde(default)]
+    pub standby_tag: String,
+    #[serde(default)]
     pub schedule_enabled: bool,
     #[serde(default)]
     pub schedule_time: String,
@@ -246,6 +248,10 @@ pub struct SaveAccountRoleReq {
     pub collector_notify_bot_id: String,
     #[serde(default)]
     pub collector_cover_image_url: String,
+    #[serde(default)]
+    pub collector_followup_role_id: String,
+    #[serde(default)]
+    pub collector_followup_delay_secs: Option<u64>,
 }
 
 fn default_true_api_role() -> bool {
@@ -333,6 +339,7 @@ pub async fn list_account_roles_handler(
     let mut running_ids: Vec<String> = Vec::new();
     let mut account_roles_map: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
     let mut invite_ledger_counts: HashMap<String, usize> = HashMap::new();
+    let mut digest_seen_counts: HashMap<String, usize> = HashMap::new();
 
     for r in &roles {
         match r.role_type.as_str() {
@@ -344,7 +351,13 @@ pub async fn list_account_roles_handler(
                 }
             }
             "engager" => engager_cnt += 1,
-            "collector" => collector_cnt += 1,
+            "collector" => {
+                collector_cnt += 1;
+                let seen_cnt = state.storage.count_role_digest_seen(&r.id);
+                if seen_cnt > 0 {
+                    digest_seen_counts.insert(r.id.clone(), seen_cnt);
+                }
+            }
             _ => {}
         }
         if r.enabled && r.schedule_enabled {
@@ -448,6 +461,7 @@ pub async fn list_account_roles_handler(
         "running_role_ids": running_ids,
         "account_roles_map": account_roles_map,
         "invite_ledger_counts": invite_ledger_counts,
+        "digest_seen_counts": digest_seen_counts,
         "conflicts": conflicts,
         "source_health_map": source_health_map,
         "drafts": drafts,
@@ -778,6 +792,41 @@ pub(crate) fn validate_and_build_role_profile(
     if !collector_cover_image_url.is_empty() {
         crate::notify::validate_webhook_url(&collector_cover_image_url)?;
     }
+    let standby_tag: String = req
+        .standby_tag
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(40)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if !standby_tag.is_empty() && !principal.allows_tag(&standby_tag) {
+        return Err(AppError::forbidden(format!(
+            "当前账号无权绑定未授权的热备标签池「#{standby_tag}」"
+        )));
+    }
+    let collector_followup_role_id: String = req
+        .collector_followup_role_id
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    let collector_followup_delay_secs = req
+        .collector_followup_delay_secs
+        .unwrap_or(180)
+        .clamp(30, 1800);
+    if !collector_followup_role_id.is_empty() {
+        let Some(target_follow) = storage.get_account_role(&collector_followup_role_id)? else {
+            return Err(AppError::bad_request("指定的联动气氛活跃员角色不存在"));
+        };
+        if target_follow.role_type != "engager" {
+            return Err(AppError::bad_request("早报后置联动仅支持绑定「气氛活跃员」角色"));
+        }
+    }
 
     let now = now_str();
     let id = existing
@@ -800,6 +849,7 @@ pub(crate) fn validate_and_build_role_profile(
         persona_prompt,
         target_groups,
         remark,
+        standby_tag,
         schedule_enabled: req.schedule_enabled,
         schedule_time,
         schedule_jitter_mins,
@@ -849,6 +899,8 @@ pub(crate) fn validate_and_build_role_profile(
         collector_notify_webhook,
         collector_notify_bot_id,
         collector_cover_image_url,
+        collector_followup_role_id,
+        collector_followup_delay_secs,
         last_run_at: existing.map(|e| e.last_run_at.clone()).unwrap_or_default(),
         last_run_slot: existing.map(|e| e.last_run_slot.clone()).unwrap_or_default(),
         last_status: existing.map(|e| e.last_status.clone()).unwrap_or_default(),
@@ -884,6 +936,23 @@ pub async fn save_account_role_handler(
     let is_create = existing.is_none();
     let profile = validate_and_build_role_profile(req, existing.as_ref(), &principal, &state.storage)?;
     state.storage.upsert_account_role(&profile)?;
+    if !is_create {
+        let active_keys_lower: HashSet<String> = if profile.role_type == "collector" {
+            profile
+                .collector_rss_urls
+                .iter()
+                .chain(profile.collector_web_urls.iter())
+                .chain(profile.collector_tg_channels.iter())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let _ = state
+            .storage
+            .retain_role_source_health(&profile.id, &active_keys_lower);
+    }
     state.tasks.append_audit_log(
         "-",
         if is_create { "新建账号角色" } else { "更新账号角色" },
@@ -1253,8 +1322,10 @@ pub async fn publish_role_digest_draft_handler(
             if trimmed.is_empty() {
                 return Err(AppError::bad_request("日报正文不能为空"));
             }
-            if trimmed.encode_utf16().count() > 4096 {
-                return Err(AppError::bad_request("日报正文超过 Telegram 4096 字符上限"));
+            if trimmed.encode_utf16().count() > 16_000 {
+                return Err(AppError::bad_request(
+                    "日报正文超过 16000 字符上限（超长简报在 16000 字内会自动按段落拆分为多条消息发送）",
+                ));
             }
             draft.digest_text = trimmed.to_string();
             state.storage.upsert_role_digest_draft(&draft)?;
@@ -1284,6 +1355,39 @@ pub async fn delete_role_digest_draft_handler(
     let _role = load_authorized_role(&state, &principal, &draft.role_id)?;
     let deleted = state.storage.delete_role_digest_draft(&draft.id)?;
     Ok(Json(json!({ "ok": true, "deleted": deleted })))
+}
+
+/// 一键清理当前主体可见角色下已处理（`published` / `discarded`）的历史日报草稿，严格保留所有 `pending` 待审草稿。
+pub async fn clear_processed_role_digest_drafts_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> AppResult<Json<serde_json::Value>> {
+    let visible_opt = if principal.is_account_scoped() {
+        let allowed = load_allowed_account_ids(&state.storage, &principal)?;
+        let vis: HashSet<String> = state
+            .storage
+            .list_account_roles()?
+            .into_iter()
+            .filter(|r| role_visible_to_principal(r, &principal, &allowed))
+            .map(|r| r.id)
+            .collect();
+        Some(vis)
+    } else {
+        None
+    };
+    let cleared = state
+        .storage
+        .clear_processed_role_digest_drafts(visible_opt.as_ref())?;
+    if cleared > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            "清理历史日报草稿",
+            "成功",
+            &format!("已清理 {cleared} 份已发布/已丢弃历史日报草稿"),
+            &principal.username,
+        );
+    }
+    Ok(Json(json!({ "ok": true, "cleared": cleared })))
 }
 
 /// 导出当前主体可见的全部账号角色方案（便携 JSON 格式，便于跨环境迁移或复用模板）。

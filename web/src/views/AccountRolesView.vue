@@ -69,7 +69,7 @@ let isUnmounted = false
 
 const refreshing = ref(false)
 const roleTypeFilter = ref<'all' | AccountRoleType>('all')
-const statusFilter = ref<'all' | 'scheduled' | 'disabled'>('all')
+const statusFilter = ref<'all' | 'scheduled' | 'degraded' | 'disabled'>('all')
 const search = ref('')
 const busyRoleId = ref<string | null>(null)
 const batchBusy = ref(false)
@@ -92,6 +92,7 @@ interface RoleFormState {
   persona_prompt: string
   target_groups: BroadcastTarget[]
   remark: string
+  standby_tag: string
   schedule_enabled: boolean
   schedule_time: string
   schedule_weekdays: number[]
@@ -143,6 +144,8 @@ interface RoleFormState {
   collector_review_mode: boolean
   collector_notify_webhook: boolean
   collector_notify_bot_id: string
+  collector_followup_role_id: string
+  collector_followup_delay_secs: number
 }
 
 function makeDefaultForm(roleType: AccountRoleType = 'engager'): RoleFormState {
@@ -165,6 +168,7 @@ function makeDefaultForm(roleType: AccountRoleType = 'engager'): RoleFormState {
         : '你是一位热情友善、懂行且接地气的老群友，发言简短自然像真人聊天，偶尔抛话题带动讨论，绝不机械推销。',
     target_groups: [],
     remark: '',
+    standby_tag: '',
     schedule_enabled: false,
     schedule_time: isCollector ? '09:00' : isInviter ? '10:00' : '10:00,15:00,21:00',
     schedule_weekdays: [],
@@ -214,6 +218,8 @@ function makeDefaultForm(roleType: AccountRoleType = 'engager'): RoleFormState {
     collector_review_mode: false,
     collector_notify_webhook: false,
     collector_notify_bot_id: '',
+    collector_followup_role_id: '',
+    collector_followup_delay_secs: 180,
   }
 }
 
@@ -277,11 +283,18 @@ const showDraftsModal = ref(false)
 const activeDraft = ref<RoleDigestDraft | null>(null)
 const draftEditText = ref('')
 const draftActionBusy = ref(false)
+const draftStatusFilter = ref<'all' | 'pending'>('all')
 
 // Source Health Detail Modal
 const healthModalRole = ref<AccountRoleProfile | null>(null)
+const pruningHealthSources = ref(false)
 const healthModalRecords = computed(() =>
   healthModalRole.value ? store.roleSourceHealthMap[healthModalRole.value.id] || [] : [],
+)
+const healthModalFaultyKeys = computed(() =>
+  healthModalRecords.value
+    .filter((r) => r.consecutive_failures >= 2)
+    .map((r) => r.source_key),
 )
 
 // Portable Role JSON Export / Import
@@ -324,6 +337,82 @@ function editRoleFromHealthModal() {
   const r = healthModalRole.value
   healthModalRole.value = null
   if (r) openEditModal(r)
+}
+
+async function pruneSourcesFromHealthModal(keysToRemove: string[]) {
+  const r = healthModalRole.value
+  if (!r || pruningHealthSources.value || keysToRemove.length === 0) return
+  const dropSet = new Set(keysToRemove.map((k) => k.trim().toLowerCase()).filter(Boolean))
+  const nextRss = (r.collector_rss_urls || []).filter((u) => !dropSet.has(u.trim().toLowerCase()))
+  const nextWeb = (r.collector_web_urls || []).filter((u) => !dropSet.has(u.trim().toLowerCase()))
+  const nextTg = (r.collector_tg_channels || []).filter((u) => !dropSet.has(u.trim().toLowerCase()))
+  if (nextRss.length + nextWeb.length + nextTg.length === 0) {
+    return toast('剔除后该收集员将无任何剩余信息源，请点击「去编辑信息源」替换为新源后再保存', 'error')
+  }
+  const removedCount =
+    (r.collector_rss_urls?.length || 0) +
+    (r.collector_web_urls?.length || 0) +
+    (r.collector_tg_channels?.length || 0) -
+    (nextRss.length + nextWeb.length + nextTg.length)
+  if (removedCount <= 0) {
+    return toast('该异常源已不在当前角色配置中', 'info')
+  }
+  const ok = await askConfirm({
+    title: '剔除异常采集信息源',
+    message: `确定从收集员「${r.name}」中移除这 ${removedCount} 个异常源并同步清除其历史报错预警？`,
+    confirmText: `确认剔除 (${removedCount})`,
+    danger: true,
+  })
+  if (!ok || isUnmounted) return
+  pruningHealthSources.value = true
+  try {
+    await api.saveAccountRole({
+      id: r.id,
+      name: r.name,
+      role_type: r.role_type,
+      enabled: r.enabled,
+      account_ids: r.account_ids,
+      persona_prompt: r.persona_prompt,
+      target_groups: r.target_groups,
+      remark: r.remark,
+      standby_tag: r.standby_tag,
+      schedule_enabled: r.schedule_enabled,
+      schedule_time: r.schedule_time,
+      schedule_weekdays: r.schedule_weekdays,
+      schedule_jitter_mins: r.schedule_jitter_mins,
+      active_start: r.active_start,
+      active_end: r.active_end,
+      collector_rss_urls: nextRss,
+      collector_web_urls: nextWeb,
+      collector_tg_channels: nextTg,
+      collector_keywords: r.collector_keywords,
+      collector_exclude_keywords: r.collector_exclude_keywords,
+      collector_lookback_hours: r.collector_lookback_hours,
+      collector_max_items: r.collector_max_items,
+      collector_use_ai: r.collector_use_ai,
+      collector_digest_prompt: r.collector_digest_prompt,
+      collector_header_title: r.collector_header_title,
+      collector_cover_image_url: r.collector_cover_image_url,
+      collector_parse_mode: r.collector_parse_mode,
+      collector_silent: r.collector_silent,
+      collector_no_webpage: r.collector_no_webpage,
+      collector_pin_after_send: r.collector_pin_after_send,
+      collector_review_mode: r.collector_review_mode,
+      collector_notify_webhook: r.collector_notify_webhook,
+      collector_notify_bot_id: r.collector_notify_bot_id,
+      collector_followup_role_id: r.collector_followup_role_id,
+      collector_followup_delay_secs: r.collector_followup_delay_secs,
+    })
+    if (isUnmounted) return
+    await refreshAccountRoles()
+    const fresh = store.accountRoles.find((x) => x.id === r.id) || null
+    healthModalRole.value = fresh
+    toast(`已从「${r.name}」剔除 ${removedCount} 个异常信息源`, 'success')
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '剔除异常源失败', 'error')
+  } finally {
+    if (!isUnmounted) pruningHealthSources.value = false
+  }
 }
 
 async function exportRolesJson() {
@@ -374,10 +463,7 @@ async function onImportRolesFileSelected(ev: Event) {
     }
     const healthyAcc = store.accounts.find((a) => !isAccountUnavailable(a.status)) || store.accounts[0]
     const fallbackIds = healthyAcc ? [healthyAcc.id] : []
-    const res = await api.importAccountRoles({
-      roles,
-      fallback_account_ids: fallbackIds,
-    })
+    const res = await api.importAccountRoles(roles, fallbackIds)
     if (isUnmounted) return
     await refreshAccountRoles()
     if (res.imported > 0) {
@@ -397,6 +483,18 @@ async function onImportRolesFileSelected(ev: Event) {
 const pendingDrafts = computed(() =>
   (store.roleDigestDrafts || []).filter((d) => d.status === 'pending'),
 )
+const processedDraftsCount = computed(() =>
+  (store.roleDigestDrafts || []).filter((d) => d.status !== 'pending').length,
+)
+const filteredDrafts = computed(() =>
+  draftStatusFilter.value === 'pending'
+    ? pendingDrafts.value
+    : store.roleDigestDrafts || [],
+)
+const draftEditUtf16Len = computed(() => draftEditText.value.trim().length)
+const draftEstimatedChunks = computed(() =>
+  Math.max(1, Math.ceil(Math.max(1, draftEditUtf16Len.value) / 3900)),
+)
 
 const crmLeadStatusChoices = [
   { value: 'new', label: '新线索' },
@@ -411,6 +509,16 @@ const botNotifyOptions = computed(() => [
     value: b.id,
     label: `${b.name}${b.username ? ` (@${b.username})` : ''} · ${b.subscribers_active ?? 0} 活跃订阅`,
   })),
+])
+
+const engagerChainOptions = computed(() => [
+  { value: '', label: '不联动气氛活跃员（仅发早报）' },
+  ...(store.accountRoles || [])
+    .filter((r) => r.role_type === 'engager' && r.id !== form.value.id)
+    .map((r) => ({
+      value: r.id,
+      label: `${r.name}${r.enabled ? '' : '（已停用）'} · ${r.account_ids.length}号`,
+    })),
 ])
 
 function failingSourcesForRole(roleId: string): RoleSourceHealthRecord[] {
@@ -451,13 +559,57 @@ async function publishActiveDraft() {
   try {
     const res = await api.publishRoleDigestDraft(d.id, draftEditText.value)
     if (isUnmounted) return
-    showDraftsModal.value = false
-    activeDraft.value = null
     await refreshAccountRoles()
-    toast(`已批准草稿并启动发布任务：${res.task.name}`, 'success')
-    store.detailTaskId = res.task.id
+    const nextPending = pendingDrafts.value.find((x) => x.id !== d.id) || pendingDrafts.value[0] || null
+    if (nextPending) {
+      activeDraft.value = nextPending
+      draftEditText.value = nextPending.digest_text || ''
+      toast(`已启动发布任务「${res.task.name}」，已自动切至下一份待审草稿`, 'success')
+    } else {
+      showDraftsModal.value = false
+      activeDraft.value = null
+      toast(`已批准草稿并启动发布任务：${res.task.name}`, 'success')
+      store.detailTaskId = res.task.id
+    }
   } catch (e: any) {
     if (!isUnmounted) toast(e?.message || '发布日报草稿失败', 'error')
+  } finally {
+    if (!isUnmounted) draftActionBusy.value = false
+  }
+}
+
+async function copyActiveDraftText() {
+  const txt = draftEditText.value.trim()
+  if (!txt) return
+  try {
+    await navigator.clipboard.writeText(txt)
+    toast('已复制当前日报草稿正文', 'success')
+  } catch {
+    toast('复制失败，请手动选中复制', 'error')
+  }
+}
+
+async function clearProcessedDrafts() {
+  if (draftActionBusy.value || processedDraftsCount.value === 0) return
+  const ok = await askConfirm({
+    title: '清理已处理历史草稿',
+    message: `确定清理全部 ${processedDraftsCount.value} 份已发布/已丢弃的历史日报草稿？（所有「待审」草稿将完整保留）`,
+    confirmText: `确认清理 (${processedDraftsCount.value})`,
+  })
+  if (!ok || isUnmounted) return
+  draftActionBusy.value = true
+  try {
+    const res = await api.clearProcessedRoleDigestDrafts()
+    if (isUnmounted) return
+    await refreshAccountRoles()
+    if (activeDraft.value && activeDraft.value.status !== 'pending') {
+      const next = pendingDrafts.value[0] || store.roleDigestDrafts[0] || null
+      activeDraft.value = next
+      draftEditText.value = next?.digest_text || ''
+    }
+    toast(`已清理 ${res.cleared} 份历史日报草稿`, 'success')
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '清理历史草稿失败', 'error')
   } finally {
     if (!isUnmounted) draftActionBusy.value = false
   }
@@ -487,6 +639,28 @@ async function discardActiveDraft() {
     if (!isUnmounted) toast(e?.message || '丢弃草稿失败', 'error')
   } finally {
     if (!isUnmounted) draftActionBusy.value = false
+  }
+}
+
+async function clearDigestSeenOnCard(r: AccountRoleProfile) {
+  if (busyRoleId.value) return
+  const cnt = store.roleDigestSeenCounts[r.id] || 0
+  const ok = await askConfirm({
+    title: '清空资讯去重指纹账本',
+    message: `确定清空「${r.name}」近 7 天记录的 ${cnt} 篇已发布资讯去重指纹？清空后再次运行或预览将允许重新抓取并整理近期已发过的条目。`,
+    confirmText: '确认清空',
+  })
+  if (!ok || isUnmounted) return
+  busyRoleId.value = r.id
+  try {
+    const res = await api.clearRoleDigestSeen(r.id)
+    if (isUnmounted) return
+    await refreshAccountRoles()
+    toast(`已清空 ${res.cleared} 条资讯去重指纹记录`, 'success')
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '清空资讯去重记录失败', 'error')
+  } finally {
+    if (!isUnmounted) busyRoleId.value = null
   }
 }
 
@@ -610,11 +784,32 @@ const kpi = computed(() => {
   return { total: roles.length, inviter, engager, collector, scheduled }
 })
 
+function isRoleDegraded(r: AccountRoleProfile): boolean {
+  if (!r.enabled) return false
+  const hasHealthyAcc = r.account_ids.some((aid) => {
+    const acc = accountById.value.get(aid)
+    return Boolean(acc && !isAccountUnavailable(acc.status))
+  })
+  if (!hasHealthyAcc) return true
+  if (r.target_groups.length === 0 && !(r.role_type === 'inviter' && r.invite_group_link.trim())) {
+    return true
+  }
+  if (r.role_type === 'collector' && failingSourcesForRole(r.id).length > 0) {
+    return true
+  }
+  return false
+}
+
+const degradedRolesCount = computed(() =>
+  store.accountRoles.filter((r) => isRoleDegraded(r)).length,
+)
+
 const filteredRoles = computed(() => {
   const q = search.value.trim().toLowerCase()
   return store.accountRoles.filter((r) => {
     if (roleTypeFilter.value !== 'all' && r.role_type !== roleTypeFilter.value) return false
     if (statusFilter.value === 'scheduled' && !(r.enabled && r.schedule_enabled)) return false
+    if (statusFilter.value === 'degraded' && !isRoleDegraded(r)) return false
     if (statusFilter.value === 'disabled' && r.enabled) return false
     if (!q) return true
     if (r.name.toLowerCase().includes(q)) return true
@@ -795,6 +990,7 @@ function openEditModal(r: AccountRoleProfile) {
     persona_prompt: r.persona_prompt || '',
     target_groups: (r.target_groups || []).map((t) => ({ ...t })),
     remark: r.remark || '',
+    standby_tag: r.standby_tag || '',
     schedule_enabled: Boolean(r.schedule_enabled),
     schedule_time: r.schedule_time || '',
     schedule_weekdays: [...(r.schedule_weekdays || [])],
@@ -843,6 +1039,8 @@ function openEditModal(r: AccountRoleProfile) {
     collector_review_mode: Boolean(r.collector_review_mode),
     collector_notify_webhook: Boolean(r.collector_notify_webhook),
     collector_notify_bot_id: r.collector_notify_bot_id || '',
+    collector_followup_role_id: r.collector_followup_role_id || '',
+    collector_followup_delay_secs: r.collector_followup_delay_secs || 180,
   }
   accPickerSearch.value = ''
   accPickerTag.value = ''
@@ -953,6 +1151,7 @@ async function submitRoleForm() {
     persona_prompt: f.persona_prompt.trim(),
     target_groups: f.target_groups.map((t) => ({ ...t })),
     remark: f.remark.trim(),
+    standby_tag: f.standby_tag.trim(),
     schedule_enabled: f.schedule_enabled,
     schedule_time: f.schedule_time.trim(),
     schedule_weekdays: Array.from(new Set(f.schedule_weekdays)).sort((a, b) => a - b),
@@ -1001,6 +1200,8 @@ async function submitRoleForm() {
     collector_review_mode: f.collector_review_mode,
     collector_notify_webhook: f.collector_notify_webhook,
     collector_notify_bot_id: f.collector_notify_bot_id.trim(),
+    collector_followup_role_id: f.collector_followup_role_id.trim(),
+    collector_followup_delay_secs: Math.max(30, Math.min(1800, Number(f.collector_followup_delay_secs) || 180)),
   }
 
   saving.value = true
@@ -1220,6 +1421,40 @@ function consumeDraftAccounts() {
   }
 }
 
+function consumeDraftInvite() {
+  const payload = store.rolesDraftInvite
+  if (!payload) return
+  store.rolesDraftInvite = null
+  const healthyIds = store.accounts
+    .filter((a) => !isAccountUnavailable(a.status))
+    .slice(0, 2)
+    .map((a) => a.id)
+  openCreateModal('inviter', healthyIds)
+  if (payload.targets.length > 0) {
+    form.value.invite_targets_text = payload.targets.join('\n')
+  }
+  if (payload.leadTag) {
+    form.value.invite_lead_tag = payload.leadTag
+  }
+  toast(`已从 CRM 带入 ${payload.targets.length} 条高意向目标，请选择目标群组后保存`, 'info')
+}
+
+function consumeDraftTargetGroups() {
+  const payload = store.rolesDraftTargetGroups
+  if (!payload) return
+  store.rolesDraftTargetGroups = null
+  const uniqueAccIds = Array.from(
+    new Set(payload.targets.map((t) => t.account_id).filter(Boolean)),
+  )
+  openCreateModal(payload.roleType, uniqueAccIds)
+  form.value.target_groups = payload.targets.map((t) => ({ ...t }))
+  const roleLabel = payload.roleType === 'engager' ? '气氛活跃员' : '每日信息收集员'
+  toast(
+    `已从群组资产库带入 ${payload.targets.length} 个防撞车目标群与 ${uniqueAccIds.length} 个执行账号（${roleLabel}）`,
+    'success',
+  )
+}
+
 async function consumeOpenDraftsIntent() {
   if (!store.rolesOpenDrafts) return
   store.rolesOpenDrafts = false
@@ -1231,6 +1466,29 @@ async function consumeOpenDraftsIntent() {
   if (!isUnmounted) openDraftsReview()
 }
 
+function consumeRolesPresetSearch() {
+  const q = store.rolesPresetSearch.trim()
+  if (!q) return
+  store.rolesPresetSearch = ''
+  roleTypeFilter.value = 'all'
+  statusFilter.value = 'all'
+  search.value = q
+}
+
+function consumeRolesPresetStatus() {
+  const st = store.rolesPresetStatus
+  if (!st) return
+  store.rolesPresetStatus = ''
+  roleTypeFilter.value = 'all'
+  search.value = ''
+  statusFilter.value = st
+}
+
+function jumpToRoleLogs() {
+  store.logsPresetFilter = { quickPreset: 'roles', autoQuery: true }
+  emit('navigate', 'logs')
+}
+
 onMounted(() => {
   refreshAccountRoles()
     .then(() => {
@@ -1238,6 +1496,10 @@ onMounted(() => {
     })
     .catch(() => {})
   consumeDraftAccounts()
+  consumeDraftInvite()
+  consumeDraftTargetGroups()
+  consumeRolesPresetSearch()
+  consumeRolesPresetStatus()
 })
 
 watch(
@@ -1248,9 +1510,37 @@ watch(
 )
 
 watch(
+  () => store.rolesDraftInvite,
+  (v) => {
+    if (v) consumeDraftInvite()
+  },
+)
+
+watch(
+  () => store.rolesDraftTargetGroups,
+  (v) => {
+    if (v) consumeDraftTargetGroups()
+  },
+)
+
+watch(
   () => store.rolesOpenDrafts,
   (v) => {
     if (v) void consumeOpenDraftsIntent()
+  },
+)
+
+watch(
+  () => store.rolesPresetSearch,
+  (v) => {
+    if (v) consumeRolesPresetSearch()
+  },
+)
+
+watch(
+  () => store.rolesPresetStatus,
+  (v) => {
+    if (v) consumeRolesPresetStatus()
   },
 )
 
@@ -1322,6 +1612,15 @@ onBeforeUnmount(() => {
           >
             <Upload class="h-3.5 w-3.5" />
             导入 JSON
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            title="直达审计日志并筛选账号角色、早报收集与接力暖群流水"
+            @click="jumpToRoleLogs"
+          >
+            <History class="h-3.5 w-3.5" />
+            角色流水
           </button>
           <button type="button" class="btn btn-sm" :disabled="refreshing" @click="handleRefresh">
             <RefreshCw class="h-3.5 w-3.5" :class="{ 'animate-spin': refreshing }" />
@@ -1473,11 +1772,12 @@ onBeforeUnmount(() => {
             :options="[
               { value: 'all', label: '全部运行态' },
               { value: 'scheduled', label: '仅定时值守中' },
+              { value: 'degraded', label: `需关注 / 异常 (${degradedRolesCount})` },
               { value: 'disabled', label: '已停用方案' },
             ]"
             size="xs"
             fit
-            :menu-min-width="136"
+            :menu-min-width="156"
           />
         </div>
 
@@ -1816,6 +2116,9 @@ onBeforeUnmount(() => {
                 <span class="rounded bg-[var(--surface)] px-1.5 py-0.5 tabular-nums">
                   表态 {{ r.engage_reaction_probability }}% · 每轮 {{ r.engage_messages_per_run }} 条
                 </span>
+                <span v-if="r.standby_tag" class="rounded bg-[var(--surface)] px-1.5 py-0.5">
+                  热备 #{{ r.standby_tag }}
+                </span>
               </template>
 
               <template v-else>
@@ -1838,6 +2141,12 @@ onBeforeUnmount(() => {
                   <ImageIcon class="h-3 w-3" />
                   封面头图
                 </span>
+                <span v-if="r.collector_followup_role_id" class="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 dark:text-amber-300">
+                  早报联动暖群
+                </span>
+                <span v-if="r.standby_tag" class="rounded bg-[var(--surface)] px-1.5 py-0.5">
+                  热备 #{{ r.standby_tag }}
+                </span>
                 <span v-if="r.collector_review_mode" class="rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-700 dark:text-amber-300">
                   先审后发
                 </span>
@@ -1846,6 +2155,12 @@ onBeforeUnmount(() => {
                 </span>
                 <span v-if="(r.collector_exclude_keywords || []).length > 0" class="rounded bg-[var(--surface)] px-1.5 py-0.5">
                   屏蔽 {{ r.collector_exclude_keywords!.length }} 词
+                </span>
+                <span
+                  v-if="(store.roleDigestSeenCounts[r.id] || 0) > 0"
+                  class="rounded bg-[var(--surface)] px-1.5 py-0.5 tabular-nums text-[var(--muted)]"
+                >
+                  7日防重 {{ store.roleDigestSeenCounts[r.id] }} 篇
                 </span>
                 <button
                   v-if="failingSourcesForRole(r.id).length > 0"
@@ -1967,6 +2282,17 @@ onBeforeUnmount(() => {
             >
               <Eye class="h-3 w-3 text-[var(--accent)]" />
               预览日报
+            </button>
+            <button
+              v-if="r.role_type === 'collector' && (store.roleDigestSeenCounts[r.id] || 0) > 0"
+              type="button"
+              class="btn btn-xs"
+              :disabled="busyRoleId === r.id"
+              title="清空该收集员近 7 天已发资讯去重指纹，便于重新整理重发"
+              @click="clearDigestSeenOnCard(r)"
+            >
+              <RotateCcw class="h-3 w-3" />
+              清空去重 ({{ store.roleDigestSeenCounts[r.id] }})
             </button>
             <button
               type="button"
@@ -2679,6 +3005,29 @@ onBeforeUnmount(() => {
                     日报成功发群后，自动通过所选托管 Bot 向最多 200 位活跃订阅者同步推送一份。
                   </p>
                 </div>
+                <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
+                      早报发布后自动接力暖群（跨角色联动，可选）
+                    </label>
+                    <AppSelect
+                      v-model="form.collector_followup_role_id"
+                      :options="engagerChainOptions"
+                    />
+                  </div>
+                  <div>
+                    <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
+                      接力暖群延迟（秒，30–1800）
+                    </label>
+                    <input
+                      v-model.number="form.collector_followup_delay_secs"
+                      type="number"
+                      min="30"
+                      max="1800"
+                      class="input w-full"
+                    />
+                  </div>
+                </div>
               </div>
             </template>
           </section>
@@ -2808,9 +3157,32 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <div>
-              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">内部备注（可选）</label>
-              <input v-model="form.remark" class="input w-full" placeholder="记录适用项目、负责人或排班说明…" />
+            <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
+                  通用热备替补账号标签（主号掉线/受限时自动拉健康号接管，可选）
+                </label>
+                <input
+                  v-model="form.standby_tag"
+                  class="input w-full"
+                  placeholder="例如：备用池 / 已转正"
+                />
+                <div v-if="allAccountTags.length > 0" class="mt-1 flex flex-wrap gap-1">
+                  <button
+                    v-for="tg in allAccountTags.slice(0, 5)"
+                    :key="tg"
+                    type="button"
+                    class="cursor-pointer rounded bg-[var(--surface-alt)] px-1.5 py-0.5 text-[10.5px] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]"
+                    @click="form.standby_tag = tg"
+                  >
+                    #{{ tg }}
+                  </button>
+                </div>
+              </div>
+              <div>
+                <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">内部备注（可选）</label>
+                <input v-model="form.remark" class="input w-full" placeholder="记录适用项目、负责人或排班说明…" />
+              </div>
             </div>
           </section>
         </div>
@@ -3180,12 +3552,50 @@ onBeforeUnmount(() => {
 
         <div class="grid flex-1 grid-cols-1 overflow-hidden md:grid-cols-3">
           <!-- 左侧草稿列表 -->
-          <div class="max-h-48 space-y-1.5 overflow-y-auto border-b border-[var(--line-subtle)] bg-[var(--surface-alt)]/40 p-3 md:max-h-none md:border-r md:border-b-0">
-            <div v-if="store.roleDigestDrafts.length === 0" class="py-8 text-center text-xs text-[var(--muted)]">
-              暂无日报草稿
+          <div class="max-h-56 space-y-2 overflow-y-auto border-b border-[var(--line-subtle)] bg-[var(--surface-alt)]/40 p-3 md:max-h-none md:border-r md:border-b-0">
+            <div class="flex items-center justify-between gap-1.5">
+              <div class="inline-flex rounded-[6px] bg-[var(--surface)] p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  class="cursor-pointer rounded-[4px] px-2 py-0.5 font-medium transition"
+                  :class="
+                    draftStatusFilter === 'all'
+                      ? 'bg-[var(--ink-field)] text-[var(--ink-field-text)]'
+                      : 'text-[var(--muted)] hover:text-[var(--ink)]'
+                  "
+                  @click="draftStatusFilter = 'all'"
+                >
+                  全部 ({{ store.roleDigestDrafts.length }})
+                </button>
+                <button
+                  type="button"
+                  class="cursor-pointer rounded-[4px] px-2 py-0.5 font-medium transition"
+                  :class="
+                    draftStatusFilter === 'pending'
+                      ? 'bg-[var(--ink-field)] text-[var(--ink-field-text)]'
+                      : 'text-[var(--muted)] hover:text-[var(--ink)]'
+                  "
+                  @click="draftStatusFilter = 'pending'"
+                >
+                  待审 ({{ pendingDrafts.length }})
+                </button>
+              </div>
+              <button
+                v-if="processedDraftsCount > 0"
+                type="button"
+                class="text-[11px] text-[var(--muted)] hover:text-rose-600 dark:hover:text-rose-400"
+                :disabled="draftActionBusy"
+                title="一键清理已发布或已丢弃的历史草稿，仅保留待审草稿"
+                @click="clearProcessedDrafts"
+              >
+                清历史 ({{ processedDraftsCount }})
+              </button>
+            </div>
+            <div v-if="filteredDrafts.length === 0" class="py-8 text-center text-xs text-[var(--muted)]">
+              {{ draftStatusFilter === 'pending' ? '当前无待审日报草稿' : '暂无日报草稿' }}
             </div>
             <button
-              v-for="d in store.roleDigestDrafts"
+              v-for="d in filteredDrafts"
               :key="d.id"
               type="button"
               class="w-full cursor-pointer rounded-[8px] border p-2.5 text-left text-xs transition"
@@ -3238,9 +3648,27 @@ onBeforeUnmount(() => {
               </div>
 
               <div class="flex-1">
-                <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
-                  可在线微调待发正文（审核通过后将严格按此正文群发）
-                </label>
+                <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
+                  <label class="block text-xs font-medium text-[var(--ink-secondary)]">
+                    可在线微调待发正文（审核通过后将严格按此正文群发）
+                  </label>
+                  <div class="flex items-center gap-2 text-[11px] text-[var(--muted)] tabular-nums">
+                    <span :class="draftEditUtf16Len > 16000 ? 'font-semibold text-rose-600 dark:text-rose-400' : ''">
+                      {{ draftEditUtf16Len }} / 16000 字{{
+                        draftEstimatedChunks > 1 ? ` · 自动拆分为 ${draftEstimatedChunks} 条连发` : ''
+                      }}
+                    </span>
+                    <button
+                      v-if="draftEditText.trim()"
+                      type="button"
+                      class="btn btn-xs !py-0"
+                      @click="copyActiveDraftText"
+                    >
+                      <Copy class="h-3 w-3" />
+                      复制
+                    </button>
+                  </div>
+                </div>
                 <textarea
                   v-model="draftEditText"
                   rows="13"
@@ -3334,24 +3762,36 @@ onBeforeUnmount(() => {
                   {{ rec.source_key }}
                 </span>
               </div>
-              <span
-                class="badge shrink-0"
-                :class="
-                  rec.consecutive_failures >= 2
-                    ? 'badge-red'
-                    : rec.consecutive_failures === 1
-                      ? 'badge-amber'
-                      : 'badge-green'
-                "
-              >
-                {{
-                  rec.consecutive_failures >= 2
-                    ? `连续失败 ${rec.consecutive_failures} 次`
-                    : rec.consecutive_failures === 1
-                      ? '最近 1 次失败'
-                      : '抓取正常'
-                }}
-              </span>
+              <div class="flex shrink-0 items-center gap-1.5">
+                <span
+                  class="badge"
+                  :class="
+                    rec.consecutive_failures >= 2
+                      ? 'badge-red'
+                      : rec.consecutive_failures === 1
+                        ? 'badge-amber'
+                        : 'badge-green'
+                  "
+                >
+                  {{
+                    rec.consecutive_failures >= 2
+                      ? `连续失败 ${rec.consecutive_failures} 次`
+                      : rec.consecutive_failures === 1
+                        ? '最近 1 次失败'
+                        : '抓取正常'
+                  }}
+                </span>
+                <button
+                  v-if="rec.consecutive_failures >= 1"
+                  type="button"
+                  class="btn btn-xs text-rose-600 hover:bg-rose-500/10 dark:text-rose-300"
+                  :disabled="pruningHealthSources"
+                  title="从当前收集员角色中直接移除该异常信息源"
+                  @click="pruneSourcesFromHealthModal([rec.source_key])"
+                >
+                  剔除此源
+                </button>
+              </div>
             </div>
             <div class="mt-2 flex flex-wrap items-center gap-3 text-[11px] text-[var(--muted)] tabular-nums">
               <span>最近条数：{{ rec.last_item_count }} 条</span>
@@ -3367,12 +3807,31 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <div class="flex items-center justify-end gap-2 border-t border-[var(--line-subtle)] bg-[var(--surface-alt)]/45 px-5 py-3">
-          <button type="button" class="btn btn-sm" @click="healthModalRole = null">关闭</button>
-          <button type="button" class="btn btn-primary btn-sm" @click="editRoleFromHealthModal">
-            <Pencil class="h-3.5 w-3.5" />
-            去编辑信息源
-          </button>
+        <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line-subtle)] bg-[var(--surface-alt)]/45 px-5 py-3">
+          <div>
+            <button
+              v-if="healthModalFaultyKeys.length > 0"
+              type="button"
+              class="btn btn-danger btn-xs"
+              :disabled="pruningHealthSources"
+              title="从该收集员方案中一键移除所有连续失败 ≥2 次的信息源并同步清除报错预警"
+              @click="pruneSourcesFromHealthModal(healthModalFaultyKeys)"
+            >
+              <Trash2 class="h-3 w-3" />
+              {{
+                pruningHealthSources
+                  ? '剔除中…'
+                  : `一键剔除连续失败源 (${healthModalFaultyKeys.length})`
+              }}
+            </button>
+          </div>
+          <div class="flex items-center gap-2">
+            <button type="button" class="btn btn-sm" @click="healthModalRole = null">关闭</button>
+            <button type="button" class="btn btn-primary btn-sm" @click="editRoleFromHealthModal">
+              <Pencil class="h-3.5 w-3.5" />
+              去编辑信息源
+            </button>
+          </div>
         </div>
       </div>
     </div>

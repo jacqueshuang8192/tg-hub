@@ -291,7 +291,18 @@ pub async fn import_accounts(
             password: connection.password.clone(),
         })?;
     }
-    let import_tags = enforce_scoped_import_tags(&principal, import_tags)?;
+    let mut import_tags = enforce_scoped_import_tags(&principal, import_tags)?;
+    if let Ok(cur_settings) = state.storage.get_settings() {
+        let ntag = cur_settings.auto_nurture_tag.trim().trim_start_matches('#').trim();
+        if cur_settings.auto_nurture_enabled
+            && !ntag.is_empty()
+            && principal.allows_tag(ntag)
+            && !import_tags.iter().any(|t| t.eq_ignore_ascii_case(ntag))
+            && import_tags.len() < 12
+        {
+            import_tags.push(ntag.to_string());
+        }
+    }
     super::ensure_no_cross_tenant_tag_tampering(&state.storage, &principal, &[], &import_tags)?;
 
     let sessions_dir = state.config.sessions_dir();
@@ -873,7 +884,18 @@ pub async fn import_string_sessions(
             "导入初始标签格式无效（请勿仅包含空白、控制字符或 # 符号；不打标签请传空数组 []）",
         ));
     }
-    let import_tags = enforce_scoped_import_tags(&principal, clean_req_tags)?;
+    let mut import_tags = enforce_scoped_import_tags(&principal, clean_req_tags)?;
+    if let Ok(cur_settings) = state.storage.get_settings() {
+        let ntag = cur_settings.auto_nurture_tag.trim().trim_start_matches('#').trim();
+        if cur_settings.auto_nurture_enabled
+            && !ntag.is_empty()
+            && principal.allows_tag(ntag)
+            && !import_tags.iter().any(|t| t.eq_ignore_ascii_case(ntag))
+            && import_tags.len() < 12
+        {
+            import_tags.push(ntag.to_string());
+        }
+    }
     super::ensure_no_cross_tenant_tag_tampering(&state.storage, &principal, &[], &import_tags)?;
     let auto_assign_proxy = req.auto_assign_proxy;
     let sessions_dir = state.config.sessions_dir();

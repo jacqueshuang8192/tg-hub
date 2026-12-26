@@ -7,6 +7,7 @@
  */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
+  AlertTriangle,
   ArrowRightLeft,
   BookOpen,
   Copy,
@@ -45,7 +46,7 @@ const kbBatchToggling = ref(false)
 const kbBatchDeleting = ref(false)
 const selectedKbIds = ref<string[]>([])
 const kbSearch = ref('')
-const kbStatusFilter = ref<'all' | 'enabled' | 'always' | 'disabled'>('all')
+const kbStatusFilter = ref<'all' | 'enabled' | 'always' | 'disabled' | 'dead' | 'conflict'>('all')
 const kbCategoryFilter = ref('')
 const canEditKb = computed(
   () => store.role === 'admin' || (store.role === 'operator' && store.allowedTags.length === 0),
@@ -115,6 +116,84 @@ function toggleKbTestCategory(cat: string) {
 
 const enabledKbCount = computed(() => kbEntries.value.filter((k) => k.enabled).length)
 
+/**
+ * 知识库召回健康体检：
+ * 1) `deadEntryIds`：已启用、非常驻核心背景、但未配置任何检索关键词的「孤岛死条目」（永远无法被客户提问召回）；
+ * 2) `conflictKwsById`：多条启用中的非常驻条目复用了完全相同的归一化检索词，易导致口径混答或挤占 6 条召回槽位。
+ */
+const kbRecallHealth = computed(() => {
+  const deadEntryIds = new Set<string>()
+  const kwOwners = new Map<string, { display: string; ids: string[] }>()
+  for (const k of kbEntries.value) {
+    if (!k.enabled || k.always_include) continue
+    const cleanKws = (k.keywords || []).map((s) => s.trim()).filter(Boolean)
+    if (cleanKws.length === 0) {
+      deadEntryIds.add(k.id)
+      continue
+    }
+    const seenInSelf = new Set<string>()
+    for (const kw of cleanKws) {
+      const norm = kw.toLowerCase()
+      if (!seenInSelf.add(norm)) continue
+      const bucket = kwOwners.get(norm)
+      if (bucket) bucket.ids.push(k.id)
+      else kwOwners.set(norm, { display: kw, ids: [k.id] })
+    }
+  }
+  const conflictKwsById = new Map<string, string[]>()
+  for (const { display, ids } of kwOwners.values()) {
+    if (ids.length < 2) continue
+    for (const id of ids) {
+      const arr = conflictKwsById.get(id)
+      if (arr) arr.push(display)
+      else conflictKwsById.set(id, [display])
+    }
+  }
+  return {
+    deadEntryIds,
+    deadCount: deadEntryIds.size,
+    conflictKwsById,
+    conflictCount: conflictKwsById.size,
+  }
+})
+
+async function promoteDeadKbEntriesToAlwaysInclude() {
+  if (!canEditKb.value || isKbMutationBusy.value) return
+  const targets = kbEntries.value.filter((k) => kbRecallHealth.value.deadEntryIds.has(k.id))
+  if (targets.length === 0) return
+  const ok = await askConfirm({
+    title: `将 ${targets.length} 条无词条目转为常驻背景`,
+    message: `这 ${targets.length} 条已启用知识未填写触发关键词。转为「常驻核心背景」后，每次 AI 回复都会携带它们（若条目较多建议仅挑选核心背景，其余补充关键词）。确认转换？`,
+    confirmText: '确认转为常驻',
+  })
+  if (!ok || isUnmounted) return
+  kbSaving.value = true
+  try {
+    let updated = 0
+    for (const entry of targets) {
+      await api.saveKb({
+        id: entry.id,
+        title: entry.title,
+        category: entry.category,
+        keywords: entry.keywords,
+        content: entry.content,
+        always_include: true,
+        enabled: entry.enabled,
+        priority: entry.priority,
+      })
+      updated += 1
+    }
+    if (isUnmounted) return
+    if (kbStatusFilter.value === 'dead') kbStatusFilter.value = 'all'
+    await loadKbEntries(true)
+    toast(`已将 ${updated} 条无关键词条目设为常驻核心背景`, 'success')
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '批量转换失败', 'error')
+  } finally {
+    if (!isUnmounted) kbSaving.value = false
+  }
+}
+
 const kbCategoriesWithCounts = computed(() => {
   const m = new Map<string, number>()
   for (const k of kbEntries.value) {
@@ -132,6 +211,8 @@ const filteredKbEntries = computed(() => {
     if (kbStatusFilter.value === 'enabled' && !k.enabled) return false
     if (kbStatusFilter.value === 'disabled' && k.enabled) return false
     if (kbStatusFilter.value === 'always' && !k.always_include) return false
+    if (kbStatusFilter.value === 'dead' && !kbRecallHealth.value.deadEntryIds.has(k.id)) return false
+    if (kbStatusFilter.value === 'conflict' && !kbRecallHealth.value.conflictKwsById.has(k.id)) return false
     if (kbCategoryFilter.value && (k.category || '').trim() !== kbCategoryFilter.value) return false
     if (!q) return true
     return (
@@ -748,6 +829,43 @@ async function runKbTest() {
               </button>
             </div>
           </div>
+          <!-- 知识库召回健康体检警示条（无异常时零噪音隐藏） -->
+          <div
+            v-if="kbRecallHealth.deadCount > 0 || kbRecallHealth.conflictCount > 0"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200"
+          >
+            <div class="flex flex-wrap items-center gap-2">
+              <AlertTriangle class="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span class="font-medium">知识库召回体检：</span>
+              <button
+                v-if="kbRecallHealth.deadCount > 0"
+                type="button"
+                class="cursor-pointer rounded bg-rose-500/15 px-2 py-0.5 text-[11px] font-semibold text-rose-700 hover:bg-rose-500/25 dark:text-rose-200"
+                @click="kbStatusFilter = kbStatusFilter === 'dead' ? 'all' : 'dead'"
+              >
+                {{ kbRecallHealth.deadCount }} 条无检索词（无法被召回）
+              </button>
+              <button
+                v-if="kbRecallHealth.conflictCount > 0"
+                type="button"
+                class="cursor-pointer rounded bg-amber-500/20 px-2 py-0.5 text-[11px] font-semibold hover:bg-amber-500/30"
+                @click="kbStatusFilter = kbStatusFilter === 'conflict' ? 'all' : 'conflict'"
+              >
+                {{ kbRecallHealth.conflictCount }} 条存在跨条目重词冲突
+              </button>
+            </div>
+            <button
+              v-if="canEditKb && kbRecallHealth.deadCount > 0"
+              type="button"
+              class="btn btn-xs"
+              :disabled="isKbMutationBusy"
+              title="将无关键词的启用条目一键转为「常驻核心背景」"
+              @click="promoteDeadKbEntriesToAlwaysInclude"
+            >
+              一键设为常驻 ({{ kbRecallHealth.deadCount }})
+            </button>
+          </div>
+
           <!-- 知识库搜索、状态分段与分类筛选栏 -->
           <div v-if="kbEntries.length > 0" class="space-y-2 text-xs">
             <div class="flex flex-wrap items-center justify-between gap-2">
@@ -758,6 +876,8 @@ async function runKbTest() {
                     { k: 'enabled', l: '已启用' },
                     { k: 'always', l: '常驻必带' },
                     { k: 'disabled', l: '已停用' },
+                    ...(kbRecallHealth.deadCount > 0 ? [{ k: 'dead', l: `无词 (${kbRecallHealth.deadCount})` }] : []),
+                    ...(kbRecallHealth.conflictCount > 0 ? [{ k: 'conflict', l: `重词 (${kbRecallHealth.conflictCount})` }] : []),
                   ]"
                   :key="tab.k"
                   type="button"
@@ -921,6 +1041,20 @@ async function runKbTest() {
                   <span class="font-semibold text-[var(--ink)]">{{ k.title }}</span>
                   <span v-if="k.category" class="badge badge-blue">{{ k.category }}</span>
                   <span v-if="k.always_include" class="badge badge-amber">常驻必带</span>
+                  <span
+                    v-if="kbRecallHealth.deadEntryIds.has(k.id)"
+                    class="badge badge-red"
+                    title="该条目已启用但未配置任何检索关键词且非常驻，客户提问永远不会命中它"
+                  >
+                    无检索词 · 无法召回
+                  </span>
+                  <span
+                    v-if="kbRecallHealth.conflictKwsById.has(k.id)"
+                    class="badge badge-amber"
+                    :title="`与其他启用条目共用了相同关键词：${kbRecallHealth.conflictKwsById.get(k.id)?.join('、')}`"
+                  >
+                    重词：{{ kbRecallHealth.conflictKwsById.get(k.id)?.slice(0, 2).join('、') }}
+                  </span>
                 </div>
                 <div v-if="canEditKb" class="flex items-center gap-1">
                   <button

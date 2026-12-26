@@ -7,7 +7,7 @@
  */
 import { computed, nextTick, ref, watch } from 'vue'
 import { Search, X } from 'lucide-vue-next'
-import { api, taskKindName } from '../../api/client'
+import { accountRoleTypeMeta, api, taskKindName } from '../../api/client'
 import { store, toggleTheme } from '../../stores/app'
 
 export interface PaletteNavItem {
@@ -152,6 +152,22 @@ const items = computed<PaletteEntry[]>(() => {
         },
       })
     }
+
+    // 账号角色方案快搜（点击直达账号角色矩阵并自动定位该角色）
+    for (const r of q ? store.accountRoles : store.accountRoles.slice(0, 6)) {
+      const meta = accountRoleTypeMeta(r.role_type)
+      const schedDesc = r.schedule_enabled && r.schedule_time ? `每日 ${r.schedule_time}` : '手动触发'
+      list.push({
+        id: `role:${r.id}`,
+        group: '账号角色方案',
+        title: `${meta.label} · ${r.name}`,
+        desc: `${r.enabled ? '已启用' : '已停用'} · ${schedDesc} · 绑定 ${r.account_ids.length} 号 / ${r.target_groups.length} 群`,
+        run: () => {
+          store.rolesPresetSearch = r.name
+          emit('select-tab', 'roles')
+        },
+      })
+    }
   }
 
   // 高频子模块直达
@@ -253,6 +269,49 @@ const items = computed<PaletteEntry[]>(() => {
         run: () => emit('select-tab', 'roles'),
       },
       {
+        id: 'sub:role_digest_drafts',
+        group: '子模块直达',
+        title: `每日信息收集简报审核草稿箱${(store.roleDigestDrafts || []).filter((d) => d.status === 'pending').length > 0 ? `（待审 ${(store.roleDigestDrafts || []).filter((d) => d.status === 'pending').length}）` : ''}`,
+        desc: '直达账号角色矩阵并打开待审核每日简报草稿箱，支持在线修订后一键群发',
+        run: () => {
+          store.rolesOpenDrafts = true
+          emit('select-tab', 'roles')
+        },
+      },
+      {
+        id: 'sub:bots_chat_inbox',
+        group: '子模块直达',
+        title: `托管 Bot 持久化双向客服对话台${(store.dashboard?.bots_summary?.inbox_unread_count || 0) > 0 ? `（未读 ${store.dashboard?.bots_summary?.inbox_unread_count}）` : ''}`,
+        desc: '跨矩阵统一查看与回复全部托管 Bot 客户私信，支持引用气泡、发图片/文件、AI 润色与一键录入 CRM',
+        run: () => {
+          store.botsPresetAction = {
+            openChatInbox: true,
+            chatInboxAllUnread: (store.dashboard?.bots_summary?.inbox_unread_count || 0) > 0,
+          }
+          emit('select-tab', 'bots')
+        },
+      },
+      {
+        id: 'sub:relay_source_health',
+        group: '子模块直达',
+        title: '7×24 频道搬运监听源健康度与断更诊断',
+        desc: '查看各上游搬运监听源的累计出帖、过滤跳过量、连续报错与 >24h 断更静默状态',
+        run: () => {
+          store.relayOpenSourceHealth = true
+          emit('select-tab', 'channel_relay')
+        },
+      },
+      {
+        id: 'sub:risk_executive_report',
+        group: '子模块直达',
+        title: '全渠道经营复盘报告导出 & 毒代理/号段风控溯源',
+        desc: '按代理供应商批次与导入标签归因封号/受限率，支持导出 Markdown / CSV 经营周报',
+        run: () => {
+          store.dashboardOpenRiskReport = true
+          emit('select-tab', 'dashboard')
+        },
+      },
+      {
         id: 'sub:bots_global_events',
         group: '子模块直达',
         title: '全矩阵多 Bot 聚合实时监控大屏',
@@ -291,27 +350,75 @@ const items = computed<PaletteEntry[]>(() => {
       },
     )
   }
-  list.push({
-    id: 'sub:kb',
-    group: '子模块直达',
-    title: 'AI 企业知识库 (FAQ) 与在线模拟器',
-    desc: '直达知识库配置标准报价/售后口径，自动注入 7×24 自动回复与收件箱 AI 草稿',
-    run: () => {
-      store.autoReplyOpenTab = 'kb'
-      emit('select-tab', 'auto_reply')
-    },
-  })
-  if (store.role === 'admin') {
-    list.push({
-      id: 'sub:apikeys',
+  list.push(
+    {
+      id: 'sub:kb',
       group: '子模块直达',
-      title: '开放 API Key、OpenAPI 3.0 规范与出站 Webhook 集成',
-      desc: '签发 tghub_ 自动化令牌、一键下载 OpenAPI 3.0.3 JSON、查看 HMAC-SHA256 验签文档与投递流水',
+      title: 'AI 企业知识库 (FAQ) 与在线模拟器',
+      desc: '直达知识库配置标准报价/售后口径，自动注入 7×24 自动回复与收件箱 AI 草稿',
       run: () => {
-        store.settingsOpenTab = 'security'
-        emit('select-tab', 'settings')
+        store.autoReplyOpenTab = 'kb'
+        emit('select-tab', 'auto_reply')
       },
-    })
+    },
+    {
+      id: 'sub:unmatched_radar',
+      group: '子模块直达',
+      title: '私聊自动回复 · 未命中盲区提问雷达',
+      desc: '查看 7×24 监听中未命中任何规则的真实客户高频提问，一键转建回复规则或补入 AI 知识库',
+      run: () => {
+        store.autoReplyOpenUnmatched = true
+        emit('select-tab', 'auto_reply')
+      },
+    },
+  )
+  if (store.role !== 'support') {
+    list.push(
+      {
+        id: 'sub:logs_roles',
+        group: '子模块直达',
+        title: '审计日志 · 账号角色矩阵执行流水',
+        desc: '一键筛选拉群专员、气氛活跃员、每日早报收集与接力暖群历史流水',
+        run: () => {
+          store.logsPresetFilter = { quickPreset: 'roles', autoQuery: true }
+          emit('select-tab', 'logs')
+        },
+      },
+      {
+        id: 'sub:logs_nurture',
+        group: '子模块直达',
+        title: '审计日志 · 新号自动孵化与满天毕业流水',
+        desc: '一键筛选自动养号、渐进式新号孵化与满天毕业转正历史流水',
+        run: () => {
+          store.logsPresetFilter = { quickPreset: 'nurture', autoQuery: true }
+          emit('select-tab', 'logs')
+        },
+      },
+    )
+  }
+  if (store.role === 'admin') {
+    list.push(
+      {
+        id: 'sub:monitor_metrics',
+        group: '子模块直达',
+        title: '实时运行遥测、Prometheus 监控与定时自毁队列',
+        desc: '查看 MTProto 连接池水位、角色/Bot/盲区 Prometheus 指标与待自毁消息队列',
+        run: () => {
+          store.settingsOpenTab = 'monitor'
+          emit('select-tab', 'settings')
+        },
+      },
+      {
+        id: 'sub:apikeys',
+        group: '子模块直达',
+        title: '开放 API Key、OpenAPI 3.0 规范与出站 Webhook 集成',
+        desc: '签发 tghub_ 自动化令牌、一键下载 OpenAPI 3.0.3 JSON、查看 HMAC-SHA256 验签文档与投递流水',
+        run: () => {
+          store.settingsOpenTab = 'security'
+          emit('select-tab', 'settings')
+        },
+      },
+    )
   }
 
   if (store.role !== 'support') {

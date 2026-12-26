@@ -1091,6 +1091,154 @@ pub async fn replace_failed_proxies(
     })))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct BatchMigrateProxiesReq {
+    /// 需要迁出绑定账号的源代理节点 ID 列表（如多选高风险节点或共用同一出口 IP 的冗余节点）
+    pub proxy_ids: Vec<String>,
+    /// 禁止作为迁入目标的代理节点 ID 列表（如撞 IP 组中保留的主节点，防止账号又迁回同一公网出口 IP）
+    #[serde(default)]
+    pub exclude_proxy_ids: Vec<String>,
+}
+
+/// 批量迁移指定代理节点集合上的全部受权活跃账号至其他健康代理，并严格避开 `exclude_proxy_ids`（用于撞 IP 冗余隔离与多选节点分流）。
+pub async fn migrate_proxies_batch(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<BatchMigrateProxiesReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if req.proxy_ids.len() > 500 || req.exclude_proxy_ids.len() > 500 {
+        return Err(AppError::bad_request("单次批量迁移代理节点数量最多支持 500 条"));
+    }
+    let source_ids: HashSet<String> = req
+        .proxy_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if source_ids.is_empty() {
+        return Err(AppError::bad_request("请至少指定一条需要迁移绑定账号的代理节点"));
+    }
+    let extra_exclude_ids: HashSet<String> = req
+        .exclude_proxy_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let storage = state.storage.clone();
+    let principal_for_blocking = principal.clone();
+
+    let (migrated_accounts, details) = tokio::task::spawn_blocking(
+        move || -> AppResult<(Vec<crate::models::AccountRecord>, Vec<serde_json::Value>)> {
+            let pool = storage.list_proxy_pool()?;
+            let source_endpoints: HashSet<String> = pool
+                .iter()
+                .filter(|p| source_ids.contains(&p.id))
+                .map(ProxyPoolEntry::endpoint_key)
+                .collect();
+            if source_endpoints.is_empty() {
+                return Err(AppError::not_found("未找到指定的源代理节点"));
+            }
+            let mut forbidden_endpoints = source_endpoints.clone();
+            for p in &pool {
+                if extra_exclude_ids.contains(&p.id) {
+                    forbidden_endpoints.insert(p.endpoint_key());
+                }
+            }
+
+            let mut healthy: Vec<ProxyPoolEntry> = pool
+                .iter()
+                .filter(|p| p.status == "ok" && !forbidden_endpoints.contains(&p.endpoint_key()))
+                .cloned()
+                .collect();
+            if healthy.is_empty() {
+                healthy = pool
+                    .iter()
+                    .filter(|p| {
+                        p.status != "failed" && !forbidden_endpoints.contains(&p.endpoint_key())
+                    })
+                    .cloned()
+                    .collect();
+            }
+            if healthy.is_empty() {
+                return Err(AppError::bad_request(
+                    "除待隔离/同出口节点外，代理池中没有可接替的其他健康备用代理，请先补充新出口代理节点",
+                ));
+            }
+
+            let accounts = storage.list_accounts()?;
+            let mut bound_counts = compute_active_proxy_bound_counts(&accounts);
+            let now = now_str();
+            let mut migrated_accounts = Vec::new();
+            let mut details: Vec<serde_json::Value> = Vec::new();
+
+            for acc in accounts {
+                if !principal_for_blocking.allows_account(&acc) {
+                    continue;
+                }
+                if !is_account_active_for_proxy_routing(&acc) {
+                    continue;
+                }
+                let Some(old_ep) = account_proxy_endpoint_key(&acc.connection) else {
+                    continue;
+                };
+                if !source_endpoints.contains(&old_ep) {
+                    continue;
+                }
+                if let Some(c) = bound_counts.get_mut(&old_ep) {
+                    *c = c.saturating_sub(1);
+                }
+                let Some(chosen) = pick_least_loaded_proxy(&healthy, &bound_counts) else {
+                    break;
+                };
+                let new_ep = chosen.endpoint_key();
+                let next_conn = AccountConnection {
+                    mode: ConnectionMode::Proxy,
+                    proxy_type: chosen.proxy_type,
+                    addr: chosen.addr.clone(),
+                    port: chosen.port,
+                    username: chosen.username.clone(),
+                    password: chosen.password.clone(),
+                    password_required: false,
+                };
+                if let Some(fresh) = storage.update_account_connection(&acc.id, &next_conn, &now)? {
+                    *bound_counts.entry(new_ep.clone()).or_insert(0) += 1;
+                    details.push(json!({
+                        "account_id": fresh.id,
+                        "phone": fresh.phone,
+                        "from": old_ep,
+                        "to": new_ep,
+                    }));
+                    migrated_accounts.push(fresh);
+                }
+            }
+            Ok((migrated_accounts, details))
+        },
+    )
+    .await
+    .map_err(|e| AppError::internal(format!("批量迁移代理绑定账号线程异常: {e}")))??;
+
+    let replaced = migrated_accounts.len();
+    for acc in &migrated_accounts {
+        let _ = state.history_pool.evict(&acc.id).await;
+        state.tasks.emit_account(acc);
+    }
+
+    if replaced > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            "批量迁移代理绑号",
+            "成功",
+            &format!("已将 {replaced} 个账号从指定/撞IP代理节点平滑分流至独立健康代理"),
+            &principal.username,
+        );
+    }
+    Ok(Json(json!({
+        "replaced": replaced,
+        "details": details,
+    })))
+}
+
 /// 批量清理状态为 `failed` 且当前未绑定任何账号的闲置失效代理节点（安全保护仍在使用的节点；标签隔离主体无权操作全局池）。
 pub async fn prune_failed_proxies(
     State(state): State<AppState>,

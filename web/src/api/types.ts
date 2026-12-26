@@ -249,6 +249,12 @@ export interface AppSettings {
   global_daily_invite_limit?: number
   new_account_protect_days?: number
   new_account_quota_percent?: number
+  auto_nurture_enabled?: boolean
+  auto_nurture_tag?: string
+  auto_nurture_graduate_days?: number
+  auto_nurture_graduate_tag?: string
+  auto_nurture_channels?: string[]
+  auto_nurture_daily_time?: string
   daily_digest_enabled?: boolean
   daily_digest_time?: string
   event_webhook_url?: string
@@ -314,6 +320,10 @@ export interface DedupEntry {
   status: string
   sender_id: number
   updated: string
+  username?: string
+  name?: string
+  crm_tag?: string
+  crm_status?: string
 }
 
 export interface DailyStatPoint {
@@ -618,6 +628,12 @@ export interface SystemMetricsSnapshot {
   bots_high_churn?: number
   bot_subscribers_total?: number
   pending_bot_auto_deletes?: number
+  bot_inbox_unread_total?: number
+  account_roles_total?: number
+  account_roles_scheduled?: number
+  role_pending_drafts_total?: number
+  auto_reply_unmatched_queries_total?: number
+  relay_broken_sources_total?: number
   webhook_recent_ok: number
   webhook_recent_failed: number
 }
@@ -683,6 +699,9 @@ export interface SqliteMigrationReport {
   managed_bots?: number
   bot_subscribers?: number
   account_roles?: number
+  role_digest_drafts?: number
+  bot_chat_messages?: number
+  lead_timeline_events?: number
 }
 
 export interface BackupRestoreReport {
@@ -707,6 +726,9 @@ export interface BackupRestoreReport {
   managed_bots?: number
   bot_subscribers?: number
   account_roles?: number
+  role_digest_drafts?: number
+  bot_chat_messages?: number
+  lead_timeline_events?: number
 }
 
 export interface DbCompactReport {
@@ -746,6 +768,9 @@ export interface BackupInspectReport {
   managed_bots?: number
   bot_subscribers?: number
   account_roles?: number
+  role_digest_drafts?: number
+  bot_chat_messages?: number
+  lead_timeline_events?: number
 }
 
 export interface DialogFolderInfo {
@@ -1008,8 +1033,29 @@ export interface LeadPoolEntry {
   follow_up_count?: number
   last_contacted_at?: string
   last_variant?: string
+  intent_score?: number
+  timeline_count?: number
+  recent_timeline?: LeadTimelineEvent[]
   created_at: string
   updated_at: string
+}
+
+export interface LeadTimelineEvent {
+  id: string
+  user_id: number
+  event_type: string
+  title: string
+  detail: string
+  actor: string
+  created_at: string
+}
+
+export interface LeadTimelineResponse {
+  user_id: number
+  lead: LeadPoolEntry
+  intent_score: number
+  is_blacklisted: boolean
+  events: LeadTimelineEvent[]
 }
 
 export interface LeadFunnelStats {
@@ -1295,6 +1341,7 @@ export interface DashboardData {
     blocked_subscribers?: number
     total_received?: number
     total_sent?: number
+    inbox_unread_count?: number
     top_bots?: {
       id: string
       label: string
@@ -1790,6 +1837,7 @@ export interface AccountRoleProfile {
   persona_prompt: string
   target_groups: BroadcastTarget[]
   remark: string
+  standby_tag?: string
   schedule_enabled: boolean
   schedule_time: string
   schedule_jitter_mins?: number
@@ -1842,6 +1890,8 @@ export interface AccountRoleProfile {
   collector_notify_webhook?: boolean
   collector_notify_bot_id?: string
   collector_cover_image_url?: string
+  collector_followup_role_id?: string
+  collector_followup_delay_secs?: number
   // Runtime stats
   last_run_at: string
   last_run_slot: string
@@ -1860,6 +1910,7 @@ export interface SaveAccountRolePayload {
   persona_prompt?: string
   target_groups?: BroadcastTarget[]
   remark?: string
+  standby_tag?: string
   schedule_enabled?: boolean
   schedule_time?: string
   schedule_jitter_mins?: number
@@ -1908,6 +1959,102 @@ export interface SaveAccountRolePayload {
   collector_notify_webhook?: boolean
   collector_notify_bot_id?: string
   collector_cover_image_url?: string
+  collector_followup_role_id?: string
+  collector_followup_delay_secs?: number
+}
+
+export interface BotChatMessageRecord {
+  id: string
+  bot_id: string
+  chat_id: number
+  chat_title: string
+  username: string
+  direction: 'in' | 'out' | string
+  sender_name: string
+  kind: string
+  text: string
+  media_label: string
+  tg_message_id?: number | null
+  read: boolean
+  created_at: string
+}
+
+export interface BotChatThreadSummary {
+  bot_id: string
+  bot_name: string
+  bot_username: string
+  chat_id: number
+  chat_title: string
+  username: string
+  chat_type: string
+  tags: string[]
+  blocked: boolean
+  unread_count: number
+  last_message: string
+  last_direction: string
+  last_at: string
+  message_count: number
+}
+
+export interface BotInboxThreadsResponse {
+  threads: BotChatThreadSummary[]
+  total_threads: number
+  total_unread: number
+}
+
+export interface BotInboxMessagesResponse {
+  bot_id: string
+  chat_id: number
+  messages: BotChatMessageRecord[]
+  subscriber?: BotSubscriberRecord | null
+  crm_lead?: LeadPoolEntry | null
+}
+
+export interface NurtureRunResult {
+  ok: boolean
+  nurture_tag: string
+  graduate_tag: string
+  graduate_days: number
+  graduated_count: number
+  graduated_ids: string[]
+  remaining_nurture_count: number
+  stage_channels: number
+  stage_react_prob: number
+  warmup_task_id?: string | null
+}
+
+export interface ProxyBatchRiskRow {
+  group_label: string
+  proxy_count: number
+  failed_proxies: number
+  bound_accounts: number
+  healthy_accounts: number
+  restricted_accounts: number
+  dead_accounts: number
+  risk_rate_pct: number
+}
+
+export interface TagSurvivalRow {
+  tag: string
+  total_accounts: number
+  healthy_accounts: number
+  restricted_accounts: number
+  dead_accounts: number
+  survival_rate_pct: number
+  avg_age_days: number
+}
+
+export interface RiskAttributionReport {
+  days: number
+  generated_at: string
+  total_accounts: number
+  healthy_accounts: number
+  restricted_accounts: number
+  dead_accounts: number
+  overall_survival_pct: number
+  proxy_batch_risk: ProxyBatchRiskRow[]
+  tag_survival_risk: TagSurvivalRow[]
+  channel_summary: Record<string, any>
 }
 
 export interface RoleDigestDraft {
@@ -1974,6 +2121,7 @@ export interface AccountRolesListResponse {
   running_role_ids: string[]
   account_roles_map: Record<string, AccountRoleBadge[]>
   invite_ledger_counts?: Record<string, number>
+  digest_seen_counts?: Record<string, number>
   conflicts?: AccountRoleConflict[]
   source_health_map?: Record<string, RoleSourceHealthRecord[]>
   drafts?: RoleDigestDraft[]
@@ -2013,6 +2161,102 @@ export interface RoleEngagePreviewResult {
   ai_note?: string | null
   fallback_sample?: string | null
   sample_emoji?: string | null
+}
+
+export interface AutoReplyUnmatchedEntry {
+  norm_key: string
+  sample_text: string
+  hit_count: number
+  scene: string
+  last_sender: string
+  last_account_id: string
+  last_account_label: string
+  first_seen_at: string
+  last_seen_at: string
+}
+
+export interface AutoReplyUnmatchedListResponse {
+  items: AutoReplyUnmatchedEntry[]
+  total_items: number
+  total_hits: number
+}
+
+export interface BroadcastPrecheckIssue {
+  index: number
+  account_id: string
+  account_label: string
+  group_id: number
+  group_title: string
+  severity: 'error' | 'warn' | string
+  code:
+    | 'dead_account'
+    | 'restricted_account'
+    | 'quota_exhausted'
+    | 'cannot_post'
+    | 'not_in_group'
+    | 'duplicate_group'
+    | string
+  reason: string
+}
+
+export interface BroadcastPrecheckResult {
+  ok: boolean
+  total_targets: number
+  healthy_ready: number
+  blocking_count: number
+  warning_count: number
+  duplicate_collisions: number
+  clean_indices: number[]
+  issues: BroadcastPrecheckIssue[]
+}
+
+export interface DirectListPrecheckIssue {
+  raw: string
+  code: 'invalid' | 'duplicate' | 'blacklisted' | 'already_sent' | 'crm_completed' | string
+  reason: string
+}
+
+export interface DirectListPrecheckResult {
+  ok: boolean
+  total_lines: number
+  valid_unique: number
+  invalid_count: number
+  duplicate_count: number
+  blacklisted_count: number
+  already_sent_count: number
+  crm_completed_count: number
+  clean_count: number
+  clean_targets: string[]
+  sender_healthy_count: number
+  sender_unlimited: boolean
+  sender_remaining_quota: number | null
+  issues: DirectListPrecheckIssue[]
+}
+
+export type AiPolishStyle = 'professional' | 'persuasive' | 'concise' | 'polite_decline'
+
+export interface RelaySourceHealthItem {
+  source_key: string
+  group_id: number
+  topic_id?: number | null
+  group_title: string
+  account_id: string
+  account_label: string
+  relayed_count: number
+  skipped_count: number
+  consecutive_errors: number
+  last_post_at: string
+  last_checked_at: string
+  last_error: string
+  silent_hours?: number | null
+}
+
+export interface RelaySourceHealthResponse {
+  ok: boolean
+  total_sources: number
+  error_sources: number
+  silent_24h_sources: number
+  items: RelaySourceHealthItem[]
 }
 
 

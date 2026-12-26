@@ -42,6 +42,32 @@ import SettingsDbBackupSection from '../components/settings/SettingsDbBackupSect
 import SettingsRbacApiSection from '../components/settings/SettingsRbacApiSection.vue'
 import { askConfirm, store, toast } from '../stores/app'
 
+const emit = defineEmits<{ (e: 'navigate', tab: string): void }>()
+
+function jumpToOpsTab(
+  tab: string,
+  opts?: {
+    botAllUnread?: boolean
+    openRoleDrafts?: boolean
+    openUnmatched?: boolean
+    openRelayHealth?: boolean
+  },
+) {
+  if (opts?.botAllUnread) {
+    store.botsPresetAction = { openChatInbox: true, chatInboxAllUnread: true }
+  }
+  if (opts?.openRoleDrafts) {
+    store.rolesOpenDrafts = true
+  }
+  if (opts?.openUnmatched) {
+    store.autoReplyOpenUnmatched = true
+  }
+  if (opts?.openRelayHealth) {
+    store.relayOpenSourceHealth = true
+  }
+  emit('navigate', tab)
+}
+
 const draft = ref<AppSettings>({
   proxy_mode: 'direct',
   proxy_type: 'socks5',
@@ -85,6 +111,12 @@ const draft = ref<AppSettings>({
   global_daily_invite_limit: 0,
   new_account_protect_days: 0,
   new_account_quota_percent: 40,
+  auto_nurture_enabled: false,
+  auto_nurture_tag: '孵化中',
+  auto_nurture_graduate_days: 7,
+  auto_nurture_graduate_tag: '已转正',
+  auto_nurture_channels: ['@telegram', '@durov'],
+  auto_nurture_daily_time: '11:00',
   daily_digest_enabled: false,
   daily_digest_time: '21:30',
   event_webhook_url: '',
@@ -92,6 +124,8 @@ const draft = ref<AppSettings>({
   event_webhook_events: ['inbound_dm', 'lead_created', 'lead_status_changed', 'task_finished', 'account_error', 'follow_up_due'],
 })
 const exclText = ref('')
+const nurtureChannelsText = ref('@telegram\n@durov')
+const runningNurtureCheck = ref(false)
 const saving = ref(false)
 const showEventWebhookPanel = ref(false)
 
@@ -127,7 +161,10 @@ const EVENT_WEBHOOK_OPTIONS = [
   { key: 'lead_status_changed', label: 'CRM 状态变更 (lead_status_changed)' },
   { key: 'task_finished', label: '任务执行完结 (task_finished)' },
   { key: 'account_error', label: '账号异常熔断 (account_error)' },
+  { key: 'account_graduated', label: '新号养号毕业转正 (account_graduated)' },
   { key: 'follow_up_due', label: '客服回访提醒到期 (follow_up_due)' },
+  { key: 'role_digest_draft_ready', label: '收集员早报待审草稿就绪 (role_digest_draft_ready)' },
+  { key: 'role_digest_published', label: '收集员每日早报已发布 (role_digest_published)' },
   { key: 'bot_message', label: 'Bot 收到消息 (bot_message)' },
   { key: 'bot_callback', label: 'Bot 内联按钮回调 (bot_callback)' },
   { key: 'bot_join_request', label: 'Bot 收到入群/频道申请 (bot_join_request)' },
@@ -660,6 +697,7 @@ function cloneSettings(s: AppSettings): AppSettings {
     archive_exclusions: [...(s.archive_exclusions || [])],
     notify_events: [...(s.notify_events || [])],
     event_webhook_events: [...(s.event_webhook_events || [])],
+    auto_nurture_channels: [...(s.auto_nurture_channels || ['@telegram', '@durov'])],
   }
 }
 
@@ -669,7 +707,7 @@ function parseOptionalNum(v: unknown): number | null {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : null
 }
 
-function normalizeSettingsComparable(s: AppSettings, exclusions: string[]): string {
+function normalizeSettingsComparable(s: AppSettings, exclusions: string[], nurtureChans?: string[]): string {
   return JSON.stringify({
     ...s,
     group_interval_max: parseOptionalNum(s.group_interval_max),
@@ -677,6 +715,7 @@ function normalizeSettingsComparable(s: AppSettings, exclusions: string[]): stri
     notify_events: [...(s.notify_events || [])].sort(),
     event_webhook_events: [...(s.event_webhook_events || [])].sort(),
     archive_exclusions: exclusions,
+    auto_nurture_channels: nurtureChans ?? [...(s.auto_nurture_channels || [])],
   })
 }
 
@@ -689,13 +728,19 @@ watch(
         .split('\n')
         .map((x) => x.trim())
         .filter(Boolean)
-      const draftHasLocalEdits = normalizeSettingsComparable(draft.value, curExcl) !== lastSyncedComparable
+      const curNur = nurtureChannelsText.value
+        .split(/\r?\n/)
+        .map((x) => x.trim())
+        .filter(Boolean)
+      const draftHasLocalEdits = normalizeSettingsComparable(draft.value, curExcl, curNur) !== lastSyncedComparable
       if (draftHasLocalEdits) return
     }
     draft.value = cloneSettings(s)
     exclText.value = (s.archive_exclusions || []).join('\n')
+    nurtureChannelsText.value = (s.auto_nurture_channels?.length ? s.auto_nurture_channels : ['@telegram', '@durov']).join('\n')
     const baseExcl = (s.archive_exclusions || []).map((x) => x.trim()).filter(Boolean)
-    lastSyncedComparable = normalizeSettingsComparable(s, baseExcl)
+    const baseNur = (s.auto_nurture_channels || []).map((x) => x.trim()).filter(Boolean)
+    lastSyncedComparable = normalizeSettingsComparable(s, baseExcl, baseNur)
     settingsSyncedOnce = true
   },
   { immediate: true },
@@ -707,10 +752,15 @@ const hasUnsavedChanges = computed(() => {
     .split('\n')
     .map((x) => x.trim())
     .filter(Boolean)
+  const curNur = nurtureChannelsText.value
+    .split(/\r?\n/)
+    .map((x) => x.trim())
+    .filter(Boolean)
   const baseExcl = (store.settings.archive_exclusions || []).map((x) => x.trim()).filter(Boolean)
+  const baseNur = (store.settings.auto_nurture_channels || []).map((x) => x.trim()).filter(Boolean)
   return (
-    normalizeSettingsComparable(draft.value, curExcl) !==
-    normalizeSettingsComparable(store.settings, baseExcl)
+    normalizeSettingsComparable(draft.value, curExcl, curNur) !==
+    normalizeSettingsComparable(store.settings, baseExcl, baseNur)
   )
 })
 
@@ -718,12 +768,38 @@ function discardChanges() {
   if (!store.settings) return
   draft.value = cloneSettings(store.settings)
   exclText.value = (store.settings.archive_exclusions || []).join('\n')
+  nurtureChannelsText.value = (store.settings.auto_nurture_channels?.length ? store.settings.auto_nurture_channels : ['@telegram', '@durov']).join('\n')
   const baseExcl = (store.settings.archive_exclusions || []).map((x) => x.trim()).filter(Boolean)
-  lastSyncedComparable = normalizeSettingsComparable(store.settings, baseExcl)
+  const baseNur = (store.settings.auto_nurture_channels || []).map((x) => x.trim()).filter(Boolean)
+  lastSyncedComparable = normalizeSettingsComparable(store.settings, baseExcl, baseNur)
   ++proxyTestSeq
   testingProxy.value = false
   testResult.value = null
   toast('已还原为上次保存的配置', 'info')
+}
+
+const currentNurtureAccountsCount = computed(() => {
+  const ntag = String(draft.value.auto_nurture_tag || '孵化中').trim().replace(/^#/, '').toLowerCase()
+  if (!ntag) return 0
+  return store.accounts.filter((a) =>
+    (a.tags || []).some((t) => t.trim().replace(/^#/, '').toLowerCase() === ntag),
+  ).length
+})
+
+async function triggerManualNurtureCheck(triggerWarmup: boolean) {
+  if (runningNurtureCheck.value) return
+  runningNurtureCheck.value = true
+  try {
+    const res = await api.runAccountNurtureCheck(triggerWarmup)
+    if (isUnmounted) return
+    const gradNote = res.graduated_count > 0 ? `已转正毕业 ${res.graduated_count} 个号` : '暂无满天可毕业账号'
+    const wuNote = res.warmup_task_id ? `，并启动渐进养号（浏览 ${res.stage_channels} 频道 / 表态 ${res.stage_react_prob}%）` : ''
+    toast(`新号孵化验收完成：${gradNote}，当前仍在孵化 ${res.remaining_nurture_count} 个${wuNote}`, 'success')
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '触发新号孵化验收失败', 'error')
+  } finally {
+    if (!isUnmounted) runningNurtureCheck.value = false
+  }
 }
 
 function safeNonNegInt(v: unknown, fallback = 0, max = 100000): number {
@@ -798,6 +874,15 @@ async function save() {
       global_daily_invite_limit: safeNonNegInt(draft.value.global_daily_invite_limit, 0, 10000),
       new_account_protect_days: safeNonNegInt(draft.value.new_account_protect_days, 0, 365),
       new_account_quota_percent: quotaPct,
+      auto_nurture_enabled: Boolean(draft.value.auto_nurture_enabled),
+      auto_nurture_tag: String(draft.value.auto_nurture_tag || '孵化中').trim() || '孵化中',
+      auto_nurture_graduate_days: Math.max(1, Math.min(90, safeNonNegInt(draft.value.auto_nurture_graduate_days, 7, 90))),
+      auto_nurture_graduate_tag: String(draft.value.auto_nurture_graduate_tag || '').trim(),
+      auto_nurture_daily_time: String(draft.value.auto_nurture_daily_time || '11:00').trim() || '11:00',
+      auto_nurture_channels: nurtureChannelsText.value
+        .split(/\r?\n/)
+        .map((x) => x.trim())
+        .filter(Boolean),
       notify_events: [...(draft.value.notify_events || [])],
       event_webhook_events: [...(draft.value.event_webhook_events || [])],
       archive_exclusions: exclText.value
@@ -1303,6 +1388,76 @@ async function submitPasswordChange() {
               max="100"
               class="input tabular-nums !bg-[var(--surface)]"
             />
+          </div>
+        </div>
+
+        <!-- 新号渐进式自动孵化与转正毕业流水线 -->
+        <div class="mt-3 space-y-3 rounded-[9px] border border-[var(--line-subtle)] bg-[var(--surface)] p-3.5 text-xs">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div class="flex items-center gap-2 font-semibold text-[var(--ink)]">
+                <span>新号渐进式自动孵化与转正流水线</span>
+                <span class="badge badge-blue tabular-nums">当前孵化中 {{ currentNurtureAccountsCount }} 号</span>
+              </div>
+              <p class="mt-0.5 text-[11px] text-[var(--muted)]">
+                开启后，新导入/登录账号自动打孵化标签并按龄段渐进养号（0–2天只读 → 3天起轻度表态），满天数且无异常自动转正换标。
+              </p>
+            </div>
+            <label class="flex cursor-pointer items-center gap-2 font-medium text-[var(--ink)]">
+              <input v-model="draft.auto_nurture_enabled" type="checkbox" />
+              <span>启用自动孵化流水线</span>
+            </label>
+          </div>
+
+          <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <div>
+              <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">孵化期标签</label>
+              <input v-model="draft.auto_nurture_tag" class="input w-full" placeholder="孵化中" />
+            </div>
+            <div>
+              <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">健康满天毕业 (1–90)</label>
+              <input v-model.number="draft.auto_nurture_graduate_days" type="number" min="1" max="90" class="input w-full tabular-nums" />
+            </div>
+            <div>
+              <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">转正新标签（可留空）</label>
+              <input v-model="draft.auto_nurture_graduate_tag" class="input w-full" placeholder="已转正" />
+            </div>
+            <div>
+              <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">每日自动执行时间</label>
+              <input v-model="draft.auto_nurture_daily_time" class="input mono w-full" placeholder="11:00" />
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-end justify-between gap-3">
+            <div class="min-w-[240px] flex-1">
+              <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">
+                每日渐进养号浏览公开频道（每行一个）
+              </label>
+              <textarea
+                v-model="nurtureChannelsText"
+                rows="2"
+                class="input mono w-full text-xs"
+                placeholder="@telegram&#10;@durov"
+              ></textarea>
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                class="btn btn-xs"
+                :disabled="runningNurtureCheck"
+                @click="triggerManualNurtureCheck(false)"
+              >
+                {{ runningNurtureCheck ? '验收中…' : '立即验收转正' }}
+              </button>
+              <button
+                type="button"
+                class="btn btn-primary btn-xs"
+                :disabled="runningNurtureCheck"
+                @click="triggerManualNurtureCheck(true)"
+              >
+                验收并跑渐进养号
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -1920,6 +2075,15 @@ async function submitPasswordChange() {
                 <span class="text-[var(--muted)]">
                   累计订阅 {{ (systemMetrics.bot_subscribers_total ?? 0).toLocaleString() }}
                 </span>
+                <button
+                  v-if="(systemMetrics.bot_inbox_unread_total ?? 0) > 0"
+                  type="button"
+                  class="cursor-pointer font-medium text-amber-700 hover:underline dark:text-amber-300"
+                  title="点击跳转至多 Bot 客服收件箱处理未读消息"
+                  @click="jumpToOpsTab('bots', { botAllUnread: true })"
+                >
+                  待回未读 {{ systemMetrics.bot_inbox_unread_total }} 条 →
+                </button>
                 <span
                   v-if="(systemMetrics.pending_bot_auto_deletes ?? 0) > 0"
                   class="text-amber-700 dark:text-amber-300"
@@ -1932,6 +2096,70 @@ async function submitPasswordChange() {
                 >
                   高退订预警 {{ systemMetrics.bots_high_churn }} 个
                 </span>
+              </div>
+            </div>
+          </div>
+          <div class="col-span-2 rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2.5 sm:col-span-4">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="text-[11px] font-medium text-[var(--muted)]">角色矩阵与自动化运维盲区遥测（Prometheus 已暴露）</div>
+              <div class="flex flex-wrap items-center gap-x-4 gap-y-1 tabular-nums text-xs">
+                <button
+                  type="button"
+                  class="cursor-pointer font-semibold text-[var(--ink)] hover:text-[var(--accent)]"
+                  title="点击进入账号角色矩阵"
+                  @click="jumpToOpsTab('roles')"
+                >
+                  角色编排 {{ systemMetrics.account_roles_total ?? 0 }} 套（定时 {{ systemMetrics.account_roles_scheduled ?? 0 }}）
+                </button>
+                <button
+                  type="button"
+                  class="cursor-pointer hover:underline"
+                  :class="
+                    (systemMetrics.role_pending_drafts_total ?? 0) > 0
+                      ? 'font-medium text-amber-700 dark:text-amber-300'
+                      : 'text-[var(--muted)]'
+                  "
+                  title="点击进入账号角色矩阵并打开待审日报草稿箱"
+                  @click="
+                    jumpToOpsTab('roles', {
+                      openRoleDrafts: (systemMetrics.role_pending_drafts_total ?? 0) > 0,
+                    })
+                  "
+                >
+                  待审简报草稿 {{ systemMetrics.role_pending_drafts_total ?? 0 }} 份
+                </button>
+                <button
+                  type="button"
+                  class="cursor-pointer hover:underline"
+                  :class="
+                    (systemMetrics.auto_reply_unmatched_queries_total ?? 0) > 0
+                      ? 'font-medium text-amber-700 dark:text-amber-300'
+                      : 'text-[var(--muted)]'
+                  "
+                  @click="
+                    jumpToOpsTab('auto_reply', {
+                      openUnmatched: (systemMetrics.auto_reply_unmatched_queries_total ?? 0) > 0,
+                    })
+                  "
+                >
+                  高频未命中盲区 {{ systemMetrics.auto_reply_unmatched_queries_total ?? 0 }} 类
+                </button>
+                <button
+                  type="button"
+                  class="cursor-pointer hover:underline"
+                  :class="
+                    (systemMetrics.relay_broken_sources_total ?? 0) > 0
+                      ? 'font-medium text-rose-600 dark:text-rose-400'
+                      : 'text-[var(--muted)]'
+                  "
+                  @click="
+                    jumpToOpsTab('channel_relay', {
+                      openRelayHealth: (systemMetrics.relay_broken_sources_total ?? 0) > 0,
+                    })
+                  "
+                >
+                  连续报错搬运源 {{ systemMetrics.relay_broken_sources_total ?? 0 }} 个
+                </button>
               </div>
             </div>
           </div>

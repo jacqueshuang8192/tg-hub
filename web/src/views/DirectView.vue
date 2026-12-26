@@ -4,6 +4,7 @@
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
+  AlertTriangle,
   ChevronDown,
   Clock,
   Copy,
@@ -18,7 +19,9 @@ import {
   ShieldCheck,
   Sparkles,
   Trash2,
+  TrendingUp,
   Upload,
+  Users,
   X,
 } from 'lucide-vue-next'
 import {
@@ -32,6 +35,7 @@ import {
   matchesAccountQuery,
   statusBadgeClass,
   type BroadcastTarget,
+  type DirectListPrecheckResult,
   type TaskKind,
 } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
@@ -53,6 +57,20 @@ type DirectMode = 'batch' | 'watch' | 'keyword' | 'list'
 const props = defineProps<{
   mode: DirectMode
 }>()
+
+const emit = defineEmits<{
+  (e: 'navigate', tab: string): void
+}>()
+
+function openLeadInCrmFromDedup(query: string) {
+  showDedupModal.value = false
+  store.leadsPresetFilter = {
+    tab: 'pool',
+    status: 'all',
+    search: query,
+  }
+  emit('navigate', 'leads')
+}
 
 function draftKey(m: DirectMode): string {
   return `tg_panel_draft_direct_${m}`
@@ -182,6 +200,67 @@ const simulateTyping = ref<boolean>(
 const submitting = ref(false)
 const aiGeneratingVariants = ref(false)
 const loadingTargetsFile = ref(false)
+const showCrmPullBar = ref(false)
+const crmPullMinScore = ref<number>(45)
+const crmPullStage = ref<'new' | 'contacted' | 'all_active'>('new')
+const crmPullTag = ref('')
+const crmPullRequireUsername = ref(false)
+const pullingCrmLeads = ref(false)
+
+async function pullDirectTargetsFromCrm() {
+  if (pullingCrmLeads.value || submitting.value) return
+  pullingCrmLeads.value = true
+  try {
+    const res = await api.listLeadPool({
+      status: crmPullStage.value === 'all_active' ? undefined : crmPullStage.value,
+      tag: crmPullTag.value.trim().replace(/^#+/, '') || undefined,
+      require_username: crmPullRequireUsername.value || undefined,
+      limit: 1000,
+    })
+    if (isUnmounted) return
+    const minScore = Math.max(0, Number(crmPullMinScore.value) || 0)
+    const existingSet = new Set(parsedCustomTargets.value.map((t) => t.trim().toLowerCase()))
+    const added: string[] = []
+    for (const lead of res.entries || []) {
+      if (lead.status === 'ignored' || lead.status === 'converted' || lead.status === 'replied') {
+        continue
+      }
+      if ((lead.intent_score ?? 0) < minScore) continue
+      const cleanUname = (lead.username || '').trim().replace(/^@+/, '')
+      const token = cleanUname
+        ? `@${cleanUname}`
+        : !crmPullRequireUsername.value && lead.user_id > 0
+          ? String(lead.user_id)
+          : ''
+      if (!token) continue
+      const key = token.toLowerCase()
+      if (!existingSet.has(key)) {
+        existingSet.add(key)
+        added.push(token)
+      }
+    }
+    if (added.length === 0) {
+      toast('未从 CRM 线索池找到符合条件的新增未成交线索', 'info')
+    } else {
+      const cur = customTargetsText.value.trim()
+      customTargetsText.value = cur ? `${cur}\n${added.join('\n')}` : added.join('\n')
+      if (crmPullStage.value === 'contacted' && !followupMode.value) {
+        followupMode.value = true
+      }
+      showCrmPullBar.value = false
+      toast(
+        crmPullStage.value === 'contacted'
+          ? `已从 CRM 提取并去重填入 ${added.length} 位沉默待追单客户，并已自动开启「受控二次追单模式」`
+          : `已从 CRM 线索池提取并去重填入 ${added.length} 位目标客户`,
+        'success',
+      )
+    }
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '从 CRM 线索池提取失败', 'error')
+  } finally {
+    if (!isUnmounted) pullingCrmLeads.value = false
+  }
+}
 let isUnmounted = false
 let composerGen = 0
 let kwTestSeq = 0
@@ -484,6 +563,7 @@ function hydrateDraftForMode(m: DirectMode) {
   if (m === 'list') {
     consumeDirectListDraft()
   }
+  consumePreselectedDirectAccounts(m)
 }
 
 watch(
@@ -561,6 +641,106 @@ watch(
 
 // Dedup Ledger Viewer Modal
 const showDedupModal = ref(false)
+
+// 指定名单私发（list 模式）起跑前防重/黑名单/CRM 阶段/配额预检
+const precheckingList = ref(false)
+const listPrecheckResult = ref<DirectListPrecheckResult | null>(null)
+const showListPrecheckIssues = ref(false)
+
+watch(
+  () => [customTargetsText.value, followupMode.value, useDedupLedger.value, dailyLimitPerAccount.value],
+  () => {
+    listPrecheckResult.value = null
+    showListPrecheckIssues.value = false
+  },
+)
+
+async function runDirectListPrecheck() {
+  if (precheckingList.value) return
+  const rawLines = customTargetsText.value
+    .split(/[\n,，;；]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (rawLines.length === 0) {
+    return toast('请先粘贴或载入至少 1 条目标 @用户名或用户 ID', 'error')
+  }
+  const activeSenders =
+    senderPoolIds.value.length > 0
+      ? senderPoolIds.value
+      : listReaderAccountId.value
+        ? [listReaderAccountId.value]
+        : []
+  precheckingList.value = true
+  try {
+    const res = await api.precheckDirectListTargets({
+      targets: rawLines,
+      sender_account_ids: activeSenders,
+      use_dedup_ledger: useDedupLedger.value,
+      followup_mode: followupMode.value,
+      daily_limit_per_account: Math.max(0, Math.floor(Number(dailyLimitPerAccount.value) || 0)),
+    })
+    if (isUnmounted) return
+    listPrecheckResult.value = res
+    showListPrecheckIssues.value = (res.issues?.length || 0) > 0 && res.clean_count < res.total_lines
+    if (res.clean_count === res.total_lines) {
+      toast(`预检通过：全部 ${res.clean_count} 个目标语法合规且未撞防重/黑名单`, 'success')
+    } else {
+      toast(
+        `预检完成：净可发 ${res.clean_count} / ${res.total_lines} 人，可一键净化名单`,
+        'info',
+      )
+    }
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '名单防重预检失败', 'error')
+  } finally {
+    if (!isUnmounted) precheckingList.value = false
+  }
+}
+
+function applyCleanDirectTargets() {
+  const res = listPrecheckResult.value
+  if (!res) return
+  const removed = res.total_lines - res.clean_targets.length
+  customTargetsText.value = res.clean_targets.join('\n')
+  listPrecheckResult.value = null
+  showListPrecheckIssues.value = false
+  toast(`已净化为 ${res.clean_targets.length} 个净可发目标（已剔除 ${removed} 条重复/黑名单/已发项）`, 'success')
+}
+
+// 历史 A/B 高转化胜出私信话术智能推荐（基于运营驾驶舱 variant_roi 统计）
+const topWinningVariants = computed(() =>
+  (store.dashboard?.variant_roi || [])
+    .filter((v) => Boolean(v.variant?.trim()) && v.contacted >= 1 && (v.replied > 0 || v.converted > 0))
+    .slice()
+    .sort(
+      (a, b) =>
+        b.conversion_rate_pct - a.conversion_rate_pct ||
+        b.reply_rate_pct - a.reply_rate_pct ||
+        b.replied - a.replied,
+    )
+    .slice(0, 3),
+)
+
+function applyWinningVariantAsMain(variantText: string) {
+  text.value = variantText
+  toast('已载入历史高转化胜出话术作为主文案', 'success')
+}
+
+function appendWinningVariantToPool(variantText: string) {
+  const cur = altTextsRaw.value.trim()
+  const parts = cur
+    ? cur
+        .split(/\n-{3,}\n/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : []
+  if (parts.includes(variantText.trim())) {
+    return toast('该话术已在备选轮播池中', 'info')
+  }
+  altTextsRaw.value = cur ? `${cur}\n---\n${variantText.trim()}` : variantText.trim()
+  showAltTextsPool.value = true
+  toast('已将高转化话术加入 A/B 轮播候选池', 'success')
+}
 // 关键词/正则监控规则在线命中试测器状态（直连后端 Rust KeywordMatcher，100% 还原正则与排除词判定）
 const kwTestSample = ref('')
 const kwTesting = ref(false)
@@ -725,10 +905,42 @@ function consumeDirectTaskEditLoad() {
   window.scrollTo({ top: 0, behavior: 'smooth' })
 }
 
+function consumePreselectedDirectAccounts(mode: DirectMode = props.mode) {
+  const pre = store.preselectedAccounts
+  if (!pre) return
+  const expectedTarget = mode === 'list' ? 'direct_list' : mode === 'batch' ? 'direct_batch' : ''
+  if (!expectedTarget || pre.target !== expectedTarget) return
+  store.preselectedAccounts = null
+  const validSet = new Set(store.accounts.map((a) => a.id))
+  const cleanIds = Array.from(new Set(pre.ids.filter((id) => validSet.has(id))))
+  if (cleanIds.length === 0) return
+  senderPoolIds.value = cleanIds
+  showSenderPool.value = true
+  if (mode === 'list') {
+    const firstHealthy =
+      cleanIds.find((id) => {
+        const acc = store.accounts.find((a) => a.id === id)
+        return acc && !isAccountUnavailable(acc.status)
+      }) || cleanIds[0]
+    if (firstHealthy) listReaderAccountId.value = firstHealthy
+  }
+  toast(`已从账号管理带入 ${cleanIds.length} 个发送账号进入轮询号池`, 'success')
+}
+
 onMounted(() => {
   consumeDirectListDraft()
+  consumePreselectedDirectAccounts()
   consumeDirectTaskEditLoad()
 })
+
+watch(
+  () => store.preselectedAccounts,
+  (val) => {
+    if (val && (val.target === 'direct_list' || val.target === 'direct_batch')) {
+      consumePreselectedDirectAccounts()
+    }
+  },
+)
 
 watch(
   () => store.taskEditLoad,
@@ -1391,7 +1603,18 @@ async function del(id: string) {
           <label class="text-xs font-medium text-[var(--ink-secondary)]">
             目标用户名 / ID 名单（每行一个，支持 @username、https://t.me/username 或数字用户 ID，自动去重）
           </label>
-          <div class="flex items-center gap-1.5">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              class="btn btn-xs"
+              :class="showCrmPullBar ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]' : ''"
+              :disabled="pullingCrmLeads || submitting"
+              title="按意向分、跟进阶段与标签直接从本地 CRM 线索池提取目标用户名/ID"
+              @click="showCrmPullBar = !showCrmPullBar"
+            >
+              <Users class="h-3 w-3 text-[var(--accent)]" />
+              从 CRM 提取
+            </button>
             <label
               class="btn btn-xs cursor-pointer"
               :class="{ 'pointer-events-none opacity-50': loadingTargetsFile || submitting }"
@@ -1407,7 +1630,154 @@ async function del(id: string) {
                 @change="onLoadCustomTargetsFile"
               />
             </label>
+            <button
+              type="button"
+              class="btn btn-xs"
+              :disabled="precheckingList || submitting || !customTargetsText.trim()"
+              title="秒级比对全局防重账本、私信黑名单、CRM 跟进阶段与发送池今日剩余配额"
+              @click="runDirectListPrecheck"
+            >
+              <ShieldCheck class="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+              {{ precheckingList ? '预检中…' : '防重与配额预检' }}
+            </button>
             <span class="badge badge-blue tabular-nums">已识别 {{ parsedCustomTargets.length }} 人</span>
+          </div>
+        </div>
+
+        <div
+          v-if="showCrmPullBar"
+          class="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-2.5 text-xs"
+        >
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="font-medium text-[var(--ink)]">从 CRM 提取：</span>
+            <AppSelect
+              v-model="crmPullStage"
+              :options="[
+                { value: 'new', label: '仅新线索 (待首次触达)' },
+                { value: 'contacted', label: '已触达未回 (二次沉默追单)' },
+                { value: 'all_active', label: '全部未回复活跃线索' },
+              ]"
+              size="xs"
+              surface="card"
+              fit
+            />
+            <label class="flex items-center gap-1 text-[11.5px] text-[var(--ink-secondary)]">
+              <span>意向分 ≥</span>
+              <input
+                v-model.number="crmPullMinScore"
+                type="number"
+                min="0"
+                max="100"
+                class="input !h-7 !w-16 !bg-[var(--surface)] !py-0.5 text-xs tabular-nums"
+              />
+            </label>
+            <input
+              v-model="crmPullTag"
+              maxlength="40"
+              class="input !h-7 !w-32 !bg-[var(--surface)] !py-0.5 text-xs"
+              placeholder="按 #标签筛选(选填)"
+              @keydown.enter.prevent="pullDirectTargetsFromCrm"
+            />
+            <label class="flex cursor-pointer items-center gap-1 text-[11.5px] text-[var(--ink-secondary)]">
+              <input v-model="crmPullRequireUsername" type="checkbox" class="rounded" />
+              <span>仅含 @用户名</span>
+            </label>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              class="btn btn-primary btn-xs"
+              :disabled="pullingCrmLeads"
+              @click="pullDirectTargetsFromCrm"
+            >
+              {{ pullingCrmLeads ? '提取中…' : '去重填入名单' }}
+            </button>
+            <button
+              type="button"
+              class="btn btn-ghost btn-xs"
+              :disabled="pullingCrmLeads"
+              @click="showCrmPullBar = false"
+            >
+              收起
+            </button>
+          </div>
+        </div>
+
+        <div
+          v-if="listPrecheckResult"
+          class="space-y-2 rounded-[8px] border p-3 text-xs"
+          :class="
+            listPrecheckResult.clean_count === 0
+              ? 'border-rose-300/70 bg-rose-50/75 dark:border-rose-500/35 dark:bg-rose-500/10'
+              : listPrecheckResult.clean_count < listPrecheckResult.total_lines
+                ? 'border-amber-300/70 bg-amber-50/75 dark:border-amber-500/35 dark:bg-amber-500/10'
+                : 'border-emerald-300/70 bg-emerald-50/75 dark:border-emerald-500/35 dark:bg-emerald-500/10'
+          "
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <ShieldCheck
+                v-if="listPrecheckResult.clean_count > 0"
+                class="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400"
+              />
+              <AlertTriangle v-else class="h-3.5 w-3.5 text-rose-600 dark:text-rose-400" />
+              <span class="font-semibold text-[var(--ink)]">
+                净可发 {{ listPrecheckResult.clean_count }} / {{ listPrecheckResult.total_lines }} 人
+              </span>
+              <span v-if="listPrecheckResult.blacklisted_count > 0" class="badge badge-red tabular-nums">
+                黑名单 {{ listPrecheckResult.blacklisted_count }}
+              </span>
+              <span v-if="listPrecheckResult.already_sent_count > 0" class="badge badge-amber tabular-nums">
+                已触达 {{ listPrecheckResult.already_sent_count }}
+              </span>
+              <span v-if="listPrecheckResult.crm_completed_count > 0" class="badge badge-blue tabular-nums">
+                CRM已回/已成交 {{ listPrecheckResult.crm_completed_count }}
+              </span>
+              <span
+                v-if="listPrecheckResult.invalid_count + listPrecheckResult.duplicate_count > 0"
+                class="badge badge-gray tabular-nums"
+              >
+                格式无效/重复 {{ listPrecheckResult.invalid_count + listPrecheckResult.duplicate_count }}
+              </span>
+              <span class="text-[11px] text-[var(--muted)] tabular-nums">
+                · 发送池今日余量：{{
+                  listPrecheckResult.sender_healthy_count === 0
+                    ? '0（无健康发送号）'
+                    : listPrecheckResult.sender_unlimited
+                      ? '不限'
+                      : `${listPrecheckResult.sender_remaining_quota ?? 0} 条`
+                }}
+              </span>
+              <button
+                v-if="listPrecheckResult.issues.length > 0"
+                type="button"
+                class="text-[11px] font-medium text-[var(--accent)] underline underline-offset-2"
+                @click="showListPrecheckIssues = !showListPrecheckIssues"
+              >
+                {{ showListPrecheckIssues ? '收起拦截明细' : `查看明细 (${listPrecheckResult.issues.length})` }}
+              </button>
+            </div>
+            <button
+              v-if="listPrecheckResult.clean_count < listPrecheckResult.total_lines"
+              type="button"
+              class="btn btn-primary btn-xs"
+              @click="applyCleanDirectTargets"
+            >
+              一键净化为净可发名单 ({{ listPrecheckResult.clean_count }})
+            </button>
+          </div>
+          <div
+            v-if="showListPrecheckIssues && listPrecheckResult.issues.length > 0"
+            class="max-h-36 divide-y divide-[var(--line-subtle)]/60 overflow-y-auto rounded bg-[var(--surface)] px-2.5 py-1 text-[11px]"
+          >
+            <div
+              v-for="(iss, ii) in listPrecheckResult.issues"
+              :key="`${iss.raw}_${iss.code}_${ii}`"
+              class="flex flex-wrap items-center justify-between gap-2 py-1"
+            >
+              <span class="mono font-medium text-[var(--ink)]">{{ iss.raw }}</span>
+              <span class="text-[var(--muted)]">{{ iss.reason }}</span>
+            </div>
           </div>
         </div>
         <textarea
@@ -1681,6 +2051,40 @@ async function del(id: string) {
             align="right"
           />
         </div>
+        <div
+          v-if="topWinningVariants.length > 0"
+          class="flex flex-wrap items-center gap-1.5 rounded-[7px] border border-emerald-400/35 bg-emerald-500/[0.06] px-2.5 py-1.5 text-[11px]"
+        >
+          <span class="inline-flex items-center gap-1 font-semibold text-emerald-800 dark:text-emerald-300">
+            <TrendingUp class="h-3 w-3" />
+            历史高转化胜出话术：
+          </span>
+          <div
+            v-for="(wv, wi) in topWinningVariants"
+            :key="`${wi}_${wv.variant}`"
+            class="inline-flex max-w-full items-center overflow-hidden rounded-[5px] border border-emerald-400/40 bg-[var(--surface)]"
+          >
+            <button
+              type="button"
+              class="max-w-[210px] cursor-pointer truncate px-2 py-0.5 text-left font-medium text-[var(--ink)] hover:bg-[var(--surface-hover)]"
+              :title="`点击设为当前主文案\n触达 ${wv.contacted} · 回复率 ${wv.reply_rate_pct}% · 转化率 ${wv.conversion_rate_pct}%\n\n${wv.variant}`"
+              @click="applyWinningVariantAsMain(wv.variant)"
+            >
+              {{ wv.variant }}
+            </button>
+            <span class="shrink-0 bg-emerald-500/15 px-1.5 py-0.5 tabular-nums text-[10px] font-semibold text-emerald-800 dark:text-emerald-300">
+              回 {{ wv.reply_rate_pct }}%
+            </span>
+            <button
+              type="button"
+              class="shrink-0 cursor-pointer border-l border-[var(--line-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)]"
+              title="追加到多文案 A/B 轮播候选池"
+              @click="appendWinningVariantToPool(wv.variant)"
+            >
+              +轮播
+            </button>
+          </div>
+        </div>
         <MessageTemplateBar v-model="text" category="direct" :parse-mode="parseMode" />
         <textarea v-model="text" rows="3" class="textarea" placeholder="请输入要发送的私信内容，支持 {词A|词B} 随机化与 {{name}} 变量…"></textarea>
         <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums">
@@ -1739,6 +2143,40 @@ async function del(id: string) {
               @click="sendAsAlbum = true"
             >
               合并为相册组（最多 10 张）
+            </button>
+          </div>
+        </div>
+        <div
+          v-if="topWinningVariants.length > 0"
+          class="flex flex-wrap items-center gap-1.5 rounded-[7px] border border-emerald-400/35 bg-emerald-500/[0.06] px-2.5 py-1.5 text-[11px]"
+        >
+          <span class="inline-flex items-center gap-1 font-semibold text-emerald-800 dark:text-emerald-300">
+            <TrendingUp class="h-3 w-3" />
+            历史高转化胜出话术：
+          </span>
+          <div
+            v-for="(wv, wi) in topWinningVariants"
+            :key="`${wi}_${wv.variant}`"
+            class="inline-flex max-w-full items-center overflow-hidden rounded-[5px] border border-emerald-400/40 bg-[var(--surface)]"
+          >
+            <button
+              type="button"
+              class="max-w-[210px] cursor-pointer truncate px-2 py-0.5 text-left font-medium text-[var(--ink)] hover:bg-[var(--surface-hover)]"
+              :title="`点击设为当前主文案\n触达 ${wv.contacted} · 回复率 ${wv.reply_rate_pct}% · 转化率 ${wv.conversion_rate_pct}%\n\n${wv.variant}`"
+              @click="applyWinningVariantAsMain(wv.variant)"
+            >
+              {{ wv.variant }}
+            </button>
+            <span class="shrink-0 bg-emerald-500/15 px-1.5 py-0.5 tabular-nums text-[10px] font-semibold text-emerald-800 dark:text-emerald-300">
+              回 {{ wv.reply_rate_pct }}%
+            </span>
+            <button
+              type="button"
+              class="shrink-0 cursor-pointer border-l border-[var(--line-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)]"
+              title="追加到多文案 A/B 轮播候选池"
+              @click="appendWinningVariantToPool(wv.variant)"
+            >
+              +轮播
             </button>
           </div>
         </div>
@@ -1803,6 +2241,40 @@ async function del(id: string) {
               @change="onUploadMedia"
             />
           </label>
+        </div>
+        <div
+          v-if="topWinningVariants.length > 0"
+          class="flex flex-wrap items-center gap-1.5 rounded-[7px] border border-emerald-400/35 bg-emerald-500/[0.06] px-2.5 py-1.5 text-[11px]"
+        >
+          <span class="inline-flex items-center gap-1 font-semibold text-emerald-800 dark:text-emerald-300">
+            <TrendingUp class="h-3 w-3" />
+            历史高转化胜出话术：
+          </span>
+          <div
+            v-for="(wv, wi) in topWinningVariants"
+            :key="`${wi}_${wv.variant}`"
+            class="inline-flex max-w-full items-center overflow-hidden rounded-[5px] border border-emerald-400/40 bg-[var(--surface)]"
+          >
+            <button
+              type="button"
+              class="max-w-[210px] cursor-pointer truncate px-2 py-0.5 text-left font-medium text-[var(--ink)] hover:bg-[var(--surface-hover)]"
+              :title="`点击设为当前主文案\n触达 ${wv.contacted} · 回复率 ${wv.reply_rate_pct}% · 转化率 ${wv.conversion_rate_pct}%\n\n${wv.variant}`"
+              @click="applyWinningVariantAsMain(wv.variant)"
+            >
+              {{ wv.variant }}
+            </button>
+            <span class="shrink-0 bg-emerald-500/15 px-1.5 py-0.5 tabular-nums text-[10px] font-semibold text-emerald-800 dark:text-emerald-300">
+              回 {{ wv.reply_rate_pct }}%
+            </span>
+            <button
+              type="button"
+              class="shrink-0 cursor-pointer border-l border-[var(--line-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)]"
+              title="追加到多文案 A/B 轮播候选池"
+              @click="appendWinningVariantToPool(wv.variant)"
+            >
+              +轮播
+            </button>
+          </div>
         </div>
         <div class="flex flex-wrap items-center justify-between gap-2">
           <MessageTemplateBar v-model="text" category="direct" :parse-mode="parseMode" />
@@ -2004,7 +2476,11 @@ async function del(id: string) {
     </div>
 
     <!-- Dedup Ledger Viewer & Blacklist Modal -->
-    <DedupLedgerModal :open="showDedupModal" @close="showDedupModal = false" />
+    <DedupLedgerModal
+      :open="showDedupModal"
+      @close="showDedupModal = false"
+      @open-in-crm="openLeadInCrmFromDedup"
+    />
 
     <!-- 收藏夹试投预览弹窗 -->
     <div v-if="showTestSend" class="modal-backdrop" role="dialog" aria-modal="true" @click.self="!testSending && (showTestSend = false)">

@@ -451,6 +451,19 @@ fn apply_warmup_graduation_with_audit(
             "新号养号自动毕业晋升".to_string(),
             grad_note,
         );
+        crate::notify::emit_business_event_async(
+            Arc::clone(&mgr.storage),
+            "account_graduated",
+            serde_json::json!({
+                "source": "warmup_runs",
+                "graduated_count": 1,
+                "graduated_ids": [updated_acc.id],
+                "graduated_labels": [updated_acc.display_label()],
+                "run_count": run_cnt,
+                "remove_tag": rm_hint,
+                "add_tag": ad_hint,
+            }),
+        );
         return format!(" · 自动毕业({trans_desc})");
     }
     String::new()

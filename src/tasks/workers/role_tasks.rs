@@ -54,6 +54,9 @@ pub struct RoleTaskConfig {
     /// 可选：当由「先审后发草稿箱」点击批准发布时携带草稿 ID，跳过重新采集直接推送审定正文
     #[serde(default)]
     pub draft_id: Option<String>,
+    /// 可选：当由每日信息收集员接力触发暖群时，注入刚发出的日报核心要点供 AI 顺势发起讨论
+    #[serde(default)]
+    pub seed_context: Option<String>,
 }
 
 fn default_role_trigger() -> String {
@@ -1070,22 +1073,13 @@ pub fn is_role_task_running(storage: &Storage, role_id: &str) -> bool {
     })
 }
 
-/// 统一启动一个账号角色任务（`inviter` -> `InviteGroup`；`engager` -> `RoleEngage`；`collector` -> `RoleDigest`）。
-pub fn start_account_role_task(
-    storage: &Storage,
-    tasks: &Arc<TaskManager>,
+/// 纯函数：解析角色本次执行的健康账号集合；若主绑定账号全部掉线/冻结且配置了热备标签池（`standby_tag` 或 `invite_standby_tag`），
+/// 自动从热备标签池挑选最多 3 个健康账号无缝顶替执行（优先未受限的「可用」账号）。
+pub fn resolve_role_healthy_account_ids_with_standby(
     role: &AccountRoleProfile,
-    trigger: &str,
-    slot_key: Option<&str>,
-) -> AppResult<TaskRecord> {
-    if is_role_task_running(storage, &role.id) {
-        return Err(AppError::bad_request(format!(
-            "角色「{}」当前已有运行中的任务，请等待完成后再触发",
-            role.name
-        )));
-    }
-    let all_accounts = storage.list_accounts()?;
-    let healthy_ids: Vec<String> = dedup_account_ids_ordered(&role.account_ids)
+    all_accounts: &[AccountRecord],
+) -> (Vec<String>, bool, String) {
+    let primary: Vec<String> = dedup_account_ids_ordered(&role.account_ids)
         .into_iter()
         .filter(|aid| {
             all_accounts
@@ -1094,15 +1088,94 @@ pub fn start_account_role_task(
                 .is_some_and(|a| !matches!(a.status.as_str(), "登录失效" | "疑似冻结"))
         })
         .collect();
-    if healthy_ids.is_empty() {
+    if !primary.is_empty() {
+        return (primary, false, String::new());
+    }
+    let effective_standby = if !role.standby_tag.trim().is_empty() {
+        role.standby_tag.trim().trim_start_matches('#').trim()
+    } else {
+        role.invite_standby_tag.trim().trim_start_matches('#').trim()
+    };
+    if effective_standby.is_empty() {
+        return (Vec::new(), false, String::new());
+    }
+    let mut candidates: Vec<&AccountRecord> = all_accounts
+        .iter()
+        .filter(|a| {
+            !matches!(a.status.as_str(), "登录失效" | "疑似冻结")
+                && a.tags.iter().any(|t| {
+                    t.trim()
+                        .trim_start_matches('#')
+                        .trim()
+                        .eq_ignore_ascii_case(effective_standby)
+                })
+        })
+        .collect();
+    candidates.sort_by_key(|a| {
+        (
+            crate::models::is_restricted_account_status(&a.restriction_status),
+            a.status != "可用",
+        )
+    });
+    let picked: Vec<String> = candidates.into_iter().take(3).map(|a| a.id.clone()).collect();
+    let used = !picked.is_empty();
+    (picked, used, effective_standby.to_string())
+}
+
+/// 统一启动一个账号角色任务（`inviter` -> `InviteGroup`；`engager` -> `RoleEngage`；`collector` -> `RoleDigest`）。
+pub fn start_account_role_task(
+    storage: &Storage,
+    tasks: &Arc<TaskManager>,
+    role: &AccountRoleProfile,
+    trigger: &str,
+    slot_key: Option<&str>,
+) -> AppResult<TaskRecord> {
+    start_account_role_task_with_seed(storage, tasks, role, trigger, slot_key, None)
+}
+
+/// 统一启动账号角色任务（支持由信息收集员接力传入 `seed_context` 供气氛活跃员围绕早报内容暖场）。
+pub fn start_account_role_task_with_seed(
+    storage: &Storage,
+    tasks: &Arc<TaskManager>,
+    role: &AccountRoleProfile,
+    trigger: &str,
+    slot_key: Option<&str>,
+    seed_context: Option<String>,
+) -> AppResult<TaskRecord> {
+    if is_role_task_running(storage, &role.id) {
         return Err(AppError::bad_request(format!(
-            "角色「{}」绑定的账号均不存在或已失效/冻结，请先检查账号状态",
+            "角色「{}」当前已有运行中的任务，请等待完成后再触发",
             role.name
         )));
+    }
+    let all_accounts = storage.list_accounts()?;
+    let (healthy_ids, used_standby, standby_label) =
+        resolve_role_healthy_account_ids_with_standby(role, &all_accounts);
+    if healthy_ids.is_empty() {
+        return Err(AppError::bad_request(format!(
+            "角色「{}」绑定的账号及热备池均无可用健康号，请先检查账号状态",
+            role.name
+        )));
+    }
+    if used_standby {
+        let note = format!(
+            "角色「{}」主绑定账号均不可用，已自动从热备池 #{} 拉起 {} 个健康替补号接管执行",
+            role.name,
+            standby_label,
+            healthy_ids.len()
+        );
+        tasks.append_log("-", "角色热备自愈接管", "告警", &note);
+        tasks.notify_alert(
+            "account_error",
+            format!("角色热备接管 · {}", role.name),
+            note,
+        );
     }
 
     let prefix = if trigger == "schedule" {
         "[定时角色]"
+    } else if trigger == "collector_chain" {
+        "[早报联动]"
     } else {
         "[角色执行]"
     };
@@ -1208,6 +1281,11 @@ pub fn start_account_role_task(
                 return Err(AppError::bad_request(hint));
             }
             let total = targets.len();
+            let effective_inv_standby = if !role.invite_standby_tag.trim().is_empty() {
+                role.invite_standby_tag.trim().to_string()
+            } else {
+                role.standby_tag.trim().to_string()
+            };
             let cfg = InviteGroupTaskConfig {
                 account_ids: healthy_ids,
                 group_link,
@@ -1215,7 +1293,7 @@ pub fn start_account_role_task(
                 interval: role.invite_interval_secs.clamp(5, 3600),
                 interval_max: None,
                 daily_limit_per_account: role.invite_daily_limit.min(200),
-                standby_tag: role.invite_standby_tag.trim().to_string(),
+                standby_tag: effective_inv_standby,
             };
             let mut cfg_val = serde_json::to_value(cfg)
                 .map_err(|e| AppError::internal(format!("序列化拉群角色配置失败: {e}")))?;
@@ -1245,6 +1323,7 @@ pub fn start_account_role_task(
                 account_ids: healthy_ids,
                 trigger: trigger.to_string(),
                 draft_id: None,
+                seed_context,
             };
             let cfg_val = serde_json::to_value(cfg)
                 .map_err(|e| AppError::internal(format!("序列化活跃角色配置失败: {e}")))?;
@@ -1269,6 +1348,7 @@ pub fn start_account_role_task(
                 account_ids: healthy_ids,
                 trigger: trigger.to_string(),
                 draft_id: None,
+                seed_context: None,
             };
             let cfg_val = serde_json::to_value(cfg)
                 .map_err(|e| AppError::internal(format!("序列化信息收集角色配置失败: {e}")))?;
@@ -1312,17 +1392,9 @@ pub fn start_publish_digest_draft_task(
         )));
     }
     let all_accounts = storage.list_accounts()?;
-    let healthy_ids: Vec<String> = dedup_account_ids_ordered(&role.account_ids)
-        .into_iter()
-        .filter(|aid| {
-            all_accounts
-                .iter()
-                .find(|a| a.id == *aid)
-                .is_some_and(|a| !matches!(a.status.as_str(), "登录失效" | "疑似冻结"))
-        })
-        .collect();
+    let (healthy_ids, _, _) = resolve_role_healthy_account_ids_with_standby(role, &all_accounts);
     if healthy_ids.is_empty() {
-        return Err(AppError::bad_request("角色绑定的发布账号均不可用或已失效/冻结"));
+        return Err(AppError::bad_request("角色绑定的发布账号及热备池均不可用或已失效/冻结"));
     }
     let total = if !draft.target_groups.is_empty() {
         draft.target_groups.len()
@@ -1337,6 +1409,7 @@ pub fn start_publish_digest_draft_task(
         account_ids: healthy_ids,
         trigger: "draft_publish".to_string(),
         draft_id: Some(draft.id.clone()),
+        seed_context: None,
     };
     let cfg_val = serde_json::to_value(cfg)
         .map_err(|e| AppError::internal(format!("序列化草稿发布任务失败: {e}")))?;
@@ -1895,6 +1968,17 @@ pub(super) async fn run_role_engage(
                     "【协同指令】请自然顺着最后一条发言顺口接梗、补充观点或轻松提问，保持简短口语化，不要重复原话。",
                 );
             }
+            if let Some(ref seed) = cfg.seed_context {
+                let clean_seed = seed.trim();
+                if !clean_seed.is_empty() {
+                    if !effective_persona.is_empty() {
+                        effective_persona.push('\n');
+                    }
+                    effective_persona.push_str("【刚刚发布的今日简报背景】");
+                    effective_persona.push_str(clean_seed);
+                    effective_persona.push_str("\n请以真实群友口吻围绕刚发出的日报要点自然点评一句或抛出一个小问题带动大家讨论。");
+                }
+            }
             let mut reply_text: Option<String> = None;
             let mut used_ai = false;
 
@@ -2253,7 +2337,7 @@ pub async fn preview_role_engage_reply(
 
 /// 按角色配置自动采集 RSS / 网页 / Telegram 源频道 -> AI 整理成每日资讯简报 -> 发布到负责的目标群组/频道。
 pub(super) async fn run_role_digest(
-    mgr: &TaskManager,
+    mgr: &Arc<TaskManager>,
     task: &mut TaskRecord,
     skip_keys: &HashSet<String>,
     cancel: &CancellationToken,
@@ -2779,6 +2863,61 @@ pub(super) async fn run_role_digest(
             }
         }
     }
+    // 跨角色接力编排：早报成功发出后延迟自动唤醒绑定的气氛活跃员顺势围绕早报内容暖场
+    if task.succeeded > 0 && !cancel.is_cancelled() && !role.collector_followup_role_id.trim().is_empty() {
+        let follow_id = role.collector_followup_role_id.trim().to_string();
+        let delay_secs = role.collector_followup_delay_secs.clamp(30, 1800);
+        let seed_excerpt: String = digest_text.chars().take(600).collect();
+        let mgr_clone = Arc::clone(mgr);
+        let cancel_clone = cancel.clone();
+        let src_role_name = role.name.clone();
+        extra_channel_notes.push(format!("已预约 {}s 后接力暖群", delay_secs));
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = cancel_clone.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_secs(delay_secs)) => {}
+            }
+            if cancel_clone.is_cancelled() {
+                return;
+            }
+            let Ok(Some(eng_role)) = mgr_clone.storage.get_account_role(&follow_id) else {
+                return;
+            };
+            if !eng_role.enabled || eng_role.role_type != "engager" {
+                return;
+            }
+            match start_account_role_task_with_seed(
+                &mgr_clone.storage,
+                &mgr_clone,
+                &eng_role,
+                "collector_chain",
+                None,
+                Some(seed_excerpt),
+            ) {
+                Ok(t) => {
+                    mgr_clone.append_log(
+                        "-",
+                        "早报联动暖群",
+                        "成功",
+                        &format!(
+                            "收集员「{src_role_name}」自动接力触发活跃员「{}」（任务 {}）",
+                            eng_role.name,
+                            &t.id[..8.min(t.id.len())]
+                        ),
+                    );
+                }
+                Err(e) => {
+                    mgr_clone.append_log(
+                        "-",
+                        "早报联动暖群",
+                        "跳过",
+                        &format!("触发活跃员「{}」跳过: {e}", eng_role.name),
+                    );
+                }
+            }
+        });
+    }
+
     let final_status = if cancel.is_cancelled() {
         "已停止"
     } else if task.succeeded == 0 && task.failed > 0 {

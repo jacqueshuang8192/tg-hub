@@ -1530,6 +1530,8 @@ pub(crate) async fn run_channel_relay(
     let poll_secs = cfg.poll_interval_secs.max(5);
     let mut seq = super::next_task_item_seq_base(mgr, &task.id, task.processed);
     let mut reader_fail_streak: u32 = 0;
+    let mut last_src_health_hb: HashMap<String, std::time::Instant> = HashMap::new();
+    let mut src_had_error: HashSet<String> = HashSet::new();
 
     loop {
         if cancel.is_cancelled() {
@@ -1669,16 +1671,47 @@ pub(crate) async fn run_channel_relay(
                 }
                 if src_ok {
                     reader_poll_any_ok = true;
+                } else {
+                    src_had_error.insert(src_wm_key.clone());
+                    let _ = mgr.storage.record_relay_source_poll(
+                        src,
+                        &reader_id,
+                        &reader_acc.display_label(),
+                        0,
+                        0,
+                        reader_poll_err_note.as_deref().or(Some("拉取监听源消息异常")),
+                    );
                 }
                 if reader_fatal_reason.is_some() {
                     break;
                 }
                 if !should_commit_relay_poll(src_ok, newer.len()) {
+                    if src_ok {
+                        let recovered = src_had_error.remove(&src_wm_key);
+                        let hb_due = last_src_health_hb
+                            .get(&src_wm_key)
+                            .map(|t| t.elapsed() >= Duration::from_secs(300))
+                            .unwrap_or(true);
+                        if recovered || hb_due {
+                            last_src_health_hb
+                                .insert(src_wm_key.clone(), std::time::Instant::now());
+                            let _ = mgr.storage.record_relay_source_poll(
+                                src,
+                                &reader_id,
+                                &reader_acc.display_label(),
+                                0,
+                                0,
+                                None,
+                            );
+                        }
+                    }
                     continue;
                 }
                 // 按时间先后顺序归并相册组（grouped_id）后逐单元搬运
                 newer.reverse();
                 let mut new_max_id = prev_wm;
+                let mut src_relayed_units = 0u64;
+                let src_skipped_before = task.skipped;
                 let units = group_relay_units(newer, message_grouped_id);
 
                 for unit in units {
@@ -2951,6 +2984,7 @@ pub(crate) async fn run_channel_relay(
                     }
 
                     if unit_any_delivered {
+                        src_relayed_units = src_relayed_units.saturating_add(1);
                         if let Some(fp) = dedup_fp {
                             let now_ts = chrono::Utc::now().timestamp();
                             seen_hashes.insert(fp, now_ts);
@@ -3006,6 +3040,16 @@ pub(crate) async fn run_channel_relay(
                     }
                 }
 
+                src_had_error.remove(&src_wm_key);
+                last_src_health_hb.insert(src_wm_key.clone(), std::time::Instant::now());
+                let _ = mgr.storage.record_relay_source_poll(
+                    src,
+                    &reader_id,
+                    &reader_acc.display_label(),
+                    src_relayed_units,
+                    task.skipped.saturating_sub(src_skipped_before) as u64,
+                    None,
+                );
                 if new_max_id > prev_wm {
                     watermarks.insert(src_wm_key, new_max_id);
                     save_watermarks(&mut task.stats, &watermarks);

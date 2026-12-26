@@ -5,6 +5,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import {
   AlertTriangle,
+  ArrowUpRight,
   Check,
   ClipboardCopy,
   Code2,
@@ -577,19 +578,77 @@ function filterByFailureReason(reason: string) {
 }
 
 async function copyFailedTargets() {
-  const unique = Array.from(
-    new Set(
-      failedItems.value
-        .map((it) => it.target_label.trim())
-        .filter((s) => s && s !== '-'),
-    ),
-  )
+  const unique = uniqueFailedTargetList.value
   if (unique.length === 0) return toast('当前没有可复制的失败目标', 'info')
   try {
     await navigator.clipboard.writeText(unique.join('\n'))
     toast(`已复制 ${unique.length} 条去重失败目标到剪贴板，可直接粘贴重跑或拉黑`, 'success')
   } catch {
     toast('复制失败，请检查浏览器剪贴板权限', 'error')
+  }
+}
+
+const uniqueFailedTargetList = computed(() =>
+  Array.from(
+    new Set(
+      failedItems.value
+        .map((it) => it.target_label.trim())
+        .filter((s) => s && s !== '-'),
+    ),
+  ),
+)
+
+const originRole = computed(() => {
+  const rid = typeof sanitizedConfig.value.role_id === 'string' ? sanitizedConfig.value.role_id.trim() : ''
+  if (!rid) return null
+  return store.accountRoles.find((r) => r.id === rid) || null
+})
+
+function jumpToOriginRole() {
+  const r = originRole.value
+  if (!r || store.role === 'support') return
+  store.rolesPresetSearch = r.name
+  store.detailTaskId = null
+  emit('navigate', 'roles')
+}
+
+const failedRecoveryAction = computed<{
+  label: string
+  mode: 'direct_list' | 'invite' | 'join'
+} | null>(() => {
+  if (!task.value || store.role === 'support' || uniqueFailedTargetList.value.length === 0) return null
+  const k = task.value.kind
+  if (k === 'direct_list' || k === 'direct_batch' || k === 'direct_keyword' || k === 'direct_watch') {
+    return { label: `带入名单私发 (${uniqueFailedTargetList.value.length})`, mode: 'direct_list' }
+  }
+  if (k === 'invite_group') {
+    return { label: `带入批量拉群 (${uniqueFailedTargetList.value.length})`, mode: 'invite' }
+  }
+  if (k === 'join_groups') {
+    return { label: `带入批量加群 (${uniqueFailedTargetList.value.length})`, mode: 'join' }
+  }
+  return null
+})
+
+function recoverFailedTargetsToComposer() {
+  const act = failedRecoveryAction.value
+  const targets = uniqueFailedTargetList.value
+  if (!act || targets.length === 0) return
+  if (act.mode === 'direct_list') {
+    store.directListDraftTargets = targets.join('\n')
+    store.directListDraftFollowup = false
+    store.detailTaskId = null
+    emit('navigate', 'direct_list')
+  } else if (act.mode === 'invite') {
+    store.inviteGroupDraftTargets = targets.join('\n')
+    store.joinOpenTab = 'invite'
+    store.detailTaskId = null
+    emit('navigate', 'join')
+  } else if (act.mode === 'join') {
+    store.joinGroupsDraftLinks = targets.join('\n')
+    store.joinOpenTab = 'join'
+    store.detailTaskId = null
+    emit('navigate', 'join')
   }
 }
 
@@ -736,6 +795,16 @@ async function retryFailedCurrent() {
             </template>
             <span class="badge badge-gray">{{ taskKindName(task.kind) }}</span>
             <span class="badge" :class="statusBadgeClass(task.status)">{{ task.status }}</span>
+            <button
+              v-if="originRole && store.role !== 'support'"
+              type="button"
+              class="badge badge-blue cursor-pointer hover:opacity-85"
+              :title="`点击直达所属账号角色「${originRole.name}」`"
+              @click="jumpToOriginRole"
+            >
+              角色：{{ originRole.name }}
+              <ArrowUpRight class="ml-0.5 h-3 w-3" />
+            </button>
           </div>
           <p class="mt-1 text-xs text-[var(--muted)]">
             {{ task.summary || '—' }}
@@ -895,15 +964,27 @@ async function retryFailedCurrent() {
             <span class="tabular-nums font-semibold">×{{ item.count }}</span>
           </button>
         </div>
-        <button
-          type="button"
-          class="btn btn-xs shrink-0"
-          title="复制所有失败/未知项的去重目标列表到剪贴板"
-          @click="copyFailedTargets"
-        >
-          <ClipboardCopy class="h-3 w-3" />
-          复制失败目标 ({{ failedItems.length }})
-        </button>
+        <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+          <button
+            v-if="failedRecoveryAction"
+            type="button"
+            class="btn btn-primary btn-xs"
+            title="将去重后的失败目标直接带入对应发起工作台换号/调参重发"
+            @click="recoverFailedTargetsToComposer"
+          >
+            <ArrowUpRight class="h-3 w-3" />
+            {{ failedRecoveryAction.label }}
+          </button>
+          <button
+            type="button"
+            class="btn btn-xs"
+            title="复制所有失败/未知项的去重目标列表到剪贴板"
+            @click="copyFailedTargets"
+          >
+            <ClipboardCopy class="h-3 w-3" />
+            复制失败目标 ({{ uniqueFailedTargetList.length }})
+          </button>
+        </div>
       </div>
 
       <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] px-6 py-3">

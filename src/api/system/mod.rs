@@ -29,9 +29,9 @@ pub use logs_backup::{
 pub use openapi::get_openapi_spec;
 pub use proxies::{
     assign_proxies_from_pool, batch_delete_proxies, batch_update_proxy_note, delete_proxy,
-    import_proxies, list_proxies, probe_proxy_exit_ips, prune_failed_proxies,
-    rebalance_overloaded_proxies, replace_failed_proxies, sync_proxies_from_accounts, test_proxies,
-    update_proxy,
+    import_proxies, list_proxies, migrate_proxies_batch, probe_proxy_exit_ips,
+    prune_failed_proxies, rebalance_overloaded_proxies, replace_failed_proxies,
+    sync_proxies_from_accounts, test_proxies, update_proxy,
 };
 pub use settings_db::{
     clear_event_webhook_logs, get_settings, list_event_webhook_logs, migrate_from_sqlite_handler,
@@ -356,6 +356,7 @@ pub async fn dashboard_handler(
                     })
                 })
                 .collect();
+            let inbox_unread_count = storage.count_bot_chat_unread_for_bots(&scoped_bot_ids);
             Some(json!({
                 "total": scoped_bots.len(),
                 "online": online,
@@ -367,6 +368,7 @@ pub async fn dashboard_handler(
                 "blocked_subscribers": blocked_subscribers,
                 "total_received": total_received,
                 "total_sent": total_sent,
+                "inbox_unread_count": inbox_unread_count,
                 "top_bots": top_bots,
             }))
         };
@@ -1031,12 +1033,18 @@ pub async fn batch_tasks(
         "stop" => "stop",
         "delete" => "delete",
         "resume" => "resume",
+        "retry_failed" => "retry_failed",
         _ => {
             return Err(AppError::bad_request(
-                "不支持的批量任务操作，请使用 stop、resume 或 delete",
+                "不支持的批量任务操作，请使用 stop、resume、retry_failed 或 delete",
             ));
         }
     };
+    if action == "retry_failed" && req.task_ids.len() > 20 {
+        return Err(AppError::bad_request(
+            "单次批量重跑失败项最多支持 20 条任务，防止突发流量触发风控",
+        ));
+    }
     if req.task_ids.len() > 500 {
         return Err(AppError::bad_request("单次批量操作最多支持 500 条任务"));
     }
@@ -1122,6 +1130,21 @@ pub async fn batch_tasks(
                         }
                     }
                 }
+                "retry_failed" => {
+                    for task in &existing_tasks {
+                        if state_b.tasks.is_running(&task.id) || task.failed == 0 {
+                            skipped += 1;
+                            continue;
+                        }
+                        match state_b.tasks.retry_failed_task(&task.id) {
+                            Ok(_) => succeeded += 1,
+                            Err(AppError::BadRequest(_))
+                            | Err(AppError::NotFound(_))
+                            | Err(AppError::Conflict(_)) => skipped += 1,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
                 _ => {
                     for task in &existing_tasks {
                         if state_b.tasks.is_running(&task.id) {
@@ -1152,6 +1175,10 @@ pub async fn batch_tasks(
             "resume" => (
                 "批量恢复任务",
                 format!("已恢复执行 {succeeded} 条勾选任务（跳过运行中/已完成或无法恢复 {skipped} 项）"),
+            ),
+            "retry_failed" => (
+                "批量重跑失败项",
+                format!("已批量对 {succeeded} 条勾选任务启动仅重跑失败项（跳过不适用 {skipped} 项）"),
             ),
             _ => (
                 "批量删除任务",
@@ -1228,9 +1255,13 @@ pub struct SystemDiagnosticsInput {
     pub local_backup_count: usize,
     pub total_roles: usize,
     pub dead_account_roles: usize,
+    pub targetless_account_roles: usize,
     pub role_conflicts_high: usize,
     pub broken_role_sources: usize,
     pub pending_role_drafts: usize,
+    pub bot_inbox_unread: usize,
+    pub unmatched_high_freq_queries: usize,
+    pub broken_relay_sources: usize,
 }
 
 /// 纯函数：根据运行态快照生成 8 维企业级运维健康体检报告与 0–100 综合健康分。
@@ -1554,12 +1585,19 @@ pub fn evaluate_system_diagnostics(input: &SystemDiagnosticsInput) -> SystemDiag
                 action_tab: "roles".into(),
                 action_label: "修复角色".into(),
             });
-        } else if input.role_conflicts_high > 0
+        } else if input.targetless_account_roles > 0
+            || input.role_conflicts_high > 0
             || input.broken_role_sources > 0
             || input.pending_role_drafts > 0
         {
             score -= 5;
             let mut notes = Vec::new();
+            if input.targetless_account_roles > 0 {
+                notes.push(format!(
+                    "{} 套启用角色尚未绑定负责目标群",
+                    input.targetless_account_roles
+                ));
+            }
             if input.role_conflicts_high > 0 {
                 notes.push(format!("{} 个账号存在拉群+活跃角色混用冲突", input.role_conflicts_high));
             }
@@ -1590,6 +1628,60 @@ pub fn evaluate_system_diagnostics(input: &SystemDiagnosticsInput) -> SystemDiag
                 suggestion: "继续保持拉群号与活跃号职责隔离与随机抖动排班".into(),
                 action_tab: "roles".into(),
                 action_label: "管理角色".into(),
+            });
+        }
+    }
+
+    // 10. 实时客服积压、自动回复高频盲区与频道搬运死源雷达（仅实际存在瓶颈时浮出，零常态噪音）
+    if input.broken_relay_sources > 0
+        || input.bot_inbox_unread >= 5
+        || input.unmatched_high_freq_queries > 0
+    {
+        let mut notes = Vec::new();
+        if input.broken_relay_sources > 0 {
+            notes.push(format!(
+                "{} 个 7×24 频道搬运监听源连续拉取报错",
+                input.broken_relay_sources
+            ));
+        }
+        if input.bot_inbox_unread >= 5 {
+            notes.push(format!(
+                "托管 Bot 客服台积压 {} 条未读客户消息",
+                input.bot_inbox_unread
+            ));
+        }
+        if input.unmatched_high_freq_queries > 0 {
+            notes.push(format!(
+                "{} 类客户高频提问（≥3次）未命中自动回复规则",
+                input.unmatched_high_freq_queries
+            ));
+        }
+        if input.broken_relay_sources > 0 {
+            score -= 8;
+            checks.push(DiagnosticCheckItem {
+                key: "live_ops_radar".into(),
+                title: "实时客服积压与搬运源巡检".into(),
+                level: "error".into(),
+                summary: notes.join("；"),
+                suggestion: "请前往「频道搬运 → 监听源健康诊断」剔除失联源频道或更换读取号".into(),
+                action_tab: "channel_relay".into(),
+                action_label: "诊断搬运源".into(),
+            });
+        } else {
+            score -= 4;
+            let focus_bots = input.bot_inbox_unread >= 5;
+            checks.push(DiagnosticCheckItem {
+                key: "live_ops_radar".into(),
+                title: "实时客服积压与搬运源巡检".into(),
+                level: "warn".into(),
+                summary: notes.join("；"),
+                suggestion: if focus_bots {
+                    "建议进入「Bot 矩阵 → 客服对话台」及时回复未读客户消息".into()
+                } else {
+                    "建议打开「AI 自动回复 → 未命中盲区雷达」一键转建回复规则或补入知识库".into()
+                },
+                action_tab: if focus_bots { "bots" } else { "auto_reply" }.into(),
+                action_label: if focus_bots { "进入 Bot 客服台" } else { "查看盲区雷达" }.into(),
             });
         }
     }
@@ -1836,6 +1928,7 @@ pub async fn system_diagnostics_handler(
         let (
             total_roles,
             dead_account_roles,
+            targetless_account_roles,
             role_conflicts_high,
             broken_role_sources,
             pending_role_drafts,
@@ -1861,6 +1954,14 @@ pub async fn system_diagnostics_handler(
                             .account_ids
                             .iter()
                             .any(|aid| healthy_acc_set.contains(aid.trim()))
+                })
+                .count();
+            let targetless_roles = visible_roles
+                .iter()
+                .filter(|r| {
+                    r.enabled
+                        && r.target_groups.is_empty()
+                        && !(r.role_type == "inviter" && !r.invite_group_link.trim().is_empty())
                 })
                 .count();
             let acc_labels: std::collections::HashMap<String, String> = scoped_accounts
@@ -1890,12 +1991,46 @@ pub async fn system_diagnostics_handler(
             (
                 visible_roles.len(),
                 dead_roles,
+                targetless_roles,
                 high_conflicts,
                 broken_sources,
                 pending_drafts,
             )
         } else {
-            (0, 0, 0, 0, 0)
+            (0, 0, 0, 0, 0, 0)
+        };
+
+        let bot_inbox_unread = if principal_b.role != "support" && !allowed_bot_ids.is_empty() {
+            let bid_refs: HashSet<&str> = allowed_bot_ids.iter().map(String::as_str).collect();
+            storage.count_bot_chat_unread_for_bots(&bid_refs)
+        } else {
+            0
+        };
+        let is_scoped = principal_b.is_account_scoped();
+        let unmatched_high_freq_queries = storage
+            .list_auto_reply_unmatched()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|x| {
+                x.hit_count >= 3
+                    && (!is_scoped
+                        || (!x.last_account_id.is_empty()
+                            && allowed_acc_ids.contains(&x.last_account_id)))
+            })
+            .count();
+        let broken_relay_sources = if principal_b.role != "support" {
+            storage
+                .list_relay_source_health()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|x| {
+                    x.consecutive_errors >= 2
+                        && (!is_scoped
+                            || (!x.account_id.is_empty() && allowed_acc_ids.contains(&x.account_id)))
+                })
+                .count()
+        } else {
+            0
         };
 
         let input = SystemDiagnosticsInput {
@@ -1930,9 +2065,13 @@ pub async fn system_diagnostics_handler(
             local_backup_count,
             total_roles,
             dead_account_roles,
+            targetless_account_roles,
             role_conflicts_high,
             broken_role_sources,
             pending_role_drafts,
+            bot_inbox_unread,
+            unmatched_high_freq_queries,
+            broken_relay_sources,
         };
         Ok(evaluate_system_diagnostics(&input))
     })
@@ -1940,5 +2079,733 @@ pub async fn system_diagnostics_handler(
     .map_err(|e| AppError::internal(format!("系统体检线程异常: {e}")))??;
 
     Ok(Json(report))
+}
+
+// ============================================================================
+// 毒代理/号段风控溯源 & 全渠道经营复盘报告导出（Module 5）
+// ============================================================================
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ProxyBatchRiskRow {
+    pub group_label: String,
+    pub proxy_count: usize,
+    pub failed_proxies: usize,
+    pub bound_accounts: usize,
+    pub healthy_accounts: usize,
+    pub restricted_accounts: usize,
+    pub dead_accounts: usize,
+    pub risk_rate_pct: f64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TagSurvivalRow {
+    pub tag: String,
+    pub total_accounts: usize,
+    pub healthy_accounts: usize,
+    pub restricted_accounts: usize,
+    pub dead_accounts: usize,
+    pub survival_rate_pct: f64,
+    pub avg_age_days: f64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RiskAttributionReport {
+    pub days: u32,
+    pub generated_at: String,
+    pub total_accounts: usize,
+    pub healthy_accounts: usize,
+    pub restricted_accounts: usize,
+    pub dead_accounts: usize,
+    pub overall_survival_pct: f64,
+    pub proxy_batch_risk: Vec<ProxyBatchRiskRow>,
+    pub tag_survival_risk: Vec<TagSurvivalRow>,
+    pub channel_summary: serde_json::Value,
+}
+
+/// 纯函数：按代理备注批次与账号标签号段统计存活率、双向受限率与掉线率，并聚合全渠道周期运营产出。
+pub fn compute_risk_attribution_report(
+    accounts: &[crate::models::AccountRecord],
+    proxies: &[crate::models::ProxyPoolEntry],
+    tasks: &[crate::models::TaskRecord],
+    roles: &[crate::models::AccountRoleProfile],
+    bots: &[crate::models::ManagedBotRecord],
+    bot_subscribers: &[crate::models::BotSubscriberRecord],
+    lead_funnel: Option<&crate::models::LeadFunnelStats>,
+    days: u32,
+    now_dt: chrono::NaiveDateTime,
+) -> RiskAttributionReport {
+    use std::collections::HashMap;
+    let clamped_days = days.clamp(1, 90);
+    let cutoff = now_dt - chrono::Duration::days(i64::from(clamped_days));
+
+    // 1. 建立代理节点 endpoint -> 分组名称（优先代理备注，其次节点名，否则未备注节点）
+    let mut endpoint_to_group: HashMap<String, String> = HashMap::new();
+    let mut proxy_group_stats: HashMap<String, (usize, usize)> = HashMap::new();
+    for p in proxies {
+        let gname = if !p.note.trim().is_empty() {
+            p.note.trim().to_string()
+        } else if !p.name.trim().is_empty() {
+            p.name.trim().to_string()
+        } else {
+            "未备注代理池节点".to_string()
+        };
+        let key = crate::models::format_proxy_endpoint_key(
+            p.proxy_type,
+            &p.addr,
+            p.port,
+            &p.username,
+        );
+        endpoint_to_group.insert(key, gname.clone());
+        let st = proxy_group_stats.entry(gname).or_insert((0, 0));
+        st.0 += 1;
+        if p.status == "failed" {
+            st.1 += 1;
+        }
+    }
+
+    // 2. 统计每个代理批次与每个账号标签号段的账号健康/受限/失效情况
+    // tuple: (bound, healthy, restricted, dead)
+    let mut batch_acc: HashMap<String, (usize, usize, usize, usize)> = HashMap::new();
+    // tuple: (total, healthy, restricted, dead, sum_age_days)
+    let mut tag_acc: HashMap<String, (usize, usize, usize, usize, f64)> = HashMap::new();
+
+    let mut total_accounts = 0usize;
+    let mut healthy_accounts = 0usize;
+    let mut restricted_accounts = 0usize;
+    let mut dead_accounts = 0usize;
+
+    for a in accounts {
+        total_accounts += 1;
+        let is_dead = matches!(a.status.as_str(), "登录失效" | "疑似冻结");
+        let is_restr =
+            !is_dead && crate::models::is_restricted_account_status(&a.restriction_status);
+        let is_healthy = !is_dead && !is_restr;
+        if is_dead {
+            dead_accounts += 1;
+        } else if is_restr {
+            restricted_accounts += 1;
+        } else {
+            healthy_accounts += 1;
+        }
+
+        let batch_label = match a.connection.mode {
+            crate::models::ConnectionMode::Direct => "直连（未配置代理）".to_string(),
+            crate::models::ConnectionMode::Global => "跟随全局默认代理".to_string(),
+            crate::models::ConnectionMode::Proxy => {
+                if a.connection.addr.trim().is_empty() || a.connection.port == 0 {
+                    "直连（代理参数为空）".to_string()
+                } else {
+                    let ek = crate::models::format_proxy_endpoint_key(
+                        a.connection.proxy_type,
+                        &a.connection.addr,
+                        a.connection.port,
+                        &a.connection.username,
+                    );
+                    endpoint_to_group
+                        .get(&ek)
+                        .cloned()
+                        .unwrap_or_else(|| format!("独立节点 {}", a.connection.addr.trim()))
+                }
+            }
+        };
+        let b_entry = batch_acc.entry(batch_label).or_insert((0, 0, 0, 0));
+        b_entry.0 += 1;
+        if is_healthy {
+            b_entry.1 += 1;
+        } else if is_restr {
+            b_entry.2 += 1;
+        } else {
+            b_entry.3 += 1;
+        }
+
+        let age_days = chrono::NaiveDateTime::parse_from_str(
+            a.created_at.trim(),
+            "%Y-%m-%d %H:%M:%S",
+        )
+        .map(|c| ((now_dt - c).num_hours().max(0) as f64) / 24.0)
+        .unwrap_or(0.0);
+
+        let tags_for_acc: Vec<String> = if a.tags.is_empty() {
+            vec!["未打标签".to_string()]
+        } else {
+            a.tags
+                .iter()
+                .map(|t| t.trim().trim_start_matches('#').trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect()
+        };
+        for tg in tags_for_acc {
+            let t_entry = tag_acc.entry(tg).or_insert((0, 0, 0, 0, 0.0));
+            t_entry.0 += 1;
+            if is_healthy {
+                t_entry.1 += 1;
+            } else if is_restr {
+                t_entry.2 += 1;
+            } else {
+                t_entry.3 += 1;
+            }
+            t_entry.4 += age_days;
+        }
+    }
+
+    // 合并有代理但尚无绑号的批次（仅存在失败代理时展示）
+    let mut all_batch_keys: std::collections::HashSet<String> = batch_acc.keys().cloned().collect();
+    for (g, (_, failed)) in &proxy_group_stats {
+        if *failed > 0 {
+            all_batch_keys.insert(g.clone());
+        }
+    }
+    let mut proxy_batch_risk: Vec<ProxyBatchRiskRow> = all_batch_keys
+        .into_iter()
+        .map(|g| {
+            let (pcnt, pfail) = proxy_group_stats.get(&g).copied().unwrap_or((0, 0));
+            let (bound, ok, restr, dead) = batch_acc.get(&g).copied().unwrap_or((0, 0, 0, 0));
+            let risk_pct = if bound > 0 {
+                (((restr + dead) as f64) * 1000.0 / (bound as f64)).round() / 10.0
+            } else if pcnt > 0 {
+                ((pfail as f64) * 1000.0 / (pcnt as f64)).round() / 10.0
+            } else {
+                0.0
+            };
+            ProxyBatchRiskRow {
+                group_label: g,
+                proxy_count: pcnt,
+                failed_proxies: pfail,
+                bound_accounts: bound,
+                healthy_accounts: ok,
+                restricted_accounts: restr,
+                dead_accounts: dead,
+                risk_rate_pct: risk_pct,
+            }
+        })
+        .collect();
+    proxy_batch_risk.sort_by(|a, b| {
+        b.risk_rate_pct
+            .partial_cmp(&a.risk_rate_pct)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.dead_accounts.cmp(&a.dead_accounts))
+            .then_with(|| b.bound_accounts.cmp(&a.bound_accounts))
+    });
+    proxy_batch_risk.truncate(20);
+
+    let mut tag_survival_risk: Vec<TagSurvivalRow> = tag_acc
+        .into_iter()
+        .map(|(tag, (tot, ok, restr, dead, sum_age))| {
+            let surv = if tot > 0 {
+                ((ok as f64) * 1000.0 / (tot as f64)).round() / 10.0
+            } else {
+                0.0
+            };
+            let avg_age = if tot > 0 {
+                (sum_age * 10.0 / (tot as f64)).round() / 10.0
+            } else {
+                0.0
+            };
+            TagSurvivalRow {
+                tag,
+                total_accounts: tot,
+                healthy_accounts: ok,
+                restricted_accounts: restr,
+                dead_accounts: dead,
+                survival_rate_pct: surv,
+                avg_age_days: avg_age,
+            }
+        })
+        .collect();
+    tag_survival_risk.sort_by(|a, b| {
+        a.survival_rate_pct
+            .partial_cmp(&b.survival_rate_pct)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.total_accounts.cmp(&a.total_accounts))
+    });
+    tag_survival_risk.truncate(20);
+
+    // 3. 聚合周期内各业务渠道执行产出
+    let mut broadcast_ok = 0usize;
+    let mut broadcast_fail = 0usize;
+    let mut direct_ok = 0usize;
+    let mut direct_fail = 0usize;
+    let mut invite_ok = 0usize;
+    let mut invite_fail = 0usize;
+    let mut role_runs = 0usize;
+    let mut role_ok = 0usize;
+    let mut role_fail = 0usize;
+    for t in tasks {
+        let in_window = chrono::NaiveDateTime::parse_from_str(
+            t.created_at.trim(),
+            "%Y-%m-%d %H:%M:%S",
+        )
+        .map(|dt| dt >= cutoff)
+        .unwrap_or(false);
+        if !in_window {
+            continue;
+        }
+        match t.kind {
+            crate::models::TaskKind::Broadcast => {
+                broadcast_ok += t.succeeded;
+                broadcast_fail += t.failed;
+            }
+            crate::models::TaskKind::DirectBatch
+            | crate::models::TaskKind::DirectList
+            | crate::models::TaskKind::DirectWatch
+            | crate::models::TaskKind::DirectKeyword => {
+                direct_ok += t.succeeded;
+                direct_fail += t.failed;
+            }
+            crate::models::TaskKind::InviteGroup => {
+                invite_ok += t.succeeded;
+                invite_fail += t.failed;
+            }
+            crate::models::TaskKind::RoleEngage | crate::models::TaskKind::RoleDigest => {
+                role_runs += 1;
+                role_ok += t.succeeded;
+                role_fail += t.failed;
+            }
+            _ => {}
+        }
+    }
+
+    let bot_sent: u64 = bots.iter().map(|b| b.total_sent).sum();
+    let bot_recv: u64 = bots.iter().map(|b| b.total_received).sum();
+    let bot_subs_active = bot_subscribers.iter().filter(|s| !s.blocked).count();
+    let overall_survival_pct = if total_accounts > 0 {
+        ((healthy_accounts as f64) * 1000.0 / (total_accounts as f64)).round() / 10.0
+    } else {
+        100.0
+    };
+
+    let channel_summary = json!({
+        "broadcast_succeeded": broadcast_ok,
+        "broadcast_failed": broadcast_fail,
+        "direct_succeeded": direct_ok,
+        "direct_failed": direct_fail,
+        "invite_succeeded": invite_ok,
+        "invite_failed": invite_fail,
+        "role_total_profiles": roles.len(),
+        "role_runs": role_runs,
+        "role_succeeded": role_ok,
+        "role_failed": role_fail,
+        "bots_total": bots.len(),
+        "bots_active_subscribers": bot_subs_active,
+        "bots_total_sent": bot_sent,
+        "bots_total_received": bot_recv,
+        "lead_funnel": lead_funnel,
+    });
+
+    RiskAttributionReport {
+        days: clamped_days,
+        generated_at: now_dt.format("%Y-%m-%d %H:%M:%S").to_string(),
+        total_accounts,
+        healthy_accounts,
+        restricted_accounts,
+        dead_accounts,
+        overall_survival_pct,
+        proxy_batch_risk,
+        tag_survival_risk,
+        channel_summary,
+    }
+}
+
+/// 将风控溯源与全渠道经营复盘报告渲染为可读性极佳的中文 Markdown 周报/月报。
+pub fn render_executive_report_markdown(r: &RiskAttributionReport) -> String {
+    let mut md = String::with_capacity(2048);
+    md.push_str(&format!(
+        "# TG-TOOL 全渠道经营复盘报告（近 {} 天）\n\n",
+        r.days
+    ));
+    md.push_str(&format!("> 生成时间：{}\n\n", r.generated_at));
+    md.push_str("## 一、账号资产大盘与存活健康\n");
+    md.push_str(&format!(
+        "- 总账号数：**{}**（健康可用 **{}** / 双向受限 **{}** / 失效冻结 **{}**）\n",
+        r.total_accounts, r.healthy_accounts, r.restricted_accounts, r.dead_accounts
+    ));
+    md.push_str(&format!(
+        "- 整体账号健康存活率：**{:.1}%**\n\n",
+        r.overall_survival_pct
+    ));
+
+    let cs = &r.channel_summary;
+    md.push_str(&format!("## 二、近 {} 天全渠道业务产出\n", r.days));
+    md.push_str("| 业务渠道 | 成功产出 | 失败 / 异常 | 说明 |\n");
+    md.push_str("| --- | ---: | ---: | --- |\n");
+    md.push_str(&format!(
+        "| 群发推送 | {} | {} | 周期内任务送达统计 |\n",
+        cs["broadcast_succeeded"].as_u64().unwrap_or(0),
+        cs["broadcast_failed"].as_u64().unwrap_or(0)
+    ));
+    md.push_str(&format!(
+        "| 私信触达 / 追单 | {} | {} | 批量/名单/监控/关键词私信 |\n",
+        cs["direct_succeeded"].as_u64().unwrap_or(0),
+        cs["direct_failed"].as_u64().unwrap_or(0)
+    ));
+    md.push_str(&format!(
+        "| 拉群引流 | {} | {} | 拉群任务与拉群专员 |\n",
+        cs["invite_succeeded"].as_u64().unwrap_or(0),
+        cs["invite_failed"].as_u64().unwrap_or(0)
+    ));
+    md.push_str(&format!(
+        "| 角色矩阵（活跃/收集） | {} | {} | 共 {} 套方案，周期运行 {} 次 |\n",
+        cs["role_succeeded"].as_u64().unwrap_or(0),
+        cs["role_failed"].as_u64().unwrap_or(0),
+        cs["role_total_profiles"].as_u64().unwrap_or(0),
+        cs["role_runs"].as_u64().unwrap_or(0)
+    ));
+    md.push_str(&format!(
+        "| 多 Bot 矩阵 | {} 发出 | {} 收到 | {} 个 Bot，{} 活跃订阅者 |\n\n",
+        cs["bots_total_sent"].as_u64().unwrap_or(0),
+        cs["bots_total_received"].as_u64().unwrap_or(0),
+        cs["bots_total"].as_u64().unwrap_or(0),
+        cs["bots_active_subscribers"].as_u64().unwrap_or(0)
+    ));
+
+    if let Some(f) = cs.get("lead_funnel").filter(|v| !v.is_null()) {
+        md.push_str("### CRM 线索转化漏斗\n");
+        md.push_str(&format!(
+            "- 累计线索：**{}**（新线索 {} → 已触达 {} → 已回复 {} → 已成交 **{}**），回复率 **{:.1}%**，成交率 **{:.1}%**\n\n",
+            f["total"].as_u64().unwrap_or(0),
+            f["new_count"].as_u64().unwrap_or(0),
+            f["contacted"].as_u64().unwrap_or(0),
+            f["replied"].as_u64().unwrap_or(0),
+            f["converted"].as_u64().unwrap_or(0),
+            f["reply_rate_pct"].as_f64().unwrap_or(0.0),
+            f["conversion_rate_pct"].as_f64().unwrap_or(0.0),
+        ));
+    }
+
+    let bot_unread = cs["bot_inbox_unread"].as_u64().unwrap_or(0);
+    let pending_drafts = cs["pending_role_drafts"].as_u64().unwrap_or(0);
+    let unmatched_q = cs["unmatched_high_freq_queries"].as_u64().unwrap_or(0);
+    let broken_relay = cs["broken_relay_sources"].as_u64().unwrap_or(0);
+    if bot_unread > 0 || pending_drafts > 0 || unmatched_q > 0 || broken_relay > 0 {
+        md.push_str("### 实时运维待办与盲区提示\n");
+        if bot_unread > 0 {
+            md.push_str(&format!("- 托管 Bot 双向客服待回未读消息：**{bot_unread}** 条\n"));
+        }
+        if pending_drafts > 0 {
+            md.push_str(&format!("- 账号角色矩阵待审核每日简报草稿：**{pending_drafts}** 份\n"));
+        }
+        if unmatched_q > 0 {
+            md.push_str(&format!("- 私信自动回复高频未命中客户问题（≥3次）：**{unmatched_q}** 类\n"));
+        }
+        if broken_relay > 0 {
+            md.push_str(&format!("- 7×24 频道搬运连续报错监听源：**{broken_relay}** 个\n"));
+        }
+        md.push('\n');
+    }
+
+    md.push_str("## 三、代理批次风控溯源排行（按风险率降序）\n");
+    if r.proxy_batch_risk.is_empty() {
+        md.push_str("- 暂无代理绑定数据。\n\n");
+    } else {
+        md.push_str("| 代理批次 / 备注 | 节点数 (坏) | 绑定账号 | 健康 | 受限 | 失效冻结 | 风险率 |\n");
+        md.push_str("| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+        for row in &r.proxy_batch_risk {
+            md.push_str(&format!(
+                "| {} | {} ({}) | {} | {} | {} | {} | {:.1}% |\n",
+                row.group_label.replace('|', "/"),
+                row.proxy_count,
+                row.failed_proxies,
+                row.bound_accounts,
+                row.healthy_accounts,
+                row.restricted_accounts,
+                row.dead_accounts,
+                row.risk_rate_pct
+            ));
+        }
+        md.push('\n');
+    }
+
+    md.push_str("## 四、账号分组号段存活率排行（按存活率升序，优先排查异常号段）\n");
+    if r.tag_survival_risk.is_empty() {
+        md.push_str("- 暂无账号标签数据。\n");
+    } else {
+        md.push_str("| 账号标签号段 | 总数 | 健康 | 受限 | 失效冻结 | 平均号龄(天) | 存活率 |\n");
+        md.push_str("| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+        for row in &r.tag_survival_risk {
+            md.push_str(&format!(
+                "| #{} | {} | {} | {} | {} | {:.1} | {:.1}% |\n",
+                row.tag.replace('|', "/"),
+                row.total_accounts,
+                row.healthy_accounts,
+                row.restricted_accounts,
+                row.dead_accounts,
+                row.avg_age_days,
+                row.survival_rate_pct
+            ));
+        }
+    }
+    md
+}
+
+/// 将风控溯源报告渲染为带 UTF-8 BOM 与公式注入防护的 CSV 表格（完整覆盖渠道产出、运维待办盲区、代理批次风控与标签存活率）。
+pub fn render_executive_report_csv(r: &RiskAttributionReport) -> String {
+    fn csv_cell(raw: &str) -> String {
+        let mut s = raw.replace(['\r', '\n'], " ");
+        if matches!(
+            s.trim_start().as_bytes().first(),
+            Some(b'=' | b'+' | b'-' | b'@' | b'\t')
+        ) {
+            s.insert(0, '\'');
+        }
+        format!("\"{}\"", s.replace('"', "\"\""))
+    }
+    let mut out = String::from("\u{feff}dimension,name,total,healthy,restricted,dead,metric_pct,extra\n");
+    out.push_str(&format!(
+        "channel_kpi,{},{},{},{},{},{:.1}%,{}\n",
+        csv_cell("fleet_survival"),
+        r.total_accounts,
+        r.healthy_accounts,
+        r.restricted_accounts,
+        r.dead_accounts,
+        r.overall_survival_pct,
+        csv_cell(&format!("days={}", r.days)),
+    ));
+    let cs = &r.channel_summary;
+    let u64_val = |k: &str| cs.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+    for (name, total_k, ok_k, fail_k, extra) in [
+        ("broadcast", "broadcast_tasks", "broadcast_succeeded", "broadcast_failed", ""),
+        ("direct", "direct_tasks", "direct_succeeded", "direct_failed", ""),
+        ("invite", "invite_tasks", "invite_succeeded", "invite_failed", ""),
+        ("account_roles", "role_runs", "role_succeeded", "role_failed", ""),
+    ] {
+        let runs = u64_val(total_k);
+        let ok_cnt = u64_val(ok_k);
+        let fail_cnt = u64_val(fail_k);
+        let rate = if ok_cnt + fail_cnt > 0 {
+            (ok_cnt as f64 * 100.0) / ((ok_cnt + fail_cnt) as f64)
+        } else {
+            100.0
+        };
+        out.push_str(&format!(
+            "channel_kpi,{},{},{},0,{},{:.1}%,{}\n",
+            csv_cell(name),
+            runs,
+            ok_cnt,
+            fail_cnt,
+            rate,
+            csv_cell(extra),
+        ));
+    }
+    out.push_str(&format!(
+        "channel_kpi,{},{},{},0,0,100.0%,{}\n",
+        csv_cell("bot_matrix"),
+        u64_val("bots_total"),
+        u64_val("bots_online"),
+        csv_cell(&format!(
+            "active_subs={} recv={} sent={}",
+            u64_val("bots_active_subscribers"),
+            u64_val("bots_total_received"),
+            u64_val("bots_total_sent")
+        )),
+    ));
+    for (backlog_key, count) in [
+        ("bot_inbox_unread", u64_val("bot_inbox_unread")),
+        ("pending_role_drafts", u64_val("pending_role_drafts")),
+        ("unmatched_high_freq_queries", u64_val("unmatched_high_freq_queries")),
+        ("broken_relay_sources", u64_val("broken_relay_sources")),
+    ] {
+        out.push_str(&format!(
+            "ops_backlog,{},{},0,0,0,0.0%,{}\n",
+            csv_cell(backlog_key),
+            count,
+            csv_cell(if count > 0 { "attention_required" } else { "clean" }),
+        ));
+    }
+    for row in &r.proxy_batch_risk {
+        out.push_str(&format!(
+            "proxy_batch,{},{},{},{},{},{:.1}%,{}\n",
+            csv_cell(&row.group_label),
+            row.bound_accounts,
+            row.healthy_accounts,
+            row.restricted_accounts,
+            row.dead_accounts,
+            row.risk_rate_pct,
+            csv_cell(&format!("proxies={} failed={}", row.proxy_count, row.failed_proxies)),
+        ));
+    }
+    for row in &r.tag_survival_risk {
+        out.push_str(&format!(
+            "account_tag,{},{},{},{},{},{:.1}%,{}\n",
+            csv_cell(&row.tag),
+            row.total_accounts,
+            row.healthy_accounts,
+            row.restricted_accounts,
+            row.dead_accounts,
+            row.survival_rate_pct,
+            csv_cell(&format!("avg_age_days={:.1}", row.avg_age_days)),
+        ));
+    }
+    out
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RiskReportQuery {
+    #[serde(default)]
+    pub days: Option<u32>,
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
+fn build_scoped_risk_report(
+    storage: &crate::storage::Storage,
+    principal: &AuthPrincipal,
+    days: u32,
+) -> AppResult<RiskAttributionReport> {
+    let all_accounts = storage.list_accounts().unwrap_or_default();
+    let scoped_accounts: Vec<_> = all_accounts
+        .into_iter()
+        .filter(|a| principal.allows_account(a))
+        .collect();
+    let allowed_acc_ids: std::collections::HashSet<String> =
+        scoped_accounts.iter().map(|a| a.id.clone()).collect();
+    let proxies = if principal.role == "admin" || principal.allowed_tags.is_empty() {
+        storage.list_proxy_pool().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let tasks: Vec<_> = storage
+        .list_tasks(None)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| {
+            task_allowed_for_principal_with_storage(storage, t, principal, &allowed_acc_ids)
+        })
+        .collect();
+    let roles: Vec<_> = storage
+        .list_account_roles()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| crate::api::roles::role_visible_to_principal(r, principal, &allowed_acc_ids))
+        .collect();
+    let bots: Vec<_> = storage
+        .list_managed_bots()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|b| crate::api::bots::principal_allows_bot(principal, b))
+        .collect();
+    let bot_ids: std::collections::HashSet<&str> = bots.iter().map(|b| b.id.as_str()).collect();
+    let bot_subs: Vec<_> = storage
+        .list_all_bot_subscribers()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| bot_ids.contains(s.bot_id.as_str()))
+        .collect();
+    let lead_funnel = if principal.role == "admin" || principal.allowed_tags.is_empty() {
+        storage.lead_funnel_stats().ok()
+    } else {
+        None
+    };
+    let mut report = compute_risk_attribution_report(
+        &scoped_accounts,
+        &proxies,
+        &tasks,
+        &roles,
+        &bots,
+        &bot_subs,
+        lead_funnel.as_ref(),
+        days,
+        chrono::Local::now().naive_local(),
+    );
+    let is_scoped = principal.is_account_scoped();
+    let allowed_acc_set: std::collections::HashSet<&str> =
+        scoped_accounts.iter().map(|a| a.id.as_str()).collect();
+    let role_id_set: std::collections::HashSet<&str> =
+        roles.iter().map(|r| r.id.as_str()).collect();
+    let bot_inbox_unread = storage.count_bot_chat_unread_for_bots(&bot_ids);
+    let pending_role_drafts = storage
+        .list_role_digest_drafts()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|d| d.status == "pending" && role_id_set.contains(d.role_id.as_str()))
+        .count();
+    let unmatched_high_freq = storage
+        .list_auto_reply_unmatched()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|u| {
+            u.hit_count >= 3
+                && (!is_scoped
+                    || (!u.last_account_id.is_empty()
+                        && allowed_acc_set.contains(u.last_account_id.as_str())))
+        })
+        .count();
+    let broken_relay = storage
+        .list_relay_source_health()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| {
+            s.consecutive_errors >= 2
+                && (!is_scoped
+                    || (!s.account_id.is_empty()
+                        && allowed_acc_set.contains(s.account_id.as_str())))
+        })
+        .count();
+    if let Some(obj) = report.channel_summary.as_object_mut() {
+        obj.insert("bot_inbox_unread".into(), json!(bot_inbox_unread));
+        obj.insert("pending_role_drafts".into(), json!(pending_role_drafts));
+        obj.insert("unmatched_high_freq_queries".into(), json!(unmatched_high_freq));
+        obj.insert("broken_relay_sources".into(), json!(broken_relay));
+    }
+    Ok(report)
+}
+
+/// 代理批次与账号标签号段风控溯源报表接口（`GET /api/system/risk-report?days=7`）。
+pub async fn system_risk_report_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Query(q): Query<RiskReportQuery>,
+) -> AppResult<Json<RiskAttributionReport>> {
+    let storage = state.storage.clone();
+    let days = q.days.unwrap_or(7).clamp(1, 90);
+    let report = tokio::task::spawn_blocking(move || build_scoped_risk_report(&storage, &principal, days))
+        .await
+        .map_err(|e| AppError::internal(format!("生成风控溯源报表失败: {e}")))??;
+    Ok(Json(report))
+}
+
+/// 导出全渠道周期经营复盘报告（`GET /api/system/report/export?days=7&format=md|csv`）。
+pub async fn export_executive_report_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Query(q): Query<RiskReportQuery>,
+) -> AppResult<axum::response::Response> {
+    use axum::http::{HeaderValue, header};
+    use axum::response::IntoResponse;
+
+    let storage = state.storage.clone();
+    let days = q.days.unwrap_or(7).clamp(1, 90);
+    let fmt = q
+        .format
+        .as_deref()
+        .unwrap_or("md")
+        .trim()
+        .to_ascii_lowercase();
+    let report = tokio::task::spawn_blocking(move || build_scoped_risk_report(&storage, &principal, days))
+        .await
+        .map_err(|e| AppError::internal(format!("导出经营复盘报告失败: {e}")))??;
+    let today = chrono::Local::now().format("%Y-%m-%d");
+    let (content_type, ext, body) = if fmt == "csv" {
+        (
+            "text/csv; charset=utf-8",
+            "csv",
+            render_executive_report_csv(&report),
+        )
+    } else {
+        (
+            "text/markdown; charset=utf-8",
+            "md",
+            render_executive_report_markdown(&report),
+        )
+    };
+    let filename = format!("tg-ops-report-{}d-{today}.{ext}", report.days);
+    let mut resp = body.into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(content_type),
+    );
+    if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, cd);
+    }
+    Ok(resp)
 }
 

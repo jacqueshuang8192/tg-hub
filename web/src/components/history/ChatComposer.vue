@@ -21,10 +21,12 @@ import {
   Send,
   Sparkles,
   Trash2,
+  WandSparkles,
   X,
 } from 'lucide-vue-next'
 import {
   api,
+  type AiPolishStyle,
   type ChatMessageItem,
   type DialogNoteRecord,
   type DialogSummary,
@@ -286,6 +288,41 @@ const aiPromptRules = computed(() =>
 let isUnmounted = false
 let aiDraftSeq = 0
 let translateSeq = 0
+let polishSeq = 0
+
+const polishingDraft = ref(false)
+const showPolishMenu = ref(false)
+const AI_POLISH_OPTIONS: { key: AiPolishStyle; label: string; desc: string }[] = [
+  { key: 'professional', label: '商务得体', desc: '礼貌专业、条理清晰' },
+  { key: 'persuasive', label: '高转化促单', desc: '突出价值与行动引导' },
+  { key: 'concise', label: '精简干练', desc: '1-2 句真人即时口语' },
+  { key: 'polite_decline', label: '礼貌婉拒', desc: '温和拒绝并留体面台阶' },
+]
+
+async function polishDraftText(style: AiPolishStyle) {
+  const raw = replyText.value.trim()
+  if (!raw || polishingDraft.value) return
+  const seq = ++polishSeq
+  const reqKey = `${props.accountId}:${props.dialog.dialog_id}`
+  showPolishMenu.value = false
+  polishingDraft.value = true
+  try {
+    const res = await api.aiPolishInboxDraft(raw, style)
+    if (isUnmounted || seq !== polishSeq || `${props.accountId}:${props.dialog.dialog_id}` !== reqKey) {
+      return
+    }
+    if (res.polished) {
+      replyText.value = res.polished
+      toast('已完成 AI 语气润色（金额/链接/变量已原样保护），确认后按 Enter 发送', 'success')
+    }
+  } catch (e: any) {
+    if (!isUnmounted && seq === polishSeq && `${props.accountId}:${props.dialog.dialog_id}` === reqKey) {
+      toast(e?.message || 'AI 润色失败', 'error')
+    }
+  } finally {
+    if (!isUnmounted && seq === polishSeq) polishingDraft.value = false
+  }
+}
 
 async function generateAiDraft() {
   if (!props.accountId) return
@@ -355,8 +392,11 @@ watch(
   (_next, _prev) => {
     aiDraftSeq += 1
     translateSeq += 1
+    polishSeq += 1
     aiDrafting.value = false
     translatingDraft.value = false
+    polishingDraft.value = false
+    showPolishMenu.value = false
     syncingDraft = true
     try {
       replyText.value = getChatDraft(props.accountId, props.dialog.dialog_id)
@@ -634,6 +674,7 @@ onBeforeUnmount(() => {
   isUnmounted = true
   aiDraftSeq += 1
   translateSeq += 1
+  polishSeq += 1
   clearPendingAttachment()
 })
 </script>
@@ -996,6 +1037,33 @@ onBeforeUnmount(() => {
           <Sparkles class="h-3.5 w-3.5" :class="aiDrafting ? 'animate-spin' : ''" />
           <span class="hidden sm:inline">{{ aiDrafting ? '拟稿中…' : 'AI 拟稿' }}</span>
         </button>
+      </div>
+      <div v-if="aiDraftEnabled" class="relative shrink-0">
+        <button
+          type="button"
+          class="btn h-10 px-2.5 text-[11.5px]"
+          :disabled="polishingDraft || !replyText.trim()"
+          title="将输入框已手打的简略草稿一键 AI 润色为商务得体 / 促单 / 精简 / 礼貌婉拒语气"
+          @click="showPolishMenu = !showPolishMenu"
+        >
+          <WandSparkles class="h-3.5 w-3.5 text-violet-500" :class="polishingDraft ? 'animate-pulse' : ''" />
+          <span class="hidden sm:inline">{{ polishingDraft ? '润色中…' : '润色' }}</span>
+        </button>
+        <div
+          v-if="showPolishMenu"
+          class="absolute bottom-11 right-0 z-30 w-52 rounded-[9px] border border-[var(--line)] bg-[var(--surface)] p-1.5 shadow-xl"
+        >
+          <button
+            v-for="opt in AI_POLISH_OPTIONS"
+            :key="opt.key"
+            type="button"
+            class="flex w-full cursor-pointer flex-col rounded-[6px] px-2.5 py-1.5 text-left hover:bg-[var(--surface-alt)]"
+            @click="polishDraftText(opt.key)"
+          >
+            <span class="text-xs font-semibold text-[var(--ink)]">{{ opt.label }}</span>
+            <span class="text-[10.5px] text-[var(--muted)]">{{ opt.desc }}</span>
+          </button>
+        </div>
       </div>
       <div
         v-if="translateEnabled"

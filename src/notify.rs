@@ -1980,7 +1980,64 @@ pub fn build_daily_digest_report(storage: &Storage) -> AppResult<(String, String
         if !top_bot_label.is_empty() {
             bot_line.push_str(&format!("，主力 Bot「{top_bot_label}」({top_bot_active} 活跃)"));
         }
+        let all_bot_ids: std::collections::HashSet<&str> =
+            managed_bots.iter().map(|b| b.id.as_str()).collect();
+        let bot_unread = storage.count_bot_chat_unread_for_bots(&all_bot_ids);
+        if bot_unread > 0 {
+            bot_line.push_str(&format!("，待回未读客服 {bot_unread} 条"));
+        }
         lines.push(bot_line);
+    }
+
+    // 账号角色矩阵值守概况与待审日报草稿提醒（无角色时零噪音隐藏，保持基线战报简洁）
+    let account_roles = storage.list_account_roles().unwrap_or_default();
+    if !account_roles.is_empty() {
+        let total_roles = account_roles.len();
+        let scheduled_roles = account_roles
+            .iter()
+            .filter(|r| r.enabled && r.schedule_enabled)
+            .count();
+        let today_ran = account_roles
+            .iter()
+            .filter(|r| r.last_run_at.starts_with(&today_str))
+            .count();
+        let pending_drafts = storage
+            .list_role_digest_drafts()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|d| d.status == "pending")
+            .count();
+        let mut role_line = format!(
+            "12. 账号角色矩阵：共 {total_roles} 套（定时值守 {scheduled_roles} 套 · 今日已触发 {today_ran} 套）"
+        );
+        if pending_drafts > 0 {
+            role_line.push_str(&format!("，待审核日报草稿 {pending_drafts} 份"));
+        }
+        lines.push(role_line);
+    }
+
+    // 实时盲区雷达（未命中高频私信问题 + 7×24 频道搬运连续报错监听源）
+    let unmatched_high_freq = storage
+        .list_auto_reply_unmatched()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|u| u.hit_count >= 3)
+        .count();
+    let broken_relay_sources = storage
+        .list_relay_source_health()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.consecutive_errors >= 2)
+        .count();
+    if unmatched_high_freq > 0 || broken_relay_sources > 0 {
+        let mut alerts = Vec::new();
+        if unmatched_high_freq > 0 {
+            alerts.push(format!("高频未命中私信盲区 {unmatched_high_freq} 类"));
+        }
+        if broken_relay_sources > 0 {
+            alerts.push(format!("7×24 搬运连续报错监听源 {broken_relay_sources} 个"));
+        }
+        lines.push(format!("⚠️ 运维盲区提醒：{}", alerts.join(" · ")));
     }
 
     let title = format!("每日运营战报 ({today_str})");
@@ -3465,4 +3522,89 @@ pub async fn generate_role_daily_digest(
         return Err(AppError::bad_request("AI 返回了空白日报内容"));
     }
     Ok(crate::telegram::parser::truncate_telegram_text(trimmed, 3800).into_owned())
+}
+
+/// 客服输入框与 Bot 客服对话台「AI 润色改写草稿」：在不改变原始语种、核心报价数字、链接、`@handle` 与模板占位符的前提下，
+/// 将坐席手打的简略草稿润色为指定风格（`professional` / `persuasive` / `concise` / `polite_decline`）。
+pub async fn polish_support_draft_with_ai(
+    settings: &AppSettings,
+    draft_text: &str,
+    style: &str,
+) -> AppResult<String> {
+    if !settings.translate_enabled {
+        return Err(AppError::bad_request(
+            "尚未开启 AI 大模型引擎，请前往「系统设置」配置 OpenAI 兼容模型",
+        ));
+    }
+    if settings.translate_provider.trim().eq_ignore_ascii_case("deepl") {
+        return Err(AppError::bad_request(
+            "AI 草稿润色需使用 OpenAI 兼容大模型协议（DeepL 仅支持翻译）",
+        ));
+    }
+    let api_url = settings.translate_api_url.trim();
+    if api_url.is_empty() {
+        return Err(AppError::bad_request("未配置 OpenAI 兼容 API 地址"));
+    }
+    validate_webhook_url(api_url)?;
+    let api_key = settings.translate_api_key.trim();
+    if api_key.chars().any(|c| c.is_control()) {
+        return Err(AppError::bad_request("AI API Key 不能包含换行或控制字符"));
+    }
+    validate_webhook_resolved_ips(api_url).await?;
+
+    let src: String = draft_text.trim().chars().take(3600).collect();
+    if src.is_empty() {
+        return Err(AppError::bad_request("请先在输入框输入需要润色的草稿内容"));
+    }
+    let style_guide = match style {
+        "persuasive" => "高转化促单风格：热情真诚、突出核心价值与行动引导，适合报价跟进与临门一脚促单，但不要浮夸虚假。",
+        "concise" => "精简干练口语风格：去套话、句式短促自然，像真人即时聊天回复，1-2 句话直击重点。",
+        "polite_decline" => "礼貌婉拒留好感风格：温和得体地表达拒绝或无法满足诉求，同时给出体面的台阶或备选建议，维护长期客户关系。",
+        _ => "商务得体客服风格：礼貌专业、条理清晰、语气温暖可信赖，适合正式答疑与方案沟通。",
+    };
+    let sys_prompt = format!(
+        "你是资深 Telegram 私域客服顾问。请将坐席输入的草稿按以下目标风格润色改写：\n{style_guide}\n\
+硬性约束：\n\
+1. 必须保持与原草稿完全一致的语言（中文仍输出中文，英文仍输出英文）；\n\
+2. 严禁篡改或遗漏原草稿中的任何金额数字、折扣、日期、网址 URL、@用户名以及 `{{{{name}}}}` 等模板变量；\n\
+3. 仅直接输出润色后的最终可发送消息正文，绝对不要输出引号包裹、前缀说明或多余解释。"
+    );
+    let model = if settings.translate_model.trim().is_empty() {
+        "gpt-4o-mini"
+    } else {
+        settings.translate_model.trim()
+    };
+    let payload = json!({
+        "model": model,
+        "temperature": 0.45,
+        "max_tokens": 900,
+        "messages": [
+            { "role": "system", "content": sys_prompt },
+            { "role": "user", "content": src }
+        ]
+    });
+    let client = build_http_client_for_url(settings, api_url)?;
+    let mut req = client.post(api_url).json(&payload);
+    if !api_key.is_empty() {
+        req = req.bearer_auth(api_key);
+    }
+    let resp = tokio::time::timeout(Duration::from_secs(22), req.send())
+        .await
+        .map_err(|_| AppError::bad_request("AI 草稿润色请求超时 (22s)"))?
+        .map_err(|e| AppError::bad_request(format!("AI 草稿润色失败: {}", e.without_url())))?;
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let snippet = read_bounded_error_snippet(resp, 120).await;
+        return Err(AppError::bad_request(format!(
+            "AI 草稿润色 HTTP {code}: {snippet}"
+        )));
+    }
+    let val = read_bounded_json(resp, "AI 草稿润色响应", 15).await?;
+    let out = extract_openai_message_text(&val)
+        .ok_or_else(|| AppError::bad_request("AI 未返回有效润色文本"))?;
+    let clean = out.trim();
+    if clean.is_empty() {
+        return Err(AppError::bad_request("AI 返回了空润色文本"));
+    }
+    Ok(crate::telegram::parser::truncate_telegram_text(clean, 3900).into_owned())
 }

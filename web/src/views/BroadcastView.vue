@@ -3,7 +3,7 @@
  * 批量群发视图：支持纯文本/富文本、多图轮询（copy_media 复用）、隐藏来源转发、多号并发、静默窗口、定时计划与草稿暂存。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { CalendarClock, ChevronDown, ChevronUp, Copy, Eye, FileUp, FolderOpen, ImagePlus, RotateCcw, Send, SlidersHorizontal, Sparkles, X } from 'lucide-vue-next'
+import { AlertTriangle, ArrowRightLeft, Bookmark, CalendarClock, ChevronDown, ChevronUp, Copy, Eye, FileUp, FolderOpen, ImagePlus, RotateCcw, Send, ShieldCheck, SlidersHorizontal, Sparkles, X } from 'lucide-vue-next'
 import {
   accountLabel,
   adjustQuizCorrectOnRemove,
@@ -15,6 +15,7 @@ import {
   isTaskRunning,
   remapQuizCorrectOption,
   statusBadgeClass,
+  type BroadcastPrecheckResult,
   type BroadcastTarget,
   type ForumTopicInfo,
 } from '../api/client'
@@ -28,7 +29,11 @@ import {
   writeSessionDraft,
 } from '../composables/useSessionDraft'
 import { useEscapeKey } from '../composables/useEscapeKey'
-import { askConfirm, refreshSchedules, store, toast } from '../stores/app'
+import { askConfirm, refreshPresets, refreshSchedules, store, toast } from '../stores/app'
+
+const emit = defineEmits<{
+  (e: 'navigate', tab: string): void
+}>()
 
 const DRAFT_KEY = 'tg_panel_draft_broadcast'
 const draftCtrl = createDraftController()
@@ -159,7 +164,67 @@ const altTextsRaw = ref<string>(
 const showAltTexts = ref<boolean>(Boolean(altTextsRaw.value.trim()))
 const aiGeneratingVariants = ref(false)
 const showTopicEditor = ref<boolean>(false)
+const showQuickSavePreset = ref<boolean>(false)
+const quickPresetName = ref<string>('')
+const savingQuickPreset = ref<boolean>(false)
 const showAdvancedStrategy = ref<boolean>(false)
+const handoffMenuOpen = ref<boolean>(false)
+
+function handoffBroadcastTargets(
+  dest: 'relay_targets' | 'relay_sources' | 'role_engager' | 'role_collector',
+) {
+  handoffMenuOpen.value = false
+  if (targets.value.length === 0) return
+  const cloned = targets.value.map((t) => ({ ...t }))
+  if (dest === 'relay_targets') {
+    store.relayDraftTargets = cloned
+    toast(`已将当前 ${cloned.length} 个净目标一键转交至「7×24 频道搬运 · 发布目标」`, 'success')
+    emit('navigate', 'channel_relay')
+  } else if (dest === 'relay_sources') {
+    store.relayDraftSources = cloned
+    toast(`已将当前 ${cloned.length} 个目标一键转交至「7×24 频道搬运 · 监听源」`, 'success')
+    emit('navigate', 'channel_relay')
+  } else if (dest === 'role_engager') {
+    store.rolesDraftTargetGroups = { roleType: 'engager', targets: cloned }
+    toast(`已将当前 ${cloned.length} 个目标群一键转交至「账号角色矩阵 · 气氛活跃员」`, 'success')
+    emit('navigate', 'roles')
+  } else {
+    store.rolesDraftTargetGroups = { roleType: 'collector', targets: cloned }
+    toast(`已将当前 ${cloned.length} 个目标群一键转交至「账号角色矩阵 · 每日信息收集员」`, 'success')
+    emit('navigate', 'roles')
+  }
+}
+
+function openQuickPresetBar() {
+  if (showQuickSavePreset.value) {
+    showQuickSavePreset.value = false
+    return
+  }
+  const day = new Date().toISOString().slice(0, 10)
+  quickPresetName.value = taskName.value.trim() || `精选群发组 (${targets.value.length}群 · ${day})`
+  showQuickSavePreset.value = true
+}
+
+async function submitQuickSavePreset() {
+  if (savingQuickPreset.value || targets.value.length === 0) return
+  const name = quickPresetName.value.trim()
+  if (!name) return toast('请输入目标组预设方案名称', 'error')
+  savingQuickPreset.value = true
+  try {
+    const saved = await api.savePreset({
+      name,
+      targets: targets.value,
+    })
+    await refreshPresets()
+    if (isUnmounted) return
+    showQuickSavePreset.value = false
+    toast(`已将当前 ${targets.value.length} 个目标保存为预设方案「${saved.name}」`, 'success')
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '保存目标组预设失败', 'error')
+  } finally {
+    if (!isUnmounted) savingQuickPreset.value = false
+  }
+}
 const forumTopicsCache = ref<Record<string, { is_forum: boolean; topics: ForumTopicInfo[] }>>({})
 const loadingTopicsKey = ref<string>('')
 
@@ -585,9 +650,10 @@ watch(healthyAccounts, (list) => {
 })
 
 useEscapeKey(
-  () => Boolean(renameTarget.value || showTestSend.value || showSchedule.value),
+  () => Boolean(handoffMenuOpen.value || renameTarget.value || showTestSend.value || showSchedule.value),
   () => {
-    if (renameTarget.value && !renamingTask.value) renameTarget.value = null
+    if (handoffMenuOpen.value) handoffMenuOpen.value = false
+    else if (renameTarget.value && !renamingTask.value) renameTarget.value = null
     else if (showTestSend.value && !testSending.value) showTestSend.value = false
     else if (showSchedule.value && !schedBusy.value) showSchedule.value = false
   },
@@ -636,6 +702,63 @@ async function submitTestSend() {
 }
 
 const targetAccountsCount = computed(() => new Set(targets.value.map((t) => t.account_id)).size)
+
+// 群发起跑前智能健康与禁言/配额/撞车预检
+const prechecking = ref(false)
+const precheckResult = ref<BroadcastPrecheckResult | null>(null)
+const showPrecheckIssues = ref(false)
+
+watch(
+  () => targets.value.map((t) => `${t.account_id}:${t.group_id}:${t.topic_id ?? 0}`).join('|'),
+  () => {
+    precheckResult.value = null
+    showPrecheckIssues.value = false
+  },
+)
+
+async function runBroadcastPrecheck() {
+  if (prechecking.value || targets.value.length === 0) return
+  prechecking.value = true
+  try {
+    const res = await api.precheckBroadcastTargets({
+      targets: targets.value,
+      dedup_group_across_accounts: dedupGroupAcrossAccounts.value,
+      daily_limit_per_account: Math.max(0, Math.floor(Number(dailyLimitPerAccount.value) || 0)),
+    })
+    if (isUnmounted) return
+    precheckResult.value = res
+    showPrecheckIssues.value = (res.issues?.length || 0) > 0
+    if (res.blocking_count === 0 && res.warning_count === 0) {
+      toast(`预检通过：全部 ${res.healthy_ready} 个目标群组状态与配额健康`, 'success')
+    } else if (res.blocking_count > 0) {
+      toast(
+        `预检发现 ${res.blocking_count} 个不可发异常目标，可点击「一键剔除异常目标」净化队列`,
+        'info',
+      )
+    }
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '群发目标预检失败', 'error')
+  } finally {
+    if (!isUnmounted) prechecking.value = false
+  }
+}
+
+function pruneBlockedBroadcastTargets() {
+  const res = precheckResult.value
+  if (!res || res.blocking_count <= 0) return
+  const keep = new Set(res.clean_indices || [])
+  const before = targets.value.length
+  targets.value = targets.value.filter((_, idx) => keep.has(idx))
+  const removed = before - targets.value.length
+  precheckResult.value = null
+  showPrecheckIssues.value = false
+  toast(`已一键剔除 ${removed} 个失效/禁言/超配额的异常目标`, 'success')
+}
+
+function enableCrossDedupFromPrecheck() {
+  dedupGroupAcrossAccounts.value = true
+  void runBroadcastPrecheck()
+}
 
 async function onUploadPhotos(e: Event) {
   const input = e.target as HTMLInputElement
@@ -1192,13 +1315,201 @@ async function del(id: string) {
             </button>
           </span>
           <span v-if="targets.length > 10" class="text-[var(--muted)]">…等共 {{ targets.length }} 个</span>
+          <div class="ml-auto flex flex-wrap items-center gap-2">
+            <div v-if="store.role !== 'support'" class="relative">
+              <button
+                type="button"
+                class="btn btn-xs"
+                :disabled="creatingTask"
+                title="将当前已挑选/预检好的净目标列表一键转交至 7×24 频道搬运或账号角色矩阵"
+                @click.stop="handoffMenuOpen = !handoffMenuOpen"
+              >
+                <ArrowRightLeft class="h-3.5 w-3.5 text-[var(--accent)]" />
+                <span>转交模块</span>
+                <ChevronDown class="h-3 w-3 opacity-65" />
+              </button>
+              <div
+                v-if="handoffMenuOpen"
+                class="fixed inset-0 z-20"
+                @click="handoffMenuOpen = false"
+              ></div>
+              <div
+                v-if="handoffMenuOpen"
+                class="absolute right-0 z-30 mt-1 w-52 overflow-hidden rounded-[8px] border border-[var(--line)] bg-[var(--surface)] p-1 text-xs shadow-lg"
+              >
+                <button
+                  type="button"
+                  class="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                  @click="handoffBroadcastTargets('relay_targets')"
+                >
+                  <span>转交频道搬运 · 发布群</span>
+                </button>
+                <button
+                  type="button"
+                  class="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                  @click="handoffBroadcastTargets('relay_sources')"
+                >
+                  <span>转交频道搬运 · 监听源</span>
+                </button>
+                <div class="my-0.5 border-t border-[var(--line-subtle)]"></div>
+                <button
+                  type="button"
+                  class="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                  @click="handoffBroadcastTargets('role_engager')"
+                >
+                  <span>转交账号角色 · 气氛活跃群</span>
+                </button>
+                <button
+                  type="button"
+                  class="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                  @click="handoffBroadcastTargets('role_collector')"
+                >
+                  <span>转交账号角色 · 早报发布群</span>
+                </button>
+              </div>
+            </div>
+            <button
+              type="button"
+              class="btn btn-xs"
+              :disabled="savingQuickPreset || creatingTask"
+              title="将当前（或预检剔除坏群后的）净目标列表一键保存为可复用目标组预设"
+              @click="openQuickPresetBar"
+            >
+              <Bookmark class="h-3.5 w-3.5 text-[var(--accent)]" />
+              存为预设
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs"
+              :disabled="prechecking || creatingTask"
+              title="秒级检测失效号、单号日配额触顶、缓存禁言群及跨号同群撞车风险"
+              @click="runBroadcastPrecheck"
+            >
+              <ShieldCheck class="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+              {{ prechecking ? '预检中…' : '起跑前健康预检' }}
+            </button>
+            <button
+              type="button"
+              class="text-xs font-medium text-[var(--accent)] hover:underline"
+              @click="showTopicEditor = !showTopicEditor"
+            >
+              {{ showTopicEditor ? '收起话题 ID 配置' : 'Forum 子话题 ID 配置' }}
+            </button>
+          </div>
+        </div>
+
+        <div
+          v-if="showQuickSavePreset"
+          class="flex flex-wrap items-center gap-2 rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface)] px-2.5 py-2"
+        >
+          <span class="text-[11px] font-medium text-[var(--ink-secondary)]">保存为目标组预设：</span>
+          <input
+            v-model="quickPresetName"
+            maxlength="80"
+            class="input !h-7 min-w-[200px] flex-1 !py-0.5 text-xs"
+            placeholder="例如：Web3 高活净可发群组"
+            @keydown.enter.prevent="submitQuickSavePreset"
+          />
           <button
             type="button"
-            class="ml-auto text-xs font-medium text-[var(--accent)] hover:underline"
-            @click="showTopicEditor = !showTopicEditor"
+            class="btn btn-primary btn-xs"
+            :disabled="savingQuickPreset || !quickPresetName.trim()"
+            @click="submitQuickSavePreset"
           >
-            {{ showTopicEditor ? '收起话题 ID 配置' : 'Forum 子话题 ID 配置' }}
+            {{ savingQuickPreset ? '保存中…' : `确认保存 (${targets.length}群)` }}
           </button>
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs"
+            :disabled="savingQuickPreset"
+            @click="showQuickSavePreset = false"
+          >
+            取消
+          </button>
+        </div>
+
+        <div
+          v-if="precheckResult"
+          class="space-y-2 rounded-[8px] border p-2.5 text-xs"
+          :class="
+            precheckResult.blocking_count > 0
+              ? 'border-rose-300/70 bg-rose-50/70 dark:border-rose-500/35 dark:bg-rose-500/10'
+              : precheckResult.warning_count > 0
+                ? 'border-amber-300/70 bg-amber-50/70 dark:border-amber-500/35 dark:bg-amber-500/10'
+                : 'border-emerald-300/70 bg-emerald-50/70 dark:border-emerald-500/35 dark:bg-emerald-500/10'
+          "
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-2">
+              <ShieldCheck
+                v-if="precheckResult.blocking_count === 0"
+                class="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400"
+              />
+              <AlertTriangle v-else class="h-3.5 w-3.5 text-rose-600 dark:text-rose-400" />
+              <span class="font-semibold text-[var(--ink)]">
+                预检结果：健康可发 {{ precheckResult.healthy_ready }} / {{ precheckResult.total_targets }}
+              </span>
+              <span v-if="precheckResult.blocking_count > 0" class="badge badge-red tabular-nums">
+                阻断异常 {{ precheckResult.blocking_count }}
+              </span>
+              <span v-if="precheckResult.warning_count > 0" class="badge badge-amber tabular-nums">
+                风险提醒 {{ precheckResult.warning_count }}
+              </span>
+              <button
+                v-if="precheckResult.issues.length > 0"
+                type="button"
+                class="text-[11px] font-medium text-[var(--accent)] underline underline-offset-2"
+                @click="showPrecheckIssues = !showPrecheckIssues"
+              >
+                {{ showPrecheckIssues ? '收起明细' : `查看 ${precheckResult.issues.length} 条明细` }}
+              </button>
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <button
+                v-if="precheckResult.blocking_count > 0"
+                type="button"
+                class="btn btn-danger btn-xs"
+                @click="pruneBlockedBroadcastTargets"
+              >
+                一键剔除 {{ precheckResult.blocking_count }} 个不可发目标
+              </button>
+              <button
+                v-if="precheckResult.duplicate_collisions > 0 && !dedupGroupAcrossAccounts"
+                type="button"
+                class="btn btn-xs"
+                @click="enableCrossDedupFromPrecheck"
+              >
+                开启跨号同群防撞车
+              </button>
+            </div>
+          </div>
+          <div
+            v-if="showPrecheckIssues && precheckResult.issues.length > 0"
+            class="max-h-40 divide-y divide-[var(--line-subtle)]/60 overflow-y-auto rounded bg-[var(--surface)] px-2.5 py-1 text-[11px]"
+          >
+            <div
+              v-for="(iss, ii) in precheckResult.issues"
+              :key="`${iss.index}_${iss.code}_${ii}`"
+              class="flex flex-wrap items-center justify-between gap-2 py-1"
+            >
+              <div class="min-w-0 flex-1">
+                <span
+                  class="mr-1.5 inline-block rounded px-1 py-0.2 text-[10px] font-semibold"
+                  :class="
+                    iss.severity === 'error'
+                      ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                      : 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                  "
+                >
+                  {{ iss.severity === 'error' ? '阻断' : '提醒' }}
+                </span>
+                <span class="font-medium text-[var(--ink)]">
+                  {{ iss.account_label }} → {{ iss.group_title }}
+                </span>
+                <span class="ml-1.5 text-[var(--muted)]">· {{ iss.reason }}</span>
+              </div>
+            </div>
+          </div>
         </div>
         <div v-if="showTopicEditor" class="grid max-h-56 grid-cols-1 gap-1.5 overflow-y-auto border-t border-[var(--line-subtle)] pt-2 sm:grid-cols-2">
           <div

@@ -702,3 +702,248 @@ pub async fn test_send_to_saved_messages(
         "message": format!("已将渲染预览消息发往「{}」的收藏夹 (Saved Messages)，请在 Telegram 中核验排版与附件效果", acc.display_label()),
     })))
 }
+
+// ============================================================================
+// 批量群发起跑前智能健康与禁言/配额/撞车预检（Pre-flight Health Precheck）
+// ============================================================================
+
+#[derive(Debug, Default, Deserialize)]
+pub struct PrecheckBroadcastReq {
+    #[serde(default)]
+    pub targets: Vec<BroadcastTarget>,
+    #[serde(default)]
+    pub dedup_group_across_accounts: bool,
+    #[serde(default)]
+    pub daily_limit_per_account: Option<usize>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct BroadcastPrecheckIssue {
+    pub index: usize,
+    pub account_id: String,
+    pub account_label: String,
+    pub group_id: i64,
+    pub group_title: String,
+    /// `"error"`（必然失败/不可发，建议剔除）| `"warn"`（潜在风险，建议留意）
+    pub severity: String,
+    /// `"dead_account"` | `"restricted_account"` | `"quota_exhausted"` | `"cannot_post"` | `"not_in_group"` | `"duplicate_group"`
+    pub code: String,
+    pub reason: String,
+}
+
+/// 纯函数/无网络开销：基于本地账号存活态、双向受限态、今日群发配额与群组缓存发言权限对群发目标列表执行秒级预检。
+pub fn evaluate_broadcast_precheck(
+    storage: &crate::storage::Storage,
+    principal: &AuthPrincipal,
+    targets: &[BroadcastTarget],
+    dedup_across_accounts: bool,
+    task_daily_limit: usize,
+) -> AppResult<serde_json::Value> {
+    use std::collections::{HashMap, HashSet};
+    let settings = storage.get_settings().unwrap_or_default();
+    let now_dt = chrono::Local::now().naive_local();
+    let today_str = now_dt.format("%Y-%m-%d").to_string();
+    let acc_map: HashMap<String, crate::models::AccountRecord> = storage
+        .list_accounts()?
+        .into_iter()
+        .filter(|a| principal.allows_account(a))
+        .map(|a| (a.id.clone(), a))
+        .collect();
+    let quota_map = storage
+        .get_daily_quotas_for_day(&today_str)
+        .unwrap_or_default();
+
+    let mut group_cache: HashMap<
+        String,
+        Option<(bool, HashMap<i64, crate::models::JoinedGroupInfo>)>,
+    > = HashMap::new();
+    let mut seen_group_owners: HashMap<(i64, i32), String> = HashMap::new();
+    let mut planned_per_acc: HashMap<String, usize> = HashMap::new();
+
+    let mut issues: Vec<BroadcastPrecheckIssue> = Vec::new();
+    let mut blocking_indices: HashSet<usize> = HashSet::new();
+    let mut warning_count = 0usize;
+    let mut duplicate_collisions = 0usize;
+
+    for (idx, t) in targets.iter().enumerate() {
+        let aid = t.account_id.trim();
+        let Some(acc) = acc_map.get(aid) else {
+            blocking_indices.insert(idx);
+            issues.push(BroadcastPrecheckIssue {
+                index: idx,
+                account_id: aid.to_string(),
+                account_label: t.account_label.clone(),
+                group_id: t.group_id,
+                group_title: t.group_title.clone(),
+                severity: "error".into(),
+                code: "dead_account".into(),
+                reason: "执行账号不存在或无访问权限".into(),
+            });
+            continue;
+        };
+        let acc_lbl = acc.display_label();
+        if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
+            blocking_indices.insert(idx);
+            issues.push(BroadcastPrecheckIssue {
+                index: idx,
+                account_id: acc.id.clone(),
+                account_label: acc_lbl,
+                group_id: t.group_id,
+                group_title: t.group_title.clone(),
+                severity: "error".into(),
+                code: "dead_account".into(),
+                reason: format!("执行账号当前状态为「{}」，无法发送", acc.status),
+            });
+            continue;
+        }
+
+        // 检查单号每日群发安全配额余量
+        let eff_limit = crate::models::effective_account_daily_limit(
+            task_daily_limit,
+            settings.global_daily_broadcast_limit,
+            acc,
+            &settings,
+            now_dt,
+        );
+        let used_today = quota_map.get(&acc.id).map(|q| q.broadcast_sent).unwrap_or(0);
+        let planned = planned_per_acc.entry(acc.id.clone()).or_insert(0);
+        if eff_limit > 0 && used_today.saturating_add(*planned) >= eff_limit {
+            blocking_indices.insert(idx);
+            issues.push(BroadcastPrecheckIssue {
+                index: idx,
+                account_id: acc.id.clone(),
+                account_label: acc_lbl,
+                group_id: t.group_id,
+                group_title: t.group_title.clone(),
+                severity: "error".into(),
+                code: "quota_exhausted".into(),
+                reason: format!(
+                    "账号今日群发配额已触顶（已发 {used_today} + 本批已排 {} >= 上限 {eff_limit}）",
+                    *planned
+                ),
+            });
+            continue;
+        }
+
+        // 检查缓存的群组发言权限（禁言群 / 无管理员权限的广播频道）
+        let gmap_opt = group_cache
+            .entry(acc.id.clone())
+            .or_insert_with(|| {
+                storage
+                    .get_joined_groups_cache(&acc.id)
+                    .ok()
+                    .flatten()
+                    .map(|(_fetched_at, complete, _note, list)| {
+                        (complete, list.into_iter().map(|g| (g.id, g)).collect())
+                    })
+            });
+        if let Some((complete, gmap)) = gmap_opt {
+            if let Some(ginfo) = gmap.get(&t.group_id) {
+                if !ginfo.can_post {
+                    blocking_indices.insert(idx);
+                    issues.push(BroadcastPrecheckIssue {
+                        index: idx,
+                        account_id: acc.id.clone(),
+                        account_label: acc_lbl,
+                        group_id: t.group_id,
+                        group_title: t.group_title.clone(),
+                        severity: "error".into(),
+                        code: "cannot_post".into(),
+                        reason: if ginfo.is_broadcast {
+                            "该目标为只读广播频道且当前账号无发帖管理员权限".into()
+                        } else {
+                            "群组缓存显示该账号在此群无发言权限（全群禁言或被限制发言）".into()
+                        },
+                    });
+                    continue;
+                }
+            } else if *complete && !gmap.is_empty() {
+                warning_count += 1;
+                issues.push(BroadcastPrecheckIssue {
+                    index: idx,
+                    account_id: acc.id.clone(),
+                    account_label: acc_lbl.clone(),
+                    group_id: t.group_id,
+                    group_title: t.group_title.clone(),
+                    severity: "warn".into(),
+                    code: "not_in_group".into(),
+                    reason: "最近一次群组缓存中未找到该群（可能已退群或尚未刷新缓存）".into(),
+                });
+            }
+        }
+
+        *planned += 1;
+
+        if crate::models::is_restricted_account_status(&acc.restriction_status) {
+            warning_count += 1;
+            issues.push(BroadcastPrecheckIssue {
+                index: idx,
+                account_id: acc.id.clone(),
+                account_label: acc_lbl.clone(),
+                group_id: t.group_id,
+                group_title: t.group_title.clone(),
+                severity: "warn".into(),
+                code: "restricted_account".into(),
+                reason: format!("账号处于「{}」，陌生群发言可能受阻", acc.restriction_status),
+            });
+        }
+
+        let gkey = (t.group_id, t.topic_id.unwrap_or(0));
+        if let Some(first_owner) = seen_group_owners.get(&gkey) {
+            if first_owner != &acc.id && !dedup_across_accounts {
+                duplicate_collisions += 1;
+                warning_count += 1;
+                issues.push(BroadcastPrecheckIssue {
+                    index: idx,
+                    account_id: acc.id.clone(),
+                    account_label: acc_lbl,
+                    group_id: t.group_id,
+                    group_title: t.group_title.clone(),
+                    severity: "warn".into(),
+                    code: "duplicate_group".into(),
+                    reason: "多个账号同时指向同一群组但未开启「跨号同群防撞车」，存在刷屏风控风险".into(),
+                });
+            }
+        } else {
+            seen_group_owners.insert(gkey, acc.id.clone());
+        }
+    }
+
+    let clean_indices: Vec<usize> = (0..targets.len())
+        .filter(|i| !blocking_indices.contains(i))
+        .collect();
+    Ok(json!({
+        "ok": true,
+        "total_targets": targets.len(),
+        "healthy_ready": clean_indices.len(),
+        "blocking_count": blocking_indices.len(),
+        "warning_count": warning_count,
+        "duplicate_collisions": duplicate_collisions,
+        "clean_indices": clean_indices,
+        "issues": issues,
+    }))
+}
+
+/// 批量群发起跑前智能预检接口（`POST /api/broadcast/precheck`）。
+pub async fn precheck_broadcast_targets_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<PrecheckBroadcastReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if req.targets.is_empty() {
+        return Err(AppError::bad_request("请先选择至少 1 个群发目标群组"));
+    }
+    if req.targets.len() > 10_000 {
+        return Err(AppError::bad_request("单次预检目标数不能超过 10000 个"));
+    }
+    let storage = state.storage.clone();
+    let dedup_across = req.dedup_group_across_accounts;
+    let daily_lim = req.daily_limit_per_account.unwrap_or(0);
+    let targets = req.targets;
+    let res = tokio::task::spawn_blocking(move || {
+        evaluate_broadcast_precheck(&storage, &principal, &targets, dedup_across, daily_lim)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("群发预检线程异常: {e}")))??;
+    Ok(Json(res))
+}
