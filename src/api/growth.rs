@@ -813,6 +813,26 @@ pub async fn create_relay_task(
             extra
         )));
     }
+    // 预检近 7 日禁言/拒发账本：若全部账号发布目标均被禁言且未启用 Bot 协同发布，启动前即拦截防止空转
+    if !targets.is_empty() && !has_bot_publish {
+        let wb_map = state.storage.get_engage_write_blocks();
+        let blocked = crate::tasks::workers::find_relay_write_blocked_targets(
+            &targets,
+            &wb_map,
+        );
+        if blocked.len() == targets.len() {
+            let sample: Vec<String> = blocked
+                .iter()
+                .take(3)
+                .map(|(_, _, title, reason)| format!("「{title}」({reason})"))
+                .collect();
+            return Err(AppError::bad_request(format!(
+                "所选全部 {} 个发布目标均命中近 7 日禁言/拒发账本（{}），请先前往「群组资产库」解除标记或更换可发言账号",
+                blocked.len(),
+                sample.join("、")
+            )));
+        }
+    }
 
     let poll_interval_secs = req.poll_interval_secs.clamp(5, 3600);
     let send_interval = req.send_interval.min(3600);
@@ -1269,6 +1289,21 @@ fn default_engage_iv_5() -> u64 {
     5
 }
 
+/// 将已解析的频道帖子来源归一化为规范去重键（忽略协议/大小写/`/s/`/`?single` 差异，避免同一帖子被不同链接形式重复互动）。
+pub(crate) fn canonical_post_link_key(parsed: &crate::telegram::parser::MessageSource) -> String {
+    match parsed {
+        crate::telegram::parser::MessageSource::Username { username, msg_id } => {
+            format!("u:{}:{msg_id}", username.to_ascii_lowercase())
+        }
+        crate::telegram::parser::MessageSource::ChannelId {
+            bare_channel_id,
+            msg_id,
+        } => {
+            format!("c:{bare_channel_id}:{msg_id}")
+        }
+    }
+}
+
 pub async fn start_engage_task(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
@@ -1284,35 +1319,41 @@ pub async fn start_engage_task(
     if req.post_links.len() > 200 {
         return Err(AppError::bad_request("单次批量帖子氛围互动提交的链接过多（上限 200 条）"));
     }
-    let mut seen_links = HashSet::new();
-    let mut post_links: Vec<String> = Vec::new();
-    for raw in &req.post_links {
-        let t = raw.trim();
-        if !t.is_empty() && seen_links.insert(t.to_ascii_lowercase()) {
-            post_links.push(t.to_string());
-        }
-    }
-    if post_links.is_empty() {
+    let mut raw_links: Vec<String> = req
+        .post_links
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if raw_links.is_empty() {
         let single = req.post_link.trim();
         if !single.is_empty() {
-            post_links.push(single.to_string());
+            raw_links.push(single.to_string());
         }
     }
-    if post_links.is_empty() {
+    if raw_links.is_empty() {
         return Err(AppError::bad_request("请至少填写一条有效的频道帖子链接"));
     }
-    if post_links.len() > 20 {
-        return Err(AppError::bad_request("单次批量帖子氛围互动最多支持 20 条帖子链接"));
-    }
-    for link in &post_links {
-        let parsed_post = parse_message_link(link)?;
-        if let crate::telegram::parser::MessageSource::ChannelId { bare_channel_id, .. } = parsed_post {
+    let mut seen_canonical = HashSet::new();
+    let mut post_links: Vec<String> = Vec::new();
+    for link in raw_links {
+        let parsed_post = parse_message_link(&link)?;
+        if let crate::telegram::parser::MessageSource::ChannelId {
+            bare_channel_id, ..
+        } = parsed_post
+        {
             if bare_channel_id
                 .checked_add(1_000_000_000_000i64)
                 .and_then(|v| v.checked_neg())
                 .is_none()
             {
                 return Err(AppError::bad_request("帖子链接中的私有频道 ID 超出有效范围"));
+            }
+        }
+        if seen_canonical.insert(canonical_post_link_key(&parsed_post)) {
+            post_links.push(link);
+            if post_links.len() > 20 {
+                return Err(AppError::bad_request("单次批量帖子氛围互动最多支持 20 条不同帖子链接"));
             }
         }
     }

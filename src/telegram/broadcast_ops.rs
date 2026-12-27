@@ -424,6 +424,8 @@ pub enum SendOutcome {
     DefinitiveFailure {
         note: String,
         auto_left: bool,
+        /// 是否属于整群级确定性禁言/封禁/无发言权限（用于写入跨模块 7 日「账号 × 群」禁言账本）
+        write_blocked: bool,
     },
     UncertainStop(String),
     FatalStop(String),
@@ -1205,6 +1207,7 @@ where
             return SendOutcome::DefinitiveFailure {
                 note: "频道 · 当前账号没有发布消息权限".into(),
                 auto_left: false,
+                write_blocked: true,
             };
         }
         if auto_leave && !info.is_creator {
@@ -1222,11 +1225,13 @@ where
             return SendOutcome::DefinitiveFailure {
                 note: format!("群组 · 当前账号已被禁言或无发言权限{suffix}"),
                 auto_left: leave_state == "成功",
+                write_blocked: true,
             };
         }
         return SendOutcome::DefinitiveFailure {
             note: "群组 · 当前账号已被禁言或无发言权限（已跳过发送）".into(),
             auto_left: false,
+            write_blocked: true,
         };
     }
 
@@ -1263,6 +1268,7 @@ where
         return SendOutcome::DefinitiveFailure {
             note: "渲染后的发送文字为空（请检查动态变量或 Spintax 模板）".into(),
             auto_left: false,
+            write_blocked: false,
         };
     }
     let rendered_poll: Option<(String, Vec<String>, String)> = if content.kind == "poll" {
@@ -1278,6 +1284,7 @@ where
                 return SendOutcome::DefinitiveFailure {
                     note: err.to_string(),
                     auto_left: false,
+                    write_blocked: false,
                 };
             }
         }
@@ -1447,17 +1454,20 @@ where
                 return SendOutcome::FatalStop(base);
             }
             if is_definitive_send_error(&e) {
+                let is_group_write_blocked = should_auto_leave_on_send_error(&e);
                 if auto_leave && !info.is_broadcast {
-                    if !should_auto_leave_on_send_error(&e) {
+                    if !is_group_write_blocked {
                         return SendOutcome::DefinitiveFailure {
                             note: format!("{base}；仅当前话题不可用，保留群聊，继续下一个目标"),
                             auto_left: false,
+                            write_blocked: false,
                         };
                     }
                     if info.is_creator {
                         return SendOutcome::DefinitiveFailure {
                             note: format!("{base}；当前账号为群主，未自动退出"),
                             auto_left: false,
+                            write_blocked: true,
                         };
                     }
                     let (leave_state, leave_note) = tokio::select! {
@@ -1473,17 +1483,20 @@ where
                     return SendOutcome::DefinitiveFailure {
                         note: format!("{base}{suffix}"),
                         auto_left: leave_state == "成功",
+                        write_blocked: true,
                     };
                 }
                 return SendOutcome::DefinitiveFailure {
                     note: format!("{base}；本条未重试，保留群聊，继续下一个目标"),
                     auto_left: false,
+                    write_blocked: is_group_write_blocked,
                 };
             }
 
             SendOutcome::DefinitiveFailure {
                 note: format!("{base}；继续下一个目标"),
                 auto_left: false,
+                write_blocked: false,
             }
         }
     }

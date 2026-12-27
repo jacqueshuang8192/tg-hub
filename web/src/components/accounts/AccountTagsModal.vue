@@ -9,7 +9,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ArrowRightLeft, Pencil, Tag, Trash2 } from 'lucide-vue-next'
 import { api, type AccountRecord } from '../../api/client'
-import { askConfirm, store, toast } from '../../stores/app'
+import { askConfirm, refreshAccountRoles, store, toast } from '../../stores/app'
 import { useEscapeKey } from '../../composables/useEscapeKey'
 
 const props = defineProps<{
@@ -60,6 +60,53 @@ const otherMergeTargets = computed(() =>
     (item) => item.tag.toLowerCase() !== manageFromTag.value.trim().toLowerCase(),
   ),
 )
+
+/** 内存级跨模块标签引用预览：在改名/合并/删除前直观提示该标签被多少定时计划、角色热备、自动回复或新号孵化设置引用。 */
+const tagRefPreviewMap = computed(() => {
+  const norm = (s?: string) => (s || '').trim().replace(/^#+/, '').trim().toLowerCase()
+  const out = new Map<string, string[]>()
+  for (const item of props.allTagsWithCounts) {
+    const key = norm(item.tag)
+    if (!key) continue
+    let roles = 0
+    let schedules = 0
+    let rules = 0
+    let nurture = false
+    for (const r of store.accountRoles) {
+      if (norm(r.standby_tag) === key || norm(r.invite_standby_tag) === key) roles += 1
+    }
+    for (const j of store.schedules) {
+      const pl = (j.payload || {}) as Record<string, any>
+      const arrHit = ['account_tags', 'bot_tags'].some(
+        (k) => Array.isArray(pl[k]) && pl[k].some((x: any) => norm(String(x)) === key),
+      )
+      const strHit = ['standby_tag', 'graduate_remove_tag', 'graduate_add_tag'].some(
+        (k) => typeof pl[k] === 'string' && norm(pl[k]) === key,
+      )
+      if (arrHit || strHit) schedules += 1
+    }
+    for (const r of store.autoReplyRules) {
+      if ((r.account_tags || []).some((t) => norm(t) === key)) rules += 1
+    }
+    if (
+      norm(store.settings?.auto_nurture_tag) === key ||
+      norm(store.settings?.auto_nurture_graduate_tag) === key
+    ) {
+      nurture = true
+    }
+    const chips: string[] = []
+    if (roles > 0) chips.push(`角色 ${roles}`)
+    if (schedules > 0) chips.push(`定时 ${schedules}`)
+    if (rules > 0) chips.push(`自回 ${rules}`)
+    if (nurture) chips.push('孵化配置')
+    if (chips.length > 0) out.set(key, chips)
+  }
+  return out
+})
+
+function tagRefChips(tag: string): string[] {
+  return tagRefPreviewMap.value.get(tag.trim().replace(/^#+/, '').trim().toLowerCase()) || []
+}
 
 watch(
   () => [props.open, props.targetAccount?.id, props.initialTab],
@@ -215,6 +262,8 @@ async function submitRenameTag() {
     if ((res.updated_rules || 0) > 0) extras.push(`${res.updated_rules} 条自动回复规则`)
     if (res.updated_schedules > 0) extras.push(`${res.updated_schedules} 条定时计划`)
     if (res.updated_relay_presets > 0) extras.push(`${res.updated_relay_presets} 条搬运预设`)
+    if ((res.updated_roles || 0) > 0) extras.push(`${res.updated_roles} 套账号角色热备池`)
+    if ((res.updated_settings_nurture || 0) > 0) extras.push('新号自动孵化设置')
     if (res.updated_users > 0) extras.push(`${res.updated_users} 个子账号权限`)
     if (res.updated_api_keys > 0) extras.push(`${res.updated_api_keys} 个 API Key`)
     const extraText = extras.length > 0 ? `，同步更新 ${extras.join('、')}` : ''
@@ -222,6 +271,12 @@ async function submitRenameTag() {
       `已将 #${res.from_tag} 改名/合并为 #${res.to_tag}（更新 ${res.updated_accounts} 个账号${extraText}）`,
       'success',
     )
+    if ((res.updated_roles || 0) > 0) {
+      void refreshAccountRoles().catch(() => {})
+    }
+    if ((res.updated_settings_nurture || 0) > 0) {
+      void api.getSettings().then((s) => { store.settings = s }).catch(() => {})
+    }
     emit('tag-changed', { action: 'rename', fromTag: res.from_tag, toTag: res.to_tag })
     manageFromTag.value = ''
     manageToTag.value = ''
@@ -254,6 +309,8 @@ async function submitDeleteTag(tag: string, count: number) {
     if ((res.remaining_rule_refs || 0) > 0) warns.push(`${res.remaining_rule_refs} 条自动回复规则`)
     if (res.remaining_schedule_refs > 0) warns.push(`${res.remaining_schedule_refs} 条定时计划`)
     if (res.remaining_relay_preset_refs > 0) warns.push(`${res.remaining_relay_preset_refs} 条搬运预设`)
+    if ((res.remaining_role_refs || 0) > 0) warns.push(`${res.remaining_role_refs} 套账号角色热备池`)
+    if ((res.remaining_settings_refs || 0) > 0) warns.push('新号自动孵化设置')
     if (res.remaining_user_refs > 0) warns.push(`${res.remaining_user_refs} 个子账号权限`)
     if (res.remaining_api_key_refs > 0) warns.push(`${res.remaining_api_key_refs} 个 API Key`)
     const warnText = warns.length > 0 ? `（另有 ${warns.join('、')} 仍引用此标签，请按需核查）` : ''
@@ -340,9 +397,17 @@ async function submitDeleteTag(tag: string, count: number) {
                   : 'hover:bg-[var(--surface-hover)]'
               "
             >
-              <div class="flex min-w-0 items-center gap-2">
+              <div class="flex min-w-0 flex-wrap items-center gap-1.5">
                 <span class="truncate font-medium text-[var(--ink)]">#{{ item.tag }}</span>
                 <span class="badge badge-gray tabular-nums shrink-0">{{ item.count }} 号</span>
+                <span
+                  v-for="refLabel in tagRefChips(item.tag)"
+                  :key="refLabel"
+                  class="badge badge-blue !px-1.5 !py-0 !text-[10px] shrink-0"
+                  title="改名/合并时勾选联动将同步更新此引用"
+                >
+                  {{ refLabel }}
+                </span>
               </div>
               <div class="flex shrink-0 items-center gap-1.5">
                 <button

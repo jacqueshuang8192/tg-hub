@@ -988,11 +988,74 @@ async fn probe_http_connect(cfg: &ProxyConfig) -> Result<(), String> {
 
 // ---------- Batch Proxy Pool Parser ----------
 
+/// 剥离批量代理清单中常见的序号前缀（`1. `、`2、`、`- `、`• `）、外层成对引号与行尾逗号/分号。
+fn sanitize_proxy_line_wrappers(raw: &str) -> &str {
+    let mut s = raw.trim();
+    for bullet in ["- ", "* ", "• ", "· "] {
+        if let Some(rest) = s.strip_prefix(bullet) {
+            s = rest.trim_start();
+            break;
+        }
+    }
+    let digit_len = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if (1..=4).contains(&digit_len) && digit_len < s.len() {
+        let after = &s[digit_len..];
+        if let Some(rest) = after
+            .strip_prefix(". ")
+            .or_else(|| after.strip_prefix(") "))
+            .or_else(|| after.strip_prefix('、'))
+            .or_else(|| after.strip_prefix('）'))
+        {
+            s = rest.trim_start();
+        }
+    }
+    s = s.trim_end_matches(|c| matches!(c, ',' | ';')).trim();
+    for q in ['"', '\'', '`'] {
+        if let Some(inner) = s.strip_prefix(q).and_then(|r| r.strip_suffix(q)) {
+            s = inner.trim();
+            break;
+        }
+    }
+    s
+}
+
+/// 尝试解析 `host:port|user:pass`、`host:port;user:pass`、`host:port\tuser:pass` 或 `host:port user:pass` 代理商导出格式。
+fn try_parse_delimited_host_port_auth(
+    s: &str,
+    proxy_type: ProxyType,
+) -> Option<ProxyConfig> {
+    for sep in ['|', ';', '\t', ' '] {
+        if let Some((left, right)) = s.split_once(sep) {
+            let left_clean = left.trim();
+            let right_clean = right.trim();
+            if left_clean.is_empty() || right_clean.is_empty() {
+                continue;
+            }
+            if let Ok((addr, port)) = split_host_port(left_clean) {
+                if !addr.is_empty() && port > 0 {
+                    if let Some((u, p)) = right_clean.split_once(':') {
+                        return Some(ProxyConfig {
+                            proxy_type,
+                            addr,
+                            port,
+                            username: u.to_string(),
+                            password: p.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Parse multi-line proxy list supporting:
 /// - `socks5://user:pass@host:port` / `socks5://host:port`
 /// - `http://user:pass@host:port` / `http://host:port`
+/// - `socks5://host:port:user:pass` / `http://host:port:user:pass`
 /// - `user:pass@host:port`
 /// - `host:port:user:pass`
+/// - `host:port|user:pass` / `host:port;user:pass` / `host:port user:pass`
 /// - `host:port`
 pub fn parse_proxy_lines(raw: &str, default_type: ProxyType) -> AppResult<Vec<ProxyConfig>> {
     let cleaned = raw.replace(
@@ -1001,8 +1064,12 @@ pub fn parse_proxy_lines(raw: &str, default_type: ProxyType) -> AppResult<Vec<Pr
     );
     let mut out = Vec::new();
     for (idx, line) in cleaned.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        let raw_trimmed = line.trim();
+        if raw_trimmed.is_empty() || raw_trimmed.starts_with('#') || raw_trimmed.starts_with("//") {
+            continue;
+        }
+        let trimmed = sanitize_proxy_line_wrappers(raw_trimmed);
+        if trimmed.is_empty() {
             continue;
         }
         let cfg = parse_single_proxy_line(trimmed, default_type).map_err(|e| {
@@ -1017,6 +1084,52 @@ pub fn parse_proxy_lines(raw: &str, default_type: ProxyType) -> AppResult<Vec<Pr
     Ok(out)
 }
 
+/// 判断字符串是否像真实外网主机名（IPv4、IPv6、带点域名或 `localhost`），用于在同时含 `@` 与多冒号时消歧。
+fn looks_like_routable_host(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
+    h.eq_ignore_ascii_case("localhost")
+        || h.contains('.')
+        || h.parse::<IpAddr>().is_ok()
+}
+
+/// 尝试按 `host:port:user:pass` 解析（兼容密码自带冒号、`@` 或 `#`），当同时存在 `@` 时仅在左侧像真实主机且右侧不像真实主机时优先采纳。
+fn try_parse_colon4_host_port_auth(s: &str, proxy_type: ProxyType) -> Option<ProxyConfig> {
+    if s.starts_with('[') {
+        return None;
+    }
+    let parts: Vec<&str> = s.splitn(4, ':').collect();
+    if parts.len() != 4 || parts[0].contains('#') || parts[0].contains('@') {
+        return None;
+    }
+    let port = parts[1].parse::<u16>().ok().filter(|&p| p > 0)?;
+    let addr = parts[0].trim();
+    if addr.is_empty() {
+        return None;
+    }
+    if s.contains('@') {
+        // 若存在 `@` 且右侧是合法真实主机:端口（例如 `user:1080:pwd@proxy.example.com:8080`），让位给 `user:pass@host:port`
+        let at_has_real_host = s.rmatch_indices('@').any(|(at_idx, _)| {
+            let host_clean = s[at_idx + 1..]
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or("");
+            split_host_port(host_clean)
+                .map(|(h, p)| p > 0 && looks_like_routable_host(&h))
+                .unwrap_or(false)
+        });
+        if at_has_real_host || !looks_like_routable_host(addr) {
+            return None;
+        }
+    }
+    Some(ProxyConfig {
+        proxy_type,
+        addr: addr.to_string(),
+        port,
+        username: parts[2].to_string(),
+        password: parts[3].to_string(),
+    })
+}
+
 fn parse_single_proxy_line(line: &str, default_type: ProxyType) -> Result<ProxyConfig, String> {
     if let Some((scheme_raw, rest_raw)) = line.split_once("://") {
         let proxy_type = match scheme_raw.trim().to_ascii_lowercase().as_str() {
@@ -1024,6 +1137,12 @@ fn parse_single_proxy_line(line: &str, default_type: ProxyType) -> Result<ProxyC
             "http" | "https" => ProxyType::Http,
             other => return Err(format!("不支持的协议 {other}")),
         };
+        let trimmed_rest = rest_raw.trim_end_matches('/');
+        // 先判断明确为 `scheme://host:port:user:pass` 且 `@` 仅在密码内部的情况（如 `socks5://10.20.30.40:1080:alice:p@ss:123`），
+        // 避免 RFC 3986 `Url::parse` 把 `10.20.30.40:1080:alice:p` 误吞为 user:pass 而把密码后半截 `ss:123` 当作 host:port。
+        if let Some(cfg) = try_parse_colon4_host_port_auth(trimmed_rest, proxy_type) {
+            return Ok(cfg);
+        }
         // 优先走标准 RFC 3986 Url::parse；若密码含未转义的 `@` / `#` / `?` 导致解析失败或错切成 query/fragment，
         // 则按最后一个 `@` 拆出 `user:pass` 与 `host:port`（住宅代理常见含特殊字符密码）。
         if let Ok(u) = Url::parse(line) {
@@ -1077,7 +1196,6 @@ fn parse_single_proxy_line(line: &str, default_type: ProxyType) -> Result<ProxyC
         // 回退解析：支持密码中含未编码 `@` / `#` / `?` 的 `scheme://user:pass@host:port[/][?query][#remark]`，
         // 以及备注/查询片段自身含 `@`（如 `scheme://user:pass@host:port#US@Node1` 或 `scheme://host:port#US@Node1`）的链接。
         // 从右向左扫描每个 `@`，命中首个右侧主体（剥离 `/`/`?`/`#` 后）可解析为合法 `host:port` 的分隔位。
-        let trimmed_rest = rest_raw.trim_end_matches('/');
         for (at_idx, _) in trimmed_rest.rmatch_indices('@') {
             let auth_part = &trimmed_rest[..at_idx];
             let host_part = &trimmed_rest[at_idx + 1..];
@@ -1101,6 +1219,9 @@ fn parse_single_proxy_line(line: &str, default_type: ProxyType) -> Result<ProxyC
                 }
             }
         }
+        if let Some(cfg) = try_parse_delimited_host_port_auth(trimmed_rest, proxy_type) {
+            return Ok(cfg);
+        }
         let host_clean = trimmed_rest
             .split(['/', '?', '#'])
             .next()
@@ -1115,6 +1236,11 @@ fn parse_single_proxy_line(line: &str, default_type: ProxyType) -> Result<ProxyC
             });
         }
         return Err("缺少端口号或 URL 格式无效".to_string());
+    }
+
+    // 先判断无协议前缀的 `host:port:user:pass`（兼容密码自带 `@` / `:` / `#` 的场景）
+    if let Some(cfg) = try_parse_colon4_host_port_auth(line, default_type) {
+        return Ok(cfg);
     }
 
     // 兼容无协议前缀的 `user:pass@host:port[#remark]`（含密码或备注中自带 `@` / `#` 的场景）
@@ -1142,20 +1268,9 @@ fn parse_single_proxy_line(line: &str, default_type: ProxyType) -> Result<ProxyC
         }
     }
 
-    // host:port:user:pass (住宅代理常用简写格式，使用 splitn(4) 兼容密码中自带冒号或 `#` 的情况)
-    if !line.starts_with('[') {
-        let parts: Vec<&str> = line.splitn(4, ':').collect();
-        if parts.len() == 4 && !parts[0].contains('#') {
-            if let Ok(port) = parts[1].parse::<u16>() {
-                return Ok(ProxyConfig {
-                    proxy_type: default_type,
-                    addr: parts[0].trim().to_string(),
-                    port,
-                    username: parts[2].to_string(),
-                    password: parts[3].to_string(),
-                });
-            }
-        }
+    // host:port|user:pass / host:port;user:pass / host:port user:pass（常见住宅代理商导出格式）
+    if let Some(cfg) = try_parse_delimited_host_port_auth(line, default_type) {
+        return Ok(cfg);
     }
 
     let host_clean = line.split(['/', '?', '#']).next().unwrap_or(line);

@@ -13,6 +13,62 @@ use url::Url;
 use crate::error::{AppError, AppResult};
 use crate::models::{BroadcastContent, GroupTarget, GroupTargetKind};
 
+/// 剥离粘贴清单常见序号或项目符号前缀（如 `1. `、`2) `、`3、`、`4）`、`- `、`• `），
+/// 同时兼容中文清单无空格写法（如 `1、@group`、`2.https://t.me/foo`、`3)@bar`），不误伤裸用户名。
+fn strip_target_list_prefix(line: &str) -> &str {
+    let s = line.trim();
+    for bullet in ["- ", "* ", "• ", "· ", "▪ ", "▸ "] {
+        if let Some(rest) = s.strip_prefix(bullet) {
+            return rest.trim_start();
+        }
+    }
+    let digit_len = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if (1..=4).contains(&digit_len) && digit_len < s.len() {
+        let after = &s[digit_len..];
+        if let Some(rest) = after.strip_prefix('、').or_else(|| after.strip_prefix('）')) {
+            return rest.trim_start();
+        }
+        if let Some(rest) = after.strip_prefix('.').or_else(|| after.strip_prefix(')')) {
+            if rest.starts_with(char::is_whitespace) {
+                return rest.trim_start();
+            }
+            let lower_rest = rest.to_ascii_lowercase();
+            if rest.starts_with('@')
+                || lower_rest.starts_with("http://")
+                || lower_rest.starts_with("https://")
+                || lower_rest.starts_with("tg://")
+                || lower_rest.starts_with("t.me/")
+                || lower_rest.starts_with("www.t.me/")
+                || lower_rest.starts_with("telegram.me/")
+                || lower_rest.starts_with("telegram.dog/")
+            {
+                return rest;
+            }
+        }
+    }
+    s
+}
+
+/// 剥离单条链接外层包裹的引号、括号与句末中英文标点。
+fn strip_link_wrappers(mut s: &str) -> &str {
+    loop {
+        let next = s
+            .trim()
+            .trim_matches(|c| {
+                matches!(
+                    c,
+                    '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '[' | ']' | '【' | '】' | '（' | '）'
+                )
+            })
+            .trim_end_matches(|c| matches!(c, '.' | '。' | '!' | '！' | ',' | '，' | ';' | '；'))
+            .trim();
+        if next.len() == s.len() {
+            return next;
+        }
+        s = next;
+    }
+}
+
 /// Parse and deduplicate group/channel/folder targets from user text.
 /// Supports:
 /// - `@username` or bare `username`
@@ -26,22 +82,15 @@ pub fn parse_group_targets(text: &str) -> AppResult<Vec<GroupTarget>> {
     }
     // 预编译并缓存高频链接解析正则，避免每次请求重复编译 DFA
     static SPLIT_RE: OnceLock<Regex> = OnceLock::new();
-    static LINE_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
     static USERNAME_RE: OnceLock<Regex> = OnceLock::new();
     static BARE_USERNAME_RE: OnceLock<Regex> = OnceLock::new();
     static TOKEN_RE: OnceLock<Regex> = OnceLock::new();
 
     let cleaned = text.replace(['\u{feff}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}'], "");
-    let line_prefix_re = LINE_PREFIX_RE.get_or_init(|| {
-        Regex::new(r"^(?:\d{1,4}[\.\)、]\s+|[-*•·▪▸]\s+)").expect("valid line prefix regex")
-    });
-    // 预处理常见粘贴清单前缀（如 `1. https://t.me/foo`、`• @bar`），避免从聊天记录/表格批量粘贴时因序号或项目符号报错
+    // 预处理常见粘贴清单前缀（如 `1. https://t.me/foo`、`2、@bar`、`3.https://t.me/+hash`、`• @baz`）
     let preprocessed: String = cleaned
         .lines()
-        .map(|line| {
-            let t = line.trim();
-            line_prefix_re.replace(t, "").into_owned()
-        })
+        .map(strip_target_list_prefix)
         .collect::<Vec<_>>()
         .join("\n");
     let split_re = SPLIT_RE.get_or_init(|| Regex::new(r"[\s,，;；、\\]+").expect("valid split regex"));
@@ -54,31 +103,12 @@ pub fn parse_group_targets(text: &str) -> AppResult<Vec<GroupTarget>> {
     let token_re =
         TOKEN_RE.get_or_init(|| Regex::new(r"^[A-Za-z0-9_-]+$").expect("valid token regex"));
 
-    fn strip_wrappers(mut s: &str) -> &str {
-        loop {
-            let next = s
-                .trim()
-                .trim_matches(|c| {
-                    matches!(
-                        c,
-                        '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '[' | ']' | '【' | '】' | '（' | '）'
-                    )
-                })
-                .trim_end_matches(|c| matches!(c, '.' | '。' | '!' | '！'))
-                .trim();
-            if next.len() == s.len() {
-                return next;
-            }
-            s = next;
-        }
-    }
-
     let mut targets = Vec::new();
     let mut seen = HashSet::new();
 
     for (idx, raw) in split_re
         .split(&preprocessed)
-        .map(strip_wrappers)
+        .map(strip_link_wrappers)
         .filter(|s| !s.is_empty())
         .enumerate()
     {
@@ -99,6 +129,37 @@ pub fn parse_group_targets(text: &str) -> AppResult<Vec<GroupTarget>> {
         return Err(AppError::bad_request("请先填写群组或频道链接，每行一个。"));
     }
     Ok(targets)
+}
+
+/// 从 Telegram 官方子域主机名（如 `durov.t.me` / `durov.telegram.me` / `durov.telegram.dog`）提取合法用户名；
+/// 排除 `www` 与保留路径，返回 `Some(username)`。
+fn extract_tme_subdomain_host(host: &str) -> Option<&str> {
+    let sub = host
+        .strip_suffix(".t.me")
+        .or_else(|| host.strip_suffix(".telegram.me"))
+        .or_else(|| host.strip_suffix(".telegram.dog"))?;
+    if sub.is_empty()
+        || sub.contains('.')
+        || sub.eq_ignore_ascii_case("www")
+        || crate::tasks::workers::is_telegram_reserved_path_segment(sub)
+    {
+        return None;
+    }
+    let bytes = sub.as_bytes();
+    if (4..=32).contains(&bytes.len())
+        && bytes[0].is_ascii_alphabetic()
+        && bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        Some(sub)
+    } else {
+        None
+    }
+}
+
+/// 判断无协议文本是否以 Telegram 官方子域短链开头（如 `durov.t.me` / `durov.t.me/42`）。
+fn is_bare_tme_subdomain_url(lower: &str) -> bool {
+    let host_part = lower.split(['/', '?', '#']).next().unwrap_or("");
+    extract_tme_subdomain_host(host_part).is_some()
 }
 
 fn parse_single_target(
@@ -125,7 +186,7 @@ fn parse_single_target(
         let host = url.host_str().unwrap_or("").to_ascii_lowercase();
         let qp = |k: &str| {
             url.query_pairs()
-                .find(|(key, _)| key == k)
+                .find(|(key, _)| key.eq_ignore_ascii_case(k))
                 .map(|(_, v)| v.into_owned())
         };
         match host.as_str() {
@@ -163,7 +224,7 @@ fn parse_single_target(
         )));
     }
 
-    // 3. URL (t.me / telegram.me / telegram.dog，兼容带 www. 前缀的无协议链接)
+    // 3. URL (t.me / telegram.me / telegram.dog，兼容带 www. 前缀的无协议链接与官方 <username>.t.me 子域链接)
     let lower = raw.to_ascii_lowercase();
     if lower.contains("://")
         || lower.starts_with("t.me/")
@@ -172,6 +233,7 @@ fn parse_single_target(
         || lower.starts_with("www.telegram.me/")
         || lower.starts_with("telegram.dog/")
         || lower.starts_with("www.telegram.dog/")
+        || is_bare_tme_subdomain_url(&lower)
     {
         let normalized = if lower.contains("://") {
             raw.to_string()
@@ -186,6 +248,18 @@ fn parse_single_target(
             )));
         }
         let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+        let segs: Vec<&str> = url
+            .path_segments()
+            .map(|s| s.filter(|p| !p.is_empty()).collect())
+            .unwrap_or_default();
+        if let Some(sub_user) = extract_tme_subdomain_host(&host) {
+            if segs.is_empty() {
+                return Ok(make_target(GroupTargetKind::Public, sub_user));
+            }
+            return Err(AppError::bad_request(format!(
+                "第 {line_no} 行请填写群组或频道链接，不是消息链接。"
+            )));
+        }
         if !matches!(
             host.as_str(),
             "t.me"
@@ -199,10 +273,6 @@ fn parse_single_target(
                 "第 {line_no} 行请使用 Telegram 群组或频道链接。"
             )));
         }
-        let segs: Vec<&str> = url
-            .path_segments()
-            .map(|s| s.filter(|p| !p.is_empty()).collect())
-            .unwrap_or_default();
 
         match segs.as_slice() {
             [first] => {
@@ -220,7 +290,7 @@ fn parse_single_target(
                     return Ok(make_target(GroupTargetKind::Public, first));
                 }
             }
-            ["joinchat", hash] => {
+            [kw, hash] if kw.eq_ignore_ascii_case("joinchat") => {
                 let clean_hash = hash.trim_start_matches('+');
                 if token_re.is_match(clean_hash) {
                     return Ok(make_target(GroupTargetKind::Invite, clean_hash));
@@ -229,11 +299,12 @@ fn parse_single_target(
                     "第 {line_no} 行请填写有效的群组邀请链接。"
                 )));
             }
-            ["addlist", slug] if token_re.is_match(slug) => {
+            [kw, slug] if kw.eq_ignore_ascii_case("addlist") && token_re.is_match(slug) => {
                 return Ok(make_target(GroupTargetKind::Folder, slug));
             }
-            ["s", user]
-                if username_re.is_match(user)
+            [kw, user]
+                if kw.eq_ignore_ascii_case("s")
+                    && username_re.is_match(user)
                     && !crate::tasks::workers::is_telegram_reserved_path_segment(user) =>
             {
                 return Ok(make_target(GroupTargetKind::Public, user));
@@ -311,7 +382,7 @@ pub fn parse_message_link(link: &str) -> AppResult<MessageSource> {
         return Err(AppError::bad_request("消息链接长度超出限制"));
     }
     let cleaned = link.replace(['\u{feff}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}'], "");
-    let raw = cleaned.trim();
+    let raw = strip_link_wrappers(cleaned.trim());
     if raw.is_empty() {
         return Err(AppError::bad_request(
             "请输入单条频道消息链接，例如 https://t.me/channelname/123",
@@ -330,7 +401,7 @@ pub fn parse_message_link(link: &str) -> AppResult<MessageSource> {
         let host = url.host_str().unwrap_or("").to_ascii_lowercase();
         let qp = |k: &str| {
             url.query_pairs()
-                .find(|(key, _)| key == k)
+                .find(|(key, _)| key.eq_ignore_ascii_case(k))
                 .map(|(_, v)| v.into_owned())
         };
         match host.as_str() {
@@ -388,6 +459,7 @@ pub fn parse_message_link(link: &str) -> AppResult<MessageSource> {
         || lower.starts_with("www.telegram.me/")
         || lower.starts_with("telegram.dog/")
         || lower.starts_with("www.telegram.dog/")
+        || is_bare_tme_subdomain_url(&lower)
     {
         format!("https://{raw}")
     } else {
@@ -405,6 +477,24 @@ pub fn parse_message_link(link: &str) -> AppResult<MessageSource> {
         ));
     }
     let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    if let Some(sub_user) = extract_tme_subdomain_host(&host) {
+        static SUBDOMAIN_MSG_RE: OnceLock<Regex> = OnceLock::new();
+        let sub_msg_re = SUBDOMAIN_MSG_RE.get_or_init(|| {
+            Regex::new(r"^/(?:[1-9][0-9]*/)?([1-9][0-9]*)/?$").expect("valid subdomain msg regex")
+        });
+        if let Some(caps) = sub_msg_re.captures(url.path()) {
+            let msg_id: i32 = caps[1]
+                .parse()
+                .map_err(|_| AppError::bad_request("消息编号无效"))?;
+            return Ok(MessageSource::Username {
+                username: sub_user.to_string(),
+                msg_id,
+            });
+        }
+        return Err(AppError::bad_request(
+            "链接必须包含消息编号；频道首页链接无法指定要转发的消息。",
+        ));
+    }
     if !matches!(
         host.as_str(),
         "t.me"
@@ -423,9 +513,9 @@ pub fn parse_message_link(link: &str) -> AppResult<MessageSource> {
     static PUBLIC_MSG_RE: OnceLock<Regex> = OnceLock::new();
 
     let path = url.path();
-    // 兼容普通私有频道/群组（/c/<id>/<msg>）与论坛话题群组（/c/<id>/<topic>/<msg>）
+    // 兼容普通私有频道/群组（/c/<id>/<msg>）与论坛话题群组（/c/<id>/<topic>/<msg>），忽略 /c/ 大小写
     let private_re = PRIVATE_MSG_RE.get_or_init(|| {
-        Regex::new(r"^/c/([1-9][0-9]*)(?:/[1-9][0-9]*)?/([1-9][0-9]*)/?$")
+        Regex::new(r"^/[cC]/([1-9][0-9]*)(?:/[1-9][0-9]*)?/([1-9][0-9]*)/?$")
             .expect("valid private msg regex")
     });
     if let Some(caps) = private_re.captures(path) {
@@ -441,10 +531,10 @@ pub fn parse_message_link(link: &str) -> AppResult<MessageSource> {
         });
     }
 
-    // 兼容公开频道/群组（/<user>/<msg>、/s/<user>/<msg>）与公开话题群（/<user>/<topic>/<msg>），
+    // 兼容公开频道/群组（/<user>/<msg>、/s/<user>/<msg>）与公开话题群（/<user>/<topic>/<msg>），忽略 /s/ 大小写，
     // 同时拦截 Telegram 保留功能路径（joinchat/addlist/share 等）避免邀请链接或文件夹链接被误判为频道单条消息链接
     let public_re = PUBLIC_MSG_RE.get_or_init(|| {
-        Regex::new(r"^/(?:s/)?([A-Za-z][A-Za-z0-9_]{3,31})(?:/[1-9][0-9]*)?/([1-9][0-9]*)/?$")
+        Regex::new(r"^/(?:[sS]/)?([A-Za-z][A-Za-z0-9_]{3,31})(?:/[1-9][0-9]*)?/([1-9][0-9]*)/?$")
             .expect("valid public msg regex")
     });
     if let Some(caps) = public_re.captures(path) {

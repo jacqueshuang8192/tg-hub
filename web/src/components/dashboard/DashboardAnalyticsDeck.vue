@@ -18,7 +18,7 @@ import {
   UserCheck,
   Users,
 } from 'lucide-vue-next'
-import { accountRoleTypeMeta, api } from '../../api/client'
+import { accountRoleTypeMeta, api, isAccountUnavailable, type AccountRoleRecord } from '../../api/client'
 import {
   askConfirm,
   refreshDashboard,
@@ -94,6 +94,71 @@ const pendingRoleDraftsCount = computed(
 const scheduledRolesCount = computed(
   () => store.accountRoles.filter((r) => r.enabled && r.schedule_enabled).length,
 )
+
+function roleRiskBadge(r: AccountRoleRecord): { label: string; tone: 'red' | 'amber' } | null {
+  if (!r.enabled) return null
+  const accMap = new Map(store.accounts.map((a) => [a.id, a]))
+  const healthyCount = (r.account_ids || []).filter((id) => {
+    const a = accMap.get(id)
+    return a && !isAccountUnavailable(a.status)
+  }).length
+  if ((r.account_ids || []).length > 0 && healthyCount === 0) {
+    return { label: '无健康号', tone: 'red' }
+  }
+  const degradedSources = (store.roleSourceHealthMap[r.id] || []).filter(
+    (s) => s.consecutive_failures >= 2,
+  ).length
+  if (degradedSources > 0) {
+    return { label: `${degradedSources} 源降级`, tone: 'amber' }
+  }
+  const stat = roleAnalytics.value?.per_role?.[r.id]
+  if (stat && stat.runs_7d >= 2 && stat.success_rate_pct < 60) {
+    return { label: `低成功率 ${stat.success_rate_pct}%`, tone: 'amber' }
+  }
+  return null
+}
+
+const degradedRolesCount = computed(
+  () => store.accountRoles.filter((r) => roleRiskBadge(r) !== null).length,
+)
+
+function failureReasonRemediation(
+  reason: string,
+): { label: string; run: () => void } | null {
+  const s = (reason || '').toLowerCase()
+  if (/禁言|无权|write_forbidden|banned|被踢|只读|踢出|chat_restricted/.test(s)) {
+    return {
+      label: '查禁言群 →',
+      run: () => drillGroupDirectory({ scope: 'write_blocked' }),
+    }
+  }
+  if (/代理|proxy|超时|timeout|连接|网络|socket|eof|reset/.test(s)) {
+    return {
+      label: '排查代理 →',
+      run: () => drillAccounts({ status: 'all' }),
+    }
+  }
+  if (/peer_flood|反垃圾|限流|flood|频繁/.test(s)) {
+    return {
+      label: '查受限号 →',
+      run: () => drillAccounts({ status: 'restricted' }),
+    }
+  }
+  if (/失效|冻结|auth_key|deactivated|frozen|封禁|登录/.test(s)) {
+    return {
+      label: '查失效号 →',
+      run: () => drillAccounts({ status: 'invalid' }),
+    }
+  }
+  if (/隐私|privacy|拉群|私信/.test(s)) {
+    return {
+      label: '查线索池 →',
+      run: () => drillLeads({ tab: 'pool' }),
+    }
+  }
+  return null
+}
+
 const rankedAccountRoles = computed(() => {
   const per = roleAnalytics.value?.per_role || {}
   return [...store.accountRoles]
@@ -105,8 +170,9 @@ const rankedAccountRoles = computed(() => {
     .slice(0, 6)
 })
 
-function openRoleInMatrix(roleName?: string) {
+function openRoleInMatrix(roleName?: string, presetStatus?: 'degraded') {
   if (roleName) store.rolesPresetSearch = roleName
+  if (presetStatus) store.rolesPresetStatus = presetStatus
   emit('navigate', 'roles')
 }
 
@@ -515,19 +581,33 @@ async function leaveAllDeadGroups() {
             近 {{ currentDays }} 天零失败异常，自动按限流 / 代理 / 权限 / 失效归类
           </div>
           <div v-else class="space-y-2.5">
-            <button
+            <div
               v-for="row in failureReasons.slice(0, 6)"
               :key="row.reason"
-              type="button"
-              class="block w-full cursor-pointer text-left text-xs transition-opacity hover:opacity-80"
-              title="点击直达审计日志查看近期全部失败与异常明细"
-              @click="drillLogs({ quickPreset: 'errors', autoQuery: true })"
+              class="text-xs"
             >
               <div class="flex items-center justify-between gap-2">
-                <span class="truncate font-medium text-[var(--ink)]" :title="row.reason">{{ row.reason }}</span>
-                <span class="shrink-0 text-[11px] font-medium text-rose-600 tabular-nums dark:text-rose-400">
-                  {{ row.count }} 次 ({{ row.pct.toFixed(0) }}%)
-                </span>
+                <button
+                  type="button"
+                  class="min-w-0 flex-1 cursor-pointer truncate text-left font-medium text-[var(--ink)] hover:text-[var(--accent)]"
+                  :title="`${row.reason}（点击直达错误日志）`"
+                  @click="drillLogs({ quickPreset: 'errors', autoQuery: true })"
+                >
+                  {{ row.reason }}
+                </button>
+                <div class="flex shrink-0 items-center gap-2">
+                  <button
+                    v-if="failureReasonRemediation(row.reason)"
+                    type="button"
+                    class="cursor-pointer rounded bg-[var(--surface-alt)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)]"
+                    @click="failureReasonRemediation(row.reason)?.run()"
+                  >
+                    {{ failureReasonRemediation(row.reason)?.label }}
+                  </button>
+                  <span class="text-[11px] font-medium text-rose-600 tabular-nums dark:text-rose-400">
+                    {{ row.count }} 次 ({{ row.pct.toFixed(0) }}%)
+                  </span>
+                </div>
               </div>
               <div class="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-alt)]">
                 <div
@@ -535,7 +615,7 @@ async function leaveAllDeadGroups() {
                   :style="{ width: `${Math.min(100, Math.max(4, Math.round(row.pct)))}%` }"
                 ></div>
               </div>
-            </button>
+            </div>
           </div>
         </div>
       </div>
@@ -787,6 +867,15 @@ async function leaveAllDeadGroups() {
               定时值守 {{ scheduledRolesCount }}/{{ store.accountRoles.length }} 套
             </span>
             <button
+              v-if="degradedRolesCount > 0"
+              type="button"
+              class="badge badge-red cursor-pointer !px-1.5 !py-0 !text-[10.5px]"
+              title="点击直达角色矩阵排查异常/降级角色"
+              @click="openRoleInMatrix(undefined, 'degraded')"
+            >
+              异常/降级 {{ degradedRolesCount }} 套
+            </button>
+            <button
               v-if="pendingRoleDraftsCount > 0"
               type="button"
               class="badge badge-amber cursor-pointer !px-1.5 !py-0 !text-[10.5px]"
@@ -844,8 +933,15 @@ async function leaveAllDeadGroups() {
                 ></span>
                 <span class="truncate font-medium text-[var(--ink)]">{{ r.name }}</span>
               </div>
-              <div class="mt-0.5 text-[11px] text-[var(--muted)] tabular-nums">
-                {{ r.account_ids.length }} 号 · 近7日 {{ roleAnalytics?.per_role?.[r.id]?.runs_7d ?? 0 }} 次（{{ roleAnalytics?.per_role?.[r.id]?.success_rate_pct ?? 100 }}%）
+              <div class="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--muted)] tabular-nums">
+                <span>{{ r.account_ids.length }} 号 · 近7日 {{ roleAnalytics?.per_role?.[r.id]?.runs_7d ?? 0 }} 次（{{ roleAnalytics?.per_role?.[r.id]?.success_rate_pct ?? 100 }}%）</span>
+                <span
+                  v-if="roleRiskBadge(r)"
+                  class="badge !px-1 !py-0 !text-[9.5px]"
+                  :class="roleRiskBadge(r)?.tone === 'red' ? 'badge-red' : 'badge-amber'"
+                >
+                  {{ roleRiskBadge(r)?.label }}
+                </span>
               </div>
             </div>
             <span

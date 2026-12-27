@@ -29,7 +29,7 @@ pub use logs_backup::{
 pub use openapi::get_openapi_spec;
 pub use proxies::{
     assign_proxies_from_pool, batch_delete_proxies, batch_update_proxy_note, delete_proxy,
-    import_proxies, list_proxies, migrate_proxies_batch, probe_proxy_exit_ips,
+    import_proxies, list_proxies, migrate_proxies_batch, patrol_proxies_now, probe_proxy_exit_ips,
     prune_failed_proxies, rebalance_overloaded_proxies, replace_failed_proxies,
     sync_proxies_from_accounts, test_proxies, update_proxy,
 };
@@ -1245,6 +1245,7 @@ pub struct SystemDiagnosticsInput {
     pub pending_bot_auto_deletes: usize,
     pub failed_tasks_24h: usize,
     pub failed_schedules: usize,
+    pub circuit_broken_schedules: usize,
     pub ai_enabled: bool,
     pub ai_has_key: bool,
     pub webhook_enabled: bool,
@@ -1256,12 +1257,18 @@ pub struct SystemDiagnosticsInput {
     pub total_roles: usize,
     pub dead_account_roles: usize,
     pub targetless_account_roles: usize,
+    pub role_schedule_blocked: usize,
     pub role_conflicts_high: usize,
+    pub role_membership_gaps: usize,
     pub broken_role_sources: usize,
     pub pending_role_drafts: usize,
     pub bot_inbox_unread: usize,
     pub unmatched_high_freq_queries: usize,
     pub broken_relay_sources: usize,
+    pub cooling_hot_leads: usize,
+    pub quota_exhausted_accounts: usize,
+    pub depleted_standby_pools: usize,
+    pub depleted_standby_tags: Vec<String>,
 }
 
 /// 纯函数：根据运行态快照生成 8 维企业级运维健康体检报告与 0–100 综合健康分。
@@ -1439,17 +1446,23 @@ pub fn evaluate_system_diagnostics(input: &SystemDiagnosticsInput) -> SystemDiag
     }
 
     // 5. 定时计划与后台任务健康
-    if input.failed_schedules > 0 || input.failed_tasks_24h > 0 {
+    if input.failed_schedules > 0 || input.circuit_broken_schedules > 0 || input.failed_tasks_24h > 0 {
         score -= 8;
+        let cb_hint = if input.circuit_broken_schedules > 0 {
+            format!("（其中 {} 条因连败已自动熔断暂停）", input.circuit_broken_schedules)
+        } else {
+            String::new()
+        };
         checks.push(DiagnosticCheckItem {
             key: "tasks_schedules".into(),
             title: "定时调度与后台任务".into(),
-            level: "warn".into(),
+            level: if input.circuit_broken_schedules > 0 { "error" } else { "warn" }.into(),
             summary: format!(
-                "近 24 小时异常/失败任务 {} 条，存在报错的已启用定时计划 {} 条",
-                input.failed_tasks_24h, input.failed_schedules
+                "近 24 小时异常/失败任务 {} 条，存在报错/熔断的定时计划 {} 条{cb_hint}",
+                input.failed_tasks_24h,
+                input.failed_schedules.max(input.circuit_broken_schedules)
             ),
-            suggestion: "前往任务与定时恢复中心查看失败明细、排查掉线账号或点「重试失败」".into(),
+            suggestion: "前往任务与定时恢复中心排查失败明细、修复号池/目标配置后重新启用或点「重试失败」".into(),
             action_tab: "tasks".into(),
             action_label: "查看任务".into(),
         });
@@ -1586,7 +1599,9 @@ pub fn evaluate_system_diagnostics(input: &SystemDiagnosticsInput) -> SystemDiag
                 action_label: "修复角色".into(),
             });
         } else if input.targetless_account_roles > 0
+            || input.role_schedule_blocked > 0
             || input.role_conflicts_high > 0
+            || input.role_membership_gaps > 0
             || input.broken_role_sources > 0
             || input.pending_role_drafts > 0
         {
@@ -1596,6 +1611,18 @@ pub fn evaluate_system_diagnostics(input: &SystemDiagnosticsInput) -> SystemDiag
                 notes.push(format!(
                     "{} 套启用角色尚未绑定负责目标群",
                     input.targetless_account_roles
+                ));
+            }
+            if input.role_membership_gaps > 0 {
+                notes.push(format!(
+                    "{} 处启用角色执行号尚未加入其负责的目标群",
+                    input.role_membership_gaps
+                ));
+            }
+            if input.role_schedule_blocked > 0 {
+                notes.push(format!(
+                    "{} 个定时时段落在角色活跃时段外将永不触发",
+                    input.role_schedule_blocked
                 ));
             }
             if input.role_conflicts_high > 0 {
@@ -1632,16 +1659,39 @@ pub fn evaluate_system_diagnostics(input: &SystemDiagnosticsInput) -> SystemDiag
         }
     }
 
-    // 10. 实时客服积压、自动回复高频盲区与频道搬运死源雷达（仅实际存在瓶颈时浮出，零常态噪音）
+    // 10. 实时客服积压、自动回复高频盲区、频道搬运死源、高意向线索降温、配额触顶与热备池枯竭雷达（仅实际存在瓶颈时浮出，零常态噪音）
     if input.broken_relay_sources > 0
         || input.bot_inbox_unread >= 5
         || input.unmatched_high_freq_queries > 0
+        || input.cooling_hot_leads > 0
+        || input.quota_exhausted_accounts > 0
+        || input.depleted_standby_pools > 0
     {
         let mut notes = Vec::new();
         if input.broken_relay_sources > 0 {
             notes.push(format!(
                 "{} 个 7×24 频道搬运监听源连续拉取报错",
                 input.broken_relay_sources
+            ));
+        }
+        if input.depleted_standby_pools > 0 {
+            let sample = if input.depleted_standby_tags.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "（{}）",
+                    input
+                        .depleted_standby_tags
+                        .iter()
+                        .take(3)
+                        .map(|t| format!("#{t}"))
+                        .collect::<Vec<_>>()
+                        .join("、")
+                )
+            };
+            notes.push(format!(
+                "{} 个在用热备替补池已无健康可用号{sample}",
+                input.depleted_standby_pools
             ));
         }
         if input.bot_inbox_unread >= 5 {
@@ -1656,11 +1706,23 @@ pub fn evaluate_system_diagnostics(input: &SystemDiagnosticsInput) -> SystemDiag
                 input.unmatched_high_freq_queries
             ));
         }
+        if input.cooling_hot_leads > 0 {
+            notes.push(format!(
+                "{} 位高意向/已回复 CRM 线索已沉默超 48h 未跟进",
+                input.cooling_hot_leads
+            ));
+        }
+        if input.quota_exhausted_accounts > 0 {
+            notes.push(format!(
+                "{} 个健康账号今日安全配额已触顶",
+                input.quota_exhausted_accounts
+            ));
+        }
         if input.broken_relay_sources > 0 {
             score -= 8;
             checks.push(DiagnosticCheckItem {
                 key: "live_ops_radar".into(),
-                title: "实时客服积压与搬运源巡检".into(),
+                title: "实时运营盲区与商机护栏巡检".into(),
                 level: "error".into(),
                 summary: notes.join("；"),
                 suggestion: "请前往「频道搬运 → 监听源健康诊断」剔除失联源频道或更换读取号".into(),
@@ -1669,19 +1731,45 @@ pub fn evaluate_system_diagnostics(input: &SystemDiagnosticsInput) -> SystemDiag
             });
         } else {
             score -= 4;
-            let focus_bots = input.bot_inbox_unread >= 5;
+            let (action_tab, action_label, suggestion) = if input.depleted_standby_pools > 0 {
+                (
+                    "accounts",
+                    "补充热备号池",
+                    "在用定时任务/搬运/角色所依赖的热备标签已无健康替补号，建议立即前往「账号管理」为健康账号补打对应热备标签",
+                )
+            } else if input.bot_inbox_unread >= 5 {
+                (
+                    "bots",
+                    "进入 Bot 客服台",
+                    "建议进入「Bot 矩阵 → 客服对话台」及时回复未读客户消息",
+                )
+            } else if input.unmatched_high_freq_queries > 0 {
+                (
+                    "auto_reply",
+                    "查看盲区雷达",
+                    "建议打开「AI 自动回复 → 未命中盲区雷达」一键转建回复规则或补入知识库",
+                )
+            } else if input.cooling_hot_leads > 0 {
+                (
+                    "leads",
+                    "唤醒高意向线索",
+                    "建议前往「线索 CRM」跟进已沉默的高意向/已回复客户，或开启高意向优先定时追单防商机流失",
+                )
+            } else {
+                (
+                    "accounts",
+                    "查看触顶账号",
+                    "部分健康账号今日已达全局每日安全配额上限，可前往「账号管理」查看明细或调配备用号池",
+                )
+            };
             checks.push(DiagnosticCheckItem {
                 key: "live_ops_radar".into(),
-                title: "实时客服积压与搬运源巡检".into(),
+                title: "实时运营盲区与商机护栏巡检".into(),
                 level: "warn".into(),
                 summary: notes.join("；"),
-                suggestion: if focus_bots {
-                    "建议进入「Bot 矩阵 → 客服对话台」及时回复未读客户消息".into()
-                } else {
-                    "建议打开「AI 自动回复 → 未命中盲区雷达」一键转建回复规则或补入知识库".into()
-                },
-                action_tab: if focus_bots { "bots" } else { "auto_reply" }.into(),
-                action_label: if focus_bots { "进入 Bot 客服台" } else { "查看盲区雷达" }.into(),
+                suggestion: suggestion.into(),
+                action_tab: action_tab.into(),
+                action_label: action_label.into(),
             });
         }
     }
@@ -1744,6 +1832,164 @@ pub(crate) fn is_scheduled_job_last_status_failed(last_status: &str) -> bool {
 }
 
 /// 全站 8 维一键运维健康体检接口（`GET /api/system/diagnostics`，严格遵守 RBAC 与账号标签多租户隔离）。
+/// 扫描所有在用业务（启用定时计划、频道搬运预设、运行中任务、启用账号角色）所依赖的热备标签 (`standby_tag`)，
+/// 返回健康可用热备号数量为 0 的枯竭热备池列表 `(展示标签名, 依赖业务数)`（按依赖数降序）。
+pub(crate) fn detect_depleted_standby_pools(
+    accounts: &[crate::models::AccountRecord],
+    schedules: &[crate::models::ScheduledJob],
+    relay_presets: &[crate::models::RelayPreset],
+    running_tasks: &[crate::models::TaskRecord],
+    roles: &[crate::models::AccountRoleProfile],
+) -> Vec<(String, usize)> {
+    use std::collections::{HashMap, HashSet};
+    let mut demanded: HashMap<String, (String, usize)> = HashMap::new();
+    let mut record_tag = |raw: &str| {
+        let clean = raw.trim().trim_start_matches('#').trim();
+        if clean.is_empty() {
+            return;
+        }
+        let key = clean.to_ascii_lowercase();
+        let entry = demanded
+            .entry(key)
+            .or_insert_with(|| (clean.to_string(), 0));
+        entry.1 += 1;
+    };
+    for j in schedules {
+        if !j.enabled {
+            continue;
+        }
+        if let Some(t) = j.payload.get("standby_tag").and_then(|v| v.as_str()) {
+            record_tag(t);
+        }
+    }
+    for p in relay_presets {
+        record_tag(&p.standby_tag);
+    }
+    for t in running_tasks {
+        if !matches!(t.status.as_str(), "执行中" | "正在停止") {
+            continue;
+        }
+        if let Some(tag) = t.config.get("standby_tag").and_then(|v| v.as_str()) {
+            record_tag(tag);
+        }
+    }
+    for r in roles {
+        if !r.enabled {
+            continue;
+        }
+        record_tag(&r.standby_tag);
+        record_tag(&r.invite_standby_tag);
+    }
+    if demanded.is_empty() {
+        return Vec::new();
+    }
+
+    let mut healthy_by_tag: HashMap<String, usize> = HashMap::new();
+    for acc in accounts {
+        // 与运行时 pick_standby_account 100% 同口径：仅 status == "可用" 且未受限的账号可作为热备替补
+        if acc.status != "可用"
+            || crate::models::is_restricted_account_status(&acc.restriction_status)
+        {
+            continue;
+        }
+        let mut seen_acc_tags: HashSet<String> = HashSet::new();
+        for tg in &acc.tags {
+            let k = tg.trim().trim_start_matches('#').trim().to_ascii_lowercase();
+            if !k.is_empty() && seen_acc_tags.insert(k.clone()) {
+                *healthy_by_tag.entry(k).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let mut depleted: Vec<(String, usize)> = demanded
+        .into_iter()
+        .filter(|(k, _)| healthy_by_tag.get(k).copied().unwrap_or(0) == 0)
+        .map(|(_, (display, consumers))| (display, consumers))
+        .collect();
+    depleted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    depleted
+}
+
+/// 统计指定账号集合与可见角色集合下的「启用角色健康执行号尚未加入目标群」总缺口数（供体检、经营报告、日报与 Prometheus 复用）。
+pub(crate) fn count_role_membership_gaps(
+    storage: &crate::storage::Storage,
+    accounts: &[crate::models::AccountRecord],
+    roles: &[crate::models::AccountRoleProfile],
+) -> usize {
+    use std::collections::{HashMap, HashSet};
+    if roles.is_empty() || accounts.is_empty() {
+        return 0;
+    }
+    let healthy_set: HashSet<String> = accounts
+        .iter()
+        .filter(|a| !matches!(a.status.as_str(), "登录失效" | "疑似冻结"))
+        .map(|a| a.id.clone())
+        .collect();
+    let acc_labels: HashMap<String, String> = accounts
+        .iter()
+        .map(|a| (a.id.clone(), a.display_label()))
+        .collect();
+    let mut joined_by_acc: HashMap<String, HashSet<i64>> = HashMap::new();
+    let mut group_unames: HashMap<i64, String> = HashMap::new();
+    for acc in accounts {
+        if let Ok(Some((_, complete, _, gs))) = storage.get_joined_groups_cache(&acc.id) {
+            for g in &gs {
+                if !g.username.trim().is_empty() {
+                    group_unames
+                        .entry(g.id)
+                        .or_insert_with(|| g.username.trim().trim_start_matches('@').to_string());
+                }
+            }
+            if complete && !gs.is_empty() {
+                joined_by_acc.insert(acc.id.clone(), gs.into_iter().map(|g| g.id).collect());
+            }
+        }
+    }
+    crate::api::roles::detect_role_membership_gaps(
+        roles,
+        &healthy_set,
+        &acc_labels,
+        &joined_by_acc,
+        &group_unames,
+    )
+    .values()
+    .map(Vec::len)
+    .sum()
+}
+
+/// 统计活跃账号中今日已触及任一安全配额上限（私信/群发/加群/拉人，自动计入新号前 7 天爬坡限额）的数量。
+pub(crate) fn count_quota_exhausted_accounts(
+    accounts: &[crate::models::AccountRecord],
+    today_quotas: &std::collections::HashMap<String, crate::models::DailyQuotaRow>,
+    settings: &crate::models::AppSettings,
+    now_local: chrono::NaiveDateTime,
+) -> usize {
+    accounts
+        .iter()
+        .filter(|a| !matches!(a.status.as_str(), "登录失效" | "疑似冻结"))
+        .filter(|a| {
+            let Some(q) = today_quotas.get(&a.id) else {
+                return false;
+            };
+            let checks = [
+                (q.direct_sent, settings.global_daily_direct_limit),
+                (q.broadcast_sent, settings.global_daily_broadcast_limit),
+                (q.group_joins, settings.global_daily_join_limit),
+                (q.group_invites, settings.global_daily_invite_limit),
+            ];
+            checks.into_iter().any(|(used, gcap)| {
+                if gcap == 0 {
+                    return false;
+                }
+                let eff = crate::models::effective_account_daily_limit(
+                    0, gcap, a, settings, now_local,
+                );
+                eff > 0 && used >= eff
+            })
+        })
+        .count()
+}
+
 pub async fn system_diagnostics_handler(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
@@ -1879,22 +2125,26 @@ pub async fn system_diagnostics_handler(
                 ) && t.updated_at >= cutoff_24h
             })
             .count();
-        let failed_schedules = storage
-            .list_scheduled_jobs()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|j| {
-                j.enabled
-                    && templates_schedules::schedule_allowed_for_principal_with_storage(
-                        &storage,
-                        &j.job_type,
-                        &j.payload,
-                        &principal_b,
-                        &allowed_acc_ids,
-                    )
-                    && is_scheduled_job_last_status_failed(&j.last_status)
-            })
-            .count();
+        let mut failed_schedules = 0usize;
+        let mut circuit_broken_schedules = 0usize;
+        for j in storage.list_scheduled_jobs().unwrap_or_default() {
+            if !templates_schedules::schedule_allowed_for_principal_with_storage(
+                &storage,
+                &j.job_type,
+                &j.payload,
+                &principal_b,
+                &allowed_acc_ids,
+            ) {
+                continue;
+            }
+            let is_cb = !j.enabled && j.last_status.contains("自动熔断暂停");
+            if is_cb {
+                circuit_broken_schedules += 1;
+                failed_schedules += 1;
+            } else if j.enabled && is_scheduled_job_last_status_failed(&j.last_status) {
+                failed_schedules += 1;
+            }
+        }
 
         let webhook_logs = if is_admin {
             crate::notify::list_webhook_deliveries()
@@ -1929,7 +2179,9 @@ pub async fn system_diagnostics_handler(
             total_roles,
             dead_account_roles,
             targetless_account_roles,
+            role_schedule_blocked,
             role_conflicts_high,
+            role_membership_gaps,
             broken_role_sources,
             pending_role_drafts,
         ) = if principal_b.role != "support" {
@@ -1964,6 +2216,17 @@ pub async fn system_diagnostics_handler(
                         && !(r.role_type == "inviter" && !r.invite_group_link.trim().is_empty())
                 })
                 .count();
+            let blocked_slots: HashSet<(String, String)> =
+                crate::tasks::workers::role_tasks::build_role_schedule_timeline(
+                    &visible_roles,
+                    chrono::Local::now().naive_local(),
+                    10,
+                )
+                .0
+                .into_iter()
+                .filter(|s| s.state == "blocked")
+                .map(|s| (s.role_id, s.slot_hm))
+                .collect();
             let acc_labels: std::collections::HashMap<String, String> = scoped_accounts
                 .iter()
                 .map(|a| (a.id.clone(), a.display_label()))
@@ -1973,6 +2236,8 @@ pub async fn system_diagnostics_handler(
                     .into_iter()
                     .filter(|c| c["severity"] == "high")
                     .count();
+            let membership_gaps_cnt =
+                count_role_membership_gaps(&storage, &scoped_accounts, &visible_roles);
             let vis_role_ids: HashSet<String> = visible_roles.iter().map(|r| r.id.clone()).collect();
             let broken_sources = storage
                 .list_all_role_source_health()
@@ -1992,12 +2257,14 @@ pub async fn system_diagnostics_handler(
                 visible_roles.len(),
                 dead_roles,
                 targetless_roles,
+                blocked_slots.len(),
                 high_conflicts,
+                membership_gaps_cnt,
                 broken_sources,
                 pending_drafts,
             )
         } else {
-            (0, 0, 0, 0, 0, 0)
+            (0, 0, 0, 0, 0, 0, 0, 0)
         };
 
         let bot_inbox_unread = if principal_b.role != "support" && !allowed_bot_ids.is_empty() {
@@ -2032,6 +2299,95 @@ pub async fn system_diagnostics_handler(
         } else {
             0
         };
+        let now_local = chrono::Local::now().naive_local();
+        let today_ymd = now_local.format("%Y-%m-%d").to_string();
+        let today_quotas = storage
+            .get_daily_quotas_for_day(&today_ymd)
+            .unwrap_or_default();
+        let quota_exhausted_accounts = count_quota_exhausted_accounts(
+            &scoped_accounts,
+            &today_quotas,
+            &settings,
+            now_local,
+        );
+        let cooling_hot_leads = if principal_b.role != "support" && !is_scoped {
+            crate::scheduler::select_due_silent_lead_targets_with_options(
+                &storage,
+                48,
+                100,
+                "",
+                1000,
+                65,
+                true,
+                "intent_desc",
+                now_local,
+            )
+            .len()
+        } else {
+            0
+        };
+        let depleted_standby_tags: Vec<String> = if principal_b.role != "support" {
+            let vis_scheds: Vec<_> = storage
+                .list_scheduled_jobs()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|j| {
+                    j.enabled
+                        && templates_schedules::schedule_allowed_for_principal_with_storage(
+                            &storage,
+                            &j.job_type,
+                            &j.payload,
+                            &principal_b,
+                            &allowed_acc_ids,
+                        )
+                })
+                .collect();
+            let vis_relays: Vec<_> = storage
+                .list_relay_presets()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| {
+                    !is_scoped
+                        || p.sources.iter().any(|s| allowed_acc_ids.contains(&s.account_id))
+                        || p.targets.iter().any(|t| allowed_acc_ids.contains(&t.account_id))
+                })
+                .collect();
+            let vis_running: Vec<_> = storage
+                .list_tasks(None)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|t| {
+                    matches!(t.status.as_str(), "执行中" | "正在停止")
+                        && task_allowed_for_principal_with_storage(
+                            &storage,
+                            t,
+                            &principal_b,
+                            &allowed_acc_ids,
+                        )
+                })
+                .collect();
+            let vis_roles: Vec<_> = storage
+                .list_account_roles()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|r| {
+                    crate::api::roles::role_visible_to_principal(r, &principal_b, &allowed_acc_ids)
+                })
+                .collect();
+            detect_depleted_standby_pools(
+                &scoped_accounts,
+                &vis_scheds,
+                &vis_relays,
+                &vis_running,
+                &vis_roles,
+            )
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect()
+        } else {
+            Vec::new()
+        };
+        let depleted_standby_pools = depleted_standby_tags.len();
 
         let input = SystemDiagnosticsInput {
             is_admin,
@@ -2055,6 +2411,7 @@ pub async fn system_diagnostics_handler(
             pending_bot_auto_deletes,
             failed_tasks_24h,
             failed_schedules,
+            circuit_broken_schedules,
             ai_enabled: settings.translate_enabled,
             ai_has_key: !settings.translate_api_key.trim().is_empty(),
             webhook_enabled: !settings.event_webhook_url.trim().is_empty(),
@@ -2066,12 +2423,18 @@ pub async fn system_diagnostics_handler(
             total_roles,
             dead_account_roles,
             targetless_account_roles,
+            role_schedule_blocked,
             role_conflicts_high,
+            role_membership_gaps,
             broken_role_sources,
             pending_role_drafts,
             bot_inbox_unread,
             unmatched_high_freq_queries,
             broken_relay_sources,
+            cooling_hot_leads,
+            quota_exhausted_accounts,
+            depleted_standby_pools,
+            depleted_standby_tags,
         };
         Ok(evaluate_system_diagnostics(&input))
     })
@@ -2476,7 +2839,28 @@ pub fn render_executive_report_markdown(r: &RiskAttributionReport) -> String {
     let pending_drafts = cs["pending_role_drafts"].as_u64().unwrap_or(0);
     let unmatched_q = cs["unmatched_high_freq_queries"].as_u64().unwrap_or(0);
     let broken_relay = cs["broken_relay_sources"].as_u64().unwrap_or(0);
-    if bot_unread > 0 || pending_drafts > 0 || unmatched_q > 0 || broken_relay > 0 {
+    let quota_exhausted = cs["quota_exhausted_accounts"].as_u64().unwrap_or(0);
+    let cooling_hot = cs["cooling_hot_leads"].as_u64().unwrap_or(0);
+    let wb_groups = cs["write_blocked_groups"].as_u64().unwrap_or(0);
+    let wb_pairs = cs["write_blocked_pairs"].as_u64().unwrap_or(0);
+    let depleted_standby = cs["depleted_standby_pools"].as_u64().unwrap_or(0);
+    let role_gaps = cs["role_membership_gaps"].as_u64().unwrap_or(0);
+    let sched_cb = cs["schedules_circuit_broken"].as_u64().unwrap_or(0);
+    let role_degraded_src = cs["degraded_role_sources"].as_u64().unwrap_or(0);
+    let patrol_last = cs.get("proxy_patrol_last").filter(|v| v.is_object());
+    if bot_unread > 0
+        || pending_drafts > 0
+        || unmatched_q > 0
+        || broken_relay > 0
+        || quota_exhausted > 0
+        || cooling_hot > 0
+        || wb_groups > 0
+        || depleted_standby > 0
+        || role_gaps > 0
+        || sched_cb > 0
+        || role_degraded_src > 0
+        || patrol_last.is_some()
+    {
         md.push_str("### 实时运维待办与盲区提示\n");
         if bot_unread > 0 {
             md.push_str(&format!("- 托管 Bot 双向客服待回未读消息：**{bot_unread}** 条\n"));
@@ -2489,6 +2873,57 @@ pub fn render_executive_report_markdown(r: &RiskAttributionReport) -> String {
         }
         if broken_relay > 0 {
             md.push_str(&format!("- 7×24 频道搬运连续报错监听源：**{broken_relay}** 个\n"));
+        }
+        if quota_exhausted > 0 {
+            md.push_str(&format!("- 今日安全配额已触顶活跃账号：**{quota_exhausted}** 个（建议分流或扩容号池）\n"));
+        }
+        if cooling_hot > 0 {
+            md.push_str(&format!("- 超 48h 未跟进的冷却高意向线索（意向分 ≥65）：**{cooling_hot}** 条\n"));
+        }
+        if wb_groups > 0 {
+            md.push_str(&format!("- 近 7 日跨模块禁言/拒发跳过群组：**{wb_groups}** 个（涉及 {wb_pairs} 对账号-群）\n"));
+        }
+        if depleted_standby > 0 {
+            let tag_list = cs["depleted_standby_tags"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str())
+                        .take(4)
+                        .map(|t| format!("#{t}"))
+                        .collect::<Vec<_>>()
+                        .join("、")
+                })
+                .unwrap_or_default();
+            md.push_str(&format!(
+                "- 枯竭热备替补账号池：**{depleted_standby}** 个{}（已无健康可用替补号）\n",
+                if tag_list.is_empty() { String::new() } else { format!("（{tag_list}）") }
+            ));
+        }
+        if role_gaps > 0 {
+            md.push_str(&format!(
+                "- 账号角色执行号缺群缺口：**{role_gaps}** 处（绑定健康号尚未加入所负责的目标群）\n"
+            ));
+        }
+        if sched_cb > 0 {
+            md.push_str(&format!(
+                "- 自动熔断暂停的定时计划：**{sched_cb}** 条（连续 3 次触发失败已停机保护，待排查后恢复）\n"
+            ));
+        }
+        if role_degraded_src > 0 {
+            md.push_str(&format!(
+                "- 每日信息收集员连续报错降级信源：**{role_degraded_src}** 个（连续失败 ≥ 2 次，建议更换或修复）\n"
+            ));
+        }
+        if let Some(p) = patrol_last {
+            md.push_str(&format!(
+                "- 代理池最近自动巡检（{}）：健康 **{}/{}**，异常 **{}**，自动热迁移受影响账号 **{}** 个\n",
+                p["checked_at"].as_str().unwrap_or("-"),
+                p["ok_count"].as_u64().unwrap_or(0),
+                p["total"].as_u64().unwrap_or(0),
+                p["fail_count"].as_u64().unwrap_or(0),
+                p["migrated_accounts"].as_u64().unwrap_or(0),
+            ));
         }
         md.push('\n');
     }
@@ -2603,12 +3038,41 @@ pub fn render_executive_report_csv(r: &RiskAttributionReport) -> String {
         ("pending_role_drafts", u64_val("pending_role_drafts")),
         ("unmatched_high_freq_queries", u64_val("unmatched_high_freq_queries")),
         ("broken_relay_sources", u64_val("broken_relay_sources")),
+        ("quota_exhausted_accounts", u64_val("quota_exhausted_accounts")),
+        ("cooling_hot_leads", u64_val("cooling_hot_leads")),
+        ("write_blocked_groups", u64_val("write_blocked_groups")),
+        ("depleted_standby_pools", u64_val("depleted_standby_pools")),
+        ("role_membership_gaps", u64_val("role_membership_gaps")),
     ] {
         out.push_str(&format!(
             "ops_backlog,{},{},0,0,0,0.0%,{}\n",
             csv_cell(backlog_key),
             count,
             csv_cell(if count > 0 { "attention_required" } else { "clean" }),
+        ));
+    }
+    if let Some(p) = cs.get("proxy_patrol_last").filter(|v| v.is_object()) {
+        let total = p["total"].as_u64().unwrap_or(0);
+        let ok_cnt = p["ok_count"].as_u64().unwrap_or(0);
+        let fail_cnt = p["fail_count"].as_u64().unwrap_or(0);
+        let migrated = p["migrated_accounts"].as_u64().unwrap_or(0);
+        let pct = if total > 0 {
+            (ok_cnt as f64 * 100.0) / (total as f64)
+        } else {
+            100.0
+        };
+        out.push_str(&format!(
+            "ops_backlog,{},{},{},0,{},{:.1}%,{}\n",
+            csv_cell("proxy_patrol_last"),
+            total,
+            ok_cnt,
+            fail_cnt,
+            pct,
+            csv_cell(&format!(
+                "checked_at={} migrated={}",
+                p["checked_at"].as_str().unwrap_or("-"),
+                migrated
+            )),
         ));
     }
     for row in &r.proxy_batch_risk {
@@ -2646,7 +3110,7 @@ pub struct RiskReportQuery {
     pub format: Option<String>,
 }
 
-fn build_scoped_risk_report(
+pub(crate) fn build_scoped_risk_report(
     storage: &crate::storage::Storage,
     principal: &AuthPrincipal,
     days: u32,
@@ -2740,11 +3204,133 @@ fn build_scoped_risk_report(
                         && allowed_acc_set.contains(s.account_id.as_str())))
         })
         .count();
+    let now_local = chrono::Local::now().naive_local();
+    let today_ymd = now_local.format("%Y-%m-%d").to_string();
+    let settings = storage.get_settings().unwrap_or_default();
+    let today_quotas = storage
+        .get_daily_quotas_for_day(&today_ymd)
+        .unwrap_or_default();
+    let quota_exhausted_accounts = count_quota_exhausted_accounts(
+        &scoped_accounts,
+        &today_quotas,
+        &settings,
+        now_local,
+    );
+    let cooling_hot_leads = if principal.role != "support" && !is_scoped {
+        crate::scheduler::select_due_silent_lead_targets_with_options(
+            storage,
+            48,
+            100,
+            "",
+            1000,
+            65,
+            true,
+            "intent_desc",
+            now_local,
+        )
+        .len()
+    } else {
+        0
+    };
+    let wb_entries = storage.get_engage_write_blocks();
+    let mut wb_group_set: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut write_blocked_pairs = 0usize;
+    for (aid, gid) in wb_entries.keys() {
+        if !is_scoped || allowed_acc_set.contains(aid.as_str()) {
+            write_blocked_pairs += 1;
+            wb_group_set.insert(*gid);
+        }
+    }
+    let write_blocked_groups = wb_group_set.len();
+    let all_vis_scheds: Vec<_> = if principal.role != "support" {
+        storage
+            .list_scheduled_jobs()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|j| {
+                templates_schedules::schedule_allowed_for_principal_with_storage(
+                    storage,
+                    &j.job_type,
+                    &j.payload,
+                    principal,
+                    &allowed_acc_ids,
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let schedules_circuit_broken = all_vis_scheds
+        .iter()
+        .filter(|j| !j.enabled && j.last_status.contains("自动熔断暂停"))
+        .count();
+    let depleted_standby_tags: Vec<String> = if principal.role != "support" {
+        let vis_scheds: Vec<_> = all_vis_scheds.into_iter().filter(|j| j.enabled).collect();
+        let vis_relays: Vec<_> = storage
+            .list_relay_presets()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| {
+                !is_scoped
+                    || p.sources.iter().any(|s| allowed_acc_ids.contains(&s.account_id))
+                    || p.targets.iter().any(|t| allowed_acc_ids.contains(&t.account_id))
+            })
+            .collect();
+        detect_depleted_standby_pools(&scoped_accounts, &vis_scheds, &vis_relays, &tasks, &roles)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let depleted_standby_pools = depleted_standby_tags.len();
+    let role_membership_gaps = if principal.role != "support" {
+        count_role_membership_gaps(storage, &scoped_accounts, &roles)
+    } else {
+        0
+    };
+    let degraded_role_sources: usize = if principal.role != "support" {
+        let vis_role_ids: std::collections::HashSet<&str> =
+            roles.iter().map(|r| r.id.as_str()).collect();
+        storage
+            .list_all_role_source_health()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(rid, _)| vis_role_ids.contains(rid.as_str()))
+            .flat_map(|(_, v)| v.into_iter())
+            .filter(|s| s.consecutive_failures >= 2)
+            .count()
+    } else {
+        0
+    };
+    let proxy_patrol_last: Option<serde_json::Value> =
+        if principal.role == "admin" || principal.allowed_tags.is_empty() {
+            storage
+                .get_meta_value(crate::api::system::proxies::PROXY_PATROL_LAST_SUMMARY_META_KEY)
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                .filter(|v| v.is_object())
+        } else {
+            None
+        };
     if let Some(obj) = report.channel_summary.as_object_mut() {
         obj.insert("bot_inbox_unread".into(), json!(bot_inbox_unread));
         obj.insert("pending_role_drafts".into(), json!(pending_role_drafts));
         obj.insert("unmatched_high_freq_queries".into(), json!(unmatched_high_freq));
         obj.insert("broken_relay_sources".into(), json!(broken_relay));
+        obj.insert("quota_exhausted_accounts".into(), json!(quota_exhausted_accounts));
+        obj.insert("cooling_hot_leads".into(), json!(cooling_hot_leads));
+        obj.insert("write_blocked_groups".into(), json!(write_blocked_groups));
+        obj.insert("write_blocked_pairs".into(), json!(write_blocked_pairs));
+        obj.insert("depleted_standby_pools".into(), json!(depleted_standby_pools));
+        obj.insert("depleted_standby_tags".into(), json!(depleted_standby_tags));
+        obj.insert("role_membership_gaps".into(), json!(role_membership_gaps));
+        obj.insert("schedules_circuit_broken".into(), json!(schedules_circuit_broken));
+        obj.insert("degraded_role_sources".into(), json!(degraded_role_sources));
+        if let Some(patrol) = proxy_patrol_last {
+            obj.insert("proxy_patrol_last".into(), patrol);
+        }
     }
     Ok(report)
 }

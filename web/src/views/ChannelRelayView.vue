@@ -11,6 +11,8 @@ import {
   api,
   buildStandbyTagOptions,
   canResumeTask,
+  countStandbyReserveAccounts,
+  extractTelegramUsername,
   isTaskRunning,
   statusBadgeClass,
   type BotInlineButton,
@@ -27,6 +29,8 @@ import AppSelect from '../components/AppSelect.vue'
 import TargetPickerModal from '../components/TargetPickerModal.vue'
 import { useEscapeKey } from '../composables/useEscapeKey'
 import { askConfirm, store, toast } from '../stores/app'
+
+const emit = defineEmits<{ (e: 'navigate', tab: string): void }>()
 
 const taskName = ref('')
 const sourcePickerOpen = ref(false)
@@ -98,6 +102,89 @@ function parsePublishBotTargets(): string[] {
     .split(/[\n,，;；]+/)
     .map((s) => s.trim())
     .filter(Boolean)
+}
+
+const selectedPublishBot = computed(
+  () => availableBots.value.find((b) => b.id === publishBotId.value) || null,
+)
+
+function isValidBotRelayTarget(raw: string): boolean {
+  const s = raw.trim()
+  if (!s) return false
+  // 剥离可选论坛话题后缀 `#topic_id`
+  let base = s
+  const hashIdx = s.lastIndexOf('#')
+  if (hashIdx > 0) {
+    const suffix = s.slice(hashIdx + 1).trim()
+    if (!/^\d{1,10}$/.test(suffix) || Number(suffix) <= 0) return false
+    base = s.slice(0, hashIdx).trim()
+  }
+  if (!base) return false
+  // 1) 显式数字 chat_id（支持 -100... 超级群/频道与普通群 ID）
+  if (/^-?\d{5,18}$/.test(base) && Number(base) !== 0) return true
+  // 2) 私有超级群/频道链接 https://t.me/c/<bare_id>[/<msg>]
+  if (/^(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)\/c\/\d{5,16}(?:\/\d+)?\/?$/i.test(base)) {
+    return true
+  }
+  // 3) 显式 @username 或 Telegram 公开链接（t.me/chan、t.me/s/chan、chan.t.me；自动拒绝保留路径与 +invite）
+  if (
+    base.startsWith('@') ||
+    /(?:^|\/\/|\.)(?:t\.me|telegram\.me|telegram\.dog)(?:\/|$)/i.test(base)
+  ) {
+    return Boolean(extractTelegramUsername(base))
+  }
+  return false
+}
+
+const publishBotDiagnostics = computed(() => {
+  const items = parsePublishBotTargets()
+  const seen = new Set<string>()
+  const valid: string[] = []
+  const invalid: string[] = []
+  let duplicates = 0
+  for (const raw of items) {
+    const k = raw.toLowerCase()
+    if (seen.has(k)) {
+      duplicates += 1
+      continue
+    }
+    seen.add(k)
+    if (isValidBotRelayTarget(raw)) valid.push(raw)
+    else invalid.push(raw)
+  }
+  let incompleteButtons = 0
+  for (const row of publishBotButtons.value) {
+    for (const btn of row) {
+      const hasText = Boolean(btn.text?.trim())
+      const val = relayBtnValue(btn).trim()
+      if ((hasText && !val) || (!hasText && val)) incompleteButtons += 1
+    }
+  }
+  const botAbnormal = Boolean(
+    selectedPublishBot.value && selectedPublishBot.value.status !== '正常',
+  )
+  return {
+    validCount: valid.length,
+    invalid,
+    duplicates,
+    incompleteButtons,
+    botAbnormal,
+    botStatus: selectedPublishBot.value?.status || '',
+  }
+})
+
+function cleanPublishBotTargets() {
+  const seen = new Set<string>()
+  const cleaned: string[] = []
+  for (const raw of parsePublishBotTargets()) {
+    const k = raw.toLowerCase()
+    if (seen.has(k)) continue
+    if (!isValidBotRelayTarget(raw)) continue
+    seen.add(k)
+    cleaned.push(raw)
+  }
+  publishBotTargetsText.value = cleaned.join('\n')
+  toast(`已清洗去重并保留 ${cleaned.length} 个有效 Bot 发布目标`, 'success')
 }
 
 let botsLoaded = false
@@ -245,6 +332,12 @@ watch(
 
 const standbyTagOptions = computed(() =>
   buildStandbyTagOptions(store.accounts, store.role, store.allowedTags, '不启用热备接管'),
+)
+const relayStandbyReserve = computed(() =>
+  countStandbyReserveAccounts(store.accounts, standbyTag.value, [
+    ...sources.value.map((s) => s.account_id),
+    ...targets.value.map((t) => t.account_id),
+  ]),
 )
 watch(
   standbyTagOptions,
@@ -461,6 +554,7 @@ watch(
 onMounted(() => {
   loadRelayPresets(true)
   loadAvailableBots()
+  loadRelayWriteBlockMap()
   if (store.relayOpenSourceHealth) {
     consumeRelaySourceHealthTrigger()
   } else {
@@ -1001,6 +1095,49 @@ async function runRelayPreview() {
 
 const relayTasks = computed(() => store.tasks.filter((t) => t.kind === 'channel_relay'))
 
+/** 近 7 日跨模块禁言/拒发账本索引 (`account_id:group_id` -> 拒发原因)，实时透视已选发布目标风险。 */
+const writeBlockedTargetMap = ref<Map<string, string>>(new Map())
+
+function loadRelayWriteBlockMap() {
+  api
+    .listGroupDirectory()
+    .then((res) => {
+      if (isUnmounted) return
+      const m = new Map<string, string>()
+      for (const e of res.entries || []) {
+        for (const c of e.covered_accounts || []) {
+          if (c.write_blocked_reason) {
+            m.set(`${c.account_id}:${e.group_id}`, c.write_blocked_reason)
+          }
+        }
+      }
+      writeBlockedTargetMap.value = m
+    })
+    .catch(() => {})
+}
+
+function relayTargetWriteBlockReason(t: BroadcastTarget): string {
+  return writeBlockedTargetMap.value.get(`${t.account_id}:${t.group_id}`) || ''
+}
+
+const writeBlockedRelayTargets = computed(() =>
+  targets.value.filter((t) => Boolean(relayTargetWriteBlockReason(t))),
+)
+
+function removeWriteBlockedRelayTargets() {
+  const before = targets.value.length
+  targets.value = targets.value.filter((t) => !relayTargetWriteBlockReason(t))
+  const removed = before - targets.value.length
+  if (removed > 0) {
+    toast(`已剔除 ${removed} 个命中近 7 日禁言/拒发账本的发布目标`, 'success')
+  }
+}
+
+function jumpToWriteBlockedDirectory() {
+  store.groupDirPresetFilter = { scope: 'write_blocked' }
+  emit('navigate', 'group_directory')
+}
+
 /** 检测监听源与发布目标是否存在同 group_id 重叠（防止 7×24 死循环自转发）。 */
 const sourceGroupIdSet = computed(() => new Set(sources.value.map((s) => s.group_id)))
 const selfRelayOverlaps = computed(() => {
@@ -1482,6 +1619,38 @@ async function del(id: string) {
               class="textarea mono !bg-[var(--surface)] text-xs"
               placeholder="@my_official_channel&#10;-1001987654321&#10;-1001987654321#42"
             ></textarea>
+            <div
+              v-if="
+                publishBotDiagnostics.botAbnormal ||
+                publishBotDiagnostics.invalid.length > 0 ||
+                publishBotDiagnostics.duplicates > 0 ||
+                publishBotDiagnostics.incompleteButtons > 0
+              "
+              class="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-[6px] border border-amber-300/75 bg-amber-50/80 px-2.5 py-1.5 text-[11px] text-amber-900 dark:border-amber-500/35 dark:bg-amber-500/12 dark:text-amber-200"
+            >
+              <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                <span v-if="publishBotDiagnostics.botAbnormal" class="font-medium text-rose-600 dark:text-rose-400">
+                  所选 Bot 状态异常（{{ publishBotDiagnostics.botStatus }}）
+                </span>
+                <span v-if="publishBotDiagnostics.invalid.length > 0">
+                  无效目标 {{ publishBotDiagnostics.invalid.length }} 条（需 @频道名 或 -100…）
+                </span>
+                <span v-if="publishBotDiagnostics.duplicates > 0">
+                  重复目标 {{ publishBotDiagnostics.duplicates }} 条
+                </span>
+                <span v-if="publishBotDiagnostics.incompleteButtons > 0">
+                  {{ publishBotDiagnostics.incompleteButtons }} 个 CTA 按钮缺少文字或跳转值
+                </span>
+              </div>
+              <button
+                v-if="publishBotDiagnostics.invalid.length > 0 || publishBotDiagnostics.duplicates > 0"
+                type="button"
+                class="btn btn-xs !py-0.5 !text-[10.5px]"
+                @click="cleanPublishBotTargets"
+              >
+                一键清洗去重
+              </button>
+            </div>
             <div v-if="loadingBotGroups" class="mt-1 text-[11px] text-[var(--muted)]">
               正在读取该 Bot 已收录的群组/频道…
             </div>
@@ -1581,6 +1750,35 @@ async function del(id: string) {
             </div>
           </div>
         </div>
+        </div>
+      </div>
+
+      <!-- 近 7 日禁言/拒发发布目标风险提醒 -->
+      <div
+        v-if="writeBlockedRelayTargets.length > 0"
+        class="flex flex-wrap items-center justify-between gap-2.5 rounded-[8px] border border-amber-300/80 bg-amber-50/85 px-3.5 py-2.5 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/15 dark:text-amber-200"
+      >
+        <div class="flex min-w-0 items-center gap-2">
+          <AlertTriangle class="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+          <span>
+            检测到 <strong>{{ writeBlockedRelayTargets.length }}</strong> 个已选发布目标命中近 7 日禁言/拒发账本，7×24 搬运时将自动零网络跳过以防风控。
+          </span>
+        </div>
+        <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            class="btn btn-xs"
+            @click="removeWriteBlockedRelayTargets"
+          >
+            一键剔除禁言目标 ({{ writeBlockedRelayTargets.length }})
+          </button>
+          <button
+            type="button"
+            class="btn btn-xs"
+            @click="jumpToWriteBlockedDirectory"
+          >
+            去群组资产库解除 →
+          </button>
         </div>
       </div>
 
@@ -1701,16 +1899,24 @@ async function del(id: string) {
             v-for="(t, idx) in targets.slice(0, 12)"
             :key="`tgt-${t.account_id}-${t.group_id}-${t.topic_id || 0}`"
             class="badge inline-flex items-center gap-1"
-            :class="sourceGroupIdSet.has(t.group_id) ? 'badge-red' : 'badge-green'"
+            :class="
+              sourceGroupIdSet.has(t.group_id)
+                ? 'badge-red'
+                : relayTargetWriteBlockReason(t)
+                  ? 'badge-amber'
+                  : 'badge-green'
+            "
             :title="
               sourceGroupIdSet.has(t.group_id)
                 ? '与监听源重叠（存在死循环自转发风险）'
-                : `${t.account_label} → ${t.group_title}`
+                : relayTargetWriteBlockReason(t)
+                  ? `近 7 日禁言/拒发跳过（${relayTargetWriteBlockReason(t)}）`
+                  : `${t.account_label} → ${t.group_title}`
             "
           >
             <span class="max-w-[220px] truncate">
               {{ t.account_label }} → {{ t.group_title || t.group_id
-              }}{{ t.topic_id ? ` #${t.topic_id}` : '' }}
+              }}{{ t.topic_id ? ` #${t.topic_id}` : '' }}{{ relayTargetWriteBlockReason(t) ? ' [禁言]' : '' }}
             </span>
             <button
               type="button"
@@ -1991,8 +2197,19 @@ async function del(id: string) {
             />
           </div>
           <div>
-            <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">
-              7×24 异常掉线热备替补标签池
+            <label class="mb-1 flex flex-wrap items-center justify-between gap-1 text-[11px] font-medium text-[var(--ink-secondary)]">
+              <span>7×24 异常掉线热备替补标签池</span>
+              <span
+                v-if="relayStandbyReserve.tag"
+                class="badge !px-1.5 !py-0 !text-[10px] tabular-nums"
+                :class="relayStandbyReserve.depleted ? 'badge-red' : 'badge-green'"
+              >
+                {{
+                  relayStandbyReserve.depleted
+                    ? '0 可替补（已枯竭）'
+                    : `余 ${relayStandbyReserve.unassignedHealthy} 号`
+                }}
+              </span>
             </label>
             <AppSelect
               v-model="standbyTag"

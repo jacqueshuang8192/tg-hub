@@ -29,8 +29,10 @@ import {
   api,
   canResumeTask,
   canRetryFailedTask,
+  extractTelegramUsername,
   isAccountUnavailable,
   isTaskRunning,
+  isValidTelegramPostLink,
   matchesAccountQuery,
   statusBadgeClass,
   type ScheduledJob,
@@ -105,6 +107,60 @@ const parsedEngagePostLinks = computed(() => {
   }
   return out
 })
+
+const invalidEngagePostLinks = computed(() =>
+  parsedEngagePostLinks.value.filter((l) => !isValidTelegramPostLink(l)),
+)
+
+function pruneInvalidEngagePostLinks() {
+  const valid = parsedEngagePostLinks.value.filter((l) => isValidTelegramPostLink(l))
+  const removed = parsedEngagePostLinks.value.length - valid.length
+  engagePostLink.value = valid.join('\n')
+  toast(
+    removed > 0 ? `已剔除 ${removed} 条格式无效的帖子链接（保留 ${valid.length} 条）` : '全部帖子链接格式有效',
+    removed > 0 ? 'success' : 'info',
+  )
+}
+
+const engageCommentTplPickId = ref('')
+const engageCommentTplOptions = computed(() => [
+  { value: '', label: '从话术库导入…' },
+  ...store.templates.map((t) => ({
+    value: t.id,
+    label: `${t.name} (${t.content.split(/\r?\n/).filter((l) => l.trim()).length}行)`,
+  })),
+])
+
+function importEngageCommentsFromTemplate(tplId: string) {
+  engageCommentTplPickId.value = ''
+  if (!tplId) return
+  const tpl = store.templates.find((t) => t.id === tplId)
+  if (!tpl) return
+  const incoming = tpl.content
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  if (incoming.length === 0) return toast('所选话术模板内容为空', 'info')
+  const existing = engageCommentsText.value
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const seen = new Set(existing.map((s) => s.toLowerCase()))
+  let added = 0
+  for (const line of incoming) {
+    if (seen.has(line.toLowerCase())) continue
+    seen.add(line.toLowerCase())
+    existing.push(line)
+    added += 1
+  }
+  engageCommentsText.value = existing.join('\n')
+  toast(
+    added > 0
+      ? `已从话术模板「${tpl.name}」导入 ${added} 条讨论区热评话术`
+      : `模板「${tpl.name}」内容已全部存在于评论池`,
+    added > 0 ? 'success' : 'info',
+  )
+}
 const engageIncrementView = ref(true)
 const engageSendReaction = ref(true)
 const engageEmojisText = ref('👍 ❤️ 🔥 👏 🎉')
@@ -262,6 +318,33 @@ const warmupAccountSearch = ref('')
 const filteredWarmupAccounts = computed(() =>
   store.accounts.filter((a) => matchesAccountQuery(a, warmupAccountSearch.value)),
 )
+const neverWarmedHealthyIds = computed(() =>
+  filteredWarmupAccounts.value
+    .filter((a) => !isAccountUnavailable(a.status) && (a.warmup_runs || 0) === 0)
+    .map((a) => a.id),
+)
+const lowWarmupHealthyIds = computed(() =>
+  filteredWarmupAccounts.value
+    .filter((a) => !isAccountUnavailable(a.status) && (a.warmup_runs || 0) < 3)
+    .map((a) => a.id),
+)
+
+function selectWarmupCohort(kind: 'never' | 'low') {
+  const ids = kind === 'never' ? neverWarmedHealthyIds.value : lowWarmupHealthyIds.value
+  if (ids.length === 0) {
+    return toast(
+      kind === 'never' ? '当前筛选下没有从未养过的可用账号' : '当前筛选下所有可用账号养号次数均已达 3 次以上',
+      'info',
+    )
+  }
+  selectedIds.value = new Set(ids)
+  toast(
+    kind === 'never'
+      ? `已勾选 ${ids.length} 个从未养过（×0）的健康可用账号`
+      : `已勾选 ${ids.length} 个累计养号少于 3 次的健康可用账号`,
+    'success',
+  )
+}
 
 // 新号渐进式自动孵化与满天毕业流水线概览
 const runningNurtureCheck = ref(false)
@@ -433,6 +516,9 @@ function validateScopedGraduation(payload: {
   if (rawAdd && !addTag) {
     return '毕业晋升新标签格式无效（请勿仅包含 # 或控制字符；不添加请留空）'
   }
+  if (rmTag && addTag && rmTag.toLowerCase() === addTag.toLowerCase()) {
+    return '毕业移除旧标签与晋升新标签不能相同（移除并晋升同一标签会形成无效自循环）'
+  }
   if (!isAccountScoped.value) return null
   const allowedLowers = store.allowedTags.map((t) => clean(t).toLowerCase()).filter(Boolean)
   if (addTag && !allowedLowers.includes(addTag.toLowerCase())) {
@@ -476,13 +562,47 @@ function cancelEditSchedule() {
   scheduleName.value = ''
 }
 
-const parsedChannelLinksCount = computed(
-  () =>
-    channelsText.value
-      .split('\n')
-      .map((s) => s.trim())
-      .filter(Boolean).length,
-)
+function normalizeWarmupPublicChannel(raw: string): string | null {
+  const u = extractTelegramUsername(raw, { strictNoTrailingUnderscore: true })
+  return u ? `@${u}` : null
+}
+
+const warmupChannelAudit = computed(() => {
+  const seen = new Set<string>()
+  const valid: string[] = []
+  let duplicates = 0
+  let invalid = 0
+  for (const line of channelsText.value.split(/[\n,，;；]+/)) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    const norm = normalizeWarmupPublicChannel(trimmed)
+    if (!norm) {
+      invalid += 1
+      continue
+    }
+    const key = norm.toLowerCase()
+    if (seen.has(key)) {
+      duplicates += 1
+    } else {
+      seen.add(key)
+      valid.push(norm)
+    }
+  }
+  return { valid, duplicates, invalid }
+})
+
+const parsedChannelLinksCount = computed(() => warmupChannelAudit.value.valid.length)
+
+function cleanWarmupChannels() {
+  const removed = warmupChannelAudit.value.duplicates + warmupChannelAudit.value.invalid
+  channelsText.value = warmupChannelAudit.value.valid.join('\n')
+  toast(
+    removed > 0
+      ? `已规范清洗并保留 ${warmupChannelAudit.value.valid.length} 个公开频道（移除 ${removed} 条重复/私密或无效链接）`
+      : '全部公开频道链接均已规范有效',
+    removed > 0 ? 'success' : 'info',
+  )
+}
 
 const selectedWithUsernameCount = computed(() => {
   let count = 0
@@ -1079,7 +1199,25 @@ async function deleteWarmupTask(id: string) {
             <label class="text-xs font-medium text-[var(--ink-secondary)]">
               养号目标账号（已选 {{ selectedIds.size }} / {{ store.accounts.length }}）
             </label>
-            <div class="flex items-center gap-2">
+            <div class="flex flex-wrap items-center gap-2">
+              <button
+                v-if="neverWarmedHealthyIds.length > 0"
+                type="button"
+                class="text-xs font-medium text-amber-700 hover:underline dark:text-amber-300"
+                title="一键仅勾选当前筛选范围内累计养号 0 次的健康新号"
+                @click="selectWarmupCohort('never')"
+              >
+                仅选未养号 ({{ neverWarmedHealthyIds.length }})
+              </button>
+              <button
+                v-if="lowWarmupHealthyIds.length > 0 && lowWarmupHealthyIds.length !== neverWarmedHealthyIds.length"
+                type="button"
+                class="text-xs text-indigo-600 hover:underline dark:text-indigo-400"
+                title="一键仅勾选当前筛选范围内累计养号少于 3 次的薄弱健康账号"
+                @click="selectWarmupCohort('low')"
+              >
+                养号&lt;3次 ({{ lowWarmupHealthyIds.length }})
+              </button>
               <button
                 type="button"
                 class="text-xs text-[var(--accent)] hover:underline"
@@ -1120,10 +1258,22 @@ async function deleteWarmupTask(id: string) {
                   : '!bg-[var(--surface)]',
                 isAccountUnavailable(a.status) ? 'opacity-50' : '',
               ]"
-              :title="isAccountUnavailable(a.status) ? `状态：${a.status}` : undefined"
+              :title="`状态：${a.status} · 累计养号 ${a.warmup_runs || 0} 次${a.restriction_status ? ` · 受限：${a.restriction_status}` : ''}`"
               @click="toggleAccount(a.id)"
             >
-              {{ accountLabel(a) }}
+              <span>{{ accountLabel(a) }}</span>
+              <span
+                class="ml-1 rounded px-1 py-0 text-[10px] tabular-nums"
+                :class="
+                  selectedIds.has(a.id)
+                    ? 'bg-white/20 text-inherit'
+                    : (a.warmup_runs || 0) === 0
+                      ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                      : 'bg-[var(--surface-alt)] text-[var(--muted)]'
+                "
+              >
+                ×{{ a.warmup_runs || 0 }}
+              </span>
             </button>
           </div>
         </div>
@@ -1133,8 +1283,26 @@ async function deleteWarmupTask(id: string) {
             <label class="text-xs font-medium text-[var(--ink-secondary)]">
               浏览互动的公开频道 / 群组列表（每行一个，支持 @username 或 https://t.me/xxx，每次随机打乱顺序）
             </label>
-            <div class="flex items-center gap-1.5">
-              <span class="badge badge-blue tabular-nums">已配置 {{ parsedChannelLinksCount }} 个</span>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="badge badge-blue tabular-nums">有效 {{ parsedChannelLinksCount }} 个</span>
+              <span v-if="warmupChannelAudit.duplicates > 0" class="badge badge-gray tabular-nums">
+                重复 {{ warmupChannelAudit.duplicates }}
+              </span>
+              <span
+                v-if="warmupChannelAudit.invalid > 0"
+                class="badge badge-amber tabular-nums"
+                title="养号仅支持公开 @username / t.me/username 频道，私密邀请码 (+) 或非公开链接将被跳过"
+              >
+                无效/私密 {{ warmupChannelAudit.invalid }}
+              </span>
+              <button
+                v-if="warmupChannelAudit.duplicates > 0 || warmupChannelAudit.invalid > 0"
+                type="button"
+                class="btn btn-xs text-[var(--accent)]"
+                @click="cleanWarmupChannels"
+              >
+                一键清洗去重
+              </button>
               <label class="btn btn-xs cursor-pointer" title="从本地 TXT 或 CSV 文件载入公开频道链接">
                 <Upload class="h-3 w-3" />
                 载入 TXT/CSV
@@ -1717,11 +1885,22 @@ async function deleteWarmupTask(id: string) {
 
           <div class="grid grid-cols-1 gap-3 sm:grid-cols-12">
             <div class="sm:col-span-8">
-              <div class="mb-1 flex items-center justify-between gap-2">
+              <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
                 <label class="text-xs font-medium text-[var(--ink-secondary)]">目标频道帖子链接（必填，支持每行一条批量多帖，最多 20 帖）</label>
-                <span v-if="parsedEngagePostLinks.length > 0" class="badge badge-blue tabular-nums">
-                  已识别 {{ parsedEngagePostLinks.length }} 帖
-                </span>
+                <div class="flex items-center gap-1.5">
+                  <span v-if="parsedEngagePostLinks.length > 0" class="badge badge-blue tabular-nums">
+                    已识别 {{ parsedEngagePostLinks.length }} 帖
+                  </span>
+                  <button
+                    v-if="invalidEngagePostLinks.length > 0"
+                    type="button"
+                    class="cursor-pointer rounded bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-800 hover:bg-amber-500/25 dark:text-amber-200"
+                    title="帖子链接需包含具体消息编号，例如 https://t.me/channel/123 或 https://t.me/c/123456/78"
+                    @click="pruneInvalidEngagePostLinks"
+                  >
+                    剔除无效链接 ({{ invalidEngagePostLinks.length }})
+                  </button>
+                </div>
               </div>
               <textarea
                 v-model="engagePostLink"
@@ -1790,9 +1969,19 @@ async function deleteWarmupTask(id: string) {
             </div>
 
             <div v-if="engageEnableComment">
-              <label class="mb-1 block text-[11px] text-[var(--muted)]">
-                讨论区评论话术池（每行一条，支持 Spintax；各账号轮换/随机发送，仅对开启评论区的频道有效）
-              </label>
+              <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
+                <label class="text-[11px] text-[var(--muted)]">
+                  讨论区评论话术池（每行一条，支持 Spintax；各账号轮换/随机发送，仅对开启评论区的频道有效）
+                </label>
+                <AppSelect
+                  v-if="store.templates.length > 0"
+                  :model-value="engageCommentTplPickId"
+                  :options="engageCommentTplOptions"
+                  size="xs"
+                  fit
+                  @update:model-value="importEngageCommentsFromTemplate(String($event || ''))"
+                />
+              </div>
               <textarea v-model="engageCommentsText" rows="3" class="textarea !bg-[var(--surface)] text-xs"></textarea>
             </div>
           </div>

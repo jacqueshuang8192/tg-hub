@@ -32,13 +32,16 @@ const joinedMeta = ref<{
   complete: boolean
   note: string
   groups: JoinedGroupInfo[]
+  write_blocks?: Record<string, string>
 } | null>(null)
 const cacheLoading = ref(false)
 const joinedLoading = ref(false)
+const clearingBlockGid = ref<number | null>(null)
 const joinedSearch = ref('')
 const onlyPostable = ref(false)
 const hideArchived = ref(false)
 const onlyForum = ref(false)
+const onlyWriteBlocked = ref(false)
 const showExclEditor = ref(false)
 const exclText = ref('')
 const runningArchive = ref(false)
@@ -56,6 +59,8 @@ watch(
     onlyPostable.value = false
     hideArchived.value = false
     onlyForum.value = false
+    onlyWriteBlocked.value = false
+    clearingBlockGid.value = null
     showExclEditor.value = false
     joinedLoading.value = false
     runningArchive.value = false
@@ -107,13 +112,44 @@ async function refreshJoined() {
   }
 }
 
+function writeBlockReasonFor(gid: number): string {
+  return joinedMeta.value?.write_blocks?.[String(gid)] || ''
+}
+
+const writeBlockedCount = computed(() => {
+  const list = joinedMeta.value?.groups || []
+  return list.filter((g) => Boolean(writeBlockReasonFor(g.id))).length
+})
+
+async function unblockGroupForAccount(g: JoinedGroupInfo) {
+  const accId = props.account?.id
+  if (!accId || clearingBlockGid.value !== null) return
+  clearingBlockGid.value = g.id
+  try {
+    await api.clearGroupWriteBlocks(g.id, accId)
+    if (isUnmounted || props.account?.id !== accId) return
+    if (joinedMeta.value?.write_blocks) {
+      const next = { ...joinedMeta.value.write_blocks }
+      delete next[String(g.id)]
+      joinedMeta.value = { ...joinedMeta.value, write_blocks: next }
+    }
+    toast(`已解除「${g.title}」的近 7 日禁言跳过标记`, 'success')
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '解除禁言跳过标记失败', 'error')
+  } finally {
+    if (!isUnmounted) clearingBlockGid.value = null
+  }
+}
+
 const filteredJoined = computed(() => {
   const list = joinedMeta.value?.groups || []
   const q = joinedSearch.value.trim().toLowerCase()
   return list.filter((g) => {
-    if (onlyPostable.value && !g.can_post) return false
+    const wb = Boolean(writeBlockReasonFor(g.id))
+    if (onlyPostable.value && (!g.can_post || wb)) return false
     if (hideArchived.value && g.archived) return false
     if (onlyForum.value && !g.is_forum) return false
+    if (onlyWriteBlocked.value && !wb) return false
     if (!q) return true
     return (
       g.title.toLowerCase().includes(q) ||
@@ -124,7 +160,12 @@ const filteredJoined = computed(() => {
 })
 
 const hasJoinedFilter = computed(
-  () => Boolean(joinedSearch.value.trim()) || onlyPostable.value || hideArchived.value || onlyForum.value,
+  () =>
+    Boolean(joinedSearch.value.trim()) ||
+    onlyPostable.value ||
+    hideArchived.value ||
+    onlyForum.value ||
+    onlyWriteBlocked.value,
 )
 
 function resetJoinedFilters() {
@@ -132,6 +173,7 @@ function resetJoinedFilters() {
   onlyPostable.value = false
   hideArchived.value = false
   onlyForum.value = false
+  onlyWriteBlocked.value = false
 }
 
 function exportJoinedGroupsCsv() {
@@ -144,7 +186,7 @@ function exportJoinedGroupsCsv() {
     return `"${s.replace(/"/g, '""')}"`
   }
   const lines = [
-    ['group_id', 'title', 'type', 'role', 'is_forum', 'can_post', 'archived', 'members', 'username', 'link'].join(','),
+    ['group_id', 'title', 'type', 'role', 'is_forum', 'can_post', 'write_blocked_reason', 'archived', 'members', 'username', 'link'].join(','),
     ...rows.map((g) =>
       [
         g.id,
@@ -153,6 +195,7 @@ function exportJoinedGroupsCsv() {
         g.role,
         g.is_forum ? 'yes' : 'no',
         g.can_post ? 'yes' : 'no',
+        writeBlockReasonFor(g.id),
         g.archived ? 'yes' : 'no',
         g.participants_count ?? '',
         g.username ? `@${g.username}` : '',
@@ -322,6 +365,13 @@ async function runMuteArchive(saveExcl: boolean) {
             <input type="checkbox" v-model="onlyForum" />
             <span>仅话题群</span>
           </label>
+          <label
+            v-if="writeBlockedCount > 0"
+            class="flex cursor-pointer items-center gap-1.5 text-xs font-medium text-rose-600 dark:text-rose-400"
+          >
+            <input type="checkbox" v-model="onlyWriteBlocked" />
+            <span>近7日禁言 ({{ writeBlockedCount }})</span>
+          </label>
           <button v-if="hasJoinedFilter" type="button" class="btn btn-ghost btn-xs" @click="resetJoinedFilters">
             重置
           </button>
@@ -372,9 +422,28 @@ async function runMuteArchive(saveExcl: boolean) {
             </tr>
             <tr v-for="g in filteredJoined" :key="g.id">
               <td class="font-medium text-[var(--ink)]">
-                {{ g.title }}
-                <span v-if="g.is_forum" class="badge badge-blue ml-1.5">话题群</span>
-                <span v-if="!g.can_post" class="badge badge-amber ml-1.5">只读</span>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span>{{ g.title }}</span>
+                  <span v-if="g.is_forum" class="badge badge-blue">话题群</span>
+                  <span v-if="!g.can_post" class="badge badge-amber">只读</span>
+                  <span
+                    v-if="writeBlockReasonFor(g.id)"
+                    class="badge badge-red"
+                    :title="`近7日禁言/拒发：${writeBlockReasonFor(g.id)}`"
+                  >
+                    近7日禁言
+                  </span>
+                  <button
+                    v-if="writeBlockReasonFor(g.id) && store.role !== 'support'"
+                    type="button"
+                    class="btn btn-ghost btn-xs !px-1.5 !py-0 !text-[10.5px] text-rose-600 dark:text-rose-400"
+                    :disabled="clearingBlockGid === g.id"
+                    title="若已在该群解禁，点击手动清除近 7 日禁言跳过标记"
+                    @click="unblockGroupForAccount(g)"
+                  >
+                    {{ clearingBlockGid === g.id ? '解除中…' : '解除跳过' }}
+                  </button>
+                </div>
               </td>
               <td><span class="badge" :class="g.is_broadcast ? 'badge-blue' : 'badge-gray'">{{ g.group_type }}</span></td>
               <td>{{ g.role }}</td>

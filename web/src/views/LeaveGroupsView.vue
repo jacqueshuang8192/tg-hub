@@ -152,8 +152,10 @@ onBeforeUnmount(() => {
   isUnmounted = true
 })
 
-/** 智能一键从群组资产库载入需清理目标（跨号重复进群去重瘦身、禁言/只读群、小群 <50 人、或低群发成功率死群），自动跳过群主保护。 */
-async function smartFillLeaveTargets(mode: 'duplicate_overlap' | 'readonly' | 'small' | 'low_health') {
+/** 智能一键从群组资产库载入需清理目标（跨号重复进群去重瘦身、近7日禁言拒发群、禁言/只读群、小群 <50 人、或低群发成功率死群），自动跳过群主保护。 */
+async function smartFillLeaveTargets(
+  mode: 'duplicate_overlap' | 'write_blocked' | 'readonly' | 'small' | 'low_health',
+) {
   if (smartLoading.value || starting.value) return
   smartLoading.value = true
   try {
@@ -171,12 +173,15 @@ async function smartFillLeaveTargets(mode: 'duplicate_overlap' | 'readonly' | 's
         Boolean(entryUname && roleBoundUsernamesByAccount.value.get(aid)?.has(entryUname))
       if (mode === 'duplicate_overlap') {
         if (cov.length < 2) continue
-        // 每群保留 1 个最优主力号（群主优先，其次在用业务绑定健康号，其次可发言且健康，最后首号），其余非群主且非业务绑定的冗余号载入退群
+        // 每群保留 1 个最优主力号（健康群主优先，其次群主，其次在用业务绑定健康未禁言号，其次可发言未禁言健康号，最后退而求其次），其余非群主且非业务绑定的冗余号载入退群
         const keeper =
           cov.find((c) => c.is_creator && !isAccountUnavailable(c.status)) ||
           cov.find((c) => c.is_creator) ||
+          cov.find((c) => isBound(c.account_id) && !c.write_blocked_reason && !isAccountUnavailable(c.status)) ||
           cov.find((c) => isBound(c.account_id) && !isAccountUnavailable(c.status)) ||
+          cov.find((c) => c.can_post && !c.write_blocked_reason && !isAccountUnavailable(c.status)) ||
           cov.find((c) => c.can_post && !isAccountUnavailable(c.status)) ||
+          cov.find((c) => !c.write_blocked_reason && !isAccountUnavailable(c.status)) ||
           cov.find((c) => !isAccountUnavailable(c.status)) ||
           cov[0]
         for (const c of cov) {
@@ -210,6 +215,7 @@ async function smartFillLeaveTargets(mode: 'duplicate_overlap' | 'readonly' | 's
       }
       for (const c of cov) {
         if (c.is_creator) continue
+        if (mode === 'write_blocked' && !c.write_blocked_reason) continue
         if (mode === 'readonly' && (e.is_broadcast || c.can_post)) continue
         if (isBound(c.account_id)) {
           skippedProtected += 1
@@ -233,11 +239,13 @@ async function smartFillLeaveTargets(mode: 'duplicate_overlap' | 'readonly' | 's
     const lbl =
       mode === 'duplicate_overlap'
         ? '跨号重复重叠群冗余号'
-        : mode === 'readonly'
-          ? '只读/禁言群'
-          : mode === 'small'
-            ? '小群 (<50人)'
-            : '低成功率群 (<50%)'
+        : mode === 'write_blocked'
+          ? '近7日禁言拒发死群'
+          : mode === 'readonly'
+            ? '只读/禁言群'
+            : mode === 'small'
+              ? '小群 (<50人)'
+              : '低成功率群 (<50%)'
     const protNote =
       skippedProtected > 0 ? `（已自动保护跳过 ${skippedProtected} 条角色/搬运/定时在用关系）` : ''
     if (added > 0) {
@@ -276,6 +284,8 @@ watch(
 )
 
 const leaveTasks = computed(() => store.tasks.filter((t) => t.kind === 'leave_groups'))
+
+const leaveDistinctAccountsCount = computed(() => new Set(targets.value.map((t) => t.account_id)).size)
 
 const leaveEstimateLabel = computed(() => {
   const n = targets.value.length
@@ -442,6 +452,14 @@ async function del(id: string) {
               <div class="my-0.5 border-t border-[var(--line-subtle)]"></div>
               <button
                 type="button"
+                class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left font-medium text-rose-700 hover:bg-rose-50 dark:text-rose-300 dark:hover:bg-rose-500/10"
+                title="一键载入近 7 日在群发/活跃/搬运中触发确定性禁言拒发的账号-群（自动跳过群主与在用业务绑定）"
+                @click="showSmartFillMenu = false; smartFillLeaveTargets('write_blocked')"
+              >
+                <span>载入近 7 日禁言拒发死群</span>
+              </button>
+              <button
+                type="button"
                 class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
                 @click="showSmartFillMenu = false; smartFillLeaveTargets('readonly')"
               >
@@ -570,6 +588,9 @@ async function del(id: string) {
           </label>
         </div>
         <div class="flex flex-wrap items-center gap-2">
+          <span v-if="leaveDistinctAccountsCount > 0" class="badge badge-gray tabular-nums">
+            涉及 {{ leaveDistinctAccountsCount }} 个账号
+          </span>
           <span v-if="leaveEstimateLabel" class="badge badge-gray tabular-nums">{{ leaveEstimateLabel }}</span>
           <button class="btn btn-danger-solid" :disabled="targets.length === 0 || starting" @click="startLeave">
             <LogOut class="h-3.5 w-3.5" />

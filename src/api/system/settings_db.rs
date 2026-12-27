@@ -138,6 +138,122 @@ pub(crate) fn validate_notify_tg_chat_id(raw: &str) -> AppResult<String> {
     })
 }
 
+/// 校验并归一化新号自动孵化标签与公开养号频道列表：
+/// - 阻断孵化标签与毕业转正标签同名（忽略大小写与 `#`），防止账号每日重复毕业死循环；
+/// - 拒绝私有邀请链接（`+hash` / `joinchat` / `addlist`）与保留路径，将公开频道链接统一归一化为 `@username` 并大小写无关去重。
+pub(crate) fn validate_and_normalize_auto_nurture_settings(
+    raw_nurture_tag: &str,
+    raw_graduate_tag: &str,
+    raw_channels: &[String],
+) -> AppResult<(String, String, Vec<String>)> {
+    let mut nurture_tag = raw_nurture_tag
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(40)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if nurture_tag.is_empty() {
+        nurture_tag = "孵化中".to_string();
+    }
+    let graduate_tag = raw_graduate_tag
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(40)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if !graduate_tag.is_empty() && nurture_tag.eq_ignore_ascii_case(&graduate_tag) {
+        return Err(AppError::bad_request(
+            "新号孵化标签与毕业转正标签不能相同，否则会导致账号每日重复毕业死循环",
+        ));
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut clean_channels = Vec::new();
+    for raw in raw_channels {
+        let s: String = raw
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(128)
+            .collect::<String>()
+            .trim()
+            .to_string();
+        if s.is_empty() {
+            continue;
+        }
+        let lower = s.to_ascii_lowercase();
+        if lower.contains("joinchat")
+            || lower.contains("addlist")
+            || lower.contains("t.me/+")
+            || lower.contains("telegram.me/+")
+            || lower.contains("tg://join")
+            || lower.contains("tg://addlist")
+            || s.starts_with('+')
+        {
+            return Err(AppError::bad_request(format!(
+                "自动孵化养号频道仅支持公开频道 @username 或 t.me/公开名，不支持私有邀请或文件夹链接（{s}）"
+            )));
+        }
+        let mut tail = s.as_str();
+        for prefix in [
+            "https://t.me/s/",
+            "http://t.me/s/",
+            "https://t.me/",
+            "http://t.me/",
+            "https://www.t.me/",
+            "http://www.t.me/",
+            "t.me/s/",
+            "t.me/",
+            "https://telegram.me/",
+            "http://telegram.me/",
+            "telegram.me/",
+            "https://telegram.dog/",
+            "telegram.dog/",
+            "tg://resolve?domain=",
+        ] {
+            if tail.len() >= prefix.len() && tail[..prefix.len()].eq_ignore_ascii_case(prefix) {
+                tail = &tail[prefix.len()..];
+                break;
+            }
+        }
+        let uname = tail
+            .trim_start_matches('@')
+            .split(['/', '?', '&', '#', ' '])
+            .next()
+            .unwrap_or("")
+            .trim();
+        let valid_uname = (4..=32).contains(&uname.len())
+            && uname.as_bytes()[0].is_ascii_alphabetic()
+            && uname
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !crate::tasks::workers::is_telegram_reserved_path_segment(uname);
+        if !valid_uname {
+            return Err(AppError::bad_request(format!(
+                "自动孵化养号频道格式无效（{s}），请填写公开频道 @username 或 https://t.me/公开名"
+            )));
+        }
+        if seen.insert(uname.to_ascii_lowercase()) {
+            clean_channels.push(format!("@{uname}"));
+            if clean_channels.len() >= 30 {
+                break;
+            }
+        }
+    }
+    if clean_channels.is_empty() {
+        clean_channels = vec!["@telegram".to_string(), "@durov".to_string()];
+    }
+    Ok((nurture_tag, graduate_tag, clean_channels))
+}
+
 pub async fn save_settings(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
@@ -309,31 +425,15 @@ pub async fn save_settings(
     if settings.new_account_protect_days > 365 {
         return Err(AppError::bad_request("新号孵化保护天数不能超过 365 天"));
     }
-    settings.auto_nurture_tag = settings
-        .auto_nurture_tag
-        .trim()
-        .trim_start_matches('#')
-        .trim()
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(40)
-        .collect::<String>()
-        .trim()
-        .to_string();
-    if settings.auto_nurture_tag.is_empty() {
-        settings.auto_nurture_tag = "孵化中".to_string();
-    }
-    settings.auto_nurture_graduate_tag = settings
-        .auto_nurture_graduate_tag
-        .trim()
-        .trim_start_matches('#')
-        .trim()
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(40)
-        .collect::<String>()
-        .trim()
-        .to_string();
+    let (clean_nurture_tag, clean_grad_tag, clean_nurture_channels) =
+        validate_and_normalize_auto_nurture_settings(
+            &settings.auto_nurture_tag,
+            &settings.auto_nurture_graduate_tag,
+            &settings.auto_nurture_channels,
+        )?;
+    settings.auto_nurture_tag = clean_nurture_tag;
+    settings.auto_nurture_graduate_tag = clean_grad_tag;
+    settings.auto_nurture_channels = clean_nurture_channels;
     settings.auto_nurture_graduate_days = settings.auto_nurture_graduate_days.clamp(1, 90);
     settings.auto_nurture_daily_time = settings.auto_nurture_daily_time.trim().to_string();
     if settings.auto_nurture_enabled || !settings.auto_nurture_daily_time.is_empty() {
@@ -342,23 +442,19 @@ pub async fn save_settings(
             "新号自动孵化每日执行时间格式无效，请使用 HH:MM",
         )?;
     }
-    settings.auto_nurture_channels = settings
-        .auto_nurture_channels
-        .into_iter()
-        .map(|s| {
-            s.trim()
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(128)
-                .collect::<String>()
-                .trim()
-                .to_string()
-        })
-        .filter(|s| !s.is_empty())
-        .take(30)
-        .collect();
-    if settings.auto_nurture_channels.is_empty() {
-        settings.auto_nurture_channels = vec!["@telegram".to_string(), "@durov".to_string()];
+    if settings.proxy_patrol_interval_mins == 0 {
+        settings.proxy_patrol_interval_mins = 60;
+    } else if !(15..=1440).contains(&settings.proxy_patrol_interval_mins) {
+        return Err(AppError::bad_request(
+            "代理池定时巡检周期需在 15–1440 分钟之间",
+        ));
+    }
+    if settings.proxy_failover_threshold == 0 {
+        settings.proxy_failover_threshold = 2;
+    } else if !(1..=5).contains(&settings.proxy_failover_threshold) {
+        return Err(AppError::bad_request(
+            "坏代理自动切换连续失败阈值需在 1–5 次之间",
+        ));
     }
     if !(10..=100).contains(&settings.new_account_quota_percent) {
         return Err(AppError::bad_request("新号保护配额折算比例需在 10%–100% 之间"));

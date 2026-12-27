@@ -3631,6 +3631,15 @@ impl MysqlStore {
                         params.push(escape_like_pattern(&kw.to_lowercase()).into());
                     }
                 }
+                "self_heal" => {
+                    let kw_clauses =
+                        vec!["LOWER(op) LIKE ? ESCAPE '!'"; super::LOG_SELF_HEAL_OP_KEYWORDS.len()]
+                            .join(" OR ");
+                    sql.push_str(&format!(" AND ({kw_clauses})"));
+                    for kw in super::LOG_SELF_HEAL_OP_KEYWORDS {
+                        params.push(escape_like_pattern(&kw.to_lowercase()).into());
+                    }
+                }
                 _ => {}
             }
         }
@@ -4138,6 +4147,141 @@ impl MysqlStore {
             }
             if let Ok(raw) = serde_json::to_string(&merged) {
                 let _ = self.set_meta_value("role_digest_seen_json", &raw);
+            }
+        }
+        if !snap.role_engage_memory.is_empty() {
+            let _guard = Storage::role_engage_memory_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let cutoff = chrono::Utc::now().timestamp() - Storage::ROLE_ENGAGE_MEMORY_TTL_SECS;
+            let mut merged: HashMap<String, Vec<(String, i64, String)>> = self
+                .get_meta_value("role_engage_memory_json")?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            for (rid, entries) in snap.role_engage_memory {
+                let bucket = merged.entry(rid).or_default();
+                for (k, ts, preview) in entries {
+                    if ts < cutoff || k.trim().is_empty() {
+                        continue;
+                    }
+                    if let Some(pos) = bucket.iter().position(|(ek, _, _)| ek == &k) {
+                        if ts > bucket[pos].1 {
+                            bucket[pos].1 = ts;
+                            if !preview.trim().is_empty() {
+                                bucket[pos].2 = preview.trim().chars().take(120).collect();
+                            }
+                        }
+                    } else if bucket.len() < 600 {
+                        bucket.push((k, ts, preview.trim().chars().take(120).collect()));
+                    }
+                }
+            }
+            if let Ok(raw) = serde_json::to_string(&merged) {
+                let _ = self.set_meta_value("role_engage_memory_json", &raw);
+            }
+        }
+        if !snap.engage_write_block.is_empty() {
+            let _guard = Storage::role_engage_memory_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let cutoff = chrono::Utc::now().timestamp() - Storage::ENGAGE_WRITE_BLOCK_TTL_SECS;
+            let mut merged: HashMap<String, (i64, String)> = self
+                .get_meta_value("engage_write_block_json")?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            merged.retain(|_, (ts, _)| *ts >= cutoff);
+            for (k, (ts, reason)) in snap.engage_write_block {
+                if ts < cutoff {
+                    continue;
+                }
+                let clean: String = reason.trim().chars().take(160).collect();
+                if let Some(existing) = merged.get_mut(&k) {
+                    if ts > existing.0 {
+                        existing.0 = ts;
+                        existing.1 = clean;
+                    }
+                } else if merged.len() < 3000 {
+                    merged.insert(k, (ts, clean));
+                }
+            }
+            if let Ok(raw) = serde_json::to_string(&merged) {
+                let _ = self.set_meta_value("engage_write_block_json", &raw);
+            }
+        }
+        if !snap.scheduled_job_fail_streaks.is_empty() {
+            let mut merged: HashMap<String, u32> = self
+                .get_meta_value(crate::scheduler::SCHEDULED_JOB_FAIL_STREAKS_META_KEY)?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            for (jid, streak) in snap.scheduled_job_fail_streaks {
+                if streak == 0 {
+                    continue;
+                }
+                let entry = merged.entry(jid).or_insert(0);
+                if streak > *entry {
+                    *entry = streak;
+                }
+            }
+            if let Ok(raw) = serde_json::to_string(&merged) {
+                let _ = self.set_meta_value(
+                    crate::scheduler::SCHEDULED_JOB_FAIL_STREAKS_META_KEY,
+                    &raw,
+                );
+            }
+        }
+        if !snap.role_source_health.is_empty() {
+            let _guard = Storage::role_source_health_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut merged: HashMap<String, Vec<crate::models::RoleSourceHealthRecord>> = self
+                .get_meta_value("role_source_health_json")?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            for (rid, recs) in snap.role_source_health {
+                if rid.trim().is_empty() || recs.is_empty() {
+                    continue;
+                }
+                let bucket = merged.entry(rid).or_default();
+                for rec in recs {
+                    let key_l = rec.source_key.trim().to_ascii_lowercase();
+                    if key_l.is_empty() {
+                        continue;
+                    }
+                    if let Some(cur) = bucket
+                        .iter_mut()
+                        .find(|x| x.source_key.trim().eq_ignore_ascii_case(&key_l))
+                    {
+                        let cur_ts = cur.last_ok_at.as_str().max(cur.last_error_at.as_str());
+                        let new_ts = rec.last_ok_at.as_str().max(rec.last_error_at.as_str());
+                        if new_ts >= cur_ts {
+                            *cur = rec;
+                        }
+                    } else {
+                        bucket.push(rec);
+                    }
+                }
+            }
+            if let Ok(raw) = serde_json::to_string(&merged) {
+                let _ = self.set_meta_value("role_source_health_json", &raw);
+            }
+        }
+        if let Some(patrol) = snap.proxy_patrol_last_summary.filter(|v| v.is_object()) {
+            let cur_ts = self
+                .get_meta_value(crate::api::system::proxies::PROXY_PATROL_LAST_SUMMARY_META_KEY)?
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|v| v.get("checked_at").and_then(|x| x.as_str()).map(String::from))
+                .unwrap_or_default();
+            let new_ts = patrol
+                .get("checked_at")
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            if cur_ts.is_empty() || new_ts >= cur_ts.as_str() {
+                if let Ok(raw) = serde_json::to_string(&patrol) {
+                    let _ = self.set_meta_value(
+                        crate::api::system::proxies::PROXY_PATROL_LAST_SUMMARY_META_KEY,
+                        &raw,
+                    );
+                }
             }
         }
         if !snap.role_invite_ledger.is_empty() {

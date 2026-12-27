@@ -11,6 +11,8 @@ import {
   buildStandbyTagOptions,
   canResumeTask,
   canRetryFailedTask,
+  checkTelegramHtmlTagBalance,
+  countStandbyReserveAccounts,
   isAccountUnavailable,
   isTaskRunning,
   remapQuizCorrectOption,
@@ -147,6 +149,13 @@ const standbyTag = ref<string>(
 )
 const standbyTagOptions = computed(() =>
   buildStandbyTagOptions(store.accounts, store.role, store.allowedTags, '不启用热备接管'),
+)
+const broadcastStandbyReserve = computed(() =>
+  countStandbyReserveAccounts(
+    store.accounts,
+    standbyTag.value,
+    targets.value.map((t) => t.account_id),
+  ),
 )
 watch(
   standbyTagOptions,
@@ -422,6 +431,18 @@ function consumeBroadcastDraftTargets() {
     dedupGroupAcrossAccounts.value = true
     toast(`已带入 ${targets.value.length} 个群发目标`, 'info')
   }
+  if (store.broadcastDraftText) {
+    const txt = store.broadcastDraftText
+    const pm = store.broadcastDraftParseMode
+    store.broadcastDraftText = ''
+    store.broadcastDraftParseMode = ''
+    mode.value = 'text'
+    text.value = txt
+    if (pm === 'plain' || pm === 'markdown' || pm === 'html') {
+      parseMode.value = pm
+    }
+    toast('已复用收集员简报正文至批量群发工作台，可自由调整群组后发送', 'success')
+  }
   if (store.broadcastForwardDraftLink) {
     const url = store.broadcastForwardDraftLink
     store.broadcastForwardDraftLink = ''
@@ -504,12 +525,18 @@ function consumeBroadcastTaskEditLoad() {
 onMounted(() => {
   consumeBroadcastDraftTargets()
   consumeBroadcastTaskEditLoad()
+  loadBroadcastWriteBlockMap()
 })
 
 watch(
-  () => [store.broadcastDraftTargets.length, store.broadcastForwardDraftLink] as const,
-  ([len, fwd]) => {
-    if (len > 0 || fwd) consumeBroadcastDraftTargets()
+  () =>
+    [
+      store.broadcastDraftTargets.length,
+      store.broadcastDraftText,
+      store.broadcastForwardDraftLink,
+    ] as const,
+  ([len, txt, fwd]) => {
+    if (len > 0 || txt || fwd) consumeBroadcastDraftTargets()
   },
 )
 
@@ -702,6 +729,53 @@ async function submitTestSend() {
 }
 
 const targetAccountsCount = computed(() => new Set(targets.value.map((t) => t.account_id)).size)
+
+/** 近 7 日跨模块禁言/拒发账本索引 (`account_id:group_id` -> 拒发原因)，载入预设或草稿时即刻透视禁言目标。 */
+const writeBlockedTargetMap = ref<Map<string, string>>(new Map())
+
+function loadBroadcastWriteBlockMap() {
+  api
+    .listGroupDirectory()
+    .then((res) => {
+      if (isUnmounted) return
+      const m = new Map<string, string>()
+      for (const e of res.entries || []) {
+        for (const c of e.covered_accounts || []) {
+          if (c.write_blocked_reason) {
+            m.set(`${c.account_id}:${e.group_id}`, c.write_blocked_reason)
+          }
+        }
+      }
+      writeBlockedTargetMap.value = m
+    })
+    .catch(() => {})
+}
+
+function broadcastTargetWriteBlockReason(t: BroadcastTarget): string {
+  return writeBlockedTargetMap.value.get(`${t.account_id}:${t.group_id}`) || ''
+}
+
+const writeBlockedBroadcastTargets = computed(() =>
+  targets.value.filter((t) => Boolean(broadcastTargetWriteBlockReason(t))),
+)
+
+function removeWriteBlockedBroadcastTargets() {
+  const before = targets.value.length
+  targets.value = targets.value.filter((t) => !broadcastTargetWriteBlockReason(t))
+  const removed = before - targets.value.length
+  if (removed > 0) {
+    toast(`已一键剔除 ${removed} 个命中近 7 日禁言/拒发账本的群发目标`, 'success')
+  }
+}
+
+function jumpToWriteBlockedDirectory() {
+  store.groupDirPresetFilter = { scope: 'write_blocked' }
+  emit('navigate', 'group_directory')
+}
+
+watch(pickerOpen, (open) => {
+  if (!open) loadBroadcastWriteBlockMap()
+})
 
 // 群发起跑前智能健康与禁言/配额/撞车预检
 const prechecking = ref(false)
@@ -996,11 +1070,25 @@ function validateBroadcastContentClient(): string | null {
     if (textUtf16Len.value > textUtf16Limit.value) {
       return `主文案长度 (${textUtf16Len.value}) 超过 Telegram 上限（${textUtf16Limit.value} UTF-16），请精简后再发`
     }
+    if (parseMode.value === 'html' && text.value.trim()) {
+      const htmlIssue = checkTelegramHtmlTagBalance(text.value)
+      if (htmlIssue) {
+        return `主文案 HTML 标签语法异常：${htmlIssue}`
+      }
+    }
     if (parsedAltTexts.value.length > 50) {
       return `备用轮播文案最多支持 50 条（当前 ${parsedAltTexts.value.length} 条），请精简后再提交`
     }
     if (overLimitAltCount.value > 0) {
       return `有 ${overLimitAltCount.value} 条轮播候选文案超过 ${textUtf16Limit.value} 字符上限，请精简后再发`
+    }
+    if (parseMode.value === 'html') {
+      for (let i = 0; i < parsedAltTexts.value.length; i++) {
+        const altIssue = checkTelegramHtmlTagBalance(parsedAltTexts.value[i])
+        if (altIssue) {
+          return `备用轮播文案第 ${i + 1} 条 HTML 标签语法异常：${altIssue}`
+        }
+      }
     }
   }
   return null
@@ -1300,11 +1388,18 @@ async function del(id: string) {
           <span
             v-for="(t, i) in targets.slice(0, 10)"
             :key="`${t.account_id}_${t.group_id}_${t.topic_id ?? 0}_${i}`"
-            class="badge badge-blue inline-flex items-center gap-1"
+            class="badge inline-flex items-center gap-1"
+            :class="broadcastTargetWriteBlockReason(t) ? 'badge-red' : 'badge-blue'"
+            :title="
+              broadcastTargetWriteBlockReason(t)
+                ? `近7日禁言/拒发：${broadcastTargetWriteBlockReason(t)}`
+                : undefined
+            "
           >
             <span>
               {{ t.account_label }} → {{ t.group_title }}<template v-if="t.topic_id && Number(t.topic_id) > 0 && Number.isFinite(Number(t.topic_id))"> #{{ Math.floor(Number(t.topic_id)) }}</template>
             </span>
+            <span v-if="broadcastTargetWriteBlockReason(t)" class="text-[10px] font-semibold">禁言</span>
             <button
               type="button"
               class="cursor-pointer rounded-full opacity-70 transition-opacity hover:opacity-100"
@@ -1394,6 +1489,34 @@ async function del(id: string) {
               @click="showTopicEditor = !showTopicEditor"
             >
               {{ showTopicEditor ? '收起话题 ID 配置' : 'Forum 子话题 ID 配置' }}
+            </button>
+          </div>
+        </div>
+
+        <div
+          v-if="writeBlockedBroadcastTargets.length > 0"
+          class="flex flex-wrap items-center justify-between gap-2 rounded-[6px] border border-rose-300/75 bg-rose-50/85 px-2.5 py-1.5 text-[11.5px] text-rose-800 dark:border-rose-500/35 dark:bg-rose-500/12 dark:text-rose-200"
+        >
+          <span class="flex items-center gap-1.5">
+            <AlertTriangle class="h-3.5 w-3.5 shrink-0 text-rose-600 dark:text-rose-400" />
+            <span>
+              检测到 <strong>{{ writeBlockedBroadcastTargets.length }}</strong> 个已选群发目标命中近 7 日禁言/拒发账本，发送极易失败或触发风控。
+            </span>
+          </span>
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              class="btn btn-xs !border-rose-300 !text-rose-700 dark:!border-rose-500/40 dark:!text-rose-300"
+              @click="removeWriteBlockedBroadcastTargets"
+            >
+              一键剔除禁言目标 ({{ writeBlockedBroadcastTargets.length }})
+            </button>
+            <button
+              type="button"
+              class="btn btn-ghost btn-xs"
+              @click="jumpToWriteBlockedDirectory"
+            >
+              排查禁言群 →
             </button>
           </div>
         </div>
@@ -2126,11 +2249,27 @@ async function del(id: string) {
               <span class="text-[var(--muted)]">条（0=不限）</span>
             </label>
             <label
-              class="flex items-center gap-1.5"
+              class="flex flex-wrap items-center gap-1.5"
               title="多轮/循环群发遇到某账号封禁或受限熔断时，下轮自动从热备标签池拉起未用健康号接管其群组"
             >
               <span>掉号热备池</span>
               <AppSelect v-model="standbyTag" :options="standbyTagOptions" size="xs" fit />
+              <span
+                v-if="broadcastStandbyReserve.tag"
+                class="badge !px-1.5 !py-0 !text-[10px] tabular-nums"
+                :class="broadcastStandbyReserve.depleted ? 'badge-red' : 'badge-green'"
+                :title="
+                  broadcastStandbyReserve.depleted
+                    ? '该标签下所有健康号均已在当前群发目标中占用或已失效，掉号时无替补可用'
+                    : `除当前已用账号外，该热备池仍有 ${broadcastStandbyReserve.unassignedHealthy} 个可用健康号待命`
+                "
+              >
+                {{
+                  broadcastStandbyReserve.depleted
+                    ? '0 可替补（已枯竭）'
+                    : `余 ${broadcastStandbyReserve.unassignedHealthy} 号可替补`
+                }}
+              </span>
             </label>
             <label
               class="flex items-center gap-1.5"

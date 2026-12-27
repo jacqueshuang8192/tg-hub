@@ -30,6 +30,7 @@ import {
 } from 'lucide-vue-next'
 import {
   api,
+  extractTelegramUsername,
   roleLabel,
   type AppSettings,
   type PendingAutoDeleteItem,
@@ -49,8 +50,14 @@ function jumpToOpsTab(
   opts?: {
     botAllUnread?: boolean
     openRoleDrafts?: boolean
+    openRoleDegraded?: boolean
     openUnmatched?: boolean
     openRelayHealth?: boolean
+    openWriteBlocked?: boolean
+    openCircuitBroken?: boolean
+    openQuotaExhausted?: boolean
+    openStandbyAccounts?: boolean
+    openLeadsPool?: boolean
   },
 ) {
   if (opts?.botAllUnread) {
@@ -59,11 +66,30 @@ function jumpToOpsTab(
   if (opts?.openRoleDrafts) {
     store.rolesOpenDrafts = true
   }
+  if (opts?.openRoleDegraded) {
+    store.rolesPresetStatus = 'degraded'
+  }
   if (opts?.openUnmatched) {
     store.autoReplyOpenUnmatched = true
   }
   if (opts?.openRelayHealth) {
     store.relayOpenSourceHealth = true
+  }
+  if (opts?.openWriteBlocked) {
+    store.groupDirPresetFilter = { scope: 'write_blocked' }
+  }
+  if (opts?.openCircuitBroken) {
+    store.tasksOpenSection = 'schedules'
+    store.tasksSchedStatus = 'circuit_broken'
+  }
+  if (opts?.openQuotaExhausted) {
+    store.accountsPresetFilter = { status: 'quota_exhausted' }
+  }
+  if (opts?.openStandbyAccounts) {
+    store.accountsPresetFilter = { status: 'valid', sortBy: 'health_desc' }
+  }
+  if (opts?.openLeadsPool) {
+    store.leadsPresetFilter = { tab: 'pool' }
   }
   emit('navigate', tab)
 }
@@ -117,6 +143,10 @@ const draft = ref<AppSettings>({
   auto_nurture_graduate_tag: '已转正',
   auto_nurture_channels: ['@telegram', '@durov'],
   auto_nurture_daily_time: '11:00',
+  proxy_auto_patrol_enabled: false,
+  proxy_patrol_interval_mins: 60,
+  proxy_auto_failover_enabled: false,
+  proxy_failover_threshold: 2,
   daily_digest_enabled: false,
   daily_digest_time: '21:30',
   event_webhook_url: '',
@@ -126,6 +156,7 @@ const draft = ref<AppSettings>({
 const exclText = ref('')
 const nurtureChannelsText = ref('@telegram\n@durov')
 const runningNurtureCheck = ref(false)
+const runningProxyPatrol = ref(false)
 const saving = ref(false)
 const showEventWebhookPanel = ref(false)
 
@@ -161,6 +192,8 @@ const EVENT_WEBHOOK_OPTIONS = [
   { key: 'lead_status_changed', label: 'CRM 状态变更 (lead_status_changed)' },
   { key: 'task_finished', label: '任务执行完结 (task_finished)' },
   { key: 'account_error', label: '账号异常熔断 (account_error)' },
+  { key: 'proxy_auto_failover', label: '代理池坏代理自动热切换自愈 (proxy_auto_failover)' },
+  { key: 'scheduled_job_circuit_breaker', label: '定时计划连败自动熔断暂停 (scheduled_job_circuit_breaker)' },
   { key: 'account_graduated', label: '新号养号毕业转正 (account_graduated)' },
   { key: 'follow_up_due', label: '客服回访提醒到期 (follow_up_due)' },
   { key: 'role_digest_draft_ready', label: '收集员早报待审草稿就绪 (role_digest_draft_ready)' },
@@ -786,6 +819,59 @@ const currentNurtureAccountsCount = computed(() => {
   ).length
 })
 
+function normalizeNurturePublicChannel(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  const u = extractTelegramUsername(trimmed, { strictNoTrailingUnderscore: true })
+  return u ? `@${u}` : null
+}
+
+const nurtureChannelAudit = computed(() => {
+  const rawLines = nurtureChannelsText.value
+    .split(/\r?\n/)
+    .map((x) => x.trim())
+    .filter(Boolean)
+  const seen = new Set<string>()
+  let valid = 0
+  let duplicates = 0
+  const invalid: string[] = []
+  for (const line of rawLines) {
+    const norm = normalizeNurturePublicChannel(line)
+    if (!norm) {
+      invalid.push(line)
+      continue
+    }
+    const key = norm.toLowerCase()
+    if (seen.has(key)) duplicates += 1
+    else {
+      seen.add(key)
+      valid += 1
+    }
+  }
+  return { total: rawLines.length, valid, duplicates, invalid }
+})
+
+function cleanNurtureChannels() {
+  const seen = new Set<string>()
+  const kept: string[] = []
+  for (const raw of nurtureChannelsText.value.split(/\r?\n/)) {
+    const norm = normalizeNurturePublicChannel(raw)
+    if (!norm) continue
+    const key = norm.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    kept.push(norm)
+  }
+  nurtureChannelsText.value = (kept.length > 0 ? kept : ['@telegram', '@durov']).join('\n')
+  toast(`已清洗去重并保留 ${kept.length || 2} 个有效公开频道`, 'success')
+}
+
+const nurtureTagConflict = computed(() => {
+  const a = String(draft.value.auto_nurture_tag || '').trim().replace(/^#+/, '').trim().toLowerCase()
+  const b = String(draft.value.auto_nurture_graduate_tag || '').trim().replace(/^#+/, '').trim().toLowerCase()
+  return Boolean(a && b && a === b)
+})
+
 async function triggerManualNurtureCheck(triggerWarmup: boolean) {
   if (runningNurtureCheck.value) return
   runningNurtureCheck.value = true
@@ -799,6 +885,28 @@ async function triggerManualNurtureCheck(triggerWarmup: boolean) {
     if (!isUnmounted) toast(e?.message || '触发新号孵化验收失败', 'error')
   } finally {
     if (!isUnmounted) runningNurtureCheck.value = false
+  }
+}
+
+async function triggerManualProxyPatrol() {
+  if (runningProxyPatrol.value) return
+  runningProxyPatrol.value = true
+  try {
+    const res = await api.patrolProxiesNow({
+      auto_failover: Boolean(draft.value.proxy_auto_failover_enabled),
+      failover_threshold: Math.max(1, Math.min(5, Number(draft.value.proxy_failover_threshold) || 2)),
+    })
+    if (isUnmounted) return
+    const migNote =
+      res.migrated_accounts > 0 ? `，已自动热切换 ${res.migrated_accounts} 个受影响账号` : ''
+    toast(
+      `代理池巡检完成：共 ${res.total} 条（健康 ${res.ok_count} · 失效 ${res.fail_count} · 连续失联达阈值 ${res.tripped_count} 条）${migNote}`,
+      res.fail_count > 0 ? 'info' : 'success',
+    )
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '触发代理池巡检失败', 'error')
+  } finally {
+    if (!isUnmounted) runningProxyPatrol.value = false
   }
 }
 
@@ -883,6 +991,16 @@ async function save() {
         .split(/\r?\n/)
         .map((x) => x.trim())
         .filter(Boolean),
+      proxy_auto_patrol_enabled: Boolean(draft.value.proxy_auto_patrol_enabled),
+      proxy_patrol_interval_mins: Math.max(
+        15,
+        Math.min(1440, safeNonNegInt(draft.value.proxy_patrol_interval_mins, 60, 1440)),
+      ),
+      proxy_auto_failover_enabled: Boolean(draft.value.proxy_auto_failover_enabled),
+      proxy_failover_threshold: Math.max(
+        1,
+        Math.min(5, safeNonNegInt(draft.value.proxy_failover_threshold, 2, 5)),
+      ),
       notify_events: [...(draft.value.notify_events || [])],
       event_webhook_events: [...(draft.value.event_webhook_events || [])],
       archive_exclusions: exclText.value
@@ -1428,11 +1546,47 @@ async function submitPasswordChange() {
             </div>
           </div>
 
+          <div
+            v-if="nurtureTagConflict"
+            class="rounded-[6px] border border-amber-300/75 bg-amber-50/85 px-2.5 py-1.5 text-[11px] text-amber-900 dark:border-amber-500/35 dark:bg-amber-500/12 dark:text-amber-200"
+          >
+            注意：「孵化期标签」与「转正新标签」同名，满天验收时标签不会发生变更；建议将转正标签改为不同名称或留空。
+          </div>
+
           <div class="flex flex-wrap items-end justify-between gap-3">
             <div class="min-w-[240px] flex-1">
-              <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">
-                每日渐进养号浏览公开频道（每行一个）
-              </label>
+              <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
+                <label class="block text-[11px] font-medium text-[var(--ink-secondary)]">
+                  每日渐进养号浏览公开频道（每行一个）
+                </label>
+                <div
+                  v-if="nurtureChannelAudit.total > 0"
+                  class="flex flex-wrap items-center gap-1.5 text-[10.5px] tabular-nums"
+                >
+                  <span class="text-[var(--muted)]">有效 {{ nurtureChannelAudit.valid }}</span>
+                  <span
+                    v-if="nurtureChannelAudit.duplicates > 0"
+                    class="text-amber-700 dark:text-amber-300"
+                  >
+                    · 重复 {{ nurtureChannelAudit.duplicates }}
+                  </span>
+                  <span
+                    v-if="nurtureChannelAudit.invalid.length > 0"
+                    class="font-medium text-rose-600 dark:text-rose-400"
+                    :title="`以下为私有链接或无效公开频道名：${nurtureChannelAudit.invalid.slice(0, 5).join('、')}`"
+                  >
+                    · 无效/私有 {{ nurtureChannelAudit.invalid.length }}
+                  </span>
+                  <button
+                    v-if="nurtureChannelAudit.duplicates > 0 || nurtureChannelAudit.invalid.length > 0"
+                    type="button"
+                    class="btn btn-xs !px-1.5 !py-0 !text-[10px]"
+                    @click="cleanNurtureChannels"
+                  >
+                    一键清洗
+                  </button>
+                </div>
+              </div>
               <textarea
                 v-model="nurtureChannelsText"
                 rows="2"
@@ -1456,6 +1610,57 @@ async function submitPasswordChange() {
                 @click="triggerManualNurtureCheck(true)"
               >
                 验收并跑渐进养号
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="mt-3 space-y-3 rounded-[9px] border border-[var(--line-subtle)] bg-[var(--surface)] p-3.5 text-xs">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div class="font-semibold text-[var(--ink)]">代理池定时健康巡检与坏代理自动热切换自愈</div>
+              <p class="mt-0.5 text-[11px] text-[var(--muted)]">
+                后台按周期自动探测代理池连通性；当节点连续失联达到阈值且开启自愈时，优先切换至同供应商备注的健康低载代理，防止夜间断线拖垮 7×24 任务。
+              </p>
+            </div>
+            <label class="flex cursor-pointer items-center gap-2 font-medium text-[var(--ink)]">
+              <input v-model="draft.proxy_auto_patrol_enabled" type="checkbox" />
+              <span>启用定时巡检</span>
+            </label>
+          </div>
+          <div class="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div>
+              <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">巡检周期（分钟，15–1440）</label>
+              <input
+                v-model.number="draft.proxy_patrol_interval_mins"
+                type="number"
+                min="15"
+                max="1440"
+                class="input w-full tabular-nums"
+              />
+            </div>
+            <div>
+              <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">触发迁移连续失联次数 (1–5)</label>
+              <input
+                v-model.number="draft.proxy_failover_threshold"
+                type="number"
+                min="1"
+                max="5"
+                class="input w-full tabular-nums"
+              />
+            </div>
+            <div class="flex flex-col justify-end gap-2">
+              <label class="flex cursor-pointer items-center gap-2 font-medium text-[var(--ink)]">
+                <input v-model="draft.proxy_auto_failover_enabled" type="checkbox" />
+                <span>达阈值自动热切换迁移</span>
+              </label>
+              <button
+                type="button"
+                class="btn btn-xs w-fit"
+                :disabled="runningProxyPatrol"
+                @click="triggerManualProxyPatrol"
+              >
+                {{ runningProxyPatrol ? '巡检自愈中…' : '立即执行一次巡检' }}
               </button>
             </div>
           </div>
@@ -2074,6 +2279,9 @@ async function submitPasswordChange() {
                 </span>
                 <span class="text-[var(--muted)]">
                   累计订阅 {{ (systemMetrics.bot_subscribers_total ?? 0).toLocaleString() }}
+                  <template v-if="(systemMetrics.bot_unique_active_subscribers ?? 0) > 0">
+                    （跨 Bot 去重活跃 {{ (systemMetrics.bot_unique_active_subscribers ?? 0).toLocaleString() }}）
+                  </template>
                 </span>
                 <button
                   v-if="(systemMetrics.bot_inbox_unread_total ?? 0) > 0"
@@ -2159,6 +2367,125 @@ async function submitPasswordChange() {
                   "
                 >
                   连续报错搬运源 {{ systemMetrics.relay_broken_sources_total ?? 0 }} 个
+                </button>
+                <button
+                  type="button"
+                  class="cursor-pointer hover:underline"
+                  :class="
+                    (systemMetrics.write_blocked_groups_total ?? 0) > 0
+                      ? 'font-medium text-rose-600 dark:text-rose-400'
+                      : 'text-[var(--muted)]'
+                  "
+                  title="近 7 日触发确定性禁言/拒发被自动跳过保护的独立群数"
+                  @click="
+                    jumpToOpsTab('group_directory', {
+                      openWriteBlocked: (systemMetrics.write_blocked_groups_total ?? 0) > 0,
+                    })
+                  "
+                >
+                  近7日禁言群 {{ systemMetrics.write_blocked_groups_total ?? 0 }}
+                </button>
+                <button
+                  type="button"
+                  class="cursor-pointer hover:underline"
+                  :class="
+                    (systemMetrics.schedules_circuit_broken ?? 0) > 0
+                      ? 'font-medium text-rose-600 dark:text-rose-400'
+                      : 'text-[var(--muted)]'
+                  "
+                  title="连续失败达阈值自动熔断暂停的定时计划数"
+                  @click="
+                    jumpToOpsTab('tasks', {
+                      openCircuitBroken: (systemMetrics.schedules_circuit_broken ?? 0) > 0,
+                    })
+                  "
+                >
+                  熔断定时 {{ systemMetrics.schedules_circuit_broken ?? 0 }}
+                </button>
+                <button
+                  type="button"
+                  class="cursor-pointer hover:underline"
+                  :class="
+                    (systemMetrics.standby_pools_depleted ?? 0) > 0
+                      ? 'font-medium text-amber-700 dark:text-amber-300'
+                      : 'text-[var(--muted)]'
+                  "
+                  title="在用任务/搬运/角色引用的热备标签池中当前无健康替补号的数量"
+                  @click="
+                    jumpToOpsTab('accounts', {
+                      openStandbyAccounts: (systemMetrics.standby_pools_depleted ?? 0) > 0,
+                    })
+                  "
+                >
+                  枯竭热备池 {{ systemMetrics.standby_pools_depleted ?? 0 }}
+                </button>
+                <button
+                  type="button"
+                  class="cursor-pointer hover:underline"
+                  :class="
+                    (systemMetrics.role_membership_gaps_total ?? 0) > 0
+                      ? 'font-medium text-amber-700 dark:text-amber-300'
+                      : 'text-[var(--muted)]'
+                  "
+                  title="角色绑定的执行号尚未加入对应目标群的缺口总数"
+                  @click="
+                    jumpToOpsTab('roles', {
+                      openRoleDegraded: (systemMetrics.role_membership_gaps_total ?? 0) > 0,
+                    })
+                  "
+                >
+                  角色缺群 {{ systemMetrics.role_membership_gaps_total ?? 0 }}
+                </button>
+                <button
+                  type="button"
+                  class="cursor-pointer hover:underline"
+                  :class="
+                    (systemMetrics.degraded_role_sources_total ?? 0) > 0
+                      ? 'font-medium text-amber-700 dark:text-amber-300'
+                      : 'text-[var(--muted)]'
+                  "
+                  title="每日信息收集员连续抓取失败 ≥2 次的降级信源数"
+                  @click="
+                    jumpToOpsTab('roles', {
+                      openRoleDegraded: (systemMetrics.degraded_role_sources_total ?? 0) > 0,
+                    })
+                  "
+                >
+                  角色降级源 {{ systemMetrics.degraded_role_sources_total ?? 0 }}
+                </button>
+                <button
+                  type="button"
+                  class="cursor-pointer hover:underline"
+                  :class="
+                    (systemMetrics.accounts_quota_exhausted ?? 0) > 0
+                      ? 'font-medium text-amber-700 dark:text-amber-300'
+                      : 'text-[var(--muted)]'
+                  "
+                  title="今日全局日配额已触顶的可用账号数"
+                  @click="
+                    jumpToOpsTab('accounts', {
+                      openQuotaExhausted: (systemMetrics.accounts_quota_exhausted ?? 0) > 0,
+                    })
+                  "
+                >
+                  配额触顶 {{ systemMetrics.accounts_quota_exhausted ?? 0 }}
+                </button>
+                <button
+                  type="button"
+                  class="cursor-pointer hover:underline"
+                  :class="
+                    (systemMetrics.leads_cooling_hot ?? 0) > 0
+                      ? 'font-medium text-amber-700 dark:text-amber-300'
+                      : 'text-[var(--muted)]'
+                  "
+                  title="高意向/已回复但沉默超 48h 待唤醒的商机线索数"
+                  @click="
+                    jumpToOpsTab('leads', {
+                      openLeadsPool: true,
+                    })
+                  "
+                >
+                  冷却热线索 {{ systemMetrics.leads_cooling_hot ?? 0 }}
                 </button>
               </div>
             </div>

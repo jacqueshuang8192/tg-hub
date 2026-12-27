@@ -123,6 +123,22 @@ pub(crate) fn extract_clean_username(raw: &str) -> Option<String> {
                 break;
             }
         }
+        if !matched_tg_domain {
+            let host_part = s.split(['/', '?', '#']).next().unwrap_or("");
+            let host_lower = host_part.to_ascii_lowercase();
+            let sub_len = host_lower
+                .strip_suffix(".t.me")
+                .or_else(|| host_lower.strip_suffix(".telegram.me"))
+                .or_else(|| host_lower.strip_suffix(".telegram.dog"))
+                .filter(|sub| {
+                    !sub.is_empty() && !sub.contains('.') && !sub.eq_ignore_ascii_case("www")
+                })
+                .map(str::len);
+            if let Some(n) = sub_len {
+                s = &host_part[..n];
+                matched_tg_domain = true;
+            }
+        }
         if had_scheme && !matched_tg_domain {
             return None;
         }
@@ -244,6 +260,140 @@ pub(crate) fn classify_invite_target_skip_rpc(rpc_name: &str) -> Option<&'static
         "INPUT_USER_DEACTIVATED" => Some("目标用户已注销，跳过"),
         "USER_ID_INVALID" => Some("目标用户无效或已不存在，跳过"),
         _ => None,
+    }
+}
+
+/// 判断拉人进群失败是否属于「对方隐私设置拦截，适合改用私信发送进群邀请链接补救」的 RPC 错误。
+pub(crate) fn is_invite_privacy_dm_fallback_rpc(rpc_name: &str) -> bool {
+    matches!(
+        rpc_name,
+        "USER_PRIVACY_RESTRICTED" | "USER_NOT_MUTUAL_CONTACT"
+    )
+}
+
+/// 判断拉人进群失败是否属于目标用户侧「已注销 / 无效 / 机器人」永久不可拉群的 RPC 错误（可自动将 CRM 中的 `new`/`contacted` 线索归档为 `ignored`）。
+pub(crate) fn is_invite_permanent_unreachable_rpc(rpc_name: &str) -> bool {
+    matches!(
+        rpc_name,
+        "INPUT_USER_DEACTIVATED" | "USER_ID_INVALID" | "USER_BOT"
+    )
+}
+
+/// 判断拉人进群发送号侧报错是否属于全群禁言/被踢/私有不可达（写入 7 日 `engage_write_block` 台账；排除仅限邀人权限的 `CHAT_ADMIN_REQUIRED`）。
+pub(crate) fn is_invite_group_write_block_rpc(rpc_name: &str) -> bool {
+    matches!(
+        rpc_name,
+        "CHAT_WRITE_FORBIDDEN"
+            | "USER_BANNED_IN_CHANNEL"
+            | "CHANNEL_BANNED"
+            | "CHAT_RESTRICTED"
+            | "CHANNEL_PRIVATE"
+    )
+}
+
+/// 将拉人跳过结果（隐私受限 / 已在目标群 / 注销无效或机器人）自动回写至 CRM 线索池时间线与漏斗状态（绝不降级 `replied`/`converted` 线索）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_invite_skip_crm_feedback(
+    storage: &crate::storage::Storage,
+    uid: i64,
+    rpc_name: &str,
+    reason: &str,
+    group_raw: &str,
+    actor_label: &str,
+    role_id_opt: Option<&str>,
+    role_mark_lead_tag: &str,
+) {
+    if uid <= 0 {
+        return;
+    }
+    if is_invite_privacy_dm_fallback_rpc(rpc_name) {
+        record_invite_crm_outcome(
+            storage,
+            uid,
+            group_raw,
+            actor_label,
+            role_id_opt,
+            role_mark_lead_tag,
+            false,
+            Some(reason),
+        );
+        return;
+    }
+    let Ok(Some(lead)) = storage.get_lead_by_user_id(uid) else {
+        return;
+    };
+    if is_invite_permanent_unreachable_rpc(rpc_name) {
+        if matches!(lead.status.as_str(), "new" | "contacted") {
+            let _ = storage.update_lead_crm(uid, Some("ignored"), None, None);
+        }
+        let _ = storage.append_lead_timeline_event(
+            uid,
+            "invite_unreachable",
+            "拉群永久不可达 · 已自动归档",
+            &format!("目标群：{group_raw} · {reason} ({rpc_name})"),
+            actor_label,
+        );
+    } else if rpc_name == "USER_ALREADY_PARTICIPANT" {
+        let _ = storage.advance_lead_status_if_present(uid, "contacted");
+        if !role_mark_lead_tag.is_empty() {
+            let _ = storage.update_lead_crm(uid, None, Some(role_mark_lead_tag), None);
+        }
+        let _ = storage.append_lead_timeline_event(
+            uid,
+            "invite_already_in_group",
+            "客户已在目标群内",
+            &format!("目标群：{group_raw}"),
+            actor_label,
+        );
+    }
+}
+
+/// 将拉群结果（成功入群 / 隐私受限待私信补邀）同步写入 CRM 线索池时间线（仅当客户已在 CRM 池中时写入，零噪音）。
+pub(crate) fn record_invite_crm_outcome(
+    storage: &crate::storage::Storage,
+    uid: i64,
+    group_raw: &str,
+    actor_label: &str,
+    role_id_opt: Option<&str>,
+    role_mark_lead_tag: &str,
+    invited_ok: bool,
+    privacy_reason: Option<&str>,
+) {
+    if uid <= 0 {
+        return;
+    }
+    let has_lead = storage.get_lead_by_user_id(uid).ok().flatten().is_some();
+    if invited_ok {
+        if role_id_opt.is_some() || !role_mark_lead_tag.is_empty() || has_lead {
+            let _ = storage.advance_lead_status_if_present(uid, "contacted");
+            if !role_mark_lead_tag.is_empty() {
+                let _ = storage.update_lead_crm(uid, None, Some(role_mark_lead_tag), None);
+            }
+            if has_lead {
+                let (ev_type, ev_title) = if role_id_opt.is_some() {
+                    ("role_invited", "拉群专员成功拉入目标群")
+                } else {
+                    ("group_invited", "批量拉群成功拉入目标群")
+                };
+                let _ = storage.append_lead_timeline_event(
+                    uid,
+                    ev_type,
+                    ev_title,
+                    &format!("目标群：{group_raw}"),
+                    actor_label,
+                );
+            }
+        }
+    } else if let Some(reason) = privacy_reason {
+        if has_lead {
+            let _ = storage.append_lead_timeline_event(
+                uid,
+                "invite_privacy_skipped",
+                "拉群受隐私限制 · 待私信补发群链接",
+                &format!("目标群：{group_raw} · {reason}"),
+                actor_label,
+            );
+        }
     }
 }
 
@@ -445,6 +595,129 @@ pub(crate) async fn run_invite_group(
         });
     }
 
+    // 若初始操作号全部连接失败或未进目标群，且配置了热备标签池，启动阶段即自动拉起最多 3 个健康热备号接管任务
+    if pool.is_empty() && !standby_tag_clean.is_empty() && !cancel.is_cancelled() {
+        for _init_sb_try in 0..6 {
+            if cancel.is_cancelled() || pool.len() >= 3 {
+                break;
+            }
+            let Some(standby_acc) = super::pick_standby_account(
+                &mgr.storage,
+                &standby_tag_clean,
+                &used_account_ids,
+            ) else {
+                break;
+            };
+            used_account_ids.insert(standby_acc.id.clone());
+            let sb_limit = effective_account_daily_limit(
+                cfg.daily_limit_per_account,
+                settings.global_daily_invite_limit,
+                &standby_acc,
+                &settings,
+                now_dt,
+            );
+            let sb_used = today_counts.get(&standby_acc.id).copied().unwrap_or(0);
+            if sb_limit > 0 && sb_used >= sb_limit {
+                continue;
+            }
+            let sb_lease = match tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                res = mgr.acquire_account_session(&standby_acc, &settings) => res,
+            } {
+                Ok(l) => l,
+                Err(e) => {
+                    let err_str = e.to_string();
+                    mgr.record_account_runtime_issue_from_note(&standby_acc.id, &err_str);
+                    mgr.append_log(&standby_acc.phone, "拉人热备接管", "失败", &err_str);
+                    continue;
+                }
+            };
+            let sb_peer = if let Some(gid) = group_id_opt {
+                match load_dialog_map(sb_lease.client(), cancel).await {
+                    Ok(m) => {
+                        let peers_only: HashMap<i64, PeerRef> =
+                            m.into_iter().map(|(k, (_, p))| (k, p)).collect();
+                        lookup_dialog_peer_by_id(&peers_only, gid)
+                    }
+                    Err(e) => {
+                        if cancel.is_cancelled() {
+                            break;
+                        }
+                        let err_str = e.to_string();
+                        mgr.record_account_runtime_issue_from_note(&standby_acc.id, &err_str);
+                        if matches!(
+                            crate::tasks::classify_runtime_issue_from_note(&err_str),
+                            Some(
+                                crate::tasks::AccountRuntimeIssue::AuthInvalid
+                                    | crate::tasks::AccountRuntimeIssue::Frozen
+                            )
+                        ) {
+                            sb_lease.invalidate().await;
+                        }
+                        None
+                    }
+                }
+            } else if let Some(ref guname) = group_uname_opt {
+                match tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    res = tokio::time::timeout(
+                        Duration::from_secs(15),
+                        sb_lease.client().resolve_username(guname),
+                    ) => res,
+                } {
+                    Ok(Ok(Some(peer))) if matches!(peer, Peer::Group(_) | Peer::Channel(_)) => {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => break,
+                            res = tokio::time::timeout(Duration::from_secs(10), peer.to_ref()) => {
+                                res.ok().and_then(|r| r.ok()).flatten()
+                            }
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        let err_str = safe_invocation_error(&e);
+                        mgr.record_account_runtime_issue_from_note(&standby_acc.id, &err_str);
+                        if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                            sb_lease.invalidate().await;
+                        }
+                        None
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let Some(tp) = sb_peer else {
+                mgr.append_log(
+                    &standby_acc.phone,
+                    "拉人热备接管",
+                    "跳过",
+                    &format!("热备号未能解析或未加入目标群组 {group_raw}"),
+                );
+                continue;
+            };
+            let sb_label = standby_acc.display_label();
+            mgr.append_log(
+                &standby_acc.phone,
+                "拉人热备接管",
+                "成功",
+                &format!("初始操作号不可用，启动阶段已从热备池 #{standby_tag_clean} 接管：{sb_label}"),
+            );
+            acc_map.insert(standby_acc.id.clone(), standby_acc.clone());
+            pool.push(InviterSlot {
+                account_id: standby_acc.id.clone(),
+                phone: standby_acc.phone.clone(),
+                label: sb_label,
+                lease: Some(sb_lease),
+                target_peer: tp,
+                effective_limit: sb_limit,
+                retired: None,
+            });
+        }
+    }
+
     if cancel.is_cancelled() {
         mgr.finish_worker(task, "已停止", "批量拉人进群在初始化阶段已手动停止");
         return;
@@ -453,7 +726,7 @@ pub(crate) async fn run_invite_group(
         mgr.finish_worker(
             task,
             "异常结束",
-            "所选操作号均无法连接或未能解析目标群组（请确认号已进群并填写正确 @群用户名 或群 ID）",
+            "所选操作号及热备池均无法连接或未能解析目标群组（请确认号已进群并填写正确 @群用户名 或群 ID）",
         );
         return;
     }
@@ -970,26 +1243,16 @@ pub(crate) async fn run_invite_group(
                             .record_role_invite_attempt(rid, &group_raw, &uname);
                     }
                     if let Some(uid) = resolved_user_uid.filter(|&id| id > 0) {
-                        if role_id_opt.is_some() || !role_mark_lead_tag.is_empty() {
-                            let _ = mgr.storage.advance_lead_status_if_present(uid, "contacted");
-                            if !role_mark_lead_tag.is_empty() {
-                                let _ = mgr.storage.update_lead_crm(
-                                    uid,
-                                    None,
-                                    Some(&role_mark_lead_tag),
-                                    None,
-                                );
-                            }
-                            if mgr.storage.get_lead_by_user_id(uid).ok().flatten().is_some() {
-                                let _ = mgr.storage.append_lead_timeline_event(
-                                    uid,
-                                    "role_invited",
-                                    "拉群专员成功拉入目标群",
-                                    &format!("目标群：{group_raw}"),
-                                    &slot_label,
-                                );
-                            }
-                        }
+                        record_invite_crm_outcome(
+                            &mgr.storage,
+                            uid,
+                            &group_raw,
+                            &slot_label,
+                            role_id_opt.as_deref(),
+                            &role_mark_lead_tag,
+                            true,
+                            None,
+                        );
                     }
                     target_done = true;
                     break;
@@ -1009,6 +1272,18 @@ pub(crate) async fn run_invite_group(
                                 .storage
                                 .record_role_invite_attempt(rid, &group_raw, &uname);
                         }
+                        if let Some(uid) = resolved_user_uid.filter(|&id| id > 0) {
+                            apply_invite_skip_crm_feedback(
+                                &mgr.storage,
+                                uid,
+                                rpc_name,
+                                reason,
+                                &group_raw,
+                                &slot.label,
+                                role_id_opt.as_deref(),
+                                &role_mark_lead_tag,
+                            );
+                        }
                         seq += 1;
                         mgr.record_item(
                             &task.id,
@@ -1027,6 +1302,17 @@ pub(crate) async fn run_invite_group(
                     if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
                         if let Some(l) = slot.lease.take() {
                             l.invalidate().await;
+                        }
+                    }
+                    if is_invite_group_write_block_rpc(rpc_name) {
+                        if let Some(target_gid) =
+                            slot.target_peer.id.bot_api_dialog_id().filter(|&g| g < 0)
+                        {
+                            let _ = mgr.storage.record_engage_write_block(
+                                &slot.account_id,
+                                target_gid,
+                                &note,
+                            );
                         }
                     }
                     if is_invite_sender_retire_error(&e) {
@@ -1165,13 +1451,26 @@ fn default_engage_interval() -> u64 {
     5
 }
 
-/// 解析帖子氛围组任务的有效帖子链接队列（优先使用 `post_links`，保序去重上限 20 条，为空时回退单帖 `post_link`）。
+/// 解析帖子氛围组任务的有效帖子链接队列（优先使用 `post_links`，按规范化 `(频道/用户名, msg_id)` 跨格式保序去重上限 20 条，为空时回退单帖 `post_link`）。
 pub(crate) fn resolve_engage_post_links(cfg: &PostEngageTaskConfig) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for raw in &cfg.post_links {
         let t = raw.trim();
-        if !t.is_empty() && seen.insert(t.to_ascii_lowercase()) {
+        if t.is_empty() {
+            continue;
+        }
+        let dedup_key = match parse_message_link(t) {
+            Ok(MessageSource::Username { username, msg_id }) => {
+                format!("u:{}:{msg_id}", username.to_ascii_lowercase())
+            }
+            Ok(MessageSource::ChannelId {
+                bare_channel_id,
+                msg_id,
+            }) => format!("c:{bare_channel_id}:{msg_id}"),
+            Err(_) => t.to_ascii_lowercase(),
+        };
+        if seen.insert(dedup_key) {
             out.push(t.to_string());
             if out.len() >= 20 {
                 break;
@@ -1275,7 +1574,66 @@ pub(crate) fn classify_post_engage_result(
     classify_post_engage_result_with_cancel(false, actions_done, errors, skipped_by_prob)
 }
 
-/// 判断 `@SpamBot` 中途回复是否已属于终态结论（已有审核中申诉或明确拒绝/不支持申诉），
+fn is_spam_appeal_captcha_reply(lower: &str, raw: &str) -> bool {
+    lower.contains("captcha")
+        || lower.contains("confirm you are a human")
+        || lower.contains("confirm that you are human")
+        || lower.contains("confirm you're human")
+        || lower.contains("not a robot")
+        || lower.contains("not a bot")
+        || lower.contains("human verification")
+        || lower.contains("капч")
+        || lower.contains("вы не робот")
+        || raw.contains("人机验证")
+        || raw.contains("图形验证码")
+}
+
+fn is_spam_appeal_no_limits_reply(lower: &str, raw: &str) -> bool {
+    lower.contains("good news, no limits")
+        || lower.contains("free as a bird")
+        || lower.contains("no limits are currently applied")
+        || lower.contains("ваш аккаунт свободен")
+        || lower.contains("buenas noticias, no hay límites")
+        || lower.contains("bebas dari batasan")
+        || raw.contains("没有任何限制")
+}
+
+fn is_spam_appeal_already_submitted_reply(lower: &str, raw: &str) -> bool {
+    lower.contains("already submitted")
+        || lower.contains("already sent")
+        || lower.contains("already reviewing")
+        || lower.contains("already under review")
+        || lower.contains("уже отправили")
+        || lower.contains("на рассмотрении")
+        || lower.contains("ya enviaste")
+        || lower.contains("en revisión")
+        || lower.contains("sudah mengirim")
+        || lower.contains("sedang ditinjau")
+        || raw.contains("已提交")
+        || raw.contains("审核中")
+}
+
+fn is_spam_appeal_rejected_reply(lower: &str, raw: &str) -> bool {
+    lower.contains("can't appeal")
+        || lower.contains("cannot appeal")
+        || lower.contains("can not appeal")
+        || lower.contains("no longer possible to appeal")
+        || lower.contains("unable to lift")
+        || lower.contains("blocked permanently")
+        || lower.contains("permanently restricted")
+        || lower.contains("permanent restriction")
+        || lower.contains("permanently limited")
+        || lower.contains("account was frozen")
+        || lower.contains("violated our terms")
+        || lower.contains("невозможно")
+        || lower.contains("заблокирован навсегда")
+        || lower.contains("no es posible apelar")
+        || lower.contains("tidak dapat mengajukan banding")
+        || raw.contains("无法申诉")
+        || raw.contains("永久限制")
+}
+
+/// 判断 `@SpamBot` 中途回复是否已属于终态结论（人机验证门禁、已无限制、已有审核中申诉或明确拒绝/永久冻结），
 /// 命中后立即停止继续发送后续问答与长申诉正文，避免覆盖真实回复并触发误判成功。
 pub(crate) fn is_spam_appeal_terminal_reply(reply_text: &str) -> bool {
     let trimmed = reply_text.trim();
@@ -1283,27 +1641,13 @@ pub(crate) fn is_spam_appeal_terminal_reply(reply_text: &str) -> bool {
         return false;
     }
     let lower = trimmed.to_lowercase();
-    lower.contains("already submitted")
-        || lower.contains("already sent")
-        || lower.contains("already reviewing")
-        || lower.contains("already under review")
-        || lower.contains("уже отправили")
-        || lower.contains("на рассмотрении")
-        || trimmed.contains("已提交")
-        || trimmed.contains("审核中")
-        || lower.contains("can't appeal")
-        || lower.contains("cannot appeal")
-        || lower.contains("can not appeal")
-        || lower.contains("unable to lift")
-        || lower.contains("blocked permanently")
-        || lower.contains("violated our terms")
-        || lower.contains("невозможно")
-        || lower.contains("заблокирован навсегда")
-        || trimmed.contains("无法申诉")
-        || trimmed.contains("永久限制")
+    is_spam_appeal_captcha_reply(&lower, trimmed)
+        || is_spam_appeal_no_limits_reply(&lower, trimmed)
+        || is_spam_appeal_already_submitted_reply(&lower, trimmed)
+        || is_spam_appeal_rejected_reply(&lower, trimmed)
 }
 
-/// 归类 `@SpamBot` 自动申诉的最终子项结果（绝不吞掉手动停止、RPC 异常或明确拒申诉/重复申诉回复）。
+/// 归类 `@SpamBot` 自动申诉的最终子项结果（绝不吞掉手动停止、RPC 异常、人机验证门禁或明确拒申诉/重复申诉回复）。
 pub(crate) fn classify_spam_appeal_outcome(
     cancelled: bool,
     submit_err: Option<&str>,
@@ -1325,28 +1669,19 @@ pub(crate) fn classify_spam_appeal_outcome(
         return ("失败", "提交申诉后未收到 @SpamBot 确认回复，请稍后复检".to_string());
     }
     let lower = snippet.to_lowercase();
-    if lower.contains("already submitted")
-        || lower.contains("already sent")
-        || lower.contains("already reviewing")
-        || lower.contains("already under review")
-        || lower.contains("уже отправили")
-        || lower.contains("на рассмотрении")
-        || snippet.contains("已提交")
-        || snippet.contains("审核中")
-    {
+    if is_spam_appeal_captcha_reply(&lower, &snippet) {
+        return (
+            "失败",
+            format!("SpamBot 要求人工完成人机验证，请在 Telegram 客户端手动打开 @SpamBot 处理 · 回复：{snippet}"),
+        );
+    }
+    if is_spam_appeal_no_limits_reply(&lower, &snippet) {
+        return ("跳过", format!("账号当前无限制，无需继续申诉 · 回复：{snippet}"));
+    }
+    if is_spam_appeal_already_submitted_reply(&lower, &snippet) {
         return ("跳过", format!("该账号已有审核中的申诉 · SpamBot 回复：{snippet}"));
     }
-    if lower.contains("can't appeal")
-        || lower.contains("cannot appeal")
-        || lower.contains("can not appeal")
-        || lower.contains("unable to lift")
-        || lower.contains("blocked permanently")
-        || lower.contains("violated our terms")
-        || lower.contains("невозможно")
-        || lower.contains("заблокирован навсегда")
-        || snippet.contains("无法申诉")
-        || snippet.contains("永久限制")
-    {
+    if is_spam_appeal_rejected_reply(&lower, &snippet) {
         return ("失败", format!("SpamBot 拒绝/不支持申诉 · 回复：{snippet}"));
     }
     ("成功", format!("申诉已提交 · SpamBot 回复：{snippet}"))
@@ -1824,32 +2159,58 @@ pub(crate) async fn run_post_engage(
                         match res {
                             Ok(Ok(tl::enums::messages::DiscussionMessage::Message(dm))) => {
                                 if let Some((dp, reply_id)) = resolve_discussion_target(&dm) {
-                                    let input = crate::telegram::broadcast_ops::build_formatted_message(
-                                        &rendered_comment,
-                                        "plain",
-                                    )
-                                    .reply_to(Some(reply_id));
-                                    tokio::select! {
-                                        biased;
-                                        _ = cancel.cancelled() => {}
-                                        sres = tokio::time::timeout(
-                                            Duration::from_secs(15),
-                                            client.send_message(dp, input),
-                                        ) => {
-                                            match sres {
-                                                Ok(Ok(_)) => actions_done.push("评论成功".into()),
-                                                Ok(Err(e)) => {
-                                                    if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
-                                                        account_fatal = true;
-                                                    } else if is_peer_flood_error(&e) {
-                                                        account_rate_limited = true;
-                                                    } else if let Some(wk) = extract_wait_error(&e) {
-                                                        mgr.limiter.defer(&acc.id, &limiter_target_key, wk);
-                                                        account_rate_limited = true;
+                                    let dp_gid = dp.id.bot_api_dialog_id();
+                                    let blocked_in_disc = dp_gid.is_some_and(|gid| {
+                                        mgr.storage
+                                            .get_engage_write_blocks()
+                                            .contains_key(&(acc.id.clone(), gid))
+                                    });
+                                    if blocked_in_disc {
+                                        errors.push("该号近7日在关联讨论群已被禁言，自动跳过评论".into());
+                                    } else {
+                                        let input = crate::telegram::broadcast_ops::build_formatted_message(
+                                            &rendered_comment,
+                                            "plain",
+                                        )
+                                        .reply_to(Some(reply_id));
+                                        tokio::select! {
+                                            biased;
+                                            _ = cancel.cancelled() => {}
+                                            sres = tokio::time::timeout(
+                                                Duration::from_secs(15),
+                                                client.send_message(dp, input),
+                                            ) => {
+                                                match sres {
+                                                    Ok(Ok(_)) => {
+                                                        if let Some(gid) = dp_gid {
+                                                            let _ = mgr
+                                                                .storage
+                                                                .clear_engage_write_blocks(&[(acc.id.clone(), gid)]);
+                                                        }
+                                                        actions_done.push("评论成功".into());
                                                     }
-                                                    errors.push(format!("评论失败:{}", safe_invocation_error(&e)))
+                                                    Ok(Err(e)) => {
+                                                        let err_msg = safe_invocation_error(&e);
+                                                        if is_auth_invalid_error(&e) || is_account_frozen_error(&e) {
+                                                            account_fatal = true;
+                                                        } else if is_peer_flood_error(&e) {
+                                                            account_rate_limited = true;
+                                                        } else if let Some(wk) = extract_wait_error(&e) {
+                                                            mgr.limiter.defer(&acc.id, &limiter_target_key, wk);
+                                                            account_rate_limited = true;
+                                                        } else if crate::error::should_auto_leave_on_send_error(&e) {
+                                                            if let Some(gid) = dp_gid {
+                                                                let _ = mgr.storage.record_engage_write_block(
+                                                                    &acc.id,
+                                                                    gid,
+                                                                    &err_msg,
+                                                                );
+                                                            }
+                                                        }
+                                                        errors.push(format!("评论失败:{err_msg}"))
+                                                    }
+                                                    Err(_) => errors.push("评论超时".into()),
                                                 }
-                                                Err(_) => errors.push("评论超时".into()),
                                             }
                                         }
                                     }

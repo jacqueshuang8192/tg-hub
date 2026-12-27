@@ -850,19 +850,36 @@ pub(crate) async fn run_leave_groups(
     );
 }
 
-/// 从本地 `joined_groups_cache` 中移除已成功退出的群组 ID，避免群发/退群选择器继续显示已退出的群。
-fn prune_left_groups_cache(mgr: &TaskManager, account_id: &str, left_ids: &HashSet<i64>) {
+/// 退群成功后的本地状态清理：同步从 `joined_groups_cache` 移除已退出的群，并自动清除对应的 7 日禁言/拒发账本记录，
+/// 避免运营点击「一键退群清理禁言群」后，驾驶舱/群组资产库/Prometheus 仍残留已退群的幽灵禁言告警。
+pub(crate) fn cleanup_left_groups_local_state(
+    storage: &crate::storage::Storage,
+    account_id: &str,
+    left_ids: &HashSet<i64>,
+) -> usize {
+    if left_ids.is_empty() {
+        return 0;
+    }
+    let pairs: Vec<(String, i64)> = left_ids
+        .iter()
+        .map(|&gid| (account_id.to_string(), gid))
+        .collect();
+    let cleared = storage.clear_engage_write_blocks(&pairs).unwrap_or(0);
     if let Ok(Some((_fetched_at, complete, note, mut groups))) =
-        mgr.storage.get_joined_groups_cache(account_id)
+        storage.get_joined_groups_cache(account_id)
     {
         let before = groups.len();
         groups.retain(|g| !left_ids.contains(&g.id));
         if groups.len() != before {
-            let _ = mgr
-                .storage
-                .save_joined_groups(account_id, complete, &note, &groups);
+            let _ = storage.save_joined_groups(account_id, complete, &note, &groups);
         }
     }
+    cleared
+}
+
+/// 从本地 `joined_groups_cache` 中移除已成功退出的群组 ID，并清理对应禁言跳过账本。
+fn prune_left_groups_cache(mgr: &TaskManager, account_id: &str, left_ids: &HashSet<i64>) {
+    let _ = cleanup_left_groups_local_state(&mgr.storage, account_id, left_ids);
 }
 
 // ---------- 7. Mute & Archive ----------

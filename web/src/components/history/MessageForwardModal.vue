@@ -31,6 +31,7 @@ const isBatchMode = computed(() => effectiveBatchIds.value.length > 0)
 const hasForwardTarget = computed(() => isBatchMode.value || Boolean(props.message))
 
 const search = ref('')
+const dialogTypeFilter = ref<'all' | 'private' | 'groups'>('all')
 const dropAuthor = ref(false)
 const silent = ref(false)
 const loadingDialogs = ref(false)
@@ -49,24 +50,25 @@ useEscapeKey(
   () => emit('close'),
 )
 
-async function ensureDialogsLoaded() {
+async function ensureDialogsLoaded(forceLive = false) {
   const seq = ++loadDialogSeq
   const reqAccId = props.accountId
   if (!reqAccId) {
     localDialogs.value = []
     return
   }
-  if (props.cachedDialogs.length > 0) {
+  if (!forceLive && props.cachedDialogs.length > 0) {
     localDialogs.value = props.cachedDialogs
     loadingDialogs.value = false
     return
   }
-  localDialogs.value = []
+  if (!forceLive) localDialogs.value = []
   loadingDialogs.value = true
   try {
     const res = await api.listAccountDialogs(reqAccId, { limit: 150 })
     if (isUnmounted || !props.open || seq !== loadDialogSeq || props.accountId !== reqAccId) return
     localDialogs.value = res.dialogs || []
+    if (forceLive) toast(`已刷新该账号 ${localDialogs.value.length} 个最近对话`, 'success')
   } catch (e: any) {
     if (!isUnmounted && props.open && seq === loadDialogSeq) {
       toast(e?.message || '加载目标对话列表失败', 'error')
@@ -85,17 +87,40 @@ watch(
       return
     }
     search.value = ''
+    dialogTypeFilter.value = 'all'
     dropAuthor.value = false
     silent.value = false
     forwardingId.value = null
-    void ensureDialogsLoaded()
+    void ensureDialogsLoaded(false)
   },
 )
 
+const sendableDialogs = computed(() =>
+  localDialogs.value.filter((d) => d.can_send && d.dialog_id !== 777000),
+)
+
+const forwardFilterCounts = computed(() => {
+  let priv = 0
+  let groups = 0
+  for (const d of sendableDialogs.value) {
+    if (d.dialog_type === 'user' || d.dialog_type === 'bot' || d.is_self) priv += 1
+    else groups += 1
+  }
+  return { all: sendableDialogs.value.length, priv, groups }
+})
+
 const candidateDialogs = computed(() => {
   const q = search.value.trim().toLowerCase()
-  return localDialogs.value
-    .filter((d) => d.can_send && d.dialog_id !== 777000)
+  const list = sendableDialogs.value
+    .filter((d) => {
+      if (dialogTypeFilter.value === 'private') {
+        return d.dialog_type === 'user' || d.dialog_type === 'bot' || d.is_self
+      }
+      if (dialogTypeFilter.value === 'groups') {
+        return d.dialog_type !== 'user' && d.dialog_type !== 'bot' && !d.is_self
+      }
+      return true
+    })
     .filter((d) => {
       if (!q) return true
       return (
@@ -104,6 +129,11 @@ const candidateDialogs = computed(() => {
         String(d.dialog_id).includes(q)
       )
     })
+  // 无搜索词时优先将「收藏夹」置顶便于客服快速留档
+  if (!q) {
+    return [...list].sort((a, b) => Number(Boolean(b.is_self)) - Number(Boolean(a.is_self)))
+  }
+  return list
 })
 
 const messagePreview = computed(() => {
@@ -184,6 +214,45 @@ async function forwardTo(target: DialogSummary) {
             <input v-model="silent" type="checkbox" :disabled="forwardingId !== null" />
             <span>静默发送（无提示音）</span>
           </label>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="segmented">
+            <button
+              type="button"
+              class="segmented-btn !px-2 !py-0.5 !text-[11px]"
+              :class="{ 'segmented-btn-active': dialogTypeFilter === 'all' }"
+              @click="dialogTypeFilter = 'all'"
+            >
+              全部 ({{ forwardFilterCounts.all }})
+            </button>
+            <button
+              type="button"
+              class="segmented-btn !px-2 !py-0.5 !text-[11px]"
+              :class="{ 'segmented-btn-active': dialogTypeFilter === 'private' }"
+              @click="dialogTypeFilter = 'private'"
+            >
+              私聊/收藏 ({{ forwardFilterCounts.priv }})
+            </button>
+            <button
+              type="button"
+              class="segmented-btn !px-2 !py-0.5 !text-[11px]"
+              :class="{ 'segmented-btn-active': dialogTypeFilter === 'groups' }"
+              @click="dialogTypeFilter = 'groups'"
+            >
+              群组/频道 ({{ forwardFilterCounts.groups }})
+            </button>
+          </div>
+          <button
+            type="button"
+            class="btn btn-xs !py-0.5 !text-[11px]"
+            :disabled="loadingDialogs || forwardingId !== null"
+            title="从 Telegram 在线拉取该账号最近 150 个完整对话（避免聚合未读模式下列表不全）"
+            @click="ensureDialogsLoaded(true)"
+          >
+            <RefreshCw class="h-3 w-3" :class="loadingDialogs ? 'animate-spin' : ''" />
+            {{ loadingDialogs ? '刷新中…' : '刷新完整列表' }}
+          </button>
         </div>
 
         <div class="relative">

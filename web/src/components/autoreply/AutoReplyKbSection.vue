@@ -46,7 +46,7 @@ const kbBatchToggling = ref(false)
 const kbBatchDeleting = ref(false)
 const selectedKbIds = ref<string[]>([])
 const kbSearch = ref('')
-const kbStatusFilter = ref<'all' | 'enabled' | 'always' | 'disabled' | 'dead' | 'conflict'>('all')
+const kbStatusFilter = ref<'all' | 'enabled' | 'always' | 'disabled' | 'dead' | 'conflict' | 'duplicate'>('all')
 const kbCategoryFilter = ref('')
 const canEditKb = computed(
   () => store.role === 'admin' || (store.role === 'operator' && store.allowedTags.length === 0),
@@ -149,11 +149,50 @@ const kbRecallHealth = computed(() => {
       else conflictKwsById.set(id, [display])
     }
   }
+  // 3) 重复标题或雷同正文检测（防止多人从客服对话反复「存FAQ」导致重复条目稀释召回质量）
+  const titleOwners = new Map<string, { id: string; title: string }[]>()
+  const contentOwners = new Map<string, { id: string; title: string }[]>()
+  for (const k of kbEntries.value) {
+    if (!k.enabled) continue
+    const normTitle = (k.title || '').trim().replace(/\s+/g, ' ').toLowerCase()
+    if (normTitle.length >= 2) {
+      const arr = titleOwners.get(normTitle) || []
+      arr.push({ id: k.id, title: k.title })
+      titleOwners.set(normTitle, arr)
+    }
+    const normBody = (k.content || '')
+      .replace(/[\s\p{P}\p{S}]+/gu, '')
+      .toLowerCase()
+      .slice(0, 120)
+    if (normBody.length >= 20) {
+      const arr = contentOwners.get(normBody) || []
+      arr.push({ id: k.id, title: k.title })
+      contentOwners.set(normBody, arr)
+    }
+  }
+  const duplicateReasonById = new Map<string, string>()
+  for (const group of titleOwners.values()) {
+    if (group.length < 2) continue
+    for (const item of group) {
+      const peer = group.find((x) => x.id !== item.id)
+      if (peer) duplicateReasonById.set(item.id, `与「${peer.title}」标题重复`)
+    }
+  }
+  for (const group of contentOwners.values()) {
+    if (group.length < 2) continue
+    for (const item of group) {
+      if (duplicateReasonById.has(item.id)) continue
+      const peer = group.find((x) => x.id !== item.id)
+      if (peer) duplicateReasonById.set(item.id, `与「${peer.title}」正文高度雷同`)
+    }
+  }
   return {
     deadEntryIds,
     deadCount: deadEntryIds.size,
     conflictKwsById,
     conflictCount: conflictKwsById.size,
+    duplicateReasonById,
+    duplicateCount: duplicateReasonById.size,
   }
 })
 
@@ -213,6 +252,7 @@ const filteredKbEntries = computed(() => {
     if (kbStatusFilter.value === 'always' && !k.always_include) return false
     if (kbStatusFilter.value === 'dead' && !kbRecallHealth.value.deadEntryIds.has(k.id)) return false
     if (kbStatusFilter.value === 'conflict' && !kbRecallHealth.value.conflictKwsById.has(k.id)) return false
+    if (kbStatusFilter.value === 'duplicate' && !kbRecallHealth.value.duplicateReasonById.has(k.id)) return false
     if (kbCategoryFilter.value && (k.category || '').trim() !== kbCategoryFilter.value) return false
     if (!q) return true
     return (
@@ -309,12 +349,100 @@ async function batchDeleteSelectedKb() {
   }
 }
 
+/** 知识库分类治理跨模块实时引用预览（哪些自动回复规则 / 托管 Bot 绑定了该分类白名单） */
+const kbCatSourceRefs = computed(() => {
+  const src = kbCatSource.value.trim().toLowerCase()
+  if (!src) return { rules: [] as string[], bots: [] as string[] }
+  const rules: string[] = []
+  for (const r of store.autoReplyRules) {
+    if ((r.kb_categories || []).some((c) => c.trim().toLowerCase() === src)) {
+      rules.push(r.name || r.id)
+    }
+  }
+  const bots: string[] = []
+  for (const b of store.managedBots) {
+    if ((b.kb_categories || []).some((c) => c.trim().toLowerCase() === src)) {
+      bots.push(b.username ? `@${b.username}` : b.name)
+    }
+  }
+  return { rules, bots }
+})
+
+/** 批量导入文本实时预检（识别 JSON 数组/包装对象与 Markdown ## FAQ 分段条数，提前提示语法异常） */
+const kbImportPreview = computed(() => {
+  const raw = kbImportText.value.trim().replace(/^\uFEFF/, '').trim()
+  if (!raw) return null
+  let candidate = raw
+  if (candidate.startsWith('```')) {
+    const lines = candidate.split(/\r?\n/)
+    const first = (lines[0] || '').trim().toLowerCase()
+    const last = (lines[lines.length - 1] || '').trim()
+    if ((first === '```' || first === '```json') && last === '```') {
+      candidate = lines.slice(1, -1).join('\n').trim()
+    }
+  }
+  if (candidate.startsWith('[') || candidate.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(candidate)
+      const arr = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === 'object'
+          ? parsed.entries || parsed.items || parsed.kb || parsed.data
+          : null
+      if (!Array.isArray(arr)) {
+        return { mode: 'json' as const, count: 0, error: 'JSON 对象需包含 entries / items / kb 数组字段' }
+      }
+      const valid = arr.filter(
+        (x: any) => x && typeof x.title === 'string' && x.title.trim() && typeof x.content === 'string' && x.content.trim(),
+      ).length
+      return { mode: 'json' as const, count: Math.min(200, valid), total: arr.length, error: '' }
+    } catch (e: any) {
+      return { mode: 'json' as const, count: 0, error: `JSON 语法错误：${e?.message || '请检查括号与逗号'}` }
+    }
+  }
+  let inFence = false
+  let curHasTitle = false
+  let curBodyLen = 0
+  let count = 0
+  const flush = () => {
+    if (curHasTitle && curBodyLen > 0) count += 1
+    curHasTitle = false
+    curBodyLen = 0
+  }
+  for (const line of raw.split(/\r?\n/)) {
+    const l = line.trim()
+    if (l.startsWith('```')) {
+      inFence = !inFence
+      if (curHasTitle) curBodyLen += 1
+      continue
+    }
+    if (!inFence && /^#{1,3}\s+\S/.test(l)) {
+      flush()
+      curHasTitle = true
+      continue
+    }
+    if (!curHasTitle) continue
+    if (!inFence && /^(?:分类|关键词|category|keywords)[:：]/i.test(l)) continue
+    if (l) curBodyLen += l.length
+  }
+  flush()
+  return { mode: 'markdown' as const, count: Math.min(200, count), error: count === 0 ? '未检测到 `## 标题` + 正文段落' : '' }
+})
+
 function openKbCatModal(presetCategory?: string) {
   const firstCat = presetCategory || kbCategoryFilter.value || kbCategoriesWithCounts.value[0]?.category || ''
   kbCatAction.value = 'rename'
   kbCatSource.value = firstCat
   kbCatTarget.value = ''
   showKbCatModal.value = true
+  if (store.role !== 'support' && store.managedBots.length === 0) {
+    api
+      .listBots()
+      .then((res) => {
+        if (!isUnmounted && res?.bots) store.managedBots = res.bots
+      })
+      .catch(() => {})
+  }
 }
 
 async function submitKbCatManage() {
@@ -831,7 +959,7 @@ async function runKbTest() {
           </div>
           <!-- 知识库召回健康体检警示条（无异常时零噪音隐藏） -->
           <div
-            v-if="kbRecallHealth.deadCount > 0 || kbRecallHealth.conflictCount > 0"
+            v-if="kbRecallHealth.deadCount > 0 || kbRecallHealth.conflictCount > 0 || kbRecallHealth.duplicateCount > 0"
             class="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200"
           >
             <div class="flex flex-wrap items-center gap-2">
@@ -852,6 +980,14 @@ async function runKbTest() {
                 @click="kbStatusFilter = kbStatusFilter === 'conflict' ? 'all' : 'conflict'"
               >
                 {{ kbRecallHealth.conflictCount }} 条存在跨条目重词冲突
+              </button>
+              <button
+                v-if="kbRecallHealth.duplicateCount > 0"
+                type="button"
+                class="cursor-pointer rounded bg-violet-500/20 px-2 py-0.5 text-[11px] font-semibold text-violet-800 hover:bg-violet-500/30 dark:text-violet-200"
+                @click="kbStatusFilter = kbStatusFilter === 'duplicate' ? 'all' : 'duplicate'"
+              >
+                {{ kbRecallHealth.duplicateCount }} 条疑似重复 FAQ
               </button>
             </div>
             <button
@@ -878,6 +1014,7 @@ async function runKbTest() {
                     { k: 'disabled', l: '已停用' },
                     ...(kbRecallHealth.deadCount > 0 ? [{ k: 'dead', l: `无词 (${kbRecallHealth.deadCount})` }] : []),
                     ...(kbRecallHealth.conflictCount > 0 ? [{ k: 'conflict', l: `重词 (${kbRecallHealth.conflictCount})` }] : []),
+                    ...(kbRecallHealth.duplicateCount > 0 ? [{ k: 'duplicate', l: `重复 (${kbRecallHealth.duplicateCount})` }] : []),
                   ]"
                   :key="tab.k"
                   type="button"
@@ -1054,6 +1191,13 @@ async function runKbTest() {
                     :title="`与其他启用条目共用了相同关键词：${kbRecallHealth.conflictKwsById.get(k.id)?.join('、')}`"
                   >
                     重词：{{ kbRecallHealth.conflictKwsById.get(k.id)?.slice(0, 2).join('、') }}
+                  </span>
+                  <span
+                    v-if="kbRecallHealth.duplicateReasonById.has(k.id)"
+                    class="badge badge-purple"
+                    :title="kbRecallHealth.duplicateReasonById.get(k.id)"
+                  >
+                    疑似重复
                   </span>
                 </div>
                 <div v-if="canEditKb" class="flex items-center gap-1">
@@ -1268,6 +1412,26 @@ async function runKbTest() {
               {{ c.category }} <span class="tabular-nums opacity-75">({{ c.count }})</span>
             </button>
           </div>
+          <div
+            v-if="kbCatSource && (kbCatSourceRefs.rules.length > 0 || kbCatSourceRefs.bots.length > 0)"
+            class="flex flex-wrap items-center gap-1.5 rounded-[5px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-2.5 py-1.5 text-[11px] text-[var(--ink-secondary)]"
+          >
+            <span>联动引用（操作将自动同步更新）：</span>
+            <span
+              v-if="kbCatSourceRefs.rules.length > 0"
+              class="rounded bg-indigo-500/12 px-1.5 py-0.5 text-[10.5px] font-semibold text-indigo-700 dark:text-indigo-300"
+              :title="`自动回复规则：${kbCatSourceRefs.rules.join('、')}`"
+            >
+              自回规则 {{ kbCatSourceRefs.rules.length }}
+            </span>
+            <span
+              v-if="kbCatSourceRefs.bots.length > 0"
+              class="rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10.5px] font-semibold text-emerald-700 dark:text-emerald-300"
+              :title="`托管 Bot：${kbCatSourceRefs.bots.join('、')}`"
+            >
+              托管 Bot {{ kbCatSourceRefs.bots.length }}
+            </span>
+          </div>
         </div>
 
         <div v-if="kbCatAction === 'rename'" class="space-y-2">
@@ -1375,6 +1539,22 @@ async function runKbTest() {
             class="textarea mono text-xs"
             placeholder="## 套餐价格&#10;关键词：价格, 报价, 多少钱, USDT&#10;基础版 29U/月，专业版 79U/月，支持 USDT-TRC20。&#10;&#10;## 售后与退款&#10;关键词：退款, 售后&#10;开通前支持随时全额退款，7×24 在线技术协助。"
           ></textarea>
+          <div
+            v-if="kbImportPreview"
+            class="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-[5px] border px-2.5 py-1.5 text-[11px] tabular-nums"
+            :class="
+              kbImportPreview.error
+                ? 'border-amber-300/75 bg-amber-50/80 text-amber-900 dark:border-amber-500/35 dark:bg-amber-500/10 dark:text-amber-200'
+                : 'border-[var(--line-subtle)] bg-[var(--surface-alt)] text-[var(--ink-secondary)]'
+            "
+          >
+            <span v-if="kbImportPreview.error">⚠ {{ kbImportPreview.error }}</span>
+            <span v-else>
+              已识别 <strong>{{ kbImportPreview.mode === 'json' ? 'JSON' : 'Markdown FAQ' }}</strong>
+              · 预计导入 <strong class="text-emerald-700 dark:text-emerald-300">{{ kbImportPreview.count }}</strong> 条有效知识条目
+              <span v-if="kbImportPreview.count >= 200" class="text-amber-700 dark:text-amber-300">（单次上限 200 条）</span>
+            </span>
+          </div>
         </div>
         <div class="flex justify-end gap-2">
           <button type="button" class="btn" :disabled="kbImporting || kbAiExtracting" @click="showKbImportModal = false">取消</button>

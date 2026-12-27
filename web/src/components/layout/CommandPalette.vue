@@ -109,11 +109,17 @@ const items = computed<PaletteEntry[]>(() => {
   // 定时计划快搜（无搜索词时展示前 6 条，输入关键字时跨全部计划检索）
   if (canOpenTasks) {
     for (const j of q ? store.schedules : store.schedules.slice(0, 6)) {
+      const stateLabel = j.enabled
+        ? '已启用'
+        : (j.last_status || '').includes('自动熔断暂停')
+          ? '已熔断暂停'
+          : '已暂停'
+      const streakHint = (j.consecutive_failures || 0) > 0 ? ` · 连败 ${j.consecutive_failures} 次` : ''
       list.push({
         id: `sched:${j.id}`,
         group: '定时计划',
         title: j.name,
-        desc: `${j.enabled ? '已启用' : '已暂停'} · ${j.schedule_kind === 'daily' ? `每日 ${j.daily_time}` : j.run_at}`,
+        desc: `${stateLabel}${streakHint} · ${j.schedule_kind === 'daily' ? `每日 ${j.daily_time}` : j.run_at}`,
         run: () => {
           store.tasksOpenSection = 'schedules'
           store.tasksSchedSearch = j.name
@@ -172,6 +178,41 @@ const items = computed<PaletteEntry[]>(() => {
 
   // 高频子模块直达
   if (store.role !== 'support') {
+    const circuitBrokenCount = store.schedules.filter(
+      (j) =>
+        !j.enabled &&
+        ((j.last_status || '').includes('自动熔断暂停') || (j.consecutive_failures || 0) >= 3),
+    ).length
+    if (canOpenTasks) {
+      list.push({
+        id: 'sub:circuit_broken_schedules',
+        group: '子模块直达',
+        title: `已熔断暂停的定时计划排查与一键恢复${circuitBrokenCount > 0 ? `（${circuitBrokenCount} 条熔断）` : ''}`,
+        desc: '直达定时计划页筛选连续失败 ≥3 次自动熔断暂停的任务，支持查看失败原因并一键批量解除熔断重启',
+        run: () => {
+          store.tasksOpenSection = 'schedules'
+          store.tasksSchedStatus = 'circuit_broken'
+          emit('select-tab', 'tasks')
+        },
+      })
+    }
+    const degradedRolesCount = store.accountRoles.filter((r) => {
+      if (!r.enabled) return false
+      if ((r.last_status || '').includes('失败') || (r.last_status || '').includes('异常')) return true
+      if ((r.degraded_sources || 0) > 0) return true
+      if ((r.membership_gap_count || 0) > 0) return true
+      return false
+    }).length
+    list.push({
+      id: 'sub:degraded_account_roles',
+      group: '子模块直达',
+      title: `异常/缺群账号角色排查${degradedRolesCount > 0 ? `（${degradedRolesCount} 个待处理）` : ''}`,
+      desc: '直达账号角色矩阵聚焦运行报错、采集源连续异常或执行账号未入目标群的角色方案',
+      run: () => {
+        store.rolesPresetStatus = 'degraded'
+        emit('select-tab', 'roles')
+      },
+    })
     list.push(
       {
         id: 'sub:proxy_pool',
@@ -312,22 +353,52 @@ const items = computed<PaletteEntry[]>(() => {
         },
       },
       {
+        id: 'sub:write_blocked_groups',
+        group: '子模块直达',
+        title: '近 7 日禁言/拒发群筛查与一键解除跳过',
+        desc: '统一查看在活跃角色、批量群发或频道搬运中被 Telegram 拒绝发言的账号-群并支持单号或整群一键解除',
+        run: () => {
+          store.groupDirPresetFilter = { scope: 'write_blocked' }
+          emit('select-tab', 'group_directory')
+        },
+      },
+      {
+        id: 'sub:quota_exhausted_accounts',
+        group: '子模块直达',
+        title: '今日安全配额触顶账号排查',
+        desc: '一键筛选今日私信、群发、加群或拉人配额已触顶的活跃账号，及时分流或扩容号池',
+        run: () => {
+          store.accountsPresetFilter = { status: 'quota_exhausted' }
+          emit('select-tab', 'accounts')
+        },
+      },
+      {
+        id: 'sub:bot_matrix_overlap',
+        group: '子模块直达',
+        title: '多 Bot 矩阵增长漏斗、横向排行与跨 Bot 重合客户分析',
+        desc: '对比全部托管 Bot 的近 14 天新增趋势、留存率、全矩阵去重独立受众、跨 Bot 重合 VIP 客户与一键 CSV 导出',
+        run: () => {
+          store.botsPresetAction = { openMatrixAnalytics: true }
+          emit('select-tab', 'bots')
+        },
+      },
+      {
+        id: 'sub:self_heal_logs',
+        group: '子模块直达',
+        title: '自愈与熔断自动化运维流水（代理热迁移 / 定时熔断 / CRM 治理）',
+        desc: '直达日志审计中心并自动聚焦代理池自动故障转移、定时计划连败熔断与热备接管流水',
+        run: () => {
+          store.logsPresetFilter = { quickPreset: 'self_heal', autoQuery: true }
+          emit('select-tab', 'logs')
+        },
+      },
+      {
         id: 'sub:bots_global_events',
         group: '子模块直达',
         title: '全矩阵多 Bot 聚合实时监控大屏',
         desc: '跨全部授权 Bot 实时查看用户来信、入群申请人工审批、防广告拦截与一键快捷回复',
         run: () => {
           store.botsPresetAction = { openGlobalFeed: true }
-          emit('select-tab', 'bots')
-        },
-      },
-      {
-        id: 'sub:bots_matrix_analytics',
-        group: '子模块直达',
-        title: '全矩阵多 Bot 运营增长漏斗与横向对比排行',
-        desc: '对比全部托管 Bot 的近 14 天新增趋势、活跃留存率、流失预警与一键 CSV 报表导出',
-        run: () => {
-          store.botsPresetAction = { openMatrixAnalytics: true }
           emit('select-tab', 'bots')
         },
       },
@@ -422,6 +493,20 @@ const items = computed<PaletteEntry[]>(() => {
   }
 
   if (store.role !== 'support') {
+    const abnormalBots = store.managedBots.filter((b) => b.status === 'Token异常')
+    if (abnormalBots.length > 0) {
+      const firstBad = abnormalBots[0]
+      list.push({
+        id: 'sub:bots_token_error',
+        group: '子模块直达',
+        title: `Token 异常 Bot 紧急排查与换绑（${abnormalBots.length} 个异常）`,
+        desc: `直达首个 Token 失效 Bot「${firstBad.username ? '@' + firstBad.username : firstBad.name}」核验或更换新 Token 恢复托管`,
+        run: () => {
+          store.botsPresetAction = { botId: firstBad.id }
+          emit('select-tab', 'bots')
+        },
+      })
+    }
     for (const bot of store.managedBots) {
       const handle = bot.username ? `@${bot.username}` : ''
       const tagsPart =

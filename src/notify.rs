@@ -992,6 +992,33 @@ pub async fn send_notification(
     Ok(delivered.join("，"))
 }
 
+/// 为 OpenAI 兼容网关自动补全 `/chat/completions` 路径：
+/// 许多用户直接复制 SDK 的 Base URL（如 `https://api.openai.com/v1`、`https://api.deepseek.com/v1`、
+/// `https://openrouter.ai/api/v1`、`https://dashscope.aliyuncs.com/compatible-mode/v1`、`http://ollama:11434/v1`），
+/// 当路径精确命中常见兼容根路径时自动补齐 `/chat/completions`，避免收到莫名 404；自定义完整端点原样保留。
+pub(crate) fn resolve_openai_chat_completions_url(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    if let Ok(mut parsed) = Url::parse(trimmed) {
+        let path_trim = parsed.path().trim_end_matches('/');
+        let path_lower = path_trim.to_ascii_lowercase();
+        let is_known_base = matches!(
+            path_lower.as_str(),
+            "/v1"
+                | "/api/v1"
+                | "/openai/v1"
+                | "/v1beta/openai"
+                | "/compatible-mode/v1"
+                | "/api/paas/v4"
+                | "/api/v3"
+        );
+        if is_known_base {
+            parsed.set_path(&format!("{path_trim}/chat/completions"));
+            return parsed.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
 /// 借助全局配置的 OpenAI 兼容或 DeepL API 为客服收件箱提供多语实时翻译（强制 SSRF 校验并遵循全局代理）。
 pub async fn translate_text_with_settings(
     settings: &AppSettings,
@@ -1115,8 +1142,9 @@ pub async fn translate_text_with_settings(
             }
         ]
     });
+    let chat_url = resolve_openai_chat_completions_url(api_url);
     let mut req_builder = client
-        .post(api_url)
+        .post(&chat_url)
         .timeout(Duration::from_secs(20))
         .json(&payload);
     if !api_key.is_empty() {
@@ -1394,7 +1422,8 @@ pub async fn generate_ai_auto_reply(
             "AI 智能回复需在系统设置中选择 OpenAI 兼容协议（DeepL 仅支持翻译）",
         ));
     }
-    let api_url = settings.translate_api_url.trim();
+    let api_url_owned = resolve_openai_chat_completions_url(settings.translate_api_url.trim());
+    let api_url = api_url_owned.as_str();
     if api_url.is_empty() {
         return Err(AppError::bad_request("未配置 OpenAI 兼容 API 地址"));
     }
@@ -1647,7 +1676,8 @@ pub async fn generate_copy_variants(
     if src.is_empty() {
         return Err(AppError::bad_request("请先填写原始主文案后再使用 AI 扩写变体"));
     }
-    let api_url = settings.translate_api_url.trim();
+    let api_url_owned = resolve_openai_chat_completions_url(settings.translate_api_url.trim());
+    let api_url = api_url_owned.as_str();
     if api_url.is_empty() {
         return Err(AppError::bad_request("未配置 OpenAI 兼容 API 地址"));
     }
@@ -1709,6 +1739,153 @@ pub async fn generate_copy_variants(
         return Err(AppError::bad_request("未能从 AI 响应中解析出有效文案变体，请重试"));
     }
     Ok(variants)
+}
+
+/// 纯函数：清洗 AI 生成的暖群话术并与现有话术池去重（忽略大小写/空白/标点），返回去重后的新增短句列表。
+pub(crate) fn merge_generated_engage_scripts(
+    existing: &[String],
+    generated: &[String],
+    max_new: usize,
+) -> Vec<String> {
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !c.is_whitespace() && !c.is_ascii_punctuation() && !"，。！？、；：“”‘’（）【】《》".contains(*c))
+            .flat_map(|c| c.to_lowercase())
+            .collect()
+    };
+    let mut seen: std::collections::HashSet<String> = existing
+        .iter()
+        .map(|s| norm(s))
+        .filter(|k| !k.is_empty())
+        .collect();
+    let mut out = Vec::new();
+    for raw in generated {
+        let cleaned = raw
+            .trim()
+            .trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | '、' | ')' | '-' | '*' | '•' | ' '))
+            .trim()
+            .trim_matches('"')
+            .trim_matches('“')
+            .trim_matches('”')
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(180)
+            .collect::<String>();
+        if cleaned.chars().count() < 2 {
+            continue;
+        }
+        let key = norm(&cleaned);
+        if key.is_empty() || !seen.insert(key) {
+            continue;
+        }
+        out.push(cleaned);
+        if out.len() >= max_new {
+            break;
+        }
+    }
+    out
+}
+
+/// 借助全局 OpenAI 兼容大模型为「活跃气氛员」角色批量扩写/生成一批口语化暖群话术（自动规避与现有话术池重复）。
+pub async fn generate_role_engage_scripts(
+    settings: &AppSettings,
+    persona: &str,
+    existing_scripts: &[String],
+    count: usize,
+) -> AppResult<Vec<String>> {
+    if !settings.translate_enabled {
+        return Err(AppError::bad_request(
+            "请先在「系统设置 → AI 大模型与多语翻译引擎」中开启并配置 OpenAI 兼容接口",
+        ));
+    }
+    if settings.translate_provider.trim().eq_ignore_ascii_case("deepl") {
+        return Err(AppError::bad_request(
+            "AI 扩写暖群话术需使用 OpenAI 兼容协议（DeepL 仅支持翻译）",
+        ));
+    }
+    let api_url_owned = resolve_openai_chat_completions_url(settings.translate_api_url.trim());
+    let api_url = api_url_owned.as_str();
+    if api_url.is_empty() {
+        return Err(AppError::bad_request("未配置 OpenAI 兼容 API 地址"));
+    }
+    validate_webhook_url(api_url)?;
+    let api_key = settings.translate_api_key.trim();
+    if api_key.chars().any(|c| c.is_control()) {
+        return Err(AppError::bad_request("翻译 / AI API Key 不能包含换行或控制字符"));
+    }
+    validate_webhook_resolved_ips(api_url).await?;
+
+    let n = count.clamp(3, 15);
+    let model = if settings.translate_model.trim().is_empty() {
+        "gpt-4o-mini"
+    } else {
+        settings.translate_model.trim()
+    };
+    let clean_persona: String = persona.trim().chars().take(600).collect();
+    let persona_desc = if clean_persona.is_empty() {
+        "热情友善、说话自然的普通群友，偶尔抛话题或附和讨论，不发硬广".to_string()
+    } else {
+        clean_persona
+    };
+    let existing_sample: String = existing_scripts
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .take(25)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let user_prompt = if existing_sample.is_empty() {
+        format!("请根据人设「{persona_desc}」，生成 {n} 条自然口语化的 Telegram 群聊暖场/互动短句。")
+    } else {
+        format!(
+            "角色人设：{persona_desc}\n\n已有话术池（请勿重复以下意思与句式）：\n{existing_sample}\n\n请新生成 {n} 条风格一致但句式和话题全新的暖群短句。"
+        )
+    };
+    let sys_prompt = format!(
+        "你是资深 Telegram 社群运营专家，负责为「群活跃气氛员」编写高度拟人、自然口语化的群聊短句。\n\
+        硬性要求：\n\
+        1. 每条控制在 6–40 个字之间，像真实群友随口聊天（可适度使用 Spintax 如 {{早安|上午好}} 或 1 个常见 Emoji），禁止官腔、禁止推销硬广；\n\
+        2. 覆盖不同场景（开场问候、抛轻松话题、回应点赞、行业/日常闲聊过渡）；\n\
+        3. 绝不与用户提供的已有话术重复；\n\
+        4. 仅输出标准 JSON 字符串数组（例如 [\"短句1\", \"短句2\", ...]），不要输出编号、解释或 Markdown 代码块以外的文字。"
+    );
+
+    let payload = json!({
+        "model": model,
+        "temperature": 0.85,
+        "max_tokens": 1200,
+        "messages": [
+            { "role": "system", "content": sys_prompt },
+            { "role": "user", "content": user_prompt }
+        ]
+    });
+
+    let client = build_http_client_for_url(settings, api_url)?;
+    let mut req = client.post(api_url).json(&payload);
+    if !api_key.is_empty() {
+        req = req.bearer_auth(api_key);
+    }
+    let resp = tokio::time::timeout(Duration::from_secs(24), req.send())
+        .await
+        .map_err(|_| AppError::bad_request("AI 扩写暖群话术超时 (24s)"))?
+        .map_err(|e| AppError::bad_request(format!("AI 接口请求失败: {}", e.without_url())))?;
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let snippet = read_bounded_error_snippet(resp, 160).await;
+        return Err(AppError::bad_request(format!("AI 接口返回 HTTP {code}: {snippet}")));
+    }
+    let val = read_bounded_json(resp, "AI 响应", 15).await?;
+    let content = extract_openai_message_text(&val)
+        .ok_or_else(|| AppError::bad_request("AI 接口未返回有效暖群话术"))?;
+    let raw_list = parse_ai_variants_response(&content, n + 4);
+    let merged = merge_generated_engage_scripts(existing_scripts, &raw_list, n);
+    if merged.is_empty() {
+        return Err(AppError::bad_request(
+            "AI 生成的话术与现有池全部重复或解析为空，请调整人设后重试",
+        ));
+    }
+    Ok(merged)
 }
 
 /// 生成「每日运营战报」标题与正文（汇总今日群发/私信/加群成效、CRM 漏斗、号池健康、代理池风险与客服工作量）。
@@ -2016,7 +2193,7 @@ pub fn build_daily_digest_report(storage: &Storage) -> AppResult<(String, String
         lines.push(role_line);
     }
 
-    // 实时盲区雷达（未命中高频私信问题 + 7×24 频道搬运连续报错监听源）
+    // 实时盲区雷达（未命中高频私信问题 + 7×24 频道搬运报错 + 配额触顶 + 冷却高意向线索 + 跨模块禁言拒发群）
     let unmatched_high_freq = storage
         .list_auto_reply_unmatched()
         .unwrap_or_default()
@@ -2029,7 +2206,63 @@ pub fn build_daily_digest_report(storage: &Storage) -> AppResult<(String, String
         .into_iter()
         .filter(|s| s.consecutive_errors >= 2)
         .count();
-    if unmatched_high_freq > 0 || broken_relay_sources > 0 {
+    let now_local = chrono::Local::now().naive_local();
+    let settings = storage.get_settings().unwrap_or_default();
+    let today_quotas = storage
+        .get_daily_quotas_for_day(&today_str)
+        .unwrap_or_default();
+    let quota_exhausted_accounts = crate::api::system::count_quota_exhausted_accounts(
+        &accounts,
+        &today_quotas,
+        &settings,
+        now_local,
+    );
+    let cooling_hot_leads = crate::scheduler::select_due_silent_lead_targets_with_options(
+        storage,
+        48,
+        100,
+        "",
+        1000,
+        65,
+        true,
+        "intent_desc",
+        now_local,
+    )
+    .len();
+    let wb_entries = storage.get_engage_write_blocks();
+    let wb_pairs = wb_entries.len();
+    let wb_groups: std::collections::HashSet<i64> = wb_entries.keys().map(|(_, gid)| *gid).collect();
+    let all_scheds_digest = storage.list_scheduled_jobs().unwrap_or_default();
+    let circuit_broken_schedules = all_scheds_digest
+        .iter()
+        .filter(|j| !j.enabled && j.last_status.contains("自动熔断暂停"))
+        .count();
+    let degraded_role_sources: usize = storage
+        .list_all_role_source_health()
+        .unwrap_or_default()
+        .values()
+        .flat_map(|v| v.iter())
+        .filter(|r| r.consecutive_failures >= 2)
+        .count();
+    let depleted_standby = crate::api::system::detect_depleted_standby_pools(
+        &accounts,
+        &all_scheds_digest,
+        &storage.list_relay_presets().unwrap_or_default(),
+        &storage.list_tasks(None).unwrap_or_default(),
+        &account_roles,
+    );
+    let role_membership_gaps =
+        crate::api::system::count_role_membership_gaps(storage, &accounts, &account_roles);
+    if unmatched_high_freq > 0
+        || broken_relay_sources > 0
+        || quota_exhausted_accounts > 0
+        || cooling_hot_leads > 0
+        || !wb_groups.is_empty()
+        || !depleted_standby.is_empty()
+        || role_membership_gaps > 0
+        || circuit_broken_schedules > 0
+        || degraded_role_sources > 0
+    {
         let mut alerts = Vec::new();
         if unmatched_high_freq > 0 {
             alerts.push(format!("高频未命中私信盲区 {unmatched_high_freq} 类"));
@@ -2037,7 +2270,61 @@ pub fn build_daily_digest_report(storage: &Storage) -> AppResult<(String, String
         if broken_relay_sources > 0 {
             alerts.push(format!("7×24 搬运连续报错监听源 {broken_relay_sources} 个"));
         }
+        if quota_exhausted_accounts > 0 {
+            alerts.push(format!("今日安全配额触顶账号 {quota_exhausted_accounts} 个"));
+        }
+        if cooling_hot_leads > 0 {
+            alerts.push(format!("超48h冷却高意向线索 {cooling_hot_leads} 条"));
+        }
+        if !wb_groups.is_empty() {
+            alerts.push(format!(
+                "近7日禁言拒发群 {} 个({wb_pairs}对)",
+                wb_groups.len()
+            ));
+        }
+        if !depleted_standby.is_empty() {
+            let tags_preview = depleted_standby
+                .iter()
+                .take(3)
+                .map(|(t, _)| format!("#{t}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            alerts.push(format!(
+                "枯竭热备池 {} 个({tags_preview})",
+                depleted_standby.len()
+            ));
+        }
+        if role_membership_gaps > 0 {
+            alerts.push(format!("角色缺群 {role_membership_gaps} 处"));
+        }
+        if circuit_broken_schedules > 0 {
+            alerts.push(format!("定时熔断暂停 {circuit_broken_schedules} 条"));
+        }
+        if degraded_role_sources > 0 {
+            alerts.push(format!("收集员降级源 {degraded_role_sources} 个"));
+        }
         lines.push(format!("⚠️ 运维盲区提醒：{}", alerts.join(" · ")));
+    }
+    if let Some(patrol) = storage
+        .get_meta_value(crate::api::system::proxies::PROXY_PATROL_LAST_SUMMARY_META_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .filter(|v| v.is_object())
+    {
+        let checked_at = patrol["checked_at"].as_str().unwrap_or("");
+        let fail_cnt = patrol["fail_count"].as_u64().unwrap_or(0);
+        let migrated = patrol["migrated_accounts"].as_u64().unwrap_or(0);
+        if checked_at.starts_with(&today_str) || fail_cnt > 0 || migrated > 0 {
+            lines.push(format!(
+                "🛡️ 代理池巡检自愈：健康 {}/{} · 失联 {} · 自动热迁 {} 号 ({})",
+                patrol["ok_count"].as_u64().unwrap_or(0),
+                patrol["total"].as_u64().unwrap_or(0),
+                fail_cnt,
+                migrated,
+                if checked_at.is_empty() { "-" } else { checked_at },
+            ));
+        }
     }
 
     let title = format!("每日运营战报 ({today_str})");
@@ -2056,7 +2343,8 @@ pub async fn rewrite_relay_text_with_ai(
     if settings.translate_provider.trim().eq_ignore_ascii_case("deepl") {
         return Err(AppError::bad_request("频道 AI 洗稿需使用 OpenAI 兼容协议"));
     }
-    let api_url = settings.translate_api_url.trim();
+    let api_url_owned = resolve_openai_chat_completions_url(settings.translate_api_url.trim());
+    let api_url = api_url_owned.as_str();
     if api_url.is_empty() {
         return Err(AppError::bad_request("未配置 OpenAI 兼容 API 地址"));
     }
@@ -2289,7 +2577,8 @@ pub async fn generate_ai_personas(
             "AI 人设生成需使用 OpenAI 兼容协议，暂不支持 DeepL",
         ));
     }
-    let api_url = settings.translate_api_url.trim();
+    let api_url_owned = resolve_openai_chat_completions_url(settings.translate_api_url.trim());
+    let api_url = api_url_owned.as_str();
     if api_url.is_empty() {
         return Err(AppError::bad_request("未配置 OpenAI 兼容 API 地址"));
     }
@@ -2517,7 +2806,8 @@ pub async fn extract_kb_entries_with_ai(
             "AI 文档拆解 FAQ 需使用 OpenAI 兼容协议，暂不支持 DeepL",
         ));
     }
-    let api_url = settings.translate_api_url.trim();
+    let api_url_owned = resolve_openai_chat_completions_url(settings.translate_api_url.trim());
+    let api_url = api_url_owned.as_str();
     if api_url.is_empty() {
         return Err(AppError::bad_request("未配置 OpenAI 兼容 API 地址"));
     }
@@ -2876,10 +3166,13 @@ pub fn emit_business_event_async(
         tracing::warn!("business event webhook queue full ({MAX_EVENT_PENDING}), dropping [{event}]");
         return;
     };
+    let Ok(rt_handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
     let sem = Arc::clone(
         EVENT_SEM.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_EVENT_CONCURRENCY))),
     );
-    tokio::spawn(async move {
+    rt_handle.spawn(async move {
         let _pending = pending_guard;
         let Ok(_permit) = sem.acquire_owned().await else {
             return;
@@ -3113,7 +3406,8 @@ pub async fn summarize_inbox_conversation(
     if recent_turns.is_empty() {
         return Err(AppError::bad_request("当前对话暂无可总结的文本消息"));
     }
-    let api_url = settings.translate_api_url.trim();
+    let api_url_owned = resolve_openai_chat_completions_url(settings.translate_api_url.trim());
+    let api_url = api_url_owned.as_str();
     if api_url.is_empty() {
         return Err(AppError::bad_request("未配置 OpenAI 兼容 API 地址"));
     }
@@ -3305,7 +3599,8 @@ pub async fn generate_role_group_chat_reply(
     if settings.translate_provider.trim().eq_ignore_ascii_case("deepl") {
         return Err(AppError::bad_request("气氛活跃 AI 拟人发言需配置 OpenAI 兼容模型"));
     }
-    let api_url = settings.translate_api_url.trim();
+    let api_url_owned = resolve_openai_chat_completions_url(settings.translate_api_url.trim());
+    let api_url = api_url_owned.as_str();
     if api_url.is_empty() {
         return Err(AppError::bad_request("未配置 OpenAI 兼容 API 地址"));
     }
@@ -3345,7 +3640,7 @@ pub async fn generate_role_group_chat_reply(
             .map(|s| s.chars().take(80).collect())
             .collect();
         sys_parts.push(format!(
-            "【本轮已发过的内容（请换新角度/新话题，切勿重复）】\n- {}",
+            "【你近期在本群已发过的内容（请换新角度/新话题，切勿重复或改写复读）】\n- {}",
             avoid.join("\n- ")
         ));
     }
@@ -3419,7 +3714,8 @@ pub async fn generate_role_daily_digest(
     if items.is_empty() {
         return Err(AppError::bad_request("暂无可整理的采集素材"));
     }
-    let api_url = settings.translate_api_url.trim();
+    let api_url_owned = resolve_openai_chat_completions_url(settings.translate_api_url.trim());
+    let api_url = api_url_owned.as_str();
     if api_url.is_empty() {
         return Err(AppError::bad_request("未配置 OpenAI 兼容 API 地址"));
     }
@@ -3541,7 +3837,8 @@ pub async fn polish_support_draft_with_ai(
             "AI 草稿润色需使用 OpenAI 兼容大模型协议（DeepL 仅支持翻译）",
         ));
     }
-    let api_url = settings.translate_api_url.trim();
+    let api_url_owned = resolve_openai_chat_completions_url(settings.translate_api_url.trim());
+    let api_url = api_url_owned.as_str();
     if api_url.is_empty() {
         return Err(AppError::bad_request("未配置 OpenAI 兼容 API 地址"));
     }

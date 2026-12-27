@@ -26,6 +26,7 @@ import {
   Search,
   Send,
   ShieldBan,
+  ShieldCheck,
   Sparkles,
   Tag,
   Trash2,
@@ -51,7 +52,15 @@ import TargetPickerModal from '../components/TargetPickerModal.vue'
 import LeadFollowupScheduleModal from '../components/leads/LeadFollowupScheduleModal.vue'
 import LeadImportModal from '../components/leads/LeadImportModal.vue'
 import { useEscapeKey } from '../composables/useEscapeKey'
-import { askConfirm, refreshAutoReplyRules, refreshSchedules, store, toast } from '../stores/app'
+import {
+  askConfirm,
+  refreshAccountRoles,
+  refreshAutoReplyRules,
+  refreshSchedules,
+  store,
+  toast,
+} from '../stores/app'
+import { timelineEventMeta } from '../utils/chatFormat'
 
 const emit = defineEmits<{ (e: 'navigate', tab: string): void }>()
 
@@ -200,6 +209,88 @@ function openFollowupSchedModal() {
   showFollowupSched.value = true
 }
 
+// ---- CRM 线索库智能体检与一键去重/冷线索治理弹窗 ----
+const showHygieneModal = ref(false)
+const hygieneBusy = ref(false)
+const hygieneMergeDups = ref(true)
+const hygieneSyncBl = ref(true)
+const hygieneArchiveCold = ref(false)
+const hygieneMinFollowups = ref(3)
+const hygieneStaleDays = ref(30)
+const hygieneReport = ref<{
+  total_scanned: number
+  duplicate_groups_count: number
+  duplicate_extra_rows: number
+  duplicate_samples: {
+    username: string
+    winner_id: number
+    winner_status: string
+    loser_ids: number[]
+    count: number
+  }[]
+  blacklisted_unsynced_count: number
+  exhausted_cold_count: number
+  merged_rows: number
+  synced_blacklisted: number
+  archived_exhausted: number
+  total_after: number
+} | null>(null)
+
+async function scanLeadPoolHygiene() {
+  if (hygieneBusy.value) return
+  hygieneBusy.value = true
+  try {
+    const res = await api.runLeadPoolHygiene({
+      dry_run: true,
+      merge_duplicates: true,
+      sync_blacklisted: true,
+      archive_exhausted: true,
+      exhausted_min_followups: Math.max(1, Math.min(20, Number(hygieneMinFollowups.value) || 3)),
+      exhausted_stale_days: Math.max(1, Math.min(365, Number(hygieneStaleDays.value) || 30)),
+    })
+    if (!isUnmounted) hygieneReport.value = res
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '扫描线索库健康状态失败', 'error')
+  } finally {
+    if (!isUnmounted) hygieneBusy.value = false
+  }
+}
+
+function openHygieneModal() {
+  showHygieneModal.value = true
+  void scanLeadPoolHygiene()
+}
+
+async function applyLeadPoolHygiene() {
+  if (hygieneBusy.value) return
+  if (!hygieneMergeDups.value && !hygieneSyncBl.value && !hygieneArchiveCold.value) {
+    return toast('请至少勾选一项要执行的治理操作', 'info')
+  }
+  hygieneBusy.value = true
+  try {
+    const res = await api.runLeadPoolHygiene({
+      dry_run: false,
+      merge_duplicates: hygieneMergeDups.value,
+      sync_blacklisted: hygieneSyncBl.value,
+      archive_exhausted: hygieneArchiveCold.value,
+      exhausted_min_followups: Math.max(1, Math.min(20, Number(hygieneMinFollowups.value) || 3)),
+      exhausted_stale_days: Math.max(1, Math.min(365, Number(hygieneStaleDays.value) || 30)),
+    })
+    if (isUnmounted) return
+    hygieneReport.value = res
+    toast(
+      `线索库治理完成：合并重复 ${res.merged_rows} 条 · 对齐黑名单 ${res.synced_blacklisted} 条 · 归档冷线索 ${res.archived_exhausted} 条`,
+      'success',
+    )
+    await loadLeadPool(false)
+    await scanLeadPoolHygiene()
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '执行线索库治理失败', 'error')
+  } finally {
+    if (!isUnmounted) hygieneBusy.value = false
+  }
+}
+
 function openImportModal() {
   showImportModal.value = true
 }
@@ -253,6 +344,42 @@ const otherMergeLeadTags = computed(() =>
   ),
 )
 
+/** CRM 线索标签跨模块实时引用预览（自动回复入池标签 / 定时沉默追单筛选 / 拉群角色筛选与自动打标），避免改名或清空误伤自动化链路。 */
+const leadTagRefPreviewMap = computed(() => {
+  const map = new Map<string, { rules: string[]; schedules: string[]; roles: string[] }>()
+  const ensure = (raw?: string) => {
+    const clean = (raw || '').trim().replace(/^#+/, '').trim().toLowerCase()
+    if (!clean) return null
+    let rec = map.get(clean)
+    if (!rec) {
+      rec = { rules: [], schedules: [], roles: [] }
+      map.set(clean, rec)
+    }
+    return rec
+  }
+  for (const r of store.autoReplyRules) {
+    const rec = ensure(r.auto_lead_tag)
+    if (rec) rec.rules.push(r.name || r.id)
+  }
+  for (const j of store.schedules) {
+    if (j.job_type !== 'lead_followup') continue
+    const rec = ensure(typeof j.payload?.tag_filter === 'string' ? j.payload.tag_filter : '')
+    if (rec) rec.schedules.push(j.name || j.id)
+  }
+  for (const role of store.accountRoles) {
+    const label = role.name || role.id
+    const recFilter = ensure(role.invite_lead_tag)
+    if (recFilter && !recFilter.roles.includes(label)) recFilter.roles.push(label)
+    const recMark = ensure(role.invite_mark_lead_tag)
+    if (recMark && !recMark.roles.includes(label)) recMark.roles.push(label)
+  }
+  return map
+})
+
+function leadTagRefs(tag: string) {
+  return leadTagRefPreviewMap.value.get(tag.trim().replace(/^#+/, '').trim().toLowerCase()) || null
+}
+
 function openLeadTagManager() {
   manageLeadFromTag.value = poolTagFilter.value.trim() || knownPoolTags.value[0]?.tag || ''
   manageLeadToTag.value = ''
@@ -288,6 +415,7 @@ async function submitRenameLeadTag() {
     const extras: string[] = []
     if (res.updated_rules > 0) extras.push(`${res.updated_rules} 条自动回复规则`)
     if (res.updated_schedules > 0) extras.push(`${res.updated_schedules} 条定时追单计划`)
+    if ((res.updated_roles || 0) > 0) extras.push(`${res.updated_roles} 套拉群账号角色`)
     const extraText = extras.length > 0 ? `，同步更新 ${extras.join('、')}` : ''
     toast(
       `已将线索标签 #${res.from_tag} 改名/合并为 #${res.to_tag}（更新 ${res.updated_leads} 条线索${extraText}）`,
@@ -298,6 +426,7 @@ async function submitRenameLeadTag() {
     const postRefresh: Promise<unknown>[] = [loadLeadPool(true)]
     if (res.updated_rules > 0) postRefresh.push(refreshAutoReplyRules().catch(() => {}))
     if (res.updated_schedules > 0) postRefresh.push(refreshSchedules().catch(() => {}))
+    if ((res.updated_roles || 0) > 0) postRefresh.push(refreshAccountRoles().catch(() => {}))
     await Promise.all(postRefresh)
   } catch (e: any) {
     if (!isUnmounted) toast(e?.message || '线索标签改名/合并失败', 'error')
@@ -310,9 +439,18 @@ async function submitDeleteLeadTag(tag: string, count: number) {
   if (manageLeadTagBusy.value) return
   manageLeadTagBusy.value = true
   try {
+    const refs = leadTagRefs(tag)
+    const refParts: string[] = []
+    if (refs?.rules.length) refParts.push(`${refs.rules.length} 条自动回复规则`)
+    if (refs?.schedules.length) refParts.push(`${refs.schedules.length} 条定时追单计划`)
+    if (refs?.roles.length) refParts.push(`${refs.roles.length} 套拉群账号角色`)
+    const refWarn =
+      refParts.length > 0
+        ? `\n⚠️ 当前仍有 ${refParts.join('、')} 正在引用此标签，清空不会改动上述配置，请随后核查或改用「改名 / 合并」。`
+        : '\n本操作不会自动改动自动回复规则、定时追单或角色配置。'
     const ok = await askConfirm({
       title: `全库清空线索标签 #${tag}`,
-      message: `将清除全库 ${count} 条线索上的标签 #${tag}（线索记录、状态与跟进备注不受影响）。\n本操作不会自动改动自动回复规则或定时追单配置。确认继续？`,
+      message: `将清除全库 ${count} 条线索上的标签 #${tag}（线索记录、状态与跟进备注不受影响）。${refWarn}\n确认继续？`,
       confirmText: '确认全库清空',
       danger: true,
     })
@@ -330,6 +468,7 @@ async function submitDeleteLeadTag(tag: string, count: number) {
     const warns: string[] = []
     if (res.remaining_rule_refs > 0) warns.push(`${res.remaining_rule_refs} 条自动回复规则`)
     if (res.remaining_schedule_refs > 0) warns.push(`${res.remaining_schedule_refs} 条定时追单计划`)
+    if ((res.remaining_role_refs || 0) > 0) warns.push(`${res.remaining_role_refs} 套拉群账号角色`)
     const warnText = warns.length > 0 ? `（另有 ${warns.join('、')} 仍引用此标签，请按需核查）` : ''
     toast(`已从 ${res.updated_leads} 条线索移除标签 #${res.from_tag}${warnText}`, 'success')
     if (manageLeadFromTag.value.toLowerCase() === tag.toLowerCase()) {
@@ -1807,6 +1946,15 @@ function activityBadgeClass(label?: string): string {
                     <div class="my-1 border-t border-[var(--line-subtle)]" />
                     <button
                       type="button"
+                      class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-[var(--ink)] transition hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                      :disabled="poolTotal === 0"
+                      @click="poolActionsMenuOpen = false; openHygieneModal()"
+                    >
+                      <ShieldCheck class="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                      <span>库体检 / 去重与冷线索治理</span>
+                    </button>
+                    <button
+                      type="button"
                       class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-rose-600 transition hover:bg-rose-500/10 disabled:cursor-not-allowed disabled:opacity-45 dark:text-rose-400"
                       :disabled="poolTotal === 0 || clearingPool"
                       @click="poolActionsMenuOpen = false; clearPool()"
@@ -2260,9 +2408,20 @@ function activityBadgeClass(label?: string): string {
               :key="ev.id"
               class="relative rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface)] p-2.5"
             >
-              <span class="absolute -left-[21px] top-3 h-2.5 w-2.5 rounded-full border-2 border-[var(--surface)] bg-[var(--accent)]"></span>
+              <span
+                class="absolute -left-[21px] top-3 h-2.5 w-2.5 rounded-full border-2 border-[var(--surface)]"
+                :class="timelineEventMeta(ev.event_type).dotClass"
+              ></span>
               <div class="flex flex-wrap items-center justify-between gap-2">
-                <span class="font-semibold text-[var(--ink)]">{{ ev.title }}</span>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span
+                    class="rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                    :class="timelineEventMeta(ev.event_type).badgeClass"
+                  >
+                    {{ timelineEventMeta(ev.event_type).label }}
+                  </span>
+                  <span class="font-semibold text-[var(--ink)]">{{ ev.title }}</span>
+                </div>
                 <span class="tabular-nums text-[10.5px] text-[var(--muted)]">{{ ev.created_at }}</span>
               </div>
               <p v-if="ev.detail" class="mt-1 whitespace-pre-wrap text-[11.5px] leading-relaxed text-[var(--ink-secondary)]">
@@ -2391,9 +2550,30 @@ function activityBadgeClass(label?: string): string {
                 manageLeadFromTag === item.tag ? 'bg-[var(--accent-soft)]' : 'hover:bg-[var(--surface-hover)]'
               "
             >
-              <div class="flex min-w-0 items-center gap-2">
+              <div class="flex min-w-0 flex-wrap items-center gap-1.5">
                 <span class="truncate font-medium text-[var(--ink)]">#{{ item.tag }}</span>
                 <span class="badge badge-gray shrink-0 tabular-nums">{{ item.count }} 条</span>
+                <span
+                  v-if="leadTagRefs(item.tag)?.rules.length"
+                  class="rounded bg-indigo-500/12 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 dark:text-indigo-300"
+                  :title="`自动回复入池引用：${leadTagRefs(item.tag)!.rules.join('、')}`"
+                >
+                  自回 {{ leadTagRefs(item.tag)!.rules.length }}
+                </span>
+                <span
+                  v-if="leadTagRefs(item.tag)?.schedules.length"
+                  class="rounded bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-300"
+                  :title="`定时沉默追单筛选：${leadTagRefs(item.tag)!.schedules.join('、')}`"
+                >
+                  追单 {{ leadTagRefs(item.tag)!.schedules.length }}
+                </span>
+                <span
+                  v-if="leadTagRefs(item.tag)?.roles.length"
+                  class="rounded bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300"
+                  :title="`拉群角色筛选/打标：${leadTagRefs(item.tag)!.roles.join('、')}`"
+                >
+                  拉群角色 {{ leadTagRefs(item.tag)!.roles.length }}
+                </span>
               </div>
               <div class="flex shrink-0 items-center gap-1.5">
                 <button
@@ -2464,7 +2644,7 @@ function activityBadgeClass(label?: string): string {
             </div>
             <label class="flex cursor-pointer items-center gap-2 text-[11.5px] text-[var(--ink-secondary)]">
               <input v-model="manageLeadSyncRefs" type="checkbox" />
-              <span>同步更新自动回复入池标签与定时沉默追单筛选引用</span>
+              <span>同步更新自动回复入池标签、定时沉默追单筛选及拉群角色标签引用</span>
             </label>
             <div class="flex justify-end gap-2">
               <button
@@ -2493,6 +2673,141 @@ function activityBadgeClass(label?: string): string {
 
         <div class="flex justify-end">
           <button type="button" class="btn btn-sm" :disabled="manageLeadTagBusy" @click="showLeadTagModal = false">关闭</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- CRM 线索库智能体检与一键治理弹窗 -->
+    <div
+      v-if="showHygieneModal"
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      @click.self="!hygieneBusy && (showHygieneModal = false)"
+    >
+      <div class="modal-panel max-h-[88dvh] w-full max-w-xl space-y-4 overflow-y-auto p-6">
+        <div class="flex items-start justify-between gap-3">
+          <div>
+            <h3 class="flex items-center gap-1.5 text-[15.5px] font-semibold text-[var(--ink)]">
+              <ShieldCheck class="h-4.5 w-4.5 text-emerald-600 dark:text-emerald-400" />
+              CRM 线索库智能体检与去重治理
+            </h3>
+            <p class="mt-0.5 text-xs text-[var(--muted)]">
+              自动检测同 @用户名重复建档、全局黑名单未对齐状态及高追沉默冷线索；先预览体检结果再确认执行，保留最高阶段与完整时间轴。
+            </p>
+          </div>
+          <button type="button" class="btn btn-ghost btn-xs" :disabled="hygieneBusy" @click="showHygieneModal = false">
+            <X class="h-4 w-4" />
+          </button>
+        </div>
+
+        <div class="grid grid-cols-2 gap-3 rounded-[9px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/55 p-3 text-xs">
+          <div>
+            <label class="mb-1 block text-[11px] text-[var(--muted)]">冷线索判定：已追单 ≥ 次</label>
+            <input v-model.number="hygieneMinFollowups" type="number" min="1" max="20" class="input !h-8 !bg-[var(--surface)] tabular-nums text-xs" />
+          </div>
+          <div class="flex items-end gap-2">
+            <div class="flex-1">
+              <label class="mb-1 block text-[11px] text-[var(--muted)]">且沉默未回 ≥ 天</label>
+              <input v-model.number="hygieneStaleDays" type="number" min="1" max="365" class="input !h-8 !bg-[var(--surface)] tabular-nums text-xs" />
+            </div>
+            <button type="button" class="btn btn-xs h-8 shrink-0" :disabled="hygieneBusy" @click="scanLeadPoolHygiene">
+              <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': hygieneBusy }" />
+              重扫
+            </button>
+          </div>
+        </div>
+
+        <div v-if="hygieneBusy && !hygieneReport" class="py-8 text-center text-xs text-[var(--muted)]">
+          正在全面扫描线索库…
+        </div>
+        <div v-else-if="hygieneReport" class="space-y-3 text-xs">
+          <div class="grid grid-cols-3 gap-2">
+            <div class="rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/45 p-2.5">
+              <div class="text-[11px] text-[var(--muted)]">重复 @用户名</div>
+              <div class="mt-1 text-base font-bold tabular-nums" :class="hygieneReport.duplicate_extra_rows > 0 ? 'text-amber-600 dark:text-amber-300' : 'text-emerald-600 dark:text-emerald-400'">
+                {{ hygieneReport.duplicate_groups_count }} 组 / {{ hygieneReport.duplicate_extra_rows }} 冗余
+              </div>
+            </div>
+            <div class="rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/45 p-2.5">
+              <div class="text-[11px] text-[var(--muted)]">黑名单未对齐</div>
+              <div class="mt-1 text-base font-bold tabular-nums" :class="hygieneReport.blacklisted_unsynced_count > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'">
+                {{ hygieneReport.blacklisted_unsynced_count }} 条
+              </div>
+            </div>
+            <div class="rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/45 p-2.5">
+              <div class="text-[11px] text-[var(--muted)]">高追沉默冷线索</div>
+              <div class="mt-1 text-base font-bold tabular-nums text-[var(--ink)]">
+                {{ hygieneReport.exhausted_cold_count }} 条
+              </div>
+            </div>
+          </div>
+
+          <div
+            v-if="hygieneReport.duplicate_samples.length > 0"
+            class="max-h-36 space-y-1 overflow-y-auto rounded-[8px] border border-amber-500/25 bg-amber-500/6 p-2.5 text-[11px]"
+          >
+            <div class="font-medium text-amber-800 dark:text-amber-200">
+              重复 @用户名抽样预览（保留主记录并迁移其余重复项备注与时间轴）：
+            </div>
+            <div
+              v-for="s in hygieneReport.duplicate_samples"
+              :key="s.username"
+              class="flex items-center justify-between gap-2 text-[var(--ink-secondary)]"
+            >
+              <span class="mono font-medium text-[var(--ink)]">@{{ s.username }} ({{ s.count }}条)</span>
+              <span class="tabular-nums text-[var(--muted)]">保留 ID {{ s.winner_id }} · 合并 {{ s.loser_ids.join(', ') }}</span>
+            </div>
+          </div>
+
+          <div class="space-y-2 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface)] p-3">
+            <label class="flex cursor-pointer items-center justify-between gap-2">
+              <span class="flex items-center gap-2 text-[var(--ink)]">
+                <input v-model="hygieneMergeDups" type="checkbox" />
+                <span>合并重复 @用户名线索（保留更高阶段与完整时间轴）</span>
+              </span>
+              <span class="badge badge-amber tabular-nums">{{ hygieneReport.duplicate_extra_rows }}</span>
+            </label>
+            <label class="flex cursor-pointer items-center justify-between gap-2">
+              <span class="flex items-center gap-2 text-[var(--ink)]">
+                <input v-model="hygieneSyncBl" type="checkbox" />
+                <span>将全局私信黑名单用户对齐为「已忽略」</span>
+              </span>
+              <span class="badge badge-red tabular-nums">{{ hygieneReport.blacklisted_unsynced_count }}</span>
+            </label>
+            <label class="flex cursor-pointer items-center justify-between gap-2">
+              <span class="flex items-center gap-2 text-[var(--ink)]">
+                <input v-model="hygieneArchiveCold" type="checkbox" />
+                <span>归档高追沉默冷线索为「已忽略」（净化漏斗转化率）</span>
+              </span>
+              <span class="badge badge-gray tabular-nums">{{ hygieneReport.exhausted_cold_count }}</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="flex items-center justify-between gap-2 border-t border-[var(--line-subtle)] pt-3">
+          <span v-if="hygieneReport" class="text-[11px] tabular-nums text-[var(--muted)]">
+            已扫描 {{ hygieneReport.total_scanned }} 条线索
+          </span>
+          <div class="flex items-center gap-2">
+            <button type="button" class="btn btn-sm" :disabled="hygieneBusy" @click="showHygieneModal = false">
+              关闭
+            </button>
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              :disabled="
+                hygieneBusy ||
+                !hygieneReport ||
+                ((!hygieneMergeDups || hygieneReport.duplicate_extra_rows === 0) &&
+                  (!hygieneSyncBl || hygieneReport.blacklisted_unsynced_count === 0) &&
+                  (!hygieneArchiveCold || hygieneReport.exhausted_cold_count === 0))
+              "
+              @click="applyLeadPoolHygiene"
+            >
+              {{ hygieneBusy ? '治理中…' : '执行所选治理' }}
+            </button>
+          </div>
         </div>
       </div>
     </div>

@@ -49,9 +49,11 @@ import {
   accountLabel,
   adjustQuizCorrectOnRemove,
   api,
+  checkTelegramHtmlTagBalance,
   remapQuizCorrectOption,
   type BroadcastPollConfig,
   type ChatMessageItem,
+  type CustomerCrossTouchpoints,
   type DialogMediaCounts,
   type DialogNoteRecord,
   type DialogSummary,
@@ -831,6 +833,7 @@ const activeLead = ref<LeadPoolEntry | null>(null)
 const activeLeadIntentScore = ref(0)
 const activeLeadTimelineCount = ref(0)
 const activeLeadRecentTimeline = ref<LeadTimelineEvent[]>([])
+const activeLeadCrossTouchpoints = ref<CustomerCrossTouchpoints | null>(null)
 const activeLeadBlacklisted = ref(false)
 const loadingActiveLead = ref(false)
 const showCrmBar = ref(false)
@@ -918,6 +921,7 @@ async function loadActiveLead(userId: number | null) {
   activeLeadIntentScore.value = 0
   activeLeadTimelineCount.value = 0
   activeLeadRecentTimeline.value = []
+  activeLeadCrossTouchpoints.value = null
   activeLeadBlacklisted.value = false
   if (!userId || userId <= 0) {
     loadingActiveLead.value = false
@@ -925,12 +929,13 @@ async function loadActiveLead(userId: number | null) {
   }
   loadingActiveLead.value = true
   try {
-    const res = await api.getInboxLead(userId)
+    const res = await api.getInboxLead(userId, selectedAccountId.value || undefined)
     if (!isUnmounted && reqSeq === leadLoadSeq && activeDialog.value?.dialog_id === userId) {
       activeLead.value = res.lead || null
       activeLeadIntentScore.value = res.intent_score ?? res.lead?.intent_score ?? 0
       activeLeadTimelineCount.value = res.timeline_count ?? res.lead?.timeline_count ?? 0
       activeLeadRecentTimeline.value = Array.isArray(res.recent_timeline) ? res.recent_timeline : []
+      activeLeadCrossTouchpoints.value = res.cross_touchpoints || null
       activeLeadBlacklisted.value = Boolean(res.blacklisted)
     }
   } catch {
@@ -939,6 +944,7 @@ async function loadActiveLead(userId: number | null) {
       activeLeadIntentScore.value = 0
       activeLeadTimelineCount.value = 0
       activeLeadRecentTimeline.value = []
+      activeLeadCrossTouchpoints.value = null
       activeLeadBlacklisted.value = false
     }
   } finally {
@@ -962,6 +968,67 @@ function handoffActiveCustomerToRoleInviter() {
     leadTag: activeLead.value?.tag || '',
   }
   emit('navigate', 'roles')
+}
+
+async function jumpToOtherAccountDialog(payload: {
+  accountId: string
+  dialogId: number
+  username?: string
+}) {
+  const { accountId, dialogId } = payload
+  if (!accountId || !store.accounts.some((a) => a.id === accountId)) {
+    toast('目标账号当前不可访问或已被移除', 'error')
+    return
+  }
+  const fallbackUsername = (
+    payload.username ||
+    activeDialog.value?.username ||
+    activeLead.value?.username ||
+    ''
+  )
+    .trim()
+    .replace(/^@+/, '')
+  sidebarMode.value = 'single'
+  if (selectedAccountId.value !== accountId) {
+    suppressNextAccountReset = true
+    selectedAccountId.value = accountId
+    store.historyAccountId = accountId
+  }
+  await loadDialogs(false)
+  if (isUnmounted || selectedAccountId.value !== accountId) return
+  const matched = dialogs.value.find((d) => d.dialog_id === dialogId)
+  if (matched) {
+    await openDialog(matched)
+    return
+  }
+  if (fallbackUsername) {
+    try {
+      const res = await api.resolveDialog(accountId, fallbackUsername)
+      if (!isUnmounted && selectedAccountId.value === accountId) {
+        await onDialogResolved(res.dialog)
+        return
+      }
+    } catch {
+      // fall through to notice
+    }
+  }
+  toast('已切换至该账号会话列表，暂未在最近会话中找到该客户，可在上方搜索直开', 'info')
+}
+
+function jumpToBotInboxThread(payload: { botId: string; chatId: number }) {
+  store.botsPresetAction = {
+    botId: payload.botId,
+    chatId: payload.chatId,
+    openChatInbox: true,
+  }
+  emit('navigate', 'bots')
+}
+
+async function consumeHistoryJumpTarget() {
+  const target = store.historyJumpTarget
+  if (!target) return
+  store.historyJumpTarget = null
+  await jumpToOtherAccountDialog(target)
 }
 
 function openActiveLeadInCrm() {
@@ -1176,6 +1243,10 @@ function openEditOwnMessage(m: ChatMessageItem) {
   editingMsgParseMode.value = 'plain'
 }
 
+const editingMsgHtmlWarning = computed(() =>
+  editingMsgParseMode.value === 'html' ? checkTelegramHtmlTagBalance(editingMsgText.value) : '',
+)
+
 async function submitEditOwnMessage() {
   if (editingMsgBusy.value) return
   if (!selectedAccountId.value || !activeDialog.value || !editingMsg.value) return
@@ -1183,6 +1254,9 @@ async function submitEditOwnMessage() {
   if (!trimmed) return toast('消息内容不能为空', 'error')
   if (trimmed.length > 4096) {
     return toast(`编辑后的消息长度 (${trimmed.length}) 超过 Telegram 上限 (4096 UTF-16 字符单位)`, 'error')
+  }
+  if (editingMsgHtmlWarning.value) {
+    return toast(`HTML 排版存在异常（${editingMsgHtmlWarning.value}），请修正或切换纯文本`, 'error')
   }
   const reqAccId = selectedAccountId.value
   const reqDialogId = activeDialog.value.dialog_id
@@ -2089,14 +2163,81 @@ function findMessageSnippet(id: number): string {
   return `${found.outgoing ? '我' : found.sender_name}: ${body.slice(0, 50)}`
 }
 
-/** 支持按 Escape 逐层关闭原生投票弹窗、评论区抽屉、编辑消息框、操作菜单/表情表态弹层或取消引用回复（自动让位于 ConfirmDialog / Lightbox / ForwardModal 等上层弹层）。 */
+const canSaveKbFaq = computed(
+  () => store.role === 'admin' || (store.role === 'operator' && store.allowedTags.length === 0),
+)
+const kbModalOpen = ref(false)
+const kbSaving = ref(false)
+const kbTitle = ref('')
+const kbCategory = ref('客服实战沉淀')
+const kbKeywordsText = ref('')
+const kbContent = ref('')
+
+function openSaveHistoryReplyToKb(msg: ChatMessageItem) {
+  if (!canSaveKbFaq.value) return
+  const answer = (msg.text || '').trim()
+  if (answer.length < 4) return
+  const idx = messages.value.findIndex((x) => x.id === msg.id)
+  let prevQ = ''
+  if (idx > 0) {
+    for (let i = idx - 1; i >= 0; i--) {
+      if (!messages.value[i].outgoing && (messages.value[i].text || '').trim()) {
+        prevQ = messages.value[i].text.trim()
+        break
+      }
+    }
+  }
+  const cleanQ = prevQ.replace(/\s+/g, ' ').slice(0, 60)
+  kbTitle.value = cleanQ || `常见问题：${answer.replace(/\s+/g, ' ').slice(0, 24)}`
+  kbCategory.value = '客服实战沉淀'
+  const kwTokens = cleanQ
+    .split(/[\s,，。？！?!、；;:：/]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 2)
+    .slice(0, 5)
+  kbKeywordsText.value = Array.from(new Set(kwTokens)).join(', ')
+  kbContent.value = answer
+  kbModalOpen.value = true
+}
+
+async function submitHistoryReplyToKb() {
+  if (kbSaving.value) return
+  const title = kbTitle.value.trim()
+  const content = kbContent.value.trim()
+  if (!title || !content) return toast('请填写 FAQ 标题与标准解答内容', 'error')
+  const keywords = kbKeywordsText.value
+    .split(/[,，\n;；]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .slice(0, 20)
+  kbSaving.value = true
+  try {
+    await api.saveKb({
+      title,
+      category: kbCategory.value.trim() || '客服实战沉淀',
+      keywords,
+      content,
+      enabled: true,
+    })
+    if (isUnmounted) return
+    kbModalOpen.value = false
+    toast('已将此问答沉淀至 AI 企业知识库，自动回复与 AI 拟稿将自动复用', 'success')
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '沉淀至 AI 知识库失败', 'error')
+  } finally {
+    if (!isUnmounted) kbSaving.value = false
+  }
+}
+
+/** 支持按 Escape 逐层关闭原生投票弹窗、知识库沉淀弹窗、评论区抽屉、编辑消息框、操作菜单/表情表态弹层或取消引用回复（自动让位于 ConfirmDialog / Lightbox / ForwardModal 等上层弹层）。 */
 useEscapeKey(
   () =>
     Boolean(
       !lightbox.value &&
         !forwardingMsg.value &&
         batchForwardIds.value.length === 0 &&
-        (showPollModal.value ||
+        (kbModalOpen.value ||
+          showPollModal.value ||
           commentsModalMsg.value ||
           editingMsg.value ||
           dialogActionMenuOpen.value ||
@@ -2105,7 +2246,9 @@ useEscapeKey(
           replyTarget.value),
     ),
   () => {
-    if (showPollModal.value) {
+    if (kbModalOpen.value) {
+      if (!kbSaving.value) kbModalOpen.value = false
+    } else if (showPollModal.value) {
       if (!sendingChatPoll.value) showPollModal.value = false
     } else if (commentsModalMsg.value) {
       if (!sendingComment.value) commentsModalMsg.value = null
@@ -2536,6 +2679,15 @@ watch(
 )
 
 watch(
+  () => store.historyJumpTarget,
+  (val) => {
+    if (val) {
+      void consumeHistoryJumpTarget()
+    }
+  },
+)
+
+watch(
   () => store.historyOpenInbox,
   (flag) => {
     if (!flag) return
@@ -2605,7 +2757,9 @@ onMounted(() => {
       selectedAccountId.value = (valid || store.accounts[0]).id
     }
   }
-  if (store.historyResolveUsername.trim()) {
+  if (store.historyJumpTarget) {
+    void consumeHistoryJumpTarget()
+  } else if (store.historyResolveUsername.trim()) {
     void consumeResolveUsername()
   }
 })
@@ -3132,6 +3286,7 @@ onBeforeUnmount(() => {
           :intent-score="activeLeadIntentScore"
           :timeline-count="activeLeadTimelineCount"
           :recent-timeline="activeLeadRecentTimeline"
+          :cross-touchpoints="activeLeadCrossTouchpoints"
           :blacklisted="activeLeadBlacklisted"
           :loading-active-lead="loadingActiveLead"
           :is-private-customer="isPrivateCustomerDialog"
@@ -3144,6 +3299,8 @@ onBeforeUnmount(() => {
           @lead-updated="activeLead = $event"
           @timeline-updated="(p) => { activeLeadIntentScore = p.intentScore; activeLeadTimelineCount = p.timelineCount; activeLeadRecentTimeline = p.recentTimeline }"
           @handoff-role-inviter="handoffActiveCustomerToRoleInviter"
+          @jump-account="jumpToOtherAccountDialog"
+          @jump-bot="jumpToBotInboxThread"
           @blacklisted-changed="activeLeadBlacklisted = $event"
           @open-in-crm="openActiveLeadInCrm"
           @reload-lead="loadActiveLead"
@@ -3529,6 +3686,15 @@ onBeforeUnmount(() => {
                     @click="handoffMessageToEngage(entry.msg.id)"
                   >
                     <Flame class="h-3 w-3" />
+                  </button>
+                  <button
+                    v-if="canSaveKbFaq && (entry.msg.text || '').trim().length >= 4"
+                    type="button"
+                    class="inline-flex h-6 w-6 items-center justify-center rounded-[4px] bg-[var(--surface)] text-violet-600 hover:bg-violet-50 dark:text-violet-400 dark:hover:bg-violet-500/15"
+                    title="将上条客户提问与本条回复一键沉淀为 AI 企业知识库 FAQ"
+                    @click="openSaveHistoryReplyToKb(entry.msg)"
+                  >
+                    <Bookmark class="h-3 w-3" />
                   </button>
                   <button
                     v-if="activeDialog.can_send"
@@ -4319,6 +4485,19 @@ onBeforeUnmount(() => {
           @keydown.ctrl.enter.prevent="(e) => { if (!e.isComposing && e.keyCode !== 229) submitEditOwnMessage() }"
           @keydown.meta.enter.prevent="(e) => { if (!e.isComposing && e.keyCode !== 229) submitEditOwnMessage() }"
         ></textarea>
+        <div
+          v-if="editingMsgHtmlWarning"
+          class="flex items-center justify-between gap-2 rounded-lg border border-amber-300/70 bg-amber-50/90 px-2.5 py-1.5 text-[11px] text-amber-800 dark:border-amber-700/60 dark:bg-amber-950/35 dark:text-amber-300"
+        >
+          <span>HTML 排版提示：{{ editingMsgHtmlWarning }}</span>
+          <button
+            type="button"
+            class="shrink-0 font-medium underline hover:opacity-80"
+            @click="editingMsgParseMode = 'plain'"
+          >
+            改用纯文本
+          </button>
+        </div>
         <div class="flex items-center justify-between text-[11px] tabular-nums">
           <span class="text-[var(--muted)]">Ctrl/⌘ + Enter 确认修改</span>
           <span
@@ -4335,7 +4514,7 @@ onBeforeUnmount(() => {
           <button class="btn" :disabled="editingMsgBusy" @click="editingMsg = null">取消</button>
           <button
             class="btn btn-primary"
-            :disabled="editingMsgBusy || !editingMsgText.trim() || editingMsgText.trim().length > 4096"
+            :disabled="editingMsgBusy || !editingMsgText.trim() || editingMsgText.trim().length > 4096 || Boolean(editingMsgHtmlWarning)"
             @click="submitEditOwnMessage"
           >
             {{ editingMsgBusy ? '保存中…' : '确认修改' }}
@@ -4571,6 +4750,50 @@ onBeforeUnmount(() => {
           <button type="button" class="btn btn-primary btn-sm" :disabled="sendingChatPoll" @click="submitChatPoll">
             <Send class="h-3.5 w-3.5" />
             {{ sendingChatPoll ? '发送中…' : '立即发起投票' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 一键沉淀实战回复至 AI 企业知识库弹窗 -->
+    <div
+      v-if="kbModalOpen"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
+      @click.self="!kbSaving && (kbModalOpen = false)"
+    >
+      <div class="w-full max-w-lg space-y-3 rounded-[12px] border border-[var(--line)] bg-[var(--surface)] p-5 text-xs shadow-2xl">
+        <div class="flex items-center justify-between">
+          <div class="flex items-center gap-1.5 text-sm font-semibold text-[var(--ink)]">
+            <Bookmark class="h-4 w-4 text-violet-600 dark:text-violet-400" />
+            <span>沉淀实战问答至 AI 企业知识库</span>
+          </div>
+          <button type="button" class="btn btn-ghost btn-xs" :disabled="kbSaving" @click="kbModalOpen = false">
+            <X class="h-3.5 w-3.5" />
+          </button>
+        </div>
+        <div>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">FAQ 标题 / 典型客户提问</label>
+          <input v-model="kbTitle" maxlength="120" class="input text-xs" placeholder="例如：支持哪些付款方式及开票流程？" />
+        </div>
+        <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+          <div>
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">知识库分类</label>
+            <input v-model="kbCategory" maxlength="40" class="input text-xs" placeholder="客服实战沉淀" />
+          </div>
+          <div>
+            <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">检索关键词（逗号分隔）</label>
+            <input v-model="kbKeywordsText" class="input text-xs" placeholder="付款, 报价, 售后" />
+          </div>
+        </div>
+        <div>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">标准解答正文</label>
+          <textarea v-model="kbContent" rows="5" class="textarea text-xs" placeholder="供自动回复与 AI 拟稿复用的标准解答…"></textarea>
+        </div>
+        <div class="flex justify-end gap-2 pt-1">
+          <button type="button" class="btn btn-sm" :disabled="kbSaving" @click="kbModalOpen = false">取消</button>
+          <button type="button" class="btn btn-primary btn-sm" :disabled="kbSaving" @click="submitHistoryReplyToKb">
+            <Sparkles class="h-3.5 w-3.5" />
+            {{ kbSaving ? '保存中…' : '存入 AI 知识库' }}
           </button>
         </div>
       </div>

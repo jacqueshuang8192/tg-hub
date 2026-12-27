@@ -315,6 +315,9 @@ pub(crate) fn cleanup_deleted_account_references(
         }
         changed
     });
+    // 同步清理已删账号在跨模块「账号 × 群」禁言跳过账本与 7×24 搬运监听源健康度中的残留条目，防止产生永久性幽灵报错告警
+    let _ = storage.clear_engage_write_blocks_for_accounts(deleted_ids);
+    let _ = storage.remove_relay_source_health(None, Some(deleted_ids));
 
     Ok(summary)
 }
@@ -1281,6 +1284,88 @@ pub(crate) fn rewrite_schedule_payload_tag(
 ///
 /// - 改名/合并（`action = "rename"`）：同步重写全部授权账号上的旧标签（遇重自动合并去重），并可选同步更新定时计划、子账号与 API Key 白名单引用；
 /// - 全库移除（`action = "delete"`）：原子校验标签隔离主体保留权后移除账号标签，绝不自动清空定时计划/子账号白名单（防止空数组意外放大为全局通配），而是回传仍引用该标签的计划/子账号数供管理员知情核对。
+/// 纯函数辅助：同步改写（或统计残余引用）账号角色热备标签（`standby_tag` / `invite_standby_tag`）及新号自动孵化设置标签。
+pub(crate) fn sync_or_count_account_tag_in_roles_and_settings(
+    storage: &crate::storage::Storage,
+    principal: &AuthPrincipal,
+    allowed_ids: &std::collections::HashSet<String>,
+    from_tag: &str,
+    to_tag: Option<&str>,
+    sync_roles: bool,
+    sync_settings: bool,
+    now: &str,
+) -> AppResult<(usize, usize, usize, usize)> {
+    let mut updated_roles = 0usize;
+    let mut remaining_role_refs = 0usize;
+    for mut role in storage.list_account_roles()? {
+        if principal.is_account_scoped()
+            && !crate::api::roles::role_visible_to_principal(&role, principal, allowed_ids)
+        {
+            continue;
+        }
+        let s1 = normalize_single_tag(&role.standby_tag);
+        let s2 = normalize_single_tag(&role.invite_standby_tag);
+        let m1 = !s1.is_empty() && s1.eq_ignore_ascii_case(from_tag);
+        let m2 = !s2.is_empty() && s2.eq_ignore_ascii_case(from_tag);
+        if !m1 && !m2 {
+            continue;
+        }
+        if let Some(to) = to_tag.filter(|_| sync_roles) {
+            let mut changed = false;
+            if m1 && role.standby_tag.trim() != to {
+                role.standby_tag = to.to_string();
+                changed = true;
+            }
+            if m2 && role.invite_standby_tag.trim() != to {
+                role.invite_standby_tag = to.to_string();
+                changed = true;
+            }
+            if changed {
+                role.updated_at = now.to_string();
+                storage.upsert_account_role(&role)?;
+                updated_roles += 1;
+            }
+        } else {
+            remaining_role_refs += 1;
+        }
+    }
+
+    let mut updated_settings_nurture = 0usize;
+    let mut remaining_settings_refs = 0usize;
+    if principal.role == "admin" {
+        let mut settings = storage.get_settings()?;
+        let n1 = normalize_single_tag(&settings.auto_nurture_tag);
+        let n2 = normalize_single_tag(&settings.auto_nurture_graduate_tag);
+        let m1 = !n1.is_empty() && n1.eq_ignore_ascii_case(from_tag);
+        let m2 = !n2.is_empty() && n2.eq_ignore_ascii_case(from_tag);
+        if m1 || m2 {
+            if let Some(to) = to_tag.filter(|_| sync_settings) {
+                let mut changed = false;
+                if m1 && settings.auto_nurture_tag.trim() != to {
+                    settings.auto_nurture_tag = to.to_string();
+                    changed = true;
+                }
+                if m2 && settings.auto_nurture_graduate_tag.trim() != to {
+                    settings.auto_nurture_graduate_tag = to.to_string();
+                    changed = true;
+                }
+                if changed {
+                    storage.save_settings(&settings)?;
+                    updated_settings_nurture = 1;
+                }
+            } else {
+                remaining_settings_refs = usize::from(m1) + usize::from(m2);
+            }
+        }
+    }
+    Ok((
+        updated_roles,
+        remaining_role_refs,
+        updated_settings_nurture,
+        remaining_settings_refs,
+    ))
+}
+
 pub async fn manage_account_tag(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
@@ -1325,12 +1410,16 @@ pub async fn manage_account_tag(
         updated_rules: usize,
         updated_schedules: usize,
         updated_relay_presets: usize,
+        updated_roles: usize,
+        updated_settings_nurture: usize,
         updated_users: usize,
         updated_api_keys: usize,
         remaining_bot_refs: usize,
         remaining_rule_refs: usize,
         remaining_schedule_refs: usize,
         remaining_relay_preset_refs: usize,
+        remaining_role_refs: usize,
+        remaining_settings_refs: usize,
         remaining_user_refs: usize,
         remaining_api_key_refs: usize,
     }
@@ -1591,18 +1680,42 @@ pub async fn manage_account_tag(
                 }
             }
 
+            let (
+                updated_roles,
+                remaining_role_refs,
+                updated_settings_nurture,
+                remaining_settings_refs,
+            ) = sync_or_count_account_tag_in_roles_and_settings(
+                &storage,
+                &principal_for_blocking,
+                &allowed_ids,
+                &from_b,
+                if action_b == "rename" {
+                    Some(to_b.as_str())
+                } else {
+                    None
+                },
+                can_sync_schedule_target,
+                sync_refs,
+                &now,
+            )?;
+
             Ok(TagManageOutcome {
                 persisted_accounts,
                 updated_bots,
                 updated_rules,
                 updated_schedules,
                 updated_relay_presets,
+                updated_roles,
+                updated_settings_nurture,
                 updated_users,
                 updated_api_keys,
                 remaining_bot_refs,
                 remaining_rule_refs,
                 remaining_schedule_refs,
                 remaining_relay_preset_refs,
+                remaining_role_refs,
+                remaining_settings_refs,
                 remaining_user_refs,
                 remaining_api_key_refs,
             })
@@ -1617,12 +1730,16 @@ pub async fn manage_account_tag(
         updated_rules,
         updated_schedules,
         updated_relay_presets,
+        updated_roles,
+        updated_settings_nurture,
         updated_users,
         updated_api_keys,
         remaining_bot_refs,
         remaining_rule_refs,
         remaining_schedule_refs,
         remaining_relay_preset_refs,
+        remaining_role_refs,
+        remaining_settings_refs,
         remaining_user_refs,
         remaining_api_key_refs,
     } = outcome;
@@ -1637,6 +1754,8 @@ pub async fn manage_account_tag(
         || updated_rules > 0
         || updated_schedules > 0
         || updated_relay_presets > 0
+        || updated_roles > 0
+        || updated_settings_nurture > 0
         || updated_users > 0
         || updated_api_keys > 0
     {
@@ -1653,6 +1772,12 @@ pub async fn manage_account_tag(
             }
             if updated_relay_presets > 0 {
                 extras.push(format!("{updated_relay_presets} 条搬运预设"));
+            }
+            if updated_roles > 0 {
+                extras.push(format!("{updated_roles} 套账号角色热备池"));
+            }
+            if updated_settings_nurture > 0 {
+                extras.push("新号自动孵化设置".to_string());
             }
             if updated_users > 0 {
                 extras.push(format!("{updated_users} 个子账号权限"));
@@ -1695,12 +1820,16 @@ pub async fn manage_account_tag(
         "updated_rules": updated_rules,
         "updated_schedules": updated_schedules,
         "updated_relay_presets": updated_relay_presets,
+        "updated_roles": updated_roles,
+        "updated_settings_nurture": updated_settings_nurture,
         "updated_users": updated_users,
         "updated_api_keys": updated_api_keys,
         "remaining_bot_refs": remaining_bot_refs,
         "remaining_rule_refs": remaining_rule_refs,
         "remaining_schedule_refs": remaining_schedule_refs,
         "remaining_relay_preset_refs": remaining_relay_preset_refs,
+        "remaining_role_refs": remaining_role_refs,
+        "remaining_settings_refs": remaining_settings_refs,
         "remaining_user_refs": remaining_user_refs,
         "remaining_api_key_refs": remaining_api_key_refs,
     })))

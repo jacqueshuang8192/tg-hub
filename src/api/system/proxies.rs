@@ -136,14 +136,19 @@ pub async fn list_proxies(
     Extension(principal): Extension<AuthPrincipal>,
 ) -> AppResult<Json<serde_json::Value>> {
     let storage = state.storage.clone();
-    let (proxies, accounts) = tokio::task::spawn_blocking(move || -> AppResult<_> {
+    let (proxies, accounts, last_patrol) = tokio::task::spawn_blocking(move || -> AppResult<_> {
         let proxies = storage.list_proxy_pool()?;
         let accounts: Vec<crate::models::AccountRecord> = storage
             .list_accounts()?
             .into_iter()
             .filter(|a| principal.allows_account(a))
             .collect();
-        Ok((proxies, accounts))
+        let last_patrol = storage
+            .get_meta_value(PROXY_PATROL_LAST_SUMMARY_META_KEY)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+        Ok((proxies, accounts, last_patrol))
     })
     .await
     .map_err(|e| AppError::internal(format!("读取代理资产池线程异常: {e}")))??;
@@ -191,6 +196,7 @@ pub async fn list_proxies(
 
     Ok(Json(json!({
         "proxies": rows,
+        "last_patrol": last_patrol,
         "summary": {
             "total": proxies.len(),
             "ok": ok_count,
@@ -790,6 +796,31 @@ pub(crate) fn pick_least_loaded_proxy<'a>(
     })
 }
 
+/// 优先从与原代理相同地区/供应商批次（`note` 忽略大小写匹配）的健康候选中选择负载最轻节点，
+/// 保持账号出口地区一致性以降低 Telegram 跨国跳 IP 风控；若同批次无可用余量则平滑回退至全局健康池。
+/// 返回 `(选中节点, 是否命中同批次)`。
+pub(crate) fn pick_least_loaded_proxy_preferring_batch<'a>(
+    candidates: &'a [ProxyPoolEntry],
+    bound_counts: &HashMap<String, usize>,
+    preferred_note: &str,
+) -> Option<(&'a ProxyPoolEntry, bool)> {
+    let pref = preferred_note.trim();
+    if !pref.is_empty() {
+        let same_batch_pick = candidates
+            .iter()
+            .filter(|p| p.note.trim().eq_ignore_ascii_case(pref))
+            .min_by_key(|p| {
+                let load = bound_counts.get(&p.endpoint_key()).copied().unwrap_or(0);
+                let lat = if p.latency_ms == 0 { u64::MAX / 2 } else { p.latency_ms };
+                (load, lat)
+            });
+        if let Some(chosen) = same_batch_pick {
+            return Some((chosen, true));
+        }
+    }
+    pick_least_loaded_proxy(candidates, bound_counts).map(|p| (p, false))
+}
+
 /// 纯函数：从代理池中筛选可分配的候选节点（支持按可选 `proxy_ids` 仅从选定地区/供应商子集分配，自动剔除失效节点）。
 pub(crate) fn select_assignable_proxies(
     pool: &[ProxyPoolEntry],
@@ -978,7 +1009,7 @@ pub async fn replace_failed_proxies(
     let (migrated_accounts, details) = tokio::task::spawn_blocking(
         move || -> AppResult<(Vec<crate::models::AccountRecord>, Vec<serde_json::Value>)> {
             let pool = storage.list_proxy_pool()?;
-            let dead_endpoints: HashSet<String> = if let Some(did) = dead_proxy_id
+            let dead_ep_notes: HashMap<String, String> = if let Some(did) = dead_proxy_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -986,15 +1017,15 @@ pub async fn replace_failed_proxies(
                 let dead = storage
                     .get_proxy_pool_entry(did)?
                     .ok_or_else(|| AppError::not_found("指定的失效代理节点不存在"))?;
-                HashSet::from([dead.endpoint_key()])
+                HashMap::from([(dead.endpoint_key(), dead.note.trim().to_string())])
             } else {
                 pool.iter()
                     .filter(|p| p.status == "failed")
-                    .map(ProxyPoolEntry::endpoint_key)
+                    .map(|p| (p.endpoint_key(), p.note.trim().to_string()))
                     .collect()
             };
 
-            if dead_endpoints.is_empty() {
+            if dead_ep_notes.is_empty() {
                 return Err(AppError::bad_request(
                     "当前代理池中没有标记为失效（failed）的代理节点，请先点击「全池测速」",
                 ));
@@ -1002,13 +1033,15 @@ pub async fn replace_failed_proxies(
 
             let mut healthy: Vec<ProxyPoolEntry> = pool
                 .iter()
-                .filter(|p| p.status == "ok" && !dead_endpoints.contains(&p.endpoint_key()))
+                .filter(|p| p.status == "ok" && !dead_ep_notes.contains_key(&p.endpoint_key()))
                 .cloned()
                 .collect();
             if healthy.is_empty() {
                 healthy = pool
                     .iter()
-                    .filter(|p| p.status != "failed" && !dead_endpoints.contains(&p.endpoint_key()))
+                    .filter(|p| {
+                        p.status != "failed" && !dead_ep_notes.contains_key(&p.endpoint_key())
+                    })
                     .cloned()
                     .collect();
             }
@@ -1034,13 +1067,15 @@ pub async fn replace_failed_proxies(
                 let Some(old_ep) = account_proxy_endpoint_key(&acc.connection) else {
                     continue;
                 };
-                if !dead_endpoints.contains(&old_ep) {
+                let Some(old_note) = dead_ep_notes.get(&old_ep) else {
                     continue;
-                }
+                };
                 if let Some(c) = bound_counts.get_mut(&old_ep) {
                     *c = c.saturating_sub(1);
                 }
-                let Some(chosen) = pick_least_loaded_proxy(&healthy, &bound_counts) else {
+                let Some((chosen, same_batch)) =
+                    pick_least_loaded_proxy_preferring_batch(&healthy, &bound_counts, old_note)
+                else {
                     break;
                 };
                 let new_ep = chosen.endpoint_key();
@@ -1060,6 +1095,7 @@ pub async fn replace_failed_proxies(
                         "phone": fresh.phone,
                         "from": old_ep,
                         "to": new_ep,
+                        "same_batch": same_batch,
                     }));
                     migrated_accounts.push(fresh);
                 }
@@ -1131,15 +1167,16 @@ pub async fn migrate_proxies_batch(
     let (migrated_accounts, details) = tokio::task::spawn_blocking(
         move || -> AppResult<(Vec<crate::models::AccountRecord>, Vec<serde_json::Value>)> {
             let pool = storage.list_proxy_pool()?;
-            let source_endpoints: HashSet<String> = pool
+            let source_ep_notes: HashMap<String, String> = pool
                 .iter()
                 .filter(|p| source_ids.contains(&p.id))
-                .map(ProxyPoolEntry::endpoint_key)
+                .map(|p| (p.endpoint_key(), p.note.trim().to_string()))
                 .collect();
-            if source_endpoints.is_empty() {
+            if source_ep_notes.is_empty() {
                 return Err(AppError::not_found("未找到指定的源代理节点"));
             }
-            let mut forbidden_endpoints = source_endpoints.clone();
+            let mut forbidden_endpoints: HashSet<String> =
+                source_ep_notes.keys().cloned().collect();
             for p in &pool {
                 if extra_exclude_ids.contains(&p.id) {
                     forbidden_endpoints.insert(p.endpoint_key());
@@ -1182,13 +1219,15 @@ pub async fn migrate_proxies_batch(
                 let Some(old_ep) = account_proxy_endpoint_key(&acc.connection) else {
                     continue;
                 };
-                if !source_endpoints.contains(&old_ep) {
+                let Some(old_note) = source_ep_notes.get(&old_ep) else {
                     continue;
-                }
+                };
                 if let Some(c) = bound_counts.get_mut(&old_ep) {
                     *c = c.saturating_sub(1);
                 }
-                let Some(chosen) = pick_least_loaded_proxy(&healthy, &bound_counts) else {
+                let Some((chosen, same_batch)) =
+                    pick_least_loaded_proxy_preferring_batch(&healthy, &bound_counts, old_note)
+                else {
                     break;
                 };
                 let new_ep = chosen.endpoint_key();
@@ -1208,6 +1247,7 @@ pub async fn migrate_proxies_batch(
                         "phone": fresh.phone,
                         "from": old_ep,
                         "to": new_ep,
+                        "same_batch": same_batch,
                     }));
                     migrated_accounts.push(fresh);
                 }
@@ -1358,6 +1398,11 @@ pub(crate) fn plan_proxy_rebalance(
         .collect();
     overloaded_eps.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
+    let pool_note_by_ep: HashMap<String, String> = pool
+        .iter()
+        .map(|p| (p.endpoint_key(), p.note.trim().to_string()))
+        .collect();
+
     let now = now_str();
     let mut moves: Vec<(crate::models::AccountRecord, String, String)> = Vec::new();
     for (ep, _) in overloaded_eps {
@@ -1366,6 +1411,7 @@ pub(crate) fn plan_proxy_rebalance(
             continue;
         }
         let mut excess = cur_load - cap;
+        let old_note = pool_note_by_ep.get(&ep).map(String::as_str).unwrap_or("");
         for acc in accounts {
             if excess == 0 {
                 break;
@@ -1389,7 +1435,9 @@ pub(crate) fn plan_proxy_rebalance(
                 })
                 .cloned()
                 .collect();
-            let Some(chosen) = pick_least_loaded_proxy(&eligible_targets, &bound_counts) else {
+            let Some((chosen, _)) =
+                pick_least_loaded_proxy_preferring_batch(&eligible_targets, &bound_counts, old_note)
+            else {
                 // 池内所有健康节点均已达到 cap 上限，立即停止防止制造新过载
                 let remaining = count_remaining(&bound_counts, &moves);
                 return (moves, remaining);
@@ -1828,4 +1876,382 @@ pub async fn probe_proxy_exit_ips(
         "duplicate_groups": duplicate_groups,
         "duplicate_ip_count": duplicate_groups.len(),
     })))
+}
+
+pub const PROXY_PATROL_FAIL_STREAKS_META_KEY: &str = "proxy_patrol_fail_streaks_json";
+pub const PROXY_PATROL_LAST_SUMMARY_META_KEY: &str = "proxy_patrol_last_summary_json";
+
+/// 纯函数：根据本轮巡检结果 `(proxy_id, ok)` 更新连续失联计数，返回 `(更新后的失联计数表, 本轮达到阈值触发自愈的 proxy_id 集合)`。
+/// - 连通恢复立即清零计数；已不在本轮池中的历史已删代理自动剔除，防止脏键长期堆积。
+pub(crate) fn compute_proxy_patrol_fail_streaks(
+    prev: &HashMap<String, u8>,
+    results: &[(String, bool)],
+    threshold: u8,
+) -> (HashMap<String, u8>, HashSet<String>) {
+    let eff_threshold = threshold.clamp(1, 5);
+    let mut next: HashMap<String, u8> = HashMap::new();
+    let mut tripped: HashSet<String> = HashSet::new();
+    for (pid, ok) in results {
+        let id = pid.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if *ok {
+            continue;
+        }
+        let streak = prev.get(id).copied().unwrap_or(0).saturating_add(1);
+        next.insert(id.to_string(), streak);
+        if streak >= eff_threshold {
+            tripped.insert(id.to_string());
+        }
+    }
+    (next, tripped)
+}
+
+/// 同步规划并落盘执行坏代理自动热切换自愈：
+/// 仅将绑定在已达连续失联阈值且状态为 `failed` 的代理上的活跃账号迁移至健康低载代理，
+/// 优先选择同批次/同供应商备注（`note`）的健康代理以维持地域一致性，无同批次健康节点时回落至全池最轻负载健康代理。
+pub(crate) fn plan_and_apply_proxy_auto_failover(
+    storage: &crate::storage::Storage,
+    tripped_proxy_ids: &HashSet<String>,
+) -> AppResult<(Vec<crate::models::AccountRecord>, Vec<serde_json::Value>)> {
+    if tripped_proxy_ids.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let pool = storage.list_proxy_pool()?;
+    let mut dead_ep_notes: HashMap<String, String> = HashMap::new();
+    for p in &pool {
+        if tripped_proxy_ids.contains(&p.id) && p.status == "failed" {
+            dead_ep_notes.insert(p.endpoint_key(), p.note.trim().to_string());
+        }
+    }
+    if dead_ep_notes.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let healthy: Vec<ProxyPoolEntry> = pool
+        .iter()
+        .filter(|p| p.status == "ok" && !dead_ep_notes.contains_key(&p.endpoint_key()))
+        .cloned()
+        .collect();
+    if healthy.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let accounts = storage.list_accounts()?;
+    let mut bound_counts = compute_active_proxy_bound_counts(&accounts);
+    let now = now_str();
+    let mut migrated_accounts = Vec::new();
+    let mut details: Vec<serde_json::Value> = Vec::new();
+
+    for acc in accounts {
+        if !is_account_active_for_proxy_routing(&acc) {
+            continue;
+        }
+        let Some(old_ep) = account_proxy_endpoint_key(&acc.connection) else {
+            continue;
+        };
+        let Some(old_note) = dead_ep_notes.get(&old_ep) else {
+            continue;
+        };
+        if let Some(c) = bound_counts.get_mut(&old_ep) {
+            *c = c.saturating_sub(1);
+        }
+        // 优先匹配同备注/供应商批次的健康低载节点，保持区域/IP段一致性
+        let Some((chosen, same_batch)) =
+            pick_least_loaded_proxy_preferring_batch(&healthy, &bound_counts, old_note)
+        else {
+            break;
+        };
+        let new_ep = chosen.endpoint_key();
+        let next_conn = AccountConnection {
+            mode: ConnectionMode::Proxy,
+            proxy_type: chosen.proxy_type,
+            addr: chosen.addr.clone(),
+            port: chosen.port,
+            username: chosen.username.clone(),
+            password: chosen.password.clone(),
+            password_required: false,
+        };
+        if let Some(fresh) = storage.update_account_connection(&acc.id, &next_conn, &now)? {
+            *bound_counts.entry(new_ep.clone()).or_insert(0) += 1;
+            details.push(json!({
+                "account_id": fresh.id,
+                "phone": fresh.phone,
+                "from": old_ep,
+                "to": new_ep,
+                "same_batch": same_batch,
+            }));
+            migrated_accounts.push(fresh);
+        }
+    }
+
+    Ok((migrated_accounts, details))
+}
+
+/// 执行一轮代理池健康巡检（可选连续失联自动热切换自愈），供后台定时调度与手动触发接口共用。
+pub(crate) async fn run_proxy_pool_patrol(
+    storage: Arc<crate::storage::Storage>,
+    tasks: Arc<crate::tasks::TaskManager>,
+    history_pool: Arc<crate::telegram::history_ops::HistoryClientPool>,
+    cancel: tokio_util::sync::CancellationToken,
+    auto_failover: bool,
+    failover_threshold: u8,
+    operator: &str,
+) -> AppResult<serde_json::Value> {
+    let st_list = Arc::clone(&storage);
+    let targets = tokio::task::spawn_blocking(move || st_list.list_proxy_pool())
+        .await
+        .map_err(|e| AppError::internal(format!("读取代理池线程异常: {e}")))??;
+    if targets.is_empty() {
+        return Ok(json!({
+            "ok": true,
+            "checked_at": now_str(),
+            "total": 0,
+            "ok_count": 0,
+            "fail_count": 0,
+            "tripped_count": 0,
+            "migrated_accounts": 0,
+            "auto_failover": auto_failover,
+            "details": [],
+        }));
+    }
+
+    if cancel.is_cancelled() {
+        return Ok(json!({
+            "ok": false,
+            "cancelled": true,
+            "checked_at": now_str(),
+            "total": 0,
+            "ok_count": 0,
+            "fail_count": 0,
+            "tripped_count": 0,
+            "migrated_accounts": 0,
+            "auto_failover": auto_failover,
+            "details": [],
+        }));
+    }
+
+    struct AbortPatrolOnDrop(Vec<tokio::task::JoinHandle<Option<(String, bool)>>>);
+    impl Drop for AbortPatrolOnDrop {
+        fn drop(&mut self) {
+            for h in &self.0 {
+                h.abort();
+            }
+        }
+    }
+
+    let capped: Vec<ProxyPoolEntry> = targets.into_iter().take(2_000).collect();
+    let sem = Arc::new(Semaphore::new(6));
+    let mut handle_guard = AbortPatrolOnDrop(Vec::with_capacity(capped.len()));
+    for p in capped {
+        let sem = Arc::clone(&sem);
+        let st = Arc::clone(&storage);
+        let cancel_c = cancel.clone();
+        handle_guard.0.push(tokio::spawn(async move {
+            let _permit = tokio::select! {
+                biased;
+                _ = cancel_c.cancelled() => return None,
+                p = sem.acquire_owned() => p.ok()?,
+            };
+            if cancel_c.is_cancelled() {
+                return None;
+            }
+            let cfg = ProxyConfig {
+                proxy_type: p.proxy_type,
+                addr: p.addr.clone(),
+                port: p.port,
+                username: p.username.clone(),
+                password: p.password.clone(),
+            };
+            let res = tokio::select! {
+                biased;
+                _ = cancel_c.cancelled() => return None,
+                r = test_proxy_connectivity(&cfg) => r,
+            };
+            let status = if res.ok { "ok" } else { "failed" };
+            let err = if res.ok { String::new() } else { res.message.clone() };
+            let pid = p.id.clone();
+            let latency_ms = res.latency_ms;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = st.update_proxy_pool_health(&pid, status, latency_ms, &err);
+            })
+            .await;
+            Some((p.id, res.ok))
+        }));
+    }
+
+    let mut results: Vec<(String, bool)> = Vec::with_capacity(handle_guard.0.len());
+    let mut cancelled_midway = false;
+    while let Some(h) = handle_guard.0.pop() {
+        let abort_h = h.abort_handle();
+        let joined = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                cancelled_midway = true;
+                abort_h.abort();
+                break;
+            }
+            r = h => r,
+        };
+        if let Ok(Some(item)) = joined {
+            results.push(item);
+        }
+    }
+    drop(handle_guard);
+    if cancelled_midway || cancel.is_cancelled() {
+        // 中途因停机取消时严禁用残缺探测结果覆写连续失联台账与上次完整巡检摘要，防止未测节点的故障计数被误清零
+        return Ok(json!({
+            "ok": false,
+            "cancelled": true,
+            "checked_at": now_str(),
+            "total": results.len(),
+            "ok_count": results.iter().filter(|(_, ok)| *ok).count(),
+            "fail_count": results.iter().filter(|(_, ok)| !*ok).count(),
+            "tripped_count": 0,
+            "migrated_accounts": 0,
+            "auto_failover": auto_failover,
+            "details": [],
+        }));
+    }
+
+    let total = results.len();
+    let ok_count = results.iter().filter(|(_, ok)| *ok).count();
+    let fail_count = total.saturating_sub(ok_count);
+    let threshold = failover_threshold.clamp(1, 5);
+
+    let st_post = Arc::clone(&storage);
+    let results_for_post = results.clone();
+    let (tripped_count, migrated_accounts, details, summary_val) = tokio::task::spawn_blocking(
+        move || -> AppResult<(
+            usize,
+            Vec<crate::models::AccountRecord>,
+            Vec<serde_json::Value>,
+            serde_json::Value,
+        )> {
+            let prev: HashMap<String, u8> = st_post
+                .get_meta_value(PROXY_PATROL_FAIL_STREAKS_META_KEY)
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default();
+            let (next_streaks, tripped) =
+                compute_proxy_patrol_fail_streaks(&prev, &results_for_post, threshold);
+            if let Ok(raw) = serde_json::to_string(&next_streaks) {
+                let _ = st_post.set_meta_value(PROXY_PATROL_FAIL_STREAKS_META_KEY, &raw);
+            }
+            let (migrated, dets) = if auto_failover && !tripped.is_empty() {
+                plan_and_apply_proxy_auto_failover(&st_post, &tripped)?
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let checked_at = now_str();
+            let summary = json!({
+                "checked_at": checked_at,
+                "total": total,
+                "ok_count": ok_count,
+                "fail_count": fail_count,
+                "tripped_count": tripped.len(),
+                "migrated_accounts": migrated.len(),
+                "auto_failover": auto_failover,
+                "failover_threshold": threshold,
+            });
+            if let Ok(raw) = serde_json::to_string(&summary) {
+                let _ = st_post.set_meta_value(PROXY_PATROL_LAST_SUMMARY_META_KEY, &raw);
+            }
+            Ok((tripped.len(), migrated, dets, summary))
+        },
+    )
+    .await
+    .map_err(|e| AppError::internal(format!("代理池巡检结果结算线程异常: {e}")))??;
+
+    for acc in &migrated_accounts {
+        let _ = history_pool.evict(&acc.id).await;
+        tasks.emit_account(acc);
+    }
+
+    let migrated_count = migrated_accounts.len();
+    if migrated_count > 0 {
+        tasks.append_audit_log(
+            "-",
+            "代理池巡检自动故障迁移",
+            "成功",
+            &format!(
+                "巡检 {total} 条代理（健康 {ok_count} / 失效 {fail_count}，连续失联达标 {tripped_count} 条），已自动迁移 {migrated_count} 个受影响账号至健康备用代理"
+            ),
+            operator,
+        );
+        crate::notify::emit_business_event_async(
+            Arc::clone(&storage),
+            "proxy_auto_failover",
+            json!({
+                "total": total,
+                "ok_count": ok_count,
+                "fail_count": fail_count,
+                "tripped_count": tripped_count,
+                "migrated_accounts": migrated_count,
+                "details": details,
+            }),
+        );
+        let title = format!("代理池自愈：自动迁移 {migrated_count} 个受影响账号");
+        let body = format!(
+            "代理池定时健康巡检完成：共检测 {total} 条节点（健康 {ok_count} / 失效 {fail_count}），{tripped_count} 条连续失联达阈值（{threshold} 次），已自动将 {migrated_count} 个账号平滑切换至健康低载备用代理。"
+        );
+        crate::notify::emit_alert_async(Arc::clone(&storage), "account_error", title, body);
+    } else if operator != "system" || fail_count > 0 {
+        tasks.append_audit_log(
+            "-",
+            "代理池健康巡检",
+            if fail_count == 0 { "成功" } else { "部分失败" },
+            &format!(
+                "共巡检 {total} 条代理（健康 {ok_count} / 失效 {fail_count}，达自愈阈值 {tripped_count} 条）"
+            ),
+            operator,
+        );
+    }
+
+    let mut out = summary_val;
+    out["ok"] = json!(true);
+    out["details"] = json!(details);
+    Ok(out)
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct PatrolProxiesNowReq {
+    #[serde(default)]
+    pub auto_failover: Option<bool>,
+    #[serde(default)]
+    pub failover_threshold: Option<u8>,
+}
+
+/// 手动立即触发一次代理池健康巡检与可选坏代理自动热切换自愈（`POST /api/proxies/patrol-now`）。
+pub async fn patrol_proxies_now(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    body: Option<Json<PatrolProxiesNowReq>>,
+) -> AppResult<Json<serde_json::Value>> {
+    if principal.is_account_scoped() {
+        return Err(AppError::forbidden(
+            "账号标签隔离模式下无权执行全局共享代理池巡检与自动切换",
+        ));
+    }
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let settings = state.storage.get_settings().unwrap_or_default();
+    let auto_failover = req
+        .auto_failover
+        .unwrap_or(settings.proxy_auto_failover_enabled);
+    let threshold = req
+        .failover_threshold
+        .unwrap_or(settings.proxy_failover_threshold)
+        .clamp(1, 5);
+    let report = run_proxy_pool_patrol(
+        Arc::clone(&state.storage),
+        Arc::clone(&state.tasks),
+        Arc::clone(&state.history_pool),
+        state.shutdown_cancel.clone(),
+        auto_failover,
+        threshold,
+        &principal.username,
+    )
+    .await?;
+    Ok(Json(report))
 }

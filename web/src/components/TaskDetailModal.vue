@@ -17,6 +17,8 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  Send,
+  ShieldAlert,
   SlidersHorizontal,
   Square,
   SquarePen,
@@ -317,7 +319,7 @@ const configSummaryChips = computed<{ label: string; value: string; tone?: 'acce
   if (c.shuffle_targets) flags.push('随机乱序')
   if (c.auto_mute_archive) flags.push('自动静音归档')
   if (c.capture_only) flags.push('仅入池不冷发')
-  if (c.followup_mode) flags.push('沉默追单')
+  if (c.followup_mode) flags.push(c.followup_include_replied ? '沉默追单(含已回复)' : '沉默追单')
   if (c.simulate_typing) flags.push('模拟输入')
   if (c.ai_rewrite) flags.push('AI洗稿')
   if (typeof c.prepend_header === 'string' && c.prepend_header.trim()) flags.push('头部前缀')
@@ -598,6 +600,52 @@ const uniqueFailedTargetList = computed(() =>
   ),
 )
 
+/** 任务后置根因快跳统计：精准识别禁言拒发、账号双向受限、代理连接失败三类高频故障，提供一键闭环修复入口。 */
+const postTaskRemediation = computed(() => {
+  if (store.role === 'support') {
+    return { writeBlocked: 0, restricted: 0, proxyFailed: 0 }
+  }
+  let writeBlocked = 0
+  let restricted = 0
+  let proxyFailed = 0
+  for (const it of items.value) {
+    const st = (it.state || '').trim()
+    const note = (it.note || '').trim()
+    if (
+      /CHAT_WRITE_FORBIDDEN|USER_BANNED_IN_CHANNEL|CHAT_SEND_PLAIN_FORBIDDEN|CHANNEL_PRIVATE|禁言|无发言权限|被封禁/i.test(
+        note,
+      )
+    ) {
+      writeBlocked += 1
+    }
+    if (st === '双向受限' || st === '限时受限' || st === '受限') {
+      restricted += 1
+    }
+    if (
+      st === '连接失败' ||
+      st === '连接超时' ||
+      /SOCKS|代理|proxy|timed out|connection refused/i.test(note)
+    ) {
+      proxyFailed += 1
+    }
+  }
+  return { writeBlocked, restricted, proxyFailed }
+})
+
+function remediateFromTask(kind: 'write_blocked' | 'restricted' | 'proxy') {
+  store.detailTaskId = null
+  if (kind === 'write_blocked') {
+    store.groupDirPresetFilter = { scope: 'write_blocked' }
+    emit('navigate', 'group_directory')
+  } else if (kind === 'restricted') {
+    store.accountsPresetFilter = { status: 'restricted' }
+    emit('navigate', 'accounts')
+  } else {
+    store.accountsPresetFilter = { openProxyPool: true }
+    emit('navigate', 'accounts')
+  }
+}
+
 const originRole = computed(() => {
   const rid = typeof sanitizedConfig.value.role_id === 'string' ? sanitizedConfig.value.role_id.trim() : ''
   if (!rid) return null
@@ -649,6 +697,66 @@ function recoverFailedTargetsToComposer() {
     store.joinOpenTab = 'join'
     store.detailTaskId = null
     emit('navigate', 'join')
+  }
+}
+
+/** 拉群任务中因对方隐私设置（禁止陌生人拉群 / 仅双向联系人可拉）被跳过的去重目标名单，支持一键转私信发送邀请链接救单。 */
+const privacySkippedInviteTargets = computed(() => {
+  if (!task.value || task.value.kind !== 'invite_group') return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const it of items.value) {
+    if (it.state !== '跳过') continue
+    const note = (it.note || '').trim()
+    const isPrivacy =
+      note.includes('禁止被陌生人拉群') ||
+      note.includes('仅双向联系人可拉群') ||
+      note.includes('USER_PRIVACY_RESTRICTED') ||
+      note.includes('USER_NOT_MUTUAL_CONTACT')
+    if (!isPrivacy) continue
+    const tgt = (it.target_label || '').trim()
+    if (!tgt || tgt === '-') continue
+    const key = tgt.toLowerCase()
+    if (!seen.has(key)) {
+      seen.add(key)
+      out.push(tgt)
+    }
+  }
+  return out
+})
+
+function recoverPrivacySkippedToDm() {
+  const targets = privacySkippedInviteTargets.value
+  if (targets.length === 0 || store.role === 'support') return
+  const rawGroup =
+    typeof sanitizedConfig.value.group_link === 'string'
+      ? sanitizedConfig.value.group_link.trim()
+      : ''
+  let inviteLink = rawGroup
+  if (inviteLink && !/^https?:\/\//i.test(inviteLink)) {
+    const clean = inviteLink.replace(/^@+/, '')
+    if (/^[A-Za-z][A-Za-z0-9_]{3,}$/.test(clean)) {
+      inviteLink = `https://t.me/${clean}`
+    }
+  }
+  store.directListDraftTargets = targets.join('\n')
+  store.directListDraftFollowup = false
+  store.directListDraftText = inviteLink
+    ? `你好，刚邀请你加入交流群但你的隐私设置限制了直接拉群，点击此链接即可直接加入：${inviteLink}`
+    : '你好，刚邀请你加入交流群但你的隐私设置限制了直接拉群，回复我一下发你直达邀请链接～'
+  store.detailTaskId = null
+  emit('navigate', 'direct_list')
+  toast(`已带入 ${targets.length} 位隐私受限客户与邀请话术至「指定名单私信」`, 'success')
+}
+
+async function copyPrivacySkippedTargets() {
+  const targets = privacySkippedInviteTargets.value
+  if (targets.length === 0) return
+  try {
+    await navigator.clipboard.writeText(targets.join('\n'))
+    toast(`已复制 ${targets.length} 位隐私受限拉群潜客名单`, 'success')
+  } catch {
+    toast('复制失败，请检查浏览器剪贴板权限', 'error')
   }
 }
 
@@ -966,6 +1074,36 @@ async function retryFailedCurrent() {
         </div>
         <div class="flex shrink-0 flex-wrap items-center gap-1.5">
           <button
+            v-if="postTaskRemediation.writeBlocked > 0"
+            type="button"
+            class="btn btn-xs text-rose-700 dark:text-rose-300"
+            title="直达群组资产库筛选近 7 日禁言拒发群，支持一键解除标记或清理退群"
+            @click="remediateFromTask('write_blocked')"
+          >
+            <ArrowUpRight class="h-3 w-3" />
+            排查禁言群 ({{ postTaskRemediation.writeBlocked }})
+          </button>
+          <button
+            v-if="postTaskRemediation.restricted > 0"
+            type="button"
+            class="btn btn-xs text-amber-700 dark:text-amber-300"
+            title="直达账号列表筛选全部双向/限时受限号，一键发起 @SpamBot 批量自动申诉"
+            @click="remediateFromTask('restricted')"
+          >
+            <ArrowUpRight class="h-3 w-3" />
+            去申诉受限号 ({{ postTaskRemediation.restricted }})
+          </button>
+          <button
+            v-if="postTaskRemediation.proxyFailed > 0"
+            type="button"
+            class="btn btn-xs"
+            title="直达代理资产池一键巡检坏代理并自动热迁移受影响账号"
+            @click="remediateFromTask('proxy')"
+          >
+            <ArrowUpRight class="h-3 w-3" />
+            代理池自愈 ({{ postTaskRemediation.proxyFailed }})
+          </button>
+          <button
             v-if="failedRecoveryAction"
             type="button"
             class="btn btn-primary btn-xs"
@@ -983,6 +1121,40 @@ async function retryFailedCurrent() {
           >
             <ClipboardCopy class="h-3 w-3" />
             复制失败目标 ({{ uniqueFailedTargetList.length }})
+          </button>
+        </div>
+      </div>
+
+      <!-- 拉群隐私受限潜客救单条（一键转指定名单私信发送进群邀请链接） -->
+      <div
+        v-if="privacySkippedInviteTargets.length > 0"
+        class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] bg-indigo-50/70 px-6 py-2 text-xs dark:bg-indigo-950/30"
+      >
+        <div class="flex items-center gap-1.5 text-indigo-800 dark:text-indigo-200">
+          <ShieldAlert class="h-3.5 w-3.5 shrink-0" />
+          <span>
+            拉群隐私拦截救单：有 <strong class="tabular-nums">{{ privacySkippedInviteTargets.length }}</strong> 位目标用户因开启「禁止陌生人拉群 / 仅联系人可拉」被跳过，可直接改发私信邀请链接转化。
+          </span>
+        </div>
+        <div class="flex shrink-0 flex-wrap items-center gap-1.5">
+          <button
+            v-if="store.role !== 'support'"
+            type="button"
+            class="btn btn-primary btn-xs"
+            title="将这批隐私受限的 @用户名 与自动生成的进群邀请话术一键带入「指定名单私信」"
+            @click="recoverPrivacySkippedToDm"
+          >
+            <Send class="h-3 w-3" />
+            一键转私信发邀请链接 ({{ privacySkippedInviteTargets.length }})
+          </button>
+          <button
+            type="button"
+            class="btn btn-xs"
+            title="复制全部隐私受限目标 @用户名 到剪贴板"
+            @click="copyPrivacySkippedTargets"
+          >
+            <ClipboardCopy class="h-3 w-3" />
+            复制名单
           </button>
         </div>
       </div>

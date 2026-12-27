@@ -30,6 +30,8 @@ import {
   buildStandbyTagOptions,
   canResumeTask,
   canRetryFailedTask,
+  checkTelegramHtmlTagBalance,
+  countStandbyReserveAccounts,
   isAccountUnavailable,
   isTaskRunning,
   matchesAccountQuery,
@@ -99,6 +101,17 @@ const standbyTag = ref<string>(typeof initDraft.standbyTag === 'string' ? initDr
 const standbyTagOptions = computed(() =>
   buildStandbyTagOptions(store.accounts, store.role, store.allowedTags, '不启用热备池'),
 )
+const directStandbyReserve = computed(() => {
+  const activeIds = [
+    ...senderPoolIds.value,
+    ...(props.mode === 'list'
+      ? listReaderAccountId.value
+        ? [listReaderAccountId.value]
+        : []
+      : pickedGroups.value.map((g) => g.account_id)),
+  ]
+  return countStandbyReserveAccounts(store.accounts, standbyTag.value, activeIds)
+})
 watch(
   standbyTagOptions,
   (opts) => {
@@ -177,6 +190,12 @@ const customTargetsText = ref<string>(
 const followupMode = ref<boolean>(
   props.mode === 'list' ? Boolean(initDraft.followupMode) : false,
 )
+const followupIncludeReplied = ref<boolean>(
+  props.mode === 'list' && Boolean(initDraft.followupMode) ? Boolean(initDraft.followupIncludeReplied) : false,
+)
+watch(followupMode, (on) => {
+  if (!on) followupIncludeReplied.value = false
+})
 const consent = ref(false)
 const useDedupLedger = ref<boolean>(
   typeof initDraft.useDedupLedger === 'boolean' ? initDraft.useDedupLedger : true,
@@ -324,8 +343,22 @@ function validateDirectContent(context: 'preview' | 'submit'): string | null {
     if (text.value.length > maxLen) {
       return `${contentMode.value === 'text' ? '私信正文' : '媒体配文'}长度 (${text.value.length}) 超过 Telegram 上限（${maxLen} UTF-16 字符单位），请精简后再操作`
     }
+    if (parseMode.value === 'html' && text.value.trim()) {
+      const htmlIssue = checkTelegramHtmlTagBalance(text.value)
+      if (htmlIssue) {
+        return `主文案 HTML 标签语法异常：${htmlIssue}`
+      }
+    }
     if (context === 'submit' && overLimitAltCount.value > 0) {
       return `多${contentMode.value === 'text' ? '文案' : '配文'}轮播池中有 ${overLimitAltCount.value} 条备选话术超过 ${maxLen} 字符单位上限，请精简后再提交`
+    }
+    if (context === 'submit' && parseMode.value === 'html') {
+      for (let i = 0; i < parsedAltTexts.value.length; i++) {
+        const altIssue = checkTelegramHtmlTagBalance(parsedAltTexts.value[i])
+        if (altIssue) {
+          return `多文案轮播池第 ${i + 1} 条 HTML 标签语法异常：${altIssue}`
+        }
+      }
     }
   }
   return null
@@ -485,15 +518,21 @@ const directListEstimateLabel = computed(() => {
 function consumeDirectListDraft() {
   if (props.mode !== 'list') return
   const hasTargets = Boolean(store.directListDraftTargets)
+  const hasText = Boolean(store.directListDraftText)
   const hasFollowup = Boolean(store.directListDraftFollowup)
-  if (!hasTargets && !hasFollowup) return
+  if (!hasTargets && !hasText && !hasFollowup) return
   if (hasTargets) {
     customTargetsText.value = store.directListDraftTargets
     followupMode.value = hasFollowup
   } else if (hasFollowup) {
     followupMode.value = true
   }
+  if (hasText) {
+    contentMode.value = 'text'
+    text.value = store.directListDraftText
+  }
   store.directListDraftTargets = ''
+  store.directListDraftText = ''
   store.directListDraftFollowup = false
 }
 
@@ -546,6 +585,8 @@ function hydrateDraftForMode(m: DirectMode) {
         : pickPreferredReaderAccount(store.accounts)
     customTargetsText.value = typeof d.customTargetsText === 'string' ? d.customTargetsText : ''
     followupMode.value = m === 'list' ? Boolean(d.followupMode) : false
+    followupIncludeReplied.value =
+      m === 'list' && Boolean(d.followupMode) ? Boolean(d.followupIncludeReplied) : false
     // 切换不同私信模式时同步重置已上传配图/附件、同意勾选与旧规则试测结果，防止跨模式串图或串状态
     uploadedImages.value = []
     uploadedMedia.value = null
@@ -593,6 +634,7 @@ watch(
     listReaderAccountId,
     customTargetsText,
     followupMode,
+    followupIncludeReplied,
     useDedupLedger,
     altTextsRaw,
     saveToLeadPool,
@@ -628,6 +670,7 @@ watch(
       listReaderAccountId: listReaderAccountId.value,
       customTargetsText: customTargetsText.value,
       followupMode: followupMode.value,
+      followupIncludeReplied: followupMode.value && followupIncludeReplied.value,
       useDedupLedger: useDedupLedger.value,
       altTextsRaw: altTextsRaw.value,
       saveToLeadPool: saveToLeadPool.value,
@@ -648,7 +691,13 @@ const listPrecheckResult = ref<DirectListPrecheckResult | null>(null)
 const showListPrecheckIssues = ref(false)
 
 watch(
-  () => [customTargetsText.value, followupMode.value, useDedupLedger.value, dailyLimitPerAccount.value],
+  () => [
+    customTargetsText.value,
+    followupMode.value,
+    followupIncludeReplied.value,
+    useDedupLedger.value,
+    dailyLimitPerAccount.value,
+  ],
   () => {
     listPrecheckResult.value = null
     showListPrecheckIssues.value = false
@@ -677,6 +726,7 @@ async function runDirectListPrecheck() {
       sender_account_ids: activeSenders,
       use_dedup_ledger: useDedupLedger.value,
       followup_mode: followupMode.value,
+      followup_include_replied: followupMode.value && followupIncludeReplied.value,
       daily_limit_per_account: Math.max(0, Math.floor(Number(dailyLimitPerAccount.value) || 0)),
     })
     if (isUnmounted) return
@@ -707,7 +757,51 @@ function applyCleanDirectTargets() {
   toast(`已净化为 ${res.clean_targets.length} 个净可发目标（已剔除 ${removed} 条重复/黑名单/已发项）`, 'success')
 }
 
-// 历史 A/B 高转化胜出私信话术智能推荐（基于运营驾驶舱 variant_roi 统计）
+// 历史 A/B 高转化胜出私信话术智能推荐（基于运营驾驶舱 variant_roi 统计，并从历史任务配置反查真实文案正文，绝不误把归因标签当作发送文案）
+function resolveWinningVariantBody(variantLabel: string): string | null {
+  const raw = variantLabel.trim()
+  if (!raw) return null
+  const sepIdx = raw.lastIndexOf(' · ')
+  const prefix = sepIdx >= 0 ? raw.slice(0, sepIdx).trim() : ''
+  const slot = sepIdx >= 0 ? raw.slice(sepIdx + 3).trim() : raw
+  const isMain = slot === '主文案'
+  const altMatch = slot.match(/^变体\s*#(\d+)$/)
+  const stepMatch = slot.match(/^第(\d+)次追单$/)
+  if (!isMain && !altMatch && !stepMatch) {
+    return null
+  }
+  const directTasks = store.tasks.filter((t) =>
+    t.kind === 'direct_batch' ||
+    t.kind === 'direct_watch' ||
+    t.kind === 'direct_keyword' ||
+    t.kind === 'direct_list',
+  )
+  for (const t of directTasks) {
+    const tPrefix = Array.from((t.name || '').trim()).slice(0, 24).join('')
+    if (prefix && tPrefix !== prefix) continue
+    const cfg = (t.config || {}) as Record<string, any>
+    const mainText = typeof cfg.content?.text === 'string' ? cfg.content.text.trim() : ''
+    const altList: string[] = Array.isArray(cfg.alt_texts)
+      ? cfg.alt_texts.map((s: any) => String(s ?? '').trim()).filter(Boolean)
+      : []
+    const stepList: string[] = Array.isArray(cfg.followup_step_texts)
+      ? cfg.followup_step_texts.map((s: any) => String(s ?? '').trim())
+      : []
+    const pool = mainText ? [mainText, ...altList] : [...altList]
+    if (isMain && pool[0]) return pool[0]
+    if (altMatch) {
+      const idx = Number(altMatch[1]) - 1
+      if (idx >= 0 && pool[idx]) return pool[idx]
+    }
+    if (stepMatch) {
+      const idx = Number(stepMatch[1]) - 1
+      if (idx >= 0 && stepList[idx]) return stepList[idx]
+      if (mainText) return mainText
+    }
+  }
+  return null
+}
+
 const topWinningVariants = computed(() =>
   (store.dashboard?.variant_roi || [])
     .filter((v) => Boolean(v.variant?.trim()) && v.contacted >= 1 && (v.replied > 0 || v.converted > 0))
@@ -718,15 +812,17 @@ const topWinningVariants = computed(() =>
         b.reply_rate_pct - a.reply_rate_pct ||
         b.replied - a.replied,
     )
+    .map((v) => ({ ...v, resolvedBody: resolveWinningVariantBody(v.variant) }))
+    .filter((v): v is typeof v & { resolvedBody: string } => Boolean(v.resolvedBody))
     .slice(0, 3),
 )
 
-function applyWinningVariantAsMain(variantText: string) {
-  text.value = variantText
-  toast('已载入历史高转化胜出话术作为主文案', 'success')
+function applyWinningVariantAsMain(bodyText: string) {
+  text.value = bodyText
+  toast('已载入历史高转化胜出话术正文作为主文案', 'success')
 }
 
-function appendWinningVariantToPool(variantText: string) {
+function appendWinningVariantToPool(bodyText: string) {
   const cur = altTextsRaw.value.trim()
   const parts = cur
     ? cur
@@ -734,12 +830,12 @@ function appendWinningVariantToPool(variantText: string) {
         .map((s) => s.trim())
         .filter(Boolean)
     : []
-  if (parts.includes(variantText.trim())) {
+  if (parts.includes(bodyText.trim())) {
     return toast('该话术已在备选轮播池中', 'info')
   }
-  altTextsRaw.value = cur ? `${cur}\n---\n${variantText.trim()}` : variantText.trim()
+  altTextsRaw.value = cur ? `${cur}\n---\n${bodyText.trim()}` : bodyText.trim()
   showAltTextsPool.value = true
-  toast('已将高转化话术加入 A/B 轮播候选池', 'success')
+  toast('已将高转化话术正文加入 A/B 轮播候选池', 'success')
 }
 // 关键词/正则监控规则在线命中试测器状态（直连后端 Rust KeywordMatcher，100% 还原正则与排除词判定）
 const kwTestSample = ref('')
@@ -795,7 +891,7 @@ watch([keywordsText, excludeKeywordsText, matchMode, kwTestSample], () => {
 })
 
 watch(
-  () => [store.directListDraftTargets, store.directListDraftFollowup] as const,
+  () => [store.directListDraftTargets, store.directListDraftText, store.directListDraftFollowup] as const,
   () => {
     consumeDirectListDraft()
   },
@@ -818,6 +914,7 @@ function consumeDirectTaskEditLoad() {
     if (rid && validAccIds.has(rid)) listReaderAccountId.value = rid
     customTargetsText.value = Array.isArray(c.custom_targets) ? c.custom_targets.join('\n') : ''
     followupMode.value = Boolean(c.followup_mode)
+    followupIncludeReplied.value = Boolean(c.followup_mode && c.followup_include_replied)
   } else if (typeof c.reader_account_id === 'string' && validAccIds.has(c.reader_account_id)) {
     const readerAcc = store.accounts.find((a) => a.id === c.reader_account_id)
     const readerLabel = readerAcc ? accountLabel(readerAcc) : c.reader_account_id
@@ -1276,6 +1373,8 @@ async function submit() {
       capture_only: isCaptureMode,
       simulate_typing: simulateTyping.value,
       followup_mode: submitMode === 'list' && followupMode.value,
+      followup_include_replied:
+        submitMode === 'list' && followupMode.value && followupIncludeReplied.value,
       standby_tag: standbyTag.value,
     })
     removeSessionDraft(draftKey(submitMode))
@@ -1287,6 +1386,7 @@ async function submit() {
         if (submitMode === 'list') {
           customTargetsText.value = ''
           followupMode.value = false
+          followupIncludeReplied.value = false
         }
       })
     }
@@ -1582,9 +1682,22 @@ async function del(id: string) {
           </button>
         </div>
         <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line-subtle)]/70 pt-2">
-          <span class="text-[11.5px] text-[var(--muted)]">
-            掉号热备替补池（当发送号永久受限/掉线时自动从指定标签拉起健康号顶替入池）
-          </span>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="text-[11.5px] text-[var(--muted)]">
+              掉号热备替补池（当发送号永久受限/掉线时自动从指定标签拉起健康号顶替入池）
+            </span>
+            <span
+              v-if="directStandbyReserve.tag"
+              class="badge !px-1.5 !py-0 !text-[10px] tabular-nums"
+              :class="directStandbyReserve.depleted ? 'badge-red' : 'badge-green'"
+            >
+              {{
+                directStandbyReserve.depleted
+                  ? '0 可替补（已枯竭）'
+                  : `余 ${directStandbyReserve.unassignedHealthy} 号可替补`
+              }}
+            </span>
+          </div>
           <AppSelect
             v-model="standbyTag"
             :options="standbyTagOptions"
@@ -1734,6 +1847,20 @@ async function del(id: string) {
                 CRM已回/已成交 {{ listPrecheckResult.crm_completed_count }}
               </span>
               <span
+                v-if="(listPrecheckResult.active_claimed_count || 0) > 0"
+                class="rounded bg-indigo-500/15 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-indigo-700 dark:text-indigo-300"
+                title="这些客户正在聚合收件箱由客服人工跟进中，已自动排除防止撞单"
+              >
+                客服跟进中 {{ listPrecheckResult.active_claimed_count }}
+              </span>
+              <span
+                v-if="(listPrecheckResult.own_account_count || 0) > 0"
+                class="rounded bg-violet-500/15 px-1.5 py-0.5 text-[11px] font-semibold tabular-nums text-violet-700 dark:text-violet-300"
+                title="名单中包含当前面板自有账号 @用户名，已自动剔除防自发私信"
+              >
+                自有号 {{ listPrecheckResult.own_account_count }}
+              </span>
+              <span
                 v-if="listPrecheckResult.invalid_count + listPrecheckResult.duplicate_count > 0"
                 class="badge badge-gray tabular-nums"
               >
@@ -1747,6 +1874,13 @@ async function del(id: string) {
                       ? '不限'
                       : `${listPrecheckResult.sender_remaining_quota ?? 0} 条`
                 }}
+                <span
+                  v-if="(listPrecheckResult.sender_restricted_count || 0) > 0"
+                  class="ml-1 font-medium text-amber-700 dark:text-amber-300"
+                  title="所选发送号中存在 SpamBot 双向/永久受限账号，陌生人冷私信易触发 PEER_FLOOD"
+                >
+                  (含受限号 {{ listPrecheckResult.sender_restricted_count }})
+                </span>
               </span>
               <button
                 v-if="listPrecheckResult.issues.length > 0"
@@ -1799,10 +1933,19 @@ async function del(id: string) {
             <span>开启受控二次追单模式（Follow-up）</span>
             <span v-if="followupMode" class="badge badge-amber">已启用追单放行</span>
           </label>
+          <label
+            v-if="followupMode"
+            class="mt-1.5 flex cursor-pointer items-center gap-2 text-[11.5px] font-medium"
+          >
+            <input v-model="followupIncludeReplied" type="checkbox" />
+            <span>同时放行 CRM「已回复」但沉默未成交客户（仍严格拦截黑名单 / 已成交 / 已忽略）</span>
+          </label>
           <p class="mt-1 text-[11.5px] opacity-85">
             {{
               followupMode
-                ? '将放行防重账本中历史已私信（sent）的沉默客户并自动累计 CRM 追单次数；但系统仍强制拦截「黑名单」与 CRM 中已回复 / 已转化 / 无效客户，绝不重复打扰已成交或拒收用户。'
+                ? followupIncludeReplied
+                  ? '将放行历史已私信（sent）及 CRM 已回复（replied）的沉默客户并自动累计追单次数；系统仍强制拦截「黑名单」与已成交 / 已忽略客户。'
+                  : '将放行防重账本中历史已私信（sent）的沉默客户并自动累计 CRM 追单次数；但系统仍强制拦截「黑名单」与 CRM 中已回复 / 已转化 / 无效客户，绝不重复打扰已成交或拒收用户。'
                 : '默认跳过所有历史已私信用户。若需对 CRM 线索池中沉默超过 24h–72h 未回复的客户发起二次唤醒话术，可勾选此项。'
             }}
           </p>
@@ -2067,8 +2210,8 @@ async function del(id: string) {
             <button
               type="button"
               class="max-w-[210px] cursor-pointer truncate px-2 py-0.5 text-left font-medium text-[var(--ink)] hover:bg-[var(--surface-hover)]"
-              :title="`点击设为当前主文案\n触达 ${wv.contacted} · 回复率 ${wv.reply_rate_pct}% · 转化率 ${wv.conversion_rate_pct}%\n\n${wv.variant}`"
-              @click="applyWinningVariantAsMain(wv.variant)"
+              :title="`点击设为当前主文案（${wv.variant}）\n触达 ${wv.contacted} · 回复率 ${wv.reply_rate_pct}% · 转化率 ${wv.conversion_rate_pct}%\n\n${wv.resolvedBody}`"
+              @click="applyWinningVariantAsMain(wv.resolvedBody)"
             >
               {{ wv.variant }}
             </button>
@@ -2078,8 +2221,8 @@ async function del(id: string) {
             <button
               type="button"
               class="shrink-0 cursor-pointer border-l border-[var(--line-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)]"
-              title="追加到多文案 A/B 轮播候选池"
-              @click="appendWinningVariantToPool(wv.variant)"
+              title="追加该胜出话术正文到多文案 A/B 轮播候选池"
+              @click="appendWinningVariantToPool(wv.resolvedBody)"
             >
               +轮播
             </button>
@@ -2162,8 +2305,8 @@ async function del(id: string) {
             <button
               type="button"
               class="max-w-[210px] cursor-pointer truncate px-2 py-0.5 text-left font-medium text-[var(--ink)] hover:bg-[var(--surface-hover)]"
-              :title="`点击设为当前主文案\n触达 ${wv.contacted} · 回复率 ${wv.reply_rate_pct}% · 转化率 ${wv.conversion_rate_pct}%\n\n${wv.variant}`"
-              @click="applyWinningVariantAsMain(wv.variant)"
+              :title="`点击设为当前主文案（${wv.variant}）\n触达 ${wv.contacted} · 回复率 ${wv.reply_rate_pct}% · 转化率 ${wv.conversion_rate_pct}%\n\n${wv.resolvedBody}`"
+              @click="applyWinningVariantAsMain(wv.resolvedBody)"
             >
               {{ wv.variant }}
             </button>
@@ -2173,8 +2316,8 @@ async function del(id: string) {
             <button
               type="button"
               class="shrink-0 cursor-pointer border-l border-[var(--line-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)]"
-              title="追加到多文案 A/B 轮播候选池"
-              @click="appendWinningVariantToPool(wv.variant)"
+              title="追加该胜出话术正文到多文案 A/B 轮播候选池"
+              @click="appendWinningVariantToPool(wv.resolvedBody)"
             >
               +轮播
             </button>
@@ -2258,8 +2401,8 @@ async function del(id: string) {
             <button
               type="button"
               class="max-w-[210px] cursor-pointer truncate px-2 py-0.5 text-left font-medium text-[var(--ink)] hover:bg-[var(--surface-hover)]"
-              :title="`点击设为当前主文案\n触达 ${wv.contacted} · 回复率 ${wv.reply_rate_pct}% · 转化率 ${wv.conversion_rate_pct}%\n\n${wv.variant}`"
-              @click="applyWinningVariantAsMain(wv.variant)"
+              :title="`点击设为当前主文案（${wv.variant}）\n触达 ${wv.contacted} · 回复率 ${wv.reply_rate_pct}% · 转化率 ${wv.conversion_rate_pct}%\n\n${wv.resolvedBody}`"
+              @click="applyWinningVariantAsMain(wv.resolvedBody)"
             >
               {{ wv.variant }}
             </button>
@@ -2269,8 +2412,8 @@ async function del(id: string) {
             <button
               type="button"
               class="shrink-0 cursor-pointer border-l border-[var(--line-subtle)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)]"
-              title="追加到多文案 A/B 轮播候选池"
-              @click="appendWinningVariantToPool(wv.variant)"
+              title="追加该胜出话术正文到多文案 A/B 轮播候选池"
+              @click="appendWinningVariantToPool(wv.resolvedBody)"
             >
               +轮播
             </button>

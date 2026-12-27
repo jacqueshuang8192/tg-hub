@@ -23,7 +23,7 @@ pub struct LogsQuery {
     pub phone: Option<String>,
     pub state: Option<String>,
     pub operator: Option<String>,
-    /// 可选快捷视图预设：`"errors"`（仅异常/失败）、`"audit"`（管理审计）、`"bot"`（Bot 矩阵流水）、`"roles"`（账号角色流水）或 `"nurture"`（养号孵化流水）
+    /// 可选快捷视图预设：`"errors"`（仅异常/失败）、`"audit"`（管理审计）、`"bot"`（Bot 矩阵流水）、`"roles"`（账号角色流水）、`"nurture"`（养号孵化流水）或 `"self_heal"`（自愈与熔断流水）
     pub preset: Option<String>,
     pub date_from: Option<String>,
     pub date_to: Option<String>,
@@ -38,8 +38,9 @@ fn normalize_log_preset(raw: Option<&str>) -> AppResult<Option<String>> {
         Some("bot") => Ok(Some("bot".to_string())),
         Some("roles") => Ok(Some("roles".to_string())),
         Some("nurture") => Ok(Some("nurture".to_string())),
+        Some("self_heal") => Ok(Some("self_heal".to_string())),
         Some(other) => Err(AppError::bad_request(format!(
-            "不支持的日志预设视图「{other}」，仅允许 errors / audit / bot / roles / nurture"
+            "不支持的日志预设视图「{other}」，仅允许 errors / audit / bot / roles / nurture / self_heal"
         ))),
     }
 }
@@ -196,6 +197,7 @@ pub async fn export_logs(
         Some("bot") => "（Bot 矩阵）",
         Some("roles") => "（账号角色）",
         Some("nurture") => "（养号孵化）",
+        Some("self_heal") => "（自愈与熔断）",
         _ => "",
     };
     let filename = match preset_slug.as_deref() {
@@ -264,6 +266,7 @@ pub async fn export_logs_csv(
         Some("bot") => "（Bot 矩阵）",
         Some("roles") => "（账号角色）",
         Some("nurture") => "（养号孵化）",
+        Some("self_heal") => "（自愈与熔断）",
         _ => "",
     };
     let filename = match preset_slug.as_deref() {
@@ -1238,6 +1241,15 @@ pub struct SystemMetricsSnapshot {
     pub role_pending_drafts_total: usize,
     pub auto_reply_unmatched_queries_total: usize,
     pub relay_broken_sources_total: usize,
+    pub accounts_quota_exhausted: usize,
+    pub leads_cooling_hot: usize,
+    pub write_blocked_groups_total: usize,
+    pub write_blocked_pairs_total: usize,
+    pub schedules_circuit_broken: usize,
+    pub bot_unique_active_subscribers: usize,
+    pub standby_pools_depleted: usize,
+    pub role_membership_gaps_total: usize,
+    pub degraded_role_sources_total: usize,
 }
 
 /// 将运行时监控快照格式化为标准 Prometheus / OpenMetrics 文本格式（0 第三方依赖）。
@@ -1339,7 +1351,34 @@ pub(crate) fn format_prometheus_metrics(m: &SystemMetricsSnapshot) -> String {
          tghub_auto_reply_unmatched_queries_total {}\n\
          # HELP tghub_relay_broken_sources_total Channel relay sources with consecutive fetch failures (>= 2).\n\
          # TYPE tghub_relay_broken_sources_total gauge\n\
-         tghub_relay_broken_sources_total {}\n",
+         tghub_relay_broken_sources_total {}\n\
+         # HELP tghub_accounts_quota_exhausted Active accounts that have hit at least one daily safety quota cap today.\n\
+         # TYPE tghub_accounts_quota_exhausted gauge\n\
+         tghub_accounts_quota_exhausted {}\n\
+         # HELP tghub_leads_cooling_hot High-intent CRM leads (score >= 65) silent for over 48h.\n\
+         # TYPE tghub_leads_cooling_hot gauge\n\
+         tghub_leads_cooling_hot {}\n\
+         # HELP tghub_write_blocked_groups_total Distinct groups with active 7-day muted/banned write-block records.\n\
+         # TYPE tghub_write_blocked_groups_total gauge\n\
+         tghub_write_blocked_groups_total {}\n\
+         # HELP tghub_write_blocked_pairs_total Total (account, group) pairs in the 7-day write-block ledger.\n\
+         # TYPE tghub_write_blocked_pairs_total gauge\n\
+         tghub_write_blocked_pairs_total {}\n\
+         # HELP tghub_schedules_circuit_broken Scheduled jobs auto-paused after consecutive trigger failures.\n\
+         # TYPE tghub_schedules_circuit_broken gauge\n\
+         tghub_schedules_circuit_broken {}\n\
+         # HELP tghub_bot_unique_active_subscribers Deduplicated unique active subscribers across all managed Bots.\n\
+         # TYPE tghub_bot_unique_active_subscribers gauge\n\
+         tghub_bot_unique_active_subscribers {}\n\
+         # HELP tghub_standby_pools_depleted Active standby account pools referenced by jobs/relays/roles with zero healthy accounts left.\n\
+         # TYPE tghub_standby_pools_depleted gauge\n\
+         tghub_standby_pools_depleted {}\n\
+         # HELP tghub_role_membership_gaps_total Enabled account role (account, target_group) membership gaps where bound accounts have not joined the target group.\n\
+         # TYPE tghub_role_membership_gaps_total gauge\n\
+         tghub_role_membership_gaps_total {}\n\
+         # HELP tghub_role_degraded_sources_total Collector role RSS/Web/TG sources with consecutive fetch failures (>= 2).\n\
+         # TYPE tghub_role_degraded_sources_total gauge\n\
+         tghub_role_degraded_sources_total {}\n",
         m.uptime_seconds,
         m.accounts_total,
         m.accounts_valid,
@@ -1385,6 +1424,15 @@ pub(crate) fn format_prometheus_metrics(m: &SystemMetricsSnapshot) -> String {
         m.role_pending_drafts_total,
         m.auto_reply_unmatched_queries_total,
         m.relay_broken_sources_total,
+        m.accounts_quota_exhausted,
+        m.leads_cooling_hot,
+        m.write_blocked_groups_total,
+        m.write_blocked_pairs_total,
+        m.schedules_circuit_broken,
+        m.bot_unique_active_subscribers,
+        m.standby_pools_depleted,
+        m.role_membership_gaps_total,
+        m.degraded_role_sources_total,
     )
 }
 
@@ -1490,12 +1538,13 @@ pub async fn system_metrics(
             .count();
         let all_bot_subs = storage.list_all_bot_subscribers().unwrap_or_default();
         let bot_subscribers_total = all_bot_subs.len();
-        let bots_high_churn = crate::telegram::bot_ops::compute_bot_matrix_analytics(
+        let bot_matrix = crate::telegram::bot_ops::compute_bot_matrix_analytics(
             &managed_bots,
             &all_bot_subs,
             &std::collections::HashSet::new(),
-        )
-        .high_churn_bots;
+        );
+        let bots_high_churn = bot_matrix.high_churn_bots;
+        let bot_unique_active_subscribers = bot_matrix.unique_active_subscribers;
         let pending_bot_auto_deletes =
             crate::scheduler::list_pending_bot_auto_deletes(&storage).len();
         let all_bot_ids: std::collections::HashSet<&str> =
@@ -1524,6 +1573,61 @@ pub async fn system_metrics(
             .unwrap_or_default()
             .iter()
             .filter(|s| s.consecutive_errors >= 2)
+            .count();
+        let now_local = chrono::Local::now().naive_local();
+        let today_ymd = now_local.format("%Y-%m-%d").to_string();
+        let settings_m = storage.get_settings().unwrap_or_default();
+        let today_quotas = storage
+            .get_daily_quotas_for_day(&today_ymd)
+            .unwrap_or_default();
+        let accounts_quota_exhausted = super::count_quota_exhausted_accounts(
+            &accounts,
+            &today_quotas,
+            &settings_m,
+            now_local,
+        );
+        let leads_cooling_hot = crate::scheduler::select_due_silent_lead_targets_with_options(
+            &storage,
+            48,
+            100,
+            "",
+            1000,
+            65,
+            true,
+            "intent_desc",
+            now_local,
+        )
+        .len();
+        let wb_entries = storage.get_engage_write_blocks();
+        let write_blocked_pairs_total = wb_entries.len();
+        let write_blocked_groups_total: usize = wb_entries
+            .keys()
+            .map(|(_, gid)| *gid)
+            .collect::<std::collections::HashSet<i64>>()
+            .len();
+        let all_scheds_m = storage.list_scheduled_jobs().unwrap_or_default();
+        let schedules_circuit_broken = all_scheds_m
+            .iter()
+            .filter(|j| !j.enabled && j.last_status.contains("自动熔断暂停"))
+            .count();
+        let all_relays_m = storage.list_relay_presets().unwrap_or_default();
+        let all_tasks_m = storage.list_tasks(None).unwrap_or_default();
+        let standby_pools_depleted = super::detect_depleted_standby_pools(
+            &accounts,
+            &all_scheds_m,
+            &all_relays_m,
+            &all_tasks_m,
+            &account_roles,
+        )
+        .len();
+        let role_membership_gaps_total =
+            super::count_role_membership_gaps(&storage, &accounts, &account_roles);
+        let degraded_role_sources_total: usize = storage
+            .list_all_role_source_health()
+            .unwrap_or_default()
+            .values()
+            .flat_map(|v| v.iter())
+            .filter(|s| s.consecutive_failures >= 2)
             .count();
 
         Ok(SystemMetricsSnapshot {
@@ -1578,6 +1682,15 @@ pub async fn system_metrics(
             role_pending_drafts_total,
             auto_reply_unmatched_queries_total,
             relay_broken_sources_total,
+            accounts_quota_exhausted,
+            leads_cooling_hot,
+            write_blocked_groups_total,
+            write_blocked_pairs_total,
+            schedules_circuit_broken,
+            bot_unique_active_subscribers,
+            standby_pools_depleted,
+            role_membership_gaps_total,
+            degraded_role_sources_total,
         })
     })
     .await

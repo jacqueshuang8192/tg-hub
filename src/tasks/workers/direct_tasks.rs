@@ -67,21 +67,39 @@ pub(crate) fn should_retry_direct_recipient_on_sender_failover(
     item_state != "结果未知" && remaining_recoverable > 0
 }
 
-/// 只读前置门禁：在选发送号、条间休眠与调用 `ResolveUsername` RPC 之前快速判定是否必然跳过
-/// （命中全局黑名单、防重账本已存在、或追单模式下客户已回复/已转化/已忽略），避免对已跳过目标白等几十秒并白耗限流配额。
-/// 注意：实际发送前仍保留原子 `evaluate_direct_send_gate`（`dedup_reserve`）防并发竞态。
+/// 只读前置门禁（兼容 4 参入口，默认拦截 `replied` 客户）。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn precheck_direct_send_gate(
     storage: &crate::storage::Storage,
     user_id: i64,
     use_ledger: bool,
     followup_mode: bool,
 ) -> crate::error::AppResult<DirectSendGate> {
+    precheck_direct_send_gate_with_options(storage, user_id, use_ledger, followup_mode, false)
+}
+
+/// 只读前置门禁：在选发送号、条间休眠与调用 `ResolveUsername` RPC 之前快速判定是否必然跳过
+/// （命中全局黑名单、防重账本已存在、或追单模式下客户已转化/已忽略，以及未启用 `followup_include_replied` 时的已回复客户），
+/// 避免对已跳过目标白等几十秒并白耗限流配额。
+/// 注意：实际发送前仍保留原子 `evaluate_direct_send_gate_with_options`（`dedup_reserve`）防并发竞态。
+pub(crate) fn precheck_direct_send_gate_with_options(
+    storage: &crate::storage::Storage,
+    user_id: i64,
+    use_ledger: bool,
+    followup_mode: bool,
+    followup_include_replied: bool,
+) -> crate::error::AppResult<DirectSendGate> {
     if followup_mode {
         if storage.dedup_is_blacklisted(user_id)? {
             return Ok(DirectSendGate::Skip("位于全局黑名单，追单已拦截".to_string()));
         }
         if let Ok(Some(lead)) = storage.get_lead_by_user_id(user_id) {
-            if matches!(lead.status.as_str(), "replied" | "converted" | "ignored") {
+            let blocked_stage = if followup_include_replied {
+                matches!(lead.status.as_str(), "converted" | "ignored")
+            } else {
+                matches!(lead.status.as_str(), "replied" | "converted" | "ignored")
+            };
+            if blocked_stage {
                 return Ok(DirectSendGate::Skip(format!(
                     "CRM 状态为「{}」，二次追单自动跳过以免打扰",
                     lead.status
@@ -120,10 +138,8 @@ pub(crate) fn should_release_dedup_on_direct_outcome(outcome: &DirectSendOutcome
     }
 }
 
-/// 统一执行私信投递前的黑名单 / 全局防重账本 / 二次追单 CRM 状态门禁：
-/// - 无论 `use_ledger` 是否开启，全局黑名单始终最高优先级强制拦截，绝不向已拉黑目标发信；
-/// - `followup_mode == true` 时放行历史已触达沉默线索，但拦截黑名单与 CRM 已回复/已转化/已忽略客户；
-/// - `followup_mode == false && use_ledger == true` 时走原子 `dedup_reserve`（同时防重与防黑名单）。
+/// 统一执行私信投递前的黑名单 / 全局防重账本 / 二次追单 CRM 状态门禁（兼容 5 参入口，默认拦截 `replied` 客户）。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn evaluate_direct_send_gate(
     storage: &crate::storage::Storage,
     user_id: i64,
@@ -131,12 +147,39 @@ pub(crate) fn evaluate_direct_send_gate(
     use_ledger: bool,
     followup_mode: bool,
 ) -> crate::error::AppResult<DirectSendGate> {
+    evaluate_direct_send_gate_with_options(
+        storage,
+        user_id,
+        sender_uid,
+        use_ledger,
+        followup_mode,
+        false,
+    )
+}
+
+/// 统一执行私信投递前的黑名单 / 全局防重账本 / 二次追单 CRM 状态门禁：
+/// - 无论 `use_ledger` 是否开启，全局黑名单始终最高优先级强制拦截，绝不向已拉黑目标发信；
+/// - `followup_mode == true` 时放行历史已触达沉默线索（开启 `followup_include_replied` 时亦放行 `replied` 沉默升温客），始终拦截黑名单与 `converted`/`ignored`；
+/// - `followup_mode == false && use_ledger == true` 时走原子 `dedup_reserve`（同时防重与防黑名单）。
+pub(crate) fn evaluate_direct_send_gate_with_options(
+    storage: &crate::storage::Storage,
+    user_id: i64,
+    sender_uid: i64,
+    use_ledger: bool,
+    followup_mode: bool,
+    followup_include_replied: bool,
+) -> crate::error::AppResult<DirectSendGate> {
     if followup_mode {
         if storage.dedup_is_blacklisted(user_id)? {
             return Ok(DirectSendGate::Skip("位于全局黑名单，追单已拦截".to_string()));
         }
         if let Ok(Some(lead)) = storage.get_lead_by_user_id(user_id) {
-            if matches!(lead.status.as_str(), "replied" | "converted" | "ignored") {
+            let blocked_stage = if followup_include_replied {
+                matches!(lead.status.as_str(), "converted" | "ignored")
+            } else {
+                matches!(lead.status.as_str(), "replied" | "converted" | "ignored")
+            };
+            if blocked_stage {
                 return Ok(DirectSendGate::Skip(format!(
                     "CRM 状态为「{}」，二次追单自动跳过以免打扰",
                     lead.status
@@ -193,6 +236,97 @@ pub(crate) fn select_followup_step_text<'a>(
         }
     }
     None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DirectRecipientFailureKind {
+    Deactivated,
+    PrivacyOrPaidDm,
+    BlockedByUser,
+}
+
+/// 识别确定性私信收件人拒收类型（账号注销 / 隐私与付费私信墙 / 被单号拉黑），供 CRM 自动回写与避免后续追单白烧配额。
+pub(crate) fn classify_direct_recipient_crm_failure(note: &str) -> Option<DirectRecipientFailureKind> {
+    let up = note.to_ascii_uppercase();
+    if up.contains("INPUT_USER_DEACTIVATED") || note.contains("对方账号已注销") {
+        return Some(DirectRecipientFailureKind::Deactivated);
+    }
+    if up.contains("ALLOW_PAYMENT_REQUIRED")
+        || up.contains("PRIVACY_PREMIUM_REQUIRED")
+        || up.contains("USER_PRIVACY_RESTRICTED")
+        || note.contains("付费消息限制")
+        || note.contains("仅允许 Telegram Premium")
+        || note.contains("对方隐私设置限制")
+    {
+        return Some(DirectRecipientFailureKind::PrivacyOrPaidDm);
+    }
+    if up.contains("USER_IS_BLOCKED") || note.contains("对方已屏蔽当前账号") {
+        return Some(DirectRecipientFailureKind::BlockedByUser);
+    }
+    None
+}
+
+/// 将单发/追单命中的确定性收件人拒收结果回写到 CRM 线索池与全渠道跟进轨迹：
+/// - 若目标在 CRM 线索池中，记录 `direct_failed` 轨迹事件；
+/// - 针对「账号已注销」或「隐私/Telegram Stars 付费私信墙」，仅当线索仍处于 `new` / `contacted` 阶段时自动归档为 `ignored`，
+///   阻止每日自动追单重复浪费日配额，且绝不降级 `replied` / `converted` 高价值客户；
+/// - 针对「对方屏蔽当前号」仅记入轨迹不自动归档（可能仅屏蔽了单个发送号）。
+pub(crate) fn apply_direct_failure_crm_feedback(
+    storage: &crate::storage::Storage,
+    user_id: i64,
+    note: &str,
+    task_name: &str,
+    sender_label: &str,
+) -> Option<&'static str> {
+    if user_id <= 0 {
+        return None;
+    }
+    let kind = classify_direct_recipient_crm_failure(note)?;
+    let mut lead = storage.get_lead_by_user_id(user_id).ok().flatten()?;
+    let (title, archive_tag) = match kind {
+        DirectRecipientFailureKind::Deactivated => {
+            ("私信失败：对方账号已注销", Some("[自动归档] 对方账号已注销"))
+        }
+        DirectRecipientFailureKind::PrivacyOrPaidDm => (
+            "私信失败：对方开启隐私/付费私信限制",
+            Some("[自动归档] 隐私/付费私信墙拦截"),
+        ),
+        DirectRecipientFailureKind::BlockedByUser => ("私信失败：对方已屏蔽该发送号", None),
+    };
+    let mut archived = false;
+    if let Some(tag_note) = archive_tag {
+        if matches!(lead.status.as_str(), "new" | "contacted") {
+            lead.status = "ignored".to_string();
+            if !lead.note.contains(tag_note) {
+                lead.note = if lead.note.trim().is_empty() {
+                    tag_note.to_string()
+                } else {
+                    format!("{} · {tag_note}", lead.note.trim())
+                };
+            }
+            lead.updated_at = now_str();
+            if storage.upsert_leads(&[lead]).is_ok() {
+                archived = true;
+            }
+        }
+    }
+    let detail = if archived {
+        format!("任务「{task_name}」· {note}（已自动归档为忽略，避免后续定时追单重复消耗配额）")
+    } else {
+        format!("任务「{task_name}」· {note}")
+    };
+    let _ = storage.append_lead_timeline_event(
+        user_id,
+        "direct_failed",
+        title,
+        &detail,
+        sender_label,
+    );
+    if archived {
+        Some("已同步归档 CRM 不可达线索")
+    } else {
+        Some("已记录至 CRM 跟进轨迹")
+    }
 }
 
 fn lock_or_recover<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -378,20 +512,43 @@ pub(crate) fn parse_direct_list_target(raw: &str) -> Option<String> {
         }
         return None;
     }
-    for p in ["https://", "http://"] {
-        if let Some(rest) = strip_ci(s, p) {
-            s = rest;
-            break;
-        }
+    let had_scheme = s.contains("://");
+    if had_scheme {
+        let Some(rest) = strip_ci(s, "https://").or_else(|| strip_ci(s, "http://")) else {
+            return None;
+        };
+        s = rest;
     }
     if let Some(rest) = strip_ci(s, "www.") {
         s = rest;
     }
+    let mut matched_tg_domain = false;
     for dom in ["t.me/", "telegram.me/", "telegram.dog/"] {
         if let Some(rest) = strip_ci(s, dom) {
             s = rest;
+            matched_tg_domain = true;
+            if let Some(after_s) = strip_ci(s, "s/") {
+                s = after_s;
+            }
             break;
         }
+    }
+    if !matched_tg_domain {
+        let host_part = s.split(['/', '?', '#']).next().unwrap_or("");
+        let host_lower = host_part.to_ascii_lowercase();
+        let sub_len = host_lower
+            .strip_suffix(".t.me")
+            .or_else(|| host_lower.strip_suffix(".telegram.me"))
+            .or_else(|| host_lower.strip_suffix(".telegram.dog"))
+            .filter(|sub| !sub.is_empty() && !sub.contains('.') && !sub.eq_ignore_ascii_case("www"))
+            .map(str::len);
+        if let Some(n) = sub_len {
+            s = &host_part[..n];
+            matched_tg_domain = true;
+        }
+    }
+    if had_scheme && !matched_tg_domain {
+        return None;
     }
     s = s.trim_start_matches('@');
     let token = s
@@ -399,7 +556,11 @@ pub(crate) fn parse_direct_list_target(raw: &str) -> Option<String> {
         .next()
         .unwrap_or("")
         .trim();
-    if token.is_empty() {
+    if token.is_empty()
+        || token.starts_with('+')
+        || super::is_telegram_reserved_path_segment(token)
+        || (matched_tg_domain && matches!(token.to_ascii_lowercase().as_str(), "c" | "s"))
+    {
         None
     } else {
         Some(token.to_string())
@@ -1284,7 +1445,13 @@ pub(crate) async fn run_direct(
         }
 
         // 只读前置门禁：在选发送号、休眠等待和调用 ResolveUsername RPC 前优先跳过已触达/黑名单/已回复客户，零等待零额外 RPC
-        match precheck_direct_send_gate(&mgr.storage, rec.user_id, use_ledger, cfg.followup_mode) {
+        match precheck_direct_send_gate_with_options(
+            &mgr.storage,
+            rec.user_id,
+            use_ledger,
+            cfg.followup_mode,
+            cfg.followup_include_replied,
+        ) {
             Ok(DirectSendGate::Allow) => {}
             Ok(DirectSendGate::Skip(reason)) => {
                 mgr.record_item(
@@ -2065,12 +2232,13 @@ pub(crate) async fn run_direct(
             };
 
             // 统一去重、黑名单与二次追单 CRM 状态门禁（关闭已发防重时仍强制拦截黑名单）
-            match evaluate_direct_send_gate(
+            match evaluate_direct_send_gate_with_options(
                 &mgr.storage,
                 rec.user_id,
                 sender_uid,
                 use_ledger,
                 cfg.followup_mode,
+                cfg.followup_include_replied,
             ) {
                 Ok(DirectSendGate::Allow) => {}
                 Ok(DirectSendGate::Skip(reason)) => {
@@ -2294,8 +2462,20 @@ pub(crate) async fn run_direct(
                 }
                 DirectSendOutcome::FailedContinue(note) => {
                     sent_any = true;
-                    mgr.record_item(&task.id, &key, seq, &sender_label, &rec_label, "失败", &note);
-                    mgr.append_log(&sender_phone, &format!("单发 · {rec_label}"), "失败", &note);
+                    let crm_fb = apply_direct_failure_crm_feedback(
+                        &mgr.storage,
+                        rec.user_id,
+                        &note,
+                        &task.name,
+                        &sender_label,
+                    );
+                    let final_note = if let Some(fb) = crm_fb {
+                        format!("{note}（{fb}）")
+                    } else {
+                        note
+                    };
+                    mgr.record_item(&task.id, &key, seq, &sender_label, &rec_label, "失败", &final_note);
+                    mgr.append_log(&sender_phone, &format!("单发 · {rec_label}"), "失败", &final_note);
                     break;
                 }
                 DirectSendOutcome::FloodCooldown { wait_secs, note } => {

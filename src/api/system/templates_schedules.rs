@@ -1012,11 +1012,21 @@ pub struct ScheduledJobView {
     pub job: ScheduledJob,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_run_at: Option<String>,
+    #[serde(default)]
+    pub consecutive_failures: u32,
 }
 
-fn attach_next_run(job: ScheduledJob, now_dt: chrono::NaiveDateTime) -> ScheduledJobView {
+fn attach_next_run(
+    job: ScheduledJob,
+    now_dt: chrono::NaiveDateTime,
+    consecutive_failures: u32,
+) -> ScheduledJobView {
     let next_run_at = crate::scheduler::compute_next_run_at(&job, now_dt);
-    ScheduledJobView { job, next_run_at }
+    ScheduledJobView {
+        job,
+        next_run_at,
+        consecutive_failures,
+    }
 }
 
 pub async fn list_schedules(
@@ -1029,6 +1039,7 @@ pub async fn list_schedules(
     } else {
         None
     };
+    let fail_streaks = crate::scheduler::load_scheduled_job_fail_streaks(&state.storage);
     let list = state
         .storage
         .list_scheduled_jobs()?
@@ -1047,7 +1058,10 @@ pub async fn list_schedules(
                 })
                 .unwrap_or(true)
         })
-        .map(|j| attach_next_run(j, now_dt))
+        .map(|j| {
+            let streak = fail_streaks.get(&j.id).copied().unwrap_or(0);
+            attach_next_run(j, now_dt, streak)
+        })
         .collect();
     Ok(Json(list))
 }
@@ -1320,6 +1334,23 @@ pub(crate) fn validate_schedule_payload(
             }
             ensure_optional_tag(&cfg.graduate_remove_tag, 32, "定时养号毕业移除标签")?;
             ensure_optional_tag(&cfg.graduate_add_tag, 32, "定时养号毕业晋升标签")?;
+            if cfg.graduate_after_runs > 0 {
+                let norm_rm = cfg
+                    .graduate_remove_tag
+                    .trim()
+                    .trim_start_matches('#')
+                    .trim();
+                let norm_add = cfg
+                    .graduate_add_tag
+                    .trim()
+                    .trim_start_matches('#')
+                    .trim();
+                if !norm_rm.is_empty() && norm_rm.eq_ignore_ascii_case(norm_add) {
+                    return Err(AppError::bad_request(
+                        "定时养号毕业移除标签与晋升标签不能相同（移除并晋升同一标签会形成无效自循环）",
+                    ));
+                }
+            }
         }
         "login_check" | "restriction_check" | "sync_groups" => {
             if let Some(raw_ids) = payload.get("account_ids").filter(|v| !v.is_null()) {
@@ -1449,6 +1480,17 @@ pub(crate) fn validate_schedule_payload(
             }
             if pl.daily_limit_per_account > 5000 {
                 return Err(AppError::bad_request("追单单号日上限不能超过 5000 条"));
+            }
+            if pl.min_intent_score > 100 {
+                return Err(AppError::bad_request("追单最低意向分阈值需在 0–100 之间"));
+            }
+            if !matches!(
+                pl.sort_by.trim().to_ascii_lowercase().as_str(),
+                "" | "oldest" | "intent_desc"
+            ) {
+                return Err(AppError::bad_request(
+                    "追单排序策略仅支持 oldest（最久未跟进优先）或 intent_desc（高意向分优先）",
+                ));
             }
             ensure_optional_tag(&pl.tag_filter, 40, "定时追单线索标签筛选")?;
             ensure_optional_tag(&pl.standby_tag, 40, "定时追单热备标签")?;
@@ -1782,6 +1824,7 @@ pub async fn save_schedule(
         updated_at: now,
     };
     state.storage.upsert_scheduled_job(&job)?;
+    crate::scheduler::clear_scheduled_job_fail_streak(&state.storage, &job.id);
     state.tasks.append_audit_log(
         "-",
         "保存定时计划",
@@ -1792,6 +1835,7 @@ pub async fn save_schedule(
     Ok(Json(attach_next_run(
         job,
         chrono::Local::now().naive_local(),
+        0,
     )))
 }
 
@@ -1877,6 +1921,9 @@ pub async fn batch_toggle_schedules(
                     continue;
                 }
                 if storage.set_scheduled_job_enabled(&job.id, enabled, &now)? {
+                    if enabled {
+                        crate::scheduler::clear_scheduled_job_fail_streak(&storage, &job.id);
+                    }
                     updated += 1;
                 }
             }
@@ -1951,6 +1998,17 @@ pub async fn toggle_schedule(
     })
     .await
     .map_err(|e| AppError::internal(format!("启停定时计划线程异常: {e}")))??;
+    if job.enabled {
+        crate::scheduler::clear_scheduled_job_fail_streak(&state.storage, &job.id);
+    }
+    let streak = if job.enabled {
+        0
+    } else {
+        crate::scheduler::load_scheduled_job_fail_streaks(&state.storage)
+            .get(&job.id)
+            .copied()
+            .unwrap_or(0)
+    };
     state.tasks.append_audit_log(
         "-",
         "启停定时计划",
@@ -1965,6 +2023,7 @@ pub async fn toggle_schedule(
     Ok(Json(attach_next_run(
         job,
         chrono::Local::now().naive_local(),
+        streak,
     )))
 }
 
@@ -1992,6 +2051,7 @@ pub async fn delete_schedule(
     if !ok {
         return Err(AppError::not_found("定时任务不存在"));
     }
+    crate::scheduler::prune_scheduled_job_fail_streaks(&state.storage, &[id]);
     if let Some(job) = existing {
         state.tasks.append_audit_log(
             "-",
@@ -2065,11 +2125,14 @@ pub async fn batch_delete_schedules(
             to_delete.push(job.id);
         }
         let mut count = 0usize;
+        let mut deleted_ids = Vec::new();
         for jid in to_delete {
             if storage.delete_scheduled_job(&jid)? {
                 count += 1;
+                deleted_ids.push(jid);
             }
         }
+        crate::scheduler::prune_scheduled_job_fail_streaks(&storage, &deleted_ids);
         Ok(count)
     })
     .await

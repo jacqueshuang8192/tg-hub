@@ -433,7 +433,7 @@ export function buildStandbyTagOptions(
     : null
   const counts = new Map<string, number>()
   for (const a of accounts) {
-    if (a.status !== '可用') continue
+    if (a.status !== '可用' || isAccountRestricted(a.restriction_status)) continue
     for (const tg of a.tags || []) {
       const clean = tg.trim()
       if (!clean) continue
@@ -447,4 +447,372 @@ export function buildStandbyTagOptions(
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
       .map(([tg, cnt]) => ({ value: tg, label: `热备池 #${tg} (${cnt} 可用号)` })),
   ]
+}
+
+/**
+ * 统计指定热备标签池中当前「未在任务内占用」的健康替补账号余量，
+ * 用于在群发 / 私信 / 搬运 / 自动回复等视图实时预警热备池已枯竭（避免误选全部已被当前任务占用的标签）。
+ */
+export function countStandbyReserveAccounts(
+  accounts: AccountRecord[],
+  standbyTag: string,
+  activeAccountIds: Iterable<string>,
+): { tag: string; totalHealthy: number; unassignedHealthy: number; depleted: boolean } {
+  const clean = (standbyTag || '').trim().replace(/^#+/, '').trim()
+  if (!clean) {
+    return { tag: '', totalHealthy: 0, unassignedHealthy: 0, depleted: false }
+  }
+  const lower = clean.toLowerCase()
+  const activeSet = new Set(activeAccountIds)
+  let totalHealthy = 0
+  let unassignedHealthy = 0
+  for (const a of accounts) {
+    if (a.status !== '可用' || isAccountRestricted(a.restriction_status)) continue
+    const hit = (a.tags || []).some((t) => t.trim().replace(/^#+/, '').trim().toLowerCase() === lower)
+    if (!hit) continue
+    totalHealthy += 1
+    if (!activeSet.has(a.id)) unassignedHealthy += 1
+  }
+  return {
+    tag: clean,
+    totalHealthy,
+    unassignedHealthy,
+    depleted: unassignedHealthy === 0,
+  }
+}
+
+const TG_SUPPORTED_HTML_TAGS = new Set([
+  'b',
+  'strong',
+  'i',
+  'em',
+  'u',
+  'ins',
+  's',
+  'strike',
+  'del',
+  'span',
+  'tg-spoiler',
+  'a',
+  'tg-emoji',
+  'code',
+  'pre',
+  'blockquote',
+])
+
+const TG_UNSUPPORTED_HTML_TAGS = new Set([
+  'br',
+  'p',
+  'div',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'ul',
+  'ol',
+  'li',
+  'img',
+  'hr',
+  'table',
+  'tr',
+  'td',
+  'font',
+])
+
+/**
+ * 校验 Telegram HTML 富文本模式下标签合法性与闭合配对：
+ * 提前拦截未闭合标签、错位闭合标签以及 Telegram 严格拒绝的 `<br>` / `<p>` / `<div>` 等网页标签，
+ * 避免批量群发/Bot 广播全量触发 `can't parse entities` 报错。
+ */
+export function checkTelegramHtmlTagBalance(rawText: string): string {
+  const src = rawText || ''
+  if (!src.includes('<')) return ''
+  const tagRe = /<(\/?)([a-zA-Z][a-zA-Z0-9-]*)(?:\s[^<>]*)?(\/?)>/g
+  const stack: string[] = []
+  let m: RegExpExecArray | null
+  while ((m = tagRe.exec(src)) !== null) {
+    const isClose = m[1] === '/'
+    const name = m[2].toLowerCase()
+    const isSelfClose = m[3] === '/'
+    if (TG_UNSUPPORTED_HTML_TAGS.has(name)) {
+      return `Telegram HTML 不支持 <${name}> 网页标签，请改用纯换行或 Telegram 支持的标签（<b> / <i> / <a> / <code> / <tg-spoiler>）`
+    }
+    if (!TG_SUPPORTED_HTML_TAGS.has(name) || isSelfClose) continue
+    if (!isClose) {
+      stack.push(name)
+    } else {
+      if (stack.length === 0) {
+        return `HTML 语法提醒：存在多余的闭合标签 </${name}>，Telegram HTML 模式将拒发`
+      }
+      const top = stack[stack.length - 1]
+      if (top !== name) {
+        return `HTML 标签嵌套错位：期望闭合 </${top}> 却遇到 </${name}>，请检查配对`
+      }
+      stack.pop()
+    }
+  }
+  if (stack.length > 0) {
+    const unclosed = stack.map((t) => `<${t}>`).join('、')
+    return `HTML 语法提醒：存在未闭合标签 ${unclosed}，请补齐闭合标签后再发送`
+  }
+  return ''
+}
+
+/** 判断批量代理输入行是否为空行或注释行（兼容 `#` 与 `//`）。 */
+export function isProxyCommentOrBlank(line: string): boolean {
+  const s = line.trim()
+  return !s || s.startsWith('#') || s.startsWith('//')
+}
+
+/**
+ * 从单行代理文本中提取归一化的 `host:port` 指纹，与后端 `parse_proxy_lines` 保持格式同步：
+ * 支持 `scheme://user:pass@host:port`、`scheme://host:port:user:pass`、`host:port:user:pass`、
+ * `host:port|user:pass`、`host:port;user:pass`、`host:port user:pass`、IPv6 `[::1]:1080`、
+ * 以及常见序号前缀/外层引号/行尾逗号分号。
+ */
+export function extractProxyEndpointKey(line: string): string | null {
+  let s = line.trim()
+  if (isProxyCommentOrBlank(s)) return null
+  s = s.replace(/^(?:[-*•·]\s+|\d{1,4}(?:\.\s+|\)\s+|[、）]\s*))/, '').replace(/[,;]+$/, '').trim()
+  if (
+    (s.startsWith('"') && s.endsWith('"')) ||
+    (s.startsWith("'") && s.endsWith("'")) ||
+    (s.startsWith('`') && s.endsWith('`'))
+  ) {
+    s = s.slice(1, -1).trim()
+  }
+  if (!s) return null
+
+  const parseHp = (hp: string): string | null => {
+    const clean = hp.split(/[/?#]/)[0].trim()
+    if (clean.startsWith('[')) {
+      const end = clean.indexOf(']:')
+      if (end <= 1) return null
+      const host = clean.slice(1, end).trim().toLowerCase()
+      const port = Number(clean.slice(end + 2).trim())
+      return host && Number.isInteger(port) && port >= 1 && port <= 65535 ? `${host}:${port}` : null
+    }
+    const parts = clean.split(':')
+    if (parts.length < 2) return null
+    const host = parts[0].trim().toLowerCase()
+    const port = Number(parts[1].trim())
+    return host && Number.isInteger(port) && port >= 1 && port <= 65535 ? `${host}:${port}` : null
+  }
+
+  let body = s
+  const schemeMatch = s.match(/^([a-z0-9+.-]+):\/\/(.+)$/i)
+  if (schemeMatch) {
+    const scheme = schemeMatch[1].toLowerCase()
+    if (!['socks5', 'socks5h', 'socks', 'http', 'https'].includes(scheme)) return null
+    body = schemeMatch[2].replace(/\/+$/, '')
+    // 优先识别 scheme://host:port:user:pass（避免密码内含 @ 时被 URL() 误拆）
+    const colon4 = body.match(/^([^:@[\]\s#]+):(\d{1,5}):([^:\s]*):(.+)$/)
+    if (colon4 && (colon4[1].includes('.') || colon4[1].toLowerCase() === 'localhost')) {
+      const p = Number(colon4[2])
+      if (Number.isInteger(p) && p >= 1 && p <= 65535) {
+        return `${colon4[1].toLowerCase()}:${p}`
+      }
+    }
+    try {
+      const u = new URL(s)
+      if (u.hostname && u.port && !u.search && !u.hash) {
+        return `${u.hostname.replace(/^\[|\]$/g, '').toLowerCase()}:${u.port}`
+      }
+    } catch {
+      // 含特殊字符密码或非标准分隔符，继续回退解析
+    }
+  }
+
+  const colon4Bare = body.match(/^([^:@[\]\s#]+):(\d{1,5}):([^:\s]*):(.+)$/)
+  if (colon4Bare && (colon4Bare[1].includes('.') || colon4Bare[1].toLowerCase() === 'localhost')) {
+    const p = Number(colon4Bare[2])
+    if (Number.isInteger(p) && p >= 1 && p <= 65535) {
+      return `${colon4Bare[1].toLowerCase()}:${p}`
+    }
+  }
+
+  const atIdx = body.lastIndexOf('@')
+  if (atIdx >= 0) {
+    const hp = parseHp(body.slice(atIdx + 1))
+    if (hp) return hp
+  }
+  const sepMatch = body.match(/^([^\s|;]+)[|;\t ]+[^:\s]+:.+$/)
+  if (sepMatch) {
+    const hp = parseHp(sepMatch[1])
+    if (hp) return hp
+  }
+  return parseHp(body)
+}
+
+const TG_RESERVED_PATH_SEGMENTS = new Set([
+  'joinchat',
+  'addlist',
+  'c',
+  's',
+  'proxy',
+  'socks',
+  'share',
+  'iv',
+  'addstickers',
+  'addemoji',
+  'addtheme',
+  'bg',
+  'setlanguage',
+  'boost',
+  'giftcode',
+  'contact',
+  'login',
+  'confirmphone',
+  'invoice',
+  'nft',
+  'www',
+])
+
+/**
+ * 统一从 `@username`、`t.me/username`、`t.me/s/username`、`telegram.me`、`telegram.dog`、
+ * Telegram 官方 `<username>.t.me` 子域链接以及 `tg://resolve?domain=` 深链中提取规范用户名（不含 `@`）。
+ * 严格拒绝私有 `+邀请码`、共享文件夹、系统保留路径与非 Telegram 域名。
+ */
+export function extractTelegramUsername(
+  rawToken: string,
+  opts?: { strictNoTrailingUnderscore?: boolean },
+): string | null {
+  let s = rawToken
+    .replace(/[\uFEFF\u200B-\u200D\u2060]/g, '')
+    .trim()
+    .replace(/^["'`(（<\[【「]+|["'`)）>\]】」.!！?？,，;；]+$/g, '')
+    .trim()
+  if (!s) return null
+  const lower = s.toLowerCase()
+  if (
+    lower.includes('/+') ||
+    lower.includes('joinchat/') ||
+    lower.includes('addlist/') ||
+    lower.includes('/share/') ||
+    lower.includes('/proxy?') ||
+    lower.includes('/socks?') ||
+    lower.includes('/addstickers/') ||
+    lower.includes('/addemoji/') ||
+    lower.includes('/boost/')
+  ) {
+    return null
+  }
+  if (/^tg:\/\/resolve\b/i.test(s)) {
+    const qIdx = s.indexOf('?')
+    if (qIdx < 0) return null
+    const query = s.slice(qIdx + 1).split('#')[0]
+    let domain = ''
+    for (const pair of query.split('&')) {
+      const eq = pair.indexOf('=')
+      if (eq < 0) continue
+      const k = pair.slice(0, eq).trim().toLowerCase()
+      const v = pair.slice(eq + 1).trim()
+      if (k === 'domain' && v) {
+        domain = v
+        break
+      }
+    }
+    if (!domain || domain.startsWith('+')) return null
+    s = domain
+  } else {
+    const hadScheme = s.includes('://')
+    if (hadScheme) {
+      if (!/^https?:\/\//i.test(s)) return null
+      s = s.replace(/^https?:\/\//i, '')
+    }
+    s = s.replace(/^www\./i, '')
+    const domainMatch = s.match(/^(?:t\.me|telegram\.me|telegram\.dog)\/(.+)$/i)
+    if (domainMatch) {
+      const pathPart = domainMatch[1].split(/[?#]/)[0]
+      if (!pathPart || pathPart.startsWith('+')) return null
+      const segs = pathPart.split('/').filter(Boolean)
+      if (segs.length === 0) return null
+      if (segs[0].toLowerCase() === 's') {
+        if (segs.length < 2) return null
+        s = segs[1]
+      } else {
+        s = segs[0]
+      }
+    } else {
+      const hostPart = s.split(/[/?#]/)[0]
+      const subMatch = hostPart.match(/^([A-Za-z][A-Za-z0-9_]{3,31})\.(?:t\.me|telegram\.me|telegram\.dog)$/i)
+      if (subMatch) {
+        s = subMatch[1]
+      } else if (hadScheme || s.includes('/') || s.startsWith('+')) {
+        return null
+      }
+    }
+  }
+  s = s.replace(/^@+/, '').trim()
+  if (!/^[A-Za-z][A-Za-z0-9_]{3,31}$/.test(s)) return null
+  if (opts?.strictNoTrailingUnderscore && (s.endsWith('_') || s.includes('__'))) return null
+  if (TG_RESERVED_PATH_SEGMENTS.has(s.toLowerCase())) return null
+  return s
+}
+
+/**
+ * 校验单条 Telegram 帖子/消息链接是否有效（100% 对齐后端 `parse_message_link`）：
+ * 支持 `t.me/<user>/<msg>`、`t.me/s/<user>/<msg>`、`t.me/<user>/<topic>/<msg>`、`t.me/c/<id>/<msg>`、
+ * `t.me/c/<id>/<topic>/<msg>`、`<user>.t.me/<msg>`、`tg://resolve?domain=...&post=...` 与 `tg://privatepost?channel=...&post=...`。
+ */
+export function isValidTelegramPostLink(raw: string): boolean {
+  const s = raw
+    .replace(/[\uFEFF\u200B-\u200D\u2060]/g, '')
+    .trim()
+    .replace(/^["'`(（<\[【]+|["'`)）>\]】.!！?？,，;；]+$/g, '')
+    .trim()
+  if (!s || s.length > 2048) return false
+  if (/^tg:\/\/privatepost\?/i.test(s)) {
+    const q = s.slice(s.indexOf('?') + 1).split('#')[0]
+    let chan = ''
+    let post = ''
+    for (const pair of q.split('&')) {
+      const eq = pair.indexOf('=')
+      if (eq < 0) continue
+      const k = pair.slice(0, eq).trim().toLowerCase()
+      const v = pair.slice(eq + 1).trim()
+      if (k === 'channel') chan = v
+      else if (k === 'post') post = v
+    }
+    return /^[1-9]\d*$/.test(chan) && /^[1-9]\d*$/.test(post)
+  }
+  if (/^tg:\/\/resolve\?/i.test(s)) {
+    const q = s.slice(s.indexOf('?') + 1).split('#')[0]
+    let dom = ''
+    let post = ''
+    for (const pair of q.split('&')) {
+      const eq = pair.indexOf('=')
+      if (eq < 0) continue
+      const k = pair.slice(0, eq).trim().toLowerCase()
+      const v = pair.slice(eq + 1).trim()
+      if (k === 'domain') dom = v.replace(/^@+/, '')
+      else if (k === 'post') post = v
+    }
+    return (
+      /^[A-Za-z][A-Za-z0-9_]{3,31}$/.test(dom) &&
+      !TG_RESERVED_PATH_SEGMENTS.has(dom.toLowerCase()) &&
+      /^[1-9]\d*$/.test(post)
+    )
+  }
+  const withoutScheme = s.replace(/^https?:\/\//i, '')
+  if (s.includes('://') && !/^https?:\/\//i.test(s)) return false
+  const noQuery = withoutScheme.split(/[?#]/)[0]
+  // 官方子域格式：<username>.t.me/<msg> 或 <username>.t.me/<topic>/<msg>
+  const subM = noQuery.match(
+    /^([A-Za-z][A-Za-z0-9_]{3,31})\.(?:t\.me|telegram\.me|telegram\.dog)\/(?:[1-9]\d*\/)?([1-9]\d*)\/?$/i,
+  )
+  if (subM) {
+    return !TG_RESERVED_PATH_SEGMENTS.has(subM[1].toLowerCase())
+  }
+  // 标准域名格式：t.me/c/<id>[/<topic>]/<msg> 或 t.me/[s/]<user>[/<topic>]/<msg>
+  const stdM = noQuery.match(
+    /^(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)\/(.+)$/i,
+  )
+  if (!stdM) return false
+  const path = stdM[1].replace(/\/+$/, '')
+  if (/^c\/[1-9]\d*(?:\/[1-9]\d*)?\/[1-9]\d*$/i.test(path)) return true
+  const pubM = path.match(/^(?:s\/)?([A-Za-z][A-Za-z0-9_]{3,31})(?:\/[1-9]\d*)?\/[1-9]\d*$/i)
+  return Boolean(pubM && !TG_RESERVED_PATH_SEGMENTS.has(pubM[1].toLowerCase()))
 }

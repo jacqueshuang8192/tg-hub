@@ -361,9 +361,62 @@ function toggle(id: string) {
 const namePoolCount = computed(
   () => namePoolText.value.split('\n').map((s) => s.trim()).filter(Boolean).length,
 )
+const namePoolDuplicateCount = computed(() => {
+  const lines = namePoolText.value.split('\n').map((s) => s.trim()).filter(Boolean)
+  const unique = new Set(lines.map((s) => s.toLowerCase()))
+  return Math.max(0, lines.length - unique.size)
+})
 const aboutPoolCount = computed(
   () => aboutPoolText.value.split('\n').map((s) => s.trim()).filter(Boolean).length,
 )
+const aboutPoolDuplicateCount = computed(() => {
+  const lines = aboutPoolText.value.split('\n').map((s) => s.trim()).filter(Boolean)
+  const unique = new Set(lines.map((s) => s.toLowerCase()))
+  return Math.max(0, lines.length - unique.size)
+})
+
+function dedupPoolText(kind: 'name' | 'about') {
+  const raw = kind === 'name' ? namePoolText.value : aboutPoolText.value
+  const lines = raw.split('\n').map((s) => s.trim()).filter(Boolean)
+  const seen = new Set<string>()
+  const unique: string[] = []
+  for (const l of lines) {
+    const k = l.toLowerCase()
+    if (!seen.has(k)) {
+      seen.add(k)
+      unique.push(l)
+    }
+  }
+  const removed = lines.length - unique.length
+  poolGen[kind]++
+  if (kind === 'name') namePoolText.value = unique.join('\n')
+  else aboutPoolText.value = unique.join('\n')
+  toast(
+    removed > 0
+      ? `已去重并保留 ${unique.length} 条${kind === 'name' ? '姓名' : '简介'}素材（移除 ${removed} 条重复）`
+      : '素材库暂无重复行',
+    removed > 0 ? 'success' : 'info',
+  )
+}
+
+function trimAboutPoolTo70() {
+  const lines = aboutPoolText.value.split('\n').map((s) => s.trim()).filter(Boolean)
+  let trimmedCount = 0
+  const next = lines.map((l) => {
+    const chars = Array.from(l)
+    if (chars.length <= 70) return l
+    trimmedCount += 1
+    return chars.slice(0, 70).join('').trimEnd()
+  })
+  poolGen.about++
+  aboutPoolText.value = next.join('\n')
+  toast(
+    trimmedCount > 0
+      ? `已将 ${trimmedCount} 条超长简介智能裁剪至 ≤70 字（兼容普通号上限）`
+      : '全部简介均已在 70 字以内',
+    trimmedCount > 0 ? 'success' : 'info',
+  )
+}
 const aboutCharCount = computed(() => Array.from(about.value).length)
 const aboutPoolOver70Count = computed(
   () =>
@@ -379,6 +432,75 @@ const aboutPoolOver200Count = computed(
       .map((s) => s.trim())
       .filter((s) => Array.from(s).length > 200).length,
 )
+const showAllocationPreview = ref(false)
+const profileAllocationPreview = computed(() => {
+  const accs = store.accounts.filter((a) => selectedIds.value.has(a.id)).slice(0, 12)
+  if (accs.length === 0) return []
+  const names = namePoolText.value.split('\n').map((s) => s.trim()).filter(Boolean)
+  const abouts = aboutPoolText.value.split('\n').map((s) => s.trim()).filter(Boolean)
+  const avatars = uploadedAvatars.value
+  return accs.map((a, idx) => {
+    let nextName = '不变'
+    if (enableName.value) {
+      if (namePoolMode.value) {
+        nextName =
+          names.length === 0
+            ? '（姓名库为空）'
+            : randomizeOrder.value
+              ? `随机自 ${names.length} 条（如：${names[idx % names.length]}）`
+              : names[idx % names.length]
+      } else {
+        const joined = [firstName.value.trim(), lastName.value.trim()].filter(Boolean).join(' ')
+        nextName = joined || '（未填姓名）'
+      }
+    }
+    let nextAbout = '不变'
+    let aboutOver70 = false
+    if (enableAbout.value) {
+      if (aboutPoolMode.value) {
+        if (abouts.length === 0) {
+          nextAbout = '（简介库为空）'
+        } else {
+          const sample = abouts[idx % abouts.length]
+          aboutOver70 = Array.from(sample).length > 70
+          nextAbout = randomizeOrder.value ? `随机自 ${abouts.length} 条（如：${sample}）` : sample
+        }
+      } else {
+        const val = about.value.trim()
+        aboutOver70 = Array.from(val).length > 70
+        nextAbout = val || '（清空简介）'
+      }
+    }
+    let nextAvatarPreview = ''
+    let nextAvatarLabel = '不变'
+    if (enableAvatar.value) {
+      if (avatars.length > 0) {
+        const av = avatars[idx % avatars.length]
+        nextAvatarPreview = av.preview
+        nextAvatarLabel = randomizeOrder.value && avatars.length > 1 ? `随机 ${avatars.length} 图` : `图 #${(idx % avatars.length) + 1}`
+      } else if (clearOldAvatars.value) {
+        nextAvatarLabel = '清空旧头像'
+      } else {
+        nextAvatarLabel = '（未上传图）'
+      }
+    }
+    let nextUsername = '不变'
+    if (enableUsername.value) {
+      const cand = candidates.value[a.id]
+      nextUsername = cand ? `@${cand.replace(/^@+/, '')}` : `随机 (${prefix.value || 'tg'}...)`
+    }
+    return {
+      account: a,
+      nextName,
+      nextAbout,
+      aboutOver70,
+      nextAvatarPreview,
+      nextAvatarLabel,
+      nextUsername,
+    }
+  })
+})
+
 const profileEstimateLabel = computed(() => {
   const n = selectedIds.value.size
   if (n === 0) return ''
@@ -1090,8 +1212,21 @@ async function deleteProfileTask(id: string) {
           </div>
           <div v-else-if="enableName" class="mt-3 space-y-1.5">
             <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--muted)]">
-              <span>已录入 <strong class="tabular-nums text-[var(--ink)]">{{ namePoolCount }}</strong> 条姓名素材（支持「名 | 姓」格式）</span>
+              <span>
+                已录入 <strong class="tabular-nums text-[var(--ink)]">{{ namePoolCount }}</strong> 条姓名素材（支持「名 | 姓」格式）
+                <span v-if="namePoolDuplicateCount > 0" class="ml-1 font-medium text-amber-600 dark:text-amber-400">
+                  · 重复 {{ namePoolDuplicateCount }} 条
+                </span>
+              </span>
               <div class="flex items-center gap-1.5">
+                <button
+                  v-if="namePoolDuplicateCount > 0"
+                  type="button"
+                  class="btn btn-xs text-[var(--accent)]"
+                  @click="dedupPoolText('name')"
+                >
+                  一键去重
+                </button>
                 <label class="btn btn-xs cursor-pointer">
                   <Upload class="h-3 w-3" />
                   载入 TXT
@@ -1176,8 +1311,31 @@ async function deleteProfileTask(id: string) {
                 >
                   · 其中 {{ aboutPoolOver70Count }} 条超过 70 字
                 </span>
+                <span
+                  v-if="aboutPoolDuplicateCount > 0"
+                  class="ml-1 font-medium text-amber-600 dark:text-amber-400"
+                >
+                  · 重复 {{ aboutPoolDuplicateCount }} 条
+                </span>
               </span>
-              <div class="flex items-center gap-1.5">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <button
+                  v-if="aboutPoolDuplicateCount > 0"
+                  type="button"
+                  class="btn btn-xs text-[var(--accent)]"
+                  @click="dedupPoolText('about')"
+                >
+                  一键去重
+                </button>
+                <button
+                  v-if="aboutPoolOver70Count > 0"
+                  type="button"
+                  class="btn btn-xs text-amber-700 dark:text-amber-300"
+                  title="将所有超过 70 字的简介裁剪至普通号可安全提交的 70 字以内"
+                  @click="trimAboutPoolTo70"
+                >
+                  裁剪 ≤70 字
+                </button>
                 <label class="btn btn-xs cursor-pointer">
                   <Upload class="h-3 w-3" />
                   载入 TXT
@@ -1323,9 +1481,77 @@ async function deleteProfileTask(id: string) {
             <span v-if="profileEstimateLabel" class="badge badge-gray tabular-nums">
               {{ profileEstimateLabel }}
             </span>
+            <button
+              v-if="selectedIds.size > 0 && (enableName || enableAbout || enableAvatar || enableUsername)"
+              type="button"
+              class="btn btn-sm"
+              @click="showAllocationPreview = !showAllocationPreview"
+            >
+              {{ showAllocationPreview ? '收起改前预览' : `预览逐号分配 (${Math.min(selectedIds.size, 12)})` }}
+            </button>
             <button class="btn btn-primary" :disabled="selectedIds.size === 0 || applying || uploadingAvatar || generating" @click="startApply">
               {{ applying ? '提交中…' : `开始批量修改资料（${selectedIds.size} 个账号）` }}
             </button>
+          </div>
+        </div>
+
+        <!-- 改前逐号分配预览表（确认不刷错主力号） -->
+        <div
+          v-if="showAllocationPreview && profileAllocationPreview.length > 0"
+          class="space-y-2 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-3 text-xs"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="font-semibold text-[var(--ink)]">
+              改前逐号分配预演（展示前 {{ profileAllocationPreview.length }} / {{ selectedIds.size }} 个已选账号）
+            </span>
+            <span class="text-[11px] text-[var(--muted)]">
+              {{ randomizeOrder ? '当前为随机乱序模式，运行期按池随机抽取' : '当前为顺序轮询模式，按下列对应项执行' }}
+            </span>
+          </div>
+          <div class="max-h-56 overflow-auto rounded border border-[var(--line-subtle)] bg-[var(--surface)]">
+            <table class="w-full text-left text-[11.5px]">
+              <thead class="bg-[var(--surface-alt)] text-[11px] text-[var(--muted)]">
+                <tr>
+                  <th class="px-2.5 py-1.5">目标账号</th>
+                  <th v-if="enableName" class="px-2.5 py-1.5">新姓名</th>
+                  <th v-if="enableAbout" class="px-2.5 py-1.5">新简介</th>
+                  <th v-if="enableAvatar" class="px-2.5 py-1.5">新头像</th>
+                  <th v-if="enableUsername" class="px-2.5 py-1.5">新用户名</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-[var(--line-subtle)]">
+                <tr v-for="row in profileAllocationPreview" :key="row.account.id">
+                  <td class="px-2.5 py-1.5 font-medium text-[var(--ink)]">
+                    {{ accountLabel(row.account) }}
+                  </td>
+                  <td v-if="enableName" class="max-w-[160px] truncate px-2.5 py-1.5 text-[var(--ink-secondary)]">
+                    {{ row.nextName }}
+                  </td>
+                  <td
+                    v-if="enableAbout"
+                    class="max-w-[220px] truncate px-2.5 py-1.5"
+                    :class="row.aboutOver70 ? 'text-amber-700 dark:text-amber-300' : 'text-[var(--ink-secondary)]'"
+                    :title="row.aboutOver70 ? '超过普通账号 70 字符上限（仅 Premium 支持 140 字符）' : row.nextAbout"
+                  >
+                    {{ row.nextAbout }}
+                  </td>
+                  <td v-if="enableAvatar" class="px-2.5 py-1.5">
+                    <div class="flex items-center gap-1.5">
+                      <img
+                        v-if="row.nextAvatarPreview"
+                        :src="row.nextAvatarPreview"
+                        alt=""
+                        class="h-5 w-5 rounded object-cover"
+                      />
+                      <span class="text-[var(--muted)]">{{ row.nextAvatarLabel }}</span>
+                    </div>
+                  </td>
+                  <td v-if="enableUsername" class="mono px-2.5 py-1.5 text-[var(--accent)]">
+                    {{ row.nextUsername }}
+                  </td>
+                </tr>
+              </tbody>
+            </table>
           </div>
         </div>
       </div>

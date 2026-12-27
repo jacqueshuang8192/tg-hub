@@ -123,6 +123,38 @@ pub fn compute_role_slot_jitter_secs(
     offset_mins * 60
 }
 
+/// 计算指定日期与时间槽叠加确定性随机抖动后的实际触发秒数（`0..=86340`）：
+/// 若基础时间槽本身落在角色活跃窗口内，但负向/正向抖动恰好越过了窗口边界，自动钳回对应边界，
+/// 彻底避免合法排班（如 `09:00 ± 30m` 配合 `09:00–22:00` 活跃窗）在随机抖动为负值时静默漏跑整天；
+/// 若基础时间槽本身就配置在活跃窗口外，则保留原值供时间轴/体检识别为 `blocked`。
+pub fn compute_effective_role_slot_secs(
+    role: &AccountRoleProfile,
+    date_str: &str,
+    slot_hm: &str,
+    slot_t: NaiveTime,
+) -> u32 {
+    let base_secs = slot_t.num_seconds_from_midnight() as i64;
+    let jitter = compute_role_slot_jitter_secs(&role.id, date_str, slot_hm, role.schedule_jitter_mins);
+    let raw_eff = (base_secs + jitter).clamp(0, 86_340) as u32;
+    let Some(raw_t) = NaiveTime::from_num_seconds_from_midnight_opt(raw_eff, 0) else {
+        return raw_eff;
+    };
+    let base_in = is_within_active_window(Some(&role.active_start), Some(&role.active_end), slot_t);
+    let raw_in = is_within_active_window(Some(&role.active_start), Some(&role.active_end), raw_t);
+    if base_in && !raw_in {
+        if jitter < 0 {
+            if let Ok(st) = NaiveTime::parse_from_str(role.active_start.trim(), "%H:%M") {
+                return st.num_seconds_from_midnight();
+            }
+        } else if jitter > 0 {
+            if let Ok(ed) = NaiveTime::parse_from_str(role.active_end.trim(), "%H:%M") {
+                return ed.num_seconds_from_midnight();
+            }
+        }
+    }
+    raw_eff
+}
+
 /// 判断给定角色在 `now_dt` 时刻是否有尚未执行过的到期时间槽（15 分钟宽容触发窗口，遵循星期排班、活跃窗口与可选随机抖动偏移）。
 pub fn find_due_role_schedule_slot(
     role: &AccountRoleProfile,
@@ -155,9 +187,7 @@ pub fn find_due_role_schedule_slot(
         let Ok(slot_t) = NaiveTime::parse_from_str(&hm, "%H:%M") else {
             continue;
         };
-        let base_secs = slot_t.num_seconds_from_midnight() as i64;
-        let jitter = compute_role_slot_jitter_secs(&role.id, &today, &hm, role.schedule_jitter_mins);
-        let eff_secs = (base_secs + jitter).clamp(0, 86_340);
+        let eff_secs = compute_effective_role_slot_secs(role, &today, &hm, slot_t) as i64;
         let diff = now_secs - eff_secs;
         if (0..900).contains(&diff) {
             let slot_key = format!("{today} {hm}");
@@ -170,6 +200,266 @@ pub fn find_due_role_schedule_slot(
         }
     }
     best.map(|(_, key)| key)
+}
+
+/// 排班时间轴中的单个定时槽位（含确定性抖动后的实际触发时刻与状态）。
+#[derive(Debug, Clone, Serialize)]
+pub struct RoleTimelineSlot {
+    pub role_id: String,
+    pub role_name: String,
+    pub role_type: String,
+    pub date: String,
+    pub slot_hm: String,
+    pub eff_hm: String,
+    /// 实际触发时刻相对当前时间的分钟偏移（负数表示已过去）
+    pub offset_mins: i64,
+    /// `done`（已执行）| `due`（触发窗口内）| `pending`（待执行）| `missed`（已过未跑）| `blocked`（落在活跃时段外永不触发）
+    pub state: String,
+    pub account_ids: Vec<String>,
+}
+
+/// 共享账号的两个角色在相近时刻排班的撞车预警。
+#[derive(Debug, Clone, Serialize)]
+pub struct RoleTimelineCollision {
+    pub date: String,
+    pub role_a_id: String,
+    pub role_a_name: String,
+    pub eff_hm_a: String,
+    pub role_b_id: String,
+    pub role_b_name: String,
+    pub eff_hm_b: String,
+    pub gap_mins: i64,
+    pub shared_account_ids: Vec<String>,
+}
+
+/// 纯函数：生成从今日 00:00 起至未来 24 小时内全部启用定时角色的排班时间轴，
+/// 并识别「落在活跃时段外永不触发」的死槽位与「共享账号在 `collision_gap_mins` 分钟内被多个角色同时调度」的撞车风险。
+pub fn build_role_schedule_timeline(
+    roles: &[AccountRoleProfile],
+    now_dt: NaiveDateTime,
+    collision_gap_mins: i64,
+) -> (Vec<RoleTimelineSlot>, Vec<RoleTimelineCollision>) {
+    let horizon_end = now_dt + chrono::Duration::hours(24);
+    let mut slots: Vec<(NaiveDateTime, RoleTimelineSlot)> = Vec::new();
+    for role in roles.iter().filter(|r| r.enabled && r.schedule_enabled) {
+        let Ok(hms) = parse_role_schedule_slots(&role.schedule_time) else {
+            continue;
+        };
+        if hms.is_empty() {
+            continue;
+        }
+        let acc_ids: Vec<String> = dedup_account_ids_ordered(&role.account_ids);
+        for day_offset in 0..=1i64 {
+            let date = now_dt.date() + chrono::Duration::days(day_offset);
+            if !role.schedule_weekdays.is_empty() {
+                let dow = date.weekday().number_from_monday() as u8;
+                if !role.schedule_weekdays.contains(&dow) {
+                    continue;
+                }
+            }
+            let date_str = date.format("%Y-%m-%d").to_string();
+            for hm in &hms {
+                let Ok(slot_t) = NaiveTime::parse_from_str(hm, "%H:%M") else {
+                    continue;
+                };
+                let eff_secs = compute_effective_role_slot_secs(role, &date_str, hm, slot_t);
+                let Some(eff_t) = NaiveTime::from_num_seconds_from_midnight_opt(eff_secs, 0) else {
+                    continue;
+                };
+                let eff_dt = date.and_time(eff_t);
+                if day_offset > 0 && eff_dt > horizon_end {
+                    continue;
+                }
+                let window_ok = is_within_active_window(
+                    Some(&role.active_start),
+                    Some(&role.active_end),
+                    eff_t,
+                ) || is_within_active_window(
+                    Some(&role.active_start),
+                    Some(&role.active_end),
+                    (eff_dt + chrono::Duration::minutes(14)).time(),
+                );
+                let slot_key = format!("{date_str} {hm}");
+                let state = if !window_ok {
+                    "blocked"
+                } else if role.last_run_slot == slot_key {
+                    "done"
+                } else if eff_dt + chrono::Duration::minutes(15) <= now_dt {
+                    "missed"
+                } else if eff_dt <= now_dt {
+                    "due"
+                } else {
+                    "pending"
+                };
+                slots.push((
+                    eff_dt,
+                    RoleTimelineSlot {
+                        role_id: role.id.clone(),
+                        role_name: role.name.clone(),
+                        role_type: role.role_type.clone(),
+                        date: date_str.clone(),
+                        slot_hm: hm.clone(),
+                        eff_hm: eff_t.format("%H:%M").to_string(),
+                        offset_mins: (eff_dt - now_dt).num_minutes(),
+                        state: state.to_string(),
+                        account_ids: acc_ids.clone(),
+                    },
+                ));
+            }
+        }
+    }
+    slots.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.role_name.cmp(&b.1.role_name)));
+
+    let gap = collision_gap_mins.max(1);
+    let mut collisions: Vec<RoleTimelineCollision> = Vec::new();
+    let live: Vec<&(NaiveDateTime, RoleTimelineSlot)> = slots
+        .iter()
+        .filter(|(_, s)| matches!(s.state.as_str(), "pending" | "due"))
+        .collect();
+    for i in 0..live.len() {
+        for j in (i + 1)..live.len() {
+            let (dt_a, a) = live[i];
+            let (dt_b, b) = live[j];
+            let diff = (*dt_b - *dt_a).num_minutes();
+            if diff >= gap {
+                break;
+            }
+            if a.role_id == b.role_id {
+                continue;
+            }
+            let shared: Vec<String> = a
+                .account_ids
+                .iter()
+                .filter(|id| b.account_ids.contains(id))
+                .cloned()
+                .collect();
+            if shared.is_empty() {
+                continue;
+            }
+            if collisions.len() >= 50 {
+                break;
+            }
+            collisions.push(RoleTimelineCollision {
+                date: a.date.clone(),
+                role_a_id: a.role_id.clone(),
+                role_a_name: a.role_name.clone(),
+                eff_hm_a: a.eff_hm.clone(),
+                role_b_id: b.role_id.clone(),
+                role_b_name: b.role_name.clone(),
+                eff_hm_b: b.eff_hm.clone(),
+                gap_mins: diff.abs(),
+                shared_account_ids: shared,
+            });
+        }
+    }
+    (slots.into_iter().map(|(_, s)| s).collect(), collisions)
+}
+
+/// 非角色类的定时计划（定时群发 / 养号 / 巡检等）在未来 24 小时内的下一次触发点，用于跨模块账号撞车检测。
+#[derive(Debug, Clone, Serialize)]
+pub struct ExternalScheduleSlot {
+    pub id: String,
+    pub name: String,
+    pub job_type: String,
+    pub next_run_at: String,
+    pub offset_mins: i64,
+    pub account_ids: Vec<String>,
+}
+
+/// 从定时计划载荷中提取其会占用的执行账号（`targets[].account_id` / `account_ids` / `sender_account_ids`）。
+pub fn extract_schedule_payload_account_ids(payload: &serde_json::Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(arr) = payload.get("targets").and_then(|v| v.as_array()) {
+        for t in arr {
+            if let Some(aid) = t.get("account_id").and_then(|v| v.as_str()) {
+                out.push(aid.to_string());
+            }
+        }
+    }
+    for key in ["account_ids", "sender_account_ids"] {
+        if let Some(arr) = payload.get(key).and_then(|v| v.as_array()) {
+            out.extend(arr.iter().filter_map(|v| v.as_str()).map(String::from));
+        }
+    }
+    dedup_account_ids_ordered(&out)
+}
+
+/// 结合完整账号池展开定时计划实际会占用的执行账号（兼容动态 `account_tags`、空筛选全库回退及群发 `targets[].account_id`）。
+pub fn extract_schedule_payload_account_ids_with_accounts(
+    job_type: &str,
+    payload: &serde_json::Value,
+    all_accounts: &[AccountRecord],
+) -> Vec<String> {
+    match job_type {
+        "login_check" | "restriction_check" | "sync_groups" | "warmup" | "join_groups"
+        | "lead_followup" => {
+            let id_key = if job_type == "lead_followup" {
+                "sender_account_ids"
+            } else {
+                "account_ids"
+            };
+            let explicit_ids: Vec<String> = payload
+                .get(id_key)
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let account_tags: Vec<String> = payload
+                .get("account_tags")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            crate::scheduler::resolve_scheduled_account_ids(
+                job_type,
+                all_accounts,
+                &explicit_ids,
+                &account_tags,
+            )
+        }
+        _ => extract_schedule_payload_account_ids(payload),
+    }
+}
+
+/// 纯函数：检测角色排班（待执行 / 触发中）与其它定时计划在 `gap_mins` 分钟内共用同一执行账号的跨模块撞车。
+pub fn detect_external_schedule_collisions(
+    role_slots: &[RoleTimelineSlot],
+    externals: &[ExternalScheduleSlot],
+    gap_mins: i64,
+) -> Vec<RoleTimelineCollision> {
+    let gap = gap_mins.max(1);
+    let mut out = Vec::new();
+    for s in role_slots
+        .iter()
+        .filter(|s| matches!(s.state.as_str(), "pending" | "due"))
+    {
+        for ext in externals {
+            let diff = (ext.offset_mins - s.offset_mins).abs();
+            if diff >= gap {
+                continue;
+            }
+            let shared: Vec<String> = s
+                .account_ids
+                .iter()
+                .filter(|id| ext.account_ids.contains(id))
+                .cloned()
+                .collect();
+            if shared.is_empty() {
+                continue;
+            }
+            out.push(RoleTimelineCollision {
+                date: s.date.clone(),
+                role_a_id: s.role_id.clone(),
+                role_a_name: s.role_name.clone(),
+                eff_hm_a: s.eff_hm.clone(),
+                role_b_id: format!("job:{}", ext.id),
+                role_b_name: format!("定时计划「{}」", ext.name),
+                eff_hm_b: ext.next_run_at.get(11..16).unwrap_or_default().to_string(),
+                gap_mins: diff,
+                shared_account_ids: shared,
+            });
+            if out.len() >= 50 {
+                return out;
+            }
+        }
+    }
+    out
 }
 
 // ============================================================================
@@ -238,10 +528,11 @@ pub fn strip_html_and_cdata(raw: &str) -> String {
         .join(" ")
 }
 
-/// 从 XML 片段中提取指定标签的第一个内部正文（不区分大小写，支持带属性标签）。
+/// 从 XML 片段中提取指定标签的第一个非自闭合内部正文（不区分大小写，支持带属性标签并跳过 `<tag .../>` 自闭合占位节点）。
 fn extract_xml_tag_value(block: &str, tag: &str) -> Option<String> {
     let lower = block.to_ascii_lowercase();
     let open_pat = format!("<{}", tag.to_ascii_lowercase());
+    let close_pat = format!("</{}>", tag.to_ascii_lowercase());
     let mut search_from = 0usize;
     while let Some(rel) = lower[search_from..].find(&open_pat) {
         let start = search_from + rel;
@@ -254,9 +545,10 @@ fn extract_xml_tag_value(block: &str, tag: &str) -> Option<String> {
         let gt_rel = lower[after_name..].find('>')?;
         let tag_end = after_name + gt_rel;
         if block.as_bytes().get(tag_end.saturating_sub(1)) == Some(&b'/') {
-            return None;
+            // 跳过自闭合标签（如 <link rel="self" href="..."/>），继续扫描后续同名非空标签
+            search_from = tag_end + 1;
+            continue;
         }
-        let close_pat = format!("</{}>", tag.to_ascii_lowercase());
         let close_rel = lower[tag_end + 1..].find(&close_pat)?;
         let content_start = tag_end + 1;
         let content_end = content_start + close_rel;
@@ -265,30 +557,48 @@ fn extract_xml_tag_value(block: &str, tag: &str) -> Option<String> {
     None
 }
 
-/// 从 Atom `<link href="...">` 中提取正文链接。
+/// 从 Atom `<link href="...">` 中按 RFC 4287 优先级提取正文链接：
+/// 优先 `rel="alternate"` 或无 `rel` 属性的正文链接，其次回退其他非 `self`/`hub`/`replies`/`edit`/`enclosure`/`icon` 链接。
 fn extract_atom_link_href(block: &str) -> Option<String> {
     static RE_ATOM_LINK: OnceLock<Regex> = OnceLock::new();
+    static RE_ATOM_REL: OnceLock<Regex> = OnceLock::new();
     let re = RE_ATOM_LINK.get_or_init(|| {
         Regex::new(r#"(?i)<link\b[^>]*\bhref\s*=\s*["']([^"']+)["'][^>]*>"#)
             .expect("valid atom link regex")
     });
+    let re_rel = RE_ATOM_REL.get_or_init(|| {
+        Regex::new(r#"(?i)\brel\s*=\s*["']([^"']+)["']"#).expect("valid atom rel regex")
+    });
+    let mut fallback: Option<String> = None;
     for cap in re.captures_iter(block) {
         let full = cap.get(0).map(|m| m.as_str()).unwrap_or("");
-        let lower_full = full.to_ascii_lowercase();
-        if lower_full.contains("rel=\"self\"") || lower_full.contains("rel='self'") {
+        let rel_val = re_rel
+            .captures(full)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().trim().to_ascii_lowercase());
+        let Some(m) = cap.get(1) else {
+            continue;
+        };
+        let href = decode_xml_html_entities(m.as_str().trim());
+        if !(href.starts_with("http://") || href.starts_with("https://")) {
             continue;
         }
-        if let Some(m) = cap.get(1) {
-            let href = decode_xml_html_entities(m.as_str().trim());
-            if href.starts_with("http://") || href.starts_with("https://") {
-                return Some(href);
+        match rel_val.as_deref() {
+            None | Some("alternate") => return Some(href),
+            Some("self" | "hub" | "replies" | "edit" | "enclosure" | "icon" | "stylesheet") => {
+                continue;
+            }
+            _ => {
+                if fallback.is_none() {
+                    fallback = Some(href);
+                }
             }
         }
     }
-    None
+    fallback
 }
 
-/// 解析 RSS / Atom 常见发布时间格式（RFC 2822 / RFC 3339 / ISO 日期时间）为 Unix 秒级时间戳。
+/// 解析 RSS / Atom 常见发布时间格式（RFC 2822 / 含 `UTC` 别名 / RFC 3339 / 无冒号时区 ISO / 常见斜杠与横杠日期）为 Unix 秒级时间戳。
 pub fn parse_feed_timestamp(raw: &str) -> Option<i64> {
     let clean = strip_html_and_cdata(raw);
     let trimmed = clean.trim();
@@ -298,21 +608,48 @@ pub fn parse_feed_timestamp(raw: &str) -> Option<i64> {
     if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(trimmed) {
         return Some(dt.timestamp());
     }
+    // 兼容常见非严格 RFC 2822 的尾部 UTC / Z 写法（如 `Mon, 15 Jun 2026 10:30:00 UTC`）
+    if let Some(prefix) = trimmed
+        .strip_suffix(" UTC")
+        .or_else(|| trimmed.strip_suffix(" utc"))
+        .or_else(|| trimmed.strip_suffix(" Z"))
+    {
+        let normalized = format!("{prefix} +0000");
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(&normalized) {
+            return Some(dt.timestamp());
+        }
+    }
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
         return Some(dt.timestamp());
+    }
+    for tz_fmt in [
+        "%Y-%m-%dT%H:%M:%S%z",
+        "%Y-%m-%dT%H:%M:%S%.f%z",
+        "%Y-%m-%d %H:%M:%S %z",
+        "%Y-%m-%d %H:%M:%S%z",
+        "%d %b %Y %H:%M:%S %z",
+    ] {
+        if let Ok(dt) = chrono::DateTime::parse_from_str(trimmed, tz_fmt) {
+            return Some(dt.timestamp());
+        }
     }
     for fmt in [
         "%Y-%m-%d %H:%M:%S",
         "%Y-%m-%d %H:%M",
         "%Y/%m/%d %H:%M:%S",
-        "%Y-%m-%d",
+        "%Y/%m/%d %H:%M",
+        "%Y-%m-%dT%H:%M:%S",
     ] {
         if let Ok(ndt) = NaiveDateTime::parse_from_str(trimmed, fmt) {
             return Some(ndt.and_utc().timestamp());
         }
     }
-    if let Ok(d) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
-        return d.and_hms_opt(0, 0, 0).map(|ndt| ndt.and_utc().timestamp());
+    for dfmt in ["%Y-%m-%d", "%Y/%m/%d"] {
+        if let Ok(d) = chrono::NaiveDate::parse_from_str(trimmed, dfmt) {
+            if let Some(ndt) = d.and_hms_opt(0, 0, 0) {
+                return Some(ndt.and_utc().timestamp());
+            }
+        }
     }
     None
 }
@@ -410,7 +747,9 @@ pub fn parse_rss_or_atom_feed(
 /// 从普通网页 HTML 中提取标题、Meta 描述与正文纯文本摘录。
 pub fn extract_web_page_item(html: &str, page_url: &str) -> Option<CollectedInfoItem> {
     static RE_NOISE: OnceLock<Regex> = OnceLock::new();
-    static RE_META_DESC: OnceLock<Regex> = OnceLock::new();
+    static RE_META_TAG: OnceLock<Regex> = OnceLock::new();
+    static RE_META_KEY: OnceLock<Regex> = OnceLock::new();
+    static RE_META_CONTENT: OnceLock<Regex> = OnceLock::new();
 
     let host_label = url::Url::parse(page_url)
         .ok()
@@ -427,21 +766,53 @@ pub fn extract_web_page_item(html: &str, page_url: &str) -> Option<CollectedInfo
             .join(" ")
     };
 
+    // 属性顺序无关的 `<meta>` 解析：同时兼容 `<meta name="description" content="...">` 与 Next.js/React 常见的 `<meta content="..." property="og:description">`
+    let re_meta_tag =
+        RE_META_TAG.get_or_init(|| Regex::new(r"(?is)<meta\b[^>]*>").expect("valid meta tag"));
+    let re_meta_key = RE_META_KEY.get_or_init(|| {
+        Regex::new(r#"(?i)\b(?:name|property)\s*=\s*["']([^"']+)["']"#).expect("valid meta key")
+    });
+    let re_meta_content = RE_META_CONTENT.get_or_init(|| {
+        Regex::new(r#"(?is)\bcontent\s*=\s*["']([^"']+)["']"#).expect("valid meta content")
+    });
+    let mut meta_desc = String::new();
+    let mut og_title = String::new();
+    for m in re_meta_tag.find_iter(html) {
+        let tag = m.as_str();
+        let Some(key) = re_meta_key
+            .captures(tag)
+            .and_then(|c| c.get(1))
+            .map(|k| k.as_str().trim().to_ascii_lowercase())
+        else {
+            continue;
+        };
+        let Some(val) = re_meta_content
+            .captures(tag)
+            .and_then(|c| c.get(1))
+            .map(|v| clean_inline_text(v.as_str()))
+            .filter(|v| !v.is_empty())
+        else {
+            continue;
+        };
+        if meta_desc.is_empty()
+            && matches!(
+                key.as_str(),
+                "description" | "og:description" | "twitter:description"
+            )
+        {
+            meta_desc = val;
+        } else if og_title.is_empty() && matches!(key.as_str(), "og:title" | "twitter:title") {
+            og_title = val;
+        }
+        if !meta_desc.is_empty() && !og_title.is_empty() {
+            break;
+        }
+    }
+
     let title = extract_xml_tag_value(html, "title")
         .map(|s| clean_inline_text(&s))
-        .unwrap_or_default();
-
-    let re_meta = RE_META_DESC.get_or_init(|| {
-        Regex::new(
-            r#"(?is)<meta\b[^>]*(?:name\s*=\s*["']description["']|property\s*=\s*["']og:description["'])[^>]*\bcontent\s*=\s*["']([^"']+)["'][^>]*>"#,
-        )
-        .expect("valid meta description regex")
-    });
-    let meta_desc = re_meta
-        .captures(html)
-        .and_then(|c| c.get(1))
-        .map(|m| clean_inline_text(m.as_str()))
-        .unwrap_or_default();
+        .filter(|s| !s.is_empty())
+        .unwrap_or(og_title);
 
     let re_noise = RE_NOISE.get_or_init(|| {
         Regex::new(r"(?is)<(?:script|style|noscript|svg|head)[^>]*>.*?</(?:script|style|noscript|svg|head)>")
@@ -478,11 +849,62 @@ pub fn extract_web_page_item(html: &str, page_url: &str) -> Option<CollectedInfo
     })
 }
 
+/// 归一化资讯链接用于跨源去重：剔除 `#fragment`、常见推广追踪参数（`utm_*` / `fbclid` / `gclid` / `ref` / `spm` / `si` / `share` / `from`）与路径尾部多余斜杠，并按参数名稳定排序。
+pub fn canonicalize_collected_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Ok(mut parsed) = url::Url::parse(trimmed) else {
+        return trimmed.to_ascii_lowercase();
+    };
+    parsed.set_fragment(None);
+    let mut kept_params: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(k, _)| {
+            let kl = k.to_ascii_lowercase();
+            !(kl.starts_with("utm_")
+                || matches!(
+                    kl.as_str(),
+                    "ref"
+                        | "ref_src"
+                        | "ref_url"
+                        | "fbclid"
+                        | "gclid"
+                        | "igshid"
+                        | "mc_cid"
+                        | "mc_eid"
+                        | "spm"
+                        | "si"
+                        | "share"
+                        | "from"
+                        | "source"
+                ))
+        })
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    kept_params.sort();
+    let path_trimmed = parsed.path().trim_end_matches('/').to_string();
+    if !path_trimmed.is_empty() && path_trimmed != parsed.path() {
+        parsed.set_path(&path_trimmed);
+    }
+    if kept_params.is_empty() {
+        parsed.set_query(None);
+    } else {
+        let mut ser = parsed.query_pairs_mut();
+        ser.clear();
+        for (k, v) in kept_params {
+            ser.append_pair(&k, &v);
+        }
+    }
+    parsed.to_string().to_ascii_lowercase()
+}
+
 /// 计算单条采集资讯的标准化去重指纹：
 /// - 网页来源（`source_kind == "web"`）：结合归一化 URL + 标题/正文摘要内容哈希，页面内容真正更新时自动重推，未变则去重；
-/// - RSS / Telegram 来源：优先归一化 URL，其次正文前 80 字符。
+/// - RSS / Telegram 来源：优先归一化 URL（已剔除 `utm_*` 等追踪参数与 `#fragment`），其次正文前 80 字符。
 pub fn collected_item_fingerprint(item: &CollectedInfoItem) -> String {
-    let clean_url = item.url.trim().to_ascii_lowercase();
+    let clean_url = canonicalize_collected_url(&item.url);
     if item.source_kind == "web" && !clean_url.is_empty() {
         let content_sig: String = format!("{} {}", item.title, item.summary)
             .to_ascii_lowercase()
@@ -576,13 +998,16 @@ pub fn format_fallback_digest_text(
             .replace('"', "&quot;")
     };
     let mut lines = Vec::new();
-    if mode == "html" {
-        lines.push(format!("<b>{}</b>", escape_html(&header_raw)));
+    let header_line = if mode == "html" {
+        format!("<b>{}</b>", escape_html(&header_raw))
     } else {
-        lines.push(header_raw);
-    }
+        header_raw
+    };
+    let mut total_u16 = header_line.encode_utf16().count() + 1; // +1 for blank separator line
+    lines.push(header_line);
     lines.push(String::new());
 
+    const FALLBACK_MAX_UTF16: usize = 11_000;
     for (idx, it) in items.iter().take(20).enumerate() {
         let title_str = if it.title.trim().is_empty() {
             it.summary.chars().take(60).collect::<String>()
@@ -594,11 +1019,12 @@ pub fn format_fallback_digest_text(
             && !snippet.eq_ignore_ascii_case(&title_str)
             && !title_str.contains(&snippet);
 
+        let mut item_lines = Vec::new();
         if mode == "html" {
             let safe_title = escape_html(&title_str);
             let safe_src = escape_html(&it.source_label);
             if !it.url.trim().is_empty() && it.url.trim().starts_with("http") {
-                lines.push(format!(
+                item_lines.push(format!(
                     "{}. <a href=\"{}\">{}</a> [{}]",
                     idx + 1,
                     escape_html(it.url.trim()),
@@ -606,27 +1032,131 @@ pub fn format_fallback_digest_text(
                     safe_src
                 ));
             } else {
-                lines.push(format!("{}. <b>{}</b> [{}]", idx + 1, safe_title, safe_src));
+                item_lines.push(format!("{}. <b>{}</b> [{}]", idx + 1, safe_title, safe_src));
             }
             if show_snippet {
-                lines.push(format!("   {}", escape_html(&snippet)));
+                item_lines.push(format!("   {}", escape_html(&snippet)));
             }
         } else {
-            lines.push(format!("{}. {} [{}]", idx + 1, title_str, it.source_label));
+            item_lines.push(format!("{}. {} [{}]", idx + 1, title_str, it.source_label));
             if show_snippet {
-                lines.push(format!("   {snippet}"));
+                item_lines.push(format!("   {snippet}"));
             }
             if !it.url.trim().is_empty() {
-                lines.push(format!("   🔗 {}", it.url.trim()));
+                item_lines.push(format!("   🔗 {}", it.url.trim()));
             }
         }
+        // 按整条资讯原子控制 11,000 UTF-16 预算，绝不在 HTML <a>/<b> 标签中间硬截断
+        let block_u16: usize = item_lines
+            .iter()
+            .map(|l| l.encode_utf16().count() + 1)
+            .sum();
+        if total_u16 + block_u16 > FALLBACK_MAX_UTF16 {
+            break;
+        }
+        total_u16 += block_u16;
+        lines.extend(item_lines);
     }
     let joined = lines.join("\n");
-    truncate_telegram_text(&joined, 11_000).into_owned()
+    if mode == "html" {
+        joined
+    } else {
+        truncate_telegram_text(&joined, FALLBACK_MAX_UTF16).into_owned()
+    }
 }
 
-/// 按换行/段落边界智能拆分超长日报，保证每段均严格 ≤ `max_utf16`（Telegram 单条 4096 UTF-16 安全边界内，默认 3900），不从 HTML 标签或行中间腰斩。
-pub fn split_digest_text_smart(text: &str, max_utf16: usize) -> Vec<String> {
+fn is_telegram_html_tag(tag_lower: &str) -> bool {
+    matches!(
+        tag_lower,
+        "b" | "strong"
+            | "i"
+            | "em"
+            | "u"
+            | "ins"
+            | "s"
+            | "strike"
+            | "del"
+            | "code"
+            | "pre"
+            | "blockquote"
+            | "tg-spoiler"
+            | "a"
+            | "tg-emoji"
+    )
+}
+
+fn update_telegram_html_tag_stack(stack: &mut Vec<(String, String)>, line: &str) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        let Some(gt_rel) = line[i + 1..].find('>') else {
+            break;
+        };
+        let gt_idx = i + 1 + gt_rel;
+        let inner = line[i + 1..gt_idx].trim();
+        if !inner.is_empty() && !inner.ends_with('/') {
+            if let Some(rest) = inner.strip_prefix('/') {
+                let name = rest
+                    .split(|c: char| c.is_whitespace() || c == '/')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if is_telegram_html_tag(&name) {
+                    if let Some(pos) = stack.iter().rposition(|(n, _)| n == &name) {
+                        stack.truncate(pos);
+                    }
+                }
+            } else {
+                let name = inner
+                    .split(|c: char| c.is_whitespace() || c == '/' || c == '=')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if is_telegram_html_tag(&name) {
+                    stack.push((name, line[i..=gt_idx].to_string()));
+                }
+            }
+        }
+        i = gt_idx + 1;
+    }
+}
+
+fn html_stack_close_suffix(stack: &[(String, String)]) -> String {
+    let mut out = String::new();
+    for (name, _) in stack.iter().rev() {
+        out.push_str("</");
+        out.push_str(name);
+        out.push('>');
+    }
+    out
+}
+
+fn html_stack_reopen_prefix(stack: &[(String, String)]) -> String {
+    let mut out = String::new();
+    for (_, open_tag) in stack {
+        out.push_str(open_tag);
+    }
+    out
+}
+
+fn truncate_html_line_safely(raw_line: &str, max_u16: usize) -> String {
+    let mut cut = truncate_telegram_text(raw_line, max_u16).into_owned();
+    // 若截断点落在 `<a href="...` 未闭合的尖括号内部，回退到最后一个 `<` 之前避免产生畸形 HTML 标签
+    if let Some(last_lt) = cut.rfind('<') {
+        if !cut[last_lt..].contains('>') {
+            cut.truncate(last_lt);
+        }
+    }
+    cut
+}
+
+/// 按换行/段落边界与富文本模式智能拆分超长日报，保证每段严格 ≤ `max_utf16`（Telegram 单条 4096 UTF-16 安全边界内，默认 3900）；
+/// 在 `html` 模式下自动追踪跨行标签栈（`<blockquote>` / `<b>` / `<pre>` / `<a>` 等），跨段切分时在段尾自动闭合、下段首自动重开，彻底规避 `can't parse entities` 错误。
+pub fn split_digest_text_smart_for_mode(text: &str, max_utf16: usize, parse_mode: &str) -> Vec<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Vec::new();
@@ -635,37 +1165,93 @@ pub fn split_digest_text_smart(text: &str, max_utf16: usize) -> Vec<String> {
     if trimmed.encode_utf16().count() <= cap {
         return vec![trimmed.to_string()];
     }
+    let is_html = parse_mode.trim().eq_ignore_ascii_case("html");
     let mut chunks: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut cur_u16 = 0usize;
+    let mut open_stack: Vec<(String, String)> = Vec::new();
 
     for raw_line in trimmed.split('\n') {
-        let line = if raw_line.encode_utf16().count() > cap {
-            truncate_telegram_text(raw_line, cap).into_owned()
+        if !is_html {
+            let line = if raw_line.encode_utf16().count() > cap {
+                truncate_telegram_text(raw_line, cap).into_owned()
+            } else {
+                raw_line.to_string()
+            };
+            let line_u16 = line.encode_utf16().count();
+            let sep_u16 = if cur.is_empty() { 0 } else { 1 };
+            if !cur.is_empty() && cur_u16 + sep_u16 + line_u16 > cap {
+                chunks.push(cur.trim().to_string());
+                cur.clear();
+                cur_u16 = 0;
+            }
+            if !cur.is_empty() {
+                cur.push('\n');
+                cur_u16 += 1;
+            }
+            cur.push_str(&line);
+            cur_u16 += line_u16;
+            continue;
+        }
+
+        let mut next_stack = open_stack.clone();
+        update_telegram_html_tag_stack(&mut next_stack, raw_line);
+        let next_close_u16 = html_stack_close_suffix(&next_stack).encode_utf16().count();
+        let raw_line_u16 = raw_line.encode_utf16().count();
+        let sep_u16 = if cur.is_empty() { 0 } else { 1 };
+
+        if !cur.is_empty() && cur_u16 + sep_u16 + raw_line_u16 + next_close_u16 > cap {
+            let close_now = html_stack_close_suffix(&open_stack);
+            cur.push_str(&close_now);
+            let flushed = cur.trim().to_string();
+            if !flushed.is_empty() {
+                chunks.push(flushed);
+            }
+            cur = html_stack_reopen_prefix(&open_stack);
+            cur_u16 = cur.encode_utf16().count();
+        }
+
+        let sep_after = if cur.is_empty() || cur == html_stack_reopen_prefix(&open_stack) {
+            0
+        } else {
+            1
+        };
+        let line_to_push = if cur_u16 + sep_after + raw_line_u16 + next_close_u16 > cap {
+            let reserve_close = next_close_u16.max(48);
+            let avail = cap.saturating_sub(cur_u16 + sep_after + reserve_close).max(64);
+            let safe_line = truncate_html_line_safely(raw_line, avail);
+            next_stack = open_stack.clone();
+            update_telegram_html_tag_stack(&mut next_stack, &safe_line);
+            safe_line
         } else {
             raw_line.to_string()
         };
-        let line_u16 = line.encode_utf16().count();
-        let sep_u16 = if cur.is_empty() { 0 } else { 1 };
-        if !cur.is_empty() && cur_u16 + sep_u16 + line_u16 > cap {
-            chunks.push(cur.trim().to_string());
-            cur.clear();
-            cur_u16 = 0;
-        }
-        if !cur.is_empty() {
+
+        if sep_after == 1 {
             cur.push('\n');
             cur_u16 += 1;
         }
-        cur.push_str(&line);
-        cur_u16 += line_u16;
+        cur_u16 += line_to_push.encode_utf16().count();
+        cur.push_str(&line_to_push);
+        open_stack = next_stack;
     }
+
     if !cur.trim().is_empty() {
+        if is_html && !open_stack.is_empty() {
+            cur.push_str(&html_stack_close_suffix(&open_stack));
+        }
         chunks.push(cur.trim().to_string());
     }
     if chunks.len() > 5 {
         chunks.truncate(5);
     }
     chunks
+}
+
+/// 按换行/段落边界智能拆分超长日报（默认纯文本兼容测试入口）。
+#[cfg(test)]
+pub fn split_digest_text_smart(text: &str, max_utf16: usize) -> Vec<String> {
+    split_digest_text_smart_for_mode(text, max_utf16, "plain")
 }
 
 /// 采集一个信息收集员角色配置的全部来源（RSS / Atom + 网页链接 + Telegram 源频道/源群）。
@@ -807,7 +1393,8 @@ pub async fn collect_role_sources(
         .collect();
     if !tg_sources.is_empty() && !cancel.is_cancelled() {
         let all_accs = storage.list_accounts().unwrap_or_default();
-        let reader_acc = role.account_ids.iter().find_map(|aid| {
+        let (candidate_ids, _, _) = resolve_role_healthy_account_ids_with_standby(role, &all_accs);
+        let reader_acc = candidate_ids.iter().find_map(|aid| {
             all_accs
                 .iter()
                 .find(|a| a.id == *aid && !matches!(a.status.as_str(), "登录失效" | "疑似冻结"))
@@ -833,19 +1420,28 @@ pub async fn collect_role_sources(
                             break;
                         }
                         let mut resolved: Option<(String, PeerRef, String)> = None;
-                        if let Ok(gid) = src.parse::<i64>() {
-                            if gid != 0 && gid != i64::MIN {
-                                if let Some(g) = cached_groups.iter().find(|x| x.id == gid) {
-                                    if let Some(pref) = peer_ref_from_parts(g.id, g.access_hash) {
-                                        resolved = Some((g.title.clone(), pref, g.username.clone()));
-                                    }
+                        if let Some(gid) = super::parse_invite_group_id(&src) {
+                            let alt_bot_gid = if gid > 0 {
+                                gid.checked_add(1_000_000_000_000i64).and_then(|v| v.checked_neg())
+                            } else {
+                                None
+                            };
+                            if let Some(g) = cached_groups
+                                .iter()
+                                .find(|x| x.id == gid || alt_bot_gid.is_some_and(|b| x.id == b))
+                            {
+                                if let Some(pref) = peer_ref_from_parts(g.id, g.access_hash) {
+                                    resolved = Some((g.title.clone(), pref, g.username.clone()));
                                 }
-                                if resolved.is_none() {
-                                    if dialog_map_opt.is_none() {
-                                        dialog_map_opt = load_dialog_map(lease.client(), cancel).await.ok();
-                                    }
-                                    if let Some((g_info, pref)) =
-                                        dialog_map_opt.as_ref().and_then(|m| m.get(&gid))
+                            }
+                            if resolved.is_none() {
+                                if dialog_map_opt.is_none() {
+                                    dialog_map_opt = load_dialog_map(lease.client(), cancel).await.ok();
+                                }
+                                if let Some(dm) = dialog_map_opt.as_ref() {
+                                    if let Some((g_info, pref)) = dm
+                                        .get(&gid)
+                                        .or_else(|| alt_bot_gid.and_then(|b| dm.get(&b)))
                                     {
                                         resolved = Some((
                                             g_info.title.clone(),
@@ -1122,6 +1718,36 @@ pub fn resolve_role_healthy_account_ids_with_standby(
     (picked, used, effective_standby.to_string())
 }
 
+/// 纯函数：解析角色 Worker（`run_role_engage` / `run_role_digest`）实际使用的健康执行账号列表：
+/// 1. 优先沿用启动阶段传入的 `cfg_account_ids`（包含已自动顶替接管的热备号）；
+/// 2. 若为空或均已掉线/冻结（如断点恢复后原号下线），实时回退调用 `resolve_role_healthy_account_ids_with_standby` 尝试热备自愈。
+pub fn resolve_role_worker_accounts(
+    role: &AccountRoleProfile,
+    cfg_account_ids: &[String],
+    all_accounts: &[AccountRecord],
+) -> Vec<AccountRecord> {
+    let preferred = if !cfg_account_ids.is_empty() {
+        cfg_account_ids
+    } else {
+        &role.account_ids
+    };
+    let acc_map: HashMap<&str, &AccountRecord> =
+        all_accounts.iter().map(|a| (a.id.as_str(), a)).collect();
+    let primary: Vec<AccountRecord> = dedup_account_ids_ordered(preferred)
+        .into_iter()
+        .filter_map(|id| acc_map.get(id.as_str()).copied().cloned())
+        .filter(|a| !matches!(a.status.as_str(), "登录失效" | "疑似冻结"))
+        .collect();
+    if !primary.is_empty() {
+        return primary;
+    }
+    let (standby_ids, _, _) = resolve_role_healthy_account_ids_with_standby(role, all_accounts);
+    standby_ids
+        .into_iter()
+        .filter_map(|id| acc_map.get(id.as_str()).copied().cloned())
+        .collect()
+}
+
 /// 统一启动一个账号角色任务（`inviter` -> `InviteGroup`；`engager` -> `RoleEngage`；`collector` -> `RoleDigest`）。
 pub fn start_account_role_task(
     storage: &Storage,
@@ -1379,6 +2005,138 @@ pub fn start_account_role_task_with_seed(
 }
 
 /// 启动「先审后发」审定草稿的后台发群任务（跳过重新采集，直接发布审核后的正文并触发可选 Webhook / Bot 分发）。
+/// 将指定角色除 `keep_id` 外的全部待审草稿标记为已作废（被新草稿取代），返回作废数量。
+pub fn supersede_stale_pending_drafts(
+    storage: &Storage,
+    role_id: &str,
+    keep_id: &str,
+    new_created_at: &str,
+) -> usize {
+    let mut superseded = 0usize;
+    for mut old in storage.list_role_digest_drafts().unwrap_or_default() {
+        if old.role_id == role_id && old.status == "pending" && old.id != keep_id {
+            old.status = "discarded".to_string();
+            old.warnings.push(format!(
+                "已被 {new_created_at} 生成的新草稿取代并自动作废（避免重复播报同一批资讯）"
+            ));
+            if storage.upsert_role_digest_draft(&old).is_ok() {
+                superseded += 1;
+            }
+        }
+    }
+    superseded
+}
+
+/// 纯函数：找出已超过所属收集员角色「审核超时兜底」时限且尚未自动处理的待审草稿，返回 `(draft_id, action)`。
+pub fn collect_review_timeout_actions(
+    drafts: &[RoleDigestDraft],
+    roles: &[AccountRoleProfile],
+    now_dt: NaiveDateTime,
+) -> Vec<(String, String)> {
+    let role_map: HashMap<&str, &AccountRoleProfile> =
+        roles.iter().map(|r| (r.id.as_str(), r)).collect();
+    drafts
+        .iter()
+        .filter(|d| d.status == "pending" && d.auto_action_at.trim().is_empty())
+        .filter_map(|d| {
+            let r = role_map.get(d.role_id.as_str())?;
+            if !r.enabled
+                || r.role_type != "collector"
+                || !r.collector_review_mode
+                || r.collector_review_timeout_mins == 0
+            {
+                return None;
+            }
+            let created = NaiveDateTime::parse_from_str(d.created_at.trim(), "%Y-%m-%d %H:%M:%S")
+                .or_else(|_| NaiveDateTime::parse_from_str(d.created_at.trim(), "%Y-%m-%d %H:%M"))
+                .ok()?;
+            let deadline =
+                created + chrono::Duration::minutes(i64::from(r.collector_review_timeout_mins.min(2880)));
+            if now_dt < deadline {
+                return None;
+            }
+            let action = if r.collector_review_timeout_action == "discard" {
+                "discard"
+            } else {
+                "publish"
+            };
+            Some((d.id.clone(), action.to_string()))
+        })
+        .collect()
+}
+
+/// 调度器入口：执行到期草稿的审核超时兜底动作（每份草稿仅自动处理一次，发布失败保留待审供人工处理）。
+pub fn run_review_timeout_actions(storage: &Storage, tasks: &Arc<TaskManager>) -> usize {
+    let Ok(drafts) = storage.list_role_digest_drafts() else {
+        return 0;
+    };
+    if !drafts.iter().any(|d| d.status == "pending") {
+        return 0;
+    }
+    let Ok(roles) = storage.list_account_roles() else {
+        return 0;
+    };
+    let due = collect_review_timeout_actions(&drafts, &roles, Local::now().naive_local());
+    let mut handled = 0usize;
+    for (draft_id, action) in due {
+        let Some(mut draft) = drafts.iter().find(|d| d.id == draft_id).cloned() else {
+            continue;
+        };
+        let Some(role) = roles.iter().find(|r| r.id == draft.role_id) else {
+            continue;
+        };
+        if action == "publish" && is_role_task_running(storage, &role.id) {
+            // 角色正忙（例如正在发布其它草稿），下一轮调度再处理
+            continue;
+        }
+        draft.auto_action_at = now_str();
+        if action == "discard" {
+            draft.status = "discarded".to_string();
+            draft.warnings.push(format!(
+                "超过 {} 分钟无人审核，已按兜底策略自动作废",
+                role.collector_review_timeout_mins
+            ));
+            let _ = storage.upsert_role_digest_draft(&draft);
+            tasks.append_audit_log(
+                "-",
+                "日报草稿超时作废",
+                "成功",
+                &format!("角色「{}」草稿 {} 超时未审核，已自动作废", role.name, draft.id),
+                "system",
+            );
+        } else {
+            let _ = storage.upsert_role_digest_draft(&draft);
+            match start_publish_digest_draft_task(storage, tasks, role, &draft) {
+                Ok(t) => {
+                    tasks.append_audit_log(
+                        "-",
+                        "日报草稿超时自动发布",
+                        "成功",
+                        &format!(
+                            "角色「{}」草稿 {} 超过 {} 分钟无人审核，已按原稿自动发布 -> 任务 {}",
+                            role.name, draft.id, role.collector_review_timeout_mins, t.name
+                        ),
+                        "system",
+                    );
+                }
+                Err(e) => {
+                    draft.warnings.push(format!("超时自动发布失败：{e}（已保留待审，请人工处理）"));
+                    let _ = storage.upsert_role_digest_draft(&draft);
+                    tasks.append_audit_log(
+                        "-",
+                        "日报草稿超时自动发布",
+                        "失败",
+                        &format!("角色「{}」草稿 {}：{e}", role.name, draft.id),
+                        "system",
+                    );
+                }
+            }
+        }
+        handled += 1;
+    }
+    handled
+}
+
 pub fn start_publish_digest_draft_task(
     storage: &Storage,
     tasks: &Arc<TaskManager>,
@@ -1459,14 +2217,10 @@ pub(super) async fn run_role_engage(
     }
 
     let settings = mgr.storage.get_settings().unwrap_or_default();
-    let acc_map = super::load_account_map(mgr);
-    let healthy_accounts: Vec<AccountRecord> = dedup_account_ids_ordered(&role.account_ids)
-        .into_iter()
-        .filter_map(|id| acc_map.get(&id).cloned())
-        .filter(|a| !matches!(a.status.as_str(), "登录失效" | "疑似冻结"))
-        .collect();
+    let all_accounts = mgr.storage.list_accounts().unwrap_or_default();
+    let healthy_accounts = resolve_role_worker_accounts(&role, &cfg.account_ids, &all_accounts);
     if healthy_accounts.is_empty() {
-        mgr.finish_worker(task, "异常结束", "角色绑定的账号均不可用或已失效/冻结");
+        mgr.finish_worker(task, "异常结束", "角色绑定的账号及热备池均不可用或已失效/冻结");
         return;
     }
 
@@ -1514,16 +2268,20 @@ pub(super) async fn run_role_engage(
     let mut retired_accounts: HashSet<String> = HashSet::new();
     let mut seq = super::next_task_item_seq_base(mgr, &task.id, skip_keys.len());
     let mut total_reactions = 0usize;
+    let write_blocks = mgr.storage.get_engage_write_blocks();
 
     for (g_idx, target) in target_groups.iter().enumerate() {
         if cancel.is_cancelled() {
             break;
         }
         // 找出绑定账号中已加入该群的所有健康号（优先把 target.account_id 排首位，实现多号错峰轮流接话）
+        let is_write_blocked =
+            |a: &AccountRecord| write_blocks.contains_key(&(a.id.clone(), target.group_id));
         let mut eligible: Vec<AccountRecord> = healthy_accounts
             .iter()
             .filter(|a| {
                 !retired_accounts.contains(&a.id)
+                    && !is_write_blocked(a)
                     && (a.id == target.account_id
                         || group_membership
                             .get(&a.id)
@@ -1535,18 +2293,53 @@ pub(super) async fn run_role_engage(
             // 若缓存尚未刷新，回退使用目标指定号或角色首个健康号尝试解析
             eligible = healthy_accounts
                 .iter()
-                .filter(|a| !retired_accounts.contains(&a.id))
+                .filter(|a| !retired_accounts.contains(&a.id) && !is_write_blocked(a))
                 .take(1)
                 .cloned()
                 .collect();
         }
         if eligible.is_empty() {
+            let blocked_cnt = healthy_accounts
+                .iter()
+                .filter(|a| !retired_accounts.contains(&a.id) && is_write_blocked(a))
+                .count();
+            if blocked_cnt > 0 {
+                let item_key = format!("eng:{g_idx}:{}:t0", target.group_id);
+                if !skip_keys.contains(&item_key) {
+                    seq += 1;
+                    mgr.record_item(
+                        &task.id,
+                        &item_key,
+                        seq,
+                        "-",
+                        &target.group_title,
+                        "跳过",
+                        &format!(
+                            "本角色 {blocked_cnt} 个可用账号近 7 天在该群均被禁言/封禁或无发言权限，已自动跳过（可在角色卡片解除禁言记录）"
+                        ),
+                    );
+                    mgr.recount_task_from_items(task);
+                    mgr.save_task_snapshot(task);
+                }
+                continue;
+            }
             break;
         }
         eligible.sort_by_key(|a| u8::from(a.id != target.account_id));
+        let mut group_blocked_accs: HashSet<String> = HashSet::new();
 
         let mut previous_own_lines: Vec<String> = Vec::new();
         let mut used_script_indices: HashSet<usize> = HashSet::new();
+        // 跨天防复读：载入本角色在该群近 5 天已发过的发言指纹，话术池优先挑选未用过的句子、AI 复读则回退话术池
+        let engage_memory = mgr.storage.get_role_engage_memory(&role.id, target.group_id);
+        let mut recent_fps: HashSet<String> =
+            engage_memory.iter().map(|(fp, _)| fp.clone()).collect();
+        let mem_skip = engage_memory.len().saturating_sub(5);
+        for (_, text) in engage_memory.iter().skip(mem_skip) {
+            if !text.trim().is_empty() {
+                previous_own_lines.push(text.clone());
+            }
+        }
         let mut last_duo_msg: Option<(i32, String, String)> = None;
         let matrix_usernames: HashSet<String> = healthy_accounts
             .iter()
@@ -1575,7 +2368,7 @@ pub(super) async fn run_role_engage(
             // 挑选本轮错峰发言账号
             let active_eligible: Vec<&AccountRecord> = eligible
                 .iter()
-                .filter(|a| !retired_accounts.contains(&a.id))
+                .filter(|a| !retired_accounts.contains(&a.id) && !group_blocked_accs.contains(&a.id))
                 .collect();
             if active_eligible.is_empty() {
                 seq += 1;
@@ -1981,6 +2774,7 @@ pub(super) async fn run_role_engage(
             }
             let mut reply_text: Option<String> = None;
             let mut used_ai = false;
+            let mut ai_repeat_dropped = false;
 
             if role.engage_use_ai
                 && settings.translate_enabled
@@ -1996,15 +2790,32 @@ pub(super) async fn run_role_engage(
                 )
                 .await
                 {
-                    reply_text = Some(ai_line);
-                    used_ai = true;
+                    if recent_fps.contains(&crate::storage::Storage::engage_line_fingerprint(&ai_line)) {
+                        ai_repeat_dropped = true;
+                    } else {
+                        reply_text = Some(ai_line);
+                        used_ai = true;
+                    }
                 }
             }
 
+            let mut script_fp_src: Option<String> = None;
             if reply_text.is_none() && !role.engage_scripts.is_empty() {
-                let candidates: Vec<usize> = (0..role.engage_scripts.len())
-                    .filter(|i| !used_script_indices.contains(i))
+                let fresh_candidates: Vec<usize> = (0..role.engage_scripts.len())
+                    .filter(|i| {
+                        !used_script_indices.contains(i)
+                            && !recent_fps.contains(&crate::storage::Storage::engage_line_fingerprint(
+                                &role.engage_scripts[*i],
+                            ))
+                    })
                     .collect();
+                let candidates: Vec<usize> = if fresh_candidates.is_empty() {
+                    (0..role.engage_scripts.len())
+                        .filter(|i| !used_script_indices.contains(i))
+                        .collect()
+                } else {
+                    fresh_candidates
+                };
                 let pool_idx = if candidates.is_empty() {
                     rand::rng().random_range(0..role.engage_scripts.len())
                 } else {
@@ -2021,15 +2832,18 @@ pub(super) async fn run_role_engage(
                 let rendered =
                     render_message_template_for_mode(&role.engage_scripts[pool_idx], &ctx, "plain");
                 if !rendered.trim().is_empty() {
+                    script_fp_src = Some(role.engage_scripts[pool_idx].clone());
                     reply_text = Some(rendered);
                 }
             }
 
             let Some(final_text) = reply_text.filter(|s| !s.trim().is_empty()) else {
                 seq += 1;
-                let note = match reacted_emoji {
-                    Some(ref em) => format!("已完成 {em} 表态（未开启 AI 且未配置备用话术，跳过文本发言）"),
-                    None => "未启用 AI 引擎且未配置备用话术池，无法生成发言内容".to_string(),
+                let note = match (reacted_emoji.as_ref(), ai_repeat_dropped) {
+                    (Some(em), true) => format!("已完成 {em} 表态（AI 输出与近 5 日本群发言重复已拦截，且无备用话术）"),
+                    (None, true) => "AI 输出与近 5 日本群发言重复已拦截，且未配置备用话术池，本轮静默跳过".to_string(),
+                    (Some(em), false) => format!("已完成 {em} 表态（未开启 AI 且未配置备用话术，跳过文本发言）"),
+                    (None, false) => "未启用 AI 引擎且未配置备用话术池，无法生成发言内容".to_string(),
                 };
                 mgr.record_item(
                     &task.id,
@@ -2094,10 +2908,23 @@ pub(super) async fn run_role_engage(
                         1,
                     );
                     previous_own_lines.push(final_text.clone());
+                    let _ = mgr
+                        .storage
+                        .clear_engage_write_blocks(&[(acc.id.clone(), target.group_id)]);
+                    let fp_src = script_fp_src.as_deref().unwrap_or(&final_text);
+                    recent_fps.insert(crate::storage::Storage::engage_line_fingerprint(fp_src));
+                    let _ = mgr.storage.record_role_engage_line(
+                        &role.id,
+                        target.group_id,
+                        fp_src,
+                        &final_text,
+                    );
                     last_duo_msg = Some((sent_msg.id(), speaker_name.clone(), final_text.clone()));
                     let preview: String = final_text.chars().take(60).collect();
                     let mode_tag = if used_ai {
                         if is_duo_followup { "AI双簧接梗" } else { "AI拟人" }
+                    } else if ai_repeat_dropped {
+                        "AI复读拦截→话术池"
                     } else {
                         "话术池"
                     };
@@ -2130,6 +2957,19 @@ pub(super) async fn run_role_engage(
                         retired_accounts.insert(acc.id.clone());
                         mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
                     }
+                    let slowmode_secs = match crate::error::extract_wait_error(&e) {
+                        Some(crate::error::WaitKind::SlowModeWait(s)) => Some(s),
+                        _ => None,
+                    };
+                    let mut fail_note = msg.clone();
+                    if crate::error::should_auto_leave_on_send_error(&e) {
+                        group_blocked_accs.insert(acc.id.clone());
+                        let _ = mgr.storage.record_engage_write_block(&acc.id, target.group_id, &msg);
+                        fail_note.push_str("（已记入禁言账本，7 天内该号在本群自动跳过）");
+                    }
+                    if let Some(s) = slowmode_secs {
+                        fail_note = format!("群开启慢速模式（需等待 {s} 秒），本轮跳过该群剩余发言");
+                    }
                     seq += 1;
                     mgr.record_item(
                         &task.id,
@@ -2138,8 +2978,13 @@ pub(super) async fn run_role_engage(
                         &acc.display_label(),
                         &target.group_title,
                         "失败",
-                        &msg,
+                        &fail_note,
                     );
+                    if slowmode_secs.is_some() {
+                        mgr.recount_task_from_items(task);
+                        mgr.save_task_snapshot(task);
+                        break;
+                    }
                 }
                 Err(_) => {
                     seq += 1;
@@ -2280,10 +3125,29 @@ pub async fn preview_role_engage_reply(
         None
     };
 
-    if role.engage_use_ai && settings.translate_enabled && !settings.translate_api_key.trim().is_empty() {
+    let mut preview_persona = role.persona_prompt.trim().to_string();
+    if let Some(first_sub) = role
+        .engage_persona_pool
+        .iter()
+        .map(|s| s.trim())
+        .find(|s| !s.is_empty())
+    {
+        if !preview_persona.is_empty() {
+            preview_persona.push('\n');
+        }
+        preview_persona.push_str("【本账号专属口吻与子人设】");
+        preview_persona.push_str(first_sub);
+    }
+
+    let is_deepl = settings.translate_provider.trim().eq_ignore_ascii_case("deepl");
+    if role.engage_use_ai
+        && settings.translate_enabled
+        && !is_deepl
+        && !settings.translate_api_url.trim().is_empty()
+    {
         match crate::notify::generate_role_group_chat_reply(
             settings,
-            &role.persona_prompt,
+            &preview_persona,
             &clean_group,
             &role.name,
             &ctx_pairs,
@@ -2319,8 +3183,10 @@ pub async fn preview_role_engage_reply(
 
     let note = if !role.engage_use_ai {
         Some("当前方案已关闭 AI 接话，使用备用话术池渲染".to_string())
+    } else if is_deepl {
+        Some("当前全局翻译引擎为 DeepL（仅支持翻译，需切换 OpenAI 兼容模型方可启用 AI 拟人接话），已回退至备用话术池".to_string())
     } else {
-        Some("全局 AI 引擎未启用或未配置密钥，已自动回退至备用话术池".to_string())
+        Some("全局 AI 引擎未启用或未配置 API 地址，已自动回退至备用话术池".to_string())
     };
     (
         fallback_sample.clone().unwrap_or_default(),
@@ -2355,14 +3221,10 @@ pub(super) async fn run_role_digest(
     };
 
     let settings = mgr.storage.get_settings().unwrap_or_default();
-    let acc_map = super::load_account_map(mgr);
-    let healthy_accounts: Vec<AccountRecord> = dedup_account_ids_ordered(&role.account_ids)
-        .into_iter()
-        .filter_map(|id| acc_map.get(&id).cloned())
-        .filter(|a| !matches!(a.status.as_str(), "登录失效" | "疑似冻结"))
-        .collect();
+    let all_accounts = mgr.storage.list_accounts().unwrap_or_default();
+    let healthy_accounts = resolve_role_worker_accounts(&role, &cfg.account_ids, &all_accounts);
     if healthy_accounts.is_empty() {
-        mgr.finish_worker(task, "异常结束", "角色绑定的账号均不可用或已失效/冻结");
+        mgr.finish_worker(task, "异常结束", "角色绑定的账号及热备池均不可用或已失效/冻结");
         return;
     }
 
@@ -2493,11 +3355,14 @@ pub(super) async fn run_role_digest(
                     status: "pending".to_string(),
                     created_at: now_str(),
                     published_at: String::new(),
+                    auto_action_at: String::new(),
                 };
                 if let Err(e) = mgr.storage.upsert_role_digest_draft(&draft) {
                     mgr.finish_worker(task, "异常结束", &format!("保存待审日报草稿失败: {e}"));
                     return;
                 }
+                // 同角色旧的待审草稿与新草稿内容高度重叠（去重指纹仅在发布后落账），自动作废以免审核员重复发布同一批资讯
+                let superseded = supersede_stale_pending_drafts(&mgr.storage, &role.id, &draft.id, &draft.created_at);
                 if role.collector_notify_webhook {
                     crate::notify::emit_business_event_async(
                         Arc::clone(&mgr.storage),
@@ -2512,9 +3377,19 @@ pub(super) async fn run_role_digest(
                         }),
                     );
                 }
-                let msg = format!(
+                let mut msg = format!(
                     "已采集 {icnt} 条新资讯并生成待审日报草稿（请前往「账号角色矩阵 → 待审草稿箱」确认发布）"
                 );
+                if superseded > 0 {
+                    msg.push_str(&format!("；已自动作废 {superseded} 份被取代的旧待审草稿"));
+                }
+                if role.collector_review_timeout_mins > 0 {
+                    msg.push_str(&format!(
+                        "；{} 分钟内无人审核将自动{}",
+                        role.collector_review_timeout_mins,
+                        if role.collector_review_timeout_action == "discard" { "作废" } else { "按原稿发布" }
+                    ));
+                }
                 let _ = mgr.storage.update_account_role_in_place(&role.id, |r| {
                     r.last_status = msg.clone();
                     r.updated_at = now_str();
@@ -2527,7 +3402,7 @@ pub(super) async fn run_role_digest(
             (dtext, uai, anote, fps, icnt, dedup_skipped, role.collector_parse_mode.clone())
         };
 
-    let digest_chunks = split_digest_text_smart(&digest_text, 3900);
+    let digest_chunks = split_digest_text_smart_for_mode(&digest_text, 3900, &parse_mode_used);
     if digest_chunks.is_empty() {
         mgr.finish_worker(task, "异常结束", "生成的日报正文为空");
         return;
@@ -2546,8 +3421,17 @@ pub(super) async fn run_role_digest(
         None
     };
 
-    let today_str = Local::now().format("%Y-%m-%d").to_string();
+    let now_local = Local::now();
+    let today_str = now_local.format("%Y-%m-%d").to_string();
+    let time_str = now_local.format("%H:%M").to_string();
     let mut seq = super::next_task_item_seq_base(mgr, &task.id, skip_keys.len());
+    let mut write_blocks = mgr.storage.get_engage_write_blocks();
+    let mut joined_by_acc: HashMap<String, HashSet<i64>> = HashMap::new();
+    for a in &healthy_accounts {
+        if let Ok(Some((_, _, _, gs))) = mgr.storage.get_joined_groups_cache(&a.id) {
+            joined_by_acc.insert(a.id.clone(), gs.into_iter().map(|g| g.id).collect());
+        }
+    }
 
     for (idx, target) in target_groups.iter().enumerate() {
         if cancel.is_cancelled() {
@@ -2557,12 +3441,30 @@ pub(super) async fn run_role_digest(
         if skip_keys.contains(&item_key) {
             continue;
         }
-        // 优先使用目标指定的账号，其次轮询角色名下的健康账号
-        let acc = healthy_accounts
-            .iter()
-            .find(|a| a.id == target.account_id)
-            .unwrap_or(&healthy_accounts[idx % healthy_accounts.len()])
-            .clone();
+        // 优先使用目标指定的未禁言健康号，若其近 7 日在该群被禁言则自动由同角色已入群未禁言健康号补位
+        let Some(acc_ref) = pick_collector_publish_account(
+            &healthy_accounts,
+            &target.account_id,
+            target.group_id,
+            idx,
+            &write_blocks,
+            &joined_by_acc,
+        ) else {
+            seq += 1;
+            mgr.record_item(
+                &task.id,
+                &item_key,
+                seq,
+                "-",
+                &target.group_title,
+                "跳过",
+                "角色下全部健康发布号近 7 日在该群均被禁言/拒发，自动跳过避免触发风控",
+            );
+            mgr.recount_task_from_items(task);
+            mgr.save_task_snapshot(task);
+            continue;
+        };
+        let acc = acc_ref.clone();
 
         let lease = match mgr.history_pool.acquire_task_session(&acc, &settings).await {
             Ok(l) => l,
@@ -2629,6 +3531,7 @@ pub(super) async fn run_role_digest(
                 role.collector_header_title
                     .trim()
                     .replace("{{date}}", &today_str)
+                    .replace("{{time}}", &time_str)
                     .chars()
                     .take(180)
                     .collect()
@@ -2691,12 +3594,22 @@ pub(super) async fn run_role_digest(
                         }
                     }
                     Ok(Err(e)) => {
-                        let msg = safe_invocation_error(&e);
+                        let mut msg = safe_invocation_error(&e);
                         if is_auth_invalid_error(&e)
                             || is_account_frozen_error(&e)
                             || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
                         {
                             lease.invalidate().await;
+                        }
+                        if crate::error::should_auto_leave_on_send_error(&e) {
+                            let _ = mgr
+                                .storage
+                                .record_engage_write_block(&acc.id, target.group_id, &msg);
+                            write_blocks.insert(
+                                (acc.id.clone(), target.group_id),
+                                (chrono::Utc::now().timestamp(), msg.clone()),
+                            );
+                            msg.push_str("（已记入7日禁言账本，后续自动避开该号发此群）");
                         }
                         mgr.record_account_runtime_issue_from_note(&acc.id, &msg);
                         send_err = Some(msg);
@@ -2722,6 +3635,10 @@ pub(super) async fn run_role_digest(
                 &msg,
             );
         } else if first_sent_id > 0 || sent_with_cover {
+            let _ = mgr
+                .storage
+                .clear_engage_write_blocks(&[(acc.id.clone(), target.group_id)]);
+            write_blocks.remove(&(acc.id.clone(), target.group_id));
             let _ = mgr.storage.increment_daily_quota(
                 &acc.id,
                 &today_str,
@@ -2808,7 +3725,9 @@ pub(super) async fn run_role_digest(
         let bot_id_clean = role.collector_notify_bot_id.trim();
         if !bot_id_clean.is_empty() && !cancel.is_cancelled() {
             if let Ok(Some(bot)) = mgr.storage.get_managed_bot(bot_id_clean) {
-                if !bot.token.trim().is_empty() {
+                if bot.status == "Token异常" || bot.token.trim().is_empty() {
+                    extra_channel_notes.push(format!("Bot「{}」Token异常已跳过", bot.name));
+                } else {
                     let subs = mgr
                         .storage
                         .list_bot_subscribers(&bot.id)
@@ -2818,6 +3737,10 @@ pub(super) async fn run_role_digest(
                         .take(200)
                         .collect::<Vec<_>>();
                     let mut bot_ok = 0usize;
+                    let mut bot_sent_msgs = 0u64;
+                    let mut bot_blocked_newly = 0usize;
+                    let mut bot_migrated = 0usize;
+                    let mut bot_token_revoked = false;
                     let bot_photo_opt = if !cover_url_clean.is_empty()
                         && digest_chunks.len() == 1
                         && digest_chunks[0].encode_utf16().count() <= 1000
@@ -2827,38 +3750,125 @@ pub(super) async fn run_role_digest(
                         None
                     };
                     for sub in subs {
-                        if cancel.is_cancelled() {
+                        if cancel.is_cancelled() || bot_token_revoked {
                             break;
                         }
                         let mut sub_ok = false;
+                        let mut active_chat_id = sub.chat_id;
                         for (c_idx, chunk_text) in digest_chunks.iter().enumerate() {
-                            let photo_for_chunk = if c_idx == 0 { bot_photo_opt } else { None };
-                            if crate::telegram::bot_ops::send_bot_message_with_markup(
-                                &settings,
-                                &bot.token,
-                                &sub.chat_id.to_string(),
-                                chunk_text,
-                                &parse_mode_used,
-                                photo_for_chunk,
-                                None,
-                                role.collector_no_webpage,
-                                role.collector_silent,
-                                false,
-                            )
-                            .await
-                            .is_ok()
-                            {
-                                sub_ok = true;
+                            let photo_for_chunk = if c_idx == 0 {
+                                bot_photo_opt.map(str::to_string)
                             } else {
+                                None
+                            };
+                            let Some((send_res, effective_chat_id)) =
+                                crate::api::bots::send_bot_to_subscriber_resilient(
+                                    cancel,
+                                    &mgr.storage,
+                                    &bot.id,
+                                    active_chat_id,
+                                    |target_str| {
+                                        let settings_c = settings.clone();
+                                        let token_c = bot.token.clone();
+                                        let chunk_c = chunk_text.clone();
+                                        let parse_mode_c = parse_mode_used.clone();
+                                        let photo_c = photo_for_chunk.clone();
+                                        let no_webpage = role.collector_no_webpage;
+                                        let silent = role.collector_silent;
+                                        async move {
+                                            crate::telegram::bot_ops::send_bot_message_with_markup(
+                                                &settings_c,
+                                                &token_c,
+                                                &target_str,
+                                                &chunk_c,
+                                                &parse_mode_c,
+                                                photo_c.as_deref(),
+                                                None,
+                                                no_webpage,
+                                                silent,
+                                                false,
+                                            )
+                                            .await
+                                        }
+                                    },
+                                )
+                                .await
+                            else {
                                 break;
+                            };
+                            if effective_chat_id != active_chat_id {
+                                bot_migrated += 1;
+                                active_chat_id = effective_chat_id;
+                            }
+                            match send_res {
+                                Ok(_) => {
+                                    sub_ok = true;
+                                    bot_sent_msgs = bot_sent_msgs.saturating_add(1);
+                                }
+                                Err(err) => {
+                                    if err.code == 401 {
+                                        crate::api::bots::mark_bot_token_unauthorized(
+                                            &mgr.storage,
+                                            &bot.id,
+                                            &err.description,
+                                        );
+                                        bot_token_revoked = true;
+                                        mgr.append_log(
+                                            "-",
+                                            "信息收集 Bot 同步",
+                                            "失败",
+                                            &format!(
+                                                "Bot「{}」Token 失效 (401)，已自动标记异常并中止余下分发：{}",
+                                                bot.name, err.description
+                                            ),
+                                        );
+                                    } else if err.code == 403 {
+                                        bot_blocked_newly += 1;
+                                        let _ = mgr.storage.mark_bot_subscriber_blocked(
+                                            &bot.id,
+                                            effective_chat_id,
+                                            true,
+                                        );
+                                    }
+                                    break;
+                                }
                             }
                         }
                         if sub_ok {
                             bot_ok += 1;
                         }
-                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(60)) => {}
+                        }
                     }
-                    extra_channel_notes.push(format!("Bot「{}」同步 {} 人", bot.name, bot_ok));
+                    if bot_sent_msgs > 0 {
+                        let _ = mgr.storage.update_managed_bot_in_place(&bot.id, |b| {
+                            b.total_sent = b.total_sent.saturating_add(bot_sent_msgs);
+                            b.updated_at = now_str();
+                        });
+                    }
+                    let mut detail_tags = Vec::new();
+                    if bot_migrated > 0 {
+                        detail_tags.push(format!("超级群升级 {}", bot_migrated));
+                    }
+                    if bot_blocked_newly > 0 {
+                        detail_tags.push(format!("标记失效 {}", bot_blocked_newly));
+                    }
+                    if bot_token_revoked {
+                        detail_tags.push("Token 401 中止".to_string());
+                    }
+                    if detail_tags.is_empty() {
+                        extra_channel_notes.push(format!("Bot「{}」同步 {} 人", bot.name, bot_ok));
+                    } else {
+                        extra_channel_notes.push(format!(
+                            "Bot「{}」同步 {} 人（{}）",
+                            bot.name,
+                            bot_ok,
+                            detail_tags.join(" · ")
+                        ));
+                    }
                 }
             }
         }
@@ -2952,4 +3962,48 @@ pub(super) async fn run_role_digest(
     });
     mgr.append_log("-", "每日信息收集发布", final_status, &summary);
     mgr.finish_worker(task, final_status, &summary);
+}
+
+/// 为每日信息收集员挑选当前目标群最合适的发布账号：
+/// 1) 优先使用目标显式指定且未被 7 日禁言账本拦截的健康号；
+/// 2) 否则在已加该群且未禁言的同角色健康号中按索引轮询补位；
+/// 3) 若缓存尚未刷新，回退至任意未禁言健康号；
+/// 4) 若角色下所有健康号近 7 日在该群均被禁言，返回 `None` 跳过发送避免重复撞风控。
+pub(crate) fn pick_collector_publish_account<'a>(
+    healthy_accounts: &'a [AccountRecord],
+    target_account_id: &str,
+    group_id: i64,
+    idx: usize,
+    write_blocks: &HashMap<(String, i64), (i64, String)>,
+    joined_by_acc: &HashMap<String, HashSet<i64>>,
+) -> Option<&'a AccountRecord> {
+    let is_blocked = |a: &AccountRecord| write_blocks.contains_key(&(a.id.clone(), group_id));
+    if !target_account_id.is_empty() {
+        if let Some(a) = healthy_accounts
+            .iter()
+            .find(|a| a.id == target_account_id && !is_blocked(a))
+        {
+            return Some(a);
+        }
+    }
+    let joined_unblocked: Vec<&AccountRecord> = healthy_accounts
+        .iter()
+        .filter(|a| {
+            !is_blocked(a)
+                && joined_by_acc
+                    .get(&a.id)
+                    .is_some_and(|set| set.contains(&group_id))
+        })
+        .collect();
+    if !joined_unblocked.is_empty() {
+        return Some(joined_unblocked[idx % joined_unblocked.len()]);
+    }
+    let any_unblocked: Vec<&AccountRecord> = healthy_accounts
+        .iter()
+        .filter(|a| !is_blocked(a))
+        .collect();
+    if !any_unblocked.is_empty() {
+        return Some(any_unblocked[idx % any_unblocked.len()]);
+    }
+    None
 }

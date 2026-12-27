@@ -298,6 +298,9 @@ pub struct GroupCoverageAccount {
     pub is_creator: bool,
     #[serde(default, with = "opt_i64_as_string")]
     pub access_hash: Option<i64>,
+    /// 若该 `(account_id, group_id)` 命中近 7 日禁言/拒发账本，记录原始拒发原因（此时 `can_post` 已被降级为 `false`）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub write_blocked_reason: String,
 }
 
 /// 跨账号聚合的群组资产库条目（覆盖号数、发言权限、历史发送成功率、标签与备注）。
@@ -815,6 +818,19 @@ pub struct AppSettings {
     /// 每日执行渐进式养号与毕业验收的本地时间（`HH:MM`，默认 `"11:00"`）
     #[serde(default = "default_auto_nurture_daily_time")]
     pub auto_nurture_daily_time: String,
+    // Scheduled proxy pool health patrol & consecutive-failure auto-failover self-healing
+    /// 开启代理池后台定时健康巡检（周期探测全池代理连通性并记录连续失联计数）
+    #[serde(default)]
+    pub proxy_auto_patrol_enabled: bool,
+    /// 代理池定时健康巡检周期（分钟，15–1440，默认 60）
+    #[serde(default = "default_proxy_patrol_interval_mins")]
+    pub proxy_patrol_interval_mins: u32,
+    /// 开启坏代理自动热切换自愈（巡检连续失联达到阈值后自动将受影响活跃账号迁移至健康低载代理）
+    #[serde(default)]
+    pub proxy_auto_failover_enabled: bool,
+    /// 触发坏代理自动热切换所需的连续巡检失败次数阈值（1–5，默认 2，过滤偶发单次网络抖动）
+    #[serde(default = "default_proxy_failover_threshold")]
+    pub proxy_failover_threshold: u8,
     // Scheduled daily operations digest notification (Telegram Bot / Webhook)
     #[serde(default)]
     pub daily_digest_enabled: bool,
@@ -857,6 +873,12 @@ fn default_auto_nurture_channels() -> Vec<String> {
 }
 fn default_auto_nurture_daily_time() -> String {
     "11:00".to_string()
+}
+fn default_proxy_patrol_interval_mins() -> u32 {
+    60
+}
+fn default_proxy_failover_threshold() -> u8 {
+    2
 }
 fn default_daily_digest_time() -> String {
     "21:30".to_string()
@@ -978,6 +1000,10 @@ impl Default for AppSettings {
             auto_nurture_graduate_tag: default_auto_nurture_graduate_tag(),
             auto_nurture_channels: default_auto_nurture_channels(),
             auto_nurture_daily_time: default_auto_nurture_daily_time(),
+            proxy_auto_patrol_enabled: false,
+            proxy_patrol_interval_mins: default_proxy_patrol_interval_mins(),
+            proxy_auto_failover_enabled: false,
+            proxy_failover_threshold: default_proxy_failover_threshold(),
             daily_digest_enabled: false,
             daily_digest_time: default_daily_digest_time(),
             event_webhook_url: String::new(),
@@ -2299,6 +2325,9 @@ fn default_role_collector_parse_mode() -> String {
 fn default_role_invite_multi_group_mode() -> String {
     "round_robin".to_string()
 }
+fn default_role_collector_review_timeout_action() -> String {
+    "publish".to_string()
+}
 fn default_role_engage_skip_self_n() -> usize {
     2
 }
@@ -2458,6 +2487,12 @@ pub struct AccountRoleProfile {
     /// 收集员发完日报后延迟多少秒再唤醒气氛活跃员暖场（默认 180 秒，范围 30–1800）
     #[serde(default = "default_role_collector_followup_delay")]
     pub collector_followup_delay_secs: u64,
+    /// 先审后发草稿超时兜底：草稿生成后超过 N 分钟仍未人工处理即自动执行兜底动作（0=一直等待人工，上限 2880）
+    #[serde(default)]
+    pub collector_review_timeout_mins: u32,
+    /// 超时兜底动作：`"publish"`（按原稿自动发布）| `"discard"`（作废）
+    #[serde(default = "default_role_collector_review_timeout_action")]
+    pub collector_review_timeout_action: String,
 
     // ---- 运行态统计 ----
     #[serde(default)]
@@ -2537,6 +2572,8 @@ impl Default for AccountRoleProfile {
             collector_cover_image_url: String::new(),
             collector_followup_role_id: String::new(),
             collector_followup_delay_secs: default_role_collector_followup_delay(),
+            collector_review_timeout_mins: 0,
+            collector_review_timeout_action: default_role_collector_review_timeout_action(),
             last_run_at: String::new(),
             last_run_slot: String::new(),
             last_status: String::new(),
@@ -2568,6 +2605,9 @@ pub struct RoleDigestDraft {
     pub created_at: String,
     #[serde(default)]
     pub published_at: String,
+    /// 审核超时兜底策略已自动处理（自动发布或作废）的时间戳；非空表示不再重复自动处理
+    #[serde(default)]
+    pub auto_action_at: String,
 }
 
 /// 信息收集员单个来源的健康度追踪记录（用于标红长期 404/超时失效的 RSS/网页/TG 源）。

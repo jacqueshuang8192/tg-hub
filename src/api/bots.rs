@@ -220,6 +220,41 @@ where
     Some(first)
 }
 
+/// 自动处理 Telegram Bot API 429 频控重试 + 普通群升级超级群（`migrate_to_chat_id`）自动原子迁移与透明重投：
+/// - 返回 `None`：退避期间收到停机取消信号；
+/// - 返回 `Some((res, effective_chat_id))`：包含最终发送结果与生效的 chat_id（若发生超级群升级则返回新 ID）。
+pub async fn send_bot_to_subscriber_resilient<T, F, Fut>(
+    cancel: &tokio_util::sync::CancellationToken,
+    storage: &Arc<crate::storage::Storage>,
+    bot_id: &str,
+    chat_id: i64,
+    mut send_fn: F,
+) -> Option<(Result<T, crate::telegram::bot_ops::BotApiError>, i64)>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<T, crate::telegram::bot_ops::BotApiError>>,
+{
+    let orig_target = chat_id.to_string();
+    let first = send_bot_with_429_retry(cancel, || send_fn(orig_target.clone())).await?;
+    if let Err(ref err) = first {
+        if let Some(new_cid) = err
+            .migrate_to_chat_id
+            .filter(|&cid| cid < 0 && cid != chat_id)
+        {
+            let st_mig = Arc::clone(storage);
+            let bid_mig = bot_id.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = st_mig.migrate_bot_subscriber_chat_id(&bid_mig, chat_id, new_cid);
+            })
+            .await;
+            let new_target = new_cid.to_string();
+            let second = send_bot_with_429_retry(cancel, || send_fn(new_target.clone())).await?;
+            return Some((second, new_cid));
+        }
+    }
+    Some((first, chat_id))
+}
+
 fn normalize_bot_tags(principal: &AuthPrincipal, raw_tags: &[String]) -> AppResult<Vec<String>> {
     if raw_tags.len() > 100 {
         return Err(AppError::bad_request("单次提交 Bot 分组标签不能超过 100 项"));
@@ -913,6 +948,11 @@ pub(crate) fn handle_single_bot_send_error(
         let (parsed_chat, _) = parse_bot_chat_target_and_thread(chat_target);
         if let Ok(cid) = parsed_chat.parse::<i64>() {
             let _ = storage.mark_bot_subscriber_blocked(bot_id, cid, true);
+        }
+    } else if let Some(new_cid) = err.migrate_to_chat_id {
+        let (parsed_chat, _) = parse_bot_chat_target_and_thread(chat_target);
+        if let Ok(old_cid) = parsed_chat.parse::<i64>() {
+            let _ = storage.migrate_bot_subscriber_chat_id(bot_id, old_cid, new_cid);
         }
     }
     err.into_app_error()
@@ -1658,6 +1698,7 @@ pub async fn delete_bot_handler(
         "ok": true,
         "id": existing.id,
         "cleaned_relay_presets": cascade.cleaned_relay_presets,
+        "cleaned_account_roles": cascade.cleaned_account_roles,
         "updated_schedules": cascade.updated_schedules,
         "paused_schedules": cascade.paused_schedules,
     })))
@@ -2550,28 +2591,48 @@ pub async fn broadcast_bot_handler(
         } else {
             broadcast_reply_markup.clone()
         };
-        let target_chat_str = sub.chat_id.to_string();
-        let Some(send_res) = send_bot_with_429_retry(&state.shutdown_cancel, || {
-            send_bot_message_full_with_effect(
-                &settings,
-                &existing.token,
-                &target_chat_str,
-                &rendered,
-                &req.parse_mode,
-                req.photo_url.as_deref(),
-                per_target_markup.clone(),
-                req.disable_web_page_preview,
-                req.disable_notification,
-                req.protect_content,
-                None,
-                req.has_spoiler,
-                req.message_effect_id.as_deref(),
-            )
-        })
+        let Some((send_res, effective_chat_id)) = send_bot_to_subscriber_resilient(
+            &state.shutdown_cancel,
+            &state.storage,
+            &existing.id,
+            sub.chat_id,
+            |target_str| {
+                let settings_c = settings.clone();
+                let token_c = existing.token.clone();
+                let rendered_c = rendered.clone();
+                let parse_mode_c = req.parse_mode.clone();
+                let photo_c = req.photo_url.clone();
+                let markup_c = per_target_markup.clone();
+                let effect_c = req.message_effect_id.clone();
+                let disable_preview = req.disable_web_page_preview;
+                let disable_notify = req.disable_notification;
+                let protect = req.protect_content;
+                let spoiler = req.has_spoiler;
+                async move {
+                    send_bot_message_full_with_effect(
+                        &settings_c,
+                        &token_c,
+                        &target_str,
+                        &rendered_c,
+                        &parse_mode_c,
+                        photo_c.as_deref(),
+                        markup_c,
+                        disable_preview,
+                        disable_notify,
+                        protect,
+                        None,
+                        spoiler,
+                        effect_c.as_deref(),
+                    )
+                    .await
+                }
+            },
+        )
         .await
         else {
             break;
         };
+        let target_chat_str = effective_chat_id.to_string();
         match send_res {
             Ok(mid) => {
                 sent += 1;
@@ -2601,7 +2662,7 @@ pub async fn broadcast_bot_handler(
             }
             Err(err) => {
                 failed += 1;
-                push_retryable_failed_chat(&mut failed_chat_ids, err.code, sub.chat_id);
+                push_retryable_failed_chat(&mut failed_chat_ids, err.code, effective_chat_id);
                 if err.code == 401 {
                     mark_bot_token_unauthorized(&state.storage, &existing.id, &err.description);
                     if sample_errors.len() < 10 {
@@ -2612,7 +2673,7 @@ pub async fn broadcast_bot_handler(
                     blocked_newly += 1;
                     let _ = state
                         .storage
-                        .mark_bot_subscriber_blocked(&existing.id, sub.chat_id, true);
+                        .mark_bot_subscriber_blocked(&existing.id, effective_chat_id, true);
                 } else if err.code == 429 {
                     let wait = err.retry_after.unwrap_or(3).min(15);
                     if !sleep_cancel_aware(&state.shutdown_cancel, Duration::from_secs(wait)).await
@@ -2621,7 +2682,7 @@ pub async fn broadcast_bot_handler(
                     }
                 }
                 if sample_errors.len() < 10 {
-                    sample_errors.push(format!("{} ({}): {}", sub.title, sub.chat_id, err.description));
+                    sample_errors.push(format!("{} ({}): {}", sub.title, effective_chat_id, err.description));
                 }
             }
         }
@@ -4372,6 +4433,7 @@ pub async fn send_bot_local_photo_handler(
     }
 
     let delivery_mode = validate_bot_delivery_mode(&mode)?;
+    let parse_mode = normalize_bot_inbox_parse_mode(&parse_mode)?.to_string();
     let raw_photo = photo_bytes.ok_or_else(|| AppError::bad_request("请上传 PNG / JPG / WebP / GIF 图片文件"))?;
     if caption.trim().encode_utf16().count() > 1024 {
         return Err(AppError::bad_request(
@@ -4435,13 +4497,20 @@ pub async fn send_bot_local_photo_handler(
         let (parsed_cid_str, parsed_tid) = parse_bot_chat_target_and_thread(&chat_id);
         let parsed_cid_num = parsed_cid_str.parse::<i64>().unwrap_or(0);
         if parsed_cid_num != 0 {
+            let _ = state.storage.mark_bot_chat_read(&existing.id, parsed_cid_num);
+            let (resolved_title, resolved_uname) = resolve_bot_subscriber_identity(
+                &state.storage,
+                &existing.id,
+                parsed_cid_num,
+                &chat_id,
+            );
             let _ = state.storage.append_bot_chat_message(
                 crate::models::BotChatMessageRecord {
                     id: format!("bcm_{}", uuid::Uuid::new_v4().simple()),
                     bot_id: existing.id.clone(),
                     chat_id: parsed_cid_num,
-                    chat_title: chat_id.clone(),
-                    username: String::new(),
+                    chat_title: resolved_title,
+                    username: resolved_uname,
                     direction: "out".to_string(),
                     sender_name: principal.username.clone(),
                     kind: "agent_reply".to_string(),
@@ -4544,45 +4613,62 @@ pub async fn send_bot_local_photo_handler(
             &sub.start_param,
             "",
         );
-        let target_chat_str = sub.chat_id.to_string();
-        let Some(res) = send_bot_with_429_retry(&state.shutdown_cancel, || async {
-            if let Some(ref fid) = cached_file_id {
-                send_bot_photo_file_id(
-                    &settings,
-                    &existing.token,
-                    &target_chat_str,
-                    fid,
-                    &rendered,
-                    &parse_mode,
-                    &rendered_btns,
-                    disable_notification,
-                    protect_content,
-                    has_spoiler,
-                )
-                .await
-                .map(|mid| (mid, None))
-            } else {
-                send_bot_photo_bytes_ext(
-                    &settings,
-                    &existing.token,
-                    &target_chat_str,
-                    &rendered,
-                    &parse_mode,
-                    &rendered_btns,
-                    disable_notification,
-                    protect_content,
-                    has_spoiler,
-                    &photo_filename,
-                    &photo_ct,
-                    &raw_photo,
-                )
-                .await
-            }
-        })
+        let Some((res, effective_chat_id)) = send_bot_to_subscriber_resilient(
+            &state.shutdown_cancel,
+            &state.storage,
+            &existing.id,
+            sub.chat_id,
+            |target_chat_str| {
+                let settings_c = settings.clone();
+                let token_c = existing.token.clone();
+                let cached_fid_c = cached_file_id.clone();
+                let rendered_c = rendered.clone();
+                let parse_mode_c = parse_mode.clone();
+                let rendered_btns_c = rendered_btns.clone();
+                let photo_filename_c = photo_filename.clone();
+                let photo_ct_c = photo_ct.clone();
+                let raw_photo_c = raw_photo.clone();
+                async move {
+                    if let Some(ref fid) = cached_fid_c {
+                        send_bot_photo_file_id(
+                            &settings_c,
+                            &token_c,
+                            &target_chat_str,
+                            fid,
+                            &rendered_c,
+                            &parse_mode_c,
+                            &rendered_btns_c,
+                            disable_notification,
+                            protect_content,
+                            has_spoiler,
+                        )
+                        .await
+                        .map(|mid| (mid, None))
+                    } else {
+                        send_bot_photo_bytes_ext(
+                            &settings_c,
+                            &token_c,
+                            &target_chat_str,
+                            &rendered_c,
+                            &parse_mode_c,
+                            &rendered_btns_c,
+                            disable_notification,
+                            protect_content,
+                            has_spoiler,
+                            &photo_filename_c,
+                            &photo_ct_c,
+                            &raw_photo_c,
+                        )
+                        .await
+                    }
+                }
+            },
+        )
         .await
         else {
             break;
         };
+        let target_chat_str = effective_chat_id.to_string();
         match res {
             Ok((mid, fid_opt)) => {
                 if cached_file_id.is_none() && fid_opt.is_some() {
@@ -4614,7 +4700,7 @@ pub async fn send_bot_local_photo_handler(
             }
             Err(err) => {
                 failed += 1;
-                push_retryable_failed_chat(&mut failed_chat_ids, err.code, sub.chat_id);
+                push_retryable_failed_chat(&mut failed_chat_ids, err.code, effective_chat_id);
                 if err.code == 401 {
                     mark_bot_token_unauthorized(&state.storage, &existing.id, &err.description);
                     if sample_errors.len() < 10 {
@@ -4625,7 +4711,7 @@ pub async fn send_bot_local_photo_handler(
                     blocked_newly += 1;
                     let _ = state
                         .storage
-                        .mark_bot_subscriber_blocked(&existing.id, sub.chat_id, true);
+                        .mark_bot_subscriber_blocked(&existing.id, effective_chat_id, true);
                 } else if err.code == 429 {
                     let wait = err.retry_after.unwrap_or(3).min(15);
                     if !sleep_cancel_aware(&state.shutdown_cancel, Duration::from_secs(wait)).await
@@ -4634,7 +4720,7 @@ pub async fn send_bot_local_photo_handler(
                     }
                 }
                 if sample_errors.len() < 10 {
-                    sample_errors.push(format!("{} ({}): {}", sub.title, sub.chat_id, err.description));
+                    sample_errors.push(format!("{} ({}): {}", sub.title, effective_chat_id, err.description));
                 }
             }
         }
@@ -4921,33 +5007,58 @@ pub async fn matrix_broadcast_bots_handler(
                 &bot,
                 &sub.chat_type,
             );
-            let target_chat_str = sub.chat_id.to_string();
-            let Some(send_res) = send_bot_with_429_retry(&state.shutdown_cancel, || {
-                send_bot_message_full_with_effect(
-                    &settings,
-                    &bot.token,
-                    &target_chat_str,
-                    &rendered,
-                    &req.parse_mode,
-                    req.photo_url.as_deref(),
-                    per_target_markup.clone(),
-                    req.disable_web_page_preview,
-                    req.disable_notification,
-                    req.protect_content,
-                    None,
-                    req.has_spoiler,
-                    req.message_effect_id.as_deref(),
-                )
-            })
+            let Some((send_res, effective_chat_id)) = send_bot_to_subscriber_resilient(
+                &state.shutdown_cancel,
+                &state.storage,
+                &bot.id,
+                sub.chat_id,
+                |target_str| {
+                    let settings_c = settings.clone();
+                    let token_c = bot.token.clone();
+                    let rendered_c = rendered.clone();
+                    let parse_mode_c = req.parse_mode.clone();
+                    let photo_c = req.photo_url.clone();
+                    let markup_c = per_target_markup.clone();
+                    let effect_c = req.message_effect_id.clone();
+                    let disable_preview = req.disable_web_page_preview;
+                    let disable_notify = req.disable_notification;
+                    let protect = req.protect_content;
+                    let spoiler = req.has_spoiler;
+                    async move {
+                        send_bot_message_full_with_effect(
+                            &settings_c,
+                            &token_c,
+                            &target_str,
+                            &rendered_c,
+                            &parse_mode_c,
+                            photo_c.as_deref(),
+                            markup_c,
+                            disable_preview,
+                            disable_notify,
+                            protect,
+                            None,
+                            spoiler,
+                            effect_c.as_deref(),
+                        )
+                        .await
+                    }
+                },
+            )
             .await
             else {
                 break;
             };
+            let target_chat_str = effective_chat_id.to_string();
             match send_res {
                 Ok(mid) => {
                     bot_sent += 1;
-                    if req.dedup_across_bots && sub.chat_id != 0 {
-                        globally_delivered.insert(sub.chat_id);
+                    if req.dedup_across_bots {
+                        if sub.chat_id != 0 {
+                            globally_delivered.insert(sub.chat_id);
+                        }
+                        if effective_chat_id != 0 {
+                            globally_delivered.insert(effective_chat_id);
+                        }
                     }
                     let auto_del_mins = req.auto_delete_after_mins.unwrap_or(0).min(1440);
                     if auto_del_mins > 0 && mid > 0 {
@@ -4985,7 +5096,7 @@ pub async fn matrix_broadcast_bots_handler(
                         bot_blocked += 1;
                         let _ = state
                             .storage
-                            .mark_bot_subscriber_blocked(&bot.id, sub.chat_id, true);
+                            .mark_bot_subscriber_blocked(&bot.id, effective_chat_id, true);
                     } else if err.code == 429 {
                         let wait = err.retry_after.unwrap_or(3).min(15);
                         if !sleep_cancel_aware(&state.shutdown_cancel, Duration::from_secs(wait))
@@ -4995,7 +5106,7 @@ pub async fn matrix_broadcast_bots_handler(
                         }
                     }
                     if bot_errors.len() < 5 {
-                        bot_errors.push(format!("{} ({}): {}", sub.title, sub.chat_id, err.description));
+                        bot_errors.push(format!("{} ({}): {}", sub.title, effective_chat_id, err.description));
                     }
                 }
             }
@@ -5194,10 +5305,20 @@ pub async fn send_bot_poll_handler(
                 _ = tokio::time::sleep(delay) => {}
             }
         }
-        let target_chat_str = sub.chat_id.to_string();
-        let Some(poll_res) = send_bot_with_429_retry(&state.shutdown_cancel, || {
-            send_bot_poll(&settings, &existing.token, &target_chat_str, &req.poll)
-        })
+        let Some((poll_res, effective_chat_id)) = send_bot_to_subscriber_resilient(
+            &state.shutdown_cancel,
+            &state.storage,
+            &existing.id,
+            sub.chat_id,
+            |target_chat_str| {
+                let settings_c = settings.clone();
+                let token_c = existing.token.clone();
+                let poll_c = req.poll.clone();
+                async move {
+                    send_bot_poll(&settings_c, &token_c, &target_chat_str, &poll_c).await
+                }
+            },
+        )
         .await
         else {
             break;
@@ -5206,7 +5327,7 @@ pub async fn send_bot_poll_handler(
             Ok(_) => sent += 1,
             Err(err) => {
                 failed += 1;
-                push_retryable_failed_chat(&mut failed_chat_ids, err.code, sub.chat_id);
+                push_retryable_failed_chat(&mut failed_chat_ids, err.code, effective_chat_id);
                 if err.code == 401 {
                     mark_bot_token_unauthorized(&state.storage, &existing.id, &err.description);
                     if sample_errors.len() < 10 {
@@ -5217,7 +5338,7 @@ pub async fn send_bot_poll_handler(
                     blocked_newly += 1;
                     let _ = state
                         .storage
-                        .mark_bot_subscriber_blocked(&existing.id, sub.chat_id, true);
+                        .mark_bot_subscriber_blocked(&existing.id, effective_chat_id, true);
                 } else if err.code == 429 {
                     let wait = err.retry_after.unwrap_or(3).min(15);
                     if !sleep_cancel_aware(&state.shutdown_cancel, Duration::from_secs(wait)).await
@@ -5226,7 +5347,7 @@ pub async fn send_bot_poll_handler(
                     }
                 }
                 if sample_errors.len() < 10 {
-                    sample_errors.push(format!("{} ({}): {}", sub.title, sub.chat_id, err.description));
+                    sample_errors.push(format!("{} ({}): {}", sub.title, effective_chat_id, err.description));
                 }
             }
         }
@@ -6126,6 +6247,7 @@ pub async fn send_bot_document_handler(
     }
 
     let delivery_mode = validate_bot_delivery_mode(&mode)?;
+    let parse_mode = normalize_bot_inbox_parse_mode(&parse_mode)?.to_string();
     let raw_doc = doc_bytes.ok_or_else(|| AppError::bad_request("请上传 PDF / MP4 / ZIP 等文件附件（≤25MB）"))?;
     if caption.trim().encode_utf16().count() > 1024 {
         return Err(AppError::bad_request(
@@ -6188,13 +6310,20 @@ pub async fn send_bot_document_handler(
         let (parsed_doc_cid, parsed_doc_tid) = parse_bot_chat_target_and_thread(&chat_id);
         let parsed_doc_num = parsed_doc_cid.parse::<i64>().unwrap_or(0);
         if parsed_doc_num != 0 {
+            let _ = state.storage.mark_bot_chat_read(&existing.id, parsed_doc_num);
+            let (resolved_title, resolved_uname) = resolve_bot_subscriber_identity(
+                &state.storage,
+                &existing.id,
+                parsed_doc_num,
+                &chat_id,
+            );
             let _ = state.storage.append_bot_chat_message(
                 crate::models::BotChatMessageRecord {
                     id: format!("bcm_{}", uuid::Uuid::new_v4().simple()),
                     bot_id: existing.id.clone(),
                     chat_id: parsed_doc_num,
-                    chat_title: chat_id.clone(),
-                    username: String::new(),
+                    chat_title: resolved_title,
+                    username: resolved_uname,
                     direction: "out".to_string(),
                     sender_name: principal.username.clone(),
                     kind: "agent_reply".to_string(),
@@ -6292,43 +6421,60 @@ pub async fn send_bot_document_handler(
             &sub.start_param,
             "",
         );
-        let target_chat_str = sub.chat_id.to_string();
-        let Some(res) = send_bot_with_429_retry(&state.shutdown_cancel, || async {
-            if let Some(ref fid) = cached_file_id {
-                send_bot_document_file_id(
-                    &settings,
-                    &existing.token,
-                    &target_chat_str,
-                    fid,
-                    &rendered,
-                    &parse_mode,
-                    &rendered_btns,
-                    disable_notification,
-                    protect_content,
-                )
-                .await
-                .map(|mid| (mid, None))
-            } else {
-                send_bot_document_bytes(
-                    &settings,
-                    &existing.token,
-                    &target_chat_str,
-                    &rendered,
-                    &parse_mode,
-                    &rendered_btns,
-                    disable_notification,
-                    protect_content,
-                    &doc_filename,
-                    &doc_ct,
-                    &raw_doc,
-                )
-                .await
-            }
-        })
+        let Some((res, effective_chat_id)) = send_bot_to_subscriber_resilient(
+            &state.shutdown_cancel,
+            &state.storage,
+            &existing.id,
+            sub.chat_id,
+            |target_chat_str| {
+                let settings_c = settings.clone();
+                let token_c = existing.token.clone();
+                let cached_fid_c = cached_file_id.clone();
+                let rendered_c = rendered.clone();
+                let parse_mode_c = parse_mode.clone();
+                let rendered_btns_c = rendered_btns.clone();
+                let doc_filename_c = doc_filename.clone();
+                let doc_ct_c = doc_ct.clone();
+                let raw_doc_c = raw_doc.clone();
+                async move {
+                    if let Some(ref fid) = cached_fid_c {
+                        send_bot_document_file_id(
+                            &settings_c,
+                            &token_c,
+                            &target_chat_str,
+                            fid,
+                            &rendered_c,
+                            &parse_mode_c,
+                            &rendered_btns_c,
+                            disable_notification,
+                            protect_content,
+                        )
+                        .await
+                        .map(|mid| (mid, None))
+                    } else {
+                        send_bot_document_bytes(
+                            &settings_c,
+                            &token_c,
+                            &target_chat_str,
+                            &rendered_c,
+                            &parse_mode_c,
+                            &rendered_btns_c,
+                            disable_notification,
+                            protect_content,
+                            &doc_filename_c,
+                            &doc_ct_c,
+                            &raw_doc_c,
+                        )
+                        .await
+                    }
+                }
+            },
+        )
         .await
         else {
             break;
         };
+        let target_chat_str = effective_chat_id.to_string();
         match res {
             Ok((mid, fid_opt)) => {
                 if cached_file_id.is_none() && fid_opt.is_some() {
@@ -6360,7 +6506,7 @@ pub async fn send_bot_document_handler(
             }
             Err(err) => {
                 failed += 1;
-                push_retryable_failed_chat(&mut failed_chat_ids, err.code, sub.chat_id);
+                push_retryable_failed_chat(&mut failed_chat_ids, err.code, effective_chat_id);
                 if err.code == 401 {
                     mark_bot_token_unauthorized(&state.storage, &existing.id, &err.description);
                     if sample_errors.len() < 10 {
@@ -6371,7 +6517,7 @@ pub async fn send_bot_document_handler(
                     blocked_newly += 1;
                     let _ = state
                         .storage
-                        .mark_bot_subscriber_blocked(&existing.id, sub.chat_id, true);
+                        .mark_bot_subscriber_blocked(&existing.id, effective_chat_id, true);
                 } else if err.code == 429 {
                     let wait = err.retry_after.unwrap_or(3).min(15);
                     if !sleep_cancel_aware(&state.shutdown_cancel, Duration::from_secs(wait)).await
@@ -6380,7 +6526,7 @@ pub async fn send_bot_document_handler(
                     }
                 }
                 if sample_errors.len() < 10 {
-                    sample_errors.push(format!("{} ({}): {}", sub.title, sub.chat_id, err.description));
+                    sample_errors.push(format!("{} ({}): {}", sub.title, effective_chat_id, err.description));
                 }
             }
         }
@@ -6942,7 +7088,6 @@ pub async fn send_bot_media_group_handler(
         if state.shutdown_cancel.is_cancelled() {
             break;
         }
-        let target_str = sub.chat_id.to_string();
         let rendered_caption =
             crate::telegram::bot_ops::render_bot_reply_template_with_context_for_mode(
                 &req.caption,
@@ -6954,24 +7099,45 @@ pub async fn send_bot_media_group_handler(
                 "",
                 parse_mode,
             );
-        let refs: &[String] = cached_file_ids.as_deref().unwrap_or(&clean_urls);
-        let Some(res) = send_bot_with_429_retry(&state.shutdown_cancel, || {
-            send_bot_media_group(
-                &settings,
-                &existing.token,
-                &target_str,
-                refs,
-                &rendered_caption,
-                parse_mode,
-                req.disable_notification,
-                req.protect_content,
-                req.has_spoiler,
-            )
-        })
+        let refs_vec: Vec<String> = cached_file_ids
+            .as_ref()
+            .cloned()
+            .unwrap_or_else(|| clean_urls.clone());
+        let Some((res, effective_chat_id)) = send_bot_to_subscriber_resilient(
+            &state.shutdown_cancel,
+            &state.storage,
+            &existing.id,
+            sub.chat_id,
+            |target_str| {
+                let settings_c = settings.clone();
+                let token_c = existing.token.clone();
+                let refs_c = refs_vec.clone();
+                let caption_c = rendered_caption.clone();
+                let parse_mode_c = parse_mode.to_string();
+                let disable_notify = req.disable_notification;
+                let protect = req.protect_content;
+                let spoiler = req.has_spoiler;
+                async move {
+                    send_bot_media_group(
+                        &settings_c,
+                        &token_c,
+                        &target_str,
+                        &refs_c,
+                        &caption_c,
+                        &parse_mode_c,
+                        disable_notify,
+                        protect,
+                        spoiler,
+                    )
+                    .await
+                }
+            },
+        )
         .await
         else {
             break;
         };
+        let target_str = effective_chat_id.to_string();
         match res {
             Ok((mids, fids)) => {
                 sent += 1;
@@ -6996,7 +7162,7 @@ pub async fn send_bot_media_group_handler(
             }
             Err(err) => {
                 failed += 1;
-                push_retryable_failed_chat(&mut failed_chat_ids, err.code, sub.chat_id);
+                push_retryable_failed_chat(&mut failed_chat_ids, err.code, effective_chat_id);
                 if err.code == 401 {
                     mark_bot_token_unauthorized(&state.storage, &existing.id, &err.description);
                     if errors.len() < 10 {
@@ -7007,7 +7173,7 @@ pub async fn send_bot_media_group_handler(
                     blocked_newly += 1;
                     let _ = state
                         .storage
-                        .mark_bot_subscriber_blocked(&existing.id, sub.chat_id, true);
+                        .mark_bot_subscriber_blocked(&existing.id, effective_chat_id, true);
                 } else if err.code == 429 {
                     let wait = err.retry_after.unwrap_or(3).min(15);
                     if !sleep_cancel_aware(&state.shutdown_cancel, Duration::from_secs(wait)).await
@@ -7016,7 +7182,7 @@ pub async fn send_bot_media_group_handler(
                     }
                 }
                 if errors.len() < 10 {
-                    errors.push(format!("{} ({}): {}", sub.title, sub.chat_id, err.description));
+                    errors.push(format!("{} ({}): {}", sub.title, effective_chat_id, err.description));
                 }
             }
         }
@@ -7284,7 +7450,6 @@ pub async fn relay_bot_message_handler(
         if state.shutdown_cancel.is_cancelled() {
             break;
         }
-        let target_str = sub.chat_id.to_string();
         let per_target_btns = if req.drop_author && !clean_buttons.is_empty() {
             crate::telegram::bot_ops::render_bot_rule_inline_buttons(
                 &clean_buttons,
@@ -7298,23 +7463,40 @@ pub async fn relay_bot_message_handler(
         } else {
             Vec::new()
         };
-        let Some(res) = send_bot_with_429_retry(&state.shutdown_cancel, || {
-            relay_bot_message(
-                &settings,
-                &existing.token,
-                &target_str,
-                &from_chat,
-                src_msg_id,
-                req.drop_author,
-                &per_target_btns,
-                req.disable_notification,
-                req.protect_content,
-            )
-        })
+        let Some((res, effective_chat_id)) = send_bot_to_subscriber_resilient(
+            &state.shutdown_cancel,
+            &state.storage,
+            &existing.id,
+            sub.chat_id,
+            |target_str| {
+                let settings_c = settings.clone();
+                let token_c = existing.token.clone();
+                let from_chat_c = from_chat.clone();
+                let btns_c = per_target_btns.clone();
+                let drop_author = req.drop_author;
+                let disable_notify = req.disable_notification;
+                let protect = req.protect_content;
+                async move {
+                    relay_bot_message(
+                        &settings_c,
+                        &token_c,
+                        &target_str,
+                        &from_chat_c,
+                        src_msg_id,
+                        drop_author,
+                        &btns_c,
+                        disable_notify,
+                        protect,
+                    )
+                    .await
+                }
+            },
+        )
         .await
         else {
             break;
         };
+        let target_str = effective_chat_id.to_string();
         match res {
             Ok(mid) => {
                 sent += 1;
@@ -7338,7 +7520,7 @@ pub async fn relay_bot_message_handler(
             }
             Err(err) => {
                 failed += 1;
-                push_retryable_failed_chat(&mut failed_chat_ids, err.code, sub.chat_id);
+                push_retryable_failed_chat(&mut failed_chat_ids, err.code, effective_chat_id);
                 if err.code == 401 {
                     mark_bot_token_unauthorized(&state.storage, &existing.id, &err.description);
                     if errors.len() < 10 {
@@ -7349,7 +7531,7 @@ pub async fn relay_bot_message_handler(
                     blocked_newly += 1;
                     let _ = state
                         .storage
-                        .mark_bot_subscriber_blocked(&existing.id, sub.chat_id, true);
+                        .mark_bot_subscriber_blocked(&existing.id, effective_chat_id, true);
                 } else if err.code == 429 {
                     let wait = err.retry_after.unwrap_or(3).min(15);
                     if !sleep_cancel_aware(&state.shutdown_cancel, Duration::from_secs(wait)).await
@@ -7358,7 +7540,7 @@ pub async fn relay_bot_message_handler(
                     }
                 }
                 if errors.len() < 10 {
-                    errors.push(format!("{} ({}): {}", sub.title, sub.chat_id, err.description));
+                    errors.push(format!("{} ({}): {}", sub.title, effective_chat_id, err.description));
                 }
             }
         }
@@ -7874,7 +8056,6 @@ pub async fn send_bot_media_group_upload_handler(
         if state.shutdown_cancel.is_cancelled() {
             break;
         }
-        let target_str = sub.chat_id.to_string();
         let rendered_caption =
             crate::telegram::bot_ops::render_bot_reply_template_with_context_for_mode(
                 &caption,
@@ -7886,39 +8067,62 @@ pub async fn send_bot_media_group_upload_handler(
                 "",
                 &parse_mode,
             );
-        let Some(res) = send_bot_with_429_retry(&state.shutdown_cancel, || async {
-            if let Some(ref fids) = cached_file_ids {
-                send_bot_media_group(
-                    &settings,
-                    &existing.token,
-                    &target_str,
-                    fids,
-                    &rendered_caption,
-                    &parse_mode,
-                    disable_notification,
-                    protect_content,
-                    has_spoiler,
-                )
-                .await
-            } else {
-                send_bot_media_group_bytes(
-                    &settings,
-                    &existing.token,
-                    &target_str,
-                    &parts,
-                    &rendered_caption,
-                    &parse_mode,
-                    disable_notification,
-                    protect_content,
-                    has_spoiler,
-                )
-                .await
-            }
-        })
+        let Some((res, effective_chat_id)) = send_bot_to_subscriber_resilient(
+            &state.shutdown_cancel,
+            &state.storage,
+            &existing.id,
+            sub.chat_id,
+            |target_str| {
+                let settings_c = settings.clone();
+                let token_c = existing.token.clone();
+                let cached_fids_c = cached_file_ids.clone();
+                let caption_c = rendered_caption.clone();
+                let parse_mode_c = parse_mode.clone();
+                let uploaded_c = uploaded.clone();
+                async move {
+                    if let Some(ref fids) = cached_fids_c {
+                        send_bot_media_group(
+                            &settings_c,
+                            &token_c,
+                            &target_str,
+                            fids,
+                            &caption_c,
+                            &parse_mode_c,
+                            disable_notification,
+                            protect_content,
+                            has_spoiler,
+                        )
+                        .await
+                    } else {
+                        let local_parts: Vec<BotAlbumPhotoPart<'_>> = uploaded_c
+                            .iter()
+                            .map(|(n, ct, b)| BotAlbumPhotoPart {
+                                filename: n.as_str(),
+                                content_type: ct.as_str(),
+                                bytes: b.as_slice(),
+                            })
+                            .collect();
+                        send_bot_media_group_bytes(
+                            &settings_c,
+                            &token_c,
+                            &target_str,
+                            &local_parts,
+                            &caption_c,
+                            &parse_mode_c,
+                            disable_notification,
+                            protect_content,
+                            has_spoiler,
+                        )
+                        .await
+                    }
+                }
+            },
+        )
         .await
         else {
             break;
         };
+        let target_str = effective_chat_id.to_string();
         match res {
             Ok((msg_ids, fids)) => {
                 sent += 1;
@@ -7944,7 +8148,7 @@ pub async fn send_bot_media_group_upload_handler(
             }
             Err(err) => {
                 failed += 1;
-                push_retryable_failed_chat(&mut failed_chat_ids, err.code, sub.chat_id);
+                push_retryable_failed_chat(&mut failed_chat_ids, err.code, effective_chat_id);
                 if err.code == 401 {
                     mark_bot_token_unauthorized(&state.storage, &existing.id, &err.description);
                     if errors.len() < 10 {
@@ -7955,7 +8159,7 @@ pub async fn send_bot_media_group_upload_handler(
                     blocked_newly += 1;
                     let _ = state
                         .storage
-                        .mark_bot_subscriber_blocked(&existing.id, sub.chat_id, true);
+                        .mark_bot_subscriber_blocked(&existing.id, effective_chat_id, true);
                 } else if err.code == 429 {
                     let wait = err.retry_after.unwrap_or(3).min(15);
                     if !sleep_cancel_aware(&state.shutdown_cancel, Duration::from_secs(wait)).await
@@ -7964,7 +8168,7 @@ pub async fn send_bot_media_group_upload_handler(
                     }
                 }
                 if errors.len() < 10 {
-                    errors.push(format!("{} ({}): {}", sub.title, sub.chat_id, err.description));
+                    errors.push(format!("{} ({}): {}", sub.title, effective_chat_id, err.description));
                 }
             }
         }
@@ -8224,6 +8428,7 @@ pub async fn list_bot_inbox_messages_handler(
     let existing = load_authorized_bot(&state, &principal, &bot_id)?;
     let storage = state.storage.clone();
     let bid = existing.id.clone();
+    let principal_b = principal.clone();
     let lim = query.limit.unwrap_or(100).clamp(1, 120);
     let res = tokio::task::spawn_blocking(move || -> AppResult<serde_json::Value> {
         let messages = storage.list_bot_chat_messages(&bid, chat_id, lim)?;
@@ -8251,12 +8456,20 @@ pub async fn list_bot_inbox_messages_handler(
         } else {
             None
         };
+        let cross_touchpoints = crate::api::history::collect_customer_cross_touchpoints(
+            &storage,
+            &principal_b,
+            chat_id,
+            None,
+            Some(&bid),
+        );
         Ok(json!({
             "bot_id": bid,
             "chat_id": chat_id,
             "messages": messages,
             "subscriber": subscriber,
             "crm_lead": crm_lead,
+            "cross_touchpoints": cross_touchpoints,
         }))
     })
     .await
@@ -8365,6 +8578,78 @@ fn default_bot_inbox_parse_mode() -> String {
     "html".to_string()
 }
 
+/// 校验并归一化 Bot 客服对话台回复的 `parse_mode`（支持 `html` / `markdown` / `plain`，默认 `html`）。
+pub(crate) fn normalize_bot_inbox_parse_mode(raw: &str) -> AppResult<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "html" => Ok("html"),
+        "markdown" | "md" => Ok("markdown"),
+        "plain" | "text" => Ok("plain"),
+        other => Err(AppError::bad_request(format!(
+            "不支持的 Bot 回复排版模式「{other}」，仅允许 html / markdown / plain"
+        ))),
+    }
+}
+
+/// 解析指定 Bot 会话 `chat_id` 对应的订阅者真实显示名与 `@username`（优先复用已建档订阅者信息，
+/// 避免坐席通过传图/传文档回复后用纯数字 `chat_id` 污染双向客服会话列表标题）。
+pub(crate) fn resolve_bot_subscriber_identity(
+    storage: &crate::storage::Storage,
+    bot_id: &str,
+    chat_id: i64,
+    fallback_title: &str,
+) -> (String, String) {
+    let sub = storage
+        .list_bot_subscribers(bot_id)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|s| s.chat_id == chat_id);
+    let title = sub
+        .as_ref()
+        .map(|s| s.title.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            let fb = fallback_title.trim();
+            if !fb.is_empty() {
+                fb.to_string()
+            } else {
+                format!("Chat {chat_id}")
+            }
+        });
+    let username = sub
+        .as_ref()
+        .map(|s| s.username.trim().to_string())
+        .unwrap_or_default();
+    (title, username)
+}
+
+/// 为 Bot 双向客服 AI 拟稿构建按相关性检索的企业知识库上下文（与全站自动回复/人工收件箱共用
+/// `select_relevant_kb_entries_for_categories` 排序召回引擎，避免大知识库全量塞入挤掉真正命中的 FAQ）。
+pub(crate) fn build_bot_inbox_ai_kb_context(
+    all_kb: &[crate::models::KnowledgeBaseEntry],
+    customer_text: &str,
+    hint: &str,
+    kb_categories: &[String],
+) -> String {
+    let clean_hint: String = hint
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .take(400)
+        .collect();
+    let kb_query = if clean_hint.trim().is_empty() {
+        customer_text.to_string()
+    } else {
+        format!("{customer_text} {}", clean_hint.trim())
+    };
+    let matched = crate::notify::select_relevant_kb_entries_for_categories(
+        all_kb,
+        &kb_query,
+        kb_categories,
+        6,
+    );
+    crate::notify::format_kb_context(&matched)
+}
+
 #[derive(Debug, Deserialize)]
 pub struct BotInboxReplyReq {
     pub text: String,
@@ -8376,75 +8661,89 @@ pub struct BotInboxReplyReq {
     pub photo_url: Option<String>,
 }
 
-/// 客服在 Bot 双向对话台直接回复客户（`POST /api/bots/{id}/inbox/{chat_id}/reply`），同步持久化消息、清零未读并记录 CRM 时间线。
+/// 客服在 Bot 双向对话台直接回复客户（`POST /api/bots/{id}/inbox/{chat_id}/reply`），
+/// 严格执行 UTF-16 长度与配图 SSRF 校验、自动处理 429 频控重试与普通群升级超级群迁移重投，
+/// 同步持久化消息、清零未读并记录 CRM 时间线。
 pub async fn reply_bot_inbox_handler(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
     Path((bot_id, chat_id)): Path<(String, i64)>,
     Json(req): Json<BotInboxReplyReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if chat_id == 0 {
+    if chat_id == 0 || chat_id == i64::MIN {
         return Err(AppError::bad_request("无效的目标会话 chat_id"));
     }
+    validate_bot_text_and_photo_url(
+        &req.text,
+        req.photo_url.as_deref(),
+        "请输入回复正文或提供图片链接",
+    )?;
+    let parse_mode = normalize_bot_inbox_parse_mode(&req.parse_mode)?;
     let clean_text = req.text.trim();
     let photo_url = req
         .photo_url
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    if clean_text.is_empty() && photo_url.is_none() {
-        return Err(AppError::bad_request("请输入回复正文或提供图片链接"));
-    }
-    if let Some(pu) = photo_url {
-        crate::notify::validate_webhook_url(pu)?;
-    }
     let existing = load_authorized_bot(&state, &principal, &bot_id)?;
     ensure_bot_token_usable(&existing)?;
     let settings = state.storage.get_settings()?;
-    let target_str = chat_id.to_string();
     let reply_to_mid = req.reply_to_message_id.filter(|&id| id > 0);
-    let msg_id = send_bot_message_ext(
-        &settings,
-        &existing.token,
-        &target_str,
-        clean_text,
-        &req.parse_mode,
-        photo_url,
-        None,
-        false,
-        false,
-        false,
-        reply_to_mid,
-        false,
-        None,
-        None,
+    let Some((send_res, effective_chat_id)) = send_bot_to_subscriber_resilient(
+        &state.shutdown_cancel,
+        &state.storage,
+        &existing.id,
+        chat_id,
+        |target_str| {
+            let settings_ref = &settings;
+            let token_ref = &existing.token;
+            async move {
+                send_bot_message_ext(
+                    settings_ref,
+                    token_ref,
+                    &target_str,
+                    clean_text,
+                    parse_mode,
+                    photo_url,
+                    None,
+                    false,
+                    false,
+                    false,
+                    reply_to_mid,
+                    false,
+                    None,
+                    None,
+                )
+                .await
+            }
+        },
     )
     .await
-    .map_err(|err| handle_single_bot_send_error(&state.storage, &existing.id, &target_str, err))?;
+    else {
+        return Err(AppError::bad_request("服务正在关闭，已取消发送回复"));
+    };
+    let effective_target_str = effective_chat_id.to_string();
+    let msg_id = send_res.map_err(|err| {
+        handle_single_bot_send_error(&state.storage, &existing.id, &effective_target_str, err)
+    })?;
 
     let _ = state.storage.update_managed_bot_in_place(&existing.id, |b| {
         b.total_sent = b.total_sent.saturating_add(1);
         b.updated_at = now_str();
     });
-    let _ = state.storage.mark_bot_chat_read(&existing.id, chat_id);
-    let sub = state
-        .storage
-        .list_bot_subscribers(&existing.id)
-        .unwrap_or_default()
-        .into_iter()
-        .find(|s| s.chat_id == chat_id);
-    let chat_title = sub
-        .as_ref()
-        .map(|s| s.title.clone())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("Chat {chat_id}"));
-    let uname = sub.as_ref().map(|s| s.username.clone()).unwrap_or_default();
+    let _ = state.storage.mark_bot_chat_read(&existing.id, effective_chat_id);
+    let (chat_title, uname) = resolve_bot_subscriber_identity(
+        &state.storage,
+        &existing.id,
+        effective_chat_id,
+        &format!("Chat {effective_chat_id}"),
+    );
 
     let saved = state.storage.append_bot_chat_message(
         crate::models::BotChatMessageRecord {
             id: format!("bcm_{}", uuid::Uuid::new_v4().simple()),
             bot_id: existing.id.clone(),
-            chat_id,
+            chat_id: effective_chat_id,
             chat_title: chat_title.clone(),
             username: uname.clone(),
             direction: "out".to_string(),
@@ -8467,13 +8766,13 @@ pub async fn reply_bot_inbox_handler(
         bot_id: existing.id.clone(),
         direction: "out".to_string(),
         kind: "agent_reply".to_string(),
-        chat_id,
+        chat_id: effective_chat_id,
         message_id: msg_id,
         thread_id: 0,
         group_chat_id: 0,
         sender_user_id: 0,
         business_connection_id: String::new(),
-        chat_type: if chat_id < 0 { "group" } else { "private" }.to_string(),
+        chat_type: if effective_chat_id < 0 { "group" } else { "private" }.to_string(),
         sender_name: chat_title,
         username: uname,
         text: clean_text.chars().take(160).collect(),
@@ -8481,9 +8780,16 @@ pub async fn reply_bot_inbox_handler(
         created_at: saved.created_at.clone(),
     });
 
-    if chat_id > 0 && state.storage.get_lead_by_user_id(chat_id).ok().flatten().is_some() {
+    if effective_chat_id > 0
+        && state
+            .storage
+            .get_lead_by_user_id(effective_chat_id)
+            .ok()
+            .flatten()
+            .is_some()
+    {
         let _ = state.storage.append_lead_timeline_event(
-            chat_id,
+            effective_chat_id,
             "bot_interact",
             "Bot 客服人工回复",
             &clean_text.chars().take(120).collect::<String>(),
@@ -8494,6 +8800,8 @@ pub async fn reply_bot_inbox_handler(
     Ok(Json(json!({
         "ok": true,
         "message_id": msg_id,
+        "effective_chat_id": effective_chat_id,
+        "migrated": effective_chat_id != chat_id,
         "message": saved,
     })))
 }
@@ -8504,7 +8812,7 @@ pub struct BotInboxAiDraftReq {
     pub hint: String,
 }
 
-/// 基于 Bot 持久化多轮对话 + 企业知识库 + Bot 人设提示词生成 AI 回复草稿（`POST /api/bots/{id}/inbox/{chat_id}/ai-draft`）。
+/// 基于 Bot 持久化多轮对话 + 企业知识库相关性检索 + Bot 人设提示词生成 AI 回复草稿（`POST /api/bots/{id}/inbox/{chat_id}/ai-draft`）。
 pub async fn ai_draft_bot_inbox_handler(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
@@ -8535,22 +8843,20 @@ pub async fn ai_draft_bot_inbox_handler(
         .unwrap_or("客户");
     let customer_uname = last_in.map(|m| m.username.as_str()).unwrap_or("");
 
-    let kb_entries: Vec<crate::models::KnowledgeBaseEntry> = state
-        .storage
-        .list_kb_entries()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|e| {
-            e.enabled
-                && (existing.kb_categories.is_empty()
-                    || e.category.trim().is_empty()
-                    || existing
-                        .kb_categories
-                        .iter()
-                        .any(|c| c.trim().eq_ignore_ascii_case(e.category.trim())))
-        })
+    let clean_hint: String = req
+        .hint
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .take(400)
         .collect();
-    let kb_ctx = crate::notify::format_kb_context(&kb_entries);
+    let all_kb = state.storage.list_kb_entries().unwrap_or_default();
+    let kb_ctx = build_bot_inbox_ai_kb_context(
+        &all_kb,
+        customer_text,
+        &clean_hint,
+        &existing.kb_categories,
+    );
     let mut sys_prompt = if !existing.ai_prompt.trim().is_empty() {
         existing.ai_prompt.trim().to_string()
     } else {
@@ -8559,9 +8865,9 @@ pub async fn ai_draft_bot_inbox_handler(
             existing.name
         )
     };
-    if !req.hint.trim().is_empty() {
+    if !clean_hint.trim().is_empty() {
         sys_prompt.push_str("\n坐席补充意图：");
-        sys_prompt.push_str(req.hint.trim());
+        sys_prompt.push_str(clean_hint.trim());
     }
     let history: Vec<(bool, String)> = recent
         .iter()

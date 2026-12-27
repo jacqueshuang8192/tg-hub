@@ -27,6 +27,8 @@ import {
   type PanelUser,
   type RoleDigestDraft,
   type RoleMatrixAnalytics7d,
+  type RoleEngageWriteBlock,
+  type RoleMembershipGap,
   type RoleSourceHealthRecord,
   type ScheduledJob,
   type TargetPreset,
@@ -60,6 +62,7 @@ export interface AccountsPresetFilter {
     | 'role_conflict'
     | 'crowded_proxy'
     | 'quota_high'
+    | 'quota_exhausted'
   tag?: string
   proxyHost?: string
   search?: string
@@ -69,7 +72,7 @@ export interface AccountsPresetFilter {
 }
 
 export interface LogsPresetFilter {
-  quickPreset?: 'all' | 'errors' | 'mine' | 'audit' | 'bot' | 'roles' | 'nurture'
+  quickPreset?: 'all' | 'errors' | 'mine' | 'audit' | 'bot' | 'roles' | 'nurture' | 'self_heal'
   operator?: string
   phone?: string
   search?: string
@@ -78,7 +81,16 @@ export interface LogsPresetFilter {
 
 export interface GroupDirPresetFilter {
   search?: string
-  scope?: 'all' | 'postable' | 'overlap' | 'bound' | 'groups' | 'channels' | 'forum' | 'low_health'
+  scope?:
+    | 'all'
+    | 'postable'
+    | 'overlap'
+    | 'bound'
+    | 'groups'
+    | 'channels'
+    | 'forum'
+    | 'low_health'
+    | 'write_blocked'
   tag?: string
 }
 
@@ -152,6 +164,9 @@ export const store = reactive({
   runningRoleIds: [] as string[],
   roleInviteLedgerCounts: {} as Record<string, number>,
   roleDigestSeenCounts: {} as Record<string, number>,
+  roleEngageMemoryCounts: {} as Record<string, number>,
+  roleEngageWriteBlocks: {} as Record<string, RoleEngageWriteBlock[]>,
+  roleMembershipGaps: {} as Record<string, RoleMembershipGap[]>,
   roleConflicts: [] as AccountRoleConflict[],
   roleSourceHealthMap: {} as Record<string, RoleSourceHealthRecord[]>,
   roleDigestDrafts: [] as RoleDigestDraft[],
@@ -172,14 +187,21 @@ export const store = reactive({
   historyOpenFollowUp: false as boolean,
   /** 当由「线索 CRM」点击「私聊」跳转时携带目标 `@username`，由收件箱自动解析并直开对话窗 */
   historyResolveUsername: '' as string,
+  /** 当由跨号/跨 Bot 防撞单预警点击跳转时携带 `(accountId, dialogId, username)`，直开指定账号的该客户会话 */
+  historyJumpTarget: null as { accountId: string; dialogId: number; username?: string } | null,
   /** 由「线索采集」页一键带入「指定名单私发」的草稿目标列表 */
   directListDraftTargets: '' as string,
+  /** 由「拉群隐私受限救单」等流程一键带入「指定名单私发」的正文邀请话术草稿 */
+  directListDraftText: '' as string,
   /** 若由「线索 CRM → 沉默待追单」一键带入，则自动在名单私发页开启受控二次追单模式 */
   directListDraftFollowup: false as boolean,
   /** 由「线索 CRM」一键带入「批量拉人进群」的 @用户名草稿列表 */
   inviteGroupDraftTargets: '' as string,
   /** 由「群组资产库」一键带入「批量群发」的防撞车目标列表 */
   broadcastDraftTargets: [] as import('../api/client').BroadcastTarget[],
+  /** 由「账号角色 · 信息收集简报草稿箱」一键复用带入「批量群发」的正文与排版模式 */
+  broadcastDraftText: '' as string,
+  broadcastDraftParseMode: '' as '' | 'plain' | 'markdown' | 'html',
   /** 由「群组资产库」一键带入「线索采集」的群组列表 */
   leadScrapeDraftGroups: [] as import('../api/client').BroadcastTarget[],
   /** 由「群组资产库」一键带入「批量加群」的公开群链接文本（用于新号池镜像扩军） */
@@ -197,6 +219,7 @@ export const store = reactive({
   settingsOpenTab: '' as '' | 'network' | 'ai_notify' | 'storage' | 'security' | 'monitor',
   tasksOpenSection: '' as '' | 'tasks' | 'schedules',
   tasksSchedSearch: '' as string,
+  tasksSchedStatus: '' as '' | 'all' | 'enabled' | 'paused' | 'failed' | 'circuit_broken',
   /** 由「运营驾驶舱」点击标签健康/过密代理/风险号钻取到「账号管理」的一次性预置筛选条件 */
   accountsPresetFilter: null as AccountsPresetFilter | null,
   /** 由「运营驾驶舱」失败归因 / 团队工作量钻取到「审计日志」的一次性预置筛选条件 */
@@ -239,9 +262,10 @@ export const store = reactive({
   relayOpenSourceHealth: false as boolean,
   /** 由 ⌘K 直达「运营驾驶舱 → 全渠道经营复盘报告 & 毒代理风控溯源」弹窗 */
   dashboardOpenRiskReport: false as boolean,
-  /** ⌘K 命令面板直达指定托管 Bot 或多 Bot 全局大屏的一次性跳转指令 */
+  /** ⌘K 命令面板或跨渠道防撞单跳转直达指定托管 Bot / 会话的一次性指令 */
   botsPresetAction: null as {
     botId?: string
+    chatId?: number
     openGlobalFeed?: boolean
     openMatrixAnalytics?: boolean
     openSubSearch?: boolean
@@ -292,6 +316,9 @@ export function clearSessionState() {
   store.runningRoleIds = []
   store.roleInviteLedgerCounts = {}
   store.roleDigestSeenCounts = {}
+  store.roleEngageMemoryCounts = {}
+  store.roleEngageWriteBlocks = {}
+  store.roleMembershipGaps = {}
   store.roleConflicts = []
   store.roleSourceHealthMap = {}
   store.roleDigestDrafts = []
@@ -306,10 +333,14 @@ export function clearSessionState() {
   store.historyOpenInbox = false
   store.historyOpenFollowUp = false
   store.historyResolveUsername = ''
+  store.historyJumpTarget = null
   store.directListDraftTargets = ''
+  store.directListDraftText = ''
   store.directListDraftFollowup = false
   store.inviteGroupDraftTargets = ''
   store.broadcastDraftTargets = []
+  store.broadcastDraftText = ''
+  store.broadcastDraftParseMode = ''
   store.leadScrapeDraftGroups = []
   store.joinGroupsDraftLinks = ''
   store.relayDraftSources = []
@@ -322,6 +353,7 @@ export function clearSessionState() {
   store.settingsOpenTab = ''
   store.tasksOpenSection = ''
   store.tasksSchedSearch = ''
+  store.tasksSchedStatus = ''
   store.accountsPresetFilter = null
   store.logsPresetFilter = null
   store.groupDirPresetFilter = null
@@ -506,6 +538,9 @@ export async function refreshAll() {
     store.runningRoleIds = accountRolesRes.running_role_ids || []
     store.roleInviteLedgerCounts = accountRolesRes.invite_ledger_counts || {}
     store.roleDigestSeenCounts = accountRolesRes.digest_seen_counts || {}
+    store.roleEngageMemoryCounts = accountRolesRes.engage_memory_counts || {}
+    store.roleEngageWriteBlocks = accountRolesRes.engage_write_blocks || {}
+    store.roleMembershipGaps = accountRolesRes.membership_gaps || {}
     store.roleConflicts = accountRolesRes.conflicts || []
     store.roleSourceHealthMap = accountRolesRes.source_health_map || {}
     store.roleDigestDrafts = accountRolesRes.drafts || []
@@ -593,6 +628,9 @@ export async function refreshAccountRoles() {
     store.runningRoleIds = []
     store.roleInviteLedgerCounts = {}
     store.roleDigestSeenCounts = {}
+    store.roleEngageMemoryCounts = {}
+    store.roleEngageWriteBlocks = {}
+    store.roleMembershipGaps = {}
     store.roleConflicts = []
     store.roleSourceHealthMap = {}
     store.roleDigestDrafts = []
@@ -608,6 +646,9 @@ export async function refreshAccountRoles() {
     store.runningRoleIds = next.running_role_ids || []
     store.roleInviteLedgerCounts = next.invite_ledger_counts || {}
     store.roleDigestSeenCounts = next.digest_seen_counts || {}
+    store.roleEngageMemoryCounts = next.engage_memory_counts || {}
+    store.roleEngageWriteBlocks = next.engage_write_blocks || {}
+    store.roleMembershipGaps = next.membership_gaps || {}
     store.roleConflicts = next.conflicts || []
     store.roleSourceHealthMap = next.source_health_map || {}
     store.roleDigestDrafts = next.drafts || []

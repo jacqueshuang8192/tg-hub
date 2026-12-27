@@ -4,7 +4,7 @@
  *
  * 2FA 密码仅提交至后端短期进程内存令牌，绝不写入数据库、任务配置或操作日志。
  */
-import { onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { KeyRound, Laptop, ShieldCheck, ShieldOff } from 'lucide-vue-next'
 import { api } from '../../api/client'
 import { useEscapeKey } from '../../composables/useEscapeKey'
@@ -55,6 +55,68 @@ const twofaHint = ref('')
 const interval = ref(3)
 const concurrency = ref(2)
 const submitting = ref(false)
+const activePreset = ref<'' | 'new_import' | 'broadcast_stealth' | 'support_desk'>('')
+
+function applySecurityPreset(preset: 'new_import' | 'broadcast_stealth' | 'support_desk') {
+  activePreset.value = preset
+  if (preset === 'new_import') {
+    hidePhone.value = true
+    restrictGroupInvite.value = true
+    hideLastSeen.value = true
+    hideForwards.value = true
+    archiveStrangerDms.value = false
+    hideReadMarks.value = false
+    defaultTtlChoice.value = 'keep'
+    accountTtlChoice.value = '548'
+    enableSensitiveContent.value = false
+    disableContactSignupNotify.value = true
+    kickOtherDevices.value = true
+    toast('已套用「新号入库防封」预设（含隐藏隐私、18个月防休眠销号与踢出原设备）', 'info')
+  } else if (preset === 'broadcast_stealth') {
+    hidePhone.value = true
+    restrictGroupInvite.value = true
+    hideLastSeen.value = true
+    hideForwards.value = true
+    archiveStrangerDms.value = true
+    hideReadMarks.value = true
+    defaultTtlChoice.value = 'keep'
+    accountTtlChoice.value = '548'
+    enableSensitiveContent.value = true
+    disableContactSignupNotify.value = true
+    kickOtherDevices.value = false
+    toast('已套用「群发/搬运隐身」预设（陌生人私聊自动归档静音 + 解锁敏感频道）', 'info')
+  } else {
+    hidePhone.value = true
+    restrictGroupInvite.value = true
+    hideLastSeen.value = false
+    hideForwards.value = true
+    archiveStrangerDms.value = false
+    hideReadMarks.value = false
+    defaultTtlChoice.value = 'keep'
+    accountTtlChoice.value = '730'
+    enableSensitiveContent.value = false
+    disableContactSignupNotify.value = true
+    kickOtherDevices.value = false
+    toast('已套用「客服承接标准」预设（保护客户私信不归档 + 24个月最长保号）', 'info')
+  }
+}
+
+const armedPoliciesCount = computed(() => {
+  let n = 0
+  if (hidePhone.value) n++
+  if (restrictGroupInvite.value) n++
+  if (hideLastSeen.value) n++
+  if (hideForwards.value) n++
+  if (archiveStrangerDms.value) n++
+  if (hideReadMarks.value) n++
+  if (defaultTtlChoice.value !== 'keep') n++
+  if (accountTtlChoice.value !== 'keep') n++
+  if (enableSensitiveContent.value) n++
+  if (disableContactSignupNotify.value) n++
+  if (kickOtherDevices.value) n++
+  if (setTwofa.value) n++
+  return n
+})
 let isUnmounted = false
 onBeforeUnmount(() => {
   isUnmounted = true
@@ -201,6 +263,43 @@ useEscapeKey(
       </div>
 
       <div class="flex-1 space-y-4 overflow-y-auto px-6 py-4 text-xs">
+        <!-- 场景化一键安全预设 -->
+        <div class="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/60 px-3 py-2.5">
+          <span class="font-medium text-[var(--ink-secondary)]">快捷场景预设：</span>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              class="btn btn-xs"
+              :class="activePreset === 'new_import' ? 'btn-primary' : ''"
+              :disabled="submitting"
+              title="适合新采购/刚导入的协议号：隐藏手机号、禁拉群、防休眠 18 个月并踢出原卖家残留设备"
+              @click="applySecurityPreset('new_import')"
+            >
+              新号入库防封
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs"
+              :class="activePreset === 'broadcast_stealth' ? 'btn-primary' : ''"
+              :disabled="submitting"
+              title="适合群发、搬运与采集矩阵号：高隐身 + 陌生人私聊自动归档静音 + 解锁敏感频道"
+              @click="applySecurityPreset('broadcast_stealth')"
+            >
+              群发/搬运隐身
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs"
+              :class="activePreset === 'support_desk' ? 'btn-primary' : ''"
+              :disabled="submitting"
+              title="适合客服承接与销售主号：保留陌生人私聊直达不归档，同时隐藏手机号并延长至 24 个月保号"
+              @click="applySecurityPreset('support_desk')"
+            >
+              客服承接标准
+            </button>
+          </div>
+        </div>
+
         <div class="space-y-2">
           <div class="font-semibold text-[var(--ink-secondary)]">1. Telegram 隐私防关联策略</div>
           <label class="surface-muted flex cursor-pointer items-start gap-2.5 rounded-[6px] p-3">
@@ -385,8 +484,8 @@ useEscapeKey(
         </span>
         <div class="flex items-center gap-2">
           <button class="btn" :disabled="submitting" @click="emit('close')">取消</button>
-          <button class="btn btn-primary" :disabled="submitting || accountIds.length === 0" @click="submitHarden">
-            {{ submitting ? '提交中…' : '立即开始加固' }}
+          <button class="btn btn-primary" :disabled="submitting || accountIds.length === 0 || armedPoliciesCount === 0" @click="submitHarden">
+            {{ submitting ? '提交中…' : `立即开始加固 (${armedPoliciesCount} 项)` }}
           </button>
         </div>
       </div>

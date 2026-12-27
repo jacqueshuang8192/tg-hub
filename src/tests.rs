@@ -12236,6 +12236,7 @@ async fn test_round61_direct_alt_text_bounds_tag_hash_normalization_and_readable
             capture_only: false,
             simulate_typing: false,
             followup_mode: false,
+            followup_include_replied: false,
             followup_step_texts: vec![],
             standby_tag: "#热备池".into(),
         }),
@@ -26312,9 +26313,14 @@ async fn test_round153_inbox_crm_inline_clear_and_blacklist_parity() {
     assert_eq!(cleared_note["lead"]["note"], "");
 
     // 3. get_inbox_lead 返回 blacklisted 状态，拉黑/移出黑名单双向闭环
-    let Json(before_bl) = get_inbox_lead(State(state.clone()), Path(90001))
-        .await
-        .unwrap();
+    let Json(before_bl) = get_inbox_lead(
+        State(state.clone()),
+        Extension(support.clone()),
+        Path(90001),
+        axum::extract::Query(Default::default()),
+    )
+    .await
+    .unwrap();
     assert_eq!(before_bl["blacklisted"], false);
 
     let Json(bl_res) = quick_blacklist_inbox_user(
@@ -26330,9 +26336,14 @@ async fn test_round153_inbox_crm_inline_clear_and_blacklist_parity() {
     assert_eq!(bl_res["blacklisted"], true);
     assert_eq!(bl_res["lead"]["status"], "ignored");
 
-    let Json(during_bl) = get_inbox_lead(State(state.clone()), Path(90001))
-        .await
-        .unwrap();
+    let Json(during_bl) = get_inbox_lead(
+        State(state.clone()),
+        Extension(support.clone()),
+        Path(90001),
+        axum::extract::Query(Default::default()),
+    )
+    .await
+    .unwrap();
     assert_eq!(during_bl["blacklisted"], true);
 
     let Json(unbl_res) =
@@ -30858,6 +30869,7 @@ async fn test_r181_worker_cancel_fast_exit_and_direct_startup_classification() {
         daily_limit_per_account: 0,
         use_dedup_ledger: true,
         followup_mode: false,
+        followup_include_replied: false,
         followup_step_texts: vec![],
         capture_only: false,
         save_to_lead_pool: false,
@@ -31476,6 +31488,9 @@ fn test_r184_scheduler_auto_delete_requeue_and_lead_followup_zero_max_interval()
             active_end: None,
             simulate_typing: false,
             standby_tag: String::new(),
+            min_intent_score: 0,
+            include_replied: false,
+            sort_by: "oldest".into(),
         };
         let job = ScheduledJob {
             id: "sched-r184".into(),
@@ -34975,6 +34990,7 @@ async fn test_r197_auto_reply_group_loss_chinese_media_bounds_and_invite_retire(
         capture_only: false,
         simulate_typing: false,
         followup_mode: false,
+        followup_include_replied: false,
         followup_step_texts: vec![],
         standby_tag: String::new(),
     };
@@ -45303,6 +45319,7 @@ async fn test_round275_poll_blocked_in_direct_and_followup_allowed_in_broadcast(
             capture_only: false,
             simulate_typing: false,
             followup_mode: false,
+            followup_include_replied: false,
             followup_step_texts: vec![],
             standby_tag: String::new(),
         }),
@@ -59919,6 +59936,7 @@ async fn test_round408_bot_identity_dedup_webhook_backpressure_and_429_retry_wav
                     code: 429,
                     description: "Too Many Requests: retry after 1".into(),
                     retry_after: Some(1),
+                    migrate_to_chat_id: None,
                 })
             } else {
                 Ok(42i64)
@@ -59937,6 +59955,7 @@ async fn test_round408_bot_identity_dedup_webhook_backpressure_and_429_retry_wav
                 code: 403,
                 description: "Forbidden: bot was blocked by the user".into(),
                 retry_after: None,
+                migrate_to_chat_id: None,
             })
         }
     })
@@ -59960,6 +59979,7 @@ async fn test_round408_bot_identity_dedup_webhook_backpressure_and_429_retry_wav
                     code: 429,
                     description: "Too Many Requests: retry after 10".into(),
                     retry_after: Some(10),
+                    migrate_to_chat_id: None,
                 })
             } else {
                 Ok(99i64)
@@ -61755,6 +61775,7 @@ fn test_round422_bot_restore_identity_dedup_remap_ssrf_and_401_single_send() {
             code: 403,
             description: "Forbidden: bot was kicked".into(),
             retry_after: None,
+            migrate_to_chat_id: None,
         },
     );
     let subs_after_403 = st.list_bot_subscribers("bot_canonical").unwrap();
@@ -61768,6 +61789,7 @@ fn test_round422_bot_restore_identity_dedup_remap_ssrf_and_401_single_send() {
             code: 401,
             description: "Unauthorized".into(),
             retry_after: None,
+            migrate_to_chat_id: None,
         },
     );
     assert_eq!(
@@ -68367,6 +68389,7 @@ async fn test_round456_rbac_relay_preset_csrf_connection_and_capture_only_wave19
         capture_only: true,
         simulate_typing: false,
         followup_mode: false,
+        followup_include_replied: false,
         followup_step_texts: vec![],
         standby_tag: String::new(),
     };
@@ -68409,6 +68432,7 @@ async fn test_round456_rbac_relay_preset_csrf_connection_and_capture_only_wave19
         capture_only: true,
         simulate_typing: false,
         followup_mode: false,
+        followup_include_replied: false,
         followup_step_texts: vec![],
         standby_tag: String::new(),
     };
@@ -72350,6 +72374,7 @@ async fn test_round472_api_strict_validation_multipart_and_filter_widening_wave2
         capture_only: false,
         simulate_typing: false,
         followup_mode: false,
+        followup_include_replied: false,
         followup_step_texts: vec![],
         standby_tag: String::new(),
     };
@@ -74216,6 +74241,7 @@ fn test_round487_wave236_role_jitter_web_hash_exclude_kw_invite_ledger_drafts_an
         status: "pending".into(),
         created_at: crate::storage::now_str(),
         published_at: String::new(),
+        auto_action_at: String::new(),
     };
     st.upsert_role_digest_draft(&draft).unwrap();
     assert_eq!(st.list_role_digest_drafts().unwrap().len(), 1);
@@ -74393,6 +74419,7 @@ fn test_round488_wave237_weekdays_smart_split_ledger_backup_and_diagnostics() {
         status: "pending".into(),
         created_at: crate::storage::now_str(),
         published_at: String::new(),
+        auto_action_at: String::new(),
     };
     let mut zbuf = std::io::Cursor::new(Vec::new());
     {
@@ -76395,6 +76422,7 @@ async fn test_round498_wave247_daily_digest_roles_radar_and_batch_retry_failed()
         status: "pending".into(),
         created_at: now.clone(),
         published_at: String::new(),
+        auto_action_at: String::new(),
     })
     .unwrap();
 
@@ -76625,6 +76653,7 @@ async fn test_round499_wave248_prometheus_ops_metrics_and_proxy_batch_migrate() 
         status: "pending".into(),
         created_at: now.clone(),
         published_at: String::new(),
+        auto_action_at: String::new(),
     })
     .unwrap();
     for _ in 0..2 {
@@ -77016,6 +77045,7 @@ async fn test_round500_wave249_role_draft_multichunk_clear_and_source_health_pru
             status: st_str.into(),
             created_at: now.clone(),
             published_at: String::new(),
+            auto_action_at: String::new(),
         })
         .unwrap();
     }
@@ -77362,6 +77392,7 @@ fn test_round503_wave252_backup_inspect_and_restore_bot_chat_drafts_timeline_par
         status: "pending".into(),
         created_at: now.clone(),
         published_at: String::new(),
+        auto_action_at: String::new(),
     }];
     let bot_msgs = vec![
         BotChatMessageRecord {
@@ -77993,6 +78024,6381 @@ async fn test_round506_wave255_dedup_blacklist_syncs_crm_ignored_and_targetless_
         .unwrap();
     assert_eq!(role_chk.level, "warn");
     assert!(role_chk.summary.contains("尚未绑定负责目标群"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round507_wave256_engager_cross_day_anti_repeat_memory_and_pool_status() {
+    use crate::api::AppState;
+    use crate::api::roles::{clear_role_engage_memory_handler, role_engage_script_pool_status};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountRoleProfile, BroadcastTarget};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+    use axum::extract::{Extension, Path, State};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use tokio_util::sync::CancellationToken;
+
+    let mk_target = |gid: i64, title: &str| BroadcastTarget {
+        account_id: String::new(),
+        account_label: String::new(),
+        group_id: gid,
+        group_title: title.to_string(),
+        group_type: "supergroup".into(),
+        access_hash: None,
+        peer_kind: "channel".into(),
+        topic_id: None,
+    };
+
+    // 1. Fingerprint normalization ignores whitespace / punctuation / emoji / case
+    assert_eq!(
+        Storage::engage_line_fingerprint("你好，大家！Hello 😀"),
+        Storage::engage_line_fingerprint("你好 大家 hello")
+    );
+    assert!(Storage::engage_line_fingerprint("！！ 😀 ...").is_empty());
+
+    let tmp = std::env::temp_dir().join(format!("tg_wave256_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("logs.jsonl"),
+        )
+        .unwrap(),
+    );
+
+    let role = AccountRoleProfile {
+        id: "role_eng_w256".into(),
+        name: "暖群员".into(),
+        role_type: "engager".into(),
+        engage_scripts: vec![
+            "早上好各位！".into(),
+            "今天有什么新消息吗".into(),
+            "早上好 各位".into(), // duplicate after normalization
+        ],
+        target_groups: vec![
+            mk_target(9001, "A 群"),
+            mk_target(9002, "B 群"),
+        ],
+        ..Default::default()
+    };
+    st.upsert_account_role(&role).unwrap();
+
+    // 2. Record lines per group; same normalized line refreshes instead of duplicating
+    assert!(st.record_role_engage_line(&role.id, 9001, "早上好各位！", "早上好各位！").unwrap());
+    assert!(!st.record_role_engage_line(&role.id, 9001, "早上好 各位", "早上好 各位").unwrap());
+    assert!(st.record_role_engage_line(&role.id, 9001, "AI 说的一句话", "AI 说的一句话").unwrap());
+    assert!(!st.record_role_engage_line(&role.id, 0, "x", "x").unwrap());
+    assert!(!st.record_role_engage_line(&role.id, 9002, "🙂", "🙂").unwrap());
+    let mem_a = st.get_role_engage_memory(&role.id, 9001);
+    assert_eq!(mem_a.len(), 2);
+    assert!(mem_a.iter().any(|(fp, _)| fp == &Storage::engage_line_fingerprint("早上好各位")));
+    assert!(st.get_role_engage_memory(&role.id, 9002).is_empty());
+    assert_eq!(st.count_role_engage_memory(&role.id), 2);
+
+    // 3. Pool status: 2 unique scripts; group A has 1 fresh left, group B has both fresh
+    let (total, status) = role_engage_script_pool_status(&st, &role);
+    assert_eq!(total, 2);
+    assert_eq!(status.len(), 2);
+    assert_eq!(status[0]["group_id"].as_i64(), Some(9001));
+    assert_eq!(status[0]["memory_lines"].as_u64(), Some(2));
+    assert_eq!(status[0]["fresh_scripts"].as_u64(), Some(1));
+    assert_eq!(status[1]["fresh_scripts"].as_u64(), Some(2));
+
+    // 4. Clear handler: rejects non-engager roles, clears engager memory with audit
+    let mut cfg = AppConfig::load().unwrap();
+    cfg.data_dir = tmp.clone();
+    let pool = Arc::new(HistoryClientPool::new());
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool: pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let collector = AccountRoleProfile {
+        id: "role_col_w256".into(),
+        name: "收集员".into(),
+        role_type: "collector".into(),
+        ..Default::default()
+    };
+    st.upsert_account_role(&collector).unwrap();
+    assert!(
+        clear_role_engage_memory_handler(
+            State(state.clone()),
+            Extension(admin.clone()),
+            Path(collector.id.clone()),
+        )
+        .await
+        .is_err()
+    );
+    let axum::Json(res) = clear_role_engage_memory_handler(
+        State(state.clone()),
+        Extension(admin),
+        Path(role.id.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["cleared"].as_u64(), Some(2));
+    assert_eq!(st.count_role_engage_memory(&role.id), 0);
+
+    // 5. Deleting the role cascades its engage memory
+    st.record_role_engage_line(&role.id, 9002, "新的一句", "新的一句").unwrap();
+    assert_eq!(st.count_role_engage_memory(&role.id), 1);
+    assert!(st.delete_account_role(&role.id).unwrap());
+    assert_eq!(st.count_role_engage_memory(&role.id), 0);
+    assert!(st.get_role_engage_memory(&role.id, 9002).is_empty());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round508_wave257_role_schedule_timeline_blocked_slots_and_collisions() {
+    use crate::api::system::{SystemDiagnosticsInput, evaluate_system_diagnostics};
+    use crate::models::AccountRoleProfile;
+    use crate::tasks::workers::role_tasks::build_role_schedule_timeline;
+
+    // Monday 2026-12-28 12:00 local
+    let now_dt = chrono::NaiveDate::from_ymd_opt(2026, 12, 28)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap();
+    let mk = |id: &str, rtype: &str, accs: &[&str], slots: &str| AccountRoleProfile {
+        id: id.into(),
+        name: format!("R-{id}"),
+        role_type: rtype.into(),
+        enabled: true,
+        schedule_enabled: true,
+        schedule_time: slots.into(),
+        schedule_jitter_mins: 0,
+        account_ids: accs.iter().map(|s| s.to_string()).collect(),
+        ..Default::default()
+    };
+    let mut a = mk("a", "engager", &["acc1", "acc2"], "09:00,12:30,23:00");
+    a.active_start = "08:00".into();
+    a.active_end = "22:00".into();
+    a.last_run_slot = "2026-12-28 09:00".into();
+    let b = mk("b", "inviter", &["acc2"], "12:35,10:00");
+    let mut c = mk("c", "collector", &["acc2"], "12:31");
+    c.schedule_enabled = false;
+    let mut d = mk("d", "engager", &["acc2"], "12:32");
+    d.schedule_weekdays = vec![6, 7];
+    let e = mk("e", "engager", &["acc9"], "11:50");
+    let mut f = mk("f", "engager", &["acc2"], "12:33");
+    f.enabled = false;
+
+    let (slots, collisions) = build_role_schedule_timeline(&[a, b, c, d, e, f], now_dt, 10);
+    let find = |rid: &str, date: &str, hm: &str| {
+        slots
+            .iter()
+            .find(|s| s.role_id == rid && s.date == date && s.slot_hm == hm)
+            .map(|s| s.state.clone())
+    };
+    // Role A: done / pending / blocked (23:00 outside 08:00–22:00); tomorrow 09:00 pending, 12:30 beyond horizon
+    assert_eq!(find("a", "2026-12-28", "09:00").as_deref(), Some("done"));
+    assert_eq!(find("a", "2026-12-28", "12:30").as_deref(), Some("pending"));
+    assert_eq!(find("a", "2026-12-28", "23:00").as_deref(), Some("blocked"));
+    assert_eq!(find("a", "2026-12-29", "09:00").as_deref(), Some("pending"));
+    assert!(find("a", "2026-12-29", "12:30").is_none());
+    // Role B: 10:00 missed, 12:35 pending, tomorrow 10:00 pending
+    assert_eq!(find("b", "2026-12-28", "10:00").as_deref(), Some("missed"));
+    assert_eq!(find("b", "2026-12-28", "12:35").as_deref(), Some("pending"));
+    assert_eq!(find("b", "2026-12-29", "10:00").as_deref(), Some("pending"));
+    // Role E: inside 15-minute trigger window -> due
+    assert_eq!(find("e", "2026-12-28", "11:50").as_deref(), Some("due"));
+    // Disabled schedule / weekend-only / disabled roles excluded
+    assert!(slots.iter().all(|s| s.role_id != "c" && s.role_id != "d" && s.role_id != "f"));
+    // Sorted chronologically
+    let first = &slots[0];
+    assert_eq!((first.role_id.as_str(), first.slot_hm.as_str()), ("a", "09:00"));
+    assert_eq!(find("a", "2026-12-28", "12:30").map(|_| ()), Some(()));
+    assert_eq!(
+        slots
+            .iter()
+            .find(|s| s.role_id == "a" && s.slot_hm == "12:30" && s.date == "2026-12-28")
+            .unwrap()
+            .offset_mins,
+        30
+    );
+
+    // Exactly one collision: A 12:30 ↔ B 12:35 sharing acc2 (A tomorrow 09:00 vs B 10:00 is 60 mins apart)
+    assert_eq!(collisions.len(), 1);
+    let col = &collisions[0];
+    assert_eq!(col.role_a_id, "a");
+    assert_eq!(col.role_b_id, "b");
+    assert_eq!(col.gap_mins, 5);
+    assert_eq!(col.shared_account_ids, vec!["acc2".to_string()]);
+
+    // Narrower collision gap removes the warning
+    let (_, none) = build_role_schedule_timeline(
+        &[mk("a2", "engager", &["x"], "12:30"), mk("b2", "inviter", &["x"], "12:35")],
+        now_dt,
+        3,
+    );
+    assert!(none.is_empty());
+
+    // Diagnostics Check #9 surfaces blocked off-window slots as warn
+    let diag = evaluate_system_diagnostics(&SystemDiagnosticsInput {
+        is_admin: true,
+        total_accounts: 2,
+        healthy_accounts: 2,
+        auto_backup_enabled: true,
+        total_roles: 2,
+        role_schedule_blocked: 1,
+        ..Default::default()
+    });
+    let chk = diag
+        .checks
+        .iter()
+        .find(|c| c.key == "account_roles_health")
+        .unwrap();
+    assert_eq!(chk.level, "warn");
+    assert!(chk.summary.contains("活跃时段外"));
+}
+
+#[tokio::test]
+async fn test_round509_wave258_digest_review_timeout_policy_and_stale_draft_supersede() {
+    use crate::models::{AccountRoleProfile, RoleDigestDraft};
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::role_tasks::{
+        collect_review_timeout_actions, run_review_timeout_actions, supersede_stale_pending_drafts,
+    };
+    use crate::telegram::history_ops::HistoryClientPool;
+    use std::sync::Arc;
+
+    let tmp = std::env::temp_dir().join(format!("tg_wave258_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("logs.jsonl"),
+        )
+        .unwrap(),
+    );
+    let pool = Arc::new(HistoryClientPool::new());
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let tasks = TaskManager::new(Arc::clone(&st), tmp.join("uploads"), pool, sse_tx);
+
+    let mk_role = |id: &str, mins: u32, action: &str| AccountRoleProfile {
+        id: id.into(),
+        name: format!("收集-{id}"),
+        role_type: "collector".into(),
+        collector_review_mode: true,
+        collector_review_timeout_mins: mins,
+        collector_review_timeout_action: action.into(),
+        ..Default::default()
+    };
+    let role_r = mk_role("r_discard", 30, "discard");
+    let role_p = mk_role("r_publish", 30, "publish");
+    let role_n = mk_role("r_never", 0, "publish");
+    for r in [&role_r, &role_p, &role_n] {
+        st.upsert_account_role(r).unwrap();
+    }
+
+    let old_ts = (chrono::Local::now() - chrono::Duration::hours(2))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    let mk_draft = |id: &str, role: &AccountRoleProfile, created_at: &str| RoleDigestDraft {
+        id: id.into(),
+        role_id: role.id.clone(),
+        role_name: role.name.clone(),
+        digest_text: "今日简报".into(),
+        parse_mode: "plain".into(),
+        item_count: 3,
+        used_ai: false,
+        warnings: vec![],
+        target_groups: vec![],
+        sent_fingerprints: vec![],
+        status: "pending".into(),
+        created_at: created_at.to_string(),
+        published_at: String::new(),
+        auto_action_at: String::new(),
+    };
+    let d1 = mk_draft("d1", &role_r, &old_ts);
+    let d2 = mk_draft("d2", &role_p, &old_ts);
+    let d3 = mk_draft("d3", &role_n, &old_ts);
+    let d4 = mk_draft("d4", &role_r, &crate::storage::now_str());
+    for d in [&d1, &d2, &d3, &d4] {
+        st.upsert_role_digest_draft(d).unwrap();
+    }
+
+    // 1. Pure due-selection: only d1 (discard) and d2 (publish) are past deadline
+    let roles = st.list_account_roles().unwrap();
+    let drafts = st.list_role_digest_drafts().unwrap();
+    let mut due = collect_review_timeout_actions(&drafts, &roles, chrono::Local::now().naive_local());
+    due.sort();
+    assert_eq!(
+        due,
+        vec![
+            ("d1".to_string(), "discard".to_string()),
+            ("d2".to_string(), "publish".to_string())
+        ]
+    );
+    // Disabled role / review mode off are ignored
+    let mut disabled = roles.clone();
+    for r in disabled.iter_mut() {
+        r.enabled = false;
+    }
+    assert!(collect_review_timeout_actions(&drafts, &disabled, chrono::Local::now().naive_local()).is_empty());
+
+    // 2. Scheduler entry: d1 discarded; d2 publish fails (no healthy accounts) but stays pending, marked handled once
+    assert_eq!(run_review_timeout_actions(&st, &tasks), 2);
+    let after: std::collections::HashMap<String, RoleDigestDraft> = st
+        .list_role_digest_drafts()
+        .unwrap()
+        .into_iter()
+        .map(|d| (d.id.clone(), d))
+        .collect();
+    assert_eq!(after["d1"].status, "discarded");
+    assert!(!after["d1"].auto_action_at.is_empty());
+    assert!(after["d1"].warnings.iter().any(|w| w.contains("自动作废")));
+    assert_eq!(after["d2"].status, "pending");
+    assert!(!after["d2"].auto_action_at.is_empty());
+    assert!(after["d2"].warnings.iter().any(|w| w.contains("超时自动发布失败")));
+    assert_eq!(after["d3"].status, "pending");
+    assert_eq!(after["d4"].status, "pending");
+    // Idempotent: no re-processing on the next tick
+    assert_eq!(run_review_timeout_actions(&st, &tasks), 0);
+
+    // 3. New draft for the same role supersedes older pending drafts only for that role
+    let d5 = mk_draft("d5", &role_r, &crate::storage::now_str());
+    st.upsert_role_digest_draft(&d5).unwrap();
+    assert_eq!(supersede_stale_pending_drafts(&st, &role_r.id, "d5", &d5.created_at), 1);
+    let fin: std::collections::HashMap<String, RoleDigestDraft> = st
+        .list_role_digest_drafts()
+        .unwrap()
+        .into_iter()
+        .map(|d| (d.id.clone(), d))
+        .collect();
+    assert_eq!(fin["d4"].status, "discarded");
+    assert!(fin["d4"].warnings.iter().any(|w| w.contains("新草稿取代")));
+    assert_eq!(fin["d5"].status, "pending");
+    assert_eq!(fin["d2"].status, "pending");
+    assert_eq!(fin["d3"].status, "pending");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round510_wave259_engager_write_block_ledger_and_clear_handler() {
+    use crate::api::AppState;
+    use crate::api::roles::{clear_role_write_blocks_handler, role_engage_write_block_rows};
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountRoleProfile, BroadcastTarget};
+    use crate::tasks::TaskManager;
+    use crate::telegram::account_ops::PhoneLoginManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+    use axum::extract::{Extension, Path, State};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+    use tokio_util::sync::CancellationToken;
+
+    // 0. Group-level definitive errors are recorded; topic-level / forward-protection errors are not
+    let rpc = |name: &str| {
+        grammers_mtsender::InvocationError::Rpc(grammers_mtsender::RpcError {
+            code: 403,
+            name: name.to_string(),
+            value: None,
+            caused_by: None,
+        })
+    };
+    assert!(crate::error::should_auto_leave_on_send_error(&rpc("CHAT_WRITE_FORBIDDEN")));
+    assert!(crate::error::should_auto_leave_on_send_error(&rpc("USER_BANNED_IN_CHANNEL")));
+    assert!(!crate::error::should_auto_leave_on_send_error(&rpc("TOPIC_CLOSED")));
+    assert!(matches!(
+        crate::error::extract_wait_error(&rpc("SLOWMODE_WAIT_30")),
+        Some(crate::error::WaitKind::SlowModeWait(30))
+    ));
+
+    let tmp = std::env::temp_dir().join(format!("tg_wave259_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("logs.jsonl"),
+        )
+        .unwrap(),
+    );
+
+    // 1. Ledger record / read / validation
+    st.record_engage_write_block("acc_a", 7001, "CHAT_WRITE_FORBIDDEN").unwrap();
+    st.record_engage_write_block("acc_b", 7002, "USER_BANNED_IN_CHANNEL").unwrap();
+    st.record_engage_write_block("acc_x", 7001, "CHAT_WRITE_FORBIDDEN").unwrap();
+    st.record_engage_write_block("", 7001, "ignored").unwrap();
+    st.record_engage_write_block("acc_a", 0, "ignored").unwrap();
+    let ledger = st.get_engage_write_blocks();
+    assert_eq!(ledger.len(), 3);
+    assert_eq!(ledger[&("acc_a".to_string(), 7001)].1, "CHAT_WRITE_FORBIDDEN");
+
+    // 2. Role-scoped rows only include bound accounts x responsible groups
+    let mk_target = |gid: i64, title: &str| BroadcastTarget {
+        account_id: String::new(),
+        account_label: String::new(),
+        group_id: gid,
+        group_title: title.to_string(),
+        group_type: "supergroup".into(),
+        access_hash: None,
+        peer_kind: "channel".into(),
+        topic_id: None,
+    };
+    let role = AccountRoleProfile {
+        id: "role_eng_w259".into(),
+        name: "暖群员".into(),
+        role_type: "engager".into(),
+        account_ids: vec!["acc_a".into(), "acc_b".into()],
+        target_groups: vec![mk_target(7001, "A 群"), mk_target(7002, "B 群")],
+        ..Default::default()
+    };
+    st.upsert_account_role(&role).unwrap();
+    let labels: HashMap<String, String> =
+        [("acc_a".to_string(), "Alice".to_string())].into_iter().collect();
+    let rows = role_engage_write_block_rows(&role, &ledger, &labels);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["account_label"], "Alice");
+    assert_eq!(rows[0]["group_title"], "A 群");
+    assert_eq!(rows[1]["account_label"], "acc_b");
+    assert!(role_engage_write_block_rows(&role, &HashMap::new(), &labels).is_empty());
+
+    // 3. Clear handler removes only this role's pairs (acc_x @ 7001 is untouched)
+    let mut cfg = AppConfig::load().unwrap();
+    cfg.data_dir = tmp.clone();
+    let pool = Arc::new(HistoryClientPool::new());
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool: pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let axum::Json(res) =
+        clear_role_write_blocks_handler(State(state.clone()), Extension(admin.clone()), Path(role.id.clone()))
+            .await
+            .unwrap();
+    assert_eq!(res["cleared"].as_u64(), Some(2));
+    let left = st.get_engage_write_blocks();
+    assert_eq!(left.len(), 1);
+    assert!(left.contains_key(&("acc_x".to_string(), 7001)));
+
+    // Non-engager roles are rejected
+    let inviter = AccountRoleProfile {
+        id: "role_inv_w259".into(),
+        name: "拉群".into(),
+        role_type: "inviter".into(),
+        ..Default::default()
+    };
+    st.upsert_account_role(&inviter).unwrap();
+    assert!(
+        clear_role_write_blocks_handler(State(state), Extension(admin), Path(inviter.id.clone()))
+            .await
+            .is_err()
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round511_wave260_timeline_cross_module_schedule_collisions() {
+    use crate::models::AccountRoleProfile;
+    use crate::tasks::workers::role_tasks::{
+        ExternalScheduleSlot, build_role_schedule_timeline, detect_external_schedule_collisions,
+        extract_schedule_payload_account_ids,
+    };
+
+    // 1. Payload account extraction covers targets / account_ids / sender_account_ids with ordered de-dup
+    let payload = serde_json::json!({
+        "targets": [{"account_id": "acc1"}, {"account_id": " acc2 "}, {"account_id": "acc1"}],
+        "account_ids": ["acc3", ""],
+        "sender_account_ids": ["acc2", "acc4"],
+    });
+    assert_eq!(
+        extract_schedule_payload_account_ids(&payload),
+        vec!["acc1", "acc2", "acc3", "acc4"]
+    );
+    assert!(extract_schedule_payload_account_ids(&serde_json::json!({})).is_empty());
+
+    // 2. Role slot at 12:30 vs external schedule at 12:36 sharing acc2 -> one cross-module collision
+    let now_dt = chrono::NaiveDate::from_ymd_opt(2026, 12, 28)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap();
+    let role = AccountRoleProfile {
+        id: "eng1".into(),
+        name: "暖群".into(),
+        role_type: "engager".into(),
+        enabled: true,
+        schedule_enabled: true,
+        schedule_time: "12:30,20:00".into(),
+        account_ids: vec!["acc1".into(), "acc2".into()],
+        ..Default::default()
+    };
+    let (slots, internal) = build_role_schedule_timeline(&[role], now_dt, 10);
+    assert!(internal.is_empty());
+    let ext = |id: &str, offset: i64, hm: &str, accs: &[&str]| ExternalScheduleSlot {
+        id: id.into(),
+        name: format!("群发-{id}"),
+        job_type: "broadcast".into(),
+        next_run_at: format!("2026-12-28 {hm}"),
+        offset_mins: offset,
+        account_ids: accs.iter().map(|s| s.to_string()).collect(),
+    };
+    let externals = vec![
+        ext("j1", 36, "12:36", &["acc2", "acc9"]),
+        ext("j2", 31, "12:31", &["acc9"]),     // no shared account
+        ext("j3", 120, "14:00", &["acc1"]),    // too far apart
+        ext("j4", 475, "19:55", &["acc1"]),    // 5 mins before the 20:00 slot
+    ];
+    let cols = detect_external_schedule_collisions(&slots, &externals, 10);
+    assert_eq!(cols.len(), 2);
+    assert_eq!(cols[0].role_a_id, "eng1");
+    assert_eq!(cols[0].role_b_id, "job:j1");
+    assert_eq!(cols[0].role_b_name, "定时计划「群发-j1」");
+    assert_eq!(cols[0].eff_hm_b, "12:36");
+    assert_eq!(cols[0].gap_mins, 6);
+    assert_eq!(cols[0].shared_account_ids, vec!["acc2".to_string()]);
+    assert_eq!(cols[1].role_b_id, "job:j4");
+    assert_eq!(cols[1].eff_hm_a, "20:00");
+    assert_eq!(cols[1].gap_mins, 5);
+
+    // Tighter gap filters everything out
+    assert!(detect_external_schedule_collisions(&slots, &externals, 5).is_empty());
+}
+
+#[test]
+fn test_round512_wave261_write_block_broadcast_precheck_backup_and_delete_cascade() {
+    use crate::api::accounts::cleanup_deleted_account_references;
+    use crate::api::broadcast::evaluate_broadcast_precheck;
+    use crate::auth::AuthPrincipal;
+    use crate::models::{AccountConnection, AccountRecord, BroadcastTarget};
+    use std::collections::HashSet;
+
+    let tmp = std::env::temp_dir().join(format!("tg_wave261_{}", uuid::Uuid::new_v4()));
+    let tmp_dst = std::env::temp_dir().join(format!("tg_wave261_dst_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::create_dir_all(&tmp_dst).unwrap();
+
+    let st_src = Storage::open(
+        tmp.join("panel.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("logs.jsonl"),
+    )
+    .unwrap();
+    let now = now_str();
+    let acc1 = AccountRecord {
+        id: "acc_w261_1".into(),
+        session_path: "acc_w261_1.session".into(),
+        json_path: "acc_w261_1.json".into(),
+        phone: "+15550002611".into(),
+        fingerprint: "fp_w261_1".into(),
+        name: "W261 One".into(),
+        username: "w261_one".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec![],
+        is_master: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    let acc2 = AccountRecord {
+        id: "acc_w261_2".into(),
+        session_path: "acc_w261_2.session".into(),
+        json_path: "acc_w261_2.json".into(),
+        phone: "+15550002612".into(),
+        fingerprint: "fp_w261_2".into(),
+        name: "W261 Two".into(),
+        username: "w261_two".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec![],
+        is_master: false,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    st_src.upsert_account(&acc1).unwrap();
+    st_src.upsert_account(&acc2).unwrap();
+
+    // 1. Record engager memory + cross-module write-block
+    st_src
+        .record_role_engage_line("role_e1", 81001, "今天天气不错", "今天天气不错")
+        .unwrap();
+    st_src
+        .record_engage_write_block(&acc1.id, 81001, "CHAT_WRITE_FORBIDDEN")
+        .unwrap();
+    st_src
+        .record_engage_write_block(&acc2.id, 81002, "USER_BANNED_IN_CHANNEL")
+        .unwrap();
+
+    // 2. Broadcast precheck blocks acc1@81001 as write_blocked while leaving acc1@81002 healthy
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let mk_t = |acc: &AccountRecord, gid: i64, title: &str| BroadcastTarget {
+        account_id: acc.id.clone(),
+        account_label: acc.display_label(),
+        group_id: gid,
+        group_title: title.to_string(),
+        group_type: "supergroup".into(),
+        access_hash: None,
+        peer_kind: "channel".into(),
+        topic_id: None,
+    };
+    let res = evaluate_broadcast_precheck(
+        &st_src,
+        &admin,
+        &[mk_t(&acc1, 81001, "禁言群"), mk_t(&acc1, 81002, "正常群")],
+        true,
+        0,
+    )
+    .unwrap();
+    assert_eq!(res["blocking_count"].as_u64(), Some(1));
+    assert_eq!(res["healthy_ready"].as_u64(), Some(1));
+    assert_eq!(res["clean_indices"], serde_json::json!([1]));
+    let issues = res["issues"].as_array().unwrap();
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0]["code"], "write_blocked");
+    assert!(issues[0]["reason"].as_str().unwrap().contains("CHAT_WRITE_FORBIDDEN"));
+
+    // 3. Backup snapshot & SQLite restore preserves both role_engage_memory and engage_write_block
+    let mut cfg = AppConfig::load().unwrap();
+    cfg.data_dir = tmp.clone();
+    let zip_bytes = st_src.build_backup_zip_for_config(&cfg).unwrap();
+    let st_dst = Storage::open(
+        tmp_dst.join("panel.sqlite3"),
+        tmp_dst.join("dedup.sqlite3"),
+        tmp_dst.join("logs.jsonl"),
+    )
+    .unwrap();
+    st_dst.restore_from_backup_zip(&zip_bytes).unwrap();
+    assert_eq!(st_dst.count_role_engage_memory("role_e1"), 1);
+    let restored_wb = st_dst.get_engage_write_blocks();
+    assert_eq!(restored_wb.len(), 2);
+    assert!(restored_wb.contains_key(&(acc1.id.clone(), 81001)));
+    assert!(restored_wb.contains_key(&(acc2.id.clone(), 81002)));
+
+    // 4. Deleting acc1 cascades cleanup of acc1's write-block entries while keeping acc2's intact
+    let deleted: HashSet<String> = [acc1.id.clone()].into_iter().collect();
+    cleanup_deleted_account_references(&st_dst, &deleted).unwrap();
+    let after_del = st_dst.get_engage_write_blocks();
+    assert_eq!(after_del.len(), 1);
+    assert!(!after_del.contains_key(&(acc1.id.clone(), 81001)));
+    assert!(after_del.contains_key(&(acc2.id.clone(), 81002)));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&tmp_dst);
+}
+
+#[test]
+fn test_round513_wave262_cross_channel_customer_collision_radar_and_rbac_isolation() {
+    use crate::api::history::collect_customer_cross_touchpoints;
+    use crate::auth::AuthPrincipal;
+    use crate::models::{
+        AccountConnection, AccountRecord, BotChatMessageRecord, BotSubscriberRecord,
+        DialogNoteRecord, ManagedBotRecord,
+    };
+
+    let tmp = std::env::temp_dir().join(format!("tg_wave262_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Storage::open(
+        tmp.join("panel.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("logs.jsonl"),
+    )
+    .unwrap();
+    let now = now_str();
+    let mk_acc = |id: &str, phone: &str, name: &str, tag: &str| AccountRecord {
+        id: id.into(),
+        session_path: format!("{id}.session"),
+        json_path: format!("{id}.json"),
+        phone: phone.into(),
+        fingerprint: format!("fp_{id}"),
+        name: name.into(),
+        username: id.into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec![tag.into()],
+        is_master: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    let acc_a1 = mk_acc("acc_a1", "+15550002621", "TeamA One", "team_a");
+    let acc_a2 = mk_acc("acc_a2", "+15550002622", "TeamA Two", "team_a");
+    let acc_b1 = mk_acc("acc_b1", "+15550002623", "TeamB One", "team_b");
+    for a in [&acc_a1, &acc_a2, &acc_b1] {
+        st.upsert_account(a).unwrap();
+    }
+
+    let cust_id = 777001i64;
+    for (aid, assignee, status, note) in [
+        ("acc_a1", "alice", "following", "正在报价"),
+        ("acc_a2", "bob", "open", "初次沟通"),
+        ("acc_b1", "eve", "following", "B组跟进"),
+    ] {
+        st.upsert_dialog_note(&DialogNoteRecord {
+            account_id: aid.into(),
+            dialog_id: cust_id,
+            assignee: assignee.into(),
+            note: note.into(),
+            status: status.into(),
+            follow_up_at: String::new(),
+            updated_at: now.clone(),
+        })
+        .unwrap();
+    }
+
+    let mut bot_a = ManagedBotRecord::default();
+    bot_a.id = "bot_a".into();
+    bot_a.name = "Bot A".into();
+    bot_a.username = "bot_a_official".into();
+    bot_a.tags = vec!["team_a".into()];
+    let mut bot_b = ManagedBotRecord::default();
+    bot_b.id = "bot_b".into();
+    bot_b.name = "Bot B".into();
+    bot_b.username = "bot_b_official".into();
+    bot_b.tags = vec!["team_b".into()];
+    st.upsert_managed_bot(&bot_a).unwrap();
+    st.upsert_managed_bot(&bot_b).unwrap();
+
+    for bid in ["bot_a", "bot_b"] {
+        st.upsert_bot_subscriber(BotSubscriberRecord {
+            bot_id: bid.into(),
+            chat_id: cust_id,
+            chat_type: "private".into(),
+            title: "VIP Customer".into(),
+            username: "vip_cust".into(),
+            last_text: "hello".into(),
+            start_param: String::new(),
+            tags: vec!["vip".into()],
+            note: String::new(),
+            blocked: false,
+            first_seen_at: now.clone(),
+            last_seen_at: now.clone(),
+        })
+        .unwrap();
+    }
+    st.append_bot_chat_message(BotChatMessageRecord {
+        id: "msg_a1".into(),
+        bot_id: "bot_a".into(),
+        chat_id: cust_id,
+        chat_title: "VIP Customer".into(),
+        username: "vip_cust".into(),
+        direction: "in".into(),
+        sender_name: "VIP Customer".into(),
+        kind: "message".into(),
+        text: "请问套餐怎么买？".into(),
+        media_label: String::new(),
+        tg_message_id: Some(101),
+        read: false,
+        created_at: now.clone(),
+    })
+    .unwrap();
+    st.dedup_reserve(cust_id, 123).unwrap();
+    st.dedup_mark_sent(cust_id).unwrap();
+
+    // 1. Global admin viewing customer on acc_a1 sees acc_a2 + acc_b1 + bot_a (unread 1) + bot_b + dm_dedup_status="sent"
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let adm_view =
+        collect_customer_cross_touchpoints(&st, &admin, cust_id, Some("acc_a1"), None);
+    assert_eq!(adm_view["other_accounts"].as_array().unwrap().len(), 2);
+    assert_eq!(adm_view["other_bots"].as_array().unwrap().len(), 2);
+    assert_eq!(adm_view["total_collisions"].as_u64(), Some(4));
+    assert_eq!(adm_view["dm_dedup_status"], "sent");
+    // Unread bot_a sorted first
+    assert_eq!(adm_view["other_bots"][0]["bot_id"], "bot_a");
+    assert_eq!(adm_view["other_bots"][0]["unread_count"].as_u64(), Some(1));
+
+    // 2. Scoped operator (team_a only) viewing on acc_a1 NEVER sees team_b account or bot_b
+    let op_a = AuthPrincipal {
+        username: "op_a".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["team_a".into()],
+    };
+    let scoped_view =
+        collect_customer_cross_touchpoints(&st, &op_a, cust_id, Some("acc_a1"), None);
+    let scoped_accs = scoped_view["other_accounts"].as_array().unwrap();
+    let scoped_bots = scoped_view["other_bots"].as_array().unwrap();
+    assert_eq!(scoped_accs.len(), 1);
+    assert_eq!(scoped_accs[0]["account_id"], "acc_a2");
+    assert_eq!(scoped_bots.len(), 1);
+    assert_eq!(scoped_bots[0]["bot_id"], "bot_a");
+    assert_eq!(scoped_view["total_collisions"].as_u64(), Some(2));
+
+    // 3. Viewing from bot_a excludes bot_a itself and shows all team_a personal accounts (acc_a1 + acc_a2)
+    let bot_view =
+        collect_customer_cross_touchpoints(&st, &op_a, cust_id, None, Some("bot_a"));
+    assert_eq!(bot_view["other_accounts"].as_array().unwrap().len(), 2);
+    assert!(bot_view["other_bots"].as_array().unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round514_wave263_proxy_patrol_streaks_and_same_batch_auto_failover() {
+    use crate::api::system::proxies::{
+        compute_proxy_patrol_fail_streaks, plan_and_apply_proxy_auto_failover,
+    };
+    use crate::models::{AccountConnection, AccountRecord, ConnectionMode, ProxyPoolEntry, ProxyType};
+    use std::collections::{HashMap, HashSet};
+
+    // 1. Pure streak tracker: 1 failure does not trip threshold=2; 2nd consecutive failure trips; recovery resets
+    let (s1, t1) = compute_proxy_patrol_fail_streaks(
+        &HashMap::new(),
+        &[("p_dead".into(), false), ("p_ok".into(), true)],
+        2,
+    );
+    assert_eq!(s1.get("p_dead"), Some(&1));
+    assert!(!s1.contains_key("p_ok"));
+    assert!(t1.is_empty());
+
+    let (s2, t2) = compute_proxy_patrol_fail_streaks(
+        &s1,
+        &[("p_dead".into(), false), ("p_ok".into(), true)],
+        2,
+    );
+    assert_eq!(s2.get("p_dead"), Some(&2));
+    assert!(t2.contains("p_dead"));
+
+    let (s3, t3) = compute_proxy_patrol_fail_streaks(&s2, &[("p_dead".into(), true)], 2);
+    assert!(s3.is_empty());
+    assert!(t3.is_empty());
+
+    // 2. Auto-failover prefers same supplier batch note ("US-ISP") over lower-latency other batch ("DE-ISP")
+    let tmp = std::env::temp_dir().join(format!("tg_wave263_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Storage::open(
+        tmp.join("panel.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("logs.jsonl"),
+    )
+    .unwrap();
+    let now = now_str();
+    let mk_proxy = |id: &str, addr: &str, status: &str, note: &str, latency: u64| ProxyPoolEntry {
+        id: id.into(),
+        name: id.into(),
+        proxy_type: ProxyType::Socks5,
+        addr: addr.into(),
+        port: 1080,
+        username: String::new(),
+        password: String::new(),
+        status: status.into(),
+        latency_ms: latency,
+        last_checked_at: now.clone(),
+        last_error: String::new(),
+        note: note.into(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_proxy_pool_entries(&[
+        mk_proxy("p_us_dead", "198.51.100.1", "failed", "US-ISP", 0),
+        mk_proxy("p_us_ok", "198.51.100.2", "ok", "US-ISP", 120),
+        mk_proxy("p_de_ok", "198.51.100.3", "ok", "DE-ISP", 40),
+    ])
+    .unwrap();
+
+    let mk_acc = |id: &str, phone: &str, status: &str, addr: &str| AccountRecord {
+        id: id.into(),
+        session_path: format!("{id}.session"),
+        json_path: format!("{id}.json"),
+        phone: phone.into(),
+        fingerprint: format!("fp_{id}"),
+        name: id.into(),
+        username: id.into(),
+        status: status.into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection {
+            mode: ConnectionMode::Proxy,
+            proxy_type: ProxyType::Socks5,
+            addr: addr.into(),
+            port: 1080,
+            username: String::new(),
+            password: String::new(),
+            password_required: false,
+        },
+        remark: String::new(),
+        tags: vec![],
+        is_master: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_account(&mk_acc("a_live", "+15550002631", "可用", "198.51.100.1"))
+        .unwrap();
+    st.upsert_account(&mk_acc("a_frozen", "+15550002632", "疑似冻结", "198.51.100.1"))
+        .unwrap();
+
+    let tripped: HashSet<String> = ["p_us_dead".to_string()].into_iter().collect();
+    let (migrated, details) = plan_and_apply_proxy_auto_failover(&st, &tripped).unwrap();
+    // Only the active account migrates (frozen account stays untouched), and chooses same-batch US-ISP healthy node
+    assert_eq!(migrated.len(), 1);
+    assert_eq!(migrated[0].id, "a_live");
+    assert_eq!(migrated[0].connection.addr, "198.51.100.2");
+    assert_eq!(details[0]["same_batch"], true);
+    assert_eq!(
+        st.get_account("a_frozen").unwrap().unwrap().connection.addr,
+        "198.51.100.1"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round515_wave265_lead_followup_intent_priority_and_warm_replied_wakeup() {
+    use crate::models::LeadPoolEntry;
+    use crate::scheduler::select_due_silent_lead_targets_with_options;
+
+    let tmp = std::env::temp_dir().join(format!("tg_wave265_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Storage::open(
+        tmp.join("panel.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("logs.jsonl"),
+    )
+    .unwrap();
+
+    let now_dt = chrono::NaiveDate::from_ymd_opt(2026, 12, 27)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap();
+    let mk_lead = |uid: i64, uname: &str, status: &str, premium: bool, note: &str, last_at: &str| {
+        LeadPoolEntry {
+            user_id: uid,
+            username: uname.into(),
+            name: uname.into(),
+            phone: String::new(),
+            source_group: "G".into(),
+            source: "active_sender".into(),
+            last_seen_label: "在线".into(),
+            is_premium: premium,
+            tag: "VIP".into(),
+            status: status.into(),
+            note: note.into(),
+            follow_up_count: 0,
+            last_contacted_at: last_at.into(),
+            last_variant: String::new(),
+            created_at: last_at.into(),
+            updated_at: last_at.into(),
+        }
+    };
+    st.upsert_leads(&[
+        // Oldest but cold (non-premium, no note, contacted 10 days ago)
+        mk_lead(88001, "cold_old", "contacted", false, "", "2026-12-17 10:00:00"),
+        // Newer contacted, high intent (premium + note + timeline events, 3 days ago)
+        mk_lead(88002, "hot_contacted", "contacted", true, "询问年付报价", "2026-12-24 10:00:00"),
+        // Warm replied lead who went quiet for 4 days without converting
+        mk_lead(88003, "warm_replied", "replied", true, "说考虑一下", "2026-12-23 10:00:00"),
+        // Converted lead must NEVER be selected even when include_replied=true
+        mk_lead(88004, "already_won", "converted", true, "已付款", "2026-12-20 10:00:00"),
+    ])
+    .unwrap();
+    for uid in [88002i64, 88003] {
+        for _ in 0..3 {
+            st.append_lead_timeline_event(uid, "reply", "互动", "", "bot")
+                .unwrap();
+        }
+    }
+
+    // 1. Default FIFO contacted-only: cold_old comes before hot_contacted; warm_replied excluded
+    let fifo = select_due_silent_lead_targets_with_options(
+        &st, 48, 2, "VIP", 10, 0, false, "oldest", now_dt,
+    );
+    assert_eq!(fifo, vec!["@cold_old", "@hot_contacted"]);
+
+    // 2. intent_desc + include_replied=true: highest intent warm_replied & hot_contacted precede cold_old; converted excluded
+    let ranked = select_due_silent_lead_targets_with_options(
+        &st, 48, 2, "VIP", 10, 0, true, "intent_desc", now_dt,
+    );
+    assert_eq!(ranked.len(), 3);
+    assert_eq!(ranked[0], "@warm_replied");
+    assert_eq!(ranked[1], "@hot_contacted");
+    assert_eq!(ranked[2], "@cold_old");
+
+    // 3. min_intent_score = 65 drops cold_old (59) so daily DM quota only goes to high-intent leads (78, 100)
+    let hot_only = select_due_silent_lead_targets_with_options(
+        &st, 48, 2, "VIP", 10, 65, true, "intent_desc", now_dt,
+    );
+    assert_eq!(hot_only, vec!["@warm_replied", "@hot_contacted"]);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round516_wave266_role_membership_gap_detector_and_public_username_resolution() {
+    use crate::api::roles::detect_role_membership_gaps;
+    use crate::models::{AccountRoleProfile, BroadcastTarget};
+    use std::collections::{HashMap, HashSet};
+
+    let mk_t = |gid: i64, title: &str| BroadcastTarget {
+        account_id: String::new(),
+        account_label: String::new(),
+        group_id: gid,
+        group_title: title.into(),
+        group_type: "supergroup".into(),
+        access_hash: None,
+        peer_kind: "channel".into(),
+        topic_id: None,
+    };
+    let role_on = AccountRoleProfile {
+        id: "r_eng".into(),
+        name: "暖群方案".into(),
+        role_type: "engager".into(),
+        enabled: true,
+        account_ids: vec!["acc1".into(), "acc2".into(), "acc_uncached".into(), "acc_dead".into()],
+        target_groups: vec![mk_t(1001, "官方主群"), mk_t(1002, "VIP 私有群")],
+        ..Default::default()
+    };
+    let mut role_off = role_on.clone();
+    role_off.id = "r_off".into();
+    role_off.enabled = false;
+
+    let healthy: HashSet<String> = ["acc1", "acc2", "acc_uncached"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let labels: HashMap<String, String> = [
+        ("acc1".into(), "号1".into()),
+        ("acc2".into(), "号2".into()),
+    ]
+    .into_iter()
+    .collect();
+    // acc1 is in both 1001 & 1002; acc2 is only in 1002 (missing 1001); acc_uncached has no cache (skipped, no false positive)
+    let joined_by_acc: HashMap<String, HashSet<i64>> = [
+        ("acc1".into(), [1001, 1002].into_iter().collect()),
+        ("acc2".into(), [1002].into_iter().collect()),
+    ]
+    .into_iter()
+    .collect();
+    let group_usernames: HashMap<i64, String> = [(1001, "official_main".into())].into_iter().collect();
+
+    let gaps = detect_role_membership_gaps(
+        &[role_on, role_off],
+        &healthy,
+        &labels,
+        &joined_by_acc,
+        &group_usernames,
+    );
+    assert_eq!(gaps.len(), 1);
+    assert!(!gaps.contains_key("r_off"));
+    let r_gaps = &gaps["r_eng"];
+    assert_eq!(r_gaps.len(), 1);
+    assert_eq!(r_gaps[0]["account_id"], "acc2");
+    assert_eq!(r_gaps[0]["account_label"], "号2");
+    assert_eq!(r_gaps[0]["group_id"].as_i64(), Some(1001));
+    assert_eq!(r_gaps[0]["username"], "official_main");
+}
+
+#[test]
+fn test_round517_wave267_diagnostics_cooling_hot_leads_and_quota_exhausted_radar() {
+    use crate::api::system::{SystemDiagnosticsInput, evaluate_system_diagnostics};
+
+    // 1. Cooling high-intent leads surface warn check routed directly to CRM leads
+    let d_leads = evaluate_system_diagnostics(&SystemDiagnosticsInput {
+        is_admin: true,
+        total_accounts: 3,
+        healthy_accounts: 3,
+        auto_backup_enabled: true,
+        cooling_hot_leads: 4,
+        ..Default::default()
+    });
+    let c_leads = d_leads
+        .checks
+        .iter()
+        .find(|c| c.key == "live_ops_radar")
+        .unwrap();
+    assert_eq!(c_leads.level, "warn");
+    assert_eq!(c_leads.action_tab, "leads");
+    assert!(c_leads.summary.contains("4 位高意向/已回复 CRM 线索已沉默超 48h"));
+
+    // 2. Exhausted daily safety quota accounts surface warn check routed directly to accounts
+    let d_quota = evaluate_system_diagnostics(&SystemDiagnosticsInput {
+        is_admin: true,
+        total_accounts: 3,
+        healthy_accounts: 3,
+        auto_backup_enabled: true,
+        quota_exhausted_accounts: 2,
+        ..Default::default()
+    });
+    let c_quota = d_quota
+        .checks
+        .iter()
+        .find(|c| c.key == "live_ops_radar")
+        .unwrap();
+    assert_eq!(c_quota.level, "warn");
+    assert_eq!(c_quota.action_tab, "accounts");
+    assert!(c_quota.summary.contains("2 个健康账号今日安全配额已触顶"));
+}
+
+#[test]
+fn test_round518_wave268_crm_lead_pool_hygiene_duplicate_merge_blacklist_sync_and_cold_archive() {
+    use crate::api::direct::{LeadPoolHygieneReq, run_lead_pool_hygiene};
+    use crate::models::LeadPoolEntry;
+
+    let tmp = std::env::temp_dir().join(format!("tg_wave268_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Storage::open(
+        tmp.join("panel.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("logs.jsonl"),
+    )
+    .unwrap();
+
+    let now_dt = chrono::NaiveDate::from_ymd_opt(2026, 12, 27)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap();
+    let mk = |uid: i64, uname: &str, status: &str, fu: u32, tag: &str, note: &str, ts: &str| {
+        LeadPoolEntry {
+            user_id: uid,
+            username: uname.into(),
+            name: uname.into(),
+            phone: String::new(),
+            source_group: "G".into(),
+            source: "active_sender".into(),
+            last_seen_label: "在线".into(),
+            is_premium: false,
+            tag: tag.into(),
+            status: status.into(),
+            note: note.into(),
+            follow_up_count: fu,
+            last_contacted_at: ts.into(),
+            last_variant: String::new(),
+            created_at: ts.into(),
+            updated_at: ts.into(),
+        }
+    };
+    st.upsert_leads(&[
+        // Duplicate @alice: uid 91001 is replied (winner), uid 91002 is contacted with note & timeline (loser)
+        mk(91001, "Alice", "replied", 1, "VIP", "主备注", "2026-12-26 10:00:00"),
+        mk(91002, "@alice", "contacted", 2, "", "补充备注", "2026-12-20 10:00:00"),
+        // Blacklisted user whose CRM status is still "new"
+        mk(91003, "bl_user", "new", 0, "", "", "2026-12-26 10:00:00"),
+        // Exhausted cold lead: contacted, 4 follow-ups, silent 45 days
+        mk(91004, "cold_exhausted", "contacted", 4, "", "", "2026-11-10 10:00:00"),
+        // Fresh contacted lead (only 1 follow-up, 5 days ago) -> must stay contacted
+        mk(91005, "fresh_lead", "contacted", 1, "", "", "2026-12-22 10:00:00"),
+    ])
+    .unwrap();
+    st.append_lead_timeline_event(91002, "dm", "旧记录触达", "历史私信", "admin")
+        .unwrap();
+    st.dedup_add_blacklist(&[91003]).unwrap();
+
+    // 1. Dry-run inspects all 3 categories without mutating anything
+    let dry = run_lead_pool_hygiene(
+        &st,
+        &LeadPoolHygieneReq {
+            dry_run: true,
+            merge_duplicates: true,
+            sync_blacklisted: true,
+            archive_exhausted: true,
+            exhausted_min_followups: 3,
+            exhausted_stale_days: 30,
+        },
+        "admin",
+        now_dt,
+    )
+    .unwrap();
+    assert_eq!(dry["duplicate_groups_count"].as_u64(), Some(1));
+    assert_eq!(dry["duplicate_extra_rows"].as_u64(), Some(1));
+    assert_eq!(dry["blacklisted_unsynced_count"].as_u64(), Some(1));
+    assert_eq!(dry["exhausted_cold_count"].as_u64(), Some(1));
+    assert_eq!(st.count_leads().unwrap(), 5);
+
+    // 2. Apply hygiene: merges 91002 -> 91001 (preserving timeline & notes & summing follow_up_count),
+    // syncs 91003 -> ignored, archives 91004 -> ignored, leaves 91005 untouched
+    let applied = run_lead_pool_hygiene(
+        &st,
+        &LeadPoolHygieneReq {
+            dry_run: false,
+            merge_duplicates: true,
+            sync_blacklisted: true,
+            archive_exhausted: true,
+            exhausted_min_followups: 3,
+            exhausted_stale_days: 30,
+        },
+        "admin",
+        now_dt,
+    )
+    .unwrap();
+    assert_eq!(applied["merged_rows"].as_u64(), Some(1));
+    assert_eq!(applied["synced_blacklisted"].as_u64(), Some(1));
+    assert_eq!(applied["archived_exhausted"].as_u64(), Some(1));
+    assert_eq!(st.count_leads().unwrap(), 4);
+
+    let w = st.get_lead_by_user_id(91001).unwrap().unwrap();
+    assert_eq!(w.status, "replied");
+    assert_eq!(w.follow_up_count, 3);
+    assert!(w.note.contains("主备注") && w.note.contains("补充备注"));
+    assert!(st.get_lead_by_user_id(91002).unwrap().is_none());
+    let w_tl = st.list_lead_timeline(91001).unwrap();
+    assert!(w_tl.iter().any(|ev| ev.title.contains("旧记录触达")));
+    assert!(w_tl.iter().any(|ev| ev.title.contains("智能去重合并")));
+
+    assert_eq!(st.get_lead_by_user_id(91003).unwrap().unwrap().status, "ignored");
+    assert_eq!(st.get_lead_by_user_id(91004).unwrap().unwrap().status, "ignored");
+    assert_eq!(st.get_lead_by_user_id(91005).unwrap().unwrap().status, "contacted");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round519_wave269_group_directory_write_block_truth_and_rbac_clear() {
+    use crate::api::groups::{
+        clear_group_write_blocks_handler, list_group_directory, ClearGroupWriteBlocksReq,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, JoinedGroupInfo};
+    use crate::tasks::TaskManager;
+    use crate::{AppState, HistoryClientPool, PhoneLoginManager};
+    use axum::extract::{Extension, State};
+    use axum::Json;
+    use std::sync::atomic::AtomicI64;
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "tg_tool_round519_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("logs.jsonl"),
+        )
+        .unwrap(),
+    );
+    let mut cfg = AppConfig::load().unwrap();
+    cfg.data_dir = tmp.clone();
+    let pool = Arc::new(HistoryClientPool::new());
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool: pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+
+    let mk_acc = |id: &str, phone: &str, tag: &str| AccountRecord {
+        id: id.into(),
+        session_path: format!("{id}.session"),
+        json_path: format!("{id}.json"),
+        phone: phone.into(),
+        fingerprint: format!("fp_{id}"),
+        name: id.into(),
+        username: id.into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec![tag.into()],
+        is_master: false,
+        created_at: "2024-01-01 00:00:00".into(),
+        updated_at: "2024-01-01 00:00:00".into(),
+    };
+    let acc_a = mk_acc("acc_519_a", "+10000519001", "team-a");
+    let acc_b = mk_acc("acc_519_b", "+10000519002", "team-b");
+    st.upsert_account(&acc_a).unwrap();
+    st.upsert_account(&acc_b).unwrap();
+
+    let grp = JoinedGroupInfo {
+        id: -1005190001,
+        access_hash: Some(777),
+        peer_kind: "channel".into(),
+        title: "VIP Growth Group".into(),
+        username: "vip_growth_519".into(),
+        link: "https://t.me/vip_growth_519".into(),
+        group_type: "群组（超级群）".into(),
+        participants_count: Some(250),
+        role: "成员".into(),
+        archived: false,
+        is_creator: false,
+        is_broadcast: false,
+        is_forum: false,
+        can_post: true,
+    };
+    st.save_joined_groups(&acc_a.id, true, "ok", &[grp.clone()]).unwrap();
+    st.save_joined_groups(&acc_b.id, true, "ok", &[grp.clone()]).unwrap();
+
+    // Record 7-day write-block on both accounts for the same group
+    st.record_engage_write_block(&acc_a.id, grp.id, "CHAT_WRITE_FORBIDDEN")
+        .unwrap();
+    st.record_engage_write_block(&acc_b.id, grp.id, "USER_BANNED_IN_CHANNEL")
+        .unwrap();
+
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let scoped_a = AuthPrincipal {
+        username: "op-a".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["team-a".into()],
+    };
+
+    // Directory should downgrade can_post & can_post_any to false and expose write_blocked_groups=1
+    let Json(dir_before) = list_group_directory(State(state.clone()), Extension(admin.clone()))
+        .await
+        .unwrap();
+    assert_eq!(dir_before["summary"]["write_blocked_groups"].as_u64(), Some(1));
+    assert_eq!(dir_before["summary"]["postable_groups"].as_u64(), Some(0));
+    let entry0 = &dir_before["entries"][0];
+    assert_eq!(entry0["can_post_any"].as_bool(), Some(false));
+    let covs = entry0["covered_accounts"].as_array().unwrap();
+    assert_eq!(covs.len(), 2);
+    assert!(covs.iter().all(|c| c["can_post"].as_bool() == Some(false)));
+    assert!(covs
+        .iter()
+        .any(|c| c["write_blocked_reason"].as_str() == Some("CHAT_WRITE_FORBIDDEN")));
+
+    // Scoped operator for team-a cannot clear acc_b explicitly
+    let err_cross = clear_group_write_blocks_handler(
+        State(state.clone()),
+        Extension(scoped_a.clone()),
+        Json(ClearGroupWriteBlocksReq {
+            group_id: grp.id,
+            account_id: acc_b.id.clone(),
+        }),
+    )
+    .await;
+    assert!(err_cross.is_err());
+
+    // Scoped operator clearing group-wide only clears team-a (acc_a), preserving acc_b's block
+    let Json(cleared_a) = clear_group_write_blocks_handler(
+        State(state.clone()),
+        Extension(scoped_a.clone()),
+        Json(ClearGroupWriteBlocksReq {
+            group_id: grp.id,
+            account_id: String::new(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cleared_a["cleared"].as_u64(), Some(1));
+
+    // Now acc_a is postable again -> can_post_any=true, while acc_b remains write-blocked
+    let Json(dir_mid) = list_group_directory(State(state.clone()), Extension(admin.clone()))
+        .await
+        .unwrap();
+    assert_eq!(dir_mid["summary"]["postable_groups"].as_u64(), Some(1));
+    assert_eq!(dir_mid["summary"]["write_blocked_groups"].as_u64(), Some(1));
+    let covs_mid = dir_mid["entries"][0]["covered_accounts"].as_array().unwrap();
+    let cov_a = covs_mid
+        .iter()
+        .find(|c| c["account_id"].as_str() == Some(acc_a.id.as_str()))
+        .unwrap();
+    let cov_b = covs_mid
+        .iter()
+        .find(|c| c["account_id"].as_str() == Some(acc_b.id.as_str()))
+        .unwrap();
+    assert_eq!(cov_a["can_post"].as_bool(), Some(true));
+    assert!(cov_a.get("write_blocked_reason").is_none());
+    assert_eq!(cov_b["can_post"].as_bool(), Some(false));
+    assert_eq!(
+        cov_b["write_blocked_reason"].as_str(),
+        Some("USER_BANNED_IN_CHANNEL")
+    );
+
+    // Admin clears remaining acc_b
+    let Json(cleared_b) = clear_group_write_blocks_handler(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(ClearGroupWriteBlocksReq {
+            group_id: grp.id,
+            account_id: acc_b.id.clone(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cleared_b["cleared"].as_u64(), Some(1));
+
+    let Json(dir_after) = list_group_directory(State(state.clone()), Extension(admin))
+        .await
+        .unwrap();
+    assert_eq!(dir_after["summary"]["write_blocked_groups"].as_u64(), Some(0));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_round520_wave270_executive_report_and_daily_digest_ops_radar_parity() {
+    use crate::api::system::{
+        render_executive_report_csv, render_executive_report_markdown,
+        system_risk_report_handler, RiskReportQuery,
+    };
+    use crate::auth::{AuthPrincipal, LoginRateLimiter};
+    use crate::config::AppConfig;
+    use crate::models::{AccountConnection, AccountRecord, DailyQuotaKind, LeadPoolEntry};
+    use crate::tasks::TaskManager;
+    use crate::{AppState, HistoryClientPool, PhoneLoginManager};
+    use axum::extract::{Extension, Query, State};
+    use axum::Json;
+    use std::sync::atomic::AtomicI64;
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "tg_tool_round520_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("logs.jsonl"),
+        )
+        .unwrap(),
+    );
+    let mut cfg = AppConfig::load().unwrap();
+    cfg.data_dir = tmp.clone();
+    let pool = Arc::new(HistoryClientPool::new());
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&pool),
+        sse_tx.clone(),
+    );
+    let state = AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(PhoneLoginManager::new()),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
+        token_version: Arc::new(AtomicI64::new(1)),
+        history_pool: pool,
+        sse_tx,
+        shutdown_cancel: CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+
+    let mk_acc = |id: &str, phone: &str, tag: &str| AccountRecord {
+        id: id.into(),
+        session_path: format!("{id}.session"),
+        json_path: format!("{id}.json"),
+        phone: phone.into(),
+        fingerprint: format!("fp_{id}"),
+        name: id.into(),
+        username: id.into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec![tag.into()],
+        is_master: false,
+        created_at: "2024-01-01 00:00:00".into(),
+        updated_at: "2024-01-01 00:00:00".into(),
+    };
+    let acc_a = mk_acc("acc_520_a", "+10000520001", "team-a");
+    let acc_b = mk_acc("acc_520_b", "+10000520002", "team-b");
+    st.upsert_account(&acc_a).unwrap();
+    st.upsert_account(&acc_b).unwrap();
+
+    // Configure global direct limit = 10 and exhaust acc_a today
+    let mut sets = st.get_settings().unwrap_or_default();
+    sets.global_daily_direct_limit = 10;
+    st.save_settings(&sets).unwrap();
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    st.increment_daily_quota(&acc_a.id, &today, DailyQuotaKind::Direct, 10)
+        .unwrap();
+
+    // Record write-block on acc_a and acc_b in different groups
+    st.record_engage_write_block(&acc_a.id, -10052001, "CHAT_WRITE_FORBIDDEN")
+        .unwrap();
+    st.record_engage_write_block(&acc_b.id, -10052002, "CHAT_SEND_PLAIN_FORBIDDEN")
+        .unwrap();
+
+    // Insert a cooling high-intent lead (replied + online + premium -> score >= 78, 72h stale)
+    let stale_ts = (chrono::Local::now().naive_local() - chrono::Duration::hours(72))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    st.upsert_leads(&[LeadPoolEntry {
+        user_id: 92001,
+        username: "hotbuyer_520".into(),
+        name: "VIP Buyer".into(),
+        phone: String::new(),
+        source_group: "VIP".into(),
+        source: "active_sender".into(),
+        last_seen_label: "在线".into(),
+        is_premium: true,
+        tag: "vip".into(),
+        status: "replied".into(),
+        note: "询价大单".into(),
+        follow_up_count: 1,
+        last_contacted_at: stale_ts.clone(),
+        last_variant: String::new(),
+        created_at: stale_ts.clone(),
+        updated_at: stale_ts,
+    }])
+    .unwrap();
+
+    // Record today's proxy patrol summary
+    let patrol_json = serde_json::json!({
+        "checked_at": format!("{today} 09:30:00"),
+        "total": 12,
+        "ok_count": 10,
+        "fail_count": 2,
+        "tripped_count": 1,
+        "migrated_accounts": 3,
+        "auto_failover": true,
+        "failover_threshold": 2
+    });
+    st.set_meta_value(
+        crate::api::system::proxies::PROXY_PATROL_LAST_SUMMARY_META_KEY,
+        &patrol_json.to_string(),
+    )
+    .unwrap();
+
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let scoped_a = AuthPrincipal {
+        username: "op-a".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["team-a".into()],
+    };
+
+    let Json(rep_admin) = system_risk_report_handler(
+        State(state.clone()),
+        Extension(admin),
+        Query(RiskReportQuery {
+            days: Some(7),
+            format: None,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep_admin.channel_summary["quota_exhausted_accounts"].as_u64(), Some(1));
+    assert_eq!(rep_admin.channel_summary["cooling_hot_leads"].as_u64(), Some(1));
+    assert_eq!(rep_admin.channel_summary["write_blocked_groups"].as_u64(), Some(2));
+    assert_eq!(rep_admin.channel_summary["write_blocked_pairs"].as_u64(), Some(2));
+    assert_eq!(
+        rep_admin.channel_summary["proxy_patrol_last"]["migrated_accounts"].as_u64(),
+        Some(3)
+    );
+
+    let md = render_executive_report_markdown(&rep_admin);
+    assert!(md.contains("今日安全配额已触顶活跃账号：**1**"));
+    assert!(md.contains("冷却高意向线索（意向分 ≥65）：**1**"));
+    assert!(md.contains("跨模块禁言/拒发跳过群组：**2**"));
+    assert!(md.contains("自动热迁移受影响账号 **3**"));
+
+    let csv = render_executive_report_csv(&rep_admin);
+    assert!(csv.contains("ops_backlog,\"quota_exhausted_accounts\",1,"));
+    assert!(csv.contains("ops_backlog,\"cooling_hot_leads\",1,"));
+    assert!(csv.contains("ops_backlog,\"write_blocked_groups\",2,"));
+    assert!(csv.contains("ops_backlog,\"proxy_patrol_last\",12,10,0,2,"));
+
+    // Scoped operator only sees team-a write blocks & quota exhausted, no global cooling leads / proxy patrol
+    let Json(rep_scoped) = system_risk_report_handler(
+        State(state.clone()),
+        Extension(scoped_a),
+        Query(RiskReportQuery {
+            days: Some(7),
+            format: None,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep_scoped.channel_summary["quota_exhausted_accounts"].as_u64(), Some(1));
+    assert_eq!(rep_scoped.channel_summary["write_blocked_groups"].as_u64(), Some(1));
+    assert_eq!(rep_scoped.channel_summary["cooling_hot_leads"].as_u64(), Some(0));
+    assert!(rep_scoped.channel_summary.get("proxy_patrol_last").is_none());
+
+    // Daily ops digest report includes all new radar metrics + patrol summary
+    let (_title, digest_body) = crate::notify::build_daily_digest_report(&st).unwrap();
+    assert!(digest_body.contains("今日安全配额触顶账号 1 个"));
+    assert!(digest_body.contains("超48h冷却高意向线索 1 条"));
+    assert!(digest_body.contains("近7日禁言拒发群 2 个(2对)"));
+    assert!(digest_body.contains("代理池巡检自愈：健康 10/12 · 失联 2 · 自动热迁 3 号"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round521_wave271_bot_matrix_subscriber_overlap_and_dedup_reach() {
+    use crate::models::{BotSubscriberRecord, ManagedBotRecord};
+    use crate::telegram::bot_ops::compute_bot_matrix_analytics;
+    use std::collections::HashSet;
+
+    let bot1 = ManagedBotRecord {
+        id: "bot_m1".into(),
+        name: "引流主号Bot".into(),
+        username: "lead_bot_1".into(),
+        status: "正常".into(),
+        ..Default::default()
+    };
+    let bot2 = ManagedBotRecord {
+        id: "bot_m2".into(),
+        name: "客服售后Bot".into(),
+        username: "support_bot_2".into(),
+        status: "正常".into(),
+        ..Default::default()
+    };
+    let bot3 = ManagedBotRecord {
+        id: "bot_m3".into(),
+        name: "VIP充值Bot".into(),
+        username: "vip_bot_3".into(),
+        status: "正常".into(),
+        ..Default::default()
+    };
+    let mk_sub = |bid: &str, cid: i64, title: &str, uname: &str, blocked: bool, seen: &str| {
+        BotSubscriberRecord {
+            bot_id: bid.into(),
+            chat_id: cid,
+            chat_type: "private".into(),
+            title: title.into(),
+            username: uname.into(),
+            last_text: "hi".into(),
+            start_param: String::new(),
+            tags: vec![],
+            note: String::new(),
+            blocked,
+            first_seen_at: seen.into(),
+            last_seen_at: seen.into(),
+        }
+    };
+    let subs = vec![
+        // Customer 1001 subscribes to all 3 bots (VIP overlap)
+        mk_sub("bot_m1", 1001, "Super VIP", "supervip", false, "2026-12-27 10:00:00"),
+        mk_sub("bot_m2", 1001, "Super VIP", "supervip", false, "2026-12-27 11:00:00"),
+        mk_sub("bot_m3", 1001, "Super VIP", "supervip", false, "2026-12-27 12:00:00"),
+        // Customer 1002 subscribes to 2 bots (blocked on bot1, still active on bot2 -> counts as unique active & overlap)
+        mk_sub("bot_m1", 1002, "Dual User", "dualuser", true, "2026-12-26 09:00:00"),
+        mk_sub("bot_m2", 1002, "Dual User", "dualuser", false, "2026-12-27 08:00:00"),
+        // Customer 1003 only on bot1
+        mk_sub("bot_m1", 1003, "Single A", "single_a", false, "2026-12-27 07:00:00"),
+        // Customer 1004 blocked on both bot1 and bot2 -> unique subscriber & overlap, NOT unique active, NOT in top active overlap list
+        mk_sub("bot_m1", 1004, "Blocked Both", "blk", true, "2026-12-25 07:00:00"),
+        mk_sub("bot_m2", 1004, "Blocked Both", "blk", true, "2026-12-25 08:00:00"),
+        // Unscoped bot subscriber (must be ignored for RBAC safety)
+        mk_sub("bot_other_tenant", 1003, "Single A", "single_a", false, "2026-12-27 12:00:00"),
+    ];
+
+    let report = compute_bot_matrix_analytics(
+        &[bot1, bot2, bot3],
+        &subs,
+        &HashSet::from(["bot_m1".to_string()]),
+    );
+    // Raw cumulative = 8 (excluding bot_other_tenant), active cumulative = 5
+    assert_eq!(report.total_subscribers, 8);
+    assert_eq!(report.active_subscribers, 5);
+    // Unique chat_ids = {1001, 1002, 1003, 1004} -> 4; unique active = {1001, 1002, 1003} -> 3
+    assert_eq!(report.unique_subscribers, 4);
+    assert_eq!(report.unique_active_subscribers, 3);
+    // Overlapping (>=2 authorized bots) = {1001, 1002, 1004} -> 3 -> 75%
+    assert_eq!(report.overlapping_subscribers, 3);
+    assert_eq!(report.overlap_rate_pct, 75);
+    // Top active overlapping customers sorted by bot_count desc -> [1001 (3 bots), 1002 (2 bots)]
+    assert_eq!(report.top_overlapping_customers.len(), 2);
+    assert_eq!(report.top_overlapping_customers[0].chat_id, 1001);
+    assert_eq!(report.top_overlapping_customers[0].bot_count, 3);
+    assert_eq!(report.top_overlapping_customers[1].chat_id, 1002);
+    assert_eq!(report.top_overlapping_customers[1].bot_count, 2);
+}
+
+#[test]
+fn test_round522_wave273_relay_write_block_preflight_and_zero_network_skip() {
+    use crate::models::BroadcastTarget;
+    use crate::tasks::workers::find_relay_write_blocked_targets;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "tg_tool_round522_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Storage::open(
+        tmp.join("panel.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("logs.jsonl"),
+    )
+    .unwrap();
+
+    st.record_engage_write_block("acc_r1", -10052201, "CHAT_WRITE_FORBIDDEN")
+        .unwrap();
+
+    let targets = vec![
+        BroadcastTarget {
+            account_id: "acc_r1".into(),
+            account_label: "号1".into(),
+            group_id: -10052201,
+            group_title: "禁言大群".into(),
+            group_type: "超级群".into(),
+            access_hash: Some(11),
+            peer_kind: "channel".into(),
+            topic_id: None,
+        },
+        BroadcastTarget {
+            account_id: "acc_r2".into(),
+            account_label: "号2".into(),
+            group_id: -10052202,
+            group_title: "健康群".into(),
+            group_type: "超级群".into(),
+            access_hash: Some(22),
+            peer_kind: "channel".into(),
+            topic_id: None,
+        },
+    ];
+
+    let wb = st.get_engage_write_blocks();
+    let blocked = find_relay_write_blocked_targets(&targets, &wb);
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0].0, "acc_r1");
+    assert_eq!(blocked[0].1, -10052201);
+    assert_eq!(blocked[0].2, "禁言大群");
+    assert_eq!(blocked[0].3, "CHAT_WRITE_FORBIDDEN");
+
+    // Once cleared in GroupDirectory, relay immediately resumes targeting this group
+    st.clear_engage_write_blocks(&[("acc_r1".into(), -10052201)])
+        .unwrap();
+    let wb_after = st.get_engage_write_blocks();
+    assert!(find_relay_write_blocked_targets(&targets, &wb_after).is_empty());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round523_wave274_invite_privacy_dm_fallback_and_crm_timeline_sync() {
+    use crate::models::LeadPoolEntry;
+    use crate::tasks::workers::{is_invite_privacy_dm_fallback_rpc, record_invite_crm_outcome};
+
+    assert!(is_invite_privacy_dm_fallback_rpc("USER_PRIVACY_RESTRICTED"));
+    assert!(is_invite_privacy_dm_fallback_rpc("USER_NOT_MUTUAL_CONTACT"));
+    assert!(!is_invite_privacy_dm_fallback_rpc("USER_ALREADY_PARTICIPANT"));
+    assert!(!is_invite_privacy_dm_fallback_rpc("USER_KICKED"));
+    assert!(!is_invite_privacy_dm_fallback_rpc("INPUT_USER_DEACTIVATED"));
+
+    let tmp = std::env::temp_dir().join(format!(
+        "tg_tool_round523_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Storage::open(
+        tmp.join("panel.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("logs.jsonl"),
+    )
+    .unwrap();
+
+    let now = now_str();
+    let mk_lead = |uid: i64, uname: &str| LeadPoolEntry {
+        user_id: uid,
+        username: uname.into(),
+        name: uname.into(),
+        phone: String::new(),
+        source_group: "竞品群".into(),
+        source: "active_sender".into(),
+        last_seen_label: "在线".into(),
+        is_premium: false,
+        tag: String::new(),
+        status: "new".into(),
+        note: String::new(),
+        follow_up_count: 0,
+        last_contacted_at: String::new(),
+        last_variant: String::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_leads(&[mk_lead(93001, "invited_ok"), mk_lead(93002, "privacy_vip")])
+        .unwrap();
+
+    // 1. Standard batch invite success advances CRM stage and appends timeline
+    record_invite_crm_outcome(
+        &st,
+        93001,
+        "https://t.me/my_vip_group",
+        "运营1号",
+        None,
+        "",
+        true,
+        None,
+    );
+    let l1 = st.get_lead_by_user_id(93001).unwrap().unwrap();
+    assert_eq!(l1.status, "contacted");
+    let tl1 = st.list_lead_timeline(93001).unwrap();
+    assert_eq!(tl1.len(), 1);
+    assert_eq!(tl1[0].event_type, "group_invited");
+    assert!(tl1[0].detail.contains("my_vip_group"));
+
+    // 2. Privacy restricted skip preserves CRM stage ("new") and logs DM-fallback reminder in timeline
+    record_invite_crm_outcome(
+        &st,
+        93002,
+        "https://t.me/my_vip_group",
+        "拉群专员A",
+        Some("role_inv_1"),
+        "已拉群",
+        false,
+        Some("对方开启了禁止被陌生人拉群隐私设置，跳过"),
+    );
+    let l2 = st.get_lead_by_user_id(93002).unwrap().unwrap();
+    assert_eq!(l2.status, "new");
+    let tl2 = st.list_lead_timeline(93002).unwrap();
+    assert_eq!(tl2.len(), 1);
+    assert_eq!(tl2[0].event_type, "invite_privacy_skipped");
+    assert!(tl2[0].title.contains("待私信补发群链接"));
+
+    // 3. Unknown user not in CRM pool causes zero orphan timeline rows
+    record_invite_crm_outcome(
+        &st,
+        999999,
+        "https://t.me/my_vip_group",
+        "运营1号",
+        None,
+        "",
+        false,
+        Some("对方开启了禁止被陌生人拉群隐私设置，跳过"),
+    );
+    assert!(st.list_lead_timeline(999999).unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round524_wave275_direct_list_precheck_crm_and_active_claim_guard() {
+    use crate::api::direct::evaluate_direct_list_precheck;
+    use crate::auth::AuthPrincipal;
+    use crate::models::{AccountConnection, AccountRecord, DialogNoteRecord, LeadPoolEntry};
+
+    let tmp = std::env::temp_dir().join(format!(
+        "tg_tool_round524_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Storage::open(
+        tmp.join("panel.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("logs.jsonl"),
+    )
+    .unwrap();
+    let now = now_str();
+    let mk_acc = |id: &str, tag: &str| AccountRecord {
+        id: id.into(),
+        session_path: format!("{id}.session"),
+        json_path: format!("{id}.json"),
+        phone: format!("+1000524{id}"),
+        fingerprint: format!("fp_{id}"),
+        name: id.into(),
+        username: id.into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec![tag.into()],
+        is_master: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_account(&mk_acc("a1", "team-a")).unwrap();
+    st.upsert_account(&mk_acc("b1", "team-b")).unwrap();
+
+    let mk_lead = |uid: i64, uname: &str, status: &str| LeadPoolEntry {
+        user_id: uid,
+        username: uname.into(),
+        name: uname.into(),
+        phone: String::new(),
+        source_group: "G".into(),
+        source: "active_sender".into(),
+        last_seen_label: "在线".into(),
+        is_premium: false,
+        tag: String::new(),
+        status: status.into(),
+        note: String::new(),
+        follow_up_count: 0,
+        last_contacted_at: String::new(),
+        last_variant: String::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_leads(&[
+        mk_lead(94001, "vip_converted", "converted"),
+        mk_lead(94002, "replied_warm", "replied"),
+        mk_lead(94003, "claimed_team_a", "new"),
+        mk_lead(94004, "claimed_team_b", "new"),
+        mk_lead(94005, "fresh_cold", "new"),
+    ])
+    .unwrap();
+    // Claim 94003 on team-a account and 94004 on team-b account
+    st.upsert_dialog_note(&DialogNoteRecord {
+        account_id: "a1".into(),
+        dialog_id: 94003,
+        assignee: "alice".into(),
+        note: "谈单中".into(),
+        status: "following".into(),
+        follow_up_at: String::new(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+    st.upsert_dialog_note(&DialogNoteRecord {
+        account_id: "b1".into(),
+        dialog_id: 94004,
+        assignee: "bob".into(),
+        note: "B组谈单".into(),
+        status: "following".into(),
+        follow_up_at: String::new(),
+        updated_at: now.clone(),
+    })
+    .unwrap();
+
+    let targets: Vec<String> = vec![
+        "@vip_converted".into(),
+        "@replied_warm".into(),
+        "@claimed_team_a".into(),
+        "@claimed_team_b".into(),
+        "@fresh_cold".into(),
+    ];
+
+    // 1. Cold mode (followup_mode=false) STILL blocks converted & replied leads AND active claimed customers
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let res_adm = evaluate_direct_list_precheck(
+        &st,
+        &admin,
+        &targets,
+        &["a1".into()],
+        true,
+        false,
+        0,
+    )
+    .unwrap();
+    assert_eq!(res_adm["crm_completed_count"].as_u64(), Some(2));
+    assert_eq!(res_adm["active_claimed_count"].as_u64(), Some(2));
+    assert_eq!(res_adm["clean_count"].as_u64(), Some(1));
+    assert_eq!(res_adm["clean_targets"][0], "@fresh_cold");
+
+    // 2. Scoped operator (team-a only) does NOT see team-b's inbox claim (RBAC isolation)
+    let op_a = AuthPrincipal {
+        username: "op_a".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["team-a".into()],
+    };
+    let res_op = evaluate_direct_list_precheck(
+        &st,
+        &op_a,
+        &targets,
+        &["a1".into()],
+        true,
+        false,
+        0,
+    )
+    .unwrap();
+    assert_eq!(res_op["crm_completed_count"].as_u64(), Some(2));
+    assert_eq!(res_op["active_claimed_count"].as_u64(), Some(1));
+    assert_eq!(res_op["clean_count"].as_u64(), Some(2));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round525_wave276_scheduled_job_consecutive_failure_circuit_breaker() {
+    use crate::models::ScheduledJob;
+    use crate::scheduler::{
+        clear_scheduled_job_fail_streak, execute_scheduled_job, load_scheduled_job_fail_streaks,
+        prune_scheduled_job_fail_streaks, SCHEDULED_JOB_AUTO_PAUSE_THRESHOLD,
+    };
+    use crate::tasks::TaskManager;
+    use crate::HistoryClientPool;
+    use std::sync::Arc;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "tg_tool_round525_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Arc::new(
+        Storage::open(
+            tmp.join("panel.sqlite3"),
+            tmp.join("dedup.sqlite3"),
+            tmp.join("logs.jsonl"),
+        )
+        .unwrap(),
+    );
+    let pool = Arc::new(HistoryClientPool::new());
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let tasks = TaskManager::new(
+        Arc::clone(&st),
+        tmp.join("uploads"),
+        Arc::clone(&pool),
+        sse_tx,
+    );
+    let now = now_str();
+    // Daily job with invalid/unsupported job_type so execute_scheduled_job returns deterministic Err
+    let job = ScheduledJob {
+        id: "sched_cb_525".into(),
+        name: "连败熔断测试计划".into(),
+        job_type: "invalid_test_type".into(),
+        schedule_kind: "daily".into(),
+        run_at: String::new(),
+        daily_time: "09:00".into(),
+        enabled: true,
+        payload: serde_json::json!({}),
+        last_run_at: String::new(),
+        last_status: String::new(),
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    st.upsert_scheduled_job(&job).unwrap();
+
+    // Failures 1 & 2 keep enabled=true and increment consecutive_failures (simulate next-day due runs)
+    for expected in 1..SCHEDULED_JOB_AUTO_PAUSE_THRESHOLD {
+        let mut due_job = st.get_scheduled_job(&job.id).unwrap().unwrap();
+        due_job.last_run_at = "2020-01-01 00:00:00".into();
+        due_job.daily_time = "00:00".into();
+        st.upsert_scheduled_job(&due_job).unwrap();
+
+        let r = execute_scheduled_job(&due_job, &st, &tasks, false);
+        assert!(r.is_err());
+        let saved = st.get_scheduled_job(&job.id).unwrap().unwrap();
+        assert!(saved.enabled, "must stay enabled on failure #{expected}");
+        assert_eq!(
+            load_scheduled_job_fail_streaks(&st).get(&job.id).copied(),
+            Some(expected)
+        );
+    }
+
+    // Failure #3 (next day) trips circuit breaker -> auto-disables daily job and records clear status
+    let mut due_job3 = st.get_scheduled_job(&job.id).unwrap().unwrap();
+    due_job3.last_run_at = "2020-01-01 00:00:00".into();
+    due_job3.daily_time = "00:00".into();
+    st.upsert_scheduled_job(&due_job3).unwrap();
+    let r3 = execute_scheduled_job(&due_job3, &st, &tasks, false);
+    assert!(r3.is_err());
+    let tripped = st.get_scheduled_job(&job.id).unwrap().unwrap();
+    assert!(!tripped.enabled, "daily job must auto-pause on 3rd consecutive failure");
+    assert!(tripped.last_status.contains("连续失败 3 次已自动熔断暂停"));
+    assert_eq!(
+        load_scheduled_job_fail_streaks(&st).get(&job.id).copied(),
+        Some(3)
+    );
+
+    // System diagnostics surfaces circuit-broken scheduled job as error even though enabled=false
+    let diag = crate::api::system::evaluate_system_diagnostics(
+        &crate::api::system::SystemDiagnosticsInput {
+            is_admin: true,
+            total_accounts: 2,
+            healthy_accounts: 2,
+            auto_backup_enabled: true,
+            failed_schedules: 1,
+            circuit_broken_schedules: 1,
+            ..Default::default()
+        },
+    );
+    let ts_check = diag
+        .checks
+        .iter()
+        .find(|c| c.key == "tasks_schedules")
+        .unwrap();
+    assert_eq!(ts_check.level, "error");
+    assert!(ts_check.summary.contains("连败已自动熔断暂停"));
+
+    // Clear & prune helpers work cleanly
+    clear_scheduled_job_fail_streak(&st, &job.id);
+    assert!(load_scheduled_job_fail_streaks(&st).get(&job.id).is_none());
+    crate::scheduler::record_scheduled_job_fail_streak(&st, "orphan_id");
+    prune_scheduled_job_fail_streaks(&st, &["orphan_id".into()]);
+    assert!(load_scheduled_job_fail_streaks(&st).get("orphan_id").is_none());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round526_wave278_engager_ai_script_dedup_merge() {
+    use crate::notify::merge_generated_engage_scripts;
+
+    let existing = vec![
+        "大家早安，今天有什么新动态？".into(),
+        "周末安排怎么样".into(),
+    ];
+    let generated = vec![
+        "1. 大家早安！今天有什么新动态".into(), // normalized duplicate of existing[0]
+        "2. \"这周行情波动好大，大家都在看什么？\"".into(),
+        "- 下午茶时间到了，摸鱼打卡一下".into(),
+        "下午茶时间到了摸鱼打卡一下！".into(), // duplicate within generated
+        "a".into(), // too short (<2 chars)
+        "3) 刚看到个很有意思的观点，分享一下".into(),
+    ];
+    let merged = merge_generated_engage_scripts(&existing, &generated, 8);
+    assert_eq!(merged.len(), 3);
+    assert_eq!(merged[0], "这周行情波动好大，大家都在看什么？");
+    assert_eq!(merged[1], "下午茶时间到了，摸鱼打卡一下");
+    assert_eq!(merged[2], "刚看到个很有意思的观点，分享一下");
+}
+
+#[test]
+fn test_round527_wave281_backup_restore_schedule_fail_streaks_and_proxy_patrol_parity() {
+    use crate::api::system::proxies::PROXY_PATROL_LAST_SUMMARY_META_KEY;
+    use crate::config::AppConfig;
+    use crate::scheduler::{load_scheduled_job_fail_streaks, record_scheduled_job_fail_streak};
+
+    let tmp1 = std::env::temp_dir().join(format!(
+        "tg_tool_round527_src_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let tmp2 = std::env::temp_dir().join(format!(
+        "tg_tool_round527_dst_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp1).unwrap();
+    std::fs::create_dir_all(&tmp2).unwrap();
+
+    let st1 = Storage::open(
+        tmp1.join("panel.sqlite3"),
+        tmp1.join("dedup.sqlite3"),
+        tmp1.join("logs.jsonl"),
+    )
+    .unwrap();
+    record_scheduled_job_fail_streak(&st1, "job_alpha");
+    record_scheduled_job_fail_streak(&st1, "job_alpha");
+    let patrol = serde_json::json!({
+        "checked_at": "2026-12-27 11:45:00",
+        "total": 10,
+        "ok_count": 9,
+        "fail_count": 1,
+        "migrated_accounts": 2
+    });
+    st1.set_meta_value(PROXY_PATROL_LAST_SUMMARY_META_KEY, &patrol.to_string())
+        .unwrap();
+
+    let mut cfg1 = AppConfig::load().unwrap();
+    cfg1.data_dir = tmp1.clone();
+    let zip_bytes = st1.build_backup_zip_for_config(&cfg1).unwrap();
+
+    // Restore into clean storage
+    let st2 = Storage::open(
+        tmp2.join("panel.sqlite3"),
+        tmp2.join("dedup.sqlite3"),
+        tmp2.join("logs.jsonl"),
+    )
+    .unwrap();
+    st2.restore_from_backup_zip(&zip_bytes).unwrap();
+
+    assert_eq!(
+        load_scheduled_job_fail_streaks(&st2).get("job_alpha").copied(),
+        Some(2)
+    );
+    let restored_patrol: serde_json::Value = serde_json::from_str(
+        &st2.get_meta_value(PROXY_PATROL_LAST_SUMMARY_META_KEY)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(restored_patrol["migrated_accounts"].as_u64(), Some(2));
+    assert_eq!(restored_patrol["checked_at"], "2026-12-27 11:45:00");
+
+    let _ = std::fs::remove_dir_all(&tmp1);
+    let _ = std::fs::remove_dir_all(&tmp2);
+}
+
+#[test]
+fn test_round528_wave282_prometheus_metrics_ops_radar_and_circuit_breaker_gauges() {
+    use crate::api::system::logs_backup::{format_prometheus_metrics, SystemMetricsSnapshot};
+
+    let snap = SystemMetricsSnapshot {
+        version: "0.5.0".into(),
+        uptime_seconds: 3600,
+        db_backend: "sqlite".into(),
+        accounts_quota_exhausted: 3,
+        leads_cooling_hot: 7,
+        write_blocked_groups_total: 4,
+        write_blocked_pairs_total: 9,
+        schedules_circuit_broken: 2,
+        bot_unique_active_subscribers: 1280,
+        ..Default::default()
+    };
+    let prom = format_prometheus_metrics(&snap);
+    assert!(prom.contains("tghub_accounts_quota_exhausted 3\n"));
+    assert!(prom.contains("tghub_leads_cooling_hot 7\n"));
+    assert!(prom.contains("tghub_write_blocked_groups_total 4\n"));
+    assert!(prom.contains("tghub_write_blocked_pairs_total 9\n"));
+    assert!(prom.contains("tghub_schedules_circuit_broken 2\n"));
+    assert!(prom.contains("tghub_bot_unique_active_subscribers 1280\n"));
+}
+
+#[test]
+fn test_round529_wave289_standby_pool_depletion_radar_and_diagnostics() {
+    use crate::api::system::{
+        detect_depleted_standby_pools, evaluate_system_diagnostics, SystemDiagnosticsInput,
+    };
+    use crate::models::{
+        AccountConnection, AccountRecord, AccountRoleProfile, RelayPreset, ScheduledJob,
+    };
+
+    let mk_acc = |id: &str, status: &str, restr: &str, tag: &str| AccountRecord {
+        id: id.into(),
+        session_path: format!("{id}.session"),
+        json_path: format!("{id}.json"),
+        phone: format!("+1000529{id}"),
+        fingerprint: format!("fp_{id}"),
+        name: id.into(),
+        username: id.into(),
+        status: status.into(),
+        about: None,
+        restriction_status: restr.into(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec![tag.into()],
+        is_master: false,
+        created_at: "2024-01-01 00:00:00".into(),
+        updated_at: "2024-01-01 00:00:00".into(),
+    };
+
+    let accounts = vec![
+        // standby_ok has 1 healthy account -> healthy pool
+        mk_acc("a1", "可用", "", "standby_ok"),
+        // standby_dead only has 1 frozen account and 1 permanently restricted account -> depleted!
+        mk_acc("a2", "疑似冻结", "", "standby_dead"),
+        mk_acc("a3", "可用", "永久受限", "standby_dead"),
+    ];
+    let sched = ScheduledJob {
+        id: "s1".into(),
+        name: "每日群发".into(),
+        job_type: "broadcast".into(),
+        schedule_kind: "daily".into(),
+        run_at: String::new(),
+        daily_time: "09:00".into(),
+        enabled: true,
+        payload: serde_json::json!({ "standby_tag": "#standby_dead" }),
+        last_run_at: String::new(),
+        last_status: String::new(),
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+    let relay = RelayPreset {
+        id: "rp1".into(),
+        name: "新闻搬运".into(),
+        sources: vec![],
+        targets: vec![],
+        poll_interval_secs: 15,
+        send_interval: 3,
+        send_interval_max: Some(6),
+        include_keywords: vec![],
+        exclude_keywords: vec![],
+        replacements: vec![],
+        strip_links: false,
+        prepend_header: String::new(),
+        append_footer: String::new(),
+        drop_author: false,
+        ai_rewrite: false,
+        ai_prompt: String::new(),
+        no_webpage: false,
+        silent: false,
+        active_start: None,
+        active_end: None,
+        standby_tag: "standby_dead".into(),
+        backfill_count: 0,
+        skip_forwarded: false,
+        skip_media_only: false,
+        require_media: false,
+        dedup_window_mins: 0,
+        min_text_len: 0,
+        publish_bot_id: String::new(),
+        publish_bot_targets: vec![],
+        publish_bot_buttons: vec![],
+        publish_bot_protect_content: false,
+        publish_bot_pin_after_send: false,
+        publish_bot_auto_delete_after_mins: 0,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+    let role = AccountRoleProfile {
+        id: "r1".into(),
+        name: "拉群专员".into(),
+        role_type: "inviter".into(),
+        enabled: true,
+        standby_tag: "standby_ok".into(),
+        invite_standby_tag: "standby_empty".into(),
+        ..Default::default()
+    };
+
+    let depleted = detect_depleted_standby_pools(&accounts, &[sched], &[relay], &[], &[role]);
+    // standby_dead has 2 consumers (sched + relay), standby_empty has 1 consumer (role), standby_ok is healthy
+    assert_eq!(depleted.len(), 2);
+    assert_eq!(depleted[0], ("standby_dead".to_string(), 2));
+    assert_eq!(depleted[1], ("standby_empty".to_string(), 1));
+
+    let diag = evaluate_system_diagnostics(&SystemDiagnosticsInput {
+        is_admin: true,
+        total_accounts: 3,
+        healthy_accounts: 2,
+        auto_backup_enabled: true,
+        depleted_standby_pools: 2,
+        depleted_standby_tags: vec!["standby_dead".into(), "standby_empty".into()],
+        ..Default::default()
+    });
+    let radar = diag
+        .checks
+        .iter()
+        .find(|c| c.key == "live_ops_radar")
+        .unwrap();
+    assert_eq!(radar.level, "warn");
+    assert_eq!(radar.action_tab, "accounts");
+    assert!(radar.summary.contains("2 个在用热备替补池已无健康可用号"));
+    assert!(radar.summary.contains("#standby_dead"));
+
+    let snap = crate::api::system::logs_backup::SystemMetricsSnapshot {
+        standby_pools_depleted: 2,
+        ..Default::default()
+    };
+    let prom = crate::api::system::logs_backup::format_prometheus_metrics(&snap);
+    assert!(prom.contains("tghub_standby_pools_depleted 2"));
+}
+
+#[test]
+fn test_round530_wave291_account_write_blocks_map_isolation_and_clear() {
+    let dir = std::env::temp_dir().join(format!("tg_w291_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let storage = Storage::open(
+        dir.join("panel.db"),
+        dir.join("dedup.db"),
+        dir.join("logs.txt"),
+    )
+    .unwrap();
+
+    storage
+        .record_engage_write_block("acc_a", -100111, "CHAT_WRITE_FORBIDDEN")
+        .unwrap();
+    storage
+        .record_engage_write_block("acc_a", -100222, "USER_BANNED_IN_CHANNEL")
+        .unwrap();
+    storage
+        .record_engage_write_block("acc_b", -100111, "CHAT_SEND_PLAIN_FORBIDDEN")
+        .unwrap();
+
+    let map_a = crate::api::accounts::security_groups::account_write_blocks_map(&storage, "acc_a");
+    assert_eq!(map_a.len(), 2);
+    assert_eq!(
+        map_a.get("-100111").map(String::as_str),
+        Some("CHAT_WRITE_FORBIDDEN")
+    );
+    assert_eq!(
+        map_a.get("-100222").map(String::as_str),
+        Some("USER_BANNED_IN_CHANNEL")
+    );
+
+    let map_b = crate::api::accounts::security_groups::account_write_blocks_map(&storage, "acc_b");
+    assert_eq!(map_b.len(), 1);
+    assert_eq!(
+        map_b.get("-100111").map(String::as_str),
+        Some("CHAT_SEND_PLAIN_FORBIDDEN")
+    );
+
+    let cleared = storage
+        .clear_engage_write_blocks(&[("acc_a".into(), -100111)])
+        .unwrap();
+    assert_eq!(cleared, 1);
+    let map_a2 = crate::api::accounts::security_groups::account_write_blocks_map(&storage, "acc_a");
+    assert_eq!(map_a2.len(), 1);
+    assert!(!map_a2.contains_key("-100111"));
+    assert!(map_a2.contains_key("-100222"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_round531_wave293_self_heal_log_preset_filter_and_validation() {
+    use crate::api::system::logs_backup::{LogsQuery, validate_log_filter};
+
+    let q = LogsQuery {
+        limit: Some(50),
+        phone: None,
+        state: None,
+        operator: None,
+        preset: Some("self_heal".into()),
+        date_from: None,
+        date_to: None,
+        q: None,
+    };
+    let filter = validate_log_filter(&q).expect("self_heal preset must be accepted");
+    assert_eq!(filter.preset.as_deref(), Some("self_heal"));
+
+    let dir = std::env::temp_dir().join(format!("tg_w293_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let storage = Storage::open(
+        dir.join("panel.db"),
+        dir.join("dedup.db"),
+        dir.join("logs.jsonl"),
+    )
+    .unwrap();
+
+    storage
+        .append_log("-", "定时计划连败自动熔断", "异常", "连续失败 3 次已自动暂停")
+        .unwrap();
+    storage
+        .append_log("-", "代理池定时巡检自愈", "成功", "坏节点 2 / 自动迁移 3 号")
+        .unwrap();
+    storage
+        .append_log("+10001", "群发消息", "成功", "正常群发不应命中 self_heal")
+        .unwrap();
+
+    let matched = storage.query_logs(&filter, 100).unwrap();
+    assert_eq!(matched.len(), 2);
+    assert!(matched.iter().any(|e| e.op.contains("熔断")));
+    assert!(matched.iter().any(|e| e.op.contains("自愈")));
+
+    let bad_q = LogsQuery {
+        limit: None,
+        phone: None,
+        state: None,
+        operator: None,
+        preset: Some("nonexistent_preset".into()),
+        date_from: None,
+        date_to: None,
+        q: None,
+    };
+    assert!(validate_log_filter(&bad_q).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_round532_wave299_role_membership_gaps_in_diagnostics_and_report() {
+    use crate::api::system::{
+        RiskAttributionReport, SystemDiagnosticsInput, evaluate_system_diagnostics,
+        render_executive_report_csv, render_executive_report_markdown,
+    };
+
+    let diag = evaluate_system_diagnostics(&SystemDiagnosticsInput {
+        is_admin: true,
+        total_accounts: 2,
+        healthy_accounts: 2,
+        auto_backup_enabled: true,
+        total_roles: 1,
+        role_membership_gaps: 3,
+        ..Default::default()
+    });
+    let role_check = diag
+        .checks
+        .iter()
+        .find(|c| c.key == "account_roles_health")
+        .expect("account_roles_health check must exist");
+    assert_eq!(role_check.level, "warn");
+    assert!(role_check.summary.contains("3 处启用角色执行号尚未加入其负责的目标群"));
+
+    let report = RiskAttributionReport {
+        days: 7,
+        generated_at: "2026-12-27 12:00:00".into(),
+        total_accounts: 2,
+        healthy_accounts: 2,
+        restricted_accounts: 0,
+        dead_accounts: 0,
+        overall_survival_pct: 100.0,
+        proxy_batch_risk: vec![],
+        tag_survival_risk: vec![],
+        channel_summary: serde_json::json!({
+            "role_membership_gaps": 3,
+        }),
+    };
+    let md = render_executive_report_markdown(&report);
+    assert!(md.contains("账号角色执行号缺群缺口：**3** 处"));
+    let csv = render_executive_report_csv(&report);
+    assert!(csv.contains("\"role_membership_gaps\",3,0,0,0,0.0%,\"attention_required\""));
+}
+
+#[test]
+fn test_round533_wave301_tag_governance_syncs_roles_and_nurture_settings() {
+    use crate::api::accounts::sync_or_count_account_tag_in_roles_and_settings;
+    use crate::api::direct::sync_or_count_lead_tag_in_roles;
+    use crate::auth::AuthPrincipal;
+    use crate::models::AccountRoleProfile;
+    use std::collections::HashSet;
+
+    let dir = std::env::temp_dir().join(format!("tg_w301_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let storage = Storage::open(
+        dir.join("panel.db"),
+        dir.join("dedup.db"),
+        dir.join("logs.jsonl"),
+    )
+    .unwrap();
+
+    let mut role = AccountRoleProfile {
+        id: "r_sync".into(),
+        name: "拉群专员".into(),
+        role_type: "inviter".into(),
+        enabled: true,
+        standby_tag: "old_standby".into(),
+        invite_standby_tag: "#OLD_STANDBY".into(),
+        invite_lead_tag: "old_vip".into(),
+        ..Default::default()
+    };
+    storage.upsert_account_role(&role).unwrap();
+
+    let mut settings = storage.get_settings().unwrap();
+    settings.auto_nurture_tag = "old_standby".into();
+    settings.auto_nurture_graduate_tag = "grad_v1".into();
+    storage.save_settings(&settings).unwrap();
+
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+
+    // 1. Delete/count mode detects role + settings refs without mutating
+    let (ur, rr, us, rs) = sync_or_count_account_tag_in_roles_and_settings(
+        &storage,
+        &admin,
+        &HashSet::new(),
+        "old_standby",
+        None,
+        false,
+        false,
+        "2026-12-27 12:00:00",
+    )
+    .unwrap();
+    assert_eq!((ur, rr, us, rs), (0, 1, 0, 1));
+
+    // 2. Rename sync updates both standby_tag / invite_standby_tag and auto_nurture_tag
+    let (ur2, rr2, us2, rs2) = sync_or_count_account_tag_in_roles_and_settings(
+        &storage,
+        &admin,
+        &HashSet::new(),
+        "old_standby",
+        Some("new_standby"),
+        true,
+        true,
+        "2026-12-27 12:01:00",
+    )
+    .unwrap();
+    assert_eq!((ur2, rr2, us2, rs2), (1, 0, 1, 0));
+
+    let reloaded_role = storage
+        .list_account_roles()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == "r_sync")
+        .unwrap();
+    assert_eq!(reloaded_role.standby_tag, "new_standby");
+    assert_eq!(reloaded_role.invite_standby_tag, "new_standby");
+    let reloaded_settings = storage.get_settings().unwrap();
+    assert_eq!(reloaded_settings.auto_nurture_tag, "new_standby");
+    assert_eq!(reloaded_settings.auto_nurture_graduate_tag, "grad_v1");
+
+    // 3. Lead tag delete count + rename sync on role.invite_lead_tag
+    let (ul0, rl0) =
+        sync_or_count_lead_tag_in_roles(&storage, "old_vip", None, "2026-12-27 12:02:00").unwrap();
+    assert_eq!((ul0, rl0), (0, 1));
+    let (ul1, rl1) = sync_or_count_lead_tag_in_roles(
+        &storage,
+        "old_vip",
+        Some("new_vip"),
+        "2026-12-27 12:03:00",
+    )
+    .unwrap();
+    assert_eq!((ul1, rl1), (1, 0));
+
+    role = storage
+        .list_account_roles()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == "r_sync")
+        .unwrap();
+    assert_eq!(role.invite_lead_tag, "new_vip");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_round534_wave302_account_delete_cleans_orphan_relay_source_health_and_prom_gaps() {
+    let dir = std::env::temp_dir().join(format!("tg_w302_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let storage = Storage::open(
+        dir.join("panel.db"),
+        dir.join("dedup.db"),
+        dir.join("logs.jsonl"),
+    )
+    .unwrap();
+
+    storage
+        .merge_relay_source_health(vec![
+            crate::models::RelaySourceHealthRecord {
+                source_key: "-100777".into(),
+                group_id: -100777,
+                topic_id: None,
+                group_title: "死源频道".into(),
+                account_id: "acc_dead".into(),
+                account_label: "死号".into(),
+                relayed_count: 0,
+                skipped_count: 0,
+                consecutive_errors: 3,
+                last_post_at: String::new(),
+                last_checked_at: "2026-12-27 10:00:00".into(),
+                last_error: "AUTH_KEY_UNREGISTERED".into(),
+            },
+            crate::models::RelaySourceHealthRecord {
+                source_key: "-100888".into(),
+                group_id: -100888,
+                topic_id: None,
+                group_title: "活源频道".into(),
+                account_id: "acc_alive".into(),
+                account_label: "活号".into(),
+                relayed_count: 5,
+                skipped_count: 0,
+                consecutive_errors: 0,
+                last_post_at: "2026-12-27 10:01:00".into(),
+                last_checked_at: "2026-12-27 10:01:00".into(),
+                last_error: String::new(),
+            },
+        ])
+        .unwrap();
+    assert_eq!(storage.list_relay_source_health().unwrap().len(), 2);
+
+    // Deleting acc_dead must purge its orphaned relay_source_health row while preserving acc_alive
+    storage.delete_accounts(&["acc_dead".to_string()]).unwrap();
+    let remaining = storage.list_relay_source_health().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].account_id, "acc_alive");
+
+    // Verify Prometheus metric for role_membership_gaps_total
+    let snap = crate::api::system::logs_backup::SystemMetricsSnapshot {
+        role_membership_gaps_total: 4,
+        ..Default::default()
+    };
+    let prom = crate::api::system::logs_backup::format_prometheus_metrics(&snap);
+    assert!(prom.contains("tghub_role_membership_gaps_total 4"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_round535_wave305_role_source_health_backup_restore_parity() {
+    let dir1 = std::env::temp_dir().join(format!("tg_w305_src_{}", uuid::Uuid::new_v4()));
+    let dir2 = std::env::temp_dir().join(format!("tg_w305_dst_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir1).unwrap();
+    std::fs::create_dir_all(&dir2).unwrap();
+
+    let src = Storage::open(
+        dir1.join("panel.db"),
+        dir1.join("dedup.db"),
+        dir1.join("logs.jsonl"),
+    )
+    .unwrap();
+    src.record_role_source_health_batch(
+        "role_col_1",
+        &[
+            ("https://bad.example/rss".into(), "rss".into(), Err("HTTP 502".into())),
+            ("https://ok.example/rss".into(), "rss".into(), Ok(12)),
+        ],
+    )
+    .unwrap();
+
+    let snap = crate::storage::SqliteStore::read_snapshot(
+        &dir1.join("panel.db"),
+        &dir1.join("dedup.db"),
+        &dir1.join("logs.jsonl"),
+    )
+    .unwrap();
+    assert_eq!(snap.role_source_health.get("role_col_1").map(Vec::len), Some(2));
+
+    let dst = Storage::open(
+        dir2.join("panel.db"),
+        dir2.join("dedup.db"),
+        dir2.join("logs.jsonl"),
+    )
+    .unwrap();
+    let applied = dst
+        .merge_role_source_health_map(snap.role_source_health)
+        .unwrap();
+    assert_eq!(applied, 2);
+    let restored = dst.list_all_role_source_health().unwrap();
+    let recs = restored.get("role_col_1").expect("role_col_1 must be restored");
+    assert_eq!(recs.len(), 2);
+    assert!(recs.iter().any(|r| r.source_key == "https://bad.example/rss" && r.consecutive_failures == 1));
+    assert!(recs.iter().any(|r| r.source_key == "https://ok.example/rss" && r.last_item_count == 12));
+
+    let _ = std::fs::remove_dir_all(&dir1);
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn test_round536_wave306_role_slot_jitter_respects_active_window_boundary() {
+    use crate::models::AccountRoleProfile;
+    use crate::tasks::workers::role_tasks::{
+        build_role_schedule_timeline, compute_effective_role_slot_secs,
+        compute_role_slot_jitter_secs, find_due_role_schedule_slot,
+    };
+
+    // Find a date where deterministic jitter for r_jit at 09:00 with ±30m is strictly negative (<= -20m)
+    let mut neg_date = String::new();
+    for day in 1..=28 {
+        let d = format!("2026-12-{day:02}");
+        if compute_role_slot_jitter_secs("r_jit", &d, "09:00", 30) <= -20 * 60 {
+            neg_date = d;
+            break;
+        }
+    }
+    assert!(!neg_date.is_empty(), "must find a negative jitter date");
+
+    let role = AccountRoleProfile {
+        id: "r_jit".into(),
+        name: "早间暖群".into(),
+        role_type: "engager".into(),
+        enabled: true,
+        schedule_enabled: true,
+        schedule_time: "09:00".into(),
+        schedule_jitter_mins: 30,
+        active_start: "09:00".into(),
+        active_end: "22:00".into(),
+        ..Default::default()
+    };
+    let slot_t = chrono::NaiveTime::from_hms_opt(9, 0, 0).unwrap();
+    let eff = compute_effective_role_slot_secs(&role, &neg_date, "09:00", slot_t);
+    // Negative jitter pulling 09:00 before 09:00 active_start must clamp to 09:00 (32400s), never drop the day
+    assert_eq!(eff, 9 * 3600);
+
+    let due_dt = chrono::NaiveDateTime::parse_from_str(
+        &format!("{neg_date} 09:02:00"),
+        "%Y-%m-%d %H:%M:%S",
+    )
+    .unwrap();
+    assert_eq!(
+        find_due_role_schedule_slot(&role, due_dt).as_deref(),
+        Some(format!("{neg_date} 09:00").as_str())
+    );
+
+    // Genuine misconfiguration (03:00 outside 09:00-22:00) must still be flagged as blocked
+    let bad_role = AccountRoleProfile {
+        id: "r_bad".into(),
+        name: "错配时间".into(),
+        role_type: "engager".into(),
+        enabled: true,
+        schedule_enabled: true,
+        schedule_time: "03:00".into(),
+        schedule_jitter_mins: 10,
+        active_start: "09:00".into(),
+        active_end: "22:00".into(),
+        ..Default::default()
+    };
+    let (slots, _) = build_role_schedule_timeline(&[bad_role], due_dt, 10);
+    assert!(slots.iter().any(|s| s.role_id == "r_bad" && s.state == "blocked"));
+}
+
+#[test]
+fn test_round537_wave311_leave_group_clears_write_block_ledger() {
+    use std::collections::HashSet;
+    use crate::models::JoinedGroupInfo;
+    use crate::tasks::workers::cleanup_left_groups_local_state;
+
+    let dir = std::env::temp_dir().join(format!(
+        "tg_panel_test_wave311_{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let storage = Storage::open(
+        dir.join("panel.db"),
+        dir.join("dedup.db"),
+        dir.join("logs.txt"),
+    )
+    .unwrap();
+
+    let mk_group = |id: i64, title: &str| JoinedGroupInfo {
+        id,
+        access_hash: Some(12345),
+        peer_kind: "channel".into(),
+        title: title.into(),
+        username: String::new(),
+        link: String::new(),
+        group_type: "群组（超级群）".into(),
+        participants_count: Some(100),
+        role: "成员".into(),
+        archived: false,
+        is_creator: false,
+        is_broadcast: false,
+        is_forum: false,
+        can_post: true,
+    };
+    storage
+        .save_joined_groups(
+            "acc_1",
+            true,
+            "",
+            &[mk_group(-100111, "MutedGroup"), mk_group(-100222, "KeepGroup")],
+        )
+        .unwrap();
+    storage
+        .record_engage_write_block("acc_1", -100111, "CHAT_WRITE_FORBIDDEN")
+        .unwrap();
+    storage
+        .record_engage_write_block("acc_1", -100222, "CHAT_SEND_PLAIN_FORBIDDEN")
+        .unwrap();
+    storage
+        .record_engage_write_block("acc_2", -100111, "CHAT_WRITE_FORBIDDEN")
+        .unwrap();
+
+    let left: HashSet<i64> = HashSet::from([-100111]);
+    let cleared = cleanup_left_groups_local_state(&storage, "acc_1", &left);
+    assert_eq!(cleared, 1);
+
+    let (_, _, _, cached) = storage.get_joined_groups_cache("acc_1").unwrap().unwrap();
+    assert_eq!(cached.len(), 1);
+    assert_eq!(cached[0].id, -100222);
+
+    let wb = storage.get_engage_write_blocks();
+    assert!(!wb.contains_key(&("acc_1".to_string(), -100111)));
+    assert!(wb.contains_key(&("acc_1".to_string(), -100222)));
+    assert!(wb.contains_key(&("acc_2".to_string(), -100111)));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_round538_wave312_collector_publish_avoids_write_blocked_and_prefers_joined() {
+    use std::collections::{HashMap, HashSet};
+    use crate::models::{AccountConnection, AccountRecord};
+    use crate::tasks::workers::role_tasks::pick_collector_publish_account;
+
+    let mk_acc = |id: &str| AccountRecord {
+        id: id.into(),
+        session_path: format!("{id}.session"),
+        json_path: format!("{id}.json"),
+        phone: format!("+1000538{id}"),
+        fingerprint: format!("fp_{id}"),
+        name: id.into(),
+        username: id.into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec![],
+        is_master: false,
+        created_at: "2024-01-01 00:00:00".into(),
+        updated_at: "2024-01-01 00:00:00".into(),
+    };
+    let healthy = vec![mk_acc("acc_1"), mk_acc("acc_2"), mk_acc("acc_3")];
+
+    let mut joined: HashMap<String, HashSet<i64>> = HashMap::new();
+    joined.insert("acc_1".into(), HashSet::from([-100999]));
+    joined.insert("acc_3".into(), HashSet::from([-100999]));
+
+    let mut wb: HashMap<(String, i64), (i64, String)> = HashMap::new();
+    // Case 1: target account acc_1 is unblocked -> picked directly
+    let p1 = pick_collector_publish_account(&healthy, "acc_1", -100999, 0, &wb, &joined);
+    assert_eq!(p1.map(|a| a.id.as_str()), Some("acc_1"));
+
+    // Case 2: acc_1 is write-blocked -> fails over to joined unblocked acc_3 (skipping unjoined acc_2)
+    wb.insert(("acc_1".into(), -100999), (1, "CHAT_WRITE_FORBIDDEN".into()));
+    let p2 = pick_collector_publish_account(&healthy, "acc_1", -100999, 0, &wb, &joined);
+    assert_eq!(p2.map(|a| a.id.as_str()), Some("acc_3"));
+
+    // Case 3: all healthy accounts write-blocked -> returns None to skip safely
+    wb.insert(("acc_2".into(), -100999), (1, "CHAT_WRITE_FORBIDDEN".into()));
+    wb.insert(("acc_3".into(), -100999), (1, "CHAT_WRITE_FORBIDDEN".into()));
+    let p3 = pick_collector_publish_account(&healthy, "acc_1", -100999, 0, &wb, &joined);
+    assert!(p3.is_none());
+}
+
+#[test]
+fn test_round539_wave317_complete_group_sync_prunes_kicked_write_blocks_and_delete_cascades() {
+    use crate::models::JoinedGroupInfo;
+
+    let dir = std::env::temp_dir().join(format!(
+        "tg_panel_test_wave317_{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let storage = Storage::open(
+        dir.join("panel.db"),
+        dir.join("dedup.db"),
+        dir.join("logs.txt"),
+    )
+    .unwrap();
+
+    let mk_group = |id: i64, title: &str| JoinedGroupInfo {
+        id,
+        access_hash: Some(54321),
+        peer_kind: "channel".into(),
+        title: title.into(),
+        username: String::new(),
+        link: String::new(),
+        group_type: "群组（超级群）".into(),
+        participants_count: Some(50),
+        role: "成员".into(),
+        archived: false,
+        is_creator: false,
+        is_broadcast: false,
+        is_forum: false,
+        can_post: true,
+    };
+
+    storage
+        .record_engage_write_block("acc_1", -100101, "CHAT_WRITE_FORBIDDEN")
+        .unwrap();
+    storage
+        .record_engage_write_block("acc_1", -100102, "USER_BANNED_IN_CHANNEL")
+        .unwrap();
+    storage
+        .record_engage_write_block("acc_2", -100102, "CHAT_WRITE_FORBIDDEN")
+        .unwrap();
+
+    // Partial sync (complete=false) must NOT prune unseen groups
+    storage
+        .save_joined_groups("acc_1", false, "partial", &[mk_group(-100101, "StillIn")])
+        .unwrap();
+    let wb_partial = storage.get_engage_write_blocks();
+    assert!(wb_partial.contains_key(&("acc_1".to_string(), -100101)));
+    assert!(wb_partial.contains_key(&("acc_1".to_string(), -100102)));
+
+    // Complete sync (complete=true) with only -100101 prunes kicked group -100102 for acc_1, keeping acc_1:-100101 and acc_2:-100102
+    storage
+        .save_joined_groups("acc_1", true, "complete", &[mk_group(-100101, "StillIn")])
+        .unwrap();
+    let wb_complete = storage.get_engage_write_blocks();
+    assert!(wb_complete.contains_key(&("acc_1".to_string(), -100101)));
+    assert!(!wb_complete.contains_key(&("acc_1".to_string(), -100102)));
+    assert!(wb_complete.contains_key(&("acc_2".to_string(), -100102)));
+
+    // Direct storage.delete_accounts cascades write-block cleanup for acc_2
+    let _ = storage.delete_accounts(&["acc_2".to_string()]).unwrap();
+    let wb_after_del = storage.get_engage_write_blocks();
+    assert!(!wb_after_del.contains_key(&("acc_2".to_string(), -100102)));
+    assert!(wb_after_del.contains_key(&("acc_1".to_string(), -100101)));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_round540_wave318_async_bot_schedule_circuit_breaker() {
+    use std::sync::Arc;
+    use crate::models::ScheduledJob;
+    use crate::scheduler::{
+        load_scheduled_job_fail_streaks, settle_async_scheduled_job_outcome,
+    };
+    use crate::tasks::TaskManager;
+    use crate::telegram::history_ops::HistoryClientPool;
+
+    let dir = std::env::temp_dir().join(format!(
+        "tg_panel_test_wave318_{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            dir.join("panel.db"),
+            dir.join("dedup.db"),
+            dir.join("logs.txt"),
+        )
+        .unwrap(),
+    );
+    let history_pool = Arc::new(HistoryClientPool::new());
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let tasks = Arc::new(TaskManager::new(
+        Arc::clone(&storage),
+        dir.join("uploads"),
+        history_pool,
+        sse_tx,
+    ));
+
+    let job = ScheduledJob {
+        id: "sched_bot_cb".into(),
+        name: "每日早报 Bot 广播".into(),
+        job_type: "bot_broadcast".into(),
+        schedule_kind: "daily".into(),
+        run_at: String::new(),
+        daily_time: "09:00".into(),
+        enabled: true,
+        payload: serde_json::json!({}),
+        last_run_at: String::new(),
+        last_status: String::new(),
+        created_at: "2026-12-01 00:00:00".into(),
+        updated_at: "2026-12-01 00:00:00".into(),
+    };
+    storage.upsert_scheduled_job(&job).unwrap();
+
+    // Shutdown interruption must not increment streak
+    let (s0, t0) = settle_async_scheduled_job_outcome(
+        &storage,
+        &tasks,
+        &job.id,
+        &job.name,
+        "bot_broadcast",
+        "daily",
+        false,
+        true,
+        true,
+        "服务停止中断",
+        "2026-12-27 09:01:00",
+    );
+    assert_eq!((s0, t0), (0, false));
+    assert_eq!(load_scheduled_job_fail_streaks(&storage).get(&job.id).copied().unwrap_or(0), 0);
+
+    // Failures 1 and 2 increment streak without disabling
+    let (s1, t1) = settle_async_scheduled_job_outcome(
+        &storage, &tasks, &job.id, &job.name, "bot_broadcast", "daily",
+        false, false, true, "完成：1 个 Bot · 目标 10 / 成功 0 / 失败 10", "2026-12-27 09:01:00",
+    );
+    assert_eq!((s1, t1), (1, false));
+    let (s2, t2) = settle_async_scheduled_job_outcome(
+        &storage, &tasks, &job.id, &job.name, "bot_broadcast", "daily",
+        false, false, true, "完成：1 个 Bot · 目标 10 / 成功 0 / 失败 10", "2026-12-28 09:01:00",
+    );
+    assert_eq!((s2, t2), (2, false));
+    assert!(storage.get_scheduled_job(&job.id).unwrap().unwrap().enabled);
+
+    // Failure 3 trips circuit breaker and disables daily job
+    let (s3, t3) = settle_async_scheduled_job_outcome(
+        &storage, &tasks, &job.id, &job.name, "bot_broadcast", "daily",
+        false, false, true, "完成：1 个 Bot · 目标 10 / 成功 0 / 失败 10", "2026-12-29 09:01:00",
+    );
+    assert_eq!((s3, t3), (3, true));
+    let paused = storage.get_scheduled_job(&job.id).unwrap().unwrap();
+    assert!(!paused.enabled);
+    assert!(paused.last_status.contains("连续失败 3 次已自动熔断暂停"));
+
+    // Subsequent successful run resets fail streak to 0
+    let (s4, t4) = settle_async_scheduled_job_outcome(
+        &storage, &tasks, &job.id, &job.name, "bot_broadcast", "daily",
+        false, false, false, "完成：1 个 Bot · 目标 10 / 成功 10 / 失败 0", "2026-12-30 09:01:00",
+    );
+    assert_eq!((s4, t4), (0, false));
+    assert_eq!(load_scheduled_job_fail_streaks(&storage).get(&job.id).copied().unwrap_or(0), 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_round541_wave320_proxy_rebalance_preserves_region_batch_affinity() {
+    use crate::api::system::proxies::plan_proxy_rebalance;
+    use crate::auth::AuthPrincipal;
+    use crate::models::{AccountConnection, AccountRecord, ConnectionMode, ProxyPoolEntry, ProxyType};
+
+    let mk_proxy = |id: &str, addr: &str, note: &str, lat: u64| ProxyPoolEntry {
+        id: id.into(),
+        name: id.into(),
+        proxy_type: ProxyType::Socks5,
+        addr: addr.into(),
+        port: 1080,
+        username: String::new(),
+        password: String::new(),
+        status: "ok".into(),
+        latency_ms: lat,
+        last_checked_at: "2026-12-27 10:00:00".into(),
+        last_error: String::new(),
+        note: note.into(),
+        created_at: "2026-12-27 10:00:00".into(),
+        updated_at: "2026-12-27 10:00:00".into(),
+    };
+    let mk_acc = |id: &str, addr: &str| AccountRecord {
+        id: id.into(),
+        session_path: format!("{id}.session"),
+        json_path: format!("{id}.json"),
+        phone: format!("+1000541{id}"),
+        fingerprint: format!("fp_{id}"),
+        name: id.into(),
+        username: id.into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection {
+            mode: ConnectionMode::Proxy,
+            proxy_type: ProxyType::Socks5,
+            addr: addr.into(),
+            port: 1080,
+            username: String::new(),
+            password: String::new(),
+            password_required: false,
+        },
+        remark: String::new(),
+        tags: vec![],
+        is_master: false,
+        created_at: "2026-12-27 00:00:00".into(),
+        updated_at: "2026-12-27 00:00:00".into(),
+    };
+
+    // Overloaded US-Resi proxy (3 accounts, cap=1) + spare US-Resi (latency 180ms) + faster HK-DC (latency 30ms)
+    let pool = vec![
+        mk_proxy("p_us_full", "10.0.0.1", "US-Resi", 90),
+        mk_proxy("p_us_spare", "10.0.0.2", "us-resi", 180),
+        mk_proxy("p_hk_fast", "10.0.0.3", "HK-DC", 30),
+    ];
+    let accounts = vec![
+        mk_acc("a1", "10.0.0.1"),
+        mk_acc("a2", "10.0.0.1"),
+        mk_acc("a3", "10.0.0.1"),
+    ];
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 0,
+        allowed_tags: vec![],
+        api_key_id: None,
+    };
+
+    let (moves, remaining) = plan_proxy_rebalance(&accounts, &pool, 1, &admin);
+    assert_eq!(remaining, 0);
+    assert_eq!(moves.len(), 2);
+    // First moved account MUST pick same-region US-Resi spare (10.0.0.2) despite HK-DC having lower latency
+    assert_eq!(moves[0].0.connection.addr, "10.0.0.2");
+    // Second moved account falls back to HK-DC (10.0.0.3) once US-Resi spare hits cap=1
+    assert_eq!(moves[1].0.connection.addr, "10.0.0.3");
+}
+
+#[test]
+fn test_round542_wave326_direct_failure_crm_feedback_archives_unreachable_and_preserves_converted() {
+    use crate::models::LeadPoolEntry;
+    use crate::tasks::workers::apply_direct_failure_crm_feedback;
+
+    let dir = std::env::temp_dir().join(format!(
+        "tg_panel_test_wave326_{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let storage = Storage::open(
+        dir.join("panel.db"),
+        dir.join("dedup.db"),
+        dir.join("logs.txt"),
+    )
+    .unwrap();
+
+    let mk_lead = |uid: i64, status: &str| LeadPoolEntry {
+        user_id: uid,
+        username: format!("u{uid}"),
+        name: format!("Lead {uid}"),
+        phone: String::new(),
+        source: "group_scrape".into(),
+        source_group: "SrcGroup".into(),
+        last_seen_label: String::new(),
+        status: status.into(),
+        tag: "VIP".into(),
+        note: String::new(),
+        is_premium: false,
+        follow_up_count: 1,
+        last_contacted_at: "2026-12-20 10:00:00".into(),
+        last_variant: String::new(),
+        created_at: "2026-12-01 00:00:00".into(),
+        updated_at: "2026-12-20 10:00:00".into(),
+    };
+    storage
+        .upsert_leads(&[
+            mk_lead(70001, "contacted"),
+            mk_lead(70002, "new"),
+            mk_lead(70003, "converted"),
+            mk_lead(70004, "contacted"),
+        ])
+        .unwrap();
+
+    // 1) Deactivated contacted lead -> auto-archived to ignored + timeline event
+    let fb1 = apply_direct_failure_crm_feedback(
+        &storage,
+        70001,
+        "对方账号已注销，无法发送消息",
+        "每日追单",
+        "+10001",
+    );
+    assert_eq!(fb1, Some("已同步归档 CRM 不可达线索"));
+    let l1 = storage.get_lead_by_user_id(70001).unwrap().unwrap();
+    assert_eq!(l1.status, "ignored");
+    assert!(l1.note.contains("对方账号已注销"));
+
+    // 2) Paid-DM Stars wall on new lead -> auto-archived to ignored
+    let fb2 = apply_direct_failure_crm_feedback(
+        &storage,
+        70002,
+        "目标开启了付费消息限制（需消耗 Telegram Stars）",
+        "每日追单",
+        "+10001",
+    );
+    assert_eq!(fb2, Some("已同步归档 CRM 不可达线索"));
+    assert_eq!(storage.get_lead_by_user_id(70002).unwrap().unwrap().status, "ignored");
+
+    // 3) Converted lead hitting privacy error MUST NOT be downgraded from converted
+    let fb3 = apply_direct_failure_crm_feedback(
+        &storage,
+        70003,
+        "对方隐私设置限制了此操作",
+        "复购触达",
+        "+10001",
+    );
+    assert_eq!(fb3, Some("已记录至 CRM 跟进轨迹"));
+    assert_eq!(storage.get_lead_by_user_id(70003).unwrap().unwrap().status, "converted");
+
+    // 4) Single-sender USER_IS_BLOCKED records timeline only, never auto-ignores lead
+    let fb4 = apply_direct_failure_crm_feedback(
+        &storage,
+        70004,
+        "对方已屏蔽当前账号，无法发送消息",
+        "每日追单",
+        "+10001",
+    );
+    assert_eq!(fb4, Some("已记录至 CRM 跟进轨迹"));
+    assert_eq!(storage.get_lead_by_user_id(70004).unwrap().unwrap().status, "contacted");
+
+    let tl1 = storage.list_lead_timeline(70001).unwrap();
+    assert!(tl1.iter().any(|ev| ev.event_type == "direct_failed"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_round543_wave330_bot_supergroup_migrate_to_chat_id_and_resilient_retry() {
+    use std::sync::{Arc, Mutex};
+    use crate::api::bots::send_bot_to_subscriber_resilient;
+    use crate::models::BotSubscriberRecord;
+    use crate::telegram::bot_ops::{BotApiError, parse_bot_api_error_from_json};
+    use tokio_util::sync::CancellationToken;
+
+    let err_json = serde_json::json!({
+        "ok": false,
+        "error_code": 400,
+        "description": "Bad Request: group chat was upgraded to a supergroup chat",
+        "parameters": {
+            "migrate_to_chat_id": -1001987654321i64
+        }
+    });
+    let parsed_err = parse_bot_api_error_from_json(&err_json, 400);
+    assert_eq!(parsed_err.code, 400);
+    assert_eq!(parsed_err.migrate_to_chat_id, Some(-1001987654321i64));
+
+    let dir = std::env::temp_dir().join(format!(
+        "tg_panel_test_wave330_{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            dir.join("panel.db"),
+            dir.join("dedup.db"),
+            dir.join("logs.txt"),
+        )
+        .unwrap(),
+    );
+
+    storage
+        .upsert_bot_subscriber(BotSubscriberRecord {
+            bot_id: "bot_m1".into(),
+            chat_id: -412345678,
+            chat_type: "group".into(),
+            title: "Core Group".into(),
+            username: String::new(),
+            start_param: "vip_src".into(),
+            tags: vec!["核心群".into()],
+            note: "重点维护".into(),
+            last_text: String::new(),
+            first_seen_at: "2026-12-01 00:00:00".into(),
+            last_seen_at: "2026-12-20 00:00:00".into(),
+            blocked: false,
+        })
+        .unwrap();
+
+    let attempted: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let cancel = CancellationToken::new();
+    let (res, eff_cid) = send_bot_to_subscriber_resilient(
+        &cancel,
+        &storage,
+        "bot_m1",
+        -412345678,
+        |target| {
+            let att = Arc::clone(&attempted);
+            async move {
+                att.lock().unwrap().push(target.clone());
+                if target == "-412345678" {
+                    Err(BotApiError {
+                        code: 400,
+                        description: "Bad Request: group chat was upgraded to a supergroup chat".into(),
+                        retry_after: None,
+                        migrate_to_chat_id: Some(-1001987654321),
+                    })
+                } else {
+                    Ok(777i64)
+                }
+            }
+        },
+    )
+    .await
+    .expect("not cancelled");
+
+    assert_eq!(res.expect("retry to migrated supergroup must succeed"), 777);
+    assert_eq!(eff_cid, -1001987654321);
+    assert_eq!(
+        *attempted.lock().unwrap(),
+        vec!["-412345678".to_string(), "-1001987654321".to_string()]
+    );
+
+    let subs = storage.list_bot_subscribers("bot_m1").unwrap();
+    assert_eq!(subs.len(), 1);
+    assert_eq!(subs[0].chat_id, -1001987654321);
+    assert_eq!(subs[0].chat_type, "supergroup");
+    assert_eq!(subs[0].tags, vec!["核心群".to_string()]);
+    assert_eq!(subs[0].note, "重点维护");
+    assert_eq!(subs[0].start_param, "vip_src");
+
+    // Also verify merge when target supergroup already exists
+    storage
+        .upsert_bot_subscriber(BotSubscriberRecord {
+            bot_id: "bot_m1".into(),
+            chat_id: -499999,
+            chat_type: "group".into(),
+            title: "Old Group".into(),
+            username: String::new(),
+            start_param: String::new(),
+            tags: vec!["旧标".into()],
+            note: String::new(),
+            last_text: String::new(),
+            first_seen_at: "2025-01-01 00:00:00".into(),
+            last_seen_at: "2026-12-10 00:00:00".into(),
+            blocked: true,
+        })
+        .unwrap();
+    assert!(storage.migrate_bot_subscriber_chat_id("bot_m1", -499999, -1001987654321).unwrap());
+    let merged = storage.list_bot_subscribers("bot_m1").unwrap();
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].chat_id, -1001987654321);
+    assert!(merged[0].tags.contains(&"核心群".to_string()));
+    assert!(merged[0].tags.contains(&"旧标".to_string()));
+    assert_eq!(merged[0].first_seen_at, "2025-01-01 00:00:00");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_round544_wave331_relay_bot_target_migration_preserves_topic_suffix() {
+    use crate::tasks::workers::rewrite_bot_relay_target_for_migration;
+
+    assert_eq!(
+        rewrite_bot_relay_target_for_migration("-412345678", -1001987654321),
+        "-1001987654321"
+    );
+    assert_eq!(
+        rewrite_bot_relay_target_for_migration("-412345678#42", -1001987654321),
+        "-1001987654321#42"
+    );
+    assert_eq!(
+        rewrite_bot_relay_target_for_migration("-412345678#0", -1001987654321),
+        "-1001987654321"
+    );
+}
+
+#[tokio::test]
+async fn test_round545_wave333_generic_bot_resilient_send_migrates_tuple_and_blocks_effective_id() {
+    use crate::api::bots::send_bot_to_subscriber_resilient;
+    use crate::models::BotSubscriberRecord;
+    use crate::storage::Storage;
+    use crate::telegram::bot_ops::BotApiError;
+    use std::sync::{Arc, Mutex};
+    use tokio_util::sync::CancellationToken;
+
+    let dir = std::env::temp_dir().join(format!("tg_tool_r545_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            dir.join("panel.db"),
+            dir.join("dedup.db"),
+            dir.join("logs.json"),
+        )
+        .unwrap(),
+    );
+    storage
+        .upsert_bot_subscriber(BotSubscriberRecord {
+            bot_id: "bot_r545".into(),
+            chat_id: -455555,
+            chat_type: "group".into(),
+            title: "Album Group".into(),
+            username: String::new(),
+            start_param: String::new(),
+            tags: vec!["相册群".into()],
+            note: String::new(),
+            last_text: String::new(),
+            first_seen_at: "2026-01-01 00:00:00".into(),
+            last_seen_at: "2026-12-01 00:00:00".into(),
+            blocked: false,
+        })
+        .unwrap();
+
+    let cancel = CancellationToken::new();
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_c = Arc::clone(&seen);
+    let (res, effective_cid) = send_bot_to_subscriber_resilient::<(Vec<i64>, Vec<String>), _, _>(
+        &cancel,
+        &storage,
+        "bot_r545",
+        -455555,
+        move |target| {
+            let s = Arc::clone(&seen_c);
+            async move {
+                s.lock().unwrap().push(target.clone());
+                if target == "-455555" {
+                    Err(BotApiError {
+                        code: 400,
+                        description: "Bad Request: group chat was upgraded to a supergroup chat".into(),
+                        retry_after: None,
+                        migrate_to_chat_id: Some(-100222333444),
+                    })
+                } else {
+                    Ok((vec![101, 102], vec!["fid1".into(), "fid2".into()]))
+                }
+            }
+        },
+    )
+    .await
+    .expect("not cancelled");
+
+    assert_eq!(effective_cid, -100222333444);
+    assert_eq!(
+        res.expect("generic tuple send should succeed on supergroup"),
+        (vec![101, 102], vec!["fid1".to_string(), "fid2".to_string()])
+    );
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec!["-455555".to_string(), "-100222333444".to_string()]
+    );
+
+    // Subsequent 403 block on effective_cid cleanly blocks the migrated row
+    storage
+        .mark_bot_subscriber_blocked("bot_r545", effective_cid, true)
+        .unwrap();
+    let subs = storage.list_bot_subscribers("bot_r545").unwrap();
+    assert_eq!(subs.len(), 1);
+    assert_eq!(subs[0].chat_id, -100222333444);
+    assert!(subs[0].blocked);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_round546_wave334_inbox_group_send_write_block_sync() {
+    use crate::api::history::sync_inbox_group_write_block;
+    use crate::storage::Storage;
+
+    let dir = std::env::temp_dir().join(format!("tg_tool_r546_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let storage = Storage::open(
+        dir.join("panel.db"),
+        dir.join("dedup.db"),
+        dir.join("logs.json"),
+    )
+    .unwrap();
+
+    // Private DM errors must never pollute group write-block ledger
+    sync_inbox_group_write_block(&storage, "acc_h1", 987654321, Some("CHAT_WRITE_FORBIDDEN"));
+    assert!(storage.get_engage_write_blocks().is_empty());
+
+    // Transient or topic-only group errors must not record whole-group write-block
+    sync_inbox_group_write_block(&storage, "acc_h1", -100555666, Some("FLOOD_WAIT_30"));
+    sync_inbox_group_write_block(&storage, "acc_h1", -100555666, Some("TOPIC_CLOSED"));
+    assert!(storage.get_engage_write_blocks().is_empty());
+
+    // Permanent group write-block error records (acc_h1, -100555666)
+    sync_inbox_group_write_block(&storage, "acc_h1", -100555666, Some("CHAT_WRITE_FORBIDDEN"));
+    let wb = storage.get_engage_write_blocks();
+    assert!(wb.contains_key(&("acc_h1".to_string(), -100555666)));
+
+    // Subsequent successful manual send to the same group self-heals the write-block ledger
+    sync_inbox_group_write_block(&storage, "acc_h1", -100555666, None);
+    assert!(!storage
+        .get_engage_write_blocks()
+        .contains_key(&("acc_h1".to_string(), -100555666)));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_round547_wave338_lead_tag_governance_syncs_invite_mark_lead_tag() {
+    use crate::api::direct::sync_or_count_lead_tag_in_roles;
+    use crate::models::AccountRoleProfile;
+    use crate::storage::Storage;
+
+    let dir = std::env::temp_dir().join(format!("tg_tool_r547_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let storage = Storage::open(
+        dir.join("panel.db"),
+        dir.join("dedup.db"),
+        dir.join("logs.json"),
+    )
+    .unwrap();
+
+    let role_filter_only = AccountRoleProfile {
+        id: "r1".into(),
+        name: "拉群1".into(),
+        role_type: "inviter".into(),
+        invite_lead_tag: "老线索".into(),
+        invite_mark_lead_tag: "已进群".into(),
+        ..Default::default()
+    };
+    storage.upsert_account_role(&role_filter_only).unwrap();
+
+    let role_mark_only = AccountRoleProfile {
+        id: "r2".into(),
+        name: "拉群2".into(),
+        role_type: "inviter".into(),
+        invite_lead_tag: "高意向".into(),
+        invite_mark_lead_tag: "老线索".into(),
+        ..Default::default()
+    };
+    storage.upsert_account_role(&role_mark_only).unwrap();
+
+    // Counting mode (delete/unsynced) finds both roles referencing either field
+    let (upd0, rem0) =
+        sync_or_count_lead_tag_in_roles(&storage, "老线索", None, "2026-12-27 12:00:00").unwrap();
+    assert_eq!(upd0, 0);
+    assert_eq!(rem0, 2);
+
+    // Rename mode updates both invite_lead_tag and invite_mark_lead_tag
+    let (upd1, rem1) = sync_or_count_lead_tag_in_roles(
+        &storage,
+        "老线索",
+        Some("新标签"),
+        "2026-12-27 12:01:00",
+    )
+    .unwrap();
+    assert_eq!(upd1, 2);
+    assert_eq!(rem1, 0);
+
+    let r1 = storage.get_account_role("r1").unwrap().unwrap();
+    let r2 = storage.get_account_role("r2").unwrap().unwrap();
+    assert_eq!(r1.invite_lead_tag, "新标签");
+    assert_eq!(r1.invite_mark_lead_tag, "已进群");
+    assert_eq!(r2.invite_lead_tag, "高意向");
+    assert_eq!(r2.invite_mark_lead_tag, "新标签");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_round548_wave339_invite_crm_feedback_and_write_block_classification() {
+    use crate::models::LeadPoolEntry;
+    use crate::storage::Storage;
+    use crate::tasks::workers::{apply_invite_skip_crm_feedback, is_invite_group_write_block_rpc};
+
+    // Write-block classification includes true mute/ban and excludes admin-only invite restriction
+    assert!(is_invite_group_write_block_rpc("CHAT_WRITE_FORBIDDEN"));
+    assert!(is_invite_group_write_block_rpc("USER_BANNED_IN_CHANNEL"));
+    assert!(is_invite_group_write_block_rpc("CHANNEL_PRIVATE"));
+    assert!(!is_invite_group_write_block_rpc("CHAT_ADMIN_REQUIRED"));
+    assert!(!is_invite_group_write_block_rpc("PEER_FLOOD"));
+
+    let dir = std::env::temp_dir().join(format!("tg_tool_r548_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let storage = Storage::open(
+        dir.join("panel.db"),
+        dir.join("dedup.db"),
+        dir.join("logs.json"),
+    )
+    .unwrap();
+
+    let mk_lead = |uid: i64, status: &str| LeadPoolEntry {
+        user_id: uid,
+        username: format!("u{uid}"),
+        name: format!("User {uid}"),
+        phone: String::new(),
+        source: "scrape".into(),
+        source_group: "Src".into(),
+        last_seen_label: "近期".into(),
+        status: status.into(),
+        tag: "待拉".into(),
+        note: String::new(),
+        is_premium: false,
+        follow_up_count: 0,
+        last_contacted_at: String::new(),
+        last_variant: String::new(),
+        created_at: "2026-12-01 00:00:00".into(),
+        updated_at: "2026-12-01 00:00:00".into(),
+    };
+    storage
+        .upsert_leads(&[
+            mk_lead(7001, "new"),
+            mk_lead(7002, "converted"),
+            mk_lead(7003, "new"),
+        ])
+        .unwrap();
+
+    // Deactivated new lead -> auto-archived to ignored + invite_unreachable timeline
+    apply_invite_skip_crm_feedback(
+        &storage,
+        7001,
+        "INPUT_USER_DEACTIVATED",
+        "目标用户已注销，跳过",
+        "@vip_group",
+        "+1000",
+        None,
+        "已入群",
+    );
+    assert_eq!(storage.get_lead_by_user_id(7001).unwrap().unwrap().status, "ignored");
+    let tl1 = storage.list_lead_timeline(7001).unwrap();
+    assert_eq!(tl1.last().unwrap().event_type, "invite_unreachable");
+
+    // Converted lead must NEVER be downgraded to ignored even on USER_ID_INVALID
+    apply_invite_skip_crm_feedback(
+        &storage,
+        7002,
+        "USER_ID_INVALID",
+        "目标用户无效或已不存在，跳过",
+        "@vip_group",
+        "+1000",
+        None,
+        "已入群",
+    );
+    assert_eq!(storage.get_lead_by_user_id(7002).unwrap().unwrap().status, "converted");
+
+    // Already participant -> advances new -> contacted, stamps role_mark_lead_tag, records timeline
+    apply_invite_skip_crm_feedback(
+        &storage,
+        7003,
+        "USER_ALREADY_PARTICIPANT",
+        "对方已在群内，跳过",
+        "@vip_group",
+        "+1000",
+        Some("role1"),
+        "已入群",
+    );
+    let l3 = storage.get_lead_by_user_id(7003).unwrap().unwrap();
+    assert_eq!(l3.status, "contacted");
+    assert_eq!(l3.tag, "已入群");
+    assert_eq!(
+        storage.list_lead_timeline(7003).unwrap().last().unwrap().event_type,
+        "invite_already_in_group"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_round549_wave342_bot_supergroup_upgrade_cascades_chat_messages_and_auto_delete() {
+    use crate::models::{BotChatMessageRecord, BotSubscriberRecord};
+    use crate::scheduler::{
+        PendingBotAutoDelete, enqueue_pending_bot_auto_delete, list_pending_bot_auto_deletes,
+    };
+    use crate::storage::Storage;
+
+    let dir = std::env::temp_dir().join(format!("tg_tool_r549_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let storage = Storage::open(
+        dir.join("panel.db"),
+        dir.join("dedup.db"),
+        dir.join("logs.json"),
+    )
+    .unwrap();
+
+    storage
+        .upsert_bot_subscriber(BotSubscriberRecord {
+            bot_id: "bot_sg1".into(),
+            chat_id: -411111,
+            chat_type: "group".into(),
+            title: "Legacy Group".into(),
+            username: String::new(),
+            start_param: String::new(),
+            tags: vec!["vip".into()],
+            note: String::new(),
+            last_text: String::new(),
+            first_seen_at: "2026-01-01 00:00:00".into(),
+            last_seen_at: "2026-12-01 00:00:00".into(),
+            blocked: false,
+        })
+        .unwrap();
+
+    let _ = storage.append_bot_chat_message(BotChatMessageRecord {
+        id: "m1".into(),
+        bot_id: "bot_sg1".into(),
+        chat_id: -411111,
+        chat_title: "Legacy Group".into(),
+        username: String::new(),
+        direction: "in".into(),
+        sender_name: "Alice".into(),
+        text: "hello".into(),
+        media_label: String::new(),
+        kind: "message".into(),
+        tg_message_id: Some(10),
+        read: false,
+        created_at: "2026-12-27 10:00:00".into(),
+    });
+
+    enqueue_pending_bot_auto_delete(
+        &storage,
+        PendingBotAutoDelete {
+            bot_id: "bot_sg1".into(),
+            chat_target: "-411111".into(),
+            message_id: 21,
+            delete_at_ts: 1_900_000_000,
+            retry_count: 0,
+        },
+    );
+    enqueue_pending_bot_auto_delete(
+        &storage,
+        PendingBotAutoDelete {
+            bot_id: "bot_sg1".into(),
+            chat_target: "-411111#99".into(),
+            message_id: 22,
+            delete_at_ts: 1_900_000_100,
+            retry_count: 0,
+        },
+    );
+
+    assert!(storage
+        .migrate_bot_subscriber_chat_id("bot_sg1", -411111, -1001888888888)
+        .unwrap());
+
+    // Live chat thread migrated cleanly without splitting
+    assert!(storage
+        .list_bot_chat_messages("bot_sg1", -411111, 50)
+        .unwrap()
+        .is_empty());
+    let new_msgs = storage
+        .list_bot_chat_messages("bot_sg1", -1001888888888, 50)
+        .unwrap();
+    assert_eq!(new_msgs.len(), 1);
+    assert_eq!(new_msgs[0].text, "hello");
+
+    // Pending bot auto-deletes migrated cleanly preserving optional #topic suffix
+    let pending = list_pending_bot_auto_deletes(&storage);
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0].chat_target, "-1001888888888");
+    assert_eq!(pending[1].chat_target, "-1001888888888#99");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_round550_wave346_daily_digest_includes_circuit_broken_and_degraded_role_sources() {
+    use crate::models::ScheduledJob;
+    use crate::notify::build_daily_digest_report;
+    use crate::storage::Storage;
+
+    let dir = std::env::temp_dir().join(format!("tg_tool_r550_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let storage = Storage::open(
+        dir.join("panel.db"),
+        dir.join("dedup.db"),
+        dir.join("logs.json"),
+    )
+    .unwrap();
+
+    storage
+        .upsert_scheduled_job(&ScheduledJob {
+            id: "sched_cb_digest".into(),
+            name: "晨间群发".into(),
+            job_type: "broadcast".into(),
+            schedule_kind: "daily".into(),
+            run_at: String::new(),
+            daily_time: "08:00".into(),
+            enabled: false,
+            payload: serde_json::json!({}),
+            last_run_at: "2026-12-27 08:00:00".into(),
+            last_status: "连续失败 3 次已自动熔断暂停：目标不可达".into(),
+            created_at: "2026-12-01 00:00:00".into(),
+            updated_at: "2026-12-27 08:00:00".into(),
+        })
+        .unwrap();
+
+    // Record 2 consecutive failures for a Collector RSS source -> degraded
+    let fail_batch = vec![(
+        "rss".to_string(),
+        "https://broken.example.com/feed.xml".to_string(),
+        Err("HTTP 502 Bad Gateway".to_string()),
+    )];
+    storage
+        .record_role_source_health_batch("role_c1", &fail_batch)
+        .unwrap();
+    storage
+        .record_role_source_health_batch("role_c1", &fail_batch)
+        .unwrap();
+
+    let (_title, body) = build_daily_digest_report(&storage).unwrap();
+    assert!(
+        body.contains("定时熔断暂停 1 条"),
+        "digest should report circuit-broken schedules, got:\n{body}"
+    );
+    assert!(
+        body.contains("收集员降级源 1 个"),
+        "digest should report degraded collector sources, got:\n{body}"
+    );
+
+    // Wave 348: verify Executive Report JSON + Markdown and Prometheus metrics expose both SLOs
+    let admin = crate::auth::AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        allowed_tags: vec![],
+        api_key_id: None,
+    };
+    storage
+        .upsert_account_role(&crate::models::AccountRoleProfile {
+            id: "role_c1".into(),
+            name: "每日早报".into(),
+            role_type: "collector".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let rep = crate::api::system::build_scoped_risk_report(&storage, &admin, 7).unwrap();
+    assert_eq!(rep.channel_summary["schedules_circuit_broken"], 1);
+    assert_eq!(rep.channel_summary["degraded_role_sources"], 1);
+    let md = crate::api::system::render_executive_report_markdown(&rep);
+    assert!(md.contains("自动熔断暂停的定时计划：**1** 条"));
+    assert!(md.contains("每日信息收集员连续报错降级信源：**1** 个"));
+
+    let prom = crate::api::system::logs_backup::format_prometheus_metrics(
+        &crate::api::system::logs_backup::SystemMetricsSnapshot {
+            degraded_role_sources_total: 3,
+            ..Default::default()
+        },
+    );
+    assert!(prom.contains("tghub_role_degraded_sources_total 3\n"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_round551_wave351_bot_supergroup_upgrade_cascades_relay_presets_and_bot_refs() {
+    let dir = std::env::temp_dir().join(format!("tg_wave351_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let storage = Storage::open(
+        dir.join("data.db"),
+        dir.join("dedup.db"),
+        dir.join("logs.jsonl"),
+    )
+    .unwrap();
+
+    // Seed managed bot pointing both admin_forward_chat_id (with forum topic) and force_sub_chat_id to old group -4001
+    storage
+        .upsert_managed_bot(&crate::models::ManagedBotRecord {
+            id: "bot_mig".into(),
+            name: "客服迁移机器人".into(),
+            token: "123456:ABCDEF_valid_token".into(),
+            admin_forward_mode: "all".into(),
+            admin_forward_chat_id: "-4001#77".into(),
+            force_sub_enabled: true,
+            force_sub_chat_id: "-4001".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    // Seed a second bot that must NOT be touched
+    storage
+        .upsert_managed_bot(&crate::models::ManagedBotRecord {
+            id: "bot_other".into(),
+            name: "其他机器人".into(),
+            token: "654321:FEDCBA_valid_token".into(),
+            admin_forward_mode: "all".into(),
+            admin_forward_chat_id: "-4001#12".into(),
+            force_sub_enabled: true,
+            force_sub_chat_id: "-4001".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Seed relay preset bound to bot_mig with old target (both bare and #topic, plus duplicate already-migrated target)
+    let mut preset = crate::models::RelayPreset {
+        id: "preset_mig".into(),
+        name: "频道搬运测试".into(),
+        publish_bot_id: "bot_mig".into(),
+        publish_bot_targets: vec![
+            "-4001".into(),
+            "-1009994001".into(),
+            "-4001#88".into(),
+            "@keep_me".into(),
+        ],
+        created_at: "2026-06-01 00:00:00".into(),
+        updated_at: "2026-06-01 00:00:00".into(),
+        ..Default::default()
+    };
+    storage.upsert_relay_preset(&preset).unwrap();
+
+    // Another preset bound to a different bot must stay untouched
+    preset.id = "preset_other".into();
+    preset.publish_bot_id = "bot_other".into();
+    preset.publish_bot_targets = vec!["-4001".into()];
+    storage.upsert_relay_preset(&preset).unwrap();
+
+    let migrated = storage
+        .migrate_bot_subscriber_chat_id("bot_mig", -4001, -1009994001)
+        .unwrap();
+    assert!(migrated, "cascade migration should report true even without subscriber row");
+
+    let bots = storage.list_managed_bots().unwrap();
+    let b1 = bots.iter().find(|b| b.id == "bot_mig").unwrap();
+    assert_eq!(b1.admin_forward_chat_id, "-1009994001#77");
+    assert_eq!(b1.force_sub_chat_id, "-1009994001");
+    let b2 = bots.iter().find(|b| b.id == "bot_other").unwrap();
+    assert_eq!(b2.admin_forward_chat_id, "-4001#12");
+    assert_eq!(b2.force_sub_chat_id, "-4001");
+
+    let presets = storage.list_relay_presets().unwrap();
+    let p1 = presets.iter().find(|p| p.id == "preset_mig").unwrap();
+    assert_eq!(
+        p1.publish_bot_targets,
+        vec!["-1009994001", "-1009994001#88", "@keep_me"],
+        "migrated targets should preserve #topic_id and deduplicate"
+    );
+    let p2 = presets.iter().find(|p| p.id == "preset_other").unwrap();
+    assert_eq!(p2.publish_bot_targets, vec!["-4001"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_round552_wave352_collector_rss_atom_html_and_canonical_url_dedup() {
+    use crate::models::CollectedInfoItem;
+    use crate::tasks::workers::role_tasks::{
+        canonicalize_collected_url, collected_item_fingerprint, extract_web_page_item,
+        parse_feed_timestamp, parse_rss_or_atom_feed,
+    };
+
+    // 1. Atom feed with enclosure/replies links BEFORE rel="alternate" + UTC/no-colon timestamps
+    let atom_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <title>Tech Radar</title>
+      <entry>
+        <title/>
+        <title>Rust 2026 Release</title>
+        <link rel="enclosure" type="image/jpeg" href="https://cdn.example.com/thumb.jpg"/>
+        <link rel="replies" type="application/atom+xml" href="https://example.com/comments.xml"/>
+        <link rel="alternate" type="text/html" href="https://example.com/posts/rust-2026/?utm_source=atom&amp;id=42#top"/>
+        <updated>2026-06-15T10:30:00+0800</updated>
+        <summary>Faster compiler and better diagnostics.</summary>
+      </entry>
+    </feed>"#;
+    let items = parse_rss_or_atom_feed(atom_xml, "fallback", 0, 10);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].title, "Rust 2026 Release", "must skip self-closing <title/>");
+    assert_eq!(
+        items[0].url,
+        "https://example.com/posts/rust-2026/?utm_source=atom&id=42#top",
+        "must prefer rel=alternate over enclosure/replies"
+    );
+    assert!(items[0].published_ts > 0, "must parse ISO without colon in offset");
+
+    // 2. RSS timestamp with UTC suffix and slash date
+    assert!(parse_feed_timestamp("Mon, 15 Jun 2026 10:30:00 UTC").is_some());
+    assert!(parse_feed_timestamp("2026/06/15").is_some());
+
+    // 3. Reverse-order <meta content="..." property="og:description"> + og:title fallback
+    let html = r#"<html><head>
+      <meta content="NextGen AI Overview" property="og:title"/>
+      <meta content="This is a detailed meta description exceeding forty characters so it leads the summary." name="description"/>
+    </head><body><p>Body snippet here.</p></body></html>"#;
+    let web_item = extract_web_page_item(html, "https://news.example.com/ai").unwrap();
+    assert_eq!(web_item.title, "NextGen AI Overview");
+    assert!(
+        web_item.summary.contains("detailed meta description"),
+        "must parse content-before-name meta tags"
+    );
+
+    // 4. Canonical URL dedup strips utm_*, fbclid, fragment, and trailing slash
+    assert_eq!(
+        canonicalize_collected_url("https://Example.com/article/?utm_source=rss&id=7&fbclid=abc#comments"),
+        "https://example.com/article?id=7"
+    );
+    let a = CollectedInfoItem {
+        source_kind: "rss".into(),
+        source_label: "FeedA".into(),
+        title: "Big News".into(),
+        summary: "Body".into(),
+        url: "https://example.com/news/1/?utm_source=rss&utm_medium=feed#sec".into(),
+        published_at: String::new(),
+        published_ts: 100,
+    };
+    let b = CollectedInfoItem {
+        url: "https://example.com/news/1?ref=twitter".into(),
+        ..a.clone()
+    };
+    assert_eq!(collected_item_fingerprint(&a), collected_item_fingerprint(&b));
+}
+
+#[test]
+fn test_round553_wave353_relay_strip_links_strips_tg_deeplinks() {
+    use crate::tasks::workers::apply_relay_body_pipeline;
+
+    let raw = "今日重磅快讯！立即加入 tg://join?invite=AbCdEf123 或 tg://resolve?domain=competitor_chan 领取福利";
+    let (cleaned, modified) = apply_relay_body_pipeline(raw, &[], &[], &[], true).unwrap();
+    assert!(modified);
+    assert!(!cleaned.contains("tg://"), "tg:// deep links must be stripped: {cleaned}");
+    assert!(!cleaned.contains("competitor_chan"));
+    assert!(cleaned.contains("今日重磅快讯"));
+}
+
+#[test]
+fn test_round554_wave355_otp_natural_language_and_forward_write_block_parity() {
+    use crate::api::history::extract_otp_from_text;
+
+    // 1. Natural-language OTP extraction must prefer labeled code over earlier stray 5-digit numbers
+    assert_eq!(
+        extract_otp_from_text("Login attempt from port 12345. Your login code is 98765. Do not share."),
+        Some("98765".to_string())
+    );
+    assert_eq!(
+        extract_otp_from_text("安全提醒（编号 11111）：您的登录验证码是 654321，切勿泄露给他人。"),
+        Some("654321".to_string())
+    );
+    assert_eq!(
+        extract_otp_from_text("Telegram verification code: 55123"),
+        Some("55123".to_string())
+    );
+    // Still ignores 777000 service ID when falling back to plain numbers
+    assert_eq!(
+        extract_otp_from_text("Message from 777000: 44332"),
+        Some("44332".to_string())
+    );
+}
+
+#[test]
+fn test_round555_wave357_profile_about_too_long_non_premium_fallback() {
+    use crate::telegram::account_ops::{is_about_too_long_error, truncate_about_for_non_premium};
+    use grammers_mtsender::{InvocationError, RpcError};
+
+    let err_too_long = InvocationError::Rpc(RpcError {
+        code: 400,
+        name: "ABOUT_TOO_LONG".into(),
+        value: None,
+        caused_by: None,
+    });
+    let err_other = InvocationError::Rpc(RpcError {
+        code: 400,
+        name: "FIRSTNAME_INVALID".into(),
+        value: None,
+        caused_by: None,
+    });
+    assert!(is_about_too_long_error(&err_too_long));
+    assert!(!is_about_too_long_error(&err_other));
+
+    // <= 70 UTF-16 units needs no fallback retry
+    assert_eq!(truncate_about_for_non_premium("Short bio under 70 chars"), None);
+
+    // 71..140 UTF-16 units (including 2-unit emojis) must safely truncate to <= 70 UTF-16 units
+    let long_bio = format!("{}🔥🔥🔥 跨境电商品牌官方客服号", "A".repeat(65));
+    let shortened = truncate_about_for_non_premium(&long_bio).expect("should shorten >70 bio");
+    assert!(
+        shortened.encode_utf16().count() <= 70,
+        "truncated bio must fit non-Premium 70 UTF-16 limit, got {}",
+        shortened.encode_utf16().count()
+    );
+    assert!(shortened.starts_with("AAAAA"));
+}
+
+#[test]
+fn test_round556_wave358_warmup_graduation_blocks_restricted_or_frozen_accounts() {
+    use crate::tasks::workers::{
+        is_account_healthy_for_warmup_graduation, record_warmup_success_and_maybe_graduate,
+    };
+
+    let dir = std::env::temp_dir().join(format!("tg_wave358_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let storage = Storage::open(
+        dir.join("data.db"),
+        dir.join("dedup.db"),
+        dir.join("logs.jsonl"),
+    )
+    .unwrap();
+
+    let mk_acc = |id: &str, status: &str, rest: &str| {
+        let acc = crate::models::AccountRecord {
+            id: id.into(),
+            session_path: format!("{id}.session"),
+            json_path: String::new(),
+            phone: format!("+1555{id}"),
+            fingerprint: format!("fp_{id}"),
+            name: id.into(),
+            username: id.into(),
+            status: status.into(),
+            about: None,
+            restriction_status: rest.into(),
+            restriction_checked_at: String::new(),
+            restriction_note: String::new(),
+            restriction_raw: String::new(),
+            restriction_until: String::new(),
+            connection: crate::models::AccountConnection::default(),
+            remark: String::new(),
+            tags: vec!["孵化中".into()],
+            is_master: false,
+            created_at: "2026-12-27 00:00:00".into(),
+            updated_at: "2026-12-27 00:00:00".into(),
+        };
+        storage.upsert_account(&acc).unwrap();
+        acc
+    };
+
+    let healthy = mk_acc("ok1", "可用", "无限制");
+    let restricted = mk_acc("rst1", "可用", "双向受限");
+    let frozen = mk_acc("frz1", "疑似冻结", "无限制");
+    let revoked = mk_acc("rev1", "登录失效", "无限制");
+
+    assert!(is_account_healthy_for_warmup_graduation(&healthy));
+    assert!(!is_account_healthy_for_warmup_graduation(&restricted));
+    assert!(!is_account_healthy_for_warmup_graduation(&frozen));
+    assert!(!is_account_healthy_for_warmup_graduation(&revoked));
+
+    // Restricted / frozen / revoked accounts increment run counter but MUST NOT graduate tags
+    let (c_rst, g_rst) =
+        record_warmup_success_and_maybe_graduate(&storage, "rst1", 1, "孵化中", "主力");
+    assert_eq!(c_rst, 1);
+    assert!(g_rst.is_none(), "restricted account must not graduate into production pool");
+    assert_eq!(storage.get_account("rst1").unwrap().unwrap().tags, vec!["孵化中"]);
+
+    let (c_frz, g_frz) =
+        record_warmup_success_and_maybe_graduate(&storage, "frz1", 1, "孵化中", "主力");
+    assert_eq!(c_frz, 1);
+    assert!(g_frz.is_none(), "frozen account must not graduate");
+
+    // Healthy account graduates immediately on threshold
+    let (c_ok, g_ok) =
+        record_warmup_success_and_maybe_graduate(&storage, "ok1", 1, "孵化中", "主力");
+    assert_eq!(c_ok, 1);
+    assert!(g_ok.is_some());
+    assert_eq!(storage.get_account("ok1").unwrap().unwrap().tags, vec!["主力"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_round557_wave361_role_rbac_bot_followup_and_smart_import_remap() {
+    use crate::api::roles::{
+        ImportAccountRolesReq, SaveAccountRoleReq, import_account_roles_inner,
+        validate_and_build_role_profile,
+    };
+
+    let dir = std::env::temp_dir().join(format!("tg_wave361_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let storage = Storage::open(
+        dir.join("data.db"),
+        dir.join("dedup.db"),
+        dir.join("logs.jsonl"),
+    )
+    .unwrap();
+
+    let mk_acc = |id: &str, tag: &str| {
+        let acc = crate::models::AccountRecord {
+            id: id.into(),
+            session_path: format!("{id}.session"),
+            json_path: String::new(),
+            phone: format!("+1666{id}"),
+            fingerprint: format!("fp_{id}"),
+            name: id.into(),
+            username: id.into(),
+            status: "可用".into(),
+            about: None,
+            restriction_status: String::new(),
+            restriction_checked_at: String::new(),
+            restriction_note: String::new(),
+            restriction_raw: String::new(),
+            restriction_until: String::new(),
+            connection: crate::models::AccountConnection::default(),
+            remark: String::new(),
+            tags: vec![tag.into()],
+            is_master: false,
+            created_at: "2026-12-27 00:00:00".into(),
+            updated_at: "2026-12-27 00:00:00".into(),
+        };
+        storage.upsert_account(&acc).unwrap();
+    };
+    mk_acc("acc_a", "team_a");
+    mk_acc("acc_b", "team_b");
+
+    // Bot belongs to team_b only
+    storage
+        .upsert_managed_bot(&crate::models::ManagedBotRecord {
+            id: "bot_b".into(),
+            name: "TeamB Bot".into(),
+            token: "999999:ABCDEF_valid_token".into(),
+            tags: vec!["team_b".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    // Engager role belongs to team_b only
+    storage
+        .upsert_account_role(&crate::models::AccountRoleProfile {
+            id: "eng_b".into(),
+            name: "TeamB Engager".into(),
+            role_type: "engager".into(),
+            account_ids: vec!["acc_b".into()],
+            ..Default::default()
+        })
+        .unwrap();
+
+    let op_a = crate::auth::AuthPrincipal {
+        username: "op_a".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        allowed_tags: vec!["team_a".into()],
+        api_key_id: None,
+    };
+
+    let base_collector = || SaveAccountRoleReq {
+        name: "TeamA Collector".into(),
+        role_type: "collector".into(),
+        enabled: true,
+        account_ids: vec!["acc_a".into()],
+        target_groups: vec![crate::models::BroadcastTarget {
+            account_id: "acc_a".into(),
+            account_label: "+1666acc_a".into(),
+            group_id: -100111,
+            group_title: "News Group".into(),
+            group_type: "超级群".into(),
+            access_hash: Some(42),
+            peer_kind: "channel".into(),
+            topic_id: None,
+        }],
+        collector_rss_urls: vec!["https://example.com/feed.xml".into()],
+        ..Default::default()
+    };
+
+    // 1. Tag-scoped operator MUST be blocked from binding another team's Bot
+    let mut r_bot = base_collector();
+    r_bot.collector_notify_bot_id = "bot_b".into();
+    assert!(
+        validate_and_build_role_profile(r_bot, None, &op_a, &storage).is_err(),
+        "scoped operator must not bind another team's bot"
+    );
+
+    // 2. Tag-scoped operator MUST be blocked from chaining another team's Engager
+    let mut r_follow = base_collector();
+    r_follow.collector_followup_role_id = "eng_b".into();
+    assert!(
+        validate_and_build_role_profile(r_follow, None, &op_a, &storage).is_err(),
+        "scoped operator must not chain another team's engager"
+    );
+
+    // 3. Cross-server import bundle: Collector listed BEFORE its paired Engager + foreign account/standby/bot refs
+    let mut imp_col = base_collector();
+    imp_col.id = Some("old_col_1".into());
+    imp_col.account_ids = vec!["foreign_acc".into()];
+    imp_col.target_groups[0].account_id = "foreign_acc".into();
+    imp_col.target_groups[0].access_hash = Some(987654);
+    imp_col.standby_tag = "team_b".into();
+    imp_col.collector_notify_bot_id = "bot_b".into();
+    imp_col.collector_followup_role_id = "old_eng_1".into();
+
+    let imp_eng = SaveAccountRoleReq {
+        id: Some("old_eng_1".into()),
+        name: "Bundled Engager".into(),
+        role_type: "engager".into(),
+        enabled: true,
+        account_ids: vec!["foreign_acc".into()],
+        target_groups: vec![crate::models::BroadcastTarget {
+            account_id: "foreign_acc".into(),
+            account_label: "Old".into(),
+            group_id: -100111,
+            group_title: "News Group".into(),
+            group_type: "超级群".into(),
+            access_hash: Some(555),
+            peer_kind: "channel".into(),
+            topic_id: None,
+        }],
+        engage_scripts: vec!["欢迎大家".into()],
+        ..Default::default()
+    };
+
+    let (imported, skipped, errors) = import_account_roles_inner(
+        &storage,
+        &op_a,
+        ImportAccountRolesReq {
+            roles: vec![imp_col, imp_eng],
+            fallback_account_ids: vec!["acc_a".into()],
+        },
+    )
+    .unwrap();
+    assert_eq!(imported, 2, "errors: {errors:?}");
+    assert_eq!(skipped, 0);
+
+    let all_roles = storage.list_account_roles().unwrap();
+    let new_eng = all_roles
+        .iter()
+        .find(|r| r.name == "Bundled Engager")
+        .unwrap();
+    let new_col = all_roles
+        .iter()
+        .find(|r| r.name == "TeamA Collector")
+        .unwrap();
+    assert_eq!(
+        new_col.collector_followup_role_id, new_eng.id,
+        "collector_followup_role_id must remap to newly imported bundled engager ID"
+    );
+    assert!(new_col.collector_notify_bot_id.is_empty(), "unauthorized bot must be stripped");
+    assert!(new_col.standby_tag.is_empty(), "unauthorized standby tag must be stripped");
+    assert_eq!(new_col.target_groups[0].account_id, "acc_a");
+    assert_eq!(
+        new_col.target_groups[0].access_hash, None,
+        "stale foreign access_hash must be cleared on account remap"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_round558_wave364_kb_bulk_import_json_fence_wrapper_and_md_codeblock() {
+    use crate::api::system::kb_apikeys::parse_kb_bulk_import;
+
+    // 1. JSON array wrapped in ```json code fence
+    let fenced_json = "```json\n[{\"title\":\"套餐价格\",\"content\":\"29U/月\",\"keywords\":[\"价格\"]}]\n```";
+    let r1 = parse_kb_bulk_import(fenced_json, "默认分类").unwrap();
+    assert_eq!(r1.len(), 1);
+    assert_eq!(r1[0].title, "套餐价格");
+    assert_eq!(r1[0].category, "默认分类");
+
+    // 2. JSON object wrapper { "entries": [...] }
+    let wrapped_obj = r#"{"entries":[{"title":"售后政策","category":"售后","content":"7x24 支持"}]}"#;
+    let r2 = parse_kb_bulk_import(wrapped_obj, "默认分类").unwrap();
+    assert_eq!(r2.len(), 1);
+    assert_eq!(r2[0].category, "售后");
+
+    // 3. Markdown FAQ containing a fenced shell code block with `# comment` MUST NOT split into a new FAQ
+    let md_with_code = "\
+## 部署命令
+关键词：部署, docker
+请按如下步骤执行：
+```bash
+# 这是一条代码注释，绝不能被误切为新 FAQ 标题
+docker compose up -d
+```
+执行完毕即可访问。
+
+## 常见问题
+直接联系人工客服。";
+    let r3 = parse_kb_bulk_import(md_with_code, "运维").unwrap();
+    assert_eq!(r3.len(), 2, "code fence # comment must not split FAQ entry: {:?}", r3);
+    assert_eq!(r3[0].title, "部署命令");
+    assert!(r3[0].content.contains("# 这是一条代码注释"));
+    assert!(r3[0].content.contains("执行完毕即可访问"));
+    assert_eq!(r3[1].title, "常见问题");
+}
+
+#[test]
+fn test_round559_wave367_broadcast_precheck_ordering_dedup_quota_and_same_acc_dup() {
+    use crate::api::broadcast::evaluate_broadcast_precheck;
+
+    let dir = std::env::temp_dir().join(format!("tg_wave367_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let storage = Storage::open(
+        dir.join("data.db"),
+        dir.join("dedup.db"),
+        dir.join("logs.jsonl"),
+    )
+    .unwrap();
+
+    let mk_acc = |id: &str| {
+        let acc = crate::models::AccountRecord {
+            id: id.into(),
+            session_path: format!("{id}.session"),
+            json_path: String::new(),
+            phone: format!("+1777{id}"),
+            fingerprint: format!("fp_{id}"),
+            name: id.into(),
+            username: id.into(),
+            status: "可用".into(),
+            about: None,
+            restriction_status: String::new(),
+            restriction_checked_at: String::new(),
+            restriction_note: String::new(),
+            restriction_raw: String::new(),
+            restriction_until: String::new(),
+            connection: crate::models::AccountConnection::default(),
+            remark: String::new(),
+            tags: vec![],
+            is_master: false,
+            created_at: "2026-12-27 00:00:00".into(),
+            updated_at: "2026-12-27 00:00:00".into(),
+        };
+        storage.upsert_account(&acc).unwrap();
+    };
+    mk_acc("a1");
+    mk_acc("a2");
+    // Record a1 muted in group -100500
+    storage
+        .record_engage_write_block("a1", -100500, "CHAT_WRITE_FORBIDDEN")
+        .unwrap();
+
+    let admin = crate::auth::AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        allowed_tags: vec![],
+        api_key_id: None,
+    };
+    let mk_tgt = |aid: &str, gid: i64, title: &str| crate::models::BroadcastTarget {
+        account_id: aid.into(),
+        account_label: aid.into(),
+        group_id: gid,
+        group_title: title.into(),
+        group_type: "超级群".into(),
+        access_hash: None,
+        peer_kind: "channel".into(),
+        topic_id: None,
+    };
+
+    // With daily_limit=1 and dedup_across_accounts=true:
+    // idx 0: a1 -> -100500 (write_blocked -> MUST report write_blocked, NOT steal quota!)
+    // idx 1: a1 -> -100600 (healthy -> consumes a1's 1 quota)
+    // idx 2: a2 -> -100600 (cross-account deduped -> MUST NOT consume a2's quota!)
+    // idx 3: a2 -> -100700 (healthy -> consumes a2's 1 quota, MUST NOT be blocked by quota_exhausted!)
+    // idx 4: a1 -> -100500 (write_blocked again, MUST report write_blocked even though a1's quota is now full!)
+    let targets = vec![
+        mk_tgt("a1", -100500, "Muted"),
+        mk_tgt("a1", -100600, "Shared"),
+        mk_tgt("a2", -100600, "Shared"),
+        mk_tgt("a2", -100700, "Own"),
+        mk_tgt("a1", -100500, "Muted2"),
+    ];
+    let res = evaluate_broadcast_precheck(&storage, &admin, &targets, true, 1).unwrap();
+    assert_eq!(res["blocking_count"], 2);
+    assert_eq!(res["healthy_ready"], 3);
+    let issues = res["issues"].as_array().unwrap();
+    assert!(issues.iter().all(|i| i["code"] == "write_blocked"), "issues={issues:?}");
+
+    // Same-account duplicate target warning
+    let dup_targets = vec![mk_tgt("a1", -100600, "G1"), mk_tgt("a1", -100600, "G1")];
+    let dup_res = evaluate_broadcast_precheck(&storage, &admin, &dup_targets, false, 10).unwrap();
+    let dup_issues = dup_res["issues"].as_array().unwrap();
+    assert!(
+        dup_issues.iter().any(|i| i["code"] == "duplicate_same_account"),
+        "expected duplicate_same_account warning: {dup_issues:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_round560_wave370_direct_list_precheck_own_account_cross_format_dup_and_restricted() {
+    use crate::api::direct::evaluate_direct_list_precheck;
+
+    let dir = std::env::temp_dir().join(format!("tg_wave370_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let storage = Storage::open(
+        dir.join("data.db"),
+        dir.join("dedup.db"),
+        dir.join("logs.jsonl"),
+    )
+    .unwrap();
+
+    let mk_acc = |id: &str, uname: &str, rest: &str| {
+        let acc = crate::models::AccountRecord {
+            id: id.into(),
+            session_path: format!("{id}.session"),
+            json_path: String::new(),
+            phone: format!("+1888{id}"),
+            fingerprint: format!("fp_{id}"),
+            name: id.into(),
+            username: uname.into(),
+            status: "可用".into(),
+            about: None,
+            restriction_status: rest.into(),
+            restriction_checked_at: String::new(),
+            restriction_note: String::new(),
+            restriction_raw: String::new(),
+            restriction_until: String::new(),
+            connection: crate::models::AccountConnection::default(),
+            remark: String::new(),
+            tags: vec![],
+            is_master: false,
+            created_at: "2026-12-27 00:00:00".into(),
+            updated_at: "2026-12-27 00:00:00".into(),
+        };
+        storage.upsert_account(&acc).unwrap();
+    };
+    mk_acc("snd_ok", "my_own_bot_acc", "无限制");
+    mk_acc("snd_rst", "my_rst_acc", "双向受限");
+
+    // Seed a CRM lead linking user_id 99100 <-> @alice_cross
+    storage
+        .upsert_leads(&[crate::models::LeadPoolEntry {
+            user_id: 99100,
+            username: "alice_cross".into(),
+            name: "Alice".into(),
+            phone: String::new(),
+            source_group: String::new(),
+            source: "manual".into(),
+            last_seen_label: String::new(),
+            is_premium: false,
+            tag: String::new(),
+            status: "new".into(),
+            note: String::new(),
+            follow_up_count: 0,
+            last_contacted_at: String::new(),
+            last_variant: String::new(),
+            created_at: "2026-12-27 00:00:00".into(),
+            updated_at: "2026-12-27 00:00:00".into(),
+        }])
+        .unwrap();
+
+    let admin = crate::auth::AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        allowed_tags: vec![],
+        api_key_id: None,
+    };
+
+    let targets = vec![
+        "@my_own_bot_acc".to_string(), // own panel account -> MUST filter out
+        "99100".to_string(),           // clean lead ID
+        "@alice_cross".to_string(),    // SAME human as 99100 -> cross-format duplicate!
+        "@fresh_external".to_string(), // clean external username
+    ];
+    let res = evaluate_direct_list_precheck(
+        &storage,
+        &admin,
+        &targets,
+        &["snd_ok".into(), "snd_rst".into()],
+        true,
+        false,
+        10,
+    )
+    .unwrap();
+    assert_eq!(res["own_account_count"], 1);
+    assert_eq!(res["duplicate_count"], 1, "cross-format id+@username must dedup");
+    assert_eq!(res["clean_count"], 2);
+    assert_eq!(res["sender_restricted_count"], 1);
+    let clean: Vec<String> = serde_json::from_value(res["clean_targets"].clone()).unwrap();
+    assert_eq!(clean, vec!["99100", "@fresh_external"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_round561_wave373_spambot_modern_and_multilingual_phrases() {
+    use crate::telegram::account_ops::classify_spambot_reply_detailed;
+
+    // 1. Modern 2025/2026 frozen account phrasing
+    let (st, note, _) = classify_spambot_reply_detailed(
+        "Your account was frozen for violating Telegram's Terms of Service.",
+    );
+    assert_eq!(st, "永久受限");
+    assert!(note.contains("冻结"));
+
+    // 2. Real SpamBot US/VoIP soft-limit wording ("I'm afraid..." + "while your account is limited")
+    let (st2, _, _) = classify_spambot_reply_detailed(
+        "Dear John, I'm afraid some Telegram users found your messages annoying. While your account is limited, you won't be able to message people who don't have your number.",
+    );
+    assert_eq!(st2, "双向受限");
+
+    // 3. Spanish & Indonesian SpamBot templates
+    assert_eq!(
+        classify_spambot_reply_detailed("¡Buenas noticias, no hay límites aplicados!").0,
+        "正常"
+    );
+    assert_eq!(
+        classify_spambot_reply_detailed("Tu cuenta está limitada actualmente.").0,
+        "双向受限"
+    );
+    assert_eq!(
+        classify_spambot_reply_detailed("Akun Anda bebas dari batasan apa pun.").0,
+        "正常"
+    );
+    assert_eq!(
+        classify_spambot_reply_detailed("Akun Anda dibatasi sementara.").0,
+        "双向受限"
+    );
+}
+
+#[test]
+fn test_round562_wave374_375_spambot_es_id_dates_and_string_session_unwrapping() {
+    use crate::telegram::account_ops::parse_spambot_release_until_with_offset;
+    use crate::telegram::session::{
+        TelethonSessionData, encode_telethon_string_session, parse_telethon_string_session,
+    };
+
+    // 1. Spanish & Indonesian SpamBot release dates (UTC+8 = 28800s)
+    assert_eq!(
+        parse_spambot_release_until_with_offset(
+            "Las limitaciones se levantarán el 15 de abril de 2026 a las 14:30 UTC.",
+            8 * 3600
+        ),
+        Some("2026-04-15 22:30".to_string())
+    );
+    assert_eq!(
+        parse_spambot_release_until_with_offset(
+            "Batasan akan otomatis dicabut pada 20 Agustus 2026 pukul 06:15 UTC.",
+            8 * 3600
+        ),
+        Some("2026-08-20 14:15".to_string())
+    );
+
+    // 2. StringSession wrapped in .env KEY="..." or quotes + trailing comma
+    let sample = TelethonSessionData {
+        dc_id: 2,
+        server_address: "149.154.167.51".into(),
+        port: 443,
+        auth_key: [0x5Au8; 256],
+    };
+    let raw = encode_telethon_string_session(&sample).unwrap();
+    let wrapped_env = format!("STRING_SESSION=\"{raw}\",");
+    let parsed_env = parse_telethon_string_session(&wrapped_env).unwrap();
+    assert_eq!(parsed_env.dc_id, 2);
+    assert_eq!(parsed_env.auth_key, [0x5Au8; 256]);
+
+    let wrapped_ticks = format!("`{raw}`;");
+    let parsed_ticks = parse_telethon_string_session(&wrapped_ticks).unwrap();
+    assert_eq!(parsed_ticks.dc_id, 2);
+    assert_eq!(parsed_ticks.auth_key, [0x5Au8; 256]);
+}
+
+#[test]
+fn test_round563_wave377_379_bot_inbox_kb_parse_mode_and_protected_group_bindings() {
+    use crate::api::bots::{build_bot_inbox_ai_kb_context, normalize_bot_inbox_parse_mode};
+    use crate::models::{
+        AccountRoleProfile, JoinedGroupInfo, KnowledgeBaseEntry, TaskKind, TaskRecord,
+    };
+    use crate::storage::Storage;
+    use serde_json::json;
+
+    // 1. Bot Inbox parse_mode validation & normalization
+    assert_eq!(normalize_bot_inbox_parse_mode("").unwrap(), "html");
+    assert_eq!(normalize_bot_inbox_parse_mode("HTML").unwrap(), "html");
+    assert_eq!(normalize_bot_inbox_parse_mode("md").unwrap(), "markdown");
+    assert_eq!(normalize_bot_inbox_parse_mode("PLAIN").unwrap(), "plain");
+    assert_eq!(normalize_bot_inbox_parse_mode("text").unwrap(), "plain");
+    assert!(normalize_bot_inbox_parse_mode("xml").is_err());
+
+    // 2. Bot Inbox AI draft KB retrieval uses relevance ranking (not blind dump-all truncation)
+    let mut all_kb: Vec<KnowledgeBaseEntry> = (1..=12)
+        .map(|i| KnowledgeBaseEntry {
+            id: format!("kb_{i}"),
+            title: format!("无关常识条目 #{i}"),
+            category: "通用".into(),
+            keywords: vec![format!("filler{i}")],
+            content: "这是一段很长的无关背景内容用于占位。".repeat(30),
+            always_include: false,
+            enabled: true,
+            priority: 100 - i,
+            created_at: "2026-12-01 00:00:00".into(),
+            updated_at: "2026-12-01 00:00:00".into(),
+        })
+        .collect();
+    all_kb.push(KnowledgeBaseEntry {
+        id: "kb_refund".into(),
+        title: "VIP 退款与售后政策".into(),
+        category: "售后".into(),
+        keywords: vec!["退款".into(), "refund".into()],
+        content: "7天无理由原路退回至 Telegram Stars 余额。".into(),
+        always_include: false,
+        enabled: true,
+        priority: 10,
+        created_at: "2026-12-01 00:00:00".into(),
+        updated_at: "2026-12-01 00:00:00".into(),
+    });
+    let ctx_hit = build_bot_inbox_ai_kb_context(
+        &all_kb,
+        "请问退款怎么办理？",
+        "告诉客户支持原路退回",
+        &[],
+    );
+    assert!(
+        ctx_hit.contains("VIP 退款与售后政策") && ctx_hit.contains("Telegram Stars"),
+        "relevant FAQ must be recalled even when placed after 12 long unrelated entries: {ctx_hit}"
+    );
+    let ctx_cat_filtered = build_bot_inbox_ai_kb_context(
+        &all_kb,
+        "请问退款怎么办理？",
+        "",
+        &["通用".into()],
+    );
+    assert!(
+        !ctx_cat_filtered.contains("VIP 退款与售后政策"),
+        "category filter must exclude FAQ outside allowed kb_categories"
+    );
+
+    // 3. collect_protected_group_bindings covers AutoReply / DirectWatch / Broadcast active tasks
+    //    plus case-insensitive URLs, private invite links, and numeric IDs on AccountRoleProfile
+    let dir = std::env::temp_dir().join(format!("tg_tool_r563_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let storage = Storage::open(
+        dir.join("panel.db"),
+        dir.join("dedup.db"),
+        dir.join("logs.json"),
+    )
+    .unwrap();
+
+    let mk_group = |id: i64, uname: &str, link: &str| JoinedGroupInfo {
+        id,
+        access_hash: Some(123),
+        peer_kind: "channel".into(),
+        title: format!("Group {id}"),
+        username: uname.into(),
+        link: link.into(),
+        group_type: "群组（超级群）".into(),
+        participants_count: Some(100),
+        role: "成员".into(),
+        archived: false,
+        is_creator: false,
+        is_broadcast: false,
+        is_forum: false,
+        can_post: true,
+    };
+    storage
+        .save_joined_groups(
+            "acc_role",
+            true,
+            "ok",
+            &[
+                mk_group(-100111, "MyUpperGroup", "https://t.me/MyUpperGroup"),
+                mk_group(-100222, "", "https://t.me/+SecretHash123"),
+            ],
+        )
+        .unwrap();
+
+    let role = AccountRoleProfile {
+        id: "role_guard".into(),
+        name: "拉群+采集护栏".into(),
+        role_type: "inviter".into(),
+        enabled: true,
+        account_ids: vec!["acc_role".into()],
+        invite_group_link: "https://t.me/+SecretHash123".into(),
+        collector_tg_channels: vec![
+            "HTTPS://T.ME/MyUpperGroup".into(),
+            "-100333".into(),
+        ],
+        ..Default::default()
+    };
+    storage.upsert_account_role(&role).unwrap();
+
+    let mk_task = |id: &str, kind: TaskKind, status: &str, config: serde_json::Value| TaskRecord {
+        id: id.into(),
+        name: format!("任务-{id}"),
+        kind,
+        status: status.into(),
+        created_at: "2026-12-27 10:00:00".into(),
+        updated_at: "2026-12-27 10:00:00".into(),
+        hold_until: 0.0,
+        summary: String::new(),
+        countdown: String::new(),
+        total: 1,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: 0,
+        config,
+        stats: json!({}),
+    };
+    storage
+        .create_task(&mk_task(
+            "t_ar",
+            TaskKind::AutoReply,
+            "执行中",
+            json!({ "group_targets": [{ "account_id": "acc_ar", "group_id": -100444 }] }),
+        ))
+        .unwrap();
+    storage
+        .create_task(&mk_task(
+            "t_watch",
+            TaskKind::DirectKeyword,
+            "执行中",
+            json!({
+                "reader_account_id": "acc_watch",
+                "group_id": -100555,
+                "extra_groups": [[-100556, "Extra"]]
+            }),
+        ))
+        .unwrap();
+    storage
+        .create_task(&mk_task(
+            "t_bc_active",
+            TaskKind::Broadcast,
+            "已中断，待继续",
+            json!({ "targets": [{ "account_id": "acc_bc", "group_id": -100666 }] }),
+        ))
+        .unwrap();
+    storage
+        .create_task(&mk_task(
+            "t_bc_done",
+            TaskKind::Broadcast,
+            "已完成",
+            json!({ "targets": [{ "account_id": "acc_bc", "group_id": -100777 }] }),
+        ))
+        .unwrap();
+
+    let protected = storage.collect_protected_group_bindings();
+    assert!(protected.contains_key(&("acc_role".into(), -100111)), "case-insensitive t.me username");
+    assert!(protected.contains_key(&("acc_role".into(), -100222)), "private +invite hash link");
+    assert!(protected.contains_key(&("acc_role".into(), -100333)), "numeric group id");
+    assert!(protected.contains_key(&("acc_ar".into(), -100444)), "active AutoReply group target");
+    assert!(protected.contains_key(&("acc_watch".into(), -100555)), "active DirectKeyword primary group");
+    assert!(protected.contains_key(&("acc_watch".into(), -100556)), "active DirectKeyword extra_groups");
+    assert!(protected.contains_key(&("acc_bc".into(), -100666)), "resumable Broadcast target");
+    assert!(
+        !protected.contains_key(&("acc_bc".into(), -100777)),
+        "completed Broadcast must NOT stay locked forever"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_round564_wave380_382_link_proxy_and_spambot_appeal_hardening() {
+    use crate::models::{GroupTargetKind, ProxyType};
+    use crate::tasks::workers::{classify_spam_appeal_outcome, is_spam_appeal_terminal_reply};
+    use crate::telegram::parser::{MessageSource, parse_group_targets, parse_message_link};
+    use crate::telegram::proxy::parse_proxy_lines;
+
+    // 1. Wave 380: CJK numbered prefixes without spaces + case-insensitive JoinChat/AddList/S + tg:// params
+    let raw_groups = "\
+1、@my_alpha_group
+2.https://t.me/JoinChat/AbCdEf999
+3)https://t.me/ADDLIST/myFolderSlug
+4）https://t.me/S/durov_news
+tg://join?INVITE=XyZ12345
+";
+    let parsed_groups = parse_group_targets(raw_groups).unwrap();
+    assert_eq!(parsed_groups.len(), 5);
+    assert_eq!(parsed_groups[0].kind, GroupTargetKind::Public);
+    assert_eq!(parsed_groups[0].value, "my_alpha_group");
+    assert_eq!(parsed_groups[1].kind, GroupTargetKind::Invite);
+    assert_eq!(parsed_groups[1].value, "AbCdEf999");
+    assert_eq!(parsed_groups[2].kind, GroupTargetKind::Folder);
+    assert_eq!(parsed_groups[2].value, "myFolderSlug");
+    assert_eq!(parsed_groups[3].kind, GroupTargetKind::Public);
+    assert_eq!(parsed_groups[3].value, "durov_news");
+    assert_eq!(parsed_groups[4].kind, GroupTargetKind::Invite);
+    assert_eq!(parsed_groups[4].value, "XyZ12345");
+
+    // Message links: wrapped quotes/punctuation + uppercase /C/ and /S/ + uppercase tg:// keys
+    match parse_message_link("「https://t.me/C/1987654321/42/999」".trim_matches(['「', '」'])).unwrap() {
+        MessageSource::ChannelId { bare_channel_id, msg_id } => {
+            assert_eq!(bare_channel_id, 1987654321);
+            assert_eq!(msg_id, 999);
+        }
+        _ => panic!("expected ChannelId"),
+    }
+    match parse_message_link("\"https://t.me/S/OfficialNews/777。\"").unwrap() {
+        MessageSource::Username { username, msg_id } => {
+            assert_eq!(username, "OfficialNews");
+            assert_eq!(msg_id, 777);
+        }
+        _ => panic!("expected Username"),
+    }
+    match parse_message_link("tg://privatepost?CHANNEL=123456&POST=88").unwrap() {
+        MessageSource::ChannelId { bare_channel_id, msg_id } => {
+            assert_eq!(bare_channel_id, 123456);
+            assert_eq!(msg_id, 88);
+        }
+        _ => panic!("expected ChannelId"),
+    }
+
+    // 2. Wave 381: Residential supplier proxy formats (scheme://host:port:user:pass, pipe/semi/space, quotes, // comments)
+    let raw_proxies = "\
+// 供应商导出清单
+1. socks5://10.20.30.40:1080:alice:p@ss:123
+\"http://50.60.70.80:8080:bob:secret\",
+91.92.93.94:1080|carol:pwd#99
+95.96.97.98:3128;dave:pass42
+99.100.101.102:1080 eve:spacepass
+";
+    let proxies = parse_proxy_lines(raw_proxies, ProxyType::Socks5).unwrap();
+    assert_eq!(proxies.len(), 5);
+    assert_eq!(proxies[0].proxy_type, ProxyType::Socks5);
+    assert_eq!(proxies[0].addr, "10.20.30.40");
+    assert_eq!(proxies[0].port, 1080);
+    assert_eq!(proxies[0].username, "alice");
+    assert_eq!(proxies[0].password, "p@ss:123");
+    assert_eq!(proxies[1].proxy_type, ProxyType::Http);
+    assert_eq!(proxies[1].username, "bob");
+    assert_eq!(proxies[1].password, "secret");
+    assert_eq!(proxies[2].username, "carol");
+    assert_eq!(proxies[2].password, "pwd#99");
+    assert_eq!(proxies[3].username, "dave");
+    assert_eq!(proxies[3].password, "pass42");
+    assert_eq!(proxies[4].username, "eve");
+    assert_eq!(proxies[4].password, "spacepass");
+
+    // 3. Wave 382: SpamBot appeal human-verification stop guard, no-limits skip & modern frozen/ES/ID phrases
+    let captcha_msg = "Please complete the captcha to confirm you are a human before submitting.";
+    assert!(is_spam_appeal_terminal_reply(captcha_msg));
+    let (st_cap, note_cap) = classify_spam_appeal_outcome(false, None, captcha_msg);
+    assert_eq!(st_cap, "失败");
+    assert!(note_cap.contains("人机验证"));
+
+    let free_msg = "Good news, no limits are currently applied to your account. You're free as a bird!";
+    assert!(is_spam_appeal_terminal_reply(free_msg));
+    assert_eq!(classify_spam_appeal_outcome(false, None, free_msg).0, "跳过");
+
+    let frozen_msg = "Your account was frozen and it is no longer possible to appeal.";
+    assert!(is_spam_appeal_terminal_reply(frozen_msg));
+    assert_eq!(classify_spam_appeal_outcome(false, None, frozen_msg).0, "失败");
+
+    assert_eq!(
+        classify_spam_appeal_outcome(false, None, "Ya enviaste una apelación que está en revisión.").0,
+        "跳过"
+    );
+    assert_eq!(
+        classify_spam_appeal_outcome(false, None, "Akun Anda tidak dapat mengajukan banding.").0,
+        "失败"
+    );
+}
+
+#[test]
+fn test_round565_wave384_385_nurture_settings_guard_and_openai_url_normalization() {
+    use crate::api::system::settings_db::validate_and_normalize_auto_nurture_settings;
+    use crate::notify::resolve_openai_chat_completions_url;
+
+    // 1. Wave 384: auto-nurture tag self-loop rejected (case-insensitive & # normalized)
+    assert!(
+        validate_and_normalize_auto_nurture_settings("#孵化中", "孵化中", &[]).is_err(),
+        "identical nurture & graduate tags must be rejected"
+    );
+    assert!(
+        validate_and_normalize_auto_nurture_settings("Warmup", "#warmup", &[]).is_err(),
+        "case-insensitive identical tags must be rejected"
+    );
+    // Rejects private invite / folder / reserved links in nurture channels
+    assert!(
+        validate_and_normalize_auto_nurture_settings(
+            "孵化中",
+            "已转正",
+            &["https://t.me/+AbCdEf".into()]
+        )
+        .is_err()
+    );
+    assert!(
+        validate_and_normalize_auto_nurture_settings(
+            "孵化中",
+            "已转正",
+            &["https://t.me/addlist/myfolder".into()]
+        )
+        .is_err()
+    );
+    // Normalizes & deduplicates valid public channels
+    let (ntag, gtag, chans) = validate_and_normalize_auto_nurture_settings(
+        "#孵化中",
+        "#已转正",
+        &[
+            "https://t.me/s/Telegram".into(),
+            "@telegram".into(),
+            "durov".into(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(ntag, "孵化中");
+    assert_eq!(gtag, "已转正");
+    assert_eq!(chans, vec!["@Telegram", "@durov"]);
+
+    // 2. Wave 385: OpenAI compatible base URL auto-completion
+    assert_eq!(
+        resolve_openai_chat_completions_url("https://api.openai.com/v1"),
+        "https://api.openai.com/v1/chat/completions"
+    );
+    assert_eq!(
+        resolve_openai_chat_completions_url("https://api.deepseek.com/v1/"),
+        "https://api.deepseek.com/v1/chat/completions"
+    );
+    assert_eq!(
+        resolve_openai_chat_completions_url("https://openrouter.ai/api/v1"),
+        "https://openrouter.ai/api/v1/chat/completions"
+    );
+    assert_eq!(
+        resolve_openai_chat_completions_url("https://dashscope.aliyuncs.com/compatible-mode/v1"),
+        "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+    );
+    assert_eq!(
+        resolve_openai_chat_completions_url("http://ollama:11434/v1"),
+        "http://ollama:11434/v1/chat/completions"
+    );
+    // Custom endpoints & already-complete endpoints remain untouched
+    assert_eq!(
+        resolve_openai_chat_completions_url("https://api.openai.com/v1/chat/completions"),
+        "https://api.openai.com/v1/chat/completions"
+    );
+    assert_eq!(
+        resolve_openai_chat_completions_url("https://my-gateway.example.com/custom-ai"),
+        "https://my-gateway.example.com/custom-ai"
+    );
+}
+
+#[tokio::test]
+async fn test_round566_waves387_391_standby_parity_warmup_self_loop_ar_sandbox_bot_identity_viewer_guard() {
+    use std::sync::Arc;
+    use crate::api::bots::resolve_bot_subscriber_identity;
+    use crate::api::direct::{TestAutoReplyRulesReq, test_auto_reply_rules};
+    use crate::api::history::{AutoAssignInboxReq, AutoAssignItem, auto_assign_inbox_dialogs};
+    use crate::api::system::detect_depleted_standby_pools;
+    use crate::api::system::templates_schedules::validate_schedule_payload;
+    use crate::auth::AuthPrincipal;
+    use crate::models::{
+        AccountConnection, AccountRecord, AutoReplyRule, BotSubscriberRecord, PanelUser,
+        ScheduledJob,
+    };
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::record_warmup_success_and_maybe_graduate;
+    use axum::{Extension, Json, extract::State};
+
+    let dir = std::env::temp_dir().join(format!("tg_w387_391_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cfg = crate::config::AppConfig::load().unwrap();
+    cfg.data_dir = dir.clone();
+    let storage = Arc::new(
+        Storage::open(
+            dir.join("panel.db"),
+            dir.join("dedup.db"),
+            dir.join("logs.txt"),
+        )
+        .unwrap(),
+    );
+
+    let mk_acc = |id: &str, status: &str, restr: &str, tags: Vec<&str>| AccountRecord {
+        id: id.into(),
+        session_path: format!("{id}.session"),
+        json_path: format!("{id}.json"),
+        phone: format!("+1000566{id}"),
+        fingerprint: format!("fp_{id}"),
+        name: id.into(),
+        username: id.into(),
+        status: status.into(),
+        about: None,
+        restriction_status: restr.into(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: tags.into_iter().map(String::from).collect(),
+        is_master: false,
+        created_at: "2024-01-01 00:00:00".into(),
+        updated_at: "2024-01-01 00:00:00".into(),
+    };
+
+    // 1. Wave 388a: detect_depleted_standby_pools parity with pick_standby_account
+    let accounts = vec![
+        mk_acc("a_unverified", "未检测", "", vec!["pool_x"]),
+        mk_acc("a_temp_restr", "可用", "限时受限", vec!["pool_x"]),
+        mk_acc("a_conn_err", "连接失败", "", vec!["pool_x"]),
+        mk_acc("a_ok", "可用", "正常", vec!["pool_ok"]),
+    ];
+    let sched_x = ScheduledJob {
+        id: "sx".into(),
+        name: "巡检".into(),
+        job_type: "broadcast".into(),
+        schedule_kind: "daily".into(),
+        run_at: String::new(),
+        daily_time: "09:00".into(),
+        enabled: true,
+        payload: serde_json::json!({ "standby_tag": "pool_x" }),
+        last_run_at: String::new(),
+        last_status: String::new(),
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+    let sched_ok = ScheduledJob {
+        id: "sok".into(),
+        payload: serde_json::json!({ "standby_tag": "pool_ok" }),
+        ..sched_x.clone()
+    };
+    let depleted = detect_depleted_standby_pools(&accounts, &[sched_x, sched_ok], &[], &[], &[]);
+    assert_eq!(depleted, vec![("pool_x".to_string(), 1)]);
+
+    // 2. Wave 388b: Warmup graduation self-loop rejected in schedule validation & guarded at runtime
+    let self_loop_payload = serde_json::json!({
+        "account_tags": ["新号"],
+        "save_note_to_self": true,
+        "graduate_after_runs": 3,
+        "graduate_remove_tag": "#NewAcc",
+        "graduate_add_tag": "newacc"
+    });
+    let err =
+        validate_schedule_payload(&cfg.uploads_dir(), "warmup", &self_loop_payload).unwrap_err();
+    assert!(err.to_string().contains("不能相同"));
+
+    // Runtime defensive guard: even if called directly with same tag in different case, never fires bogus graduation
+    let grad_acc = mk_acc("acc_grad", "可用", "正常", vec!["other", "NewAcc"]);
+    storage.upsert_account(&grad_acc).unwrap();
+    let (runs, graduated) =
+        record_warmup_success_and_maybe_graduate(&storage, "acc_grad", 1, "#newacc", "NEWACC");
+    assert_eq!(runs, 1);
+    assert!(graduated.is_none());
+
+    // 3. Wave 389: test_auto_reply_rules assignee sandbox parity (viewer + cross-tenant allowed_tags)
+    storage
+        .upsert_panel_user(&PanelUser {
+            id: "u_viewer".into(),
+            username: "audit_viewer".into(),
+            password_hash: "h".into(),
+            role: "viewer".into(),
+            enabled: true,
+            remark: String::new(),
+            token_version: 1,
+            allowed_tags: vec![],
+            created_at: "2025-01-01 00:00:00".into(),
+            updated_at: "2025-01-01 00:00:00".into(),
+        })
+        .unwrap();
+    storage
+        .upsert_panel_user(&PanelUser {
+            id: "u_team_b".into(),
+            username: "agent_b".into(),
+            password_hash: "h".into(),
+            role: "support".into(),
+            enabled: true,
+            remark: String::new(),
+            token_version: 1,
+            allowed_tags: vec!["team_b".into()],
+            created_at: "2025-01-01 00:00:00".into(),
+            updated_at: "2025-01-01 00:00:00".into(),
+        })
+        .unwrap();
+    let mk_rule = |id: &str, kw: &str, assign: &str| AutoReplyRule {
+        id: id.into(),
+        name: id.into(),
+        enabled: true,
+        priority: 10,
+        match_mode: "contains".into(),
+        keywords: vec![kw.into()],
+        exclude_keywords: vec![],
+        reply_text: "hello".into(),
+        parse_mode: "plain".into(),
+        image_path: None,
+        file_path: None,
+        no_webpage: false,
+        notify_on_hit: false,
+        cooldown_minutes: 60,
+        ai_enabled: false,
+        ai_prompt: String::new(),
+        auto_lead_tag: String::new(),
+        auto_lead_status: String::new(),
+        auto_assign_to: assign.into(),
+        scene: "all".into(),
+        account_tags: vec![],
+        kb_categories: vec![],
+        created_at: "2025-01-01 00:00:00".into(),
+        updated_at: "2025-01-01 00:00:00".into(),
+    };
+    storage
+        .upsert_auto_reply_rule(&mk_rule("r_viewer", "price", "audit_viewer"))
+        .unwrap();
+    storage
+        .upsert_auto_reply_rule(&mk_rule("r_scoped", "vip", "agent_b"))
+        .unwrap();
+
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let admin_name = cfg.admin_username.clone();
+    let state = crate::api::AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(crate::telegram::account_ops::PhoneLoginManager::new()),
+        login_limiter: Arc::new(crate::auth::LoginRateLimiter::new()),
+        token_version: Arc::new(std::sync::atomic::AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin = AuthPrincipal {
+        username: admin_name.clone(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        allowed_tags: vec![],
+        api_key_id: None,
+    };
+
+    let Json(v_res) = test_auto_reply_rules(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(TestAutoReplyRulesReq {
+            text: "what is the price?".into(),
+            scene: "dm".into(),
+            sender_name: "Alice".into(),
+            group_title: String::new(),
+            rule_ids: vec![],
+            account_tags: vec![],
+        }),
+    )
+    .await
+    .unwrap();
+    let v_actions = v_res["crm_actions"].to_string();
+    assert!(v_actions.contains("仅只读审计角色"), "got: {v_actions}");
+
+    let Json(s_res) = test_auto_reply_rules(
+        State(state.clone()),
+        Extension(admin.clone()),
+        Json(TestAutoReplyRulesReq {
+            text: "need vip access".into(),
+            scene: "dm".into(),
+            sender_name: "Bob".into(),
+            group_title: String::new(),
+            rule_ids: vec![],
+            account_tags: vec!["team_a".into()],
+        }),
+    )
+    .await
+    .unwrap();
+    let s_actions = s_res["crm_actions"].to_string();
+    assert!(s_actions.contains("无当前模拟账号分组权限"), "got: {s_actions}");
+
+    // 4. Wave 390: resolve_bot_subscriber_identity preserves real customer name & username
+    storage
+        .merge_bot_subscribers(vec![BotSubscriberRecord {
+            bot_id: "bot_1".into(),
+            chat_id: 99887766,
+            chat_type: "private".into(),
+            title: "王总 VIP".into(),
+            username: "wang_vip".into(),
+            last_text: "/start".into(),
+            start_param: String::new(),
+            blocked: false,
+            tags: vec![],
+            note: String::new(),
+            first_seen_at: "2025-01-01 00:00:00".into(),
+            last_seen_at: "2025-01-01 00:00:00".into(),
+            ..Default::default()
+        }])
+        .unwrap();
+    let (title, uname) =
+        resolve_bot_subscriber_identity(&storage, "bot_1", 99887766, "99887766");
+    assert_eq!(title, "王总 VIP");
+    assert_eq!(uname, "wang_vip");
+    let (fb_title, fb_uname) =
+        resolve_bot_subscriber_identity(&storage, "bot_1", 11223344, "11223344");
+    assert_eq!(fb_title, "11223344");
+    assert_eq!(fb_uname, "");
+
+    // 5. Wave 391: auto_assign_inbox_dialogs fallback pool MUST NOT assign live tickets to read-only viewer
+    // acc_grad has tags ["other", "NewAcc"]; agent_b is scoped to team_b, so NO support/operator fits acc_grad;
+    // audit_viewer has empty allowed_tags (global) and enabled=true, so before Wave 391 it would steal the ticket!
+    let Json(assign_res) = auto_assign_inbox_dialogs(
+        State(state),
+        Extension(admin),
+        Json(AutoAssignInboxReq {
+            items: vec![AutoAssignItem {
+                account_id: "acc_grad".into(),
+                dialog_id: 888999,
+            }],
+            agent_usernames: vec![],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(assign_res["assigned"], 1);
+    let assigned_to = assign_res["updated_notes"][0]["assignee"]
+        .as_str()
+        .unwrap_or("");
+    assert_ne!(
+        assigned_to, "audit_viewer",
+        "read-only viewer must never receive auto-assigned inbox dialogs"
+    );
+    assert_eq!(assigned_to, admin_name);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_round567_waves393_394_account_roles_guards_collector_self_loop_and_engage_canonical_dedup() {
+    use crate::api::growth::canonical_post_link_key;
+    use crate::api::roles::{SaveAccountRoleReq, validate_and_build_role_profile};
+    use crate::auth::AuthPrincipal;
+    use crate::models::{AccountConnection, AccountRecord, BroadcastTarget, JoinedGroupInfo};
+    use crate::telegram::parser::parse_message_link;
+
+    let dir = std::env::temp_dir().join(format!("tg_w393_394_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let storage = Storage::open(
+        dir.join("panel.db"),
+        dir.join("dedup.db"),
+        dir.join("logs.txt"),
+    )
+    .unwrap();
+    let acc = AccountRecord {
+        id: "acc_r393".into(),
+        session_path: "a.session".into(),
+        json_path: "a.json".into(),
+        phone: "+10003930001".into(),
+        fingerprint: "fp_r393".into(),
+        name: "R393".into(),
+        username: "r393_acc".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: "正常".into(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec!["ops".into()],
+        is_master: false,
+        created_at: "2025-01-01 00:00:00".into(),
+        updated_at: "2025-01-01 00:00:00".into(),
+    };
+    storage.upsert_account(&acc).unwrap();
+    storage
+        .save_joined_groups(
+            "acc_r393",
+            true,
+            "完整同步",
+            &[JoinedGroupInfo {
+                id: -1001234567890,
+                access_hash: Some(998877),
+                peer_kind: "channel".into(),
+                title: "官方快讯频道".into(),
+                group_type: "频道".into(),
+                username: "official_news_cn".into(),
+                link: "https://t.me/official_news_cn".into(),
+                participants_count: Some(500),
+                role: "管理员".into(),
+                archived: false,
+                is_creator: false,
+                is_broadcast: true,
+                can_post: true,
+                is_forum: false,
+            }],
+        )
+        .unwrap();
+
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        allowed_tags: vec![],
+        api_key_id: None,
+    };
+    let target_news = BroadcastTarget {
+        account_id: "acc_r393".into(),
+        account_label: "R393".into(),
+        group_id: -1001234567890,
+        group_title: "官方快讯频道".into(),
+        group_type: "频道".into(),
+        access_hash: Some(998877),
+        peer_kind: "channel".into(),
+        topic_id: None,
+    };
+
+    // 1. Half-filled active window rejected
+    let half_win = SaveAccountRoleReq {
+        name: "暖群员".into(),
+        role_type: "engager".into(),
+        account_ids: vec!["acc_r393".into()],
+        target_groups: vec![target_news.clone()],
+        active_start: "09:00".into(),
+        active_end: String::new(),
+        ..Default::default()
+    };
+    assert!(
+        validate_and_build_role_profile(half_win, None, &admin, &storage)
+            .unwrap_err()
+            .to_string()
+            .contains("同时填写")
+    );
+
+    // 2. Engager interval_max < interval_min rejected
+    let bad_iv = SaveAccountRoleReq {
+        name: "暖群员".into(),
+        role_type: "engager".into(),
+        account_ids: vec!["acc_r393".into()],
+        target_groups: vec![target_news.clone()],
+        engage_interval_min: Some(60),
+        engage_interval_max: Some(20),
+        ..Default::default()
+    };
+    assert!(
+        validate_and_build_role_profile(bad_iv, None, &admin, &storage)
+            .unwrap_err()
+            .to_string()
+            .contains("不能小于下限")
+    );
+
+    // 3. Inviter private +hash invite_group_link rejected
+    let bad_inv_link = SaveAccountRoleReq {
+        name: "拉群专员".into(),
+        role_type: "inviter".into(),
+        account_ids: vec!["acc_r393".into()],
+        invite_group_link: "https://t.me/+PrivateInviteHash".into(),
+        invite_targets: vec!["@alice_tg".into()],
+        ..Default::default()
+    };
+    assert!(
+        validate_and_build_role_profile(bad_inv_link, None, &admin, &storage)
+            .unwrap_err()
+            .to_string()
+            .contains("拉群目标群标识无效")
+    );
+
+    // 4. Collector invalid Telegram source channel rejected
+    let bad_src = SaveAccountRoleReq {
+        name: "每日早报".into(),
+        role_type: "collector".into(),
+        account_ids: vec!["acc_r393".into()],
+        target_groups: vec![target_news.clone()],
+        collector_tg_channels: vec!["https://t.me/+PrivateHash".into()],
+        ..Default::default()
+    };
+    assert!(
+        validate_and_build_role_profile(bad_src, None, &admin, &storage)
+            .unwrap_err()
+            .to_string()
+            .contains("格式无效")
+    );
+
+    // 5. Collector self-loop blocked (by numeric t.me/c/<id> AND by cached username)
+    let self_loop_id = SaveAccountRoleReq {
+        name: "每日早报".into(),
+        role_type: "collector".into(),
+        account_ids: vec!["acc_r393".into()],
+        target_groups: vec![target_news.clone()],
+        collector_tg_channels: vec!["https://t.me/c/1234567890".into()],
+        ..Default::default()
+    };
+    assert!(
+        validate_and_build_role_profile(self_loop_id, None, &admin, &storage)
+            .unwrap_err()
+            .to_string()
+            .contains("自抓自发")
+    );
+
+    let self_loop_uname = SaveAccountRoleReq {
+        name: "每日早报".into(),
+        role_type: "collector".into(),
+        account_ids: vec!["acc_r393".into()],
+        target_groups: vec![target_news.clone()],
+        collector_tg_channels: vec!["https://t.me/s/OFFICIAL_NEWS_CN".into()],
+        ..Default::default()
+    };
+    assert!(
+        validate_and_build_role_profile(self_loop_uname, None, &admin, &storage)
+            .unwrap_err()
+            .to_string()
+            .contains("自抓自发")
+    );
+
+    // Valid distinct Telegram source channels (public @chan & private t.me/c/<other>) succeed
+    let valid_collector = SaveAccountRoleReq {
+        name: "每日早报".into(),
+        role_type: "collector".into(),
+        account_ids: vec!["acc_r393".into()],
+        target_groups: vec![target_news],
+        collector_tg_channels: vec![
+            "@external_news".into(),
+            "https://t.me/c/9876543210".into(),
+        ],
+        ..Default::default()
+    };
+    assert!(validate_and_build_role_profile(valid_collector, None, &admin, &storage).is_ok());
+
+    // 6. Pure-hash malformed tags rejected
+    let bad_tag = SaveAccountRoleReq {
+        name: "拉群专员".into(),
+        role_type: "inviter".into(),
+        account_ids: vec!["acc_r393".into()],
+        invite_group_link: "@valid_group".into(),
+        invite_targets: vec!["@alice_tg".into()],
+        standby_tag: "###".into(),
+        ..Default::default()
+    };
+    assert!(validate_and_build_role_profile(bad_tag, None, &admin, &storage).is_err());
+
+    // 7. Wave 394: PostEngage canonical post link deduplication across link formats
+    let k1 = canonical_post_link_key(&parse_message_link("https://t.me/MyChannel/42").unwrap());
+    let k2 = canonical_post_link_key(
+        &parse_message_link("https://t.me/s/mychannel/42?single").unwrap(),
+    );
+    let k3 = canonical_post_link_key(
+        &parse_message_link("tg://resolve?domain=MYCHANNEL&post=42").unwrap(),
+    );
+    assert_eq!(k1, k2);
+    assert_eq!(k2, k3);
+    assert_eq!(k1, "u:mychannel:42");
+
+    let c1 = canonical_post_link_key(&parse_message_link("https://t.me/c/123456789/10").unwrap());
+    let c2 = canonical_post_link_key(
+        &parse_message_link("tg://privatepost?channel=123456789&post=10").unwrap(),
+    );
+    assert_eq!(c1, c2);
+    assert_eq!(c1, "c:123456789:10");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_round568_waves395_396_proxy_patrol_cancel_preservation_and_broadcast_auto_leave_guardrail() {
+    use std::sync::Arc;
+    use crate::api::system::proxies::{
+        PROXY_PATROL_FAIL_STREAKS_META_KEY, PROXY_PATROL_LAST_SUMMARY_META_KEY,
+        run_proxy_pool_patrol,
+    };
+    use crate::models::{
+        AccountRoleProfile, BroadcastTarget, ProxyPoolEntry, ProxyType, TaskKind, TaskRecord,
+    };
+    use crate::tasks::TaskManager;
+    use crate::tasks::workers::resolve_broadcast_auto_leave_guard;
+    use serde_json::json;
+
+    let dir = std::env::temp_dir().join(format!("tg_w395_396_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let storage = Arc::new(
+        Storage::open(
+            dir.join("panel.db"),
+            dir.join("dedup.db"),
+            dir.join("logs.txt"),
+        )
+        .unwrap(),
+    );
+
+    // 1. Wave 395: cancelled run_proxy_pool_patrol MUST preserve prior fail streaks & last summary
+    storage
+        .upsert_proxy_pool_entries(&[ProxyPoolEntry {
+            id: "px_1".into(),
+            name: "p1".into(),
+            proxy_type: ProxyType::Socks5,
+            addr: "127.0.0.1".into(),
+            port: 1080,
+            username: String::new(),
+            password: String::new(),
+            status: "failed".into(),
+            latency_ms: 0,
+            last_checked_at: "2025-01-01 00:00:00".into(),
+            last_error: "timeout".into(),
+            note: "JP".into(),
+            created_at: "2025-01-01 00:00:00".into(),
+            updated_at: "2025-01-01 00:00:00".into(),
+        }])
+        .unwrap();
+    let orig_streaks = r#"{"px_1":2}"#;
+    let orig_summary = r#"{"total":1,"ok_count":0,"fail_count":1}"#;
+    storage
+        .set_meta_value(PROXY_PATROL_FAIL_STREAKS_META_KEY, orig_streaks)
+        .unwrap();
+    storage
+        .set_meta_value(PROXY_PATROL_LAST_SUMMARY_META_KEY, orig_summary)
+        .unwrap();
+
+    let (sse_tx, _) = tokio::sync::broadcast::channel(8);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = TaskManager::new(
+        Arc::clone(&storage),
+        dir.join("uploads"),
+        Arc::clone(&history_pool),
+        sse_tx,
+    );
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+    let report = run_proxy_pool_patrol(
+        Arc::clone(&storage),
+        tasks,
+        history_pool,
+        cancel,
+        true,
+        2,
+        "system",
+    )
+    .await
+    .unwrap();
+    assert_eq!(report["cancelled"], true);
+    assert_eq!(
+        storage
+            .get_meta_value(PROXY_PATROL_FAIL_STREAKS_META_KEY)
+            .unwrap()
+            .as_deref(),
+        Some(orig_streaks),
+        "cancelled patrol must not wipe prior failure streaks"
+    );
+    assert_eq!(
+        storage
+            .get_meta_value(PROXY_PATROL_LAST_SUMMARY_META_KEY)
+            .unwrap()
+            .as_deref(),
+        Some(orig_summary),
+        "cancelled patrol must not overwrite prior complete summary"
+    );
+
+    // 2. Wave 396: Broadcast auto_leave respects protected bindings while excluding self task
+    let self_bcast = TaskRecord {
+        id: "t_bcast_self".into(),
+        name: "自身群发".into(),
+        kind: TaskKind::Broadcast,
+        status: "执行中".into(),
+        total: 2,
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        skipped: 0,
+        summary: String::new(),
+        countdown: String::new(),
+        hold_until: 0.0,
+        config: json!({
+            "targets": [
+                { "account_id": "acc_1", "group_id": -100111 },
+                { "account_id": "acc_1", "group_id": -100222 }
+            ]
+        }),
+        stats: json!({}),
+        created_at: "2025-01-01 00:00:00".into(),
+        updated_at: "2025-01-01 00:00:00".into(),
+    };
+    storage.create_task(&self_bcast).unwrap();
+    // Group -100222 is also bound to an active AccountRole
+    let role = AccountRoleProfile {
+        id: "role_keep".into(),
+        name: "核心活跃群".into(),
+        role_type: "engager".into(),
+        enabled: true,
+        account_ids: vec!["acc_1".into()],
+        target_groups: vec![BroadcastTarget {
+            account_id: "acc_1".into(),
+            account_label: "A1".into(),
+            group_id: -100222,
+            group_title: "核心群".into(),
+            group_type: "群组（超级群）".into(),
+            access_hash: None,
+            peer_kind: "channel".into(),
+            topic_id: None,
+        }],
+        ..Default::default()
+    };
+    storage.upsert_account_role(&role).unwrap();
+
+    // Without exclusion, self broadcast protects both -100111 and -100222 (for LeaveGroups)
+    let all_prot = storage.collect_protected_group_bindings();
+    assert!(all_prot.contains_key(&("acc_1".into(), -100111)));
+    assert!(all_prot.contains_key(&("acc_1".into(), -100222)));
+
+    // Excluding self broadcast task: -100111 IS allowed to auto_leave, while -100222 IS protected by AccountRole!
+    let excl_prot = storage.collect_protected_group_bindings_excluding_task(Some("t_bcast_self"));
+    let (allow_unbound, reasons_unbound) =
+        resolve_broadcast_auto_leave_guard(true, &excl_prot, "acc_1", -100111);
+    assert!(allow_unbound);
+    assert!(reasons_unbound.is_none());
+
+    let (allow_bound, reasons_bound) =
+        resolve_broadcast_auto_leave_guard(true, &excl_prot, "acc_1", -100222);
+    assert!(!allow_bound);
+    let r_list = reasons_bound.expect("protected group must carry guardrail reason");
+    assert!(r_list.iter().any(|s| s.contains("核心活跃群")));
+
+    // When cfg.auto_leave == false, always false with no guardrail note
+    let (allow_off, reasons_off) =
+        resolve_broadcast_auto_leave_guard(false, &excl_prot, "acc_1", -100222);
+    assert!(!allow_off);
+    assert!(reasons_off.is_none());
+
+    // 3. Wave 397: normalize_bot_relay_targets supports t.me/c/<id>[#topic] and rejects reserved/invite paths
+    let bot_targets = crate::tasks::workers::normalize_bot_relay_targets(&[
+        "https://t.me/c/1987654321".into(),
+        "https://t.me/c/1987654321#42".into(),
+        "https://t.me/joinchat/AbcDef".into(),
+        "https://t.me/share/url?url=https://example.com".into(),
+        "https://t.me/+SecretHash".into(),
+        "@valid_dest_chan".into(),
+    ]);
+    assert_eq!(
+        bot_targets,
+        vec![
+            "-1001987654321",
+            "-1001987654321#42",
+            "@valid_dest_chan"
+        ]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_round569_wave398_antispam_tme_subdomain_s_path_zerowidth_and_telegraph_hardening() {
+    use crate::telegram::bot_ops::{
+        evaluate_bot_group_antispam_with_whitelist, normalize_bot_antispam_whitelist,
+        text_or_entities_contain_unwhitelisted_ad_link, url_matches_antispam_whitelist,
+    };
+
+    // 1. Whitelist normalization must collapse t.me/s/<chan> & <chan>.t.me -> t.me/<chan>
+    //    and NEVER emit overly broad `t.me/s`, `t.me/c`, or `t.me/joinchat`!
+    let wl = normalize_bot_antispam_whitelist(&[
+        "https://t.me/s/MyOfficial".into(),
+        "https://mybrand.t.me".into(),
+        "https://t.me/s".into(),
+        "https://t.me/c".into(),
+        "https://t.me/joinchat/abc".into(),
+        "https://t.me/c/1234567890/5".into(),
+    ]);
+    assert_eq!(
+        wl,
+        vec!["t.me/myofficial", "t.me/mybrand", "t.me/c/1234567890"]
+    );
+
+    // 2. CRITICAL bypass blocked: `<scammer>.t.me/myofficial` MUST NOT match `t.me/myofficial`!
+    assert!(!url_matches_antispam_whitelist(
+        "https://scammer123.t.me/myofficial",
+        &wl
+    ));
+    assert!(!url_matches_antispam_whitelist(
+        "https://scammer123.telegram.me/myofficial",
+        &wl
+    ));
+    assert!(!url_matches_antispam_whitelist(
+        "https://t.me/s/scammer_casino",
+        &wl
+    ));
+    // Legitimate official forms DO match
+    assert!(url_matches_antispam_whitelist(
+        "https://t.me/myofficial/42",
+        &wl
+    ));
+    assert!(url_matches_antispam_whitelist(
+        "https://t.me/s/myofficial/42",
+        &wl
+    ));
+    assert!(url_matches_antispam_whitelist(
+        "https://myofficial.t.me/42",
+        &wl
+    ));
+    assert!(url_matches_antispam_whitelist(
+        "https://t.me/mybrand",
+        &wl
+    ));
+
+    // 3. Bare `<spam>.t.me` subdomain, `telegra.ph/` links, fullwidth `＠handle`, and zero-width obfuscation are caught
+    assert!(text_or_entities_contain_unwhitelisted_ad_link(
+        "快来看 spamshop.t.me/99 福利",
+        &[],
+        "helper_bot",
+        &wl,
+    ));
+    assert!(!text_or_entities_contain_unwhitelisted_ad_link(
+        "欢迎访问官网 myofficial.t.me/99",
+        &[],
+        "helper_bot",
+        &wl,
+    ));
+    assert!(text_or_entities_contain_unwhitelisted_ad_link(
+        "教程见 telegra.ph/free-usdt-01-01",
+        &[],
+        "helper_bot",
+        &wl,
+    ));
+    assert!(text_or_entities_contain_unwhitelisted_ad_link(
+        "联系客服 ＠scam_agent01 领奖励",
+        &[],
+        "helper_bot",
+        &wl,
+    ));
+    assert!(text_or_entities_contain_unwhitelisted_ad_link(
+        "点这里 t.\u{200b}me/evil_channel",
+        &[],
+        "helper_bot",
+        &wl,
+    ));
+
+    // 4. Zero-width space evasion in blacklisted keywords is defeated
+    let kw_res = evaluate_bot_group_antispam_with_whitelist(
+        true,
+        false,
+        false,
+        &["代充".into(), "USDT".into()],
+        &[],
+        "delete",
+        "",
+        "helper_bot",
+        "Helper",
+        "低价代\u{200b}充，稳赚 U\u{200c}S\u{200d}DT",
+        false,
+        &[],
+        "Spammer",
+        "sp",
+        "测试群",
+    );
+    assert!(kw_res.triggered);
+    assert!(kw_res.reason.contains("代充"));
+}
+
+#[test]
+fn test_round570_wave399_tme_subdomain_support_across_all_parsers() {
+    use crate::models::GroupTargetKind;
+    use crate::tasks::workers::extract_clean_username;
+    use crate::telegram::history_ops::normalize_telegram_username_input;
+    use crate::telegram::parser::{MessageSource, parse_group_targets, parse_message_link};
+
+    // 1. parse_group_targets supports https://<user>.t.me & bare <user>.t.me, deduplicating with @<user>
+    let targets = parse_group_targets(
+        "https://Durov.t.me\n@durov\nalpha_news.telegram.me\nhttps://beta_hub.telegram.dog/",
+    )
+    .unwrap();
+    assert_eq!(targets.len(), 3);
+    assert_eq!(targets[0].kind, GroupTargetKind::Public);
+    assert_eq!(targets[0].value, "durov");
+    assert_eq!(targets[1].value, "alpha_news");
+    assert_eq!(targets[2].value, "beta_hub");
+    // Message link on subdomain is rejected by parse_group_targets (must use parse_message_link)
+    assert!(parse_group_targets("https://durov.t.me/42").is_err());
+    // Reserved subdomain is rejected
+    assert!(parse_group_targets("https://joinchat.t.me").is_err());
+
+    // 2. parse_message_link supports https://<user>.t.me/<msg>, bare <user>.t.me/<msg>, and forum topic <user>.t.me/<topic>/<msg>
+    match parse_message_link("https://durov.t.me/12345").unwrap() {
+        MessageSource::Username { username, msg_id } => {
+            assert_eq!(username, "durov");
+            assert_eq!(msg_id, 12345);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    match parse_message_link("my_forum.t.me/9/888?single").unwrap() {
+        MessageSource::Username { username, msg_id } => {
+            assert_eq!(username, "my_forum");
+            assert_eq!(msg_id, 888);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    assert!(parse_message_link("https://durov.t.me").is_err());
+
+    // 3. normalize_telegram_username_input & extract_clean_username support <user>.t.me
+    assert_eq!(normalize_telegram_username_input("https://OfficialChan.t.me"), "OfficialChan");
+    assert_eq!(normalize_telegram_username_input("official_news.t.me/42"), "official_news");
+    assert_eq!(normalize_telegram_username_input("https://joinchat.t.me"), "");
+    assert_eq!(
+        extract_clean_username("https://Alice_VIP.t.me"),
+        Some("Alice_VIP".to_string())
+    );
+    assert_eq!(
+        extract_clean_username("bob_user.telegram.me"),
+        Some("bob_user".to_string())
+    );
+    assert_eq!(extract_clean_username("https://www.t.me"), None);
+}
+
+#[test]
+fn test_round571_wave401_to_405_role_standby_html_split_bot_fallback_and_tag_collisions() {
+    use crate::api::direct::parse_external_lead_records;
+    use crate::models::{
+        AccountConnection, AccountRecord, AccountRoleProfile, CollectedInfoItem,
+    };
+    use crate::tasks::workers::role_tasks::{
+        extract_schedule_payload_account_ids_with_accounts, format_fallback_digest_text,
+        resolve_role_worker_accounts, split_digest_text_smart_for_mode,
+    };
+    use crate::telegram::bot_ops::{BotApiError, is_bot_parse_entities_error};
+
+    // 1. Wave 401: bare `<user>.t.me` in headerless CSV row (allow_bare_word = false) is extracted cleanly
+    let (direct_leads, usernames) = parse_external_lead_records(
+        "普通备注,alice_vip.t.me,忽略词\n其它列,bob_pro.telegram.me/42,备注2",
+    );
+    assert!(direct_leads.is_empty());
+    assert_eq!(
+        usernames,
+        vec!["alice_vip".to_string(), "bob_pro".to_string()]
+    );
+
+    // 2. Wave 402: resolve_role_worker_accounts honors standby cfg.account_ids AND live fallback
+    let make_acc = |id: &str, status: &str, tags: Vec<&str>| AccountRecord {
+        id: id.into(),
+        phone: format!("+1555{id}"),
+        session_path: String::new(),
+        json_path: String::new(),
+        fingerprint: String::new(),
+        name: id.into(),
+        username: id.into(),
+        status: status.into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: tags.into_iter().map(String::from).collect(),
+        is_master: false,
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+    let all_accs = vec![
+        make_acc("dead1", "登录失效", vec!["主力"]),
+        make_acc("sb1", "可用", vec!["热备池"]),
+        make_acc("sb2", "可用", vec!["热备池"]),
+    ];
+    let role = AccountRoleProfile {
+        id: "r-standby".into(),
+        name: "活跃角色".into(),
+        role_type: "engager".into(),
+        enabled: true,
+        account_ids: vec!["dead1".into()],
+        standby_tag: "热备池".into(),
+        ..Default::default()
+    };
+    // Passed standby cfg.account_ids from start_account_role_task_with_seed
+    let resolved_from_cfg =
+        resolve_role_worker_accounts(&role, &["sb2".to_string()], &all_accs);
+    assert_eq!(resolved_from_cfg.len(), 1);
+    assert_eq!(resolved_from_cfg[0].id, "sb2");
+    // Empty/dead cfg.account_ids falls back live to standby pool
+    let resolved_live =
+        resolve_role_worker_accounts(&role, &["dead1".to_string()], &all_accs);
+    assert_eq!(resolved_live.len(), 2);
+    assert_eq!(resolved_live[0].id, "sb1");
+
+    // 3. Wave 403: HTML-aware digest splitter closes & reopens multiline tags across chunks
+    let mut multiline_html = String::from("<b>每日行情</b>\n<blockquote>");
+    for i in 1..=20 {
+        multiline_html.push_str(&format!(
+            "\n{i}. <a href=\"https://example.com/news/{i}\">重磅快讯标题第{i}条内容详情测试文字</a>"
+        ));
+    }
+    multiline_html.push_str("\n</blockquote>");
+    let chunks = split_digest_text_smart_for_mode(&multiline_html, 450, "html");
+    assert!(chunks.len() >= 2, "expected multiple chunks, got {}", chunks.len());
+    for (idx, c) in chunks.iter().enumerate() {
+        assert!(
+            c.encode_utf16().count() <= 450,
+            "chunk {idx} exceeded cap: {}",
+            c.encode_utf16().count()
+        );
+        assert_eq!(
+            c.matches("<blockquote>").count(),
+            c.matches("</blockquote>").count(),
+            "chunk {idx} has unbalanced <blockquote>: {c}"
+        );
+        assert_eq!(
+            c.matches("<a ").count(),
+            c.matches("</a>").count(),
+            "chunk {idx} has unbalanced <a>: {c}"
+        );
+    }
+
+    // Overlong single HTML line must not leave dangling unclosed `<` or unclosed `<b>`
+    let huge_html_line = format!("<b>{}</b>", "测试长内容".repeat(120));
+    let single_chunks = split_digest_text_smart_for_mode(&huge_html_line, 400, "html");
+    assert_eq!(single_chunks.len(), 1);
+    assert!(single_chunks[0].starts_with("<b>"));
+    assert!(single_chunks[0].ends_with("</b>"));
+
+    // format_fallback_digest_text HTML mode never slices mid-tag at 11_000 UTF-16 cap
+    let many_items: Vec<CollectedInfoItem> = (1..=20)
+        .map(|i| CollectedInfoItem {
+            source_kind: "rss".into(),
+            source_label: format!("FeedSource{i}"),
+            title: format!("超长新闻标题第{i}条 {}", "标题词".repeat(45)),
+            summary: "摘要正文内容".repeat(25),
+            url: format!("https://example.com/articles/{i}/{}", "a".repeat(380)),
+            published_at: "2026-12-27 10:00".into(),
+            published_ts: 1_700_000_000 + i,
+        })
+        .collect();
+    let fb_html = format_fallback_digest_text("每日简报", "html", &many_items);
+    assert!(fb_html.encode_utf16().count() <= 11_000);
+    assert_eq!(fb_html.matches("<a ").count(), fb_html.matches("</a>").count());
+    assert_eq!(fb_html.matches("<b>").count(), fb_html.matches("</b>").count());
+
+    // 4. Wave 404: Bot API parse entities error detection
+    assert!(is_bot_parse_entities_error(&BotApiError {
+        code: 400,
+        description: "Bad Request: can't parse entities: Unclosed start tag at byte offset 12".into(),
+        retry_after: None,
+        migrate_to_chat_id: None,
+    }));
+    assert!(!is_bot_parse_entities_error(&BotApiError {
+        code: 403,
+        description: "Forbidden: bot was blocked by the user".into(),
+        retry_after: None,
+        migrate_to_chat_id: None,
+    }));
+    assert!(!is_bot_parse_entities_error(&BotApiError {
+        code: 400,
+        description: "Bad Request: chat not found".into(),
+        retry_after: None,
+        migrate_to_chat_id: None,
+    }));
+
+    // 5. Wave 405: extract_schedule_payload_account_ids_with_accounts expands dynamic account_tags
+    let tag_payload = serde_json::json!({ "account_tags": ["#热备池"] });
+    let expanded =
+        extract_schedule_payload_account_ids_with_accounts("warmup", &tag_payload, &all_accs);
+    assert_eq!(expanded, vec!["sb1".to_string(), "sb2".to_string()]);
+}
+
+#[test]
+fn test_round572_wave406_to_409_include_replied_gate_direct_parser_blacklist_and_post_dedup() {
+    use crate::api::direct::evaluate_direct_list_precheck_with_options;
+    use crate::auth::AuthPrincipal;
+    use crate::models::LeadPoolEntry;
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::workers::{
+        DirectSendGate, PostEngageTaskConfig, evaluate_direct_send_gate_with_options,
+        parse_direct_list_target, precheck_direct_send_gate_with_options,
+        resolve_engage_post_links,
+    };
+
+    let tmp = std::env::temp_dir().join(format!("tg_w406_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Storage::open(
+        tmp.join("panel.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("tasks.jsonl"),
+    )
+    .unwrap();
+    let now = now_str();
+    let make_lead = |uid: i64, uname: &str, status: &str| LeadPoolEntry {
+        user_id: uid,
+        username: uname.into(),
+        name: uname.into(),
+        phone: String::new(),
+        source_group: "G".into(),
+        source: "manual".into(),
+        last_seen_label: String::new(),
+        is_premium: false,
+        tag: "VIP".into(),
+        status: status.into(),
+        note: String::new(),
+        follow_up_count: 0,
+        last_contacted_at: now.clone(),
+        last_variant: String::new(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    st.upsert_leads(&[
+        make_lead(50001, "warm_replied", "replied"),
+        make_lead(50002, "done_converted", "converted"),
+        make_lead(50003, "ignored_lead", "ignored"),
+        make_lead(50004, "blacklisted_lead", "contacted"),
+    ])
+    .unwrap();
+    st.dedup_add_blacklist(&[50004]).unwrap();
+
+    // 1. Wave 406: followup_include_replied=true allows `replied` leads in BOTH precheck and runtime gate, while still blocking converted/ignored/blacklist
+    assert!(matches!(
+        precheck_direct_send_gate_with_options(&st, 50001, true, true, false).unwrap(),
+        DirectSendGate::Skip(_)
+    ));
+    assert_eq!(
+        precheck_direct_send_gate_with_options(&st, 50001, true, true, true).unwrap(),
+        DirectSendGate::Allow
+    );
+    assert_eq!(
+        evaluate_direct_send_gate_with_options(&st, 50001, 999, true, true, true).unwrap(),
+        DirectSendGate::Allow
+    );
+    assert!(matches!(
+        evaluate_direct_send_gate_with_options(&st, 50002, 999, true, true, true).unwrap(),
+        DirectSendGate::Skip(_)
+    ));
+    assert!(matches!(
+        evaluate_direct_send_gate_with_options(&st, 50003, 999, true, true, true).unwrap(),
+        DirectSendGate::Skip(_)
+    ));
+    assert!(matches!(
+        evaluate_direct_send_gate_with_options(&st, 50004, 999, true, true, true).unwrap(),
+        DirectSendGate::Skip(_)
+    ));
+
+    // Precheck API dry-run matches runtime: blocks blacklist even when use_dedup_ledger=false, and allows replied when followup_include_replied=true
+    let admin = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec![],
+    };
+    let dry_no_ledger = evaluate_direct_list_precheck_with_options(
+        &st,
+        &admin,
+        &["@blacklisted_lead".into()],
+        &[],
+        false,
+        false,
+        false,
+        0,
+    )
+    .unwrap();
+    assert_eq!(dry_no_ledger["blacklisted_count"].as_u64(), Some(1));
+    assert_eq!(dry_no_ledger["clean_count"].as_u64(), Some(0));
+
+    let dry_replied_ok = evaluate_direct_list_precheck_with_options(
+        &st,
+        &admin,
+        &[
+            "@warm_replied".into(),
+            "@done_converted".into(),
+            "@ignored_lead".into(),
+            "@blacklisted_lead".into(),
+        ],
+        &[],
+        true,
+        true,
+        true,
+        0,
+    )
+    .unwrap();
+    assert_eq!(dry_replied_ok["clean_count"].as_u64(), Some(1));
+    assert_eq!(dry_replied_ok["crm_completed_count"].as_u64(), Some(2));
+    assert_eq!(dry_replied_ok["blacklisted_count"].as_u64(), Some(1));
+
+    // 2. Wave 407: parse_direct_list_target supports <user>.t.me subdomains, t.me/s/<user>, and rejects reserved/invite/non-TG URLs
+    assert_eq!(
+        parse_direct_list_target("https://Alice_VIP.t.me"),
+        Some("Alice_VIP".to_string())
+    );
+    assert_eq!(
+        parse_direct_list_target("bob_pro.telegram.me/42"),
+        Some("bob_pro".to_string())
+    );
+    assert_eq!(
+        parse_direct_list_target("https://t.me/s/charlie_dev"),
+        Some("charlie_dev".to_string())
+    );
+    assert_eq!(parse_direct_list_target("https://t.me/joinchat/AbCdEf"), None);
+    assert_eq!(parse_direct_list_target("https://t.me/+InviteHash"), None);
+    assert_eq!(parse_direct_list_target("https://joinchat.t.me"), None);
+    assert_eq!(parse_direct_list_target("https://example.com/alice"), None);
+    assert_eq!(parse_direct_list_target("123456789"), Some("123456789".to_string()));
+
+    // 3. Wave 408: resolve_engage_post_links deduplicates cross-format post links canonically
+    let engage_cfg = PostEngageTaskConfig {
+        account_ids: vec!["a1".into()],
+        post_link: String::new(),
+        post_links: vec![
+            "https://t.me/NewsChan/42".into(),
+            "https://t.me/s/newschan/42?single".into(),
+            "https://NewsChan.t.me/42".into(),
+            "https://t.me/c/1987654321/99".into(),
+            "tg://privatepost?channel=1987654321&post=99".into(),
+        ],
+        increment_view: true,
+        send_reaction: false,
+        reaction_emojis: vec![],
+        reaction_probability: 0,
+        vote_option_index: None,
+        enable_comment: false,
+        comment_texts: vec![],
+        interval: 5,
+        interval_max: None,
+    };
+    let deduped_links = resolve_engage_post_links(&engage_cfg);
+    assert_eq!(deduped_links.len(), 2);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round573_wave413_to_415_force_sub_url_hardening_welcome_user_id_and_role_rename_cascade() {
+    use crate::api::groups::sync_group_metadata_across_account_caches;
+    use crate::models::{AccountRoleProfile, BroadcastTarget};
+    use crate::storage::Storage;
+    use crate::telegram::bot_ops::{
+        render_bot_welcome_template_with_user_for_mode, validate_bot_force_sub_config,
+    };
+
+    // 1. Wave 413: validate_bot_force_sub_config handles /s/, /c/<id>, <chan>.t.me, and rejects positive UIDs / reserved paths / +hash
+    let (cid_s, url_s, _) =
+        validate_bot_force_sub_config(true, "https://t.me/s/AlphaNews", "", "").unwrap();
+    assert_eq!(cid_s, "@AlphaNews");
+    assert_eq!(url_s, "https://t.me/AlphaNews");
+
+    let (cid_sub, url_sub, _) =
+        validate_bot_force_sub_config(true, "https://BetaChannel.t.me", "", "").unwrap();
+    assert_eq!(cid_sub, "@BetaChannel");
+    assert_eq!(url_sub, "https://t.me/BetaChannel");
+
+    let (cid_priv, _, _) = validate_bot_force_sub_config(
+        true,
+        "https://t.me/c/1987654321/42",
+        "https://t.me/+SecretInvite",
+        "",
+    )
+    .unwrap();
+    assert_eq!(cid_priv, "-1001987654321");
+
+    // Positive numeric user ID, invite link, reserved path, and non-TG URL must be rejected
+    assert!(validate_bot_force_sub_config(true, "123456789", "https://t.me/+abc", "").is_err());
+    assert!(validate_bot_force_sub_config(true, "https://t.me/joinchat/AbCd", "", "").is_err());
+    assert!(validate_bot_force_sub_config(true, "https://t.me/+InviteHash", "", "").is_err());
+    assert!(validate_bot_force_sub_config(true, "https://joinchat.t.me", "", "").is_err());
+    assert!(validate_bot_force_sub_config(true, "https://example.com/chan", "", "").is_err());
+
+    // 2. Wave 414: render_bot_welcome_template_with_user_for_mode cleanly separates {chat_id} vs {user_id}
+    let rendered = render_bot_welcome_template_with_user_for_mode(
+        "欢迎 <a href=\"tg://user?id={user_id}\">{first_name}</a> 加入 {chat_title} (群:{chat_id})",
+        "A<B>&C",
+        "alice",
+        -1001987654321,
+        987654321,
+        "HelperBot",
+        "核心VIP群",
+        "html",
+    );
+    assert!(rendered.contains("tg://user?id=987654321"));
+    assert!(rendered.contains("A&lt;B&gt;&amp;C"));
+    assert!(rendered.contains("群:-1001987654321"));
+
+    // 3. Wave 415: sync_group_metadata_across_account_caches cascades group rename to AccountRoleProfile.target_groups
+    let tmp = std::env::temp_dir().join(format!("tg_w415_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Storage::open(
+        tmp.join("panel.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("tasks.jsonl"),
+    )
+    .unwrap();
+    st.upsert_account_role(&AccountRoleProfile {
+        id: "role-w415".into(),
+        name: "活跃员".into(),
+        role_type: "engager".into(),
+        enabled: true,
+        target_groups: vec![BroadcastTarget {
+            account_id: "a1".into(),
+            account_label: "A1".into(),
+            group_id: -1001555666777,
+            group_title: "旧群名称".into(),
+            group_type: "超级群组".into(),
+            access_hash: None,
+            peer_kind: "channel".into(),
+            topic_id: None,
+        }],
+        ..Default::default()
+    })
+    .unwrap();
+    let (_caches, updated_presets) = sync_group_metadata_across_account_caches(
+        &st,
+        -1001555666777,
+        Some("新品牌超级群"),
+        None,
+    );
+    assert_eq!(updated_presets, 1);
+    let updated_role = st.get_account_role("role-w415").unwrap().unwrap();
+    assert_eq!(updated_role.target_groups[0].group_title, "新品牌超级群");
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

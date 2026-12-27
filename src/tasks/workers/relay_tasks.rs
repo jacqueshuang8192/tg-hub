@@ -138,6 +138,14 @@ pub struct ChannelRelayTaskConfig {
     pub publish_bot_auto_delete_after_mins: u64,
 }
 
+pub(crate) fn rewrite_bot_relay_target_for_migration(orig: &str, new_cid: i64) -> String {
+    let (_, topic_id) = crate::telegram::bot_ops::parse_bot_chat_target_and_thread(orig);
+    match topic_id {
+        Some(tid) if tid > 0 => format!("{new_cid}#{tid}"),
+        _ => new_cid.to_string(),
+    }
+}
+
 /// 渲染频道搬运 Bot 协同发布的贴底内联按钮：先展开按钮文案 Spintax，再单遍替换 `{{group_title}}` / `{source_title}` / `{date}` / `{time}`（杜绝源频道名触发二次注入）。
 pub(crate) fn render_relay_bot_buttons(
     rows: &[Vec<BotInlineButton>],
@@ -198,15 +206,14 @@ pub fn normalize_bot_relay_targets(raw: &[String]) -> Vec<String> {
         }
         let (base_raw, topic_opt) =
             crate::telegram::bot_ops::parse_bot_chat_target_and_thread(s);
-        let base_norm = if let Ok(num) = base_raw.parse::<i64>() {
-            if num == 0 || num == i64::MIN {
-                continue;
-            }
+        let base_norm = if let Some(num) = super::parse_invite_group_id(&base_raw) {
             num.to_string()
         } else {
             let trimmed = crate::telegram::history_ops::normalize_telegram_username_input(&base_raw);
             if trimmed.len() < 3
                 || trimmed.len() > 64
+                || trimmed.starts_with('+')
+                || super::is_telegram_reserved_path_segment(&trimmed)
                 || !trimmed
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -403,6 +410,25 @@ pub(crate) fn format_relay_item_key(
     }
 }
 
+/// 纯函数：筛出搬运目标中已命中近 7 日禁言/拒发账本的 `(account_id, group_id, group_title, reason)` 列表。
+pub(crate) fn find_relay_write_blocked_targets(
+    targets: &[BroadcastTarget],
+    write_blocks: &HashMap<(String, i64), (i64, String)>,
+) -> Vec<(String, i64, String, String)> {
+    let mut blocked = Vec::new();
+    for t in targets {
+        if let Some((_, reason)) = write_blocks.get(&(t.account_id.clone(), t.group_id)) {
+            blocked.push((
+                t.account_id.clone(),
+                t.group_id,
+                t.group_title.clone(),
+                reason.clone(),
+            ));
+        }
+    }
+    blocked
+}
+
 /// 内容类型前置过滤（在关键词/替换管线之前执行），返回跳过原因 `Some(...)` 或允许继续 `None`。
 #[cfg(test)]
 pub fn should_skip_relay_content(
@@ -449,8 +475,8 @@ fn strip_relay_links_and_mentions(text: &str) -> String {
     static RE_TG_MENTION: OnceLock<regex::Regex> = OnceLock::new();
 
     let re_http = RE_HTTP_URL.get_or_init(|| {
-        regex::Regex::new(r#"(?i)https?://[^\s<>"'()\[\]{}，。；：！？（）【】《》]+"#)
-            .expect("valid http url regex")
+        regex::Regex::new(r#"(?i)(?:https?|tg)://[^\s<>"'()\[\]{}，。；：！？（）【】《》]+"#)
+            .expect("valid http/tg url regex")
     });
     let re_tg = RE_TG_LINK.get_or_init(|| {
         regex::Regex::new(
@@ -1420,7 +1446,7 @@ pub(crate) async fn run_channel_relay(
         find_bot_relay_self_loop_with_storage(&mgr.storage, &cfg.sources, &bot_targets_clean)
             .into_iter()
             .collect();
-    let active_bot_targets: Vec<String> = bot_targets_clean
+    let mut active_bot_targets: Vec<String> = bot_targets_clean
         .into_iter()
         .filter(|t| !bot_self_loops.contains(t))
         .collect();
@@ -1956,6 +1982,8 @@ pub(crate) async fn run_channel_relay(
                     let mut unit_aborted = false;
                     let mut unit_any_delivered = false;
                     let mut unit_attempted_any = false;
+                    // 每条新帖动态刷新一次近 7 日禁言/拒发账本快照，支持在群组资产库手动解除后下条即生效
+                    let relay_write_blocks = mgr.storage.get_engage_write_blocks();
 
                     for t_idx in 0..resolved_targets.len() {
                         if cancel.is_cancelled() {
@@ -1973,6 +2001,36 @@ pub(crate) async fn run_channel_relay(
                                 *p,
                             )
                         };
+
+                        let item_key = format_relay_item_key(
+                            src.group_id,
+                            primary_mid,
+                            tgt_group_id,
+                            tgt_topic_id,
+                        );
+                        let tgt_label = format!("{} → {}", src.group_title, tgt_group_title);
+
+                        // 近 7 日禁言/拒发账本零网络请求快跳，防止 7×24 搬运反复撞墙拉高风控
+                        if let Some((_, wb_reason)) =
+                            relay_write_blocks.get(&(tgt_account_id.clone(), tgt_group_id))
+                        {
+                            seq = seq.saturating_add(1);
+                            task.processed = task.processed.saturating_add(1);
+                            task.skipped = task.skipped.saturating_add(1);
+                            task.total = task.total.max(task.processed);
+                            mgr.record_item(
+                                &task.id,
+                                &item_key,
+                                seq,
+                                &tgt_account_label,
+                                &tgt_label,
+                                "跳过",
+                                &format!(
+                                    "近7日禁言/拒发账本自动跳过（{wb_reason}），可在群组资产库解除"
+                                ),
+                            );
+                            continue;
+                        }
 
                         let same_account = tgt_account_id == reader_id;
                         let send_client_owned = if same_account {
@@ -2000,13 +2058,6 @@ pub(crate) async fn run_channel_relay(
                         let send_client = &send_client_owned;
                         let tkey =
                             crate::telegram::broadcast_ops::broadcast_slowmode_target_key(tgt_group_id);
-                        let item_key = format_relay_item_key(
-                            src.group_id,
-                            primary_mid,
-                            tgt_group_id,
-                            tgt_topic_id,
-                        );
-                        let tgt_label = format!("{} → {}", src.group_title, tgt_group_title);
 
                         // 跨号纯不可下载媒体且无正文：明确记为跳过，不再静默误报成功
                         if !same_account
@@ -2031,6 +2082,7 @@ pub(crate) async fn run_channel_relay(
 
                         let mut sent_ok = true;
                         let mut fail_note: Option<String> = None;
+                        let mut fail_is_write_blocked = false;
                         let mut stopped = false;
                         let topic_val = tgt_topic_id;
 
@@ -2071,6 +2123,8 @@ pub(crate) async fn run_channel_relay(
                                 Err(WaitOutcome::Stopped) => stopped = true,
                                 Err(WaitOutcome::Error(e)) => {
                                     sent_ok = false;
+                                    fail_is_write_blocked =
+                                        crate::error::should_auto_leave_on_send_error(&e);
                                     fail_note = Some(safe_invocation_error(&e));
                                 }
                             }
@@ -2127,6 +2181,8 @@ pub(crate) async fn run_channel_relay(
                                     }
                                     Err(WaitOutcome::Error(e)) => {
                                         sent_ok = false;
+                                        fail_is_write_blocked =
+                                            crate::error::should_auto_leave_on_send_error(&e);
                                         fail_note = Some(safe_invocation_error(&e));
                                         break;
                                     }
@@ -2211,6 +2267,8 @@ pub(crate) async fn run_channel_relay(
                                     }
                                     Err(WaitOutcome::Error(e)) => {
                                         sent_ok = false;
+                                        fail_is_write_blocked =
+                                            crate::error::should_auto_leave_on_send_error(&e);
                                         fail_note = Some(safe_invocation_error(&e));
                                         break;
                                     }
@@ -2254,6 +2312,8 @@ pub(crate) async fn run_channel_relay(
                                 Err(WaitOutcome::Stopped) => stopped = true,
                                 Err(WaitOutcome::Error(e)) => {
                                     sent_ok = false;
+                                    fail_is_write_blocked =
+                                        crate::error::should_auto_leave_on_send_error(&e);
                                     fail_note = Some(safe_invocation_error(&e));
                                 }
                             }
@@ -2270,6 +2330,9 @@ pub(crate) async fn run_channel_relay(
                         if sent_ok {
                             unit_any_delivered = true;
                             task.succeeded = task.succeeded.saturating_add(1);
+                            let _ = mgr
+                                .storage
+                                .clear_engage_write_blocks(&[(tgt_account_id.clone(), tgt_group_id)]);
                             let cross_tag = if !same_account && !downloaded_media.is_empty() {
                                 "[跨号媒体] "
                             } else {
@@ -2296,7 +2359,15 @@ pub(crate) async fn run_channel_relay(
                             );
                         } else {
                             task.failed = task.failed.saturating_add(1);
-                            let err_note = fail_note.unwrap_or_else(|| "发送失败".into());
+                            let mut err_note = fail_note.unwrap_or_else(|| "发送失败".into());
+                            if fail_is_write_blocked {
+                                let _ = mgr.storage.record_engage_write_block(
+                                    &tgt_account_id,
+                                    tgt_group_id,
+                                    &err_note,
+                                );
+                                err_note.push_str("（已记入7日禁言账本，后续新帖自动跳过）");
+                            }
                             mgr.record_item(
                                 &task.id,
                                 &item_key,
@@ -2471,8 +2542,10 @@ pub(crate) async fn run_channel_relay(
                             let mut bot_album_file_ids: Option<Vec<String>> = None;
                             let mut bot_sent_ok_count = 0u64;
                             let mut bot_token_revoked = false;
+                            let mut migrated_bot_targets: Vec<(usize, String, Option<i64>, i64)> =
+                                Vec::new();
 
-                            for b_target in &active_bot_targets {
+                            for (b_idx, b_target) in active_bot_targets.iter().enumerate() {
                                 if cancel.is_cancelled() {
                                     unit_aborted = true;
                                     break;
@@ -2517,6 +2590,7 @@ pub(crate) async fn run_channel_relay(
 
                                 let mut bot_ok = true;
                                 let mut bot_err_msg: Option<String> = None;
+                                let mut bot_migrated_to: Option<i64> = None;
                                 let mut published_mids: Vec<i64> = Vec::new();
 
                                 if downloaded_media.len() >= 2
@@ -2614,6 +2688,9 @@ pub(crate) async fn run_channel_relay(
                                                 bot_ok = false;
                                                 if is_bot_token_unauthorized(err.code) {
                                                     bot_token_revoked = true;
+                                                }
+                                                if let Some(new_cid) = err.migrate_to_chat_id {
+                                                    bot_migrated_to = Some(new_cid);
                                                 }
                                                 bot_err_msg = Some(format!(
                                                     "Bot API {}: {}",
@@ -2749,6 +2826,9 @@ pub(crate) async fn run_channel_relay(
                                                 if is_bot_token_unauthorized(err.code) {
                                                     bot_token_revoked = true;
                                                 }
+                                                if let Some(new_cid) = err.migrate_to_chat_id {
+                                                    bot_migrated_to = Some(new_cid);
+                                                }
                                                 bot_err_msg = Some(format!(
                                                     "Bot API {}: {}",
                                                     err.code, err.description
@@ -2815,6 +2895,9 @@ pub(crate) async fn run_channel_relay(
                                                 bot_ok = false;
                                                 if is_bot_token_unauthorized(err.code) {
                                                     bot_token_revoked = true;
+                                                }
+                                                if let Some(new_cid) = err.migrate_to_chat_id {
+                                                    bot_migrated_to = Some(new_cid);
                                                 }
                                                 bot_err_msg = Some(format!(
                                                     "Bot API {}: {}",
@@ -2930,8 +3013,26 @@ pub(crate) async fn run_channel_relay(
                                     });
                                 } else {
                                     task.failed = task.failed.saturating_add(1);
-                                    let err_note =
+                                    let mut err_note =
                                         bot_err_msg.unwrap_or_else(|| "Bot 发布失败".into());
+                                    if let Some(new_cid) = bot_migrated_to {
+                                        let (old_chat_str, _) =
+                                            crate::telegram::bot_ops::parse_bot_chat_target_and_thread(
+                                                b_target,
+                                            );
+                                        let old_cid_opt = old_chat_str.parse::<i64>().ok();
+                                        let rewritten =
+                                            rewrite_bot_relay_target_for_migration(b_target, new_cid);
+                                        migrated_bot_targets.push((
+                                            b_idx,
+                                            rewritten.clone(),
+                                            old_cid_opt,
+                                            new_cid,
+                                        ));
+                                        err_note.push_str(&format!(
+                                            "（已自动将搬运目标升级为超级群 {rewritten}，后续新帖无缝续发）"
+                                        ));
+                                    }
                                     mgr.record_item(
                                         &task.id,
                                         &item_key,
@@ -2960,6 +3061,46 @@ pub(crate) async fn run_channel_relay(
                                         }
                                         break;
                                     }
+                                }
+                            }
+
+                            if !migrated_bot_targets.is_empty() {
+                                let mut targets_changed = false;
+                                for (b_idx, new_target, old_cid_opt, new_cid) in
+                                    migrated_bot_targets
+                                {
+                                    if let Some(slot) = active_bot_targets.get_mut(b_idx) {
+                                        let prev = slot.clone();
+                                        if *slot != new_target {
+                                            *slot = new_target.clone();
+                                            targets_changed = true;
+                                        }
+                                        if let Some(old_cid) = old_cid_opt {
+                                            let _ = mgr.storage.migrate_bot_subscriber_chat_id(
+                                                &pub_bot.id,
+                                                old_cid,
+                                                new_cid,
+                                            );
+                                        }
+                                        mgr.append_log(
+                                            &bot_label,
+                                            "频道搬运 Bot 目标超级群升级自愈",
+                                            "成功",
+                                            &format!("普通群 {prev} 已升级为超级群 {new_target}，已自动热更新并持久化发布目标"),
+                                        );
+                                    }
+                                }
+                                if targets_changed {
+                                    let mut seen_targets = std::collections::HashSet::new();
+                                    active_bot_targets
+                                        .retain(|t| seen_targets.insert(t.to_ascii_lowercase()));
+                                    if let Some(obj) = task.config.as_object_mut() {
+                                        obj.insert(
+                                            "publish_bot_targets".to_string(),
+                                            serde_json::json!(active_bot_targets),
+                                        );
+                                    }
+                                    mgr.save_task_snapshot(task);
                                 }
                             }
 

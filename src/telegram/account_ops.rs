@@ -573,18 +573,20 @@ pub async fn check_account_restriction(
 
 fn parse_month_name(token: &str) -> Option<u32> {
     match token.trim().trim_end_matches('.').to_lowercase().as_str() {
-        "jan" | "january" | "янв" | "января" => Some(1),
-        "feb" | "february" | "фев" | "февраля" => Some(2),
-        "mar" | "march" | "мар" | "марта" => Some(3),
-        "apr" | "april" | "апр" | "апреля" => Some(4),
-        "may" | "май" | "мая" => Some(5),
-        "jun" | "june" | "июн" | "июня" => Some(6),
-        "jul" | "july" | "июл" | "июля" => Some(7),
-        "aug" | "august" | "авг" | "августа" => Some(8),
-        "sep" | "sept" | "september" | "сен" | "сент" | "сентября" => Some(9),
-        "oct" | "october" | "окт" | "октября" => Some(10),
-        "nov" | "november" | "ноя" | "ноября" => Some(11),
-        "dec" | "december" | "дек" | "декабря" => Some(12),
+        "jan" | "january" | "januari" | "ene" | "enero" | "янв" | "января" => Some(1),
+        "feb" | "february" | "februari" | "febrero" | "фев" | "февраля" => Some(2),
+        "mar" | "march" | "maret" | "marzo" | "мар" | "марта" => Some(3),
+        "apr" | "april" | "abr" | "abril" | "апр" | "апреля" => Some(4),
+        "may" | "mayo" | "mei" | "май" | "мая" => Some(5),
+        "jun" | "june" | "juni" | "junio" | "июн" | "июня" => Some(6),
+        "jul" | "july" | "juli" | "julio" | "июл" | "июля" => Some(7),
+        "aug" | "august" | "agustus" | "ago" | "agosto" | "авг" | "августа" => Some(8),
+        "sep" | "sept" | "september" | "septiembre" | "сен" | "сент" | "сентября" => Some(9),
+        "oct" | "october" | "okt" | "oktober" | "octubre" | "окт" | "октября" => Some(10),
+        "nov" | "november" | "noviembre" | "ноя" | "ноября" => Some(11),
+        "dec" | "december" | "des" | "desember" | "dic" | "diciembre" | "дек" | "декабря" => {
+            Some(12)
+        }
         _ => None,
     }
 }
@@ -615,10 +617,10 @@ pub fn parse_spambot_release_until_with_offset(raw: &str, tz_offset_secs: i32) -
         Some(dt.format("%Y-%m-%d %H:%M").to_string())
     };
 
-    // 1. "15 Apr 2026, 14:30 UTC" / "15 Apr 2026, 14:30:00 UTC" / "15 Apr 2026 at 14:30 UTC" / "15 апр 2026 в 14:30 UTC"
+    // 1. "15 Apr 2026, 14:30 UTC" / "15 апр 2026 в 14:30 UTC" / "15 de abril de 2026 a las 14:30 UTC" / "15 Agustus 2026 pukul 14:30 UTC"
     let re_dmy = RE_DMY_WORD.get_or_init(|| {
         Regex::new(
-            r"(?i)\b([0-3]?\d)\s+([A-Za-z\u{0400}-\u{04FF}]{3,12})\.?\s+(20\d{2})(?:[\s,]+(?:(?:at|в)\s+|于\s*)?([0-2]?\d):([0-5]\d)(?::[0-5]\d)?)?(?:\s*(UTC|GMT))?",
+            r"(?i)\b([0-3]?\d)\s+(?:de\s+)?([A-Za-z\u{0400}-\u{04FF}]{3,12})\.?\s+(?:de\s+)?(20\d{2})(?:[\s,]+(?:(?:at|в|pukul|a\s+las)\s+|于\s*)?([0-2]?\d):([0-5]\d)(?::[0-5]\d)?)?(?:\s*(UTC|GMT))?",
         )
         .expect("valid dmy regex")
     });
@@ -721,6 +723,10 @@ pub fn classify_spambot_reply_detailed(raw: &str) -> (String, String, String) {
         "ваш аккаунт свободен от каких-либо ограничений",
         "хорошие новости",
         "ограничений не наложено",
+        "tu cuenta está libre de limitaciones",
+        "buenas noticias, no hay límites",
+        "akun anda bebas dari batasan",
+        "kabar baik, tidak ada batasan",
         "好消息",
         "目前没有任何限制",
         "目前沒有任何限制",
@@ -739,21 +745,34 @@ pub fn classify_spambot_reply_detailed(raw: &str) -> (String, String, String) {
 
     let perm_markers = [
         "permanently limited",
+        "permanently restricted",
+        "restricted permanently",
+        "limited forever",
         "account is limited indefinitely",
         "your account is frozen",
+        "your account was frozen",
         "account has been frozen",
+        "account is currently frozen",
         "ограничен навсегда",
         "бессрочные ограничения",
         "аккаунт заморожен",
+        "tu cuenta ha sido congelada",
+        "limitada permanentemente",
+        "akun anda dibekukan",
+        "dibatasi secara permanen",
         "永久限制",
         "无限期限制",
         "無限期限制",
         "账号已被冻结",
         "帳號已被凍結",
+        "账户已被冻结",
+        "帳戶已被凍結",
     ];
     if perm_markers.iter().any(|m| norm.contains(m)) {
         let note = if norm.contains("frozen")
             || norm.contains("заморожен")
+            || norm.contains("congelada")
+            || norm.contains("dibekukan")
             || norm.contains("冻结")
             || norm.contains("凍結")
         {
@@ -766,8 +785,16 @@ pub fn classify_spambot_reply_detailed(raw: &str) -> (String, String, String) {
 
     let limited_markers = [
         "while the account is limited",
+        "while your account is limited",
+        "your account is limited",
+        "your account is now limited",
+        "your account is currently limited",
         "can't send messages to non-contacts",
         "can only send messages to mutual contacts",
+        "who don't have your number",
+        "who don't have your phone number",
+        "i'm afraid some telegram users",
+        "i'm afraid your account",
         "limited until",
         "released on",
         "automatically removed on",
@@ -778,6 +805,10 @@ pub fn classify_spambot_reply_detailed(raw: &str) -> (String, String, String) {
         "к сожалению",
         "вы не можете писать",
         "только взаимным контактам",
+        "tu cuenta está limitada",
+        "tu cuenta tiene limitaciones",
+        "akun anda dibatasi",
+        "akun anda sedang dibatasi",
         "账号目前受到限制",
         "帳號目前受到限制",
         "只能给双向联系人",
@@ -1063,6 +1094,24 @@ pub async fn check_username_for_account(
 /// Apply profile updates per-field with explicit per-field reporting, shared session pooling,
 /// and `FLOOD_WAIT` backoff via [`BroadcastLimiter`].
 #[allow(clippy::too_many_arguments)]
+/// 判断 RPC 报错是否为非大会员简介超过 70 UTF-16 字符上限触发的 `ABOUT_TOO_LONG`。
+pub fn is_about_too_long_error(err: &InvocationError) -> bool {
+    matches!(err, InvocationError::Rpc(rpc) if rpc.name == "ABOUT_TOO_LONG")
+}
+
+/// 当非大会员账号触发 `ABOUT_TOO_LONG` 时，按 Telegram 普通账号 70 UTF-16 单元上限安全裁剪简介（已 <=70 则返回 `None` 避免无效重试）。
+pub fn truncate_about_for_non_premium(about: &str) -> Option<String> {
+    if about.encode_utf16().count() <= 70 {
+        return None;
+    }
+    let shortened = crate::telegram::parser::truncate_telegram_text(about.trim(), 70).into_owned();
+    if shortened.is_empty() || shortened == about {
+        None
+    } else {
+        Some(shortened)
+    }
+}
+
 pub async fn apply_profile_plan<F>(
     account: &AccountRecord,
     plan: &ProfilePlan,
@@ -1256,14 +1305,68 @@ where
                 return (None, any_failed);
             }
             Err(WaitOutcome::Error(e)) => {
-                any_failed = true;
-                emit("简介", "失败", &safe_invocation_error(&e));
-                if is_auth_invalid_error(&e)
-                    || crate::error::is_account_frozen_error(&e)
-                    || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
-                {
-                    lease.invalidate().await;
-                    return (None, true);
+                // 非大会员账号上限为 70 UTF-16 字符；若批量混合池简介在 71–140 字区间触发 ABOUT_TOO_LONG，自动裁剪至 ≤70 字透明重试
+                if is_about_too_long_error(&e) {
+                    if let Some(short_about) = truncate_about_for_non_premium(about) {
+                        let retry_res = request_with_wait(
+                            limiter,
+                            &account.id,
+                            "profile_about_short",
+                            cancel,
+                            |_, _| {},
+                            || {
+                                let c = client.clone();
+                                let ab_c = short_about.clone();
+                                async move {
+                                    c.invoke(&tl::functions::account::UpdateProfile {
+                                        first_name: None,
+                                        last_name: None,
+                                        about: Some(ab_c),
+                                    })
+                                    .await
+                                }
+                            },
+                        )
+                        .await;
+                        match retry_res {
+                            Ok(_) => {
+                                emit("简介", "成功", "已修改（非大会员自动适配 ≤70 字上限）");
+                                // 无需记为失败
+                            }
+                            Err(WaitOutcome::Stopped) => {
+                                emit("简介", "已停止", "已停止；已完成的修改仍然生效");
+                                return (None, any_failed);
+                            }
+                            Err(WaitOutcome::Error(e2)) => {
+                                any_failed = true;
+                                emit("简介", "失败", &safe_invocation_error(&e2));
+                                if is_auth_invalid_error(&e2)
+                                    || crate::error::is_account_frozen_error(&e2)
+                                    || matches!(
+                                        e2,
+                                        InvocationError::Dropped(_)
+                                            | InvocationError::Transport(_)
+                                    )
+                                {
+                                    lease.invalidate().await;
+                                    return (None, true);
+                                }
+                            }
+                        }
+                    } else {
+                        any_failed = true;
+                        emit("简介", "失败", &safe_invocation_error(&e));
+                    }
+                } else {
+                    any_failed = true;
+                    emit("简介", "失败", &safe_invocation_error(&e));
+                    if is_auth_invalid_error(&e)
+                        || crate::error::is_account_frozen_error(&e)
+                        || matches!(e, InvocationError::Dropped(_) | InvocationError::Transport(_))
+                    {
+                        lease.invalidate().await;
+                        return (None, true);
+                    }
                 }
             }
         }

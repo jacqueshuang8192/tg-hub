@@ -81,6 +81,7 @@ export interface GroupCoverageAccount {
   can_post: boolean
   is_creator: boolean
   access_hash: string | null
+  write_blocked_reason?: string
 }
 
 export interface GroupDirectoryEntry {
@@ -255,6 +256,10 @@ export interface AppSettings {
   auto_nurture_graduate_tag?: string
   auto_nurture_channels?: string[]
   auto_nurture_daily_time?: string
+  proxy_auto_patrol_enabled?: boolean
+  proxy_patrol_interval_mins?: number
+  proxy_auto_failover_enabled?: boolean
+  proxy_failover_threshold?: number
   daily_digest_enabled?: boolean
   daily_digest_time?: string
   event_webhook_url?: string
@@ -311,6 +316,7 @@ export interface ScheduledJob {
   last_run_at: string
   last_status: string
   next_run_at?: string
+  consecutive_failures?: number
   created_at: string
   updated_at: string
 }
@@ -627,6 +633,7 @@ export interface SystemMetricsSnapshot {
   bots_webhook_hosted?: number
   bots_high_churn?: number
   bot_subscribers_total?: number
+  bot_unique_active_subscribers?: number
   pending_bot_auto_deletes?: number
   bot_inbox_unread_total?: number
   account_roles_total?: number
@@ -634,6 +641,14 @@ export interface SystemMetricsSnapshot {
   role_pending_drafts_total?: number
   auto_reply_unmatched_queries_total?: number
   relay_broken_sources_total?: number
+  accounts_quota_exhausted?: number
+  leads_cooling_hot?: number
+  write_blocked_pairs_total?: number
+  write_blocked_groups_total?: number
+  schedules_circuit_broken?: number
+  standby_pools_depleted?: number
+  role_membership_gaps_total?: number
+  degraded_role_sources_total?: number
   webhook_recent_ok: number
   webhook_recent_failed: number
 }
@@ -1670,6 +1685,16 @@ export interface BotMatrixRankItem {
   warning: string
 }
 
+export interface BotMatrixOverlapCustomer {
+  chat_id: number
+  title: string
+  username: string
+  bot_count: number
+  bot_ids: string[]
+  bot_names: string[]
+  last_seen_at: string
+}
+
 export interface BotMatrixAnalyticsReport {
   total_bots: number
   active_bots: number
@@ -1682,6 +1707,11 @@ export interface BotMatrixAnalyticsReport {
   total_sent: number
   total_rule_hits: number
   high_churn_bots: number
+  unique_subscribers?: number
+  unique_active_subscribers?: number
+  overlapping_subscribers?: number
+  overlap_rate_pct?: number
+  top_overlapping_customers?: BotMatrixOverlapCustomer[]
   ranking: BotMatrixRankItem[]
 }
 
@@ -1892,6 +1922,8 @@ export interface AccountRoleProfile {
   collector_cover_image_url?: string
   collector_followup_role_id?: string
   collector_followup_delay_secs?: number
+  collector_review_timeout_mins?: number
+  collector_review_timeout_action?: 'publish' | 'discard' | string
   // Runtime stats
   last_run_at: string
   last_run_slot: string
@@ -1961,6 +1993,8 @@ export interface SaveAccountRolePayload {
   collector_cover_image_url?: string
   collector_followup_role_id?: string
   collector_followup_delay_secs?: number
+  collector_review_timeout_mins?: number
+  collector_review_timeout_action?: 'publish' | 'discard' | string
 }
 
 export interface BotChatMessageRecord {
@@ -2002,12 +2036,41 @@ export interface BotInboxThreadsResponse {
   total_unread: number
 }
 
+export interface CustomerCrossAccountTouchpoint {
+  account_id: string
+  account_label: string
+  status: 'open' | 'following' | 'resolved' | string
+  assignee: string
+  follow_up_at: string
+  note_preview: string
+  updated_at: string
+}
+
+export interface CustomerCrossBotTouchpoint {
+  bot_id: string
+  bot_name: string
+  bot_username: string
+  unread_count: number
+  message_count: number
+  last_active_at: string
+  blocked: boolean
+  tags: string[]
+}
+
+export interface CustomerCrossTouchpoints {
+  other_accounts: CustomerCrossAccountTouchpoint[]
+  other_bots: CustomerCrossBotTouchpoint[]
+  dm_dedup_status?: 'sent' | 'reserved' | 'blacklisted' | string | null
+  total_collisions: number
+}
+
 export interface BotInboxMessagesResponse {
   bot_id: string
   chat_id: number
   messages: BotChatMessageRecord[]
   subscriber?: BotSubscriberRecord | null
   crm_lead?: LeadPoolEntry | null
+  cross_touchpoints?: CustomerCrossTouchpoints | null
 }
 
 export interface NurtureRunResult {
@@ -2071,6 +2134,7 @@ export interface RoleDigestDraft {
   status: 'pending' | 'published' | 'discarded' | string
   created_at: string
   published_at: string
+  auto_action_at?: string
 }
 
 export interface RoleSourceHealthRecord {
@@ -2122,6 +2186,9 @@ export interface AccountRolesListResponse {
   account_roles_map: Record<string, AccountRoleBadge[]>
   invite_ledger_counts?: Record<string, number>
   digest_seen_counts?: Record<string, number>
+  engage_memory_counts?: Record<string, number>
+  engage_write_blocks?: Record<string, RoleEngageWriteBlock[]>
+  membership_gaps?: Record<string, RoleMembershipGap[]>
   conflicts?: AccountRoleConflict[]
   source_health_map?: Record<string, RoleSourceHealthRecord[]>
   drafts?: RoleDigestDraft[]
@@ -2161,6 +2228,83 @@ export interface RoleEngagePreviewResult {
   ai_note?: string | null
   fallback_sample?: string | null
   sample_emoji?: string | null
+  script_pool_total?: number
+  group_pool_status?: RoleEngageGroupPoolStatus[]
+}
+
+export type RoleTimelineSlotState = 'done' | 'due' | 'pending' | 'missed' | 'blocked'
+
+export interface RoleTimelineSlot {
+  role_id: string
+  role_name: string
+  role_type: AccountRoleType | string
+  date: string
+  slot_hm: string
+  eff_hm: string
+  offset_mins: number
+  state: RoleTimelineSlotState
+  account_ids: string[]
+}
+
+export interface RoleTimelineCollision {
+  date: string
+  role_a_id: string
+  role_a_name: string
+  eff_hm_a: string
+  role_b_id: string
+  role_b_name: string
+  eff_hm_b: string
+  gap_mins: number
+  shared_account_ids: string[]
+  shared_account_labels: string[]
+}
+
+export interface RoleTimelineScheduleJob {
+  id: string
+  name: string
+  job_type: string
+  next_run_at: string
+  offset_mins: number
+  account_ids: string[]
+}
+
+export interface RoleScheduleTimelineResponse {
+  now: string
+  slots: RoleTimelineSlot[]
+  schedule_jobs?: RoleTimelineScheduleJob[]
+  collisions: RoleTimelineCollision[]
+  summary: {
+    done: number
+    due: number
+    pending: number
+    missed: number
+    blocked: number
+    collisions: number
+  }
+}
+
+export interface RoleMembershipGap {
+  account_id: string
+  account_label: string
+  group_id: number
+  group_title: string
+  username: string
+}
+
+export interface RoleEngageWriteBlock {
+  account_id: string
+  account_label: string
+  group_id: number
+  group_title: string
+  reason: string
+  blocked_at: string
+}
+
+export interface RoleEngageGroupPoolStatus {
+  group_id: number
+  group_title: string
+  memory_lines: number
+  fresh_scripts: number
 }
 
 export interface AutoReplyUnmatchedEntry {
@@ -2192,6 +2336,7 @@ export interface BroadcastPrecheckIssue {
     | 'dead_account'
     | 'restricted_account'
     | 'quota_exhausted'
+    | 'write_blocked'
     | 'cannot_post'
     | 'not_in_group'
     | 'duplicate_group'
@@ -2225,9 +2370,12 @@ export interface DirectListPrecheckResult {
   blacklisted_count: number
   already_sent_count: number
   crm_completed_count: number
+  active_claimed_count?: number
+  own_account_count?: number
   clean_count: number
   clean_targets: string[]
   sender_healthy_count: number
+  sender_restricted_count?: number
   sender_unlimited: boolean
   sender_remaining_quota: number | null
   issues: DirectListPrecheckIssue[]

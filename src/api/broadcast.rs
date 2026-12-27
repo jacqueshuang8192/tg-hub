@@ -752,6 +752,7 @@ pub fn evaluate_broadcast_precheck(
     let quota_map = storage
         .get_daily_quotas_for_day(&today_str)
         .unwrap_or_default();
+    let write_blocks = storage.get_engage_write_blocks();
 
     let mut group_cache: HashMap<
         String,
@@ -797,17 +798,8 @@ pub fn evaluate_broadcast_precheck(
             continue;
         }
 
-        // 检查单号每日群发安全配额余量
-        let eff_limit = crate::models::effective_account_daily_limit(
-            task_daily_limit,
-            settings.global_daily_broadcast_limit,
-            acc,
-            &settings,
-            now_dt,
-        );
-        let used_today = quota_map.get(&acc.id).map(|q| q.broadcast_sent).unwrap_or(0);
-        let planned = planned_per_acc.entry(acc.id.clone()).or_insert(0);
-        if eff_limit > 0 && used_today.saturating_add(*planned) >= eff_limit {
+        // 1. 先检查跨模块 7 日「账号 × 群」禁言/封禁账本（优先于配额检查，避免禁言群被误报为配额耗尽或虚耗健康群配额）
+        if let Some((_, wb_reason)) = write_blocks.get(&(acc.id.clone(), t.group_id)) {
             blocking_indices.insert(idx);
             issues.push(BroadcastPrecheckIssue {
                 index: idx,
@@ -816,16 +808,14 @@ pub fn evaluate_broadcast_precheck(
                 group_id: t.group_id,
                 group_title: t.group_title.clone(),
                 severity: "error".into(),
-                code: "quota_exhausted".into(),
-                reason: format!(
-                    "账号今日群发配额已触顶（已发 {used_today} + 本批已排 {} >= 上限 {eff_limit}）",
-                    *planned
-                ),
+                code: "write_blocked".into(),
+                reason: format!("近 7 天记录显示该号在此群被禁言/封禁或无发言权限（{wb_reason}）"),
             });
             continue;
         }
 
-        // 检查缓存的群组发言权限（禁言群 / 无管理员权限的广播频道）
+        // 2. 再检查缓存的群组发言权限（禁言群 / 无管理员权限的广播频道）
+        let mut not_in_group_warn = false;
         let gmap_opt = group_cache
             .entry(acc.id.clone())
             .or_insert_with(|| {
@@ -858,21 +848,62 @@ pub fn evaluate_broadcast_precheck(
                     continue;
                 }
             } else if *complete && !gmap.is_empty() {
-                warning_count += 1;
-                issues.push(BroadcastPrecheckIssue {
-                    index: idx,
-                    account_id: acc.id.clone(),
-                    account_label: acc_lbl.clone(),
-                    group_id: t.group_id,
-                    group_title: t.group_title.clone(),
-                    severity: "warn".into(),
-                    code: "not_in_group".into(),
-                    reason: "最近一次群组缓存中未找到该群（可能已退群或尚未刷新缓存）".into(),
-                });
+                not_in_group_warn = true;
             }
         }
 
-        *planned += 1;
+        // 3. 识别跨号防撞车跳过场景：开启 `dedup_across_accounts` 且前置健康号已认领该群时，运行期将自动跳过不消耗本号每日配额
+        let gkey = (t.group_id, t.topic_id.unwrap_or(0));
+        let existing_owner = seen_group_owners.get(&gkey).cloned();
+        let skipped_by_cross_dedup = dedup_across_accounts
+            && existing_owner
+                .as_deref()
+                .is_some_and(|owner| owner != acc.id.as_str());
+
+        // 4. 检查单号每日群发安全配额余量（跨号防撞车将自动跳过的冗余项不占用配额）
+        if !skipped_by_cross_dedup {
+            let eff_limit = crate::models::effective_account_daily_limit(
+                task_daily_limit,
+                settings.global_daily_broadcast_limit,
+                acc,
+                &settings,
+                now_dt,
+            );
+            let used_today = quota_map.get(&acc.id).map(|q| q.broadcast_sent).unwrap_or(0);
+            let planned = planned_per_acc.entry(acc.id.clone()).or_insert(0);
+            if eff_limit > 0 && used_today.saturating_add(*planned) >= eff_limit {
+                blocking_indices.insert(idx);
+                issues.push(BroadcastPrecheckIssue {
+                    index: idx,
+                    account_id: acc.id.clone(),
+                    account_label: acc_lbl,
+                    group_id: t.group_id,
+                    group_title: t.group_title.clone(),
+                    severity: "error".into(),
+                    code: "quota_exhausted".into(),
+                    reason: format!(
+                        "账号今日群发配额已触顶（已发 {used_today} + 本批已排 {} >= 上限 {eff_limit}）",
+                        *planned
+                    ),
+                });
+                continue;
+            }
+            *planned += 1;
+        }
+
+        if not_in_group_warn {
+            warning_count += 1;
+            issues.push(BroadcastPrecheckIssue {
+                index: idx,
+                account_id: acc.id.clone(),
+                account_label: acc_lbl.clone(),
+                group_id: t.group_id,
+                group_title: t.group_title.clone(),
+                severity: "warn".into(),
+                code: "not_in_group".into(),
+                reason: "最近一次群组缓存中未找到该群（可能已退群或尚未刷新缓存）".into(),
+            });
+        }
 
         if crate::models::is_restricted_account_status(&acc.restriction_status) {
             warning_count += 1;
@@ -888,9 +919,20 @@ pub fn evaluate_broadcast_precheck(
             });
         }
 
-        let gkey = (t.group_id, t.topic_id.unwrap_or(0));
-        if let Some(first_owner) = seen_group_owners.get(&gkey) {
-            if first_owner != &acc.id && !dedup_across_accounts {
+        if let Some(first_owner) = existing_owner {
+            if first_owner == acc.id {
+                warning_count += 1;
+                issues.push(BroadcastPrecheckIssue {
+                    index: idx,
+                    account_id: acc.id.clone(),
+                    account_label: acc_lbl,
+                    group_id: t.group_id,
+                    group_title: t.group_title.clone(),
+                    severity: "warn".into(),
+                    code: "duplicate_same_account".into(),
+                    reason: "同一账号重复勾选了相同群组，建议去重以免连续重复发言".into(),
+                });
+            } else if !dedup_across_accounts {
                 duplicate_collisions += 1;
                 warning_count += 1;
                 issues.push(BroadcastPrecheckIssue {

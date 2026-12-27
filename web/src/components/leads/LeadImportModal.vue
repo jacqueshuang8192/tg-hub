@@ -7,6 +7,7 @@ import { Upload } from 'lucide-vue-next'
 import {
   accountLabel,
   api,
+  extractTelegramUsername,
   isAccountUnavailable,
   type LeadCrmStatus,
   type LeadFunnelStats,
@@ -36,6 +37,111 @@ const importStatus = ref<LeadCrmStatus>('new')
 const importingLeads = ref(false)
 const importFailedList = ref<string[]>([])
 const healthyAccounts = computed(() => store.accounts.filter((a) => !isAccountUnavailable(a.status)))
+
+/** 实时解析粘贴/载入的外部客户名单：识别标准 CSV 模式、纯数字 ID、待 RPC 解析的 @用户名及重复行，提前预警 >50 个 @用户名上限 */
+const importPreview = computed(() => {
+  const raw = importText.value.trim()
+  if (!raw) {
+    return {
+      isCsv: false,
+      csvRows: 0,
+      directIds: 0,
+      usernames: 0,
+      duplicates: 0,
+      invalid: 0,
+      totalUnique: 0,
+    }
+  }
+  const lines = raw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+  const firstLower = (lines[0] || '').replace(/^\uFEFF/, '').toLowerCase()
+  const isCsv =
+    firstLower.includes(',') &&
+    (firstLower.includes('user_id') || firstLower.includes('userid'))
+  if (isCsv) {
+    return {
+      isCsv: true,
+      csvRows: Math.max(0, lines.length - 1),
+      directIds: 0,
+      usernames: 0,
+      duplicates: 0,
+      invalid: 0,
+      totalUnique: Math.max(0, lines.length - 1),
+    }
+  }
+  const seen = new Set<string>()
+  let directIds = 0
+  let usernames = 0
+  let duplicates = 0
+  let invalid = 0
+  for (const line of lines) {
+    for (const part of line.split(/[,\t;；\s]+/)) {
+      const tok = part.trim()
+      if (!tok) continue
+      if (/^\d{5,15}$/.test(tok)) {
+        const key = `id:${tok}`
+        if (seen.has(key)) duplicates += 1
+        else {
+          seen.add(key)
+          directIds += 1
+        }
+        continue
+      }
+      const u = extractTelegramUsername(tok)
+      if (u) {
+        const key = `u:${u.toLowerCase()}`
+        if (seen.has(key)) duplicates += 1
+        else {
+          seen.add(key)
+          usernames += 1
+        }
+      } else {
+        invalid += 1
+      }
+    }
+  }
+  return {
+    isCsv: false,
+    csvRows: 0,
+    directIds,
+    usernames,
+    duplicates,
+    invalid,
+    totalUnique: directIds + usernames,
+  }
+})
+
+function cleanAndDedupImportText() {
+  if (importPreview.value.isCsv || !importText.value.trim()) return
+  const seen = new Set<string>()
+  const cleaned: string[] = []
+  for (const line of importText.value.split(/\r?\n/)) {
+    for (const part of line.split(/[,\t;；\s]+/)) {
+      const tok = part.trim()
+      if (!tok) continue
+      if (/^\d{5,15}$/.test(tok)) {
+        const key = `id:${tok}`
+        if (!seen.has(key)) {
+          seen.add(key)
+          cleaned.push(tok)
+        }
+        continue
+      }
+      const u = extractTelegramUsername(tok)
+      if (u) {
+        const key = `u:${u.toLowerCase()}`
+        if (!seen.has(key)) {
+          seen.add(key)
+          cleaned.push(`@${u}`)
+        }
+      }
+    }
+  }
+  importText.value = cleaned.join('\n')
+  toast(`已清洗去重并保留 ${cleaned.length} 条有效目标`, 'success')
+}
 let isUnmounted = false
 const activeReaders = new Set<FileReader>()
 
@@ -174,6 +280,48 @@ async function submitImportLeads() {
         class="textarea mono text-xs"
         placeholder="@alice_trade&#10;https://t.me/bob_vip&#10;123456789"
       ></textarea>
+      <div
+        v-if="importText.trim()"
+        class="flex flex-wrap items-center justify-between gap-2 rounded-[6px] border px-2.5 py-1.5 text-[11px]"
+        :class="
+          importPreview.usernames > 50 || importPreview.invalid > 0
+            ? 'border-amber-300/75 bg-amber-50/80 text-amber-900 dark:border-amber-500/35 dark:bg-amber-500/10 dark:text-amber-200'
+            : 'border-[var(--line-subtle)] bg-[var(--surface-alt)] text-[var(--ink-secondary)]'
+        "
+      >
+        <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 tabular-nums">
+          <template v-if="importPreview.isCsv">
+            <span class="font-medium text-emerald-700 dark:text-emerald-300">
+              已识别标准 CSV（免 RPC 极速入池 · 约 {{ importPreview.csvRows }} 行）
+            </span>
+            <span v-if="importPreview.csvRows > 5000" class="font-medium text-amber-700 dark:text-amber-300">
+              · 超过单次 5000 行上限，请分批导入
+            </span>
+          </template>
+          <template v-else>
+            <span>有效去重 <strong>{{ importPreview.totalUnique }}</strong> 条</span>
+            <span v-if="importPreview.directIds > 0">· 纯 ID {{ importPreview.directIds }}</span>
+            <span v-if="importPreview.usernames > 0">· @用户名 {{ importPreview.usernames }}</span>
+            <span v-if="importPreview.duplicates > 0" class="text-[var(--muted)]">
+              · 重复 {{ importPreview.duplicates }}
+            </span>
+            <span v-if="importPreview.invalid > 0" class="text-amber-700 dark:text-amber-300">
+              · 无法识别 {{ importPreview.invalid }}
+            </span>
+            <span v-if="importPreview.usernames > 50" class="font-medium text-rose-600 dark:text-rose-400">
+              · 超出单次 50 个 @用户名在线解析上限（建议分批）
+            </span>
+          </template>
+        </div>
+        <button
+          v-if="!importPreview.isCsv && (importPreview.duplicates > 0 || importPreview.invalid > 0)"
+          type="button"
+          class="btn btn-xs !py-0.5 !text-[10.5px]"
+          @click="cleanAndDedupImportText"
+        >
+          一键清洗去重
+        </button>
+      </div>
       <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <div>
           <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">解析探测账号（仅解析 @用户名时使用）</label>

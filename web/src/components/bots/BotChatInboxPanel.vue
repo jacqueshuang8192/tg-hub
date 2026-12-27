@@ -4,12 +4,16 @@
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
+  AlertTriangle,
   BookText,
+  Bot,
   CheckCheck,
+  Clock,
   Download,
   ExternalLink,
   History,
   Image as ImageIcon,
+  Languages,
   MessageSquare,
   Paperclip,
   RefreshCw,
@@ -20,6 +24,7 @@ import {
   Trash2,
   UserCheck,
   UserPlus,
+  Users,
   WandSparkles,
   X,
 } from 'lucide-vue-next'
@@ -29,16 +34,21 @@ import {
   type BotChatMessageRecord,
   type BotChatThreadSummary,
   type BotSubscriberRecord,
+  type CustomerCrossTouchpoints,
   type LeadCrmStatus,
   type LeadPoolEntry,
 } from '../../api/client'
 import AppSelect from '../AppSelect.vue'
 import { askConfirm, refreshDashboard, store, toast } from '../../stores/app'
+import { checkTelegramHtmlTagBalance } from '../../api/formatters'
+import { timelineEventMeta } from '../../utils/chatFormat'
 
 const props = defineProps<{
   botId: string
   botName?: string
   allUnreadTrigger?: number
+  targetChatId?: number | null
+  targetChatTrigger?: number
 }>()
 
 const emit = defineEmits<{
@@ -62,15 +72,73 @@ const loadingMessages = ref(false)
 const messages = ref<BotChatMessageRecord[]>([])
 const activeSubscriber = ref<BotSubscriberRecord | null>(null)
 const activeCrmLead = ref<LeadPoolEntry | null>(null)
+const activeCrossTouchpoints = ref<CustomerCrossTouchpoints | null>(null)
 const chatScrollEl = ref<HTMLElement | null>(null)
 
 const replyText = ref('')
+const replyParseMode = ref<'html' | 'plain'>('html')
 const replyPhotoUrl = ref('')
 const replyToMsg = ref<BotChatMessageRecord | null>(null)
 const fileUploadInput = ref<HTMLInputElement | null>(null)
 const uploadingAttachment = ref(false)
 const showPhotoInput = ref(false)
 const showTplMenu = ref(false)
+const tplSearch = ref('')
+const slashActiveIdx = ref(0)
+/** 按 `${bot_id}:${chat_id}` 暂存未发送草稿，切换查看其他客户会话时不丢半成品回复 */
+const threadDrafts = new Map<string, string>()
+
+const botReplyUtf16Limit = computed(() => (replyPhotoUrl.value.trim() ? 1024 : 4096))
+const botReplyUtf16Len = computed(() => replyText.value.trim().length)
+const botReplyOverLimit = computed(() => botReplyUtf16Len.value > botReplyUtf16Limit.value)
+const showBotReplyCounter = computed(
+  () => botReplyUtf16Len.value > (replyPhotoUrl.value.trim() ? 700 : 3200) || botReplyOverLimit.value,
+)
+const botReplyHtmlWarning = computed(() => {
+  if (replyParseMode.value !== 'html' || !replyText.value.trim()) return ''
+  return checkTelegramHtmlTagBalance(replyText.value)
+})
+
+const filteredBotTemplates = computed(() => {
+  const q = tplSearch.value.trim().toLowerCase()
+  const list = !q
+    ? store.templates
+    : store.templates.filter(
+        (t) => t.name.toLowerCase().includes(q) || t.content.toLowerCase().includes(q),
+      )
+  return list.slice(0, 30)
+})
+
+const slashQuery = computed<string | null>(() => {
+  if (!replyText.value.startsWith('/')) return null
+  if (replyText.value.includes('\n')) return null
+  return replyText.value.slice(1).trim().toLowerCase()
+})
+
+const slashMatches = computed(() => {
+  if (slashQuery.value === null) return []
+  const q = slashQuery.value
+  return store.templates
+    .filter((t) => !q || t.name.toLowerCase().includes(q) || t.content.toLowerCase().includes(q))
+    .slice(0, 8)
+})
+
+const showSlashMenu = computed(() => slashQuery.value !== null && slashMatches.value.length > 0)
+
+watch(slashMatches, () => {
+  slashActiveIdx.value = 0
+})
+
+function threadDraftKey(t: BotChatThreadSummary | null): string {
+  return t ? `${t.bot_id}:${t.chat_id}` : ''
+}
+
+watch(replyText, (val) => {
+  const key = threadDraftKey(activeThread.value)
+  if (!key) return
+  if (val.trim()) threadDrafts.set(key, val)
+  else threadDrafts.delete(key)
+})
 const sending = ref(false)
 const draftingAi = ref(false)
 const polishingAi = ref(false)
@@ -103,6 +171,84 @@ function stepNextUnreadThread() {
     return
   }
   void selectThread(unreadList[0])
+}
+
+const hasBotCrossCollisions = computed(() => {
+  const ct = activeCrossTouchpoints.value
+  if (!ct) return false
+  return (
+    (ct.other_accounts?.length || 0) > 0 ||
+    (ct.other_bots?.length || 0) > 0 ||
+    ct.dm_dedup_status === 'sent'
+  )
+})
+
+function jumpToAccountFromBotInbox(accountId: string) {
+  const t = activeThread.value
+  if (!t) return
+  store.historyJumpTarget = {
+    accountId,
+    dialogId: t.chat_id,
+    username: t.username || activeSubscriber.value?.username || '',
+  }
+  emit('navigate', 'history')
+}
+
+async function jumpToOtherBotThread(botId: string, botName: string) {
+  const t = activeThread.value
+  if (!t) return
+  scopeAllBots.value = true
+  unreadOnly.value = false
+  await loadThreads(false)
+  if (isUnmounted) return
+  const existing = threads.value.find((x) => x.bot_id === botId && x.chat_id === t.chat_id)
+  if (existing) {
+    await selectThread(existing)
+    return
+  }
+  await selectThread({
+    bot_id: botId,
+    bot_name: botName,
+    chat_id: t.chat_id,
+    chat_title: t.chat_title,
+    username: t.username,
+    unread_count: 0,
+    total_messages: 0,
+    last_message_text: '',
+    last_direction: 'in',
+    last_event_kind: 'message',
+    last_message_at: '',
+    blocked: false,
+    tags: [],
+  })
+}
+
+async function openTargetBotChat(chatId: number) {
+  unreadOnly.value = false
+  await loadThreads(false)
+  if (isUnmounted) return
+  const found = threads.value.find(
+    (x) => x.chat_id === chatId && (scopeAllBots.value || x.bot_id === props.botId),
+  )
+  if (found) {
+    await selectThread(found)
+    return
+  }
+  await selectThread({
+    bot_id: props.botId,
+    bot_name: props.botName || props.botId,
+    chat_id: chatId,
+    chat_title: `客户 ${chatId}`,
+    username: '',
+    unread_count: 0,
+    total_messages: 0,
+    last_message_text: '',
+    last_direction: 'in',
+    last_event_kind: 'message',
+    last_message_at: '',
+    blocked: false,
+    tags: [],
+  })
 }
 
 function openBotCustomerInCrm() {
@@ -248,9 +394,201 @@ async function polishBotReplyDraft(style: AiPolishStyle) {
   }
 }
 
+const sortMode = ref<'newest' | 'sla_wait'>('newest')
+const slaCriticalOnly = ref(false)
+const slaNowMs = ref(Date.now())
+let slaTickTimer: ReturnType<typeof setInterval> | null = null
+
+function parseBotTimeMs(raw?: string): number {
+  const s = (raw || '').trim()
+  if (!s) return 0
+  const ms = Date.parse(s.includes('T') ? s : s.replace(' ', 'T'))
+  return Number.isFinite(ms) ? ms : 0
+}
+
+function botSlaWaitInfo(t: BotChatThreadSummary): {
+  level: 'none' | 'warn' | 'critical'
+  mins: number
+  label: string
+} {
+  if ((t.unread_count || 0) <= 0) return { level: 'none', mins: 0, label: '' }
+  const ts = parseBotTimeMs(t.last_at)
+  if (!ts) return { level: 'none', mins: 0, label: '' }
+  const mins = Math.max(0, Math.floor((slaNowMs.value - ts) / 60000))
+  if (mins < 10) return { level: 'none', mins, label: '' }
+  const label =
+    mins >= 1440
+      ? `${Math.floor(mins / 1440)}d`
+      : mins >= 60
+        ? `${Math.floor(mins / 60)}h${mins % 60 > 0 ? `${mins % 60}m` : ''}`
+        : `${mins}m`
+  return { level: mins >= 30 ? 'critical' : 'warn', mins, label }
+}
+
+const slaCriticalCount = computed(() =>
+  threads.value.filter((t) => botSlaWaitInfo(t).level === 'critical').length,
+)
+
+const displayedThreads = computed(() => {
+  let list = threads.value
+  if (slaCriticalOnly.value) {
+    list = list.filter((t) => botSlaWaitInfo(t).level === 'critical')
+  }
+  if (sortMode.value !== 'sla_wait') return list
+  return [...list].sort((a, b) => {
+    const aUnread = (a.unread_count || 0) > 0 ? 1 : 0
+    const bUnread = (b.unread_count || 0) > 0 ? 1 : 0
+    if (aUnread !== bUnread) return bUnread - aUnread
+    const aTs = parseBotTimeMs(a.last_at)
+    const bTs = parseBotTimeMs(b.last_at)
+    // 未读客户按等待最久（时间更早）优先置顶；已读会话仍按最新在前
+    if (aUnread === 1) return (aTs || Number.MAX_SAFE_INTEGER) - (bTs || Number.MAX_SAFE_INTEGER)
+    return bTs - aTs
+  })
+})
+
+const canSaveKbFaq = computed(
+  () => store.role === 'admin' || (store.role === 'operator' && store.allowedTags.length === 0),
+)
+const kbModalOpen = ref(false)
+const kbSaving = ref(false)
+const kbTitle = ref('')
+const kbCategory = ref('Bot客服实战')
+const kbKeywordsText = ref('')
+const kbContent = ref('')
+
+function openSaveBotReplyToKb(m: BotChatMessageRecord) {
+  if (!canSaveKbFaq.value) return
+  const answer = (m.text || '').trim()
+  if (answer.length < 4) return
+  const idx = messages.value.findIndex((x) => x.id === m.id)
+  let prevQ = ''
+  if (idx > 0) {
+    for (let i = idx - 1; i >= 0; i--) {
+      if (messages.value[i].direction === 'in' && (messages.value[i].text || '').trim()) {
+        prevQ = messages.value[i].text.trim()
+        break
+      }
+    }
+  }
+  const cleanQ = prevQ.replace(/\s+/g, ' ').slice(0, 60)
+  kbTitle.value = cleanQ || `常见问题：${answer.replace(/\s+/g, ' ').slice(0, 24)}`
+  kbCategory.value = 'Bot客服实战'
+  const kwTokens = cleanQ
+    .split(/[\s,，。？！?!、；;:：/]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 2)
+    .slice(0, 5)
+  kbKeywordsText.value = Array.from(new Set(kwTokens)).join(', ')
+  kbContent.value = answer
+  kbModalOpen.value = true
+}
+
+async function submitBotReplyToKb() {
+  if (kbSaving.value) return
+  const title = kbTitle.value.trim()
+  const content = kbContent.value.trim()
+  if (!title || !content) return toast('请填写 FAQ 标题与标准解答内容', 'error')
+  const keywords = kbKeywordsText.value
+    .split(/[,，\n;；]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .slice(0, 20)
+  kbSaving.value = true
+  try {
+    await api.saveKb({
+      title,
+      category: kbCategory.value.trim() || 'Bot客服实战',
+      keywords,
+      content,
+      enabled: true,
+    })
+    if (isUnmounted) return
+    kbModalOpen.value = false
+    toast('已将此问答沉淀至 AI 企业知识库，全渠道 AI 客服将自动学习复用', 'success')
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '沉淀至 AI 知识库失败', 'error')
+  } finally {
+    if (!isUnmounted) kbSaving.value = false
+  }
+}
+
 const canUseAi = computed(() =>
   Boolean(store.settings?.translate_enabled && store.settings?.translate_api_key_set),
 )
+const translateEnabled = computed(() => Boolean(store.settings?.translate_enabled))
+const botTranslateTargetLang = ref('en')
+const BOT_TRANSLATE_LANG_OPTIONS = [
+  { value: 'en', label: '译为 EN' },
+  { value: 'zh-CN', label: '译为中文' },
+  { value: 'ru', label: '译为 RU' },
+  { value: 'es', label: '译为 ES' },
+  { value: 'vi', label: '译为 VI' },
+  { value: 'id', label: '译为 ID' },
+  { value: 'th', label: '译为 TH' },
+  { value: 'ja', label: '译为 JA' },
+  { value: 'ko', label: '译为 KO' },
+  { value: 'ar', label: '译为 AR' },
+]
+const translatedBotMsgMap = ref<Record<string, string>>({})
+const translatingBotMsgIds = ref<Set<string>>(new Set())
+const translatingBotDraft = ref(false)
+let botTranslateDraftSeq = 0
+
+async function toggleTranslateBotMsg(m: BotChatMessageRecord) {
+  const txt = (m.text || '').trim()
+  if (!txt || !translateEnabled.value) return
+  if (translatedBotMsgMap.value[m.id]) {
+    const next = { ...translatedBotMsgMap.value }
+    delete next[m.id]
+    translatedBotMsgMap.value = next
+    return
+  }
+  if (translatingBotMsgIds.value.has(m.id)) return
+  const nextBusy = new Set(translatingBotMsgIds.value)
+  nextBusy.add(m.id)
+  translatingBotMsgIds.value = nextBusy
+  try {
+    const targetLang = store.settings?.translate_default_target || 'zh-CN'
+    const res = await api.translateInboxText(txt, targetLang)
+    if (isUnmounted) return
+    translatedBotMsgMap.value = {
+      ...translatedBotMsgMap.value,
+      [m.id]: res.translated,
+    }
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '翻译消息失败', 'error')
+  } finally {
+    if (!isUnmounted) {
+      const done = new Set(translatingBotMsgIds.value)
+      done.delete(m.id)
+      translatingBotMsgIds.value = done
+    }
+  }
+}
+
+async function translateBotReplyDraft() {
+  const raw = replyText.value.trim()
+  const t = activeThread.value
+  if (!raw || !t || !translateEnabled.value || translatingBotDraft.value) return
+  const seq = ++botTranslateDraftSeq
+  const reqKey = threadDraftKey(t)
+  translatingBotDraft.value = true
+  try {
+    const res = await api.translateInboxText(raw, botTranslateTargetLang.value)
+    if (isUnmounted || seq !== botTranslateDraftSeq || threadDraftKey(activeThread.value) !== reqKey) {
+      return
+    }
+    replyText.value = res.translated
+    toast(`已将回复草稿译为 ${res.target_lang}`, 'success')
+  } catch (e: any) {
+    if (!isUnmounted && seq === botTranslateDraftSeq && threadDraftKey(activeThread.value) === reqKey) {
+      toast(e?.message || '翻译回复草稿失败', 'error')
+    }
+  } finally {
+    if (!isUnmounted && seq === botTranslateDraftSeq) translatingBotDraft.value = false
+  }
+}
 
 async function loadThreads(silent = false) {
   if (!silent) loadingThreads.value = true
@@ -284,9 +622,19 @@ async function loadThreads(silent = false) {
 }
 
 async function selectThread(t: BotChatThreadSummary) {
+  const prevKey = threadDraftKey(activeThread.value)
+  if (prevKey) {
+    if (replyText.value.trim()) threadDrafts.set(prevKey, replyText.value)
+    else threadDrafts.delete(prevKey)
+  }
   activeThread.value = t
+  replyText.value = threadDrafts.get(threadDraftKey(t)) || ''
   replyToMsg.value = null
   showRecentTimeline.value = false
+  showTplMenu.value = false
+  botTranslateDraftSeq += 1
+  translatingBotDraft.value = false
+  activeCrossTouchpoints.value = null
   await loadMessages(false)
 }
 
@@ -302,6 +650,7 @@ async function loadMessages(silent = false) {
     messages.value = res.messages || []
     activeSubscriber.value = res.subscriber || null
     activeCrmLead.value = res.crm_lead || null
+    activeCrossTouchpoints.value = res.cross_touchpoints || null
     if (!silent || messages.value.length > prevLen) {
       await nextTick()
       if (chatScrollEl.value) {
@@ -363,15 +712,24 @@ async function sendReply() {
   const txt = replyText.value.trim()
   const photo = replyPhotoUrl.value.trim()
   if (!txt && !photo) return toast('请输入回复正文或填写图片链接', 'error')
+  if (botReplyOverLimit.value) {
+    return toast(`回复正文超出 Telegram ${botReplyUtf16Limit.value} 字符单位上限，请先精简`, 'error')
+  }
   sending.value = true
   try {
+    const oldDraftKey = threadDraftKey(t)
     const res = await api.replyBotInbox(t.bot_id, t.chat_id, {
       text: txt,
-      parse_mode: 'html',
+      parse_mode: replyParseMode.value,
       reply_to_message_id: replyToMsg.value?.tg_message_id || undefined,
       photo_url: photo || undefined,
     })
     if (isUnmounted) return
+    if (res.migrated && res.effective_chat_id && res.effective_chat_id !== t.chat_id) {
+      t.chat_id = res.effective_chat_id
+      threadDrafts.delete(oldDraftKey)
+      toast(`该普通群已升级为超级群（${res.effective_chat_id}），消息已自动迁移重投`, 'info')
+    }
     replyText.value = ''
     replyPhotoUrl.value = ''
     replyToMsg.value = null
@@ -394,42 +752,53 @@ async function sendReply() {
   }
 }
 
-async function onUploadLocalAttachment(e: Event) {
-  const input = e.target as HTMLInputElement
-  const f = input.files?.[0]
-  input.value = ''
+async function uploadLocalAttachmentFile(f: File) {
   const t = activeThread.value
-  if (!f || !t || uploadingAttachment.value || sending.value) return
+  if (!t || uploadingAttachment.value || sending.value) return
   const isImage = /^image\/(jpeg|png|webp|gif)$/i.test(f.type)
-  if (isImage && f.size > 20 * 1024 * 1024) {
-    return toast('本地图片大小不能超过 20MB', 'error')
+  // 与后端 send_bot_local_photo_handler (10MB) / send_bot_document_handler (25MB) 严格同口径
+  if (isImage && f.size > 10 * 1024 * 1024) {
+    return toast('本地图片大小不能超过 10MB', 'error')
   }
-  if (!isImage && f.size > 45 * 1024 * 1024) {
-    return toast('本地文档附件大小不能超过 45MB', 'error')
+  if (!isImage && f.size > 25 * 1024 * 1024) {
+    return toast('本地文档附件大小不能超过 25MB', 'error')
+  }
+  const caption = replyText.value.trim() || undefined
+  if (caption && caption.length > 1024) {
+    return toast(
+      `当前输入框文字（${caption.length}）超出 Telegram 附图/文件配文 1024 字符上限，请精简后再上传`,
+      'error',
+    )
+  }
+  if (caption && replyParseMode.value === 'html') {
+    const htmlWarn = checkTelegramHtmlTagBalance(caption)
+    if (htmlWarn) {
+      return toast(`配文 HTML 排版存在异常（${htmlWarn}），请修正或切换纯文本后再上传`, 'error')
+    }
   }
   uploadingAttachment.value = true
   try {
-    const caption = replyText.value.trim() || undefined
     if (isImage) {
       await api.sendBotLocalPhoto(t.bot_id, f, {
         mode: 'single',
         chat_id: String(t.chat_id),
         text: caption,
-        parse_mode: 'html',
+        parse_mode: replyParseMode.value,
       })
     } else {
       await api.sendBotDocument(t.bot_id, f, {
         mode: 'single',
         chat_id: String(t.chat_id),
         text: caption,
-        parse_mode: 'html',
+        parse_mode: replyParseMode.value,
       })
     }
     if (isUnmounted) return
     replyText.value = ''
+    threadDrafts.delete(threadDraftKey(t))
     replyToMsg.value = null
     t.unread_count = 0
-    toast(`已发送${isImage ? '图片' : '文件'}「${f.name}」`, 'success')
+    toast(`已发送${isImage ? '图片' : '文件'}「${f.name || '剪贴板截图.png'}」`, 'success')
     await loadMessages(true)
     void loadThreads(true)
     void refreshDashboard(store.dashboardDays, true)
@@ -437,6 +806,29 @@ async function onUploadLocalAttachment(e: Event) {
     if (!isUnmounted) toast(err?.message || '发送本地附件失败', 'error')
   } finally {
     if (!isUnmounted) uploadingAttachment.value = false
+  }
+}
+
+async function onUploadLocalAttachment(e: Event) {
+  const input = e.target as HTMLInputElement
+  const f = input.files?.[0]
+  input.value = ''
+  if (f) await uploadLocalAttachmentFile(f)
+}
+
+function onReplyPaste(e: ClipboardEvent) {
+  const items = e.clipboardData?.items
+  if (!items || uploadingAttachment.value || sending.value) return
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]
+    if (item.kind === 'file' && item.type.startsWith('image/')) {
+      const f = item.getAsFile()
+      if (f) {
+        e.preventDefault()
+        void uploadLocalAttachmentFile(f)
+        return
+      }
+    }
   }
 }
 
@@ -489,13 +881,103 @@ async function syncActiveCustomerToCrm() {
   }
 }
 
-function insertTemplate(text: string) {
+/**
+ * 安全渲染 Bot 快捷话术：先展开 `{{rand4/6/8}}`，再用私用区哨兵保护变量占位符后展开 Spintax `{A|B}`，
+ * 最后单遍替换客户昵称/用户名/日期时间，杜绝客户昵称含 `{`/`|` 触发二次 Spintax 注入。
+ */
+function hydrateBotTemplate(raw: string): string {
   const t = activeThread.value
-  const hydrated = text
-    .replace(/\{\{name\}\}|\{first_name\}/g, t?.chat_title || '朋友')
-    .replace(/\{\{username\}\}|\{username\}/g, t?.username ? `@${t.username}` : '')
+  const now = new Date()
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const dateStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`
+  const timeStr = `${pad(now.getHours())}:${pad(now.getMinutes())}`
+  const nameVal = (t?.chat_title || '朋友').trim()
+  const firstName = nameVal.split(/\s+/)[0] || nameVal
+  const unameRaw = (t?.username || '').trim().replace(/^@+/, '')
+  const unameVal = unameRaw ? `@${unameRaw}` : ''
+
+  const genRand = (len: number) => {
+    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+    let out = ''
+    for (let i = 0; i < len; i++) out += chars[Math.floor(Math.random() * chars.length)]
+    return out
+  }
+
+  let s = raw
+    .replace(/\{\{rand4\}\}/g, () => genRand(4))
+    .replace(/\{\{rand6\}\}/g, () => genRand(6))
+    .replace(/\{\{rand8\}\}/g, () => genRand(8))
+
+  const vars: Record<string, string> = {
+    '\uE000NAME\uE001': nameVal,
+    '\uE000FIRST\uE001': firstName,
+    '\uE000UNAME\uE001': unameVal,
+    '\uE000DATE\uE001': dateStr,
+    '\uE000TIME\uE001': timeStr,
+  }
+  s = s
+    .replace(/\{\{name\}\}|\{name\}/g, '\uE000NAME\uE001')
+    .replace(/\{\{first_name\}\}|\{first_name\}/g, '\uE000FIRST\uE001')
+    .replace(/\{\{username\}\}|\{username\}/g, '\uE000UNAME\uE001')
+    .replace(/\{\{date\}\}|\{date\}/g, '\uE000DATE\uE001')
+    .replace(/\{\{time\}\}|\{time\}/g, '\uE000TIME\uE001')
+
+  // 从内向外安全展开最多 8 层 Spintax
+  for (let pass = 0; pass < 8; pass++) {
+    const next = s.replace(/\{([^{}]+)\}/g, (match, inner: string) => {
+      if (!inner.includes('|')) return match
+      const opts = inner.split('|')
+      return opts[Math.floor(Math.random() * opts.length)] ?? ''
+    })
+    if (next === s) break
+    s = next
+  }
+
+  return s.replace(/\uE000(?:NAME|FIRST|UNAME|DATE|TIME)\uE001/g, (m) => vars[m] ?? '')
+}
+
+function insertTemplate(text: string) {
+  const hydrated = hydrateBotTemplate(text)
   replyText.value = replyText.value ? `${replyText.value}\n${hydrated}` : hydrated
   showTplMenu.value = false
+  tplSearch.value = ''
+}
+
+function pickSlashTemplate(content: string) {
+  replyText.value = hydrateBotTemplate(content)
+  slashActiveIdx.value = 0
+}
+
+function onReplyKeydown(e: KeyboardEvent) {
+  if (e.isComposing || e.keyCode === 229) return
+  if (showSlashMenu.value) {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault()
+      slashActiveIdx.value = (slashActiveIdx.value + 1) % slashMatches.value.length
+      return
+    }
+    if (e.key === 'ArrowUp') {
+      e.preventDefault()
+      slashActiveIdx.value =
+        (slashActiveIdx.value - 1 + slashMatches.value.length) % slashMatches.value.length
+      return
+    }
+    if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey) {
+      e.preventDefault()
+      const picked = slashMatches.value[slashActiveIdx.value]
+      if (picked) pickSlashTemplate(picked.content)
+      return
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      replyText.value = ''
+      return
+    }
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+    e.preventDefault()
+    void sendReply()
+  }
 }
 
 function kindTag(kind: string): string {
@@ -541,6 +1023,17 @@ watch(
   { immediate: true },
 )
 
+watch(
+  () => props.targetChatTrigger,
+  (val) => {
+    if (val && val > 0 && props.targetChatId && props.targetChatId > 0) {
+      scopeAllBots.value = false
+      void openTargetBotChat(props.targetChatId)
+    }
+  },
+  { immediate: true },
+)
+
 watch([scopeAllBots, unreadOnly], () => {
   void loadThreads()
 })
@@ -553,6 +1046,9 @@ onMounted(() => {
       if (activeThread.value) void loadMessages(true)
     }
   }, 12000)
+  slaTickTimer = setInterval(() => {
+    slaNowMs.value = Date.now()
+  }, 30000)
 })
 
 onBeforeUnmount(() => {
@@ -560,6 +1056,10 @@ onBeforeUnmount(() => {
   if (pollTimer) {
     clearInterval(pollTimer)
     pollTimer = null
+  }
+  if (slaTickTimer) {
+    clearInterval(slaTickTimer)
+    slaTickTimer = null
   }
 })
 </script>
@@ -641,6 +1141,41 @@ onBeforeUnmount(() => {
             <X class="h-3.5 w-3.5" />
           </button>
         </div>
+
+        <!-- SLA 等待优先排序 & 超时待回筛选 -->
+        <div class="flex flex-wrap items-center justify-between gap-1.5">
+          <button
+            type="button"
+            class="inline-flex cursor-pointer items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium transition"
+            :class="
+              sortMode === 'sla_wait'
+                ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                : 'bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)]'
+            "
+            title="开启后将等待最久的未读客户自动置顶（SLA 超时优先响应）"
+            @click="sortMode = sortMode === 'sla_wait' ? 'newest' : 'sla_wait'"
+          >
+            <Clock class="h-3 w-3" />
+            {{ sortMode === 'sla_wait' ? '等待最久优先' : '最新消息排序' }}
+          </button>
+          <button
+            v-if="slaCriticalCount > 0 || slaCriticalOnly"
+            type="button"
+            class="inline-flex cursor-pointer items-center gap-1 rounded px-2 py-0.5 text-[11px] font-semibold transition"
+            :class="
+              slaCriticalOnly
+                ? 'bg-rose-600 text-white'
+                : 'bg-rose-500/15 text-rose-700 hover:bg-rose-500/25 dark:text-rose-300'
+            "
+            title="仅筛选客户未读等待已满 30 分钟的 SLA 超时紧急会话，并自动按等待最久置顶"
+            @click="
+              slaCriticalOnly = !slaCriticalOnly;
+              if (slaCriticalOnly) sortMode = 'sla_wait'
+            "
+          >
+            超时待回 ({{ slaCriticalCount }})
+          </button>
+        </div>
       </div>
 
       <div class="flex-1 divide-y divide-[var(--line-subtle)] overflow-y-auto">
@@ -651,23 +1186,30 @@ onBeforeUnmount(() => {
           正在加载持久化对话会话…
         </div>
         <div
-          v-else-if="threads.length === 0"
+          v-else-if="displayedThreads.length === 0"
           class="px-4 py-12 text-center text-[var(--muted)]"
         >
           <MessageSquare class="mx-auto mb-2 h-6 w-6 opacity-40" />
-          <div>暂无持久化 Bot 客服会话</div>
-          <div class="mt-1 text-[11px]">开启长轮询或 Webhook 后，所有客户互动将跨重启永久留存</div>
+          <div>{{ slaCriticalOnly ? '当前无等待超 30 分钟的超时会话' : '暂无持久化 Bot 客服会话' }}</div>
+          <div class="mt-1 text-[11px]">
+            {{ slaCriticalOnly ? '所有未读来信均在健康响应时效内' : '开启长轮询或 Webhook 后，所有客户互动将跨重启永久留存' }}
+          </div>
         </div>
         <button
-          v-for="t in threads"
+          v-for="t in displayedThreads"
           :key="`${t.bot_id}_${t.chat_id}`"
           type="button"
-          class="flex w-full cursor-pointer flex-col gap-1 px-3 py-2.5 text-left transition hover:bg-[var(--surface-hover)]/65"
-          :class="
+          class="flex w-full cursor-pointer flex-col gap-1 border-l-2 px-3 py-2.5 text-left transition hover:bg-[var(--surface-hover)]/65"
+          :class="[
             activeThread && activeThread.bot_id === t.bot_id && activeThread.chat_id === t.chat_id
               ? 'bg-[var(--accent-soft)]'
-              : ''
-          "
+              : '',
+            botSlaWaitInfo(t).level === 'critical'
+              ? 'border-l-rose-500'
+              : botSlaWaitInfo(t).level === 'warn'
+                ? 'border-l-amber-400'
+                : 'border-l-transparent',
+          ]"
           @click="selectThread(t)"
         >
           <div class="flex items-center justify-between gap-2">
@@ -675,15 +1217,29 @@ onBeforeUnmount(() => {
               <span class="truncate font-semibold text-[var(--ink)]">{{ t.chat_title }}</span>
               <span v-if="t.username" class="truncate text-[10.5px] text-[var(--accent)]">@{{ t.username }}</span>
             </div>
-            <span
-              v-if="t.unread_count > 0"
-              class="shrink-0 rounded-full bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold tabular-nums text-white"
-            >
-              {{ t.unread_count }}
-            </span>
-            <span v-else-if="t.last_at" class="shrink-0 tabular-nums text-[10px] text-[var(--muted)]">
-              {{ t.last_at.slice(5, 16) }}
-            </span>
+            <div class="flex shrink-0 items-center gap-1">
+              <span
+                v-if="botSlaWaitInfo(t).level !== 'none'"
+                class="rounded px-1.5 py-0.5 text-[10px] font-semibold tabular-nums"
+                :class="
+                  botSlaWaitInfo(t).level === 'critical'
+                    ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                    : 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                "
+                :title="`客户未读消息已等待 ${botSlaWaitInfo(t).mins} 分钟`"
+              >
+                等 {{ botSlaWaitInfo(t).label }}
+              </span>
+              <span
+                v-if="t.unread_count > 0"
+                class="rounded-full bg-amber-500 px-1.5 py-0.5 text-[10px] font-bold tabular-nums text-white"
+              >
+                {{ t.unread_count }}
+              </span>
+              <span v-else-if="t.last_at" class="tabular-nums text-[10px] text-[var(--muted)]">
+                {{ t.last_at.slice(5, 16) }}
+              </span>
+            </div>
           </div>
           <div class="flex items-center justify-between gap-2 text-[11px] text-[var(--muted)]">
             <span class="truncate">
@@ -848,6 +1404,51 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
+        <!-- 跨号 / 跨 Bot 防撞单触达预警条 -->
+        <div
+          v-if="hasBotCrossCollisions && activeCrossTouchpoints"
+          class="flex flex-wrap items-center gap-1.5 border-b border-amber-500/25 bg-amber-500/8 px-4 py-1.5 text-[11px] text-amber-900 dark:text-amber-200"
+        >
+          <span class="inline-flex shrink-0 items-center gap-1 font-semibold text-amber-700 dark:text-amber-300">
+            <AlertTriangle class="h-3 w-3" />
+            防撞单 · 多渠道触达
+          </span>
+          <button
+            v-for="oa in activeCrossTouchpoints.other_accounts"
+            :key="`boa_${oa.account_id}`"
+            type="button"
+            class="inline-flex cursor-pointer items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-900 transition hover:bg-amber-500/25 dark:text-amber-100"
+            :title="`个人号已跟进此客户：${oa.account_label}${oa.assignee ? ` (${oa.assignee})` : ''}${oa.note_preview ? ` · ${oa.note_preview}` : ''}，点击跳转聚合收件箱查看`"
+            @click="jumpToAccountFromBotInbox(oa.account_id)"
+          >
+            <Users class="h-2.5 w-2.5" />
+            {{ oa.account_label }}
+            <span class="opacity-80">· 个人号{{ oa.assignee ? `(${oa.assignee})` : '' }}</span>
+          </button>
+          <button
+            v-for="ob in activeCrossTouchpoints.other_bots"
+            :key="`bob_${ob.bot_id}`"
+            type="button"
+            class="inline-flex cursor-pointer items-center gap-1 rounded bg-blue-500/14 px-1.5 py-0.5 text-[10.5px] font-medium text-blue-800 transition hover:bg-blue-500/24 dark:text-blue-200"
+            :title="`其他托管 Bot 也触达了此客户：${ob.bot_name} · 消息 ${ob.message_count} 条，点击切换查看`"
+            @click="jumpToOtherBotThread(ob.bot_id, ob.bot_name)"
+          >
+            <Bot class="h-2.5 w-2.5" />
+            {{ ob.bot_name }}
+            <span v-if="ob.unread_count > 0" class="rounded bg-rose-500 px-1 text-[9.5px] font-bold text-white tabular-nums">
+              {{ ob.unread_count }} 未读
+            </span>
+            <span v-else-if="ob.message_count > 0" class="opacity-80 tabular-nums">· {{ ob.message_count }}条</span>
+            <span v-else class="opacity-80">· 已订阅</span>
+          </button>
+          <span
+            v-if="activeCrossTouchpoints.dm_dedup_status === 'sent'"
+            class="rounded bg-[var(--surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--muted)]"
+          >
+            曾发过批量私信
+          </span>
+        </div>
+
         <!-- 客户跨渠道最近跟进时间线速览条 -->
         <div
           v-if="activeCrmLead && showRecentTimeline && (activeCrmLead.recent_timeline?.length || 0) > 0"
@@ -872,6 +1473,12 @@ onBeforeUnmount(() => {
               class="flex flex-wrap items-baseline justify-between gap-2 py-1"
             >
               <div class="min-w-0 flex-1">
+                <span
+                  class="mr-1.5 inline-block rounded px-1.5 py-0 text-[9.5px] font-semibold"
+                  :class="timelineEventMeta(ev.event_type).badgeClass"
+                >
+                  {{ timelineEventMeta(ev.event_type).label }}
+                </span>
                 <span class="font-semibold text-[var(--ink)]">{{ ev.title }}</span>
                 <span v-if="ev.detail" class="ml-1.5 text-[var(--ink-secondary)]">· {{ ev.detail }}</span>
               </div>
@@ -917,6 +1524,27 @@ onBeforeUnmount(() => {
                 </span>
                 <span class="inline-flex items-center gap-1.5">
                   <button
+                    v-if="m.direction === 'in' && translateEnabled && (m.text || '').trim().length > 0"
+                    type="button"
+                    class="cursor-pointer rounded px-1 py-0.2 opacity-75 transition hover:opacity-100"
+                    :disabled="translatingBotMsgIds.has(m.id)"
+                    :title="translatedBotMsgMap[m.id] ? '收起译文' : '将客户外语消息一键翻译为客服工作语言'"
+                    @click="toggleTranslateBotMsg(m)"
+                  >
+                    <Languages class="inline h-2.5 w-2.5" />
+                    {{ translatingBotMsgIds.has(m.id) ? '译…' : translatedBotMsgMap[m.id] ? '收起' : '译' }}
+                  </button>
+                  <button
+                    v-if="m.direction === 'out' && canSaveKbFaq && (m.text || '').trim().length >= 4"
+                    type="button"
+                    class="cursor-pointer rounded px-1 py-0.2 opacity-75 transition hover:opacity-100"
+                    title="将客户上条提问与本条我方回复一键沉淀为 AI 企业知识库 FAQ"
+                    @click="openSaveBotReplyToKb(m)"
+                  >
+                    <BookText class="inline h-2.5 w-2.5" />
+                    存FAQ
+                  </button>
+                  <button
                     v-if="m.tg_message_id"
                     type="button"
                     class="cursor-pointer rounded px-1 py-0.2 opacity-70 transition hover:opacity-100"
@@ -934,6 +1562,13 @@ onBeforeUnmount(() => {
               </div>
               <div class="whitespace-pre-wrap break-words text-[12.5px] leading-relaxed">
                 {{ m.text || '（非文本交互）' }}
+              </div>
+              <div
+                v-if="translatedBotMsgMap[m.id]"
+                class="mt-1.5 border-t border-[var(--line-subtle)] pt-1.5 text-[11.5px] leading-relaxed text-[var(--ink-secondary)]"
+              >
+                <span class="mr-1 rounded bg-[var(--accent-soft)] px-1 py-0.2 text-[9.5px] font-semibold text-[var(--accent)]">译</span>
+                <span class="whitespace-pre-wrap break-words">{{ translatedBotMsgMap[m.id] }}</span>
               </div>
             </div>
           </div>
@@ -1011,27 +1646,63 @@ onBeforeUnmount(() => {
                   </button>
                 </div>
               </div>
+              <div v-if="translateEnabled" class="inline-flex items-center gap-1">
+                <AppSelect
+                  v-model="botTranslateTargetLang"
+                  :options="BOT_TRANSLATE_LANG_OPTIONS"
+                  size="xs"
+                  fit
+                />
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  :disabled="translatingBotDraft || !replyText.trim()"
+                  title="将当前回复草稿直接翻译为目标外语后发送给客户"
+                  @click="translateBotReplyDraft"
+                >
+                  <Languages class="h-3 w-3 text-sky-600 dark:text-sky-400" />
+                  {{ translatingBotDraft ? '翻译中…' : '翻译草稿' }}
+                </button>
+              </div>
+              <button
+                type="button"
+                class="btn btn-xs"
+                :class="replyParseMode === 'plain' ? 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300' : ''"
+                :title="replyParseMode === 'html' ? '当前为 HTML 富文本模式（支持 <b>/<a>/<code>），点击切换纯文本避免尖括号报错' : '当前为纯文本模式（原样发送尖括号与符号），点击切回 HTML 富文本'"
+                @click="replyParseMode = replyParseMode === 'html' ? 'plain' : 'html'"
+              >
+                {{ replyParseMode === 'html' ? 'HTML' : '纯文本' }}
+              </button>
 
               <div
                 v-if="showTplMenu"
-                class="absolute bottom-8 left-0 z-30 max-h-56 w-72 overflow-y-auto rounded-[9px] border border-[var(--line)] bg-[var(--surface)] p-1.5 shadow-xl"
+                class="absolute bottom-8 left-0 z-30 flex max-h-64 w-76 flex-col rounded-[9px] border border-[var(--line)] bg-[var(--surface)] p-1.5 shadow-xl"
               >
-                <div v-if="store.templates.length === 0" class="px-2 py-3 text-center text-[11px] text-[var(--muted)]">
-                  暂无快捷话术模板
+                <div v-if="store.templates.length > 4" class="mb-1.5">
+                  <input
+                    v-model="tplSearch"
+                    class="input !h-7 w-full !px-2 !text-[11px]"
+                    placeholder="搜索快捷话术名称或正文…"
+                  />
                 </div>
-                <button
-                  v-for="tpl in store.templates.slice(0, 20)"
-                  :key="tpl.id"
-                  type="button"
-                  class="flex w-full cursor-pointer flex-col rounded-[6px] px-2.5 py-1.5 text-left hover:bg-[var(--surface-alt)]"
-                  @click="insertTemplate(tpl.content)"
-                >
-                  <span class="truncate font-medium text-[var(--ink)]">{{ tpl.name }}</span>
-                  <span class="truncate text-[10.5px] text-[var(--muted)]">{{ tpl.content }}</span>
-                </button>
+                <div class="overflow-y-auto">
+                  <div v-if="filteredBotTemplates.length === 0" class="px-2 py-3 text-center text-[11px] text-[var(--muted)]">
+                    {{ store.templates.length === 0 ? '暂无快捷话术模板' : '未匹配到相关话术' }}
+                  </div>
+                  <button
+                    v-for="tpl in filteredBotTemplates"
+                    :key="tpl.id"
+                    type="button"
+                    class="flex w-full cursor-pointer flex-col rounded-[6px] px-2.5 py-1.5 text-left hover:bg-[var(--surface-alt)]"
+                    @click="insertTemplate(tpl.content)"
+                  >
+                    <span class="truncate font-medium text-[var(--ink)]">{{ tpl.name }}</span>
+                    <span class="truncate text-[10.5px] text-[var(--muted)]">{{ tpl.content }}</span>
+                  </button>
+                </div>
               </div>
             </div>
-            <span class="text-[10.5px] text-[var(--muted)]">Ctrl/⌘ + Enter 快速发送</span>
+            <span class="text-[10.5px] text-[var(--muted)]">/ 唤出快捷话术 · Ctrl+V 贴图 · ⌘/Ctrl+Enter 发送</span>
           </div>
 
           <div
@@ -1062,27 +1733,126 @@ onBeforeUnmount(() => {
             placeholder="可选：公网 HTTPS 配图 URL（如 https://example.com/product.jpg）"
           />
 
-          <div class="flex items-end gap-2">
+          <div class="relative flex items-end gap-2">
+            <!-- `/` 斜杠快捷话术浮动命令菜单 -->
+            <div
+              v-if="showSlashMenu"
+              class="absolute bottom-full left-0 right-20 z-30 mb-1.5 max-h-52 overflow-y-auto rounded-[9px] border border-[var(--line)] bg-[var(--surface)] p-1 shadow-xl"
+            >
+              <div class="flex items-center justify-between px-2 py-1 text-[10px] text-[var(--muted)]">
+                <span>快捷话术（自动展开变量与 Spintax）</span>
+                <span>↑↓ 选择 · Enter / Tab 插入 · Esc 关闭</span>
+              </div>
+              <button
+                v-for="(tpl, idx) in slashMatches"
+                :key="tpl.id"
+                type="button"
+                class="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs transition"
+                :class="
+                  idx === slashActiveIdx
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                    : 'text-[var(--ink)] hover:bg-[var(--surface-alt)]'
+                "
+                @mousedown.prevent="pickSlashTemplate(tpl.content)"
+              >
+                <span class="shrink-0 font-semibold">/{{ tpl.name }}</span>
+                <span class="min-w-0 flex-1 truncate text-[11px] opacity-80">{{ tpl.content }}</span>
+              </button>
+            </div>
             <textarea
               v-model="replyText"
               rows="2"
               class="input flex-1 resize-none text-xs"
-              placeholder="输入回复消息（支持 HTML 标签如 <b>加粗</b>）…"
-              @keydown.ctrl.enter.prevent="sendReply"
-              @keydown.meta.enter.prevent="sendReply"
+              :placeholder="
+                replyParseMode === 'html'
+                  ? '输入回复消息（输入 / 唤出快捷话术，支持 Ctrl+V 粘贴截图及 HTML 标签如 <b>加粗</b>）…'
+                  : '输入纯文本回复消息（尖括号等符号原样发送，输入 / 唤出快捷话术，支持 Ctrl+V 贴图）…'
+              "
+              @keydown="onReplyKeydown"
+              @paste="onReplyPaste"
             ></textarea>
             <button
               type="button"
               class="btn btn-primary h-10 shrink-0 px-4"
-              :disabled="sending || (!replyText.trim() && !replyPhotoUrl.trim())"
+              :disabled="sending || botReplyOverLimit || (!replyText.trim() && !replyPhotoUrl.trim())"
               @click="sendReply"
             >
               <Send class="h-3.5 w-3.5" />
               {{ sending ? '发送中' : '发送' }}
             </button>
           </div>
+          <div
+            v-if="botReplyHtmlWarning"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-[6px] border border-amber-500/35 bg-amber-500/10 px-2.5 py-1 text-[10.5px] text-amber-800 dark:text-amber-300"
+          >
+            <span class="flex items-center gap-1.5">
+              <AlertTriangle class="h-3.5 w-3.5 shrink-0" />
+              <span>{{ botReplyHtmlWarning }}</span>
+            </span>
+            <button
+              type="button"
+              class="shrink-0 cursor-pointer rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium hover:bg-amber-500/30"
+              @click="replyParseMode = 'plain'"
+            >
+              改用纯文本发送
+            </button>
+          </div>
+          <div
+            v-if="showBotReplyCounter"
+            class="flex items-center justify-end gap-2 text-[10.5px] tabular-nums"
+            :class="botReplyOverLimit ? 'font-semibold text-rose-600 dark:text-rose-400' : 'text-amber-600 dark:text-amber-400'"
+          >
+            <span v-if="botReplyOverLimit">
+              已超出 Telegram {{ replyPhotoUrl.trim() ? '附图配文' : '单条消息' }}上限（{{ botReplyUtf16Limit }} UTF-16 单位）
+            </span>
+            <span>{{ botReplyUtf16Len }} / {{ botReplyUtf16Limit }}</span>
+          </div>
         </div>
       </template>
+    </div>
+
+    <!-- 一键沉淀优质回复至 AI 企业知识库弹窗 -->
+    <div
+      v-if="kbModalOpen"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
+      @click.self="!kbSaving && (kbModalOpen = false)"
+    >
+      <div class="w-full max-w-lg space-y-3 rounded-[12px] border border-[var(--line)] bg-[var(--surface)] p-5 text-xs shadow-2xl">
+        <div class="flex items-center justify-between">
+          <div class="flex items-center gap-1.5 font-semibold text-[var(--ink)]">
+            <BookText class="h-4 w-4 text-[var(--accent)]" />
+            <span>沉淀实战问答至 AI 企业知识库</span>
+          </div>
+          <button type="button" class="btn btn-ghost btn-xs" :disabled="kbSaving" @click="kbModalOpen = false">
+            <X class="h-3.5 w-3.5" />
+          </button>
+        </div>
+        <div>
+          <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">FAQ 标题 / 典型客户提问</label>
+          <input v-model="kbTitle" maxlength="120" class="input text-xs" placeholder="例如：如何开通 VIP 会员及收费标准？" />
+        </div>
+        <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+          <div>
+            <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">知识库分类</label>
+            <input v-model="kbCategory" maxlength="40" class="input text-xs" placeholder="Bot客服实战" />
+          </div>
+          <div>
+            <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">检索关键词（逗号分隔）</label>
+            <input v-model="kbKeywordsText" class="input text-xs" placeholder="价格, 会员, 怎么买" />
+          </div>
+        </div>
+        <div>
+          <label class="mb-1 block text-[11px] font-medium text-[var(--ink-secondary)]">标准解答正文</label>
+          <textarea v-model="kbContent" rows="5" class="textarea text-xs" placeholder="供 AI 客服复用的标准回答…"></textarea>
+        </div>
+        <div class="flex justify-end gap-2 pt-1">
+          <button type="button" class="btn btn-sm" :disabled="kbSaving" @click="kbModalOpen = false">取消</button>
+          <button type="button" class="btn btn-primary btn-sm" :disabled="kbSaving" @click="submitBotReplyToKb">
+            <Sparkles class="h-3.5 w-3.5" />
+            {{ kbSaving ? '保存中…' : '存入 AI 知识库' }}
+          </button>
+        </div>
+      </div>
     </div>
   </div>
 </template>

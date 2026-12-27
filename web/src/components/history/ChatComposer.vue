@@ -26,6 +26,7 @@ import {
 } from 'lucide-vue-next'
 import {
   api,
+  checkTelegramHtmlTagBalance,
   type AiPolishStyle,
   type ChatMessageItem,
   type DialogNoteRecord,
@@ -269,6 +270,9 @@ const scheduledEpochSec = computed<number | null>(() => {
 const replyUtf16Limit = computed(() => (pendingImage.value ? 1024 : 4096))
 const replyUtf16Len = computed(() => replyText.value.trim().length)
 const replyOverLimit = computed(() => replyUtf16Len.value > replyUtf16Limit.value)
+const replyHtmlWarning = computed(() =>
+  sendParseMode.value === 'html' ? checkTelegramHtmlTagBalance(replyText.value) : '',
+)
 const showReplyCounter = computed(
   () => replyUtf16Len.value > (pendingImage.value ? 700 : 3200) || replyOverLimit.value,
 )
@@ -918,6 +922,12 @@ onBeforeUnmount(() => {
       <button type="button" class="text-[10.5px] text-[var(--accent)] hover:underline" @click="sendParseMode = 'plain'">
         切回纯文本
       </button>
+    </div>
+    <div
+      v-if="replyHtmlWarning"
+      class="rounded-[5px] border border-rose-300/80 bg-rose-50/80 px-2.5 py-1 text-[11px] font-medium text-rose-700 dark:border-rose-500/35 dark:bg-rose-500/10 dark:text-rose-200"
+    >
+      ⚠ {{ replyHtmlWarning }}
     </div>
 
     <div

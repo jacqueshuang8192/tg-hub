@@ -22,7 +22,7 @@ const search = ref('')
 const phoneFilter = ref('')
 const stateFilter = ref('')
 const operatorFilter = ref('')
-const quickPreset = ref<'all' | 'errors' | 'mine' | 'audit' | 'bot' | 'roles' | 'nurture'>('all')
+const quickPreset = ref<'all' | 'errors' | 'mine' | 'audit' | 'bot' | 'roles' | 'nurture' | 'self_heal'>('all')
 const dateFrom = ref('')
 const dateTo = ref('')
 const page = ref(1)
@@ -131,10 +131,16 @@ const baseFiltered = computed(() => {
     if (quickPreset.value === 'bot' && !/(bot|webhook)/i.test(l.op)) {
       return false
     }
-    if (quickPreset.value === 'roles' && !/(角色|信息收集|早报联动|拉群)/i.test(l.op)) {
+    if (quickPreset.value === 'roles' && !/(角色|信息收集|早报联动|拉群|简报草稿|禁言跳过)/i.test(l.op)) {
       return false
     }
     if (quickPreset.value === 'nurture' && !/(养号|孵化|毕业|氛围组)/i.test(l.op)) {
+      return false
+    }
+    if (
+      quickPreset.value === 'self_heal' &&
+      !/(自愈|熔断|故障迁移|故障切换|热备|治理|禁言跳过|清理.*失效|自动接管|坏代理自动切换|代理过载均衡|自动解限)/i.test(l.op)
+    ) {
       return false
     }
     if (phoneFilter.value === '-') {
@@ -229,6 +235,49 @@ const failureBreakdown = computed(() => {
     .slice(0, 6)
 })
 
+const failureCategoryRemediation = computed(() => {
+  if (store.role === 'support') return null
+  const cat = failureCategoryFilter.value
+  if (!cat) return null
+  if (cat.includes('群组禁言')) {
+    return {
+      label: '排查禁言群 / 解禁或退群 →',
+      run: () => {
+        store.groupDirPresetFilter = { scope: 'write_blocked' }
+        emit('navigate', 'group_directory')
+      },
+    }
+  }
+  if (cat.includes('代理连接超时')) {
+    return {
+      label: '打开代理池测速与热迁移 →',
+      run: () => {
+        store.accountsPresetFilter = { openProxyPool: true }
+        emit('navigate', 'accounts')
+      },
+    }
+  }
+  if (cat.includes('PEER_FLOOD') || cat.includes('陌生人风控')) {
+    return {
+      label: '查看受限号并一键申诉 →',
+      run: () => {
+        store.accountsPresetFilter = { status: 'restricted' }
+        emit('navigate', 'accounts')
+      },
+    }
+  }
+  if (cat.includes('会话失效') || cat.includes('冻结')) {
+    return {
+      label: '排查失效 / 冻结账号 →',
+      run: () => {
+        store.accountsPresetFilter = { status: 'invalid' }
+        emit('navigate', 'accounts')
+      },
+    }
+  }
+  return null
+})
+
 function localDateYmd(offsetDays = 0): string {
   const d = new Date()
   d.setDate(d.getDate() + offsetDays)
@@ -287,7 +336,7 @@ function clearServerSnapshot() {
   reloading.value = false
 }
 
-function setQuickPreset(preset: 'all' | 'errors' | 'mine' | 'audit' | 'bot' | 'roles' | 'nurture') {
+function setQuickPreset(preset: 'all' | 'errors' | 'mine' | 'audit' | 'bot' | 'roles' | 'nurture' | 'self_heal') {
   quickPreset.value = preset
   if (preset === 'mine') {
     operatorFilter.value = ''
@@ -421,7 +470,8 @@ function buildExportQuery(): string {
     quickPreset.value === 'audit' ||
     quickPreset.value === 'bot' ||
     quickPreset.value === 'roles' ||
-    quickPreset.value === 'nurture'
+    quickPreset.value === 'nurture' ||
+    quickPreset.value === 'self_heal'
   ) {
     qs.set('preset', quickPreset.value)
   }
@@ -846,6 +896,19 @@ async function exportCsv() {
           >
             养号孵化流水
           </button>
+          <button
+            type="button"
+            class="cursor-pointer rounded-[4px] px-2.5 py-0.5 text-[11.5px] font-medium transition-colors"
+            :class="
+              quickPreset === 'self_heal'
+                ? 'bg-amber-600 text-white'
+                : 'bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)]'
+            "
+            title="聚焦代理自动热迁移自愈、定时计划连败熔断、热备接管与 CRM 线索治理等自动化运维流水"
+            @click="setQuickPreset('self_heal')"
+          >
+            自愈与熔断
+          </button>
         </div>
         <div class="flex flex-wrap items-center gap-2.5 tabular-nums text-[11.5px] text-[var(--muted)]">
           <span>成功 <strong class="text-emerald-700 dark:text-emerald-400">{{ filteredSummary.ok }}</strong></span>
@@ -875,6 +938,15 @@ async function exportCsv() {
         >
           {{ item.label }}
           <span class="ml-1 tabular-nums opacity-80">×{{ item.count }}</span>
+        </button>
+        <button
+          v-if="failureCategoryRemediation"
+          type="button"
+          class="btn btn-xs ml-auto !border-rose-300/80 !text-rose-700 dark:!border-rose-500/40 dark:!text-rose-300"
+          @click="failureCategoryRemediation.run()"
+        >
+          <ArrowUpRight class="h-3 w-3" />
+          {{ failureCategoryRemediation.label }}
         </button>
       </div>
     </div>

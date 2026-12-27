@@ -869,6 +869,52 @@ pub fn pop_due_bot_auto_deletes(
     due
 }
 
+/// 普通群升级为超级群后，同步改写该 Bot 待定时自毁队列中引用旧群 ID 的条目（完整保留可选 `#topic_id` 后缀）。
+pub fn migrate_pending_bot_auto_deletes_chat_id(
+    storage: &Storage,
+    bot_id: &str,
+    old_chat_id: i64,
+    new_chat_id: i64,
+) -> usize {
+    if old_chat_id == 0 || new_chat_id == 0 || old_chat_id == new_chat_id {
+        return 0;
+    }
+    let _guard = pending_bot_auto_delete_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut list: Vec<PendingBotAutoDelete> =
+        match storage.get_meta_value(PENDING_BOT_AUTO_DELETES_META_KEY) {
+            Ok(Some(raw)) if !raw.trim().is_empty() => {
+                serde_json::from_str(&raw).unwrap_or_default()
+            }
+            _ => return 0,
+        };
+    let old_str = old_chat_id.to_string();
+    let new_str = new_chat_id.to_string();
+    let mut migrated = 0usize;
+    for item in &mut list {
+        if item.bot_id != bot_id {
+            continue;
+        }
+        let trimmed = item.chat_target.trim();
+        if trimmed == old_str {
+            item.chat_target = new_str.clone();
+            migrated += 1;
+        } else if let Some(rest) = trimmed.strip_prefix(&old_str) {
+            if rest.starts_with('#') {
+                item.chat_target = format!("{new_str}{rest}");
+                migrated += 1;
+            }
+        }
+    }
+    if migrated > 0 {
+        if let Ok(raw) = serde_json::to_string(&list) {
+            let _ = storage.set_meta_value(PENDING_BOT_AUTO_DELETES_META_KEY, &raw);
+        }
+    }
+    migrated
+}
+
 /// 删除托管 Bot 时级联清理其待定时自毁队列，防止孤儿条目堆积。
 pub fn prune_pending_bot_auto_deletes_for_bot(storage: &Storage, bot_id: &str) -> usize {
     let _guard = pending_bot_auto_delete_lock()
@@ -1158,8 +1204,10 @@ pub fn spawn_scheduler(
         let mut last_cache_clean: Option<Instant> = None;
         let mut last_expiry_check: Option<Instant> = None;
         let mut last_followup_check: Option<Instant> = None;
+        let mut last_proxy_patrol: Option<Instant> = None;
         // 避免每小时磁盘缓存/日志维护阻塞 20s 调度主循环，并防止慢盘下重叠触发；同时串行化并追踪定时自毁撤回批次句柄
         let cache_clean_running = Arc::new(AtomicBool::new(false));
+        let proxy_patrol_running = Arc::new(AtomicBool::new(false));
         let auto_delete_running = Arc::new(AtomicBool::new(false));
         let mut auto_delete_handle: Option<tokio::task::JoinHandle<()>> = None;
         let bot_auto_delete_running = Arc::new(AtomicBool::new(false));
@@ -1756,6 +1804,13 @@ pub fn spawn_scheduler(
                             }
                         }
                     }
+                    // 2.0 先审后发草稿的审核超时兜底（自动发布或作废）
+                    if !cancel_jobs.is_cancelled() && !tasks_jobs.is_shutting_down() {
+                        let _ = crate::tasks::workers::role_tasks::run_review_timeout_actions(
+                            &st_jobs,
+                            &tasks_jobs,
+                        );
+                    }
                     // 2.1 Check due scheduled AccountRoleProfiles (拉群专员 / 气氛活跃员 / 每日信息收集员)
                     if let Ok(roles) = st_jobs.list_account_roles() {
                         let now_dt = Local::now().naive_local();
@@ -2304,6 +2359,48 @@ pub fn spawn_scheduler(
                     })
                     .await;
                 }
+
+                // 7. 代理池后台定时健康巡检与可选坏代理连续失联自动热切换自愈（异步并发、不阻塞 20s 主循环且严格防重叠）
+                if !cancel.is_cancelled()
+                    && !tasks.is_shutting_down()
+                    && settings.proxy_auto_patrol_enabled
+                {
+                    let patrol_interval =
+                        Duration::from_secs(u64::from(settings.proxy_patrol_interval_mins.clamp(15, 1440)) * 60);
+                    let due = last_proxy_patrol
+                        .map(|t| t.elapsed() >= patrol_interval)
+                        .unwrap_or(true);
+                    if due
+                        && proxy_patrol_running
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        last_proxy_patrol = Some(Instant::now());
+                        let flag_p = Arc::clone(&proxy_patrol_running);
+                        let st_p = Arc::clone(&storage);
+                        let tasks_p = Arc::clone(&tasks);
+                        let pool_p = Arc::clone(&history_pool);
+                        let cancel_p = cancel.clone();
+                        let auto_fo = settings.proxy_auto_failover_enabled;
+                        let fo_th = settings.proxy_failover_threshold.clamp(1, 5);
+                        tokio::spawn(async move {
+                            struct PatrolResetGuard(Arc<AtomicBool>);
+                            impl Drop for PatrolResetGuard {
+                                fn drop(&mut self) {
+                                    self.0.store(false, Ordering::Release);
+                                }
+                            }
+                            let _guard = PatrolResetGuard(flag_p);
+                            if let Err(e) = crate::api::system::proxies::run_proxy_pool_patrol(
+                                st_p, tasks_p, pool_p, cancel_p, auto_fo, fo_th, "system",
+                            )
+                            .await
+                            {
+                                warn!("代理池定时健康巡检异常: {e}");
+                            }
+                        });
+                    }
+                }
             }
         }
         // 优雅停机时等待在途待自毁批次完成回队写库，防止主进程退出中断 requeue 丢失撤回条目
@@ -2850,6 +2947,15 @@ pub struct LeadFollowupSchedulePayload {
     /// 可选热备替补标签池（发送号触发掉线/PEER_FLOOD 时自动拉起健康备用号接管追单）
     #[serde(default)]
     pub standby_tag: String,
+    /// 可选最低客户意向分阈值（0–100，默认 0 表示不限；例如设 50 可将每日私信配额集中投给中高意向客户）
+    #[serde(default)]
+    pub min_intent_score: u8,
+    /// 是否同时唤醒处于 `replied`（已回复但沉默超阈值、尚未转化）的升温客户（默认 false 仅追 `contacted`）
+    #[serde(default)]
+    pub include_replied: bool,
+    /// 追单排序策略：`"oldest"`（最久未跟进 FIFO，默认）| `"intent_desc"`（高意向分优先，同分按最久未跟进）
+    #[serde(default = "default_fu_sort_by")]
+    pub sort_by: String,
 }
 
 fn default_fu_silent_hours() -> u64 {
@@ -2867,14 +2973,45 @@ fn default_fu_interval() -> u64 {
 fn default_fu_true() -> bool {
     true
 }
+fn default_fu_sort_by() -> String {
+    "oldest".to_string()
+}
 
-/// 从 CRM 线索池中筛选满足沉默追单条件的客户目标列表（排除黑名单与非 `contacted` 线索）。
+/// 从 CRM 线索池中筛选满足沉默追单条件的客户目标列表（排除黑名单与非 `contacted` 线索，向后兼容默认入口）。
+#[allow(dead_code)]
 pub fn select_due_silent_lead_targets(
     storage: &Storage,
     silent_hours: u64,
     max_followups: u32,
     tag_filter: &str,
     max_leads: usize,
+    now_dt: NaiveDateTime,
+) -> Vec<String> {
+    select_due_silent_lead_targets_with_options(
+        storage,
+        silent_hours,
+        max_followups,
+        tag_filter,
+        max_leads,
+        0,
+        false,
+        "oldest",
+        now_dt,
+    )
+}
+
+/// 增强版沉默追单线索筛选器：支持最低意向分过滤（`min_intent_score`）、包含「已回复但沉默未成交」升温线索（`include_replied`）
+/// 及按意向分降序择优排序（`sort_by == "intent_desc"`），确保有限的每日私信配额优先投给高转化潜力客户。
+#[allow(clippy::too_many_arguments)]
+pub fn select_due_silent_lead_targets_with_options(
+    storage: &Storage,
+    silent_hours: u64,
+    max_followups: u32,
+    tag_filter: &str,
+    max_leads: usize,
+    min_intent_score: u8,
+    include_replied: bool,
+    sort_by: &str,
     now_dt: NaiveDateTime,
 ) -> Vec<String> {
     let raw_trimmed = tag_filter.trim();
@@ -2895,20 +3032,38 @@ pub fn select_due_silent_lead_targets(
     } else {
         Some(clean_tag.as_str())
     };
-    let entries = storage
+    let mut entries = storage
         .list_leads(tag_opt, Some("contacted"), None, 50_000)
         .unwrap_or_default();
+    if include_replied {
+        let mut replied = storage
+            .list_leads(tag_opt, Some("replied"), None, 50_000)
+            .unwrap_or_default();
+        entries.append(&mut replied);
+    }
     let dedup_map = if !entries.is_empty() {
         let ids: Vec<i64> = entries.iter().map(|e| e.user_id).collect();
         storage.dedup_lookup_statuses(&ids).unwrap_or_default()
     } else {
         std::collections::HashMap::new()
     };
+    let prefer_intent = sort_by.trim().eq_ignore_ascii_case("intent_desc");
+    let min_score = min_intent_score.min(100);
+    let timeline_counts = if min_score > 0 || prefer_intent {
+        storage.lead_timeline_counts()
+    } else {
+        std::collections::HashMap::new()
+    };
     let clamped_hours = silent_hours.clamp(1, 24 * 365 * 10);
     let cutoff = now_dt - ChronoDuration::hours(clamped_hours as i64);
-    let mut eligible: Vec<(NaiveDateTime, String)> = Vec::new();
+    let mut seen_uids = HashSet::new();
+    let mut eligible: Vec<(u8, NaiveDateTime, String)> = Vec::new();
     for e in entries {
-        if e.status != "contacted" || e.follow_up_count > max_followups {
+        if !seen_uids.insert(e.user_id) {
+            continue;
+        }
+        let stage_ok = e.status == "contacted" || (include_replied && e.status == "replied");
+        if !stage_ok || e.follow_up_count > max_followups {
             continue;
         }
         if matches!(
@@ -2928,6 +3083,15 @@ pub fn select_due_silent_lead_targets(
         if dt > cutoff {
             continue;
         }
+        let score = if min_score > 0 || prefer_intent {
+            let tl_cnt = timeline_counts.get(&e.user_id).copied().unwrap_or(0);
+            crate::models::compute_lead_intent_score(&e, tl_cnt, false)
+        } else {
+            0
+        };
+        if score < min_score {
+            continue;
+        }
         let uname = e.username.trim().trim_start_matches('@');
         if uname.is_empty() && e.user_id <= 0 {
             continue;
@@ -2937,14 +3101,19 @@ pub fn select_due_silent_lead_targets(
         } else {
             e.user_id.to_string()
         };
-        eligible.push((dt, target));
+        eligible.push((score, dt, target));
     }
-    // 按最久未跟进时间升序（FIFO）优先追单，避免老沉默线索长期被新沉默线索饥饿挤压
-    eligible.sort_by_key(|(dt, _)| *dt);
+    if prefer_intent {
+        // 高意向分优先；同分时按最久未跟进（FIFO）优先唤醒
+        eligible.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    } else {
+        // 按最久未跟进时间升序（FIFO）优先追单，避免老沉默线索长期被新沉默线索饥饿挤压
+        eligible.sort_by_key(|(_, dt, _)| *dt);
+    }
     eligible
         .into_iter()
         .take(max_leads.clamp(1, 1000))
-        .map(|(_, t)| t)
+        .map(|(_, _, t)| t)
         .collect()
 }
 
@@ -3416,12 +3585,15 @@ pub(crate) fn execute_scheduled_job(
                                 "定时沉默追单线索标签筛选无效（不能仅包含 # 或控制字符）",
                             ))
                         } else {
-                            let targets = select_due_silent_lead_targets(
+                            let targets = select_due_silent_lead_targets_with_options(
                                 storage,
                                 pl.silent_hours.clamp(1, 24 * 365 * 10),
                                 pl.max_followups.min(100),
                                 &clean_tag_filter,
                                 pl.max_leads_per_run,
+                                pl.min_intent_score.min(100),
+                                pl.include_replied,
+                                &pl.sort_by,
                                 Local::now().naive_local(),
                             );
                             if targets.is_empty() {
@@ -3455,6 +3627,7 @@ pub(crate) fn execute_scheduled_job(
                                     capture_only: false,
                                     simulate_typing: pl.simulate_typing,
                                     followup_mode: true,
+                                    followup_include_replied: pl.include_replied,
                                     followup_step_texts: pl
                                         .followup_step_texts
                                         .into_iter()
@@ -3548,6 +3721,7 @@ pub(crate) fn execute_scheduled_job(
                                 let bot_cnt = matched_bots.len();
                                 let job_id_bg = job.id.clone();
                                 let job_name = job.name.clone();
+                                let job_sched_kind = job.schedule_kind.clone();
                                 let st_bg = Arc::clone(storage);
                                 let tasks_bg = Arc::clone(tasks);
                                 let is_manual_run = manual;
@@ -3667,26 +3841,42 @@ pub(crate) fn execute_scheduled_job(
                                                     &bot,
                                                     &sub.chat_type,
                                                 );
-                                                let target_chat_str = sub.chat_id.to_string();
-                                                let Some(send_res) =
-                                                    crate::api::bots::send_bot_with_429_retry(
+                                                let Some((send_res, effective_chat_id)) =
+                                                    crate::api::bots::send_bot_to_subscriber_resilient(
                                                         &shutdown_tok,
-                                                        || {
-                                                            crate::telegram::bot_ops::send_bot_message_full_with_effect(
-                                                                &settings,
-                                                                &bot.token,
-                                                                &target_chat_str,
-                                                                &rendered,
-                                                                &pl.parse_mode,
-                                                                pl.photo_url.as_deref(),
-                                                                per_target_markup.clone(),
-                                                                pl.disable_web_page_preview,
-                                                                pl.disable_notification,
-                                                                pl.protect_content,
-                                                                None,
-                                                                pl.has_spoiler,
-                                                                pl.message_effect_id.as_deref(),
-                                                            )
+                                                        &st_bg,
+                                                        &bot.id,
+                                                        sub.chat_id,
+                                                        |target_str| {
+                                                            let settings_c = settings.clone();
+                                                            let token_c = bot.token.clone();
+                                                            let rendered_c = rendered.clone();
+                                                            let parse_mode_c = pl.parse_mode.clone();
+                                                            let photo_c = pl.photo_url.clone();
+                                                            let markup_c = per_target_markup.clone();
+                                                            let effect_c = pl.message_effect_id.clone();
+                                                            let disable_preview = pl.disable_web_page_preview;
+                                                            let disable_notify = pl.disable_notification;
+                                                            let protect = pl.protect_content;
+                                                            let spoiler = pl.has_spoiler;
+                                                            async move {
+                                                                crate::telegram::bot_ops::send_bot_message_full_with_effect(
+                                                                    &settings_c,
+                                                                    &token_c,
+                                                                    &target_str,
+                                                                    &rendered_c,
+                                                                    &parse_mode_c,
+                                                                    photo_c.as_deref(),
+                                                                    markup_c,
+                                                                    disable_preview,
+                                                                    disable_notify,
+                                                                    protect,
+                                                                    None,
+                                                                    spoiler,
+                                                                    effect_c.as_deref(),
+                                                                )
+                                                                .await
+                                                            }
                                                         },
                                                     )
                                                     .await
@@ -3694,12 +3884,18 @@ pub(crate) fn execute_scheduled_job(
                                                     interrupted_by_shutdown = true;
                                                     break;
                                                 };
+                                                let target_chat_str = effective_chat_id.to_string();
                                                 match send_res {
                                                     Ok(mid) => {
                                                         bot_sent += 1;
                                                         total_sent += 1;
-                                                        if pl.dedup_across_bots && sub.chat_id != 0 {
-                                                            globally_delivered.insert(sub.chat_id);
+                                                        if pl.dedup_across_bots {
+                                                            if sub.chat_id != 0 {
+                                                                globally_delivered.insert(sub.chat_id);
+                                                            }
+                                                            if effective_chat_id != 0 {
+                                                                globally_delivered.insert(effective_chat_id);
+                                                            }
                                                         }
                                                         if auto_del_mins > 0 && mid > 0 {
                                                             enqueue_bot_auto_delete_async(
@@ -3760,7 +3956,7 @@ pub(crate) fn execute_scheduled_job(
                                                             total_blocked += 1;
                                                             let st_blk = Arc::clone(&st_bg);
                                                             let bid_blk = bot.id.clone();
-                                                            let cid_blk = sub.chat_id;
+                                                            let cid_blk = effective_chat_id;
                                                             let _ = tokio::task::spawn_blocking(move || {
                                                                 let _ = st_blk
                                                                     .mark_bot_subscriber_blocked(
@@ -3851,7 +4047,11 @@ pub(crate) fn execute_scheduled_job(
                                         // 等待外层完成初始「已启动…」状态落盘后再写终态摘要，彻底消除快速完成时的状态回写竞态
                                         let _ = persist_rx.await;
                                         let st_fin = Arc::clone(&st_bg);
+                                        let tasks_fin = Arc::clone(&tasks_bg);
                                         let finished_at = now_str();
+                                        let run_failed = total_targets > 0
+                                            && total_sent == 0
+                                            && total_failed > 0;
                                         let status_text = if interrupted_by_shutdown {
                                             format!("服务停止中断 ({finished_at}): {final_summary}")
                                         } else if is_manual_run {
@@ -3860,8 +4060,16 @@ pub(crate) fn execute_scheduled_job(
                                             format!("完成：{final_summary}")
                                         };
                                         let _ = tokio::task::spawn_blocking(move || {
-                                            let _ = st_fin.update_scheduled_job_last_status(
+                                            let _ = settle_async_scheduled_job_outcome(
+                                                &st_fin,
+                                                &tasks_fin,
                                                 &job_id_bg,
+                                                &job_name,
+                                                "bot_broadcast",
+                                                &job_sched_kind,
+                                                is_manual_run,
+                                                interrupted_by_shutdown,
+                                                run_failed,
                                                 &status_text,
                                                 &finished_at,
                                             );
@@ -3892,6 +4100,7 @@ pub(crate) fn execute_scheduled_job(
                         let bot_cnt = matched_bots.len();
                         let job_id_bg = job.id.clone();
                         let job_name = job.name.clone();
+                        let job_sched_kind = job.schedule_kind.clone();
                         let st_bg = Arc::clone(storage);
                         let tasks_bg = Arc::clone(tasks);
                         let is_manual_run = manual;
@@ -4038,7 +4247,10 @@ pub(crate) fn execute_scheduled_job(
                                 );
                                 let _ = persist_rx.await;
                                 let st_fin = Arc::clone(&st_bg);
+                                let tasks_fin = Arc::clone(&tasks_bg);
+                                let job_name_fin = job_name.clone();
                                 let finished_at = now_str();
+                                let run_failed = ok_count == 0 && !error_items.is_empty();
                                 let status_text = if interrupted_by_shutdown {
                                     format!("服务停止中断 ({finished_at}): {final_summary}")
                                 } else if is_manual_run {
@@ -4047,8 +4259,16 @@ pub(crate) fn execute_scheduled_job(
                                     format!("完成：{final_summary}")
                                 };
                                 let _ = tokio::task::spawn_blocking(move || {
-                                    let _ = st_fin.update_scheduled_job_last_status(
+                                    let _ = settle_async_scheduled_job_outcome(
+                                        &st_fin,
+                                        &tasks_fin,
                                         &job_id_bg,
+                                        &job_name_fin,
+                                        "bot_sync",
+                                        &job_sched_kind,
+                                        is_manual_run,
+                                        interrupted_by_shutdown,
+                                        run_failed,
                                         &status_text,
                                         &finished_at,
                                     );
@@ -4126,6 +4346,10 @@ pub(crate) fn execute_scheduled_job(
     match res {
         Ok(msg) => {
             info!("scheduled job '{}' triggered: {}", job.name, msg);
+            // 同步型计划立即清零连败计数；异步后台执行型（bot_broadcast / bot_sync）交由后台结束结算真实成败与熔断
+            if initial_persist_tx.is_none() {
+                clear_scheduled_job_fail_streak(storage, &job.id);
+            }
             if manual {
                 // 手动试跑仅定向写回 last_status，绝不触碰 last_run_at 或 enabled，防止覆盖并发自动触发记录导致重复执行
                 let status_note = format!("手动试跑 ({now}): {msg}");
@@ -4152,9 +4376,179 @@ pub(crate) fn execute_scheduled_job(
                 let status_note = format!("手动试跑 ({now}): {err_msg}");
                 let _ = storage.update_scheduled_job_last_status(&job.id, &status_note, &now);
             } else {
-                let _ = storage.mark_scheduled_job_ran(&job.id, &now, &err_msg, disable_after);
+                let streak = record_scheduled_job_fail_streak(storage, &job.id);
+                let tripped = job.schedule_kind == "daily"
+                    && streak >= SCHEDULED_JOB_AUTO_PAUSE_THRESHOLD;
+                let final_status = if tripped {
+                    format!("连续失败 {streak} 次已自动熔断暂停：{err_msg}")
+                } else {
+                    err_msg.clone()
+                };
+                let _ = storage.mark_scheduled_job_ran(
+                    &job.id,
+                    &now,
+                    &final_status,
+                    disable_after || tripped,
+                );
+                if tripped {
+                    tasks.append_audit_log(
+                        "-",
+                        "定时计划连续失败自动熔断",
+                        "失败",
+                        &format!("计划「{}」({}) {final_status}", job.name, job.job_type),
+                        "scheduler",
+                    );
+                    crate::notify::emit_business_event_async(
+                        Arc::clone(storage),
+                        "scheduled_job_circuit_breaker",
+                        serde_json::json!({
+                            "job_id": job.id,
+                            "job_name": job.name,
+                            "job_type": job.job_type,
+                            "consecutive_failures": streak,
+                            "reason": err_msg,
+                        }),
+                    );
+                }
             }
             Err(err_msg)
+        }
+    }
+}
+
+pub const SCHEDULED_JOB_FAIL_STREAKS_META_KEY: &str = "scheduled_job_fail_streaks_json";
+pub const SCHEDULED_JOB_AUTO_PAUSE_THRESHOLD: u32 = 3;
+
+/// 异步后台执行型定时计划（`bot_broadcast` / `bot_sync`）结束时的状态与连败熔断统一结算器：
+/// - 服务停机中断不计入连败；
+/// - 正常完成清零连败计数；
+/// - 非手动试跑且本轮全员失败时累加连败计数，每日计划达到熔断阈值后自动暂停并记录审计与 Webhook 告警。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn settle_async_scheduled_job_outcome(
+    storage: &Arc<Storage>,
+    tasks: &Arc<TaskManager>,
+    job_id: &str,
+    job_name: &str,
+    job_type: &str,
+    schedule_kind: &str,
+    is_manual_run: bool,
+    interrupted_by_shutdown: bool,
+    run_failed: bool,
+    base_status_text: &str,
+    finished_at: &str,
+) -> (u32, bool) {
+    if interrupted_by_shutdown {
+        let _ = storage.update_scheduled_job_last_status(job_id, base_status_text, finished_at);
+        return (0, false);
+    }
+    if !run_failed {
+        clear_scheduled_job_fail_streak(storage, job_id);
+        let _ = storage.update_scheduled_job_last_status(job_id, base_status_text, finished_at);
+        return (0, false);
+    }
+    if is_manual_run {
+        let _ = storage.update_scheduled_job_last_status(job_id, base_status_text, finished_at);
+        return (0, false);
+    }
+    let streak = record_scheduled_job_fail_streak(storage, job_id);
+    let tripped = schedule_kind == "daily" && streak >= SCHEDULED_JOB_AUTO_PAUSE_THRESHOLD;
+    if tripped {
+        let final_status = format!("连续失败 {streak} 次已自动熔断暂停：{base_status_text}");
+        let _ = storage.mark_scheduled_job_ran(job_id, finished_at, &final_status, true);
+        tasks.append_audit_log(
+            "-",
+            "定时计划连续失败自动熔断",
+            "失败",
+            &format!("计划「{job_name}」({job_type}) {final_status}"),
+            "scheduler",
+        );
+        crate::notify::emit_business_event_async(
+            Arc::clone(storage),
+            "scheduled_job_circuit_breaker",
+            serde_json::json!({
+                "job_id": job_id,
+                "job_name": job_name,
+                "job_type": job_type,
+                "consecutive_failures": streak,
+                "reason": base_status_text,
+            }),
+        );
+    } else {
+        let _ = storage.update_scheduled_job_last_status(job_id, base_status_text, finished_at);
+    }
+    (streak, tripped)
+}
+
+static SCHEDULED_JOB_STREAK_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+
+fn scheduled_job_streak_lock() -> &'static std::sync::Mutex<()> {
+    SCHEDULED_JOB_STREAK_LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+/// 读取各定时计划的连续自动触发失败计数映射（`job_id -> consecutive_failures`）。
+pub(crate) fn load_scheduled_job_fail_streaks(storage: &Storage) -> HashMap<String, u32> {
+    storage
+        .get_meta_value(SCHEDULED_JOB_FAIL_STREAKS_META_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<HashMap<String, u32>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// 原子累加指定定时计划的连续自动失败次数，返回最新连败次数。
+pub(crate) fn record_scheduled_job_fail_streak(storage: &Storage, job_id: &str) -> u32 {
+    let clean = job_id.trim();
+    if clean.is_empty() {
+        return 0;
+    }
+    let _guard = scheduled_job_streak_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut map = load_scheduled_job_fail_streaks(storage);
+    let next = map.get(clean).copied().unwrap_or(0).saturating_add(1);
+    map.insert(clean.to_string(), next);
+    if let Ok(raw) = serde_json::to_string(&map) {
+        let _ = storage.set_meta_value(SCHEDULED_JOB_FAIL_STREAKS_META_KEY, &raw);
+    }
+    next
+}
+
+/// 清除单个定时计划的连续失败计数（执行成功、编辑保存或重新启用后调用）。
+pub(crate) fn clear_scheduled_job_fail_streak(storage: &Storage, job_id: &str) {
+    let clean = job_id.trim();
+    if clean.is_empty() {
+        return;
+    }
+    let _guard = scheduled_job_streak_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut map = load_scheduled_job_fail_streaks(storage);
+    if map.remove(clean).is_some() {
+        if let Ok(raw) = serde_json::to_string(&map) {
+            let _ = storage.set_meta_value(SCHEDULED_JOB_FAIL_STREAKS_META_KEY, &raw);
+        }
+    }
+}
+
+/// 批量清理已删除定时计划的孤儿失败计数。
+pub(crate) fn prune_scheduled_job_fail_streaks(storage: &Storage, remove_ids: &[String]) {
+    if remove_ids.is_empty() {
+        return;
+    }
+    let _guard = scheduled_job_streak_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut map = load_scheduled_job_fail_streaks(storage);
+    let mut changed = false;
+    for id in remove_ids {
+        if map.remove(id.trim()).is_some() {
+            changed = true;
+        }
+    }
+    if changed {
+        if let Ok(raw) = serde_json::to_string(&map) {
+            let _ = storage.set_meta_value(SCHEDULED_JOB_FAIL_STREAKS_META_KEY, &raw);
         }
     }
 }

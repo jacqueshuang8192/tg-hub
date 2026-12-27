@@ -49,8 +49,23 @@ const AUTH_TTL_OPTIONS = [
 const blockedList = ref<BlockedPeerItem[]>([])
 const blockedTotal = ref(0)
 const blockedLoading = ref(false)
+const blockedSearch = ref('')
 const unblockingPeerId = ref<number | null>(null)
+const batchUnblocking = ref(false)
+const batchUnblockProgress = ref('')
 let blockedSeq = 0
+
+const filteredBlockedList = computed(() => {
+  const q = blockedSearch.value.trim().toLowerCase()
+  if (!q) return blockedList.value
+  return blockedList.value.filter(
+    (b) =>
+      b.name.toLowerCase().includes(q) ||
+      b.username.toLowerCase().includes(q) ||
+      (b.phone || '').toLowerCase().includes(q) ||
+      String(b.peer_id).includes(q),
+  )
+})
 
 // 单号实时隐私设置 + 实时个人资料快照与快速编辑
 const privacySnap = ref<AccountPrivacySnapshot | null>(null)
@@ -192,6 +207,7 @@ watch(
     twoFaCurPass.value = ''
     twoFaNewPass.value = ''
     twoFaHint.value = ''
+    blockedSearch.value = ''
     contactsSearch.value = ''
     newContactPhone.value = ''
     newContactName.value = ''
@@ -314,6 +330,42 @@ function applyMaxPrivacyPreset() {
     account_ttl_days: '548',
     contact_signup_silent: true,
   }
+  toast('已填充「防骚扰高隐私」方案（记得点击右侧保存生效）', 'info')
+}
+
+function applyBroadcastStealthPreset() {
+  privacyForm.value = {
+    ...privacyForm.value,
+    phone_number: 'nobody',
+    chat_invite: 'nobody',
+    last_seen: 'nobody',
+    forwards: 'nobody',
+    profile_photo: 'all',
+    archive_and_mute_new_noncontact_peers: true,
+    hide_read_marks: true,
+    sensitive_enabled: privacySnap.value?.sensitive_can_change === false ? privacyForm.value.sensitive_enabled : true,
+    account_ttl_days: '548',
+    contact_signup_silent: true,
+  }
+  toast('已填充「群发/搬运隐身」方案（陌生私聊自动归档 + 解锁敏感频道）', 'info')
+}
+
+function applySupportDeskPreset() {
+  privacyForm.value = {
+    ...privacyForm.value,
+    phone_number: 'nobody',
+    chat_invite: 'contacts',
+    last_seen: 'all',
+    forwards: 'contacts',
+    profile_photo: 'all',
+    archive_and_mute_new_noncontact_peers: false,
+    hide_read_marks: false,
+    new_noncontact_peers_require_premium: false,
+    account_ttl_days: '730',
+    contact_signup_silent: true,
+    noncontact_peers_paid_stars: 0,
+  }
+  toast('已填充「客服接单开放」方案（不拦截陌生客户私信 + 24个月最长保号）', 'info')
 }
 
 async function submitLiveProfileEdit(clearBirthday = false) {
@@ -369,8 +421,17 @@ async function submitLiveProfileEdit(clearBirthday = false) {
       if (!Number.isInteger(mNum) || mNum < 1 || mNum > 12) {
         return toast('生日月份请填写 1–12', 'error')
       }
-      if (!Number.isInteger(dNum) || dNum < 1 || dNum > 31) {
-        return toast('生日日期请填写 1–31', 'error')
+      const isLeapYear = (y: number) => (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0
+      const maxDayInMonth =
+        mNum === 2
+          ? yNum === null || isLeapYear(yNum)
+            ? 29
+            : 28
+          : [4, 6, 9, 11].includes(mNum)
+            ? 30
+            : 31
+      if (!Number.isInteger(dNum) || dNum < 1 || dNum > maxDayInMonth) {
+        return toast(`该月份日期请填写 1–${maxDayInMonth}`, 'error')
       }
       const changed =
         !cur.birthday ||
@@ -712,6 +773,66 @@ async function unblockPeer(item: BlockedPeerItem) {
   }
 }
 
+/** 批量安全解除当前筛选结果中的原生拉黑（单批上限 30 条，串行节流防触发 Telegram 频控）。 */
+async function batchUnblockFiltered() {
+  if (!props.account || batchUnblocking.value || unblockingPeerId.value !== null) return
+  const targets = filteredBlockedList.value.slice(0, 30)
+  if (targets.length === 0) return
+  const targetId = props.account.id
+  const cappedHint =
+    filteredBlockedList.value.length > 30
+      ? `（当前筛选共 ${filteredBlockedList.value.length} 条，为防频控本次先批量解除前 30 条）`
+      : ''
+  batchUnblocking.value = true
+  try {
+    const ok = await askConfirm({
+      title: '批量解除 Telegram 原生拉黑',
+      message: `确定依次将 ${targets.length} 位对象移出当前账号的 Telegram 黑名单？${cappedHint}`,
+      confirmText: `批量解除 (${targets.length})`,
+    })
+    if (!ok || isUnmounted || !props.account || props.account.id !== targetId) return
+    let okCount = 0
+    let failCount = 0
+    const removedIds = new Set<number>()
+    for (let i = 0; i < targets.length; i++) {
+      if (isUnmounted || props.account?.id !== targetId) break
+      const item = targets[i]
+      batchUnblockProgress.value = `${i + 1}/${targets.length}`
+      try {
+        await api.unblockAccountPeer(targetId, {
+          peer_id: item.peer_id,
+          peer_kind: item.peer_kind,
+          access_hash: item.access_hash,
+        })
+        okCount += 1
+        removedIds.add(item.peer_id)
+      } catch {
+        failCount += 1
+      }
+      if (i + 1 < targets.length) {
+        await new Promise((r) => setTimeout(r, 150))
+      }
+    }
+    if (!isUnmounted && props.account?.id === targetId && removedIds.size > 0) {
+      blockedList.value = blockedList.value.filter((x) => !removedIds.has(x.peer_id))
+      blockedTotal.value = Math.max(0, blockedTotal.value - removedIds.size)
+    }
+    if (!isUnmounted) {
+      toast(
+        failCount > 0
+          ? `批量解除完成：成功 ${okCount} 条，失败 ${failCount} 条`
+          : `已成功批量解除 ${okCount} 条黑名单记录`,
+        failCount > 0 ? 'info' : 'success',
+      )
+    }
+  } finally {
+    if (!isUnmounted) {
+      batchUnblocking.value = false
+      batchUnblockProgress.value = ''
+    }
+  }
+}
+
 /** 查询当前账号在 Telegram 服务器的全部活跃登录设备列表与第三方网站授权（含切号与连点竞态保护）。 */
 async function loadDevices() {
   if (!props.account) return
@@ -936,7 +1057,8 @@ const isSecurityMutating = computed(
     contactsSyncing.value ||
     addingContact.value ||
     deletingContactId.value !== null ||
-    unblockingPeerId.value !== null,
+    unblockingPeerId.value !== null ||
+    batchUnblocking.value,
 )
 
 /** 支持按 Escape 快捷键关闭账号安全弹窗（当上层确认框打开时由确认框优先消费 Escape）。 */
@@ -1285,6 +1407,16 @@ useEscapeKey(
                   class="input flex-1 !bg-[var(--surface)] !py-1 text-xs"
                   :placeholder="`个人简介 Bio（上限 ${liveProfile.is_premium ? 140 : 70} 字）`"
                 />
+                <span
+                  class="shrink-0 tabular-nums text-[10.5px]"
+                  :class="
+                    editProfAbout.trim().length > (liveProfile.is_premium ? 140 : 70)
+                      ? 'font-semibold text-rose-600 dark:text-rose-400'
+                      : 'text-[var(--muted)]'
+                  "
+                >
+                  {{ editProfAbout.trim().length }}/{{ liveProfile.is_premium ? 140 : 70 }}
+                </span>
                 <button
                   type="button"
                   class="btn btn-primary btn-xs shrink-0"
@@ -1470,9 +1602,17 @@ useEscapeKey(
             </div>
           </div>
           <div class="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line-subtle)] pt-3">
-            <button type="button" class="btn btn-xs" :disabled="privacySaving" @click="applyMaxPrivacyPreset">
-              填充防骚扰高隐私方案
-            </button>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <button type="button" class="btn btn-xs" :disabled="privacySaving" @click="applyMaxPrivacyPreset">
+                防骚扰高隐私
+              </button>
+              <button type="button" class="btn btn-xs" :disabled="privacySaving" @click="applyBroadcastStealthPreset">
+                群发/搬运隐身
+              </button>
+              <button type="button" class="btn btn-xs" :disabled="privacySaving" @click="applySupportDeskPreset">
+                客服接单开放
+              </button>
+            </div>
             <button
               type="button"
               class="btn btn-primary btn-sm"
@@ -1605,7 +1745,36 @@ useEscapeKey(
         </div>
       </div>
 
-      <div v-else-if="activeTab === 'blocked'" class="table-wrap flex-1 overflow-y-auto px-2 py-2">
+      <div v-else-if="activeTab === 'blocked'" class="flex flex-1 flex-col overflow-hidden">
+        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] px-5 py-2.5">
+          <div class="relative min-w-[180px] flex-1">
+            <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
+            <input
+              v-model="blockedSearch"
+              class="input !py-1 !pl-8 !text-xs"
+              placeholder="搜索黑名单姓名 / @用户名 / ID / 手机号…"
+            />
+          </div>
+          <div class="flex items-center gap-2">
+            <span class="text-[11px] text-[var(--muted)] tabular-nums">
+              显示 {{ filteredBlockedList.length }} / {{ blockedTotal }}
+            </span>
+            <button
+              type="button"
+              class="btn btn-xs"
+              :disabled="blockedLoading || batchUnblocking || unblockingPeerId !== null || filteredBlockedList.length === 0"
+              title="按当前筛选列表批量安全解除拉黑（单批最多 30 人，自动节流）"
+              @click="batchUnblockFiltered"
+            >
+              {{
+                batchUnblocking
+                  ? `批量解除中 ${batchUnblockProgress}…`
+                  : `批量解除${filteredBlockedList.length > 30 ? '前 30' : ` (${filteredBlockedList.length})`}`
+              }}
+            </button>
+          </div>
+        </div>
+        <div class="table-wrap flex-1 overflow-y-auto px-2 py-2">
         <div v-if="blockedLoading" class="py-12 text-center text-xs text-[var(--muted)]">正在读取 Telegram 原生黑名单…</div>
         <table v-else class="data-table">
           <thead>
@@ -1617,12 +1786,12 @@ useEscapeKey(
             </tr>
           </thead>
           <tbody>
-            <tr v-if="blockedList.length === 0">
+            <tr v-if="filteredBlockedList.length === 0">
               <td colspan="4" class="py-10 text-center text-xs text-[var(--muted)]">
-                该账号当前 Telegram 原生黑名单为空
+                {{ blockedList.length === 0 ? '该账号当前 Telegram 原生黑名单为空' : '当前搜索条件下无匹配黑名单记录' }}
               </td>
             </tr>
-            <tr v-for="b in blockedList" :key="b.peer_id">
+            <tr v-for="b in filteredBlockedList" :key="b.peer_id">
               <td>
                 <div class="flex items-center gap-1.5 font-medium text-[var(--ink)]">
                   <span>{{ b.name }}</span>
@@ -1640,7 +1809,7 @@ useEscapeKey(
                 <button
                   type="button"
                   class="btn btn-xs"
-                  :disabled="unblockingPeerId !== null"
+                  :disabled="unblockingPeerId !== null || batchUnblocking"
                   @click="unblockPeer(b)"
                 >
                   {{ unblockingPeerId === b.peer_id ? '处理中…' : '解除拉黑' }}
@@ -1649,6 +1818,7 @@ useEscapeKey(
             </tr>
           </tbody>
         </table>
+        </div>
       </div>
 
       <div v-else class="space-y-4 overflow-y-auto p-6">

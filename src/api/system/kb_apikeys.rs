@@ -532,9 +532,51 @@ pub fn parse_kb_bulk_import(
     let fallback_cat = normalize_kb_category(default_category);
     let mut entries = Vec::new();
 
-    if trimmed.starts_with('[') {
-        let items: Vec<BulkKbJsonItem> = serde_json::from_str(trimmed)
-            .map_err(|e| AppError::bad_request(format!("知识库 JSON 格式无效: {e}")))?;
+    // 兼容粘贴自大模型的 ```json ... ``` 代码块包裹，以及 { "entries": [...] } / { "items": [...] } / { "kb": [...] } 包装对象
+    let unwrapped_json: Option<String> = {
+        let candidate = if trimmed.starts_with("```") {
+            let mut lines_iter = trimmed.lines();
+            let first_line = lines_iter.next().unwrap_or("").trim().to_ascii_lowercase();
+            let rest: Vec<&str> = lines_iter.collect();
+            if (first_line == "```" || first_line == "```json")
+                && rest.last().is_some_and(|l| l.trim() == "```")
+            {
+                rest[..rest.len() - 1].join("\n").trim().to_string()
+            } else {
+                trimmed.to_string()
+            }
+        } else {
+            trimmed.to_string()
+        };
+        if candidate.starts_with('[') || candidate.starts_with('{') {
+            Some(candidate)
+        } else {
+            None
+        }
+    };
+
+    if let Some(json_str) = unwrapped_json {
+        let items: Vec<BulkKbJsonItem> = if json_str.starts_with('[') {
+            serde_json::from_str(&json_str)
+                .map_err(|e| AppError::bad_request(format!("知识库 JSON 格式无效: {e}")))?
+        } else {
+            let obj: serde_json::Value = serde_json::from_str(&json_str)
+                .map_err(|e| AppError::bad_request(format!("知识库 JSON 对象格式无效: {e}")))?;
+            let arr_val = obj
+                .get("entries")
+                .or_else(|| obj.get("items"))
+                .or_else(|| obj.get("kb"))
+                .or_else(|| obj.get("data"))
+                .filter(|v| v.is_array())
+                .cloned()
+                .ok_or_else(|| {
+                    AppError::bad_request(
+                        "知识库 JSON 对象需包含 entries / items / kb 数组字段，或直接传入 JSON 数组 [...]",
+                    )
+                })?;
+            serde_json::from_value(arr_val)
+                .map_err(|e| AppError::bad_request(format!("知识库 JSON 数组元素格式无效: {e}")))?
+        };
         for it in items.into_iter().take(200) {
             let title: String = it
                 .title
@@ -649,25 +691,39 @@ pub fn parse_kb_bulk_import(
             lines.clear();
         };
 
+        let mut in_code_fence = false;
         for line in trimmed.lines() {
             let l = line.trim();
-            if let Some(rest) = l
-                .strip_prefix("### ")
-                .or_else(|| l.strip_prefix("## "))
-                .or_else(|| l.strip_prefix("# "))
-            {
-                flush(
-                    &mut entries,
-                    &mut cur_title,
-                    &mut cur_category,
-                    &mut cur_keywords,
-                    &mut cur_kw_seen,
-                    &mut cur_lines,
-                );
-                cur_title = rest.trim().to_string();
+            if l.starts_with("```") {
+                in_code_fence = !in_code_fence;
+                if !cur_title.is_empty() {
+                    cur_lines.push(line.to_string());
+                }
                 continue;
             }
+            if !in_code_fence {
+                if let Some(rest) = l
+                    .strip_prefix("### ")
+                    .or_else(|| l.strip_prefix("## "))
+                    .or_else(|| l.strip_prefix("# "))
+                {
+                    flush(
+                        &mut entries,
+                        &mut cur_title,
+                        &mut cur_category,
+                        &mut cur_keywords,
+                        &mut cur_kw_seen,
+                        &mut cur_lines,
+                    );
+                    cur_title = rest.trim().to_string();
+                    continue;
+                }
+            }
             if cur_title.is_empty() {
+                continue;
+            }
+            if in_code_fence {
+                cur_lines.push(line.to_string());
                 continue;
             }
             let lower = l.to_ascii_lowercase();

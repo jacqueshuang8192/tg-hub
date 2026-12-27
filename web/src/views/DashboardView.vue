@@ -64,7 +64,7 @@ const rebalancingProxies = ref(false)
 const showOverloadDetails = ref(false)
 const activeAnalyticsTab = ref<AnalyticsTabKey>('risk')
 
-// 全站 8 维一键运维健康体检弹窗
+// 全站多维一键运维健康体检弹窗
 const diagModalOpen = ref(false)
 const diagLoading = ref(false)
 const diagReport = ref<SystemDiagnosticsReport | null>(null)
@@ -176,15 +176,38 @@ async function openDiagnosticsModal() {
   }
 }
 
-function jumpFromDiagnostic(tab: string, checkKey?: string, checkLevel?: string) {
+function jumpFromDiagnostic(
+  tab: string,
+  checkKey?: string,
+  checkLevel?: string,
+  actionLabel?: string,
+) {
   closeDiagnosticsModal()
   if (!tab) return
   if (checkKey === 'live_ops_radar') {
     if (tab === 'channel_relay') store.relayOpenSourceHealth = true
     else if (tab === 'bots') store.botsPresetAction = { openChatInbox: true, chatInboxAllUnread: true }
     else if (tab === 'auto_reply') store.autoReplyOpenUnmatched = true
+    else if (tab === 'leads') store.leadsPresetFilter = { tab: 'pool', status: 'replied' }
+    else if (tab === 'accounts') {
+      if (actionLabel?.includes('热备')) {
+        store.accountsPresetFilter = { status: 'valid', sortBy: 'health_desc' }
+      } else {
+        store.accountsPresetFilter = { status: 'quota_exhausted' }
+      }
+    }
   } else if (checkKey === 'proxy_density' && tab === 'accounts') {
     store.accountsPresetFilter = { openProxyPool: true }
+  } else if (checkKey === 'tasks_schedules' && tab === 'tasks') {
+    store.tasksOpenSection = 'schedules'
+    const hasCircuitBroken = store.schedules.some(
+      (j) =>
+        !j.enabled &&
+        ((j.last_status || '').includes('自动熔断暂停') || (j.consecutive_failures || 0) >= 3),
+    )
+    if (hasCircuitBroken) {
+      store.tasksSchedStatus = 'circuit_broken'
+    }
   } else if (checkKey === 'account_roles_health' && tab === 'roles') {
     if (checkLevel === 'error') {
       store.rolesPresetStatus = 'degraded'
@@ -220,7 +243,19 @@ function drillTagFromRiskReport(tag: string) {
   })
 }
 
-function jumpFromRiskReportBacklog(kind: 'bot_unread' | 'role_drafts' | 'unmatched' | 'broken_relay') {
+function jumpFromRiskReportBacklog(
+  kind:
+    | 'bot_unread'
+    | 'role_drafts'
+    | 'unmatched'
+    | 'broken_relay'
+    | 'quota_exhausted'
+    | 'cooling_hot_leads'
+    | 'write_blocked_groups'
+    | 'depleted_standby'
+    | 'role_gaps'
+    | 'proxy_patrol',
+) {
   closeRiskModal()
   if (kind === 'bot_unread') {
     store.botsPresetAction = { openChatInbox: true, chatInboxAllUnread: true }
@@ -231,9 +266,36 @@ function jumpFromRiskReportBacklog(kind: 'bot_unread' | 'role_drafts' | 'unmatch
   } else if (kind === 'unmatched') {
     store.autoReplyOpenUnmatched = true
     emit('navigate', 'auto_reply')
-  } else {
+  } else if (kind === 'broken_relay') {
     store.relayOpenSourceHealth = true
     emit('navigate', 'channel_relay')
+  } else if (kind === 'quota_exhausted') {
+    store.accountsPresetFilter = { status: 'quota_exhausted' }
+    emit('navigate', 'accounts')
+  } else if (kind === 'cooling_hot_leads') {
+    store.leadsPresetFilter = { tab: 'pool' }
+    emit('navigate', 'leads')
+  } else if (kind === 'write_blocked_groups') {
+    store.groupDirPresetFilter = { scope: 'write_blocked' }
+    emit('navigate', 'group_directory')
+  } else if (kind === 'depleted_standby') {
+    const tags: string[] = Array.isArray(riskReport.value?.channel_summary?.depleted_standby_tags)
+      ? riskReport.value!.channel_summary.depleted_standby_tags
+      : []
+    store.accountsPresetFilter = { status: 'valid', sortBy: 'health_desc' }
+    if (tags.length > 0) {
+      toast(
+        `已筛选健康可用账号，请为合适账号补打热备标签：${tags.slice(0, 4).map((t) => `#${t}`).join('、')}`,
+        'info',
+      )
+    }
+    emit('navigate', 'accounts')
+  } else if (kind === 'role_gaps') {
+    store.rolesPresetStatus = 'degraded'
+    emit('navigate', 'roles')
+  } else {
+    store.accountsPresetFilter = { openProxyPool: true }
+    emit('navigate', 'accounts')
   }
 }
 
@@ -1125,7 +1187,15 @@ async function rebalanceOverloadedProxies() {
                 (riskReport.channel_summary.bot_inbox_unread || 0) > 0 ||
                 (riskReport.channel_summary.pending_role_drafts || 0) > 0 ||
                 (riskReport.channel_summary.unmatched_high_freq_queries || 0) > 0 ||
-                (riskReport.channel_summary.broken_relay_sources || 0) > 0
+                (riskReport.channel_summary.broken_relay_sources || 0) > 0 ||
+                (riskReport.channel_summary.quota_exhausted_accounts || 0) > 0 ||
+                (riskReport.channel_summary.cooling_hot_leads || 0) > 0 ||
+                (riskReport.channel_summary.write_blocked_groups || 0) > 0 ||
+                (riskReport.channel_summary.depleted_standby_pools || 0) > 0 ||
+                (riskReport.channel_summary.role_membership_gaps || 0) > 0 ||
+                (riskReport.channel_summary.proxy_patrol_last &&
+                  ((riskReport.channel_summary.proxy_patrol_last.fail_count || 0) > 0 ||
+                    (riskReport.channel_summary.proxy_patrol_last.migrated_accounts || 0) > 0))
               "
               class="flex flex-wrap items-center justify-between gap-2 rounded-[9px] border border-amber-400/45 bg-amber-50/80 px-3.5 py-2.5 text-xs text-amber-950 dark:border-amber-500/35 dark:bg-amber-500/12 dark:text-amber-100"
             >
@@ -1162,6 +1232,61 @@ async function rebalanceOverloadedProxies() {
                   @click="jumpFromRiskReportBacklog('broken_relay')"
                 >
                   报错搬运源 ({{ riskReport.channel_summary.broken_relay_sources }}) →
+                </button>
+                <button
+                  v-if="(riskReport.channel_summary.quota_exhausted_accounts || 0) > 0"
+                  type="button"
+                  class="btn btn-xs !bg-white/85 dark:!bg-amber-950/45"
+                  @click="jumpFromRiskReportBacklog('quota_exhausted')"
+                >
+                  配额触顶账号 ({{ riskReport.channel_summary.quota_exhausted_accounts }}) →
+                </button>
+                <button
+                  v-if="(riskReport.channel_summary.cooling_hot_leads || 0) > 0"
+                  type="button"
+                  class="btn btn-xs !bg-white/85 dark:!bg-amber-950/45"
+                  @click="jumpFromRiskReportBacklog('cooling_hot_leads')"
+                >
+                  冷却高意向线索 ({{ riskReport.channel_summary.cooling_hot_leads }}) →
+                </button>
+                <button
+                  v-if="(riskReport.channel_summary.write_blocked_groups || 0) > 0"
+                  type="button"
+                  class="btn btn-xs !bg-white/85 dark:!bg-amber-950/45"
+                  @click="jumpFromRiskReportBacklog('write_blocked_groups')"
+                >
+                  近7日禁言群 ({{ riskReport.channel_summary.write_blocked_groups }}) →
+                </button>
+                <button
+                  v-if="(riskReport.channel_summary.depleted_standby_pools || 0) > 0"
+                  type="button"
+                  class="btn btn-xs !bg-white/85 dark:!bg-amber-950/45"
+                  :title="`枯竭热备标签：${(riskReport.channel_summary.depleted_standby_tags || []).map((t: string) => `#${t}`).join('、')}`"
+                  @click="jumpFromRiskReportBacklog('depleted_standby')"
+                >
+                  枯竭热备池 ({{ riskReport.channel_summary.depleted_standby_pools }}) →
+                </button>
+                <button
+                  v-if="(riskReport.channel_summary.role_membership_gaps || 0) > 0"
+                  type="button"
+                  class="btn btn-xs !bg-white/85 dark:!bg-amber-950/45"
+                  title="部分已启用角色的执行账号尚未加入目标群，点击直达角色矩阵一键补加群"
+                  @click="jumpFromRiskReportBacklog('role_gaps')"
+                >
+                  角色缺群 ({{ riskReport.channel_summary.role_membership_gaps }}) →
+                </button>
+                <button
+                  v-if="
+                    riskReport.channel_summary.proxy_patrol_last &&
+                    ((riskReport.channel_summary.proxy_patrol_last.fail_count || 0) > 0 ||
+                      (riskReport.channel_summary.proxy_patrol_last.migrated_accounts || 0) > 0)
+                  "
+                  type="button"
+                  class="btn btn-xs !bg-white/85 dark:!bg-amber-950/45"
+                  :title="`最近巡检：${riskReport.channel_summary.proxy_patrol_last.checked_at || '-'}`"
+                  @click="jumpFromRiskReportBacklog('proxy_patrol')"
+                >
+                  代理自愈 (坏 {{ riskReport.channel_summary.proxy_patrol_last.fail_count || 0 }} / 迁 {{ riskReport.channel_summary.proxy_patrol_last.migrated_accounts || 0 }}) →
                 </button>
               </div>
             </div>
@@ -1289,7 +1414,7 @@ async function rebalanceOverloadedProxies() {
       </div>
     </div>
 
-    <!-- 全站 8 维一键运维健康体检报告弹窗 -->
+    <!-- 全站多维一键运维健康体检报告弹窗 -->
     <div
       v-if="diagModalOpen"
       class="modal-backdrop"
@@ -1302,10 +1427,10 @@ async function rebalanceOverloadedProxies() {
           <div>
             <h3 class="flex items-center gap-2 text-[15px] font-semibold text-[var(--ink)]">
               <ShieldCheck class="h-4.5 w-4.5 text-[var(--accent)]" />
-              <span>系统 8 维运维健康体检中心</span>
+              <span>系统 {{ diagReport ? diagReport.checks.length : 10 }} 维运维健康体检中心</span>
             </h3>
             <p class="mt-0.5 text-xs text-[var(--muted)]">
-              实时巡检控制台安全、账号存活率、代理密度、多 Bot 矩阵、定时任务、AI 引擎、出站 Webhook 与自动备份
+              实时巡检控制台安全、账号存活、代理密度、Bot 矩阵、定时熔断、AI 引擎、Webhook、自动备份、角色健康与运营盲区
             </p>
           </div>
           <div class="flex items-center gap-1.5">
@@ -1408,7 +1533,7 @@ async function rebalanceOverloadedProxies() {
                   type="button"
                   class="btn btn-xs shrink-0"
                   :class="item.level === 'error' ? 'btn-danger' : item.level === 'warn' ? 'btn-primary' : ''"
-                  @click="jumpFromDiagnostic(item.action_tab, item.key, item.level)"
+                  @click="jumpFromDiagnostic(item.action_tab, item.key, item.level, item.action_label)"
                 >
                   {{ item.action_label || '前往处理' }}
                   <ArrowUpRight class="h-3 w-3" />

@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::api::system::proxies::{
     account_proxy_endpoint_key, compute_active_proxy_bound_counts,
-    is_account_active_for_proxy_routing, pick_least_loaded_proxy,
+    is_account_active_for_proxy_routing, pick_least_loaded_proxy_preferring_batch,
 };
 use crate::models::{AccountConnection, ConnectionMode, ProxyConfig, TaskItemRecord, TaskRecord};
 use crate::storage::now_str;
@@ -726,6 +726,11 @@ pub(super) async fn run_proxy_check(
     let mut failover_cancelled = false;
     if cfg.auto_replace && !failed_endpoints.is_empty() {
         let refreshed_proxies = mgr.storage.list_proxy_pool().unwrap_or_default();
+        let failed_ep_notes: HashMap<String, String> = refreshed_proxies
+            .iter()
+            .filter(|p| failed_endpoints.contains(&p.endpoint_key()))
+            .map(|p| (p.endpoint_key(), p.note.trim().to_string()))
+            .collect();
         let healthy: Vec<_> = refreshed_proxies
             .into_iter()
             .filter(|p| p.status == "ok")
@@ -748,7 +753,10 @@ pub(super) async fn run_proxy_check(
             if !failed_endpoints.contains(&cur_ep) {
                 continue;
             }
-            if let Some(best) = pick_least_loaded_proxy(&healthy, &load_map) {
+            let old_note = failed_ep_notes.get(&cur_ep).map(String::as_str).unwrap_or("");
+            if let Some((best, same_batch)) =
+                pick_least_loaded_proxy_preferring_batch(&healthy, &load_map, old_note)
+            {
                 let next_ep = best.endpoint_key();
                 let Ok(Some(fresh_acc)) = mgr.storage.get_account(&acc.id) else {
                     continue;
@@ -780,12 +788,17 @@ pub(super) async fn run_proxy_check(
                     mgr.invalidate_account_session(&updated_acc.id).await;
                     mgr.emit_account(&updated_acc);
                     switched_accounts += 1;
-                    switch_details.push(format!("{} → {}", updated_acc.display_label(), next_ep));
+                    let batch_hint = if same_batch { "（保留同地区/批次）" } else { "" };
+                    switch_details.push(format!(
+                        "{} → {}{batch_hint}",
+                        updated_acc.display_label(),
+                        next_ep
+                    ));
                     mgr.append_log(
                         &updated_acc.phone,
                         "代理自动故障切换",
                         "成功",
-                        &format!("失效代理 {cur_ep} 已自动切换至健康节点 {next_ep}"),
+                        &format!("失效代理 {cur_ep} 已自动切换至健康节点 {next_ep}{batch_hint}"),
                     );
                 }
             } else {

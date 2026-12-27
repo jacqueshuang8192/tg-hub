@@ -38,6 +38,7 @@ import {
   api,
   buildStandbyTagOptions,
   canResumeTask,
+  countStandbyReserveAccounts,
   isAccountUnavailable,
   isTaskRunning,
   matchesAccountQuery,
@@ -185,7 +186,14 @@ const enabledKbCount = ref(0)
 
 // 规则列表排序、筛选、JSON 导入导出与命中统计清零
 const ruleSortMode = ref<'priority' | 'hits'>('priority')
-const ruleStatusFilter = ref<'all' | 'enabled' | 'disabled' | 'ai' | 'conflict'>('all')
+const ruleStatusFilter = ref<'all' | 'enabled' | 'disabled' | 'ai' | 'conflict' | 'zero_hits'>('all')
+
+const zeroHitEnabledRules = computed(() =>
+  store.autoReplyRules.filter((r) => r.enabled && (r.hit_count || 0) === 0),
+)
+const manageableZeroHitEnabledIds = computed(() =>
+  zeroHitEnabledRules.value.filter((r) => canManageRule(r)).map((r) => r.id),
+)
 const ruleSearchQuery = ref('')
 const rulesMenuOpen = ref(false)
 const rulesMenuRef = ref<HTMLElement | null>(null)
@@ -486,6 +494,9 @@ const sortedAutoReplyRules = computed(() => {
     if (ruleStatusFilter.value === 'conflict' && !ruleConflictDiagnostics.value.conflictIds.has(r.id)) {
       return false
     }
+    if (ruleStatusFilter.value === 'zero_hits' && (!r.enabled || (r.hit_count || 0) > 0)) {
+      return false
+    }
     if (!q) return true
     return (
       r.name.toLowerCase().includes(q) ||
@@ -549,6 +560,30 @@ function toggleAllVisibleCheckedRules() {
     checkedRuleIds.value = checkedRuleIds.value.filter((id) => !visSet.has(id))
   } else {
     checkedRuleIds.value = Array.from(new Set([...checkedRuleIds.value, ...visIds]))
+  }
+}
+
+async function pauseAllZeroHitRules() {
+  if (isRuleMutationBusy.value) return
+  const ids = manageableZeroHitEnabledIds.value
+  if (ids.length === 0) return toast('当前没有可暂停的 0 命中启用规则', 'info')
+  const ok = await askConfirm({
+    title: `批量暂停 ${ids.length} 条 0 命中启用规则`,
+    message: `这 ${ids.length} 条规则目前处于启用状态但累计命中为 0 次。暂停后可减少冗余匹配与优先级干扰，随时可重新启用。确认暂停？`,
+    confirmText: `确认暂停 (${ids.length})`,
+  })
+  if (!ok || isUnmounted) return
+  batchTogglingRules.value = true
+  try {
+    const res = await api.batchToggleAutoReplyRules(false, ids)
+    if (isUnmounted) return
+    await refreshAutoReplyRules()
+    if (ruleStatusFilter.value === 'zero_hits') ruleStatusFilter.value = 'all'
+    toast(`已暂停 ${res.updated} 条 0 命中闲置规则`, res.updated > 0 ? 'success' : 'info')
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '批量暂停 0 命中规则失败', 'error')
+  } finally {
+    if (!isUnmounted) batchTogglingRules.value = false
   }
 }
 
@@ -997,6 +1032,12 @@ function onConfirmGroupTargets(targets: BroadcastTarget[]) {
 
 const standbyTagOptions = computed(() =>
   buildStandbyTagOptions(store.accounts, store.role, store.allowedTags, '不启用热备接管'),
+)
+const autoReplyStandbyReserve = computed(() =>
+  countStandbyReserveAccounts(store.accounts, standbyTag.value, [
+    ...selectedAccountIds.value,
+    ...groupTargets.value.map((g) => g.account_id),
+  ]),
 )
 
 watch(standbyTagOptions, (opts) => {
@@ -1950,7 +1991,7 @@ function crmStatusLabel(st?: string): string {
                 align="right"
               />
             </div>
-            <MessageTemplateBar v-model="ruleReplyText" category="direct" />
+            <MessageTemplateBar v-model="ruleReplyText" category="direct" :parse-mode="ruleParseMode" />
             <textarea
               v-model="ruleReplyText"
               rows="3"
@@ -2227,6 +2268,9 @@ function crmStatusLabel(st?: string): string {
                   ...(ruleConflictDiagnostics.totalConflicts > 0
                     ? [{ k: 'conflict', l: `冲突 (${ruleConflictDiagnostics.totalConflicts})` }]
                     : []),
+                  ...(zeroHitEnabledRules.length > 0
+                    ? [{ k: 'zero_hits', l: `0命中 (${zeroHitEnabledRules.length})` }]
+                    : []),
                 ]"
                 :key="tab.k"
                 type="button"
@@ -2255,6 +2299,16 @@ function crmStatusLabel(st?: string): string {
                   <X class="h-3.5 w-3.5" />
                 </button>
               </div>
+              <button
+                v-if="ruleStatusFilter === 'zero_hits' && manageableZeroHitEnabledIds.length > 0"
+                type="button"
+                class="btn btn-xs text-amber-700 dark:text-amber-300"
+                :disabled="isRuleMutationBusy"
+                title="一键暂停当前全部已启用但累计命中为 0 的沉睡规则，减少匹配噪声"
+                @click="pauseAllZeroHitRules"
+              >
+                一键暂停 0 命中 ({{ manageableZeroHitEnabledIds.length }})
+              </button>
               <button v-if="hasRuleFilters" type="button" class="btn btn-ghost btn-xs" @click="resetRuleFilters">
                 重置
               </button>
@@ -2914,8 +2968,19 @@ function crmStatusLabel(st?: string): string {
         </div>
 
         <div>
-          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
-            7×24 异常掉号热备替补标签池（选填）
+          <label class="mb-1 flex flex-wrap items-center justify-between gap-1 text-xs font-medium text-[var(--ink-secondary)]">
+            <span>7×24 异常掉号热备替补标签池（选填）</span>
+            <span
+              v-if="autoReplyStandbyReserve.tag"
+              class="badge !px-1.5 !py-0 !text-[10px] tabular-nums"
+              :class="autoReplyStandbyReserve.depleted ? 'badge-red' : 'badge-green'"
+            >
+              {{
+                autoReplyStandbyReserve.depleted
+                  ? '0 可替补（已枯竭）'
+                  : `余 ${autoReplyStandbyReserve.unassignedHealthy} 号可替补`
+              }}
+            </span>
           </label>
           <AppSelect
             v-model="standbyTag"

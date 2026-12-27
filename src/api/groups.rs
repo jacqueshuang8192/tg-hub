@@ -518,6 +518,7 @@ pub async fn list_group_directory(
             .into_iter()
             .map(|a| (a.group_id, a))
             .collect();
+        let write_blocks = storage.get_engage_write_blocks();
 
         let mut by_gid: std::collections::HashMap<i64, crate::models::GroupDirectoryEntry> =
             std::collections::HashMap::new();
@@ -528,14 +529,20 @@ pub async fn list_group_directory(
                 continue;
             };
             for g in groups {
+                let wb_reason = write_blocks
+                    .get(&(acc.id.clone(), g.id))
+                    .map(|(_, r)| r.clone())
+                    .unwrap_or_default();
+                let effective_can_post = g.can_post && wb_reason.is_empty();
                 let cov = crate::models::GroupCoverageAccount {
                     account_id: acc.id.clone(),
                     account_label: acc.display_label(),
                     phone: acc.phone.clone(),
                     status: acc.status.clone(),
-                    can_post: g.can_post,
+                    can_post: effective_can_post,
                     is_creator: g.is_creator,
                     access_hash: g.access_hash,
+                    write_blocked_reason: wb_reason,
                 };
                 by_gid
                     .entry(g.id)
@@ -543,7 +550,7 @@ pub async fn list_group_directory(
                         if !e.covered_accounts.iter().any(|c| c.account_id == cov.account_id) {
                             e.covered_accounts.push(cov.clone());
                         }
-                        if g.can_post {
+                        if effective_can_post {
                             e.can_post_any = true;
                         }
                         if g.is_forum {
@@ -581,7 +588,7 @@ pub async fn list_group_directory(
                             participants_count: g.participants_count,
                             is_broadcast: g.is_broadcast,
                             is_forum: g.is_forum,
-                            can_post_any: g.can_post,
+                            can_post_any: effective_can_post,
                             covered_accounts: vec![cov],
                             sent_ok: ok_n,
                             sent_fail: fail_n,
@@ -617,6 +624,14 @@ pub async fn list_group_directory(
             .filter(|e| e.sent_ok + e.sent_fail >= 2 && e.success_rate_pct.unwrap_or(100.0) < 60.0)
             .count();
         let tagged_groups = entries.iter().filter(|e| !e.tags.is_empty()).count();
+        let write_blocked_groups = entries
+            .iter()
+            .filter(|e| {
+                e.covered_accounts
+                    .iter()
+                    .any(|c| !c.write_blocked_reason.is_empty())
+            })
+            .count();
 
         Ok(json!({
             "entries": entries,
@@ -626,6 +641,7 @@ pub async fn list_group_directory(
                 "overlapping_groups": overlapping_groups,
                 "low_health_groups": low_health_groups,
                 "tagged_groups": tagged_groups,
+                "write_blocked_groups": write_blocked_groups,
             }
         }))
     })
@@ -633,6 +649,93 @@ pub async fn list_group_directory(
     .map_err(|e| AppError::internal(format!("聚合群组资产库线程异常: {e}")))??;
 
     Ok(Json(payload))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ClearGroupWriteBlocksReq {
+    pub group_id: i64,
+    /// 可选：仅解除指定账号在该群的禁言/拒发跳过标记；留空则解除当前操作员权限范围内该群的全部账号标记。
+    #[serde(default)]
+    pub account_id: String,
+}
+
+/// 解除群组资产库中指定群组（单号或全部受权账号）的近 7 日禁言/拒发跳过记录。
+pub async fn clear_group_write_blocks_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<ClearGroupWriteBlocksReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if req.group_id == 0 || req.group_id == i64::MIN {
+        return Err(AppError::bad_request("无效的群组 ID"));
+    }
+    let single_aid = req.account_id.trim().to_string();
+    let allowed_aids: Option<HashSet<String>> = if principal.is_account_scoped() {
+        Some(
+            state
+                .storage
+                .list_accounts()?
+                .into_iter()
+                .filter(|a| principal.allows_account(a))
+                .map(|a| a.id)
+                .collect(),
+        )
+    } else {
+        None
+    };
+
+    let pairs: Vec<(String, i64)> = if !single_aid.is_empty() {
+        if let Some(ref allowed) = allowed_aids {
+            if !allowed.contains(&single_aid) {
+                return Err(AppError::forbidden(format!(
+                    "账号标签隔离模式下无权解除未授权账号 ({single_aid}) 的禁言跳过标记"
+                )));
+            }
+        }
+        vec![(single_aid.clone(), req.group_id)]
+    } else {
+        let all_for_group: Vec<(String, i64)> = state
+            .storage
+            .get_engage_write_blocks()
+            .into_keys()
+            .filter(|(_, gid)| *gid == req.group_id)
+            .collect();
+        if let Some(ref allowed) = allowed_aids {
+            let scoped: Vec<(String, i64)> = all_for_group
+                .iter()
+                .filter(|(aid, _)| allowed.contains(aid))
+                .cloned()
+                .collect();
+            if scoped.is_empty() && !all_for_group.is_empty() {
+                return Err(AppError::forbidden(format!(
+                    "账号标签隔离模式下无权解除群组 ({}) 下未授权账号的禁言跳过标记",
+                    req.group_id
+                )));
+            }
+            scoped
+        } else {
+            all_for_group
+        }
+    };
+
+    let cleared = state.storage.clear_engage_write_blocks(&pairs)?;
+    state.tasks.append_audit_log(
+        if single_aid.is_empty() { "-" } else { &single_aid },
+        "解除群组禁言跳过标记",
+        "成功",
+        &format!(
+            "群组 {} · 目标={} · 已清除 {} 条记录",
+            req.group_id,
+            if single_aid.is_empty() { "全部受权账号" } else { &single_aid },
+            cleared
+        ),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "group_id": req.group_id,
+        "account_id": single_aid,
+        "cleared": cleared,
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -2019,6 +2122,23 @@ pub(crate) fn sync_group_metadata_across_account_caches(
                 if changed {
                     rp.updated_at = now.clone();
                     if storage.upsert_relay_preset(&rp).is_ok() {
+                        updated_presets += 1;
+                    }
+                }
+            }
+        }
+        if let Ok(roles) = storage.list_account_roles() {
+            for mut role in roles {
+                let mut changed = false;
+                for t in &mut role.target_groups {
+                    if t.group_id == group_id && t.group_title != nt {
+                        t.group_title = nt.to_string();
+                        changed = true;
+                    }
+                }
+                if changed {
+                    role.updated_at = now.clone();
+                    if storage.upsert_account_role(&role).is_ok() {
                         updated_presets += 1;
                     }
                 }

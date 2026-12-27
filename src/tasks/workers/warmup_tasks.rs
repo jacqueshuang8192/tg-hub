@@ -100,7 +100,15 @@ pub struct WarmupTaskConfig {
     pub graduate_add_tag: String,
 }
 
-/// 持久化累计账号养号成功次数；若达到 `graduate_after_runs` 阈值则自动执行原子标签流转（移除旧标签 + 追加新标签）。
+/// 判断账号当前健康状态是否允许触发养号自动毕业晋升：
+/// 严禁将已触发登录失效、疑似冻结、连接故障或 SpamBot 双向/永久受限的异常账号误晋升进主力业务标签池。
+pub fn is_account_healthy_for_warmup_graduation(acc: &AccountRecord) -> bool {
+    let st = acc.status.trim();
+    let status_ok = st.is_empty() || matches!(st, "可用" | "未检测" | "在线");
+    status_ok && !crate::models::is_restricted_account_status(&acc.restriction_status)
+}
+
+/// 持久化累计账号养号成功次数；若达到 `graduate_after_runs` 阈值且账号健康未受限，则自动执行原子标签流转（移除旧标签 + 追加新标签）。
 ///
 /// 返回 `(累计养号成功次数, Some(已毕业更新后的账号记录) 或 None)`。
 pub fn record_warmup_success_and_maybe_graduate(
@@ -145,12 +153,19 @@ pub fn record_warmup_success_and_maybe_graduate(
         .to_string();
     let rm = rm_clean.as_str();
     let ad = ad_clean.as_str();
-    if graduate_after_runs == 0 || next_count < graduate_after_runs || (rm.is_empty() && ad.is_empty()) {
+    if graduate_after_runs == 0
+        || next_count < graduate_after_runs
+        || (rm.is_empty() && ad.is_empty())
+        || (!rm.is_empty() && rm.eq_ignore_ascii_case(ad))
+    {
         return (next_count, None);
     }
     let Ok(Some(mut acc)) = storage.get_account(account_id) else {
         return (next_count, None);
     };
+    if !is_account_healthy_for_warmup_graduation(&acc) {
+        return (next_count, None);
+    }
     let orig_tags = acc.tags.clone();
     if !rm.is_empty() {
         acc.tags

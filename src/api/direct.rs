@@ -97,6 +97,9 @@ pub struct CreateDirectReq {
     /// 受控二次追单模式（Follow-up）：跳过一次性已发防重锁，但仍拦截黑名单与已回复/已转化/已忽略客户
     #[serde(default)]
     pub followup_mode: bool,
+    /// 在受控二次追单模式下是否同时放行 CRM 已回复但沉默未成交（`replied`）客户
+    #[serde(default)]
+    pub followup_include_replied: bool,
     /// 多步递进追单话术（按线索当前 `follow_up_count` 匹配对应阶段话术，最多 10 阶）
     #[serde(default)]
     pub followup_step_texts: Vec<String>,
@@ -517,6 +520,9 @@ pub async fn create_task(
         capture_only: req.capture_only,
         simulate_typing: req.simulate_typing,
         followup_mode: req.followup_mode && kind == TaskKind::DirectList,
+        followup_include_replied: req.followup_include_replied
+            && req.followup_mode
+            && kind == TaskKind::DirectList,
         followup_step_texts,
         standby_tag,
     };
@@ -1311,6 +1317,10 @@ fn extract_valid_username_token(raw_tok: &str, allow_bare_word: bool) -> Option<
         return None;
     }
     let s_lower = s.to_ascii_lowercase();
+    let s_host = s_lower.split(['/', '?', '#']).next().unwrap_or("");
+    let is_tg_subdomain = [".t.me", ".telegram.me", ".telegram.dog"]
+        .iter()
+        .any(|sfx| s_host.len() > sfx.len() && s_host.ends_with(sfx));
     let had_explicit_prefix = s.starts_with('@')
         || s_lower.starts_with("https://")
         || s_lower.starts_with("http://")
@@ -1318,7 +1328,8 @@ fn extract_valid_username_token(raw_tok: &str, allow_bare_word: bool) -> Option<
         || s_lower.starts_with("t.me/")
         || s_lower.starts_with("telegram.me/")
         || s_lower.starts_with("telegram.dog/")
-        || s_lower.starts_with("tg://");
+        || s_lower.starts_with("tg://")
+        || is_tg_subdomain;
     if !had_explicit_prefix && !allow_bare_word {
         return None;
     }
@@ -2344,6 +2355,335 @@ pub async fn delete_lead_pool(
 }
 
 #[derive(Debug, Deserialize)]
+pub struct LeadPoolHygieneReq {
+    #[serde(default = "default_hygiene_true")]
+    pub dry_run: bool,
+    #[serde(default = "default_hygiene_true")]
+    pub merge_duplicates: bool,
+    #[serde(default = "default_hygiene_true")]
+    pub sync_blacklisted: bool,
+    #[serde(default)]
+    pub archive_exhausted: bool,
+    #[serde(default = "default_hygiene_min_followups")]
+    pub exhausted_min_followups: u32,
+    #[serde(default = "default_hygiene_stale_days")]
+    pub exhausted_stale_days: u32,
+}
+
+fn default_hygiene_true() -> bool {
+    true
+}
+fn default_hygiene_min_followups() -> u32 {
+    3
+}
+fn default_hygiene_stale_days() -> u32 {
+    30
+}
+
+fn lead_stage_priority(status: &str) -> u8 {
+    match status {
+        "converted" => 4,
+        "replied" => 3,
+        "contacted" => 2,
+        "new" => 1,
+        _ => 0,
+    }
+}
+
+/// 纯业务执行器：对 CRM 线索库进行干跑体检或一键治理：
+/// 1) 识别并智能合并相同 `@username` 的重复线索（优先保留正数真实 ID 与更高转化阶段，合并标签/备注/跟进次数并迁移完整时间轴）；
+/// 2) 对齐全局私信黑名单用户至 `ignored` 状态；
+/// 3) 可选将「高追单次数仍长期未回复」的冷线索归档为 `ignored`，保持漏斗转化率真实准确。
+pub(crate) fn run_lead_pool_hygiene(
+    storage: &crate::storage::Storage,
+    req: &LeadPoolHygieneReq,
+    actor: &str,
+    now_dt: chrono::NaiveDateTime,
+) -> AppResult<serde_json::Value> {
+    let entries = storage.list_leads(None, None, None, 50_000)?;
+    let total_scanned = entries.len();
+    let min_fu = req.exhausted_min_followups.clamp(1, 20);
+    let stale_days = req.exhausted_stale_days.clamp(1, 365);
+    let cutoff = now_dt - chrono::Duration::days(i64::from(stale_days));
+    let now_s = now_dt.format("%Y-%m-%d %H:%M:%S").to_string();
+
+    // 1. 按归一化 @username 聚类检测重复线索
+    let mut by_uname: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+    for (idx, e) in entries.iter().enumerate() {
+        let u = e.username.trim().trim_start_matches('@').to_ascii_lowercase();
+        if !u.is_empty() {
+            by_uname.entry(u).or_default().push(idx);
+        }
+    }
+
+    let mut dup_groups_count = 0usize;
+    let mut dup_extra_rows = 0usize;
+    let mut dup_samples: Vec<serde_json::Value> = Vec::new();
+    let mut loser_ids: HashSet<i64> = HashSet::new();
+    let mut merged_winners: Vec<LeadPoolEntry> = Vec::new();
+    let mut timeline_migrations: std::collections::HashMap<i64, Vec<crate::models::LeadTimelineEvent>> =
+        std::collections::HashMap::new();
+
+    let mut sorted_unames: Vec<String> = by_uname
+        .iter()
+        .filter(|(_, idxs)| idxs.len() >= 2)
+        .map(|(u, _)| u.clone())
+        .collect();
+    sorted_unames.sort();
+
+    for uname in sorted_unames {
+        let idxs = &by_uname[&uname];
+        dup_groups_count += 1;
+        dup_extra_rows += idxs.len().saturating_sub(1);
+        let mut group: Vec<LeadPoolEntry> = idxs.iter().map(|&i| entries[i].clone()).collect();
+        // 优先保留：真实正数 user_id > 更高跟进阶段 > 最近更新时间 > 更多追单次数 > 更小 user_id
+        group.sort_by(|a, b| {
+            (b.user_id > 0)
+                .cmp(&(a.user_id > 0))
+                .then_with(|| lead_stage_priority(&b.status).cmp(&lead_stage_priority(&a.status)))
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| b.follow_up_count.cmp(&a.follow_up_count))
+                .then_with(|| a.user_id.cmp(&b.user_id))
+        });
+        let mut winner = group.remove(0);
+        let group_losers: Vec<i64> = group.iter().map(|x| x.user_id).collect();
+        if dup_samples.len() < 15 {
+            dup_samples.push(json!({
+                "username": uname,
+                "winner_id": winner.user_id,
+                "winner_status": winner.status,
+                "loser_ids": group_losers,
+                "count": group.len() + 1,
+            }));
+        }
+        for loser in &group {
+            loser_ids.insert(loser.user_id);
+        }
+        if !req.dry_run && req.merge_duplicates {
+            let mut note_parts: Vec<String> = Vec::new();
+            if !winner.note.trim().is_empty() {
+                note_parts.push(winner.note.trim().to_string());
+            }
+            for loser in &group {
+                if winner.phone.trim().is_empty() && !loser.phone.trim().is_empty() {
+                    winner.phone = loser.phone.clone();
+                }
+                if winner.name.trim().is_empty() && !loser.name.trim().is_empty() {
+                    winner.name = loser.name.clone();
+                }
+                if winner.tag.trim().is_empty() && !loser.tag.trim().is_empty() {
+                    winner.tag = loser.tag.clone();
+                }
+                if winner.source_group.trim().is_empty() && !loser.source_group.trim().is_empty() {
+                    winner.source_group = loser.source_group.clone();
+                }
+                if winner.last_variant.trim().is_empty() && !loser.last_variant.trim().is_empty() {
+                    winner.last_variant = loser.last_variant.clone();
+                }
+                winner.is_premium |= loser.is_premium;
+                winner.follow_up_count = winner.follow_up_count.saturating_add(loser.follow_up_count);
+                if loser.last_contacted_at > winner.last_contacted_at {
+                    winner.last_contacted_at = loser.last_contacted_at.clone();
+                }
+                let ln = loser.note.trim();
+                if !ln.is_empty() && !note_parts.iter().any(|p| p == ln) {
+                    note_parts.push(ln.to_string());
+                }
+                if let Ok(evs) = storage.list_lead_timeline(loser.user_id) {
+                    if !evs.is_empty() {
+                        let bucket = timeline_migrations.entry(winner.user_id).or_default();
+                        for mut ev in evs {
+                            ev.user_id = winner.user_id;
+                            bucket.push(ev);
+                        }
+                    }
+                }
+            }
+            if !note_parts.is_empty() {
+                winner.note = note_parts.join(" | ").chars().take(500).collect();
+            }
+            winner.updated_at = now_s.clone();
+            merged_winners.push(winner);
+        }
+    }
+
+    // 2. 在幸存线索上检测黑名单未对齐项与高追沉默冷线索
+    let mut effective_leads: Vec<LeadPoolEntry> = if !req.dry_run && req.merge_duplicates {
+        let winner_map: std::collections::HashMap<i64, LeadPoolEntry> = merged_winners
+            .iter()
+            .map(|w| (w.user_id, w.clone()))
+            .collect();
+        entries
+            .iter()
+            .filter(|e| !loser_ids.contains(&e.user_id))
+            .map(|e| winner_map.get(&e.user_id).cloned().unwrap_or_else(|| e.clone()))
+            .collect()
+    } else {
+        entries
+            .iter()
+            .filter(|e| !loser_ids.contains(&e.user_id))
+            .cloned()
+            .collect()
+    };
+
+    let surv_ids: Vec<i64> = effective_leads.iter().map(|e| e.user_id).collect();
+    let dedup_map = if !surv_ids.is_empty() {
+        storage.dedup_lookup_statuses(&surv_ids).unwrap_or_default()
+    } else {
+        std::collections::HashMap::new()
+    };
+
+    let mut blacklisted_unsynced_ids: Vec<i64> = Vec::new();
+    let mut exhausted_cold_ids: Vec<i64> = Vec::new();
+    for e in &mut effective_leads {
+        let is_bl = dedup_map.get(&e.user_id).map(String::as_str) == Some("blacklist");
+        if is_bl && e.status != "ignored" {
+            blacklisted_unsynced_ids.push(e.user_id);
+            continue;
+        }
+        if e.status == "contacted" && e.follow_up_count >= min_fu {
+            let ts_raw = if !e.last_contacted_at.trim().is_empty() {
+                e.last_contacted_at.trim()
+            } else {
+                e.updated_at.trim()
+            };
+            let parsed = chrono::NaiveDateTime::parse_from_str(ts_raw, "%Y-%m-%d %H:%M:%S")
+                .or_else(|_| chrono::NaiveDateTime::parse_from_str(ts_raw, "%Y-%m-%d %H:%M"))
+                .ok();
+            if parsed.is_some_and(|dt| dt <= cutoff) {
+                exhausted_cold_ids.push(e.user_id);
+            }
+        }
+    }
+
+    let mut merged_rows = 0usize;
+    let mut synced_blacklisted = 0usize;
+    let mut archived_exhausted = 0usize;
+
+    if !req.dry_run {
+        if req.merge_duplicates && !loser_ids.is_empty() {
+            if !merged_winners.is_empty() {
+                storage.upsert_leads(&merged_winners)?;
+            }
+            if !timeline_migrations.is_empty() {
+                let _ = storage.merge_lead_timeline_map(timeline_migrations);
+            }
+            for w in &merged_winners {
+                let _ = storage.append_lead_timeline_event(
+                    w.user_id,
+                    "status",
+                    "线索库智能去重合并",
+                    &format!("合并同 @{} 重复线索档案并保留完整历史轨迹", w.username.trim_start_matches('@')),
+                    actor,
+                );
+            }
+            let del_vec: Vec<i64> = loser_ids.iter().copied().collect();
+            merged_rows = storage.delete_leads(&del_vec)?;
+        }
+        if req.sync_blacklisted && !blacklisted_unsynced_ids.is_empty() {
+            let bl_set: HashSet<i64> = blacklisted_unsynced_ids.iter().copied().collect();
+            let updates: Vec<LeadPoolEntry> = effective_leads
+                .iter()
+                .filter(|e| bl_set.contains(&e.user_id))
+                .cloned()
+                .map(|mut e| {
+                    e.status = "ignored".to_string();
+                    e.updated_at = now_s.clone();
+                    e
+                })
+                .collect();
+            if !updates.is_empty() {
+                storage.upsert_leads(&updates)?;
+                synced_blacklisted = updates.len();
+                if updates.len() <= 50 {
+                    for u in &updates {
+                        let _ = storage.append_lead_timeline_event(
+                            u.user_id,
+                            "status",
+                            "黑名单状态自动对齐",
+                            "该用户已位于全局私信黑名单，线索库体检自动归档为已忽略",
+                            actor,
+                        );
+                    }
+                }
+            }
+        }
+        if req.archive_exhausted && !exhausted_cold_ids.is_empty() {
+            let ex_set: HashSet<i64> = exhausted_cold_ids.iter().copied().collect();
+            let updates: Vec<LeadPoolEntry> = effective_leads
+                .iter()
+                .filter(|e| ex_set.contains(&e.user_id))
+                .cloned()
+                .map(|mut e| {
+                    e.status = "ignored".to_string();
+                    e.updated_at = now_s.clone();
+                    e
+                })
+                .collect();
+            if !updates.is_empty() {
+                storage.upsert_leads(&updates)?;
+                archived_exhausted = updates.len();
+            }
+        }
+    }
+
+    let total_after = storage.count_leads().unwrap_or(total_scanned);
+    Ok(json!({
+        "ok": true,
+        "dry_run": req.dry_run,
+        "total_scanned": total_scanned,
+        "duplicate_groups_count": dup_groups_count,
+        "duplicate_extra_rows": dup_extra_rows,
+        "duplicate_samples": dup_samples,
+        "blacklisted_unsynced_count": blacklisted_unsynced_ids.len(),
+        "exhausted_cold_count": exhausted_cold_ids.len(),
+        "exhausted_min_followups": min_fu,
+        "exhausted_stale_days": stale_days,
+        "merged_rows": merged_rows,
+        "synced_blacklisted": synced_blacklisted,
+        "archived_exhausted": archived_exhausted,
+        "total_after": total_after,
+    }))
+}
+
+/// CRM 线索库智能体检与一键去重/黑名单对齐/冷线索归档治理接口（`POST /api/direct/leads/hygiene`）。
+pub async fn lead_pool_hygiene_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<LeadPoolHygieneReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if principal.is_account_scoped() {
+        return Err(AppError::forbidden(
+            "标签隔离账号无权对全局 CRM 线索库执行批量体检与去重治理",
+        ));
+    }
+    let storage = state.storage.clone();
+    let actor = principal.username.clone();
+    let dry_run = req.dry_run;
+    let report = tokio::task::spawn_blocking(move || {
+        run_lead_pool_hygiene(&storage, &req, &actor, chrono::Local::now().naive_local())
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("线索库体检治理线程异常: {e}")))??;
+
+    if !dry_run {
+        let m = report["merged_rows"].as_u64().unwrap_or(0);
+        let b = report["synced_blacklisted"].as_u64().unwrap_or(0);
+        let a = report["archived_exhausted"].as_u64().unwrap_or(0);
+        if m > 0 || b > 0 || a > 0 {
+            state.tasks.append_audit_log(
+                "-",
+                "CRM线索库智能治理",
+                "成功",
+                &format!("合并重复冗余 {m} 条、对齐黑名单 {b} 条、归档高追沉默冷线索 {a} 条"),
+                &principal.username,
+            );
+        }
+    }
+    Ok(Json(report))
+}
+
+#[derive(Debug, Deserialize)]
 pub struct TestDirectKeywordsReq {
     pub sample_text: String,
     #[serde(default)]
@@ -2444,8 +2784,47 @@ pub struct ManageLeadTagReq {
     pub sync_references: bool,
 }
 
+/// 纯函数辅助：同步改写（或统计残余引用）拉群账号角色的 CRM 线索标签筛选（`invite_lead_tag`）及拉群成功自动打标（`invite_mark_lead_tag`）。
+pub(crate) fn sync_or_count_lead_tag_in_roles(
+    storage: &crate::storage::Storage,
+    from_tag: &str,
+    to_tag: Option<&str>,
+    now: &str,
+) -> AppResult<(usize, usize)> {
+    let mut updated_roles = 0usize;
+    let mut remaining_role_refs = 0usize;
+    for mut role in storage.list_account_roles()? {
+        let cur_filter = role.invite_lead_tag.trim().trim_start_matches('#').trim();
+        let cur_mark = role.invite_mark_lead_tag.trim().trim_start_matches('#').trim();
+        let match_filter = !cur_filter.is_empty() && cur_filter.eq_ignore_ascii_case(from_tag);
+        let match_mark = !cur_mark.is_empty() && cur_mark.eq_ignore_ascii_case(from_tag);
+        if !match_filter && !match_mark {
+            continue;
+        }
+        if let Some(to) = to_tag {
+            let mut changed = false;
+            if match_filter && role.invite_lead_tag.trim() != to {
+                role.invite_lead_tag = to.to_string();
+                changed = true;
+            }
+            if match_mark && role.invite_mark_lead_tag.trim() != to {
+                role.invite_mark_lead_tag = to.to_string();
+                changed = true;
+            }
+            if changed {
+                role.updated_at = now.to_string();
+                storage.upsert_account_role(&role)?;
+                updated_roles += 1;
+            }
+        } else {
+            remaining_role_refs += 1;
+        }
+    }
+    Ok((updated_roles, remaining_role_refs))
+}
+
 /// CRM 线索池全库标签治理：支持跨全表（不限分页条数）一键重命名、合并重复标签或移除过期标签，
-/// 并可选同步联动自动回复入池标签与定时沉默追单筛选条件。
+/// 并可选同步联动自动回复入池标签、定时沉默追单筛选条件与拉群账号角色线索池标签。
 pub async fn manage_lead_pool_tag(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
@@ -2502,8 +2881,10 @@ pub async fn manage_lead_pool_tag(
         updated_leads,
         updated_rules,
         updated_schedules,
+        updated_roles,
         remaining_rule_refs,
         remaining_schedule_refs,
+        remaining_role_refs,
         tag_counts,
     ) = tokio::task::spawn_blocking(move || -> AppResult<_> {
         let updated_leads = storage.rewrite_lead_tag(&from_b, &to_b)?;
@@ -2579,20 +2960,29 @@ pub async fn manage_lead_pool_tag(
             }
         }
 
+        let (updated_roles, remaining_role_refs) = sync_or_count_lead_tag_in_roles(
+            &storage,
+            &from_b,
+            if sync_refs { Some(to_b.as_str()) } else { None },
+            &now,
+        )?;
+
         let tag_counts = storage.list_lead_tag_counts()?;
         Ok((
             updated_leads,
             updated_rules,
             updated_schedules,
+            updated_roles,
             remaining_rule_refs,
             remaining_schedule_refs,
+            remaining_role_refs,
             tag_counts,
         ))
     })
     .await
     .map_err(|e| AppError::internal(format!("线索标签治理线程异常: {e}")))??;
 
-    if updated_leads > 0 || updated_rules > 0 || updated_schedules > 0 {
+    if updated_leads > 0 || updated_rules > 0 || updated_schedules > 0 || updated_roles > 0 {
         let (op_label, detail) = if action == "rename" {
             let mut extras = Vec::new();
             if updated_rules > 0 {
@@ -2600,6 +2990,9 @@ pub async fn manage_lead_pool_tag(
             }
             if updated_schedules > 0 {
                 extras.push(format!("{updated_schedules} 条定时追单计划"));
+            }
+            if updated_roles > 0 {
+                extras.push(format!("{updated_roles} 套拉群账号角色"));
             }
             let extra_str = if extras.is_empty() {
                 String::new()
@@ -2636,8 +3029,10 @@ pub async fn manage_lead_pool_tag(
         "updated_leads": updated_leads,
         "updated_rules": updated_rules,
         "updated_schedules": updated_schedules,
+        "updated_roles": updated_roles,
         "remaining_rule_refs": remaining_rule_refs,
         "remaining_schedule_refs": remaining_schedule_refs,
+        "remaining_role_refs": remaining_role_refs,
         "tag_counts": tag_counts_json,
     })))
 }
@@ -3718,14 +4113,36 @@ pub async fn test_auto_reply_rules(
                 .iter()
                 .find(|u| u.username.trim().eq_ignore_ascii_case(assign_clean))
             {
-                Some(u) if u.enabled => {
-                    crm_actions.push(format!("自动派单 → @{}", u.username));
-                }
-                Some(u) => {
+                Some(u) if !u.enabled => {
                     crm_actions.push(format!(
                         "自动派单 → @{}（已停用，运行时自动降级为本组均衡轮询）",
                         u.username
                     ));
+                }
+                Some(u) if !matches!(u.role.as_str(), "admin" | "operator" | "support") => {
+                    crm_actions.push(format!(
+                        "自动派单 → @{}（仅只读审计角色无权受理客服工单，运行时自动降级为本组均衡轮询）",
+                        u.username
+                    ));
+                }
+                Some(u)
+                    if u.role != "admin"
+                        && !u.allowed_tags.is_empty()
+                        && !test_acc_tags.is_empty()
+                        && !test_acc_tags.iter().any(|at| {
+                            u.allowed_tags.iter().any(|allowed| {
+                                let norm = allowed.trim().trim_start_matches('#').trim();
+                                !norm.is_empty() && norm.eq_ignore_ascii_case(at)
+                            })
+                        }) =>
+                {
+                    crm_actions.push(format!(
+                        "自动派单 → @{}（无当前模拟账号分组权限，运行时自动降级为本组均衡轮询）",
+                        u.username
+                    ));
+                }
+                Some(u) => {
+                    crm_actions.push(format!("自动派单 → @{}", u.username));
                 }
                 None => {
                     crm_actions.push(format!(
@@ -4696,6 +5113,8 @@ pub struct PrecheckDirectListReq {
     #[serde(default)]
     pub followup_mode: bool,
     #[serde(default)]
+    pub followup_include_replied: bool,
+    #[serde(default)]
     pub daily_limit_per_account: Option<usize>,
 }
 
@@ -4707,8 +5126,8 @@ pub struct DirectListPrecheckIssue {
     pub reason: String,
 }
 
-/// 纯本地秒级预检：对粘贴的 `@username` / `t.me/...` / 数字 `user_id` 名单做语法校验、保序去重、
-/// 防重账本与黑名单碰撞检测、CRM 线索阶段过滤（二次追单跳过已回复/已成交/已忽略），并核算发送号池今日剩余私信配额。
+/// 纯本地秒级预检（兼容 7 参入口，默认不放行 `replied` 客户）。
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn evaluate_direct_list_precheck(
     storage: &crate::storage::Storage,
     principal: &AuthPrincipal,
@@ -4716,6 +5135,33 @@ pub fn evaluate_direct_list_precheck(
     sender_account_ids: &[String],
     use_dedup_ledger: bool,
     followup_mode: bool,
+    task_daily_limit: usize,
+) -> AppResult<serde_json::Value> {
+    evaluate_direct_list_precheck_with_options(
+        storage,
+        principal,
+        targets,
+        sender_account_ids,
+        use_dedup_ledger,
+        followup_mode,
+        false,
+        task_daily_limit,
+    )
+}
+
+/// 纯本地秒级预检：对粘贴的 `@username` / `t.me/...` / 数字 `user_id` 名单做语法校验、保序去重、
+/// 防重账本与黑名单碰撞检测（黑名单在所有模式下均严格拦截，与运行时门禁保持 100% 一致）、
+/// CRM 线索阶段过滤（二次追单且 `followup_include_replied == true` 时放行 `replied` 沉默升温客，始终拦截 `converted`/`ignored`），
+/// 并核算发送号池今日剩余私信配额。
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_direct_list_precheck_with_options(
+    storage: &crate::storage::Storage,
+    principal: &AuthPrincipal,
+    targets: &[String],
+    sender_account_ids: &[String],
+    use_dedup_ledger: bool,
+    followup_mode: bool,
+    followup_include_replied: bool,
     task_daily_limit: usize,
 ) -> AppResult<serde_json::Value> {
     use std::collections::HashMap;
@@ -4794,7 +5240,35 @@ pub fn evaluate_direct_list_precheck(
         }
     }
 
-    // 2. 结合本地 CRM 线索池映射已知 @username -> user_id + 阶段状态，并批量查询防重/黑名单账本
+    // 2. 加载受权账号与收件箱人工跟进认领表（严守 RBAC 账号标签隔离），并结合本地 CRM 线索池批量查询防重/黑名单账本
+    let acc_map: HashMap<String, crate::models::AccountRecord> = storage
+        .list_accounts()?
+        .into_iter()
+        .filter(|a| principal.allows_account(a))
+        .map(|a| (a.id.clone(), a))
+        .collect();
+    let mut active_dialog_claims: HashMap<i64, String> = HashMap::new();
+    if let Ok(notes) = storage.list_dialog_notes(None) {
+        for dn in notes {
+            if dn.dialog_id <= 0 || !acc_map.contains_key(&dn.account_id) {
+                continue;
+            }
+            let st = dn.status.trim().to_ascii_lowercase();
+            let assignee = dn.assignee.trim();
+            if matches!(st.as_str(), "done" | "closed" | "resolved") {
+                continue;
+            }
+            if !assignee.is_empty() || st == "following" {
+                let label = if !assignee.is_empty() {
+                    assignee.to_string()
+                } else {
+                    "客服团队".to_string()
+                };
+                active_dialog_claims.entry(dn.dialog_id).or_insert(label);
+            }
+        }
+    }
+
     let all_leads = storage.list_leads(None, None, None, 20_000).unwrap_or_default();
     let mut lead_by_uid: HashMap<i64, LeadPoolEntry> = HashMap::new();
     let mut lead_by_uname: HashMap<String, LeadPoolEntry> = HashMap::new();
@@ -4829,19 +5303,49 @@ pub fn evaluate_direct_list_precheck(
     let mut blacklisted_count = 0usize;
     let mut already_sent_count = 0usize;
     let mut crm_completed_count = 0usize;
+    let mut active_claimed_count = 0usize;
+    let mut own_account_count = 0usize;
     let mut clean_targets: Vec<String> = Vec::new();
+    let own_account_unames: HashSet<String> = acc_map
+        .values()
+        .map(|a| a.username.trim().trim_start_matches('@').to_ascii_lowercase())
+        .filter(|u| !u.is_empty())
+        .collect();
+    let mut seen_resolved_uids: HashSet<i64> = HashSet::new();
 
     for (display, maybe_uid, maybe_uname) in parsed_unique {
+        // 拦截面板自有账号（防止导入群采集名单时向自己的矩阵号自发私信，白烧配额并触发关联风控）
+        if maybe_uname
+            .as_ref()
+            .is_some_and(|u| own_account_unames.contains(u))
+        {
+            own_account_count += 1;
+            if issues.len() < 80 {
+                issues.push(DirectListPrecheckIssue {
+                    raw: display,
+                    code: "own_account".into(),
+                    reason: "属于当前面板自有账号，已自动剔除防自发私信与关联风控".into(),
+                });
+            }
+            continue;
+        }
         let matched_lead = maybe_uid
             .and_then(|uid| lead_by_uid.get(&uid))
             .or_else(|| maybe_uname.as_ref().and_then(|u| lead_by_uname.get(u)));
         let resolved_uid = maybe_uid.or_else(|| matched_lead.map(|l| l.user_id).filter(|&u| u > 0));
+        // 跨格式去重：若名单同时粘贴了某客户的 `user_id` 与 `@username`（CRM 可归并到同一 UID），只保留首条
+        if let Some(uid) = resolved_uid {
+            if !seen_resolved_uids.insert(uid) {
+                duplicate_count += 1;
+                continue;
+            }
+        }
         let dedup_st = resolved_uid
             .and_then(|uid| dedup_statuses.get(&uid))
             .map(String::as_str);
 
-        // 全局黑名单在常规冷发（开启账本时）与受控追单模式下均严格拦截
-        if (followup_mode || use_dedup_ledger) && dedup_st == Some("blacklist") {
+        // 全局黑名单在所有模式下均严格强制拦截（与运行时 evaluate_direct_send_gate 保持 100% 一致）
+        if dedup_st == Some("blacklist") {
             blacklisted_count += 1;
             if issues.len() < 80 {
                 issues.push(DirectListPrecheckIssue {
@@ -4853,21 +5357,7 @@ pub fn evaluate_direct_list_precheck(
             continue;
         }
 
-        if followup_mode {
-            if let Some(lead) = matched_lead {
-                if matches!(lead.status.as_str(), "replied" | "converted" | "ignored") {
-                    crm_completed_count += 1;
-                    if issues.len() < 80 {
-                        issues.push(DirectListPrecheckIssue {
-                            raw: display,
-                            code: "crm_completed".into(),
-                            reason: format!("CRM 状态为「{}」，追单模式自动跳过防打扰", lead.status),
-                        });
-                    }
-                    continue;
-                }
-            }
-        } else if use_dedup_ledger && matches!(dedup_st, Some("sent" | "sending")) {
+        if !followup_mode && use_dedup_ledger && matches!(dedup_st, Some("sent" | "sending")) {
             already_sent_count += 1;
             if issues.len() < 80 {
                 issues.push(DirectListPrecheckIssue {
@@ -4879,18 +5369,56 @@ pub fn evaluate_direct_list_precheck(
             continue;
         }
 
+        // 保护 CRM 已成交 / 已忽略老客；仅当开启二次追单且明确启用 `followup_include_replied` 时放行 `replied` 沉默升温客
+        if let Some(lead) = matched_lead {
+            let blocked_stage = if followup_mode && followup_include_replied {
+                matches!(lead.status.as_str(), "converted" | "ignored")
+            } else {
+                matches!(lead.status.as_str(), "replied" | "converted" | "ignored")
+            };
+            if blocked_stage {
+                crm_completed_count += 1;
+                if issues.len() < 80 {
+                    let st_cn = match lead.status.as_str() {
+                        "replied" => "已回复",
+                        "converted" => "已成交",
+                        _ => "已忽略",
+                    };
+                    issues.push(DirectListPrecheckIssue {
+                        raw: display,
+                        code: "crm_completed".into(),
+                        reason: format!(
+                            "CRM 状态为「{st_cn}({})」，自动跳过防打扰老客",
+                            lead.status
+                        ),
+                    });
+                }
+                continue;
+            }
+        }
+
+        // 若该客户已在受权账号收件箱被客服认领/跟进中，自动剔除防群发撞单
+        if let Some(uid) = resolved_uid {
+            if let Some(assignee) = active_dialog_claims.get(&uid) {
+                active_claimed_count += 1;
+                if issues.len() < 80 {
+                    issues.push(DirectListPrecheckIssue {
+                        raw: display,
+                        code: "active_claimed".into(),
+                        reason: format!("已在收件箱由「{assignee}」人工跟进中，自动剔除防撞单"),
+                    });
+                }
+                continue;
+            }
+        }
+
         clean_targets.push(display);
     }
 
     // 3. 核算所选发送号池今日剩余私信配额容量
-    let acc_map: HashMap<String, crate::models::AccountRecord> = storage
-        .list_accounts()?
-        .into_iter()
-        .filter(|a| principal.allows_account(a))
-        .map(|a| (a.id.clone(), a))
-        .collect();
     let quota_map = storage.get_daily_quotas_for_day(&today_str).unwrap_or_default();
     let mut sender_healthy_count = 0usize;
+    let mut sender_restricted_count = 0usize;
     let mut sender_unlimited = false;
     let mut sender_remaining_quota = 0usize;
     let mut seen_senders: HashSet<&str> = HashSet::new();
@@ -4904,6 +5432,9 @@ pub fn evaluate_direct_list_precheck(
         };
         if matches!(acc.status.as_str(), "登录失效" | "疑似冻结") {
             continue;
+        }
+        if crate::models::is_restricted_account_status(&acc.restriction_status) {
+            sender_restricted_count += 1;
         }
         sender_healthy_count += 1;
         let eff_lim = crate::models::effective_account_daily_limit(
@@ -4924,15 +5455,18 @@ pub fn evaluate_direct_list_precheck(
     Ok(json!({
         "ok": true,
         "total_lines": total_lines,
-        "valid_unique": clean_targets.len() + blacklisted_count + already_sent_count + crm_completed_count,
+        "valid_unique": clean_targets.len() + blacklisted_count + already_sent_count + crm_completed_count + active_claimed_count + own_account_count,
         "invalid_count": invalid_count,
         "duplicate_count": duplicate_count,
         "blacklisted_count": blacklisted_count,
         "already_sent_count": already_sent_count,
         "crm_completed_count": crm_completed_count,
+        "active_claimed_count": active_claimed_count,
+        "own_account_count": own_account_count,
         "clean_count": clean_targets.len(),
         "clean_targets": clean_targets,
         "sender_healthy_count": sender_healthy_count,
+        "sender_restricted_count": sender_restricted_count,
         "sender_unlimited": sender_unlimited,
         "sender_remaining_quota": if sender_unlimited { serde_json::Value::Null } else { json!(sender_remaining_quota) },
         "issues": issues,
@@ -4956,15 +5490,17 @@ pub async fn precheck_direct_list_targets_handler(
     let senders = req.sender_account_ids;
     let use_ledger = req.use_dedup_ledger;
     let followup = req.followup_mode;
+    let include_replied = req.followup_include_replied && followup;
     let daily_lim = req.daily_limit_per_account.unwrap_or(0);
     let res = tokio::task::spawn_blocking(move || {
-        evaluate_direct_list_precheck(
+        evaluate_direct_list_precheck_with_options(
             &storage,
             &principal,
             &targets,
             &senders,
             use_ledger,
             followup,
+            include_replied,
             daily_lim,
         )
     })

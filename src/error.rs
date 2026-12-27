@@ -306,6 +306,7 @@ pub fn safe_rpc_error(rpc: &RpcError) -> String {
         "INVITE_SLUG_INVALID" | "INVITE_SLUG_EMPTY" => "共享文件夹链接无效".into(),
         "YOU_BLOCKED_USER" => "请先在 Telegram 中解除对目标的屏蔽".into(),
         "USER_PRIVACY_RESTRICTED" => "对方隐私设置限制了此操作".into(),
+        "PRIVACY_PREMIUM_REQUIRED" => "对方仅允许 Telegram Premium 会员或联系人发起私聊".into(),
         "USER_IS_BLOCKED" => "对方已屏蔽当前账号，无法发送消息".into(),
         "INPUT_USER_DEACTIVATED" => "对方账号已注销，无法发送消息".into(),
         "USER_KICKED" => "该用户曾被移出此群组，无法直接再次拉入".into(),

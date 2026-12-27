@@ -23,6 +23,19 @@ const allKnownAccountTags = computed(() => {
   return Array.from(set).sort()
 })
 
+/** 统计指定隔离标签白名单当前实际命中的账号数量，帮助管理员即时发现拼写错误或孤立空分组。 */
+function countScopedVisibleAccounts(tags?: string[]): number {
+  const cleanSet = new Set(
+    (tags || [])
+      .map((t) => t.trim().replace(/^#+/, '').trim().toLowerCase())
+      .filter(Boolean),
+  )
+  if (cleanSet.size === 0) return store.accounts.length
+  return store.accounts.filter((a) =>
+    (a.tags || []).some((t) => cleanSet.has(t.trim().replace(/^#+/, '').trim().toLowerCase())),
+  ).length
+}
+
 // RBAC 子账号管理状态
 const newUserForm = ref<{
   username: string
@@ -48,6 +61,72 @@ const editRemarkValue = ref('')
 
 // 开放 API Key 管理与接入文档弹窗状态
 const apiKeys = ref<ApiKeyRecord[]>([])
+const disablingStaleKeys = ref(false)
+
+function parseSqlDateMs(raw?: string): number {
+  if (!raw || !raw.trim()) return 0
+  const ms = Date.parse(raw.trim().replace(' ', 'T'))
+  return Number.isFinite(ms) ? ms : 0
+}
+
+/** 识别长期闲置或签发超 14 天从未调用过的启用中开放 API Key，辅助定期收敛凭证暴露面。 */
+function apiKeyStaleLabel(k: ApiKeyRecord): string {
+  if (!k.enabled) return ''
+  const now = Date.now()
+  const dayMs = 86_400_000
+  if (k.last_used_at) {
+    const lastMs = parseSqlDateMs(k.last_used_at)
+    if (lastMs > 0) {
+      const idleDays = Math.floor((now - lastMs) / dayMs)
+      if (idleDays >= 30) return `已闲置 ${idleDays} 天`
+    }
+    return ''
+  }
+  const createdMs = parseSqlDateMs(k.created_at)
+  if (createdMs > 0) {
+    const ageDays = Math.floor((now - createdMs) / dayMs)
+    if (ageDays >= 14) return `签发 ${ageDays} 天从未调用`
+  }
+  return ''
+}
+
+const staleEnabledApiKeys = computed(() =>
+  apiKeys.value.filter((k) => Boolean(apiKeyStaleLabel(k))),
+)
+
+async function disableAllStaleApiKeys() {
+  if (disablingStaleKeys.value || Boolean(busyApiKeyId.value)) return
+  const targets = staleEnabledApiKeys.value
+  if (targets.length === 0) return
+  const ok = await askConfirm({
+    title: `一键停用 ${targets.length} 个长期闲置 API Key`,
+    message: `确定停用以下长期未调用的开放 API Key（停用后可随时重新启用或轮换）：\n${targets.slice(0, 6).map((k) => `• ${k.name} (${k.key_prefix}…)`).join('\n')}${targets.length > 6 ? `\n…等共 ${targets.length} 个` : ''}`,
+    confirmText: `确认停用 (${targets.length})`,
+    danger: true,
+  })
+  if (!ok) return
+  disablingStaleKeys.value = true
+  let disabledCount = 0
+  try {
+    for (const k of targets) {
+      try {
+        await api.toggleApiKey(k.id, false)
+        disabledCount += 1
+      } catch {
+        // skip current authenticating key if applicable
+      }
+    }
+    await loadApiKeys()
+    toast(
+      disabledCount > 0
+        ? `已停用 ${disabledCount} 个长期闲置 API Key，安全暴露面已收敛`
+        : '未能停用目标密钥（可能为当前鉴权密钥）',
+      disabledCount > 0 ? 'success' : 'info',
+    )
+  } finally {
+    disablingStaleKeys.value = false
+  }
+}
 const newKeyName = ref('')
 const newKeyRole = ref<UserRole>('operator')
 const newKeyTagsText = ref('')
@@ -810,6 +889,26 @@ async function removeApiKey(k: ApiKeyRecord) {
                 >
                   限 #{{ tg }}
                 </span>
+                <span
+                  v-if="u.allowed_tags && u.allowed_tags.length > 0"
+                  class="rounded px-1.5 py-0.5 text-[10px] font-semibold tabular-nums"
+                  :class="
+                    countScopedVisibleAccounts(u.allowed_tags) === 0
+                      ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                      : 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                  "
+                  :title="
+                    countScopedVisibleAccounts(u.allowed_tags) === 0
+                      ? '当前账号库中无匹配该隔离标签的账号，请核对标签拼写或给账号打标'
+                      : `当前可操作 ${countScopedVisibleAccounts(u.allowed_tags)} 个匹配标签的账号`
+                  "
+                >
+                  {{
+                    countScopedVisibleAccounts(u.allowed_tags) === 0
+                      ? '⚠ 0 号匹配'
+                      : `可见 ${countScopedVisibleAccounts(u.allowed_tags)} 号`
+                  }}
+                </span>
               </div>
             </div>
             <div class="flex flex-wrap items-center gap-1.5">
@@ -1083,6 +1182,23 @@ async function removeApiKey(k: ApiKeyRecord) {
       </form>
 
       <div
+        v-if="staleEnabledApiKeys.length > 0"
+        class="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200"
+      >
+        <span>
+          安全巡检：发现 <strong class="tabular-nums">{{ staleEnabledApiKeys.length }}</strong> 个启用中的 API Key 长期未调用（超 30 天闲置或签发超 14 天未使用），建议停用收敛权限暴露面。
+        </span>
+        <button
+          type="button"
+          class="btn btn-xs"
+          :disabled="disablingStaleKeys || Boolean(busyApiKeyId)"
+          @click="disableAllStaleApiKeys"
+        >
+          {{ disablingStaleKeys ? '停用中…' : `一键停用闲置密钥 (${staleEnabledApiKeys.length})` }}
+        </button>
+      </div>
+
+      <div
         v-if="apiKeys.length === 0"
         class="rounded-[6px] bg-[var(--surface-alt)] px-3.5 py-4 text-center text-xs text-[var(--muted)]"
       >
@@ -1105,6 +1221,13 @@ async function removeApiKey(k: ApiKeyRecord) {
                 <span class="badge" :class="k.enabled ? 'badge-green' : 'badge-red'">
                   {{ k.enabled ? '启用' : '停用' }}
                 </span>
+                <span
+                  v-if="apiKeyStaleLabel(k)"
+                  class="badge badge-amber"
+                  title="长期未调用的开放密钥存在凭证遗忘与泄漏风险，建议定期轮换或停用"
+                >
+                  {{ apiKeyStaleLabel(k) }}
+                </span>
               </div>
               <div class="mt-1 flex flex-wrap items-center gap-2 text-[10.5px] text-[var(--muted)]">
                 <span>创建：{{ k.created_at }}</span>
@@ -1123,6 +1246,26 @@ async function removeApiKey(k: ApiKeyRecord) {
                   class="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)]"
                 >
                   限 #{{ tg }}
+                </span>
+                <span
+                  v-if="k.allowed_tags && k.allowed_tags.length > 0"
+                  class="rounded px-1.5 py-0.5 text-[10px] font-semibold tabular-nums"
+                  :class="
+                    countScopedVisibleAccounts(k.allowed_tags) === 0
+                      ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                      : 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                  "
+                  :title="
+                    countScopedVisibleAccounts(k.allowed_tags) === 0
+                      ? '当前账号库中无匹配该隔离标签的账号，请核对标签拼写'
+                      : `当前密钥可访问 ${countScopedVisibleAccounts(k.allowed_tags)} 个匹配标签的账号`
+                  "
+                >
+                  {{
+                    countScopedVisibleAccounts(k.allowed_tags) === 0
+                      ? '⚠ 0 号匹配'
+                      : `可见 ${countScopedVisibleAccounts(k.allowed_tags)} 号`
+                  }}
                 </span>
               </div>
             </div>

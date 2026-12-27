@@ -39,15 +39,33 @@ const secret = ref('')
 const note = ref('支持二维码扫码免验证码登录，或使用带区号手机号接收验证码登录。')
 const busy = ref(false)
 
+/** 系统配置的新号自动孵化标签（若启用且当前角色有权使用，则置顶提供一键快捷勾选）。 */
+const autoNurtureLoginTag = computed(() => {
+  const s = store.settings
+  if (!s || !s.auto_nurture_enabled) return ''
+  const clean = (s.auto_nurture_tag || '孵化中').trim().replace(/^#+/, '').trim()
+  if (!clean) return ''
+  if (store.role !== 'admin' && store.allowedTags.length > 0) {
+    const allowed = store.allowedTags.some(
+      (t) => t.trim().replace(/^#+/, '').trim().toLowerCase() === clean.toLowerCase(),
+    )
+    if (!allowed) return ''
+  }
+  return clean
+})
+
 /** 汇总所有已知账号标签（含受限子账号授权标签）供一键点选。 */
 const quickTags = computed(() => {
   const set = new Set<string>()
+  const nurtureLower = autoNurtureLoginTag.value.toLowerCase()
   for (const t of store.allowedTags || []) {
-    if (t.trim()) set.add(t.trim())
+    const clean = t.trim()
+    if (clean && clean.toLowerCase() !== nurtureLower) set.add(clean)
   }
   for (const a of store.accounts) {
     for (const t of a.tags || []) {
-      if (t.trim() && t.trim() !== '主号') set.add(t.trim())
+      const clean = t.trim()
+      if (clean && clean !== '主号' && clean.toLowerCase() !== nurtureLower) set.add(clean)
     }
   }
   return Array.from(set).sort().slice(0, 12)
@@ -636,7 +654,21 @@ onBeforeUnmount(() => {
             class="input"
             placeholder="例如：华东组, 客服主力（留空仅打 #主号）"
           />
-          <div v-if="quickTags.length > 0" class="mt-1.5 flex flex-wrap gap-1">
+          <div v-if="autoNurtureLoginTag || quickTags.length > 0" class="mt-1.5 flex flex-wrap gap-1">
+            <button
+              v-if="autoNurtureLoginTag"
+              type="button"
+              class="rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors"
+              :class="
+                isQuickTagActive(autoNurtureLoginTag)
+                  ? 'border-amber-500 bg-amber-500/20 text-amber-800 dark:text-amber-200'
+                  : 'border-amber-400/50 bg-amber-500/10 text-amber-700 hover:border-amber-500 dark:text-amber-300'
+              "
+              title="勾选后新登录账号将自动进入每日渐进式安全养号孵化流水线"
+              @click="toggleQuickTag(autoNurtureLoginTag)"
+            >
+              #{{ autoNurtureLoginTag }} · 自动养号
+            </button>
             <button
               v-for="qt in quickTags"
               :key="qt"

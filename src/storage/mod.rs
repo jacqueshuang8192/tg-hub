@@ -333,10 +333,16 @@ pub const LOG_AUDIT_OP_KEYWORDS: &[&str] = &[
 pub const LOG_BOT_OP_KEYWORDS: &[&str] = &["bot", "webhook"];
 
 /// 服务端「账号角色流水」快捷日志预设匹配的操作关键词集合（忽略大小写）。
-pub const LOG_ROLE_OP_KEYWORDS: &[&str] = &["角色", "信息收集", "早报联动", "拉群"];
+pub const LOG_ROLE_OP_KEYWORDS: &[&str] = &["角色", "信息收集", "早报联动", "拉群", "简报草稿", "禁言跳过"];
 
 /// 服务端「养号孵化流水」快捷日志预设匹配的操作关键词集合（忽略大小写）。
 pub const LOG_NURTURE_OP_KEYWORDS: &[&str] = &["养号", "孵化", "毕业", "氛围组"];
+
+/// 服务端「自愈与熔断」快捷日志预设匹配的操作关键词集合（忽略大小写）。
+pub const LOG_SELF_HEAL_OP_KEYWORDS: &[&str] = &[
+    "自愈", "熔断", "故障迁移", "故障切换", "热备", "治理", "禁言跳过", "清理失效", "自动接管",
+    "坏代理自动切换", "代理过载均衡", "自动解限",
+];
 
 #[derive(Debug, Clone, Default)]
 pub struct LogFilter {
@@ -420,6 +426,15 @@ impl LogFilter {
                 "nurture" => {
                     let op_lower = l.op.to_lowercase();
                     if !LOG_NURTURE_OP_KEYWORDS
+                        .iter()
+                        .any(|kw| op_lower.contains(&kw.to_lowercase()))
+                    {
+                        return false;
+                    }
+                }
+                "self_heal" => {
+                    let op_lower = l.op.to_lowercase();
+                    if !LOG_SELF_HEAL_OP_KEYWORDS
                         .iter()
                         .any(|kw| op_lower.contains(&kw.to_lowercase()))
                     {
@@ -767,6 +782,14 @@ impl Storage {
                     .get_meta_value("role_digest_seen_json")?
                     .and_then(|s| serde_json::from_str(&s).ok())
                     .unwrap_or_default();
+                let role_engage_memory: HashMap<String, Vec<(String, i64, String)>> = mysql
+                    .get_meta_value("role_engage_memory_json")?
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                let engage_write_block: HashMap<String, (i64, String)> = mysql
+                    .get_meta_value("engage_write_block_json")?
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
                 let role_invite_ledger: HashMap<String, Vec<(String, i64)>> = mysql
                     .get_meta_value("role_invite_ledger_json")?
                     .and_then(|s| serde_json::from_str(&s).ok())
@@ -817,6 +840,21 @@ impl Storage {
                     .get_meta_value("relay_source_health_json")?
                     .and_then(|s| serde_json::from_str(&s).ok())
                     .unwrap_or_default();
+                let role_source_health: HashMap<String, Vec<crate::models::RoleSourceHealthRecord>> =
+                    mysql
+                        .get_meta_value("role_source_health_json")?
+                        .and_then(|s| serde_json::from_str(&s).ok())
+                        .unwrap_or_default();
+                let scheduled_job_fail_streaks: HashMap<String, u32> = mysql
+                    .get_meta_value(crate::scheduler::SCHEDULED_JOB_FAIL_STREAKS_META_KEY)?
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                let proxy_patrol_last_summary: Option<serde_json::Value> = mysql
+                    .get_meta_value(
+                        crate::api::system::proxies::PROXY_PATROL_LAST_SUMMARY_META_KEY,
+                    )?
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                    .filter(|v| v.is_object());
 
                 let meta = serde_json::json!({
                     "engine": "mysql",
@@ -896,12 +934,24 @@ impl Storage {
                     write_json(&mut zw, opts, "group_annotations.json", &group_annotations)?;
                     write_json(&mut zw, opts, "account_roles.json", &account_roles)?;
                     write_json(&mut zw, opts, "role_digest_seen.json", &role_digest_seen)?;
+                    write_json(&mut zw, opts, "role_engage_memory.json", &role_engage_memory)?;
+                    write_json(&mut zw, opts, "engage_write_block.json", &engage_write_block)?;
                     write_json(&mut zw, opts, "role_invite_ledger.json", &role_invite_ledger)?;
                     write_json(&mut zw, opts, "role_digest_drafts.json", &role_digest_drafts)?;
                     write_json(&mut zw, opts, "bot_chat_messages.json", &bot_chat_messages)?;
                     write_json(&mut zw, opts, "lead_timeline.json", &lead_timeline)?;
                     write_json(&mut zw, opts, "auto_reply_unmatched.json", &auto_reply_unmatched)?;
                     write_json(&mut zw, opts, "relay_source_health.json", &relay_source_health)?;
+                    write_json(&mut zw, opts, "role_source_health.json", &role_source_health)?;
+                    write_json(
+                        &mut zw,
+                        opts,
+                        "scheduled_job_fail_streaks.json",
+                        &scheduled_job_fail_streaks,
+                    )?;
+                    if let Some(ref patrol) = proxy_patrol_last_summary {
+                        write_json(&mut zw, opts, "proxy_patrol_last_summary.json", patrol)?;
+                    }
                     write_json(&mut zw, opts, "warmup_runs.json", &warmup_runs)?;
                     write_json(
                         &mut zw,
@@ -1246,6 +1296,9 @@ impl Storage {
         if !ids.is_empty() {
             let _ = crate::tasks::workers::prune_warmup_runs_for_accounts(self, ids);
             let _ = crate::scheduler::prune_pending_auto_deletes_for_accounts(self, ids);
+            let deleted_set: HashSet<String> = ids.iter().cloned().collect();
+            let _ = self.remove_relay_source_health(None, Some(&deleted_set));
+            let _ = self.clear_engage_write_blocks_for_accounts(&deleted_set);
         }
         Ok(count)
     }
@@ -1260,9 +1313,15 @@ impl Storage {
         groups: &[JoinedGroupInfo],
     ) -> AppResult<()> {
         match &self.backend {
-            DbBackend::Sqlite(s) => s.save_joined_groups(account_id, complete, note, groups),
-            DbBackend::Mysql(m) => m.save_joined_groups(account_id, complete, note, groups),
+            DbBackend::Sqlite(s) => s.save_joined_groups(account_id, complete, note, groups)?,
+            DbBackend::Mysql(m) => m.save_joined_groups(account_id, complete, note, groups)?,
         }
+        // 全量同步已加群快照成功时，自动清理该号已不在群内的幽灵禁言记录（如被踢或外部客户端退群）
+        if complete {
+            let active_gids: HashSet<i64> = groups.iter().map(|g| g.id).collect();
+            let _ = self.prune_engage_write_blocks_not_in_groups(account_id, &active_gids);
+        }
+        Ok(())
     }
 
     pub fn get_joined_groups_cache(
@@ -2565,6 +2624,38 @@ impl Storage {
                     let _ = self.merge_role_digest_seen_map(map);
                 }
             }
+            if let Some(bytes) = read_entry(&mut archive, "role_engage_memory.json")? {
+                if let Ok(map) =
+                    serde_json::from_slice::<HashMap<String, Vec<(String, i64, String)>>>(&bytes)
+                {
+                    let _ = self.merge_role_engage_memory_map(map);
+                }
+            }
+            if let Some(bytes) = read_entry(&mut archive, "engage_write_block.json")? {
+                if let Ok(map) = serde_json::from_slice::<HashMap<String, (i64, String)>>(&bytes) {
+                    let _ = self.merge_engage_write_block_map(map);
+                }
+            }
+            if let Some(bytes) = read_entry(&mut archive, "scheduled_job_fail_streaks.json")? {
+                if let Ok(map) = serde_json::from_slice::<HashMap<String, u32>>(&bytes) {
+                    let _ = self.merge_scheduled_job_fail_streaks_map(map);
+                }
+            }
+            if let Some(bytes) = read_entry(&mut archive, "role_source_health.json")? {
+                if let Ok(map) = serde_json::from_slice::<
+                    HashMap<String, Vec<crate::models::RoleSourceHealthRecord>>,
+                >(&bytes)
+                {
+                    let _ = self.merge_role_source_health_map(map);
+                }
+            }
+            if let Some(bytes) = read_entry(&mut archive, "proxy_patrol_last_summary.json")? {
+                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    if val.is_object() {
+                        let _ = self.merge_proxy_patrol_last_summary(val);
+                    }
+                }
+            }
             if let Some(bytes) = read_entry(&mut archive, "role_invite_ledger.json")? {
                 if let Ok(map) =
                     serde_json::from_slice::<HashMap<String, Vec<(String, i64)>>>(&bytes)
@@ -2883,6 +2974,23 @@ impl Storage {
         if !snap.role_digest_seen.is_empty() {
             let _ = self.merge_role_digest_seen_map(snap.role_digest_seen);
         }
+        if !snap.role_engage_memory.is_empty() {
+            let _ = self.merge_role_engage_memory_map(snap.role_engage_memory);
+        }
+        if !snap.engage_write_block.is_empty() {
+            let _ = self.merge_engage_write_block_map(snap.engage_write_block);
+        }
+        if !snap.scheduled_job_fail_streaks.is_empty() {
+            let _ = self.merge_scheduled_job_fail_streaks_map(snap.scheduled_job_fail_streaks);
+        }
+        if !snap.role_source_health.is_empty() {
+            let _ = self.merge_role_source_health_map(snap.role_source_health);
+        }
+        if let Some(patrol) = snap.proxy_patrol_last_summary {
+            if patrol.is_object() {
+                let _ = self.merge_proxy_patrol_last_summary(patrol);
+            }
+        }
         if !snap.role_invite_ledger.is_empty() {
             let _ = self.merge_role_invite_ledger_map(snap.role_invite_ledger);
         }
@@ -2998,6 +3106,13 @@ impl Storage {
         static ROLE_DIGEST_SEEN_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
             std::sync::OnceLock::new();
         ROLE_DIGEST_SEEN_LOCK.get_or_init(|| std::sync::Mutex::new(()))
+    }
+
+    /// 全局互斥锁：协调气氛活跃员跨天按群发言防复读记忆。
+    pub(crate) fn role_engage_memory_lock() -> &'static std::sync::Mutex<()> {
+        static ROLE_ENGAGE_MEMORY_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        ROLE_ENGAGE_MEMORY_LOCK.get_or_init(|| std::sync::Mutex::new(()))
     }
 
     /// 全局互斥锁：协调拉群专员跨天已邀请/隐私拒绝去重账本。
@@ -4141,6 +4256,215 @@ impl Storage {
         self.set_meta_value("bot_subscribers_json", &raw)
     }
 
+    /// 判断 Bot 群组目标（支持 `-12345` 或 `-12345#99` 话题后缀）是否指向 `old_chat_id`；命中则返回改写后的超级群目标。
+    pub(crate) fn rewrite_bot_chat_target_if_matches(
+        raw: &str,
+        old_chat_id: i64,
+        new_chat_id: i64,
+        preserve_thread: bool,
+    ) -> Option<String> {
+        let (chat_part, maybe_tid) =
+            crate::telegram::bot_ops::parse_bot_chat_target_and_thread(raw);
+        let parsed = chat_part.parse::<i64>().ok()?;
+        if parsed != old_chat_id {
+            return None;
+        }
+        if preserve_thread {
+            if let Some(tid) = maybe_tid {
+                return Some(format!("{new_chat_id}#{tid}"));
+            }
+        }
+        Some(new_chat_id.to_string())
+    }
+
+    /// 级联迁移所有绑定指定 Bot 的频道搬运预设中已升级超级群的 `publish_bot_targets`（保留 `#topic_id` 并去重）。
+    pub fn migrate_relay_presets_bot_chat_id(
+        &self,
+        bot_id: &str,
+        old_chat_id: i64,
+        new_chat_id: i64,
+    ) -> AppResult<usize> {
+        if bot_id.trim().is_empty() || old_chat_id == 0 || new_chat_id == 0 || old_chat_id == new_chat_id {
+            return Ok(0);
+        }
+        let _guard = Self::relay_presets_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut list = self.list_relay_presets()?;
+        let mut changed_presets = 0usize;
+        let now = now_str();
+        for preset in &mut list {
+            if preset.publish_bot_id.trim() != bot_id {
+                continue;
+            }
+            let mut modified = false;
+            for target in &mut preset.publish_bot_targets {
+                if let Some(rewritten) =
+                    Self::rewrite_bot_chat_target_if_matches(target, old_chat_id, new_chat_id, true)
+                {
+                    *target = rewritten;
+                    modified = true;
+                }
+            }
+            if modified {
+                let mut seen = std::collections::HashSet::new();
+                preset
+                    .publish_bot_targets
+                    .retain(|t| seen.insert(t.to_ascii_lowercase()));
+                preset.updated_at = now.clone();
+                changed_presets += 1;
+            }
+        }
+        if changed_presets == 0 {
+            return Ok(0);
+        }
+        let raw = serde_json::to_string(&list)
+            .map_err(|e| AppError::internal(format!("序列化搬运预设失败: {e}")))?;
+        self.set_meta_value("relay_presets_json", &raw)?;
+        Ok(changed_presets)
+    }
+
+    /// 级联迁移指定托管 Bot 自身的群组引用字段（`admin_forward_chat_id` 保留 `#topic_id`、`force_sub_chat_id` 精确匹配数值 ID）。
+    pub fn migrate_managed_bot_chat_refs(
+        &self,
+        bot_id: &str,
+        old_chat_id: i64,
+        new_chat_id: i64,
+    ) -> AppResult<bool> {
+        if bot_id.trim().is_empty() || old_chat_id == 0 || new_chat_id == 0 || old_chat_id == new_chat_id {
+            return Ok(false);
+        }
+        let _guard = Self::managed_bots_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut list = self.list_managed_bots()?;
+        let Some(bot) = list.iter_mut().find(|b| b.id == bot_id) else {
+            return Ok(false);
+        };
+        let mut changed = false;
+        if let Some(rewritten) = Self::rewrite_bot_chat_target_if_matches(
+            &bot.admin_forward_chat_id,
+            old_chat_id,
+            new_chat_id,
+            true,
+        ) {
+            bot.admin_forward_chat_id = rewritten;
+            changed = true;
+        }
+        if let Some(rewritten) = Self::rewrite_bot_chat_target_if_matches(
+            &bot.force_sub_chat_id,
+            old_chat_id,
+            new_chat_id,
+            false,
+        ) {
+            bot.force_sub_chat_id = rewritten;
+            changed = true;
+        }
+        if !changed {
+            return Ok(false);
+        }
+        bot.updated_at = now_str();
+        let raw = serde_json::to_string(&list)
+            .map_err(|e| AppError::internal(format!("序列化 Bot 列表失败: {e}")))?;
+        self.set_meta_value("managed_bots_json", &raw)?;
+        Ok(true)
+    }
+
+    /// 普通群升级超级群（Telegram Bot API `migrate_to_chat_id`）自动原子迁移订阅目录记录：
+    /// - 若目标 `new_chat_id` 尚不存在，直接原地换绑 `chat_id` 并更新 `chat_type = "supergroup"`、清除 `blocked`；
+    /// - 若目标 `new_chat_id` 已存在，将旧群标签、备注与较早 `first_seen_at` 无损合并入新群记录并删除旧群冗余行；
+    /// - 同步级联迁移持久化 Bot 客服聊天记录（`bot_chat_messages_json`）、待自毁撤回队列（`pending_bot_auto_deletes`）、频道搬运预设目标（`relay_presets_json`）与托管 Bot 自身的 `admin_forward_chat_id` / `force_sub_chat_id`。
+    pub fn migrate_bot_subscriber_chat_id(
+        &self,
+        bot_id: &str,
+        old_chat_id: i64,
+        new_chat_id: i64,
+    ) -> AppResult<bool> {
+        if old_chat_id == 0 || new_chat_id == 0 || old_chat_id == new_chat_id {
+            return Ok(false);
+        }
+        let sub_migrated = {
+            let _guard = Self::bot_subscribers_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut list = self.list_all_bot_subscribers()?;
+            if let Some(old_idx) = list
+                .iter()
+                .position(|s| s.bot_id == bot_id && s.chat_id == old_chat_id)
+            {
+                let now = now_str();
+                if let Some(new_idx) = list
+                    .iter()
+                    .position(|s| s.bot_id == bot_id && s.chat_id == new_chat_id)
+                {
+                    let old = list[old_idx].clone();
+                    let target = &mut list[new_idx];
+                    target.chat_type = "supergroup".to_string();
+                    target.blocked = false;
+                    if target.title.trim().is_empty() && !old.title.trim().is_empty() {
+                        target.title = old.title;
+                    }
+                    if target.username.trim().is_empty() && !old.username.trim().is_empty() {
+                        target.username = old.username;
+                    }
+                    if target.start_param.trim().is_empty() && !old.start_param.trim().is_empty() {
+                        target.start_param = old.start_param;
+                    }
+                    if !old.tags.is_empty() {
+                        let mut merged = target.tags.clone();
+                        merged.extend(old.tags);
+                        target.tags = Self::normalize_bot_subscriber_tags(merged);
+                    }
+                    if target.note.trim().is_empty() && !old.note.trim().is_empty() {
+                        target.note = old.note;
+                    }
+                    if !old.first_seen_at.is_empty()
+                        && (target.first_seen_at.is_empty()
+                            || old.first_seen_at < target.first_seen_at)
+                    {
+                        target.first_seen_at = old.first_seen_at;
+                    }
+                    if now > target.last_seen_at {
+                        target.last_seen_at = now;
+                    }
+                    list.remove(old_idx);
+                } else {
+                    let entry = &mut list[old_idx];
+                    entry.chat_id = new_chat_id;
+                    entry.chat_type = "supergroup".to_string();
+                    entry.blocked = false;
+                    entry.last_seen_at = now;
+                }
+                let raw = serde_json::to_string(&list)
+                    .map_err(|e| AppError::internal(format!("序列化 Bot 订阅者失败: {e}")))?;
+                self.set_meta_value("bot_subscribers_json", &raw)?;
+                true
+            } else {
+                false
+            }
+        };
+        let msgs_migrated = self
+            .migrate_bot_chat_messages_chat_id(bot_id, old_chat_id, new_chat_id)
+            .unwrap_or(0);
+        let auto_del_migrated = crate::scheduler::migrate_pending_bot_auto_deletes_chat_id(
+            self,
+            bot_id,
+            old_chat_id,
+            new_chat_id,
+        );
+        let presets_migrated = self
+            .migrate_relay_presets_bot_chat_id(bot_id, old_chat_id, new_chat_id)
+            .unwrap_or(0);
+        let bot_refs_migrated = self
+            .migrate_managed_bot_chat_refs(bot_id, old_chat_id, new_chat_id)
+            .unwrap_or(false);
+        Ok(sub_migrated
+            || msgs_migrated > 0
+            || auto_del_migrated > 0
+            || presets_migrated > 0
+            || bot_refs_migrated)
+    }
+
     pub fn delete_bot_subscriber(&self, bot_id: &str, chat_id: i64) -> AppResult<bool> {
         let _guard = Self::bot_subscribers_lock()
             .lock()
@@ -4561,6 +4885,7 @@ impl Storage {
         };
         if deleted {
             let _ = self.clear_role_digest_seen(want);
+            let _ = self.clear_role_engage_memory(want);
             let _ = self.clear_role_invite_ledger(want);
             let _ = self.delete_role_digest_drafts_for_role(want);
             let _ = self.clear_role_source_health(want);
@@ -4684,6 +5009,285 @@ impl Storage {
             let raw = serde_json::to_string(&map)
                 .map_err(|e| AppError::internal(format!("序列化资讯去重指纹失败: {e}")))?;
             self.set_meta_value("role_digest_seen_json", &raw)?;
+        }
+        Ok(removed)
+    }
+
+    // ---- 气氛活跃员跨天按群发言防复读记忆 ----
+    pub const ROLE_ENGAGE_MEMORY_TTL_SECS: i64 = 5 * 86_400;
+    const MAX_ROLE_ENGAGE_MEMORY_PER_ROLE: usize = 600;
+
+    /// 发言文本归一化指纹：小写化并仅保留字母/数字/CJK 等文字字符（忽略空白、标点与表情差异），截取前 64 字。
+    pub fn engage_line_fingerprint(text: &str) -> String {
+        text.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .take(64)
+            .collect()
+    }
+
+    fn load_role_engage_memory_map(&self) -> HashMap<String, Vec<(String, i64, String)>> {
+        let Some(raw) = self
+            .get_meta_value("role_engage_memory_json")
+            .ok()
+            .flatten()
+        else {
+            return HashMap::new();
+        };
+        serde_json::from_str::<HashMap<String, Vec<(String, i64, String)>>>(&raw).unwrap_or_default()
+    }
+
+    /// 读取指定气氛活跃员角色在某目标群近 5 天内已发过的发言 `(指纹, 原文预览)`，按发送时间从旧到新排列。
+    pub fn get_role_engage_memory(&self, role_id: &str, group_id: i64) -> Vec<(String, String)> {
+        let rid = role_id.trim();
+        if rid.is_empty() || group_id == 0 {
+            return Vec::new();
+        }
+        let _guard = Self::role_engage_memory_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cutoff = chrono::Utc::now().timestamp() - Self::ROLE_ENGAGE_MEMORY_TTL_SECS;
+        let prefix = format!("{group_id}::");
+        let mut rows: Vec<(i64, String, String)> = self
+            .load_role_engage_memory_map()
+            .remove(rid)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(_, ts, _)| *ts >= cutoff)
+            .filter_map(|(k, ts, text)| k.strip_prefix(&prefix).map(|fp| (ts, fp.to_string(), text)))
+            .collect();
+        rows.sort_by_key(|(ts, _, _)| *ts);
+        rows.into_iter().map(|(_, fp, text)| (fp, text)).collect()
+    }
+
+    /// 记录气氛活跃员在某目标群成功发出的一条发言（`fingerprint_src` 用于计算防复读指纹，`text` 为供 AI 规避参考的原文预览）。
+    pub fn record_role_engage_line(
+        &self,
+        role_id: &str,
+        group_id: i64,
+        fingerprint_src: &str,
+        text: &str,
+    ) -> AppResult<bool> {
+        let rid = role_id.trim();
+        let fp = Self::engage_line_fingerprint(fingerprint_src);
+        if rid.is_empty() || group_id == 0 || fp.is_empty() {
+            return Ok(false);
+        }
+        let _guard = Self::role_engage_memory_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now_ts = chrono::Utc::now().timestamp();
+        let cutoff = now_ts - Self::ROLE_ENGAGE_MEMORY_TTL_SECS;
+        let mut map = self.load_role_engage_memory_map();
+        for entries in map.values_mut() {
+            entries.retain(|(_, ts, _)| *ts >= cutoff);
+        }
+        map.retain(|_, entries| !entries.is_empty());
+
+        let composite = format!("{group_id}::{fp}");
+        let preview: String = text.trim().chars().take(120).collect();
+        let bucket = map.entry(rid.to_string()).or_default();
+        let inserted = if let Some(pos) = bucket.iter().position(|(k, _, _)| k == &composite) {
+            bucket[pos].1 = now_ts;
+            bucket[pos].2 = preview;
+            false
+        } else {
+            bucket.push((composite, now_ts, preview));
+            true
+        };
+        if bucket.len() > Self::MAX_ROLE_ENGAGE_MEMORY_PER_ROLE {
+            bucket.sort_by_key(|(_, ts, _)| *ts);
+            let drop_n = bucket.len() - Self::MAX_ROLE_ENGAGE_MEMORY_PER_ROLE;
+            bucket.drain(0..drop_n);
+        }
+        let raw = serde_json::to_string(&map)
+            .map_err(|e| AppError::internal(format!("序列化活跃发言记忆失败: {e}")))?;
+        self.set_meta_value("role_engage_memory_json", &raw)?;
+        Ok(inserted)
+    }
+
+    /// 统计指定气氛活跃员角色近 5 天仍有效的防复读发言记忆条数。
+    pub fn count_role_engage_memory(&self, role_id: &str) -> usize {
+        let rid = role_id.trim();
+        if rid.is_empty() {
+            return 0;
+        }
+        let _guard = Self::role_engage_memory_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cutoff = chrono::Utc::now().timestamp() - Self::ROLE_ENGAGE_MEMORY_TTL_SECS;
+        self.load_role_engage_memory_map()
+            .get(rid)
+            .map(|entries| entries.iter().filter(|(_, ts, _)| *ts >= cutoff).count())
+            .unwrap_or(0)
+    }
+
+    /// 清空指定气氛活跃员角色的跨天防复读发言记忆。
+    pub fn clear_role_engage_memory(&self, role_id: &str) -> AppResult<usize> {
+        let rid = role_id.trim();
+        if rid.is_empty() {
+            return Ok(0);
+        }
+        let _guard = Self::role_engage_memory_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut map = self.load_role_engage_memory_map();
+        let removed = map.remove(rid).map(|v| v.len()).unwrap_or(0);
+        if removed > 0 {
+            let raw = serde_json::to_string(&map)
+                .map_err(|e| AppError::internal(format!("序列化活跃发言记忆失败: {e}")))?;
+            self.set_meta_value("role_engage_memory_json", &raw)?;
+        }
+        Ok(removed)
+    }
+
+    // ---- 气氛活跃员「账号 × 群」禁言/无发言权限账本 ----
+    pub const ENGAGE_WRITE_BLOCK_TTL_SECS: i64 = 7 * 86_400;
+    const MAX_ENGAGE_WRITE_BLOCKS: usize = 3000;
+
+    fn load_engage_write_block_map(&self) -> HashMap<String, (i64, String)> {
+        let Some(raw) = self
+            .get_meta_value("engage_write_block_json")
+            .ok()
+            .flatten()
+        else {
+            return HashMap::new();
+        };
+        serde_json::from_str::<HashMap<String, (i64, String)>>(&raw).unwrap_or_default()
+    }
+
+    /// 读取 7 天内仍有效的「账号在某群被禁言 / 封禁 / 无发言权限」记录：`(account_id, group_id) -> (记录时间戳, 原因)`。
+    pub fn get_engage_write_blocks(&self) -> HashMap<(String, i64), (i64, String)> {
+        let _guard = Self::role_engage_memory_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cutoff = chrono::Utc::now().timestamp() - Self::ENGAGE_WRITE_BLOCK_TTL_SECS;
+        self.load_engage_write_block_map()
+            .into_iter()
+            .filter(|(_, (ts, _))| *ts >= cutoff)
+            .filter_map(|(k, v)| {
+                let (acc, gid) = k.rsplit_once("::")?;
+                let gid = gid.parse::<i64>().ok()?;
+                Some(((acc.to_string(), gid), v))
+            })
+            .collect()
+    }
+
+    /// 记录账号在某群发言被确定性拒绝（禁言/封禁/无权限），7 天内活跃员自动跳过该「账号 × 群」组合。
+    pub fn record_engage_write_block(
+        &self,
+        account_id: &str,
+        group_id: i64,
+        reason: &str,
+    ) -> AppResult<()> {
+        let acc = account_id.trim();
+        if acc.is_empty() || group_id == 0 {
+            return Ok(());
+        }
+        let _guard = Self::role_engage_memory_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let now_ts = chrono::Utc::now().timestamp();
+        let cutoff = now_ts - Self::ENGAGE_WRITE_BLOCK_TTL_SECS;
+        let mut map = self.load_engage_write_block_map();
+        map.retain(|_, (ts, _)| *ts >= cutoff);
+        let clean_reason: String = reason.trim().chars().take(160).collect();
+        map.insert(format!("{acc}::{group_id}"), (now_ts, clean_reason));
+        if map.len() > Self::MAX_ENGAGE_WRITE_BLOCKS {
+            let mut entries: Vec<(String, i64)> = map.iter().map(|(k, (ts, _))| (k.clone(), *ts)).collect();
+            entries.sort_by_key(|(_, ts)| *ts);
+            let drop_n = map.len() - Self::MAX_ENGAGE_WRITE_BLOCKS;
+            for (k, _) in entries.into_iter().take(drop_n) {
+                map.remove(&k);
+            }
+        }
+        let raw = serde_json::to_string(&map)
+            .map_err(|e| AppError::internal(format!("序列化禁言账本失败: {e}")))?;
+        self.set_meta_value("engage_write_block_json", &raw)
+    }
+
+    /// 解除指定「账号 × 群」组合的禁言跳过记录（运营确认已解禁后手动恢复），返回解除数量。
+    pub fn clear_engage_write_blocks(&self, pairs: &[(String, i64)]) -> AppResult<usize> {
+        if pairs.is_empty() {
+            return Ok(0);
+        }
+        let _guard = Self::role_engage_memory_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut map = self.load_engage_write_block_map();
+        let mut removed = 0usize;
+        for (acc, gid) in pairs {
+            if map.remove(&format!("{}::{gid}", acc.trim())).is_some() {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            let raw = serde_json::to_string(&map)
+                .map_err(|e| AppError::internal(format!("序列化禁言账本失败: {e}")))?;
+            self.set_meta_value("engage_write_block_json", &raw)?;
+        }
+        Ok(removed)
+    }
+
+    /// 账号删除级联清理：移除已删账号在禁言/无发言权限账本中的悬空条目，避免长期残留孤儿数据。
+    pub fn clear_engage_write_blocks_for_accounts(
+        &self,
+        deleted_account_ids: &HashSet<String>,
+    ) -> AppResult<usize> {
+        if deleted_account_ids.is_empty() {
+            return Ok(0);
+        }
+        let _guard = Self::role_engage_memory_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut map = self.load_engage_write_block_map();
+        let before = map.len();
+        map.retain(|k, _| {
+            k.rsplit_once("::")
+                .map(|(acc, _)| !deleted_account_ids.contains(acc.trim()))
+                .unwrap_or(true)
+        });
+        let removed = before.saturating_sub(map.len());
+        if removed > 0 {
+            let raw = serde_json::to_string(&map)
+                .map_err(|e| AppError::internal(format!("序列化禁言账本失败: {e}")))?;
+            self.set_meta_value("engage_write_block_json", &raw)?;
+        }
+        Ok(removed)
+    }
+
+    /// 当账号全量刷新已加群缓存（`complete == true`）时，自动清除该账号已不再所属群组的幽灵禁言记录（被踢/外部退群）。
+    pub fn prune_engage_write_blocks_not_in_groups(
+        &self,
+        account_id: &str,
+        active_group_ids: &HashSet<i64>,
+    ) -> AppResult<usize> {
+        let acc = account_id.trim();
+        if acc.is_empty() {
+            return Ok(0);
+        }
+        let _guard = Self::role_engage_memory_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut map = self.load_engage_write_block_map();
+        let before = map.len();
+        map.retain(|k, _| {
+            let Some((entry_acc, gid_str)) = k.rsplit_once("::") else {
+                return true;
+            };
+            if entry_acc.trim() != acc {
+                return true;
+            }
+            gid_str
+                .parse::<i64>()
+                .map(|gid| active_group_ids.contains(&gid))
+                .unwrap_or(true)
+        });
+        let removed = before.saturating_sub(map.len());
+        if removed > 0 {
+            let raw = serde_json::to_string(&map)
+                .map_err(|e| AppError::internal(format!("序列化禁言账本失败: {e}")))?;
+            self.set_meta_value("engage_write_block_json", &raw)?;
         }
         Ok(removed)
     }
@@ -5049,6 +5653,54 @@ impl Storage {
         Ok(removed)
     }
 
+    /// 合并备份或跨库迁移中的收集员信息源健康度台账（同角色同源保留最新时间戳记录）。
+    pub fn merge_role_source_health_map(
+        &self,
+        incoming: HashMap<String, Vec<crate::models::RoleSourceHealthRecord>>,
+    ) -> AppResult<usize> {
+        if incoming.is_empty() {
+            return Ok(0);
+        }
+        let _guard = Self::role_source_health_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut map = self.list_all_role_source_health()?;
+        let mut applied = 0usize;
+        for (rid, recs) in incoming {
+            let clean_rid = rid.trim().to_string();
+            if clean_rid.is_empty() || recs.is_empty() {
+                continue;
+            }
+            let bucket = map.entry(clean_rid).or_default();
+            for rec in recs {
+                let key_l = rec.source_key.trim().to_ascii_lowercase();
+                if key_l.is_empty() {
+                    continue;
+                }
+                if let Some(cur) = bucket
+                    .iter_mut()
+                    .find(|x| x.source_key.trim().eq_ignore_ascii_case(&key_l))
+                {
+                    let cur_ts = cur.last_ok_at.as_str().max(cur.last_error_at.as_str());
+                    let new_ts = rec.last_ok_at.as_str().max(rec.last_error_at.as_str());
+                    if new_ts >= cur_ts {
+                        *cur = rec;
+                        applied += 1;
+                    }
+                } else {
+                    bucket.push(rec);
+                    applied += 1;
+                }
+            }
+        }
+        if applied > 0 {
+            let raw = serde_json::to_string(&map)
+                .map_err(|e| AppError::internal(format!("序列化信息源健康状态失败: {e}")))?;
+            self.set_meta_value("role_source_health_json", &raw)?;
+        }
+        Ok(applied)
+    }
+
     pub fn merge_role_digest_seen_map(
         &self,
         incoming: HashMap<String, Vec<(String, i64)>>,
@@ -5133,9 +5785,169 @@ impl Storage {
         Ok(added)
     }
 
+    pub fn merge_role_engage_memory_map(
+        &self,
+        incoming: HashMap<String, Vec<(String, i64, String)>>,
+    ) -> AppResult<usize> {
+        if incoming.is_empty() {
+            return Ok(0);
+        }
+        let _guard = Self::role_engage_memory_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cutoff = chrono::Utc::now().timestamp() - Self::ROLE_ENGAGE_MEMORY_TTL_SECS;
+        let mut map = self.load_role_engage_memory_map();
+        let mut added = 0usize;
+        for (rid, entries) in incoming {
+            let clean_rid = rid.trim().to_string();
+            if clean_rid.is_empty() {
+                continue;
+            }
+            let bucket = map.entry(clean_rid).or_default();
+            for (k, ts, preview) in entries {
+                if ts < cutoff || k.trim().is_empty() {
+                    continue;
+                }
+                let clean_preview: String = preview.trim().chars().take(120).collect();
+                if let Some(pos) = bucket.iter().position(|(ek, _, _)| ek == &k) {
+                    if ts > bucket[pos].1 {
+                        bucket[pos].1 = ts;
+                        if !clean_preview.is_empty() {
+                            bucket[pos].2 = clean_preview;
+                        }
+                    }
+                } else {
+                    bucket.push((k, ts, clean_preview));
+                    added += 1;
+                }
+            }
+            if bucket.len() > Self::MAX_ROLE_ENGAGE_MEMORY_PER_ROLE {
+                bucket.sort_by_key(|(_, ts, _)| *ts);
+                let drop_n = bucket.len() - Self::MAX_ROLE_ENGAGE_MEMORY_PER_ROLE;
+                bucket.drain(0..drop_n);
+            }
+        }
+        let raw = serde_json::to_string(&map)
+            .map_err(|e| AppError::internal(format!("序列化活跃发言记忆失败: {e}")))?;
+        self.set_meta_value("role_engage_memory_json", &raw)?;
+        Ok(added)
+    }
+
+    pub fn merge_engage_write_block_map(
+        &self,
+        incoming: HashMap<String, (i64, String)>,
+    ) -> AppResult<usize> {
+        if incoming.is_empty() {
+            return Ok(0);
+        }
+        let _guard = Self::role_engage_memory_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cutoff = chrono::Utc::now().timestamp() - Self::ENGAGE_WRITE_BLOCK_TTL_SECS;
+        let mut map = self.load_engage_write_block_map();
+        map.retain(|_, (ts, _)| *ts >= cutoff);
+        let mut added = 0usize;
+        for (k, (ts, reason)) in incoming {
+            if ts < cutoff {
+                continue;
+            }
+            let Some((acc, gid)) = k.rsplit_once("::") else {
+                continue;
+            };
+            if acc.trim().is_empty() || gid.parse::<i64>().map(|v| v == 0).unwrap_or(true) {
+                continue;
+            }
+            let clean_reason: String = reason.trim().chars().take(160).collect();
+            match map.get_mut(&k) {
+                Some(existing) => {
+                    if ts > existing.0 {
+                        existing.0 = ts;
+                        existing.1 = clean_reason;
+                    }
+                }
+                None => {
+                    map.insert(k, (ts, clean_reason));
+                    added += 1;
+                }
+            }
+        }
+        if map.len() > Self::MAX_ENGAGE_WRITE_BLOCKS {
+            let mut entries: Vec<(String, i64)> =
+                map.iter().map(|(k, (ts, _))| (k.clone(), *ts)).collect();
+            entries.sort_by_key(|(_, ts)| *ts);
+            let drop_n = map.len() - Self::MAX_ENGAGE_WRITE_BLOCKS;
+            for (k, _) in entries.into_iter().take(drop_n) {
+                map.remove(&k);
+            }
+        }
+        let raw = serde_json::to_string(&map)
+            .map_err(|e| AppError::internal(format!("序列化禁言账本失败: {e}")))?;
+        self.set_meta_value("engage_write_block_json", &raw)?;
+        Ok(added)
+    }
+
+    pub fn merge_scheduled_job_fail_streaks_map(
+        &self,
+        incoming: HashMap<String, u32>,
+    ) -> AppResult<()> {
+        if incoming.is_empty() {
+            return Ok(());
+        }
+        let mut merged = crate::scheduler::load_scheduled_job_fail_streaks(self);
+        for (jid, streak) in incoming {
+            let clean = jid.trim();
+            if clean.is_empty() || streak == 0 {
+                continue;
+            }
+            let entry = merged.entry(clean.to_string()).or_insert(0);
+            if streak > *entry {
+                *entry = streak;
+            }
+        }
+        if let Ok(raw) = serde_json::to_string(&merged) {
+            self.set_meta_value(crate::scheduler::SCHEDULED_JOB_FAIL_STREAKS_META_KEY, &raw)?;
+        }
+        Ok(())
+    }
+
+    pub fn merge_proxy_patrol_last_summary(&self, incoming: serde_json::Value) -> AppResult<()> {
+        if !incoming.is_object() {
+            return Ok(());
+        }
+        let cur_ts = self
+            .get_meta_value(crate::api::system::proxies::PROXY_PATROL_LAST_SUMMARY_META_KEY)
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| v.get("checked_at").and_then(|x| x.as_str()).map(String::from))
+            .unwrap_or_default();
+        let new_ts = incoming
+            .get("checked_at")
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        if cur_ts.is_empty() || new_ts >= cur_ts.as_str() {
+            if let Ok(raw) = serde_json::to_string(&incoming) {
+                self.set_meta_value(
+                    crate::api::system::proxies::PROXY_PATROL_LAST_SUMMARY_META_KEY,
+                    &raw,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// 汇总当前所有处于启用或运行中的业务模块（账号角色矩阵、7×24 频道搬运预设/运行中搬运任务、启用中的定时群发）
     /// 所绑定的 `(account_id, group_id) -> 业务用途说明列表`，供批量退群、重合群精简与死群清理作防误退护栏保护。
     pub fn collect_protected_group_bindings(&self) -> HashMap<(String, i64), Vec<String>> {
+        self.collect_protected_group_bindings_excluding_task(None)
+    }
+
+    /// 汇总当前处于启用/活跃状态的业务群组绑定（可选排除某个指定任务 ID，供群发 `auto_leave` 在排除自身任务后
+    /// 仍严格保护账号角色、频道搬运、群答疑、群监听、定时群发及其他在跑群发所依赖的群/频道不被误退）。
+    pub fn collect_protected_group_bindings_excluding_task(
+        &self,
+        exclude_task_id: Option<&str>,
+    ) -> HashMap<(String, i64), Vec<String>> {
         let mut map: HashMap<(String, i64), Vec<String>> = HashMap::new();
         let mut push_reason = |account_id: &str, group_id: i64, reason: String| {
             let aid = account_id.trim();
@@ -5149,10 +5961,12 @@ impl Storage {
         };
 
         let extract_tg_uname = |raw: &str| -> Option<String> {
-            let mut s = raw.trim();
-            if s.is_empty() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
                 return None;
             }
+            let lower = trimmed.to_ascii_lowercase();
+            let mut s = lower.as_str();
             for prefix in [
                 "https://t.me/s/",
                 "http://t.me/s/",
@@ -5161,7 +5975,12 @@ impl Storage {
                 "t.me/s/",
                 "t.me/",
                 "https://telegram.me/",
+                "http://telegram.me/",
                 "telegram.me/",
+                "https://telegram.dog/",
+                "http://telegram.dog/",
+                "telegram.dog/",
+                "tg://resolve?domain=",
             ] {
                 if let Some(rest) = s.strip_prefix(prefix) {
                     s = rest;
@@ -5170,20 +5989,53 @@ impl Storage {
             }
             let first = s
                 .trim_start_matches('@')
-                .split(['/', '?', '#', ' '])
+                .split(['/', '?', '&', '#', ' '])
                 .next()
                 .unwrap_or("")
                 .trim();
-            if first.is_empty() || first.starts_with('+') {
+            if first.is_empty() || first.starts_with('+') || first == "joinchat" {
                 None
             } else {
-                Some(first.to_ascii_lowercase())
+                Some(first.to_string())
+            }
+        };
+
+        let normalize_invite_link = |raw: &str| -> Option<String> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            // 仅归一化私有邀请链接（+hash 或 joinchat/hash）以大小写保留 hash 部分
+            let rest = if let Some(pos) = lower.find("t.me/+") {
+                &trimmed[pos + "t.me/+".len()..]
+            } else if let Some(pos) = lower.find("t.me/joinchat/") {
+                &trimmed[pos + "t.me/joinchat/".len()..]
+            } else if let Some(pos) = lower.find("telegram.me/+") {
+                &trimmed[pos + "telegram.me/+".len()..]
+            } else if let Some(pos) = lower.find("telegram.me/joinchat/") {
+                &trimmed[pos + "telegram.me/joinchat/".len()..]
+            } else if let Some(pos) = lower.find("tg://join?invite=") {
+                &trimmed[pos + "tg://join?invite=".len()..]
+            } else {
+                return None;
+            };
+            let hash = rest
+                .split(['/', '?', '&', '#', ' '])
+                .next()
+                .unwrap_or("")
+                .trim();
+            if hash.is_empty() {
+                None
+            } else {
+                Some(hash.to_string())
             }
         };
 
         if let Ok(roles) = self.list_account_roles() {
             let enabled_roles: Vec<_> = roles.into_iter().filter(|r| r.enabled).collect();
             let mut role_acc_uname_gids: HashMap<(String, String), i64> = HashMap::new();
+            let mut role_acc_invite_gids: HashMap<(String, String), i64> = HashMap::new();
             let mut loaded_accs: HashSet<String> = HashSet::new();
             for r in &enabled_roles {
                 if r.invite_group_link.trim().is_empty() && r.collector_tg_channels.is_empty() {
@@ -5201,10 +6053,36 @@ impl Storage {
                                 role_acc_uname_gids
                                     .insert((clean_aid.to_string(), uname.to_ascii_lowercase()), g.id);
                             }
+                            if let Some(inv_hash) = normalize_invite_link(&g.link) {
+                                role_acc_invite_gids
+                                    .insert((clean_aid.to_string(), inv_hash), g.id);
+                            }
                         }
                     }
                 }
             }
+
+            let resolve_role_ref_gid = |clean_aid: &str, raw_ref: &str| -> Option<i64> {
+                let trimmed = raw_ref.trim();
+                if let Ok(num_gid) = trimmed.parse::<i64>() {
+                    if num_gid != 0 && num_gid != i64::MIN {
+                        return Some(num_gid);
+                    }
+                }
+                if let Some(inv_hash) = normalize_invite_link(trimmed) {
+                    if let Some(&gid) =
+                        role_acc_invite_gids.get(&(clean_aid.to_string(), inv_hash))
+                    {
+                        return Some(gid);
+                    }
+                }
+                if let Some(uname) = extract_tg_uname(trimmed) {
+                    if let Some(&gid) = role_acc_uname_gids.get(&(clean_aid.to_string(), uname)) {
+                        return Some(gid);
+                    }
+                }
+                None
+            };
 
             for r in enabled_roles {
                 let mut distinct_target_gids: Vec<i64> = Vec::new();
@@ -5222,20 +6100,12 @@ impl Storage {
                     for &gid in &distinct_target_gids {
                         push_reason(clean_aid, gid, format!("角色「{}」执行号", r.name));
                     }
-                    if let Some(inv_uname) = extract_tg_uname(&r.invite_group_link) {
-                        if let Some(&gid) =
-                            role_acc_uname_gids.get(&(clean_aid.to_string(), inv_uname))
-                        {
-                            push_reason(clean_aid, gid, format!("角色「{}」拉群目标", r.name));
-                        }
+                    if let Some(gid) = resolve_role_ref_gid(clean_aid, &r.invite_group_link) {
+                        push_reason(clean_aid, gid, format!("角色「{}」拉群目标", r.name));
                     }
                     for ch in &r.collector_tg_channels {
-                        if let Some(ch_uname) = extract_tg_uname(ch) {
-                            if let Some(&gid) =
-                                role_acc_uname_gids.get(&(clean_aid.to_string(), ch_uname))
-                            {
-                                push_reason(clean_aid, gid, format!("角色「{}」采集源", r.name));
-                            }
+                        if let Some(gid) = resolve_role_ref_gid(clean_aid, ch) {
+                            push_reason(clean_aid, gid, format!("角色「{}」采集源", r.name));
                         }
                     }
                 }
@@ -5253,22 +6123,105 @@ impl Storage {
             }
         }
 
-        if let Ok(tasks) = self.list_tasks(Some(&[crate::models::TaskKind::ChannelRelay])) {
+        if let Ok(tasks) = self.list_tasks(Some(&[
+            crate::models::TaskKind::ChannelRelay,
+            crate::models::TaskKind::AutoReply,
+            crate::models::TaskKind::DirectWatch,
+            crate::models::TaskKind::DirectKeyword,
+            crate::models::TaskKind::Broadcast,
+        ])) {
             for task in tasks {
-                if !matches!(task.status.as_str(), "执行中" | "正在停止" | "已中断，待继续") {
+                if exclude_task_id.is_some_and(|ex| task.id == ex) {
                     continue;
                 }
-                for (field, tag) in [("sources", "监听源"), ("targets", "发布群")] {
-                    if let Some(arr) = task.config.get(field).and_then(|v| v.as_array()) {
-                        for item in arr {
-                            let aid = item
-                                .get("account_id")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            let gid = item.get("group_id").and_then(|v| v.as_i64()).unwrap_or(0);
-                            push_reason(aid, gid, format!("实时搬运「{}」{tag}", task.name));
+                if !matches!(
+                    task.status.as_str(),
+                    "执行中" | "等待中" | "正在停止" | "已中断，待继续"
+                ) {
+                    continue;
+                }
+                match task.kind {
+                    crate::models::TaskKind::ChannelRelay => {
+                        for (field, tag) in [("sources", "监听源"), ("targets", "发布群")] {
+                            if let Some(arr) = task.config.get(field).and_then(|v| v.as_array()) {
+                                for item in arr {
+                                    let aid = item
+                                        .get("account_id")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("");
+                                    let gid =
+                                        item.get("group_id").and_then(|v| v.as_i64()).unwrap_or(0);
+                                    push_reason(aid, gid, format!("实时搬运「{}」{tag}", task.name));
+                                }
+                            }
                         }
                     }
+                    crate::models::TaskKind::AutoReply => {
+                        if let Some(arr) =
+                            task.config.get("group_targets").and_then(|v| v.as_array())
+                        {
+                            for item in arr {
+                                let aid = item
+                                    .get("account_id")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let gid =
+                                    item.get("group_id").and_then(|v| v.as_i64()).unwrap_or(0);
+                                push_reason(aid, gid, format!("自动回复「{}」群答疑", task.name));
+                            }
+                        }
+                    }
+                    crate::models::TaskKind::DirectWatch
+                    | crate::models::TaskKind::DirectKeyword => {
+                        let reader_aid = task
+                            .config
+                            .get("reader_account_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if !reader_aid.trim().is_empty() {
+                            let primary_gid = task
+                                .config
+                                .get("group_id")
+                                .and_then(|v| v.as_i64())
+                                .unwrap_or(0);
+                            push_reason(
+                                reader_aid,
+                                primary_gid,
+                                format!("群监听「{}」采集源", task.name),
+                            );
+                            if let Some(arr) =
+                                task.config.get("extra_groups").and_then(|v| v.as_array())
+                            {
+                                for pair in arr {
+                                    if let Some(gid) = pair
+                                        .as_array()
+                                        .and_then(|a| a.first())
+                                        .and_then(|v| v.as_i64())
+                                    {
+                                        push_reason(
+                                            reader_aid,
+                                            gid,
+                                            format!("群监听「{}」采集源", task.name),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    crate::models::TaskKind::Broadcast => {
+                        if let Some(arr) = task.config.get("targets").and_then(|v| v.as_array()) {
+                            for item in arr {
+                                let aid = item
+                                    .get("account_id")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let gid =
+                                    item.get("group_id").and_then(|v| v.as_i64()).unwrap_or(0);
+                                push_reason(aid, gid, format!("运行中群发「{}」", task.name));
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -5546,6 +6499,35 @@ impl Storage {
             self.set_meta_value("bot_chat_messages_json", &raw)?;
         }
         Ok((marked, threads.len()))
+    }
+
+    /// 普通群升级超级群后，将持久化 Bot 客服聊天记录的 `chat_id` 原子改绑为新超级群 ID，防止客服会话分裂成两条记录。
+    pub fn migrate_bot_chat_messages_chat_id(
+        &self,
+        bot_id: &str,
+        old_chat_id: i64,
+        new_chat_id: i64,
+    ) -> AppResult<usize> {
+        if old_chat_id == 0 || new_chat_id == 0 || old_chat_id == new_chat_id {
+            return Ok(0);
+        }
+        let _guard = Self::bot_chat_messages_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut list = self.load_bot_chat_messages_unlocked();
+        let mut updated = 0usize;
+        for m in &mut list {
+            if m.bot_id == bot_id && m.chat_id == old_chat_id {
+                m.chat_id = new_chat_id;
+                updated += 1;
+            }
+        }
+        if updated > 0 {
+            let raw = serde_json::to_string(&list)
+                .map_err(|e| AppError::internal(format!("序列化 Bot 聊天迁移结果失败: {e}")))?;
+            self.set_meta_value("bot_chat_messages_json", &raw)?;
+        }
+        Ok(updated)
     }
 
     pub fn delete_bot_chat_messages_for_bot(&self, bot_id: &str) -> AppResult<usize> {

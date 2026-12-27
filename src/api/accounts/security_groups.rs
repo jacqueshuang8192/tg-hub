@@ -138,6 +138,19 @@ pub async fn start_restriction_check(
     Ok(Json(task))
 }
 
+/// 读取指定账号近 7 日因禁言/拒发被自动记入跳过账本的群组映射（`group_id -> reason`）。
+pub(crate) fn account_write_blocks_map(
+    storage: &crate::storage::Storage,
+    account_id: &str,
+) -> std::collections::HashMap<String, String> {
+    storage
+        .get_engage_write_blocks()
+        .into_iter()
+        .filter(|((aid, _), _)| aid == account_id)
+        .map(|((_, gid), (_, reason))| (gid.to_string(), reason))
+        .collect()
+}
+
 /// 读取账号已加入群组缓存（若无缓存可调用 POST 刷新接口从 Telegram 实时拉取）。
 pub async fn get_joined_groups(
     State(state): State<AppState>,
@@ -149,6 +162,7 @@ pub async fn get_joined_groups(
         .get_account(&id)?
         .ok_or_else(|| AppError::not_found("账号不存在"))?;
     principal.ensure_account_access(&acc)?;
+    let write_blocks = account_write_blocks_map(&state.storage, &acc.id);
     let cached = state.storage.get_joined_groups_cache(&id)?;
     match cached {
         Some((fetched_at, complete, note, groups)) => Ok(Json(json!({
@@ -156,14 +170,16 @@ pub async fn get_joined_groups(
             "fetched_at": fetched_at,
             "complete": complete,
             "note": note,
-            "groups": groups
+            "groups": groups,
+            "write_blocks": write_blocks
         }))),
         None => Ok(Json(json!({
             "cached": false,
             "fetched_at": "",
             "complete": false,
             "note": "尚未读取，请点击刷新群组/频道",
-            "groups": []
+            "groups": [],
+            "write_blocks": write_blocks
         }))),
     }
 }
@@ -223,12 +239,14 @@ pub async fn refresh_joined_groups(
         };
     let (saved_complete, final_note, final_groups) =
         save_joined_groups_preserving_complete(&state.storage, &acc.id, complete, &note, groups)?;
+    let write_blocks = account_write_blocks_map(&state.storage, &acc.id);
     Ok(Json(json!({
         "cached": true,
         "fetched_at": now_str(),
         "complete": saved_complete,
         "note": final_note,
-        "groups": final_groups
+        "groups": final_groups,
+        "write_blocks": write_blocks
     })))
 }
 
@@ -661,15 +679,19 @@ pub async fn batch_refresh_groups(
                     })
                     .await;
                     match save_res {
-                        Ok(Ok((saved_complete, final_note, final_groups))) => Some(json!({
-                            "account_id": acc.id,
-                            "ok": saved_complete,
-                            "count": final_groups.len(),
-                            "fetched_at": now_str(),
-                            "complete": saved_complete,
-                            "note": final_note,
-                            "groups": final_groups,
-                        })),
+                        Ok(Ok((saved_complete, final_note, final_groups))) => {
+                            let write_blocks = account_write_blocks_map(&storage, &acc.id);
+                            Some(json!({
+                                "account_id": acc.id,
+                                "ok": saved_complete,
+                                "count": final_groups.len(),
+                                "fetched_at": now_str(),
+                                "complete": saved_complete,
+                                "note": final_note,
+                                "groups": final_groups,
+                                "write_blocks": write_blocks,
+                            }))
+                        }
                         Ok(Err(e)) => Some(json!({
                             "account_id": acc.id,
                             "ok": false,
@@ -2256,6 +2278,16 @@ pub async fn start_warmup_task(
     {
         return Err(AppError::bad_request(
             "养号毕业规则中的移除或晋升标签格式无效（请勿仅包含 # 或控制字符）",
+        ));
+    }
+    if cfg.graduate_after_runs > 0
+        && !cfg.graduate_remove_tag.is_empty()
+        && cfg
+            .graduate_remove_tag
+            .eq_ignore_ascii_case(&cfg.graduate_add_tag)
+    {
+        return Err(AppError::bad_request(
+            "养号毕业移除标签与晋升标签不能相同（移除并晋升同一标签会形成无效自循环）",
         ));
     }
     if cfg.graduate_after_runs > 0 && principal.is_account_scoped() {

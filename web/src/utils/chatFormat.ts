@@ -93,3 +93,80 @@ export function shortTime(full: string): string {
 export function msgClock(full: string): string {
   return full.length >= 16 ? full.slice(11, 16) : full
 }
+
+/** 将 CRM 全渠道客户跟进时间线事件类型映射为语义配色圆点与中文标签，在三端（线索池 / 收件箱 / Bot 客服台）统一展示。 */
+export function timelineEventMeta(eventType?: string): {
+  label: string
+  dotClass: string
+  badgeClass: string
+} {
+  const k = (eventType || '').trim().toLowerCase()
+  if (k === 'direct_failed') {
+    return {
+      label: '私信拒收',
+      dotClass: 'bg-rose-500',
+      badgeClass: 'bg-rose-500/15 text-rose-700 dark:text-rose-300',
+    }
+  }
+  if (k === 'invite_unreachable') {
+    return {
+      label: '拉群失效',
+      dotClass: 'bg-rose-500',
+      badgeClass: 'bg-rose-500/15 text-rose-700 dark:text-rose-300',
+    }
+  }
+  if (k === 'invite_already_in_group') {
+    return {
+      label: '已在目标群',
+      dotClass: 'bg-emerald-500',
+      badgeClass: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300',
+    }
+  }
+  if (k === 'invite_privacy_skipped') {
+    return {
+      label: '隐私待私信',
+      dotClass: 'bg-indigo-500',
+      badgeClass: 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300',
+    }
+  }
+  if (k === 'role_invited' || k === 'group_invited') {
+    return {
+      label: '拉群入群',
+      dotClass: 'bg-emerald-500',
+      badgeClass: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300',
+    }
+  }
+  if (k === 'hygiene_merge') {
+    return {
+      label: '去重合并',
+      dotClass: 'bg-violet-500',
+      badgeClass: 'bg-violet-500/15 text-violet-700 dark:text-violet-300',
+    }
+  }
+  if (k.startsWith('bot')) {
+    return {
+      label: 'Bot 互动',
+      dotClass: 'bg-sky-500',
+      badgeClass: 'bg-sky-500/15 text-sky-700 dark:text-sky-300',
+    }
+  }
+  if (k.includes('status') || k.includes('stage')) {
+    return {
+      label: '阶段变更',
+      dotClass: 'bg-amber-500',
+      badgeClass: 'bg-amber-500/15 text-amber-800 dark:text-amber-300',
+    }
+  }
+  if (k === 'note' || k === 'manual') {
+    return {
+      label: '人工备注',
+      dotClass: 'bg-slate-400',
+      badgeClass: 'bg-[var(--surface-alt)] text-[var(--muted)]',
+    }
+  }
+  return {
+    label: '触达跟进',
+    dotClass: 'bg-[var(--accent)]',
+    badgeClass: 'bg-[var(--accent-soft)] text-[var(--accent)]',
+  }
+}

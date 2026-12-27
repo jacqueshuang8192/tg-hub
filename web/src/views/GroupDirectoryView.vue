@@ -148,11 +148,13 @@ const liveSummary = computed(() => {
   let overlapping = 0
   let lowHealth = 0
   let tagged = 0
+  let writeBlocked = 0
   for (const e of list) {
     if (e.can_post_any) postable += 1
     if (e.covered_accounts.length >= 2) overlapping += 1
     if (e.sent_ok + e.sent_fail >= 2 && (e.success_rate_pct ?? 100) < 60) lowHealth += 1
     if ((e.tags || []).length > 0) tagged += 1
+    if (e.covered_accounts.some((c) => Boolean(c.write_blocked_reason))) writeBlocked += 1
   }
   return {
     total_groups: list.length,
@@ -160,6 +162,7 @@ const liveSummary = computed(() => {
     overlapping_groups: overlapping,
     low_health_groups: lowHealth,
     tagged_groups: tagged,
+    write_blocked_groups: writeBlocked,
   }
 })
 
@@ -173,6 +176,7 @@ const scopeFilter = ref<
   | 'channels'
   | 'forum'
   | 'low_health'
+  | 'write_blocked'
   | 'tagged'
   | 'untagged'
 >('all')
@@ -1769,6 +1773,12 @@ const filtered = computed(() => {
     ) {
       return false
     }
+    if (
+      scopeFilter.value === 'write_blocked' &&
+      !e.covered_accounts.some((c) => Boolean(c.write_blocked_reason))
+    ) {
+      return false
+    }
     if (scopeFilter.value === 'tagged' && (e.tags || []).length === 0) return false
     if (scopeFilter.value === 'untagged' && (e.tags || []).length > 0) return false
     if (tagFilter.value && !(e.tags || []).includes(tagFilter.value)) return false
@@ -1845,6 +1855,88 @@ function selectAllFiltered() {
   const next = new Set(selectedIds.value)
   for (const e of filtered.value) next.add(e.group_id)
   selectedIds.value = next
+}
+
+const clearingWriteBlockKey = ref('')
+const batchClearingWriteBlocks = ref(false)
+
+const selectedWriteBlockedEntries = computed(() =>
+  selectedEntries.value.filter((e) => groupWriteBlockedAccounts(e).length > 0),
+)
+
+async function batchClearSelectedWriteBlocks() {
+  const targets = selectedWriteBlockedEntries.value
+  if (targets.length === 0 || batchClearingWriteBlocks.value || clearingWriteBlockKey.value) return
+  const pairTotal = targets.reduce((acc, e) => acc + groupWriteBlockedAccounts(e).length, 0)
+  const ok = await askConfirm({
+    title: '批量解除所选群禁言跳过标记',
+    message: `确定一次性解除 ${targets.length} 个已选群组共 ${pairTotal} 条近 7 日禁言/拒发跳过记录吗？解除后这些群组将重新恢复参与群发、角色与搬运调度。`,
+    confirmText: `批量解除 (${pairTotal})`,
+  })
+  if (!ok || isUnmounted) return
+  batchClearingWriteBlocks.value = true
+  try {
+    let totalCleared = 0
+    let failedGroups = 0
+    for (const e of targets) {
+      if (isUnmounted) break
+      try {
+        const res = await api.clearGroupWriteBlocks(e.group_id)
+        totalCleared += Number(res.cleared || 0)
+      } catch {
+        failedGroups += 1
+      }
+    }
+    if (isUnmounted) return
+    toast(
+      failedGroups > 0
+        ? `已解除 ${totalCleared} 条禁言跳过标记（${failedGroups} 个群清理失败）`
+        : `已批量解除 ${targets.length} 个群共 ${totalCleared} 条禁言跳过标记`,
+      failedGroups > 0 ? 'info' : 'success',
+    )
+    await loadDirectory(true)
+  } finally {
+    if (!isUnmounted) batchClearingWriteBlocks.value = false
+  }
+}
+
+function groupWriteBlockedAccounts(e: GroupDirectoryEntry): GroupCoverageAccount[] {
+  return (e.covered_accounts || []).filter((c) => Boolean(c.write_blocked_reason))
+}
+
+function groupWriteBlockTooltip(e: GroupDirectoryEntry): string {
+  const blocked = groupWriteBlockedAccounts(e)
+  if (blocked.length === 0) return ''
+  const detail = blocked
+    .slice(0, 4)
+    .map((c) => `${c.account_label}: ${c.write_blocked_reason}`)
+    .join('；')
+  return `近 7 日在群发或活跃角色中被禁言/拒发，已自动避让：${detail}${blocked.length > 4 ? ` 等 ${blocked.length} 个号` : ''}（点击解除跳过）`
+}
+
+async function clearGroupWriteBlock(e: GroupDirectoryEntry, cov?: GroupCoverageAccount) {
+  const key = `${e.group_id}:${cov?.account_id || '*'}`
+  if (clearingWriteBlockKey.value) return
+  const ok = await askConfirm({
+    title: cov ? '解除单号禁言跳过标记' : '解除该群全部禁言跳过标记',
+    message: cov
+      ? `确定解除「${cov.account_label}」在群「${e.title}」的近 7 日禁言/拒发跳过记录吗？（原因：${cov.write_blocked_reason}）`
+      : `确定解除群「${e.title}」下全部 ${groupWriteBlockedAccounts(e).length} 个受权账号的近 7 日禁言/拒发跳过记录吗？解除后将重新参与群发与角色活跃调度。`,
+    confirmText: '确认解除',
+    danger: false,
+  })
+  if (!ok) return
+  clearingWriteBlockKey.value = key
+  try {
+    const res = await api.clearGroupWriteBlocks(e.group_id, cov?.account_id)
+    if (isUnmounted) return
+    toast(`已解除 ${res.cleared} 条禁言跳过标记`, 'success')
+    await loadDirectory(true)
+  } catch (err: any) {
+    if (!isUnmounted) toast(err?.message || '解除禁言跳过标记失败', 'error')
+  } finally {
+    clearingWriteBlockKey.value = ''
+  }
 }
 
 function parseTags(raw: string): string[] {
@@ -2587,7 +2679,10 @@ function exportDirectoryCsv() {
     e.participants_count ?? '',
     e.covered_accounts.length,
     e.covered_accounts
-      .map((c) => `${c.account_label}(${c.status}${c.is_creator ? ',群主' : ''}${c.can_post ? ',可发' : ',只读'})`)
+      .map(
+        (c) =>
+          `${c.account_label}(${c.status}${c.is_creator ? ',群主' : ''}${c.write_blocked_reason ? ',近7日禁言' : c.can_post ? ',可发' : ',只读'})`,
+      )
       .join(' | '),
     e.can_post_any ? '是' : '否',
     e.sent_ok,
@@ -2615,7 +2710,7 @@ function exportDirectoryCsv() {
 <template>
   <div class="space-y-3.5">
     <!-- 顶部 KPI 概览卡 -->
-    <div class="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
+    <div class="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
       <button
         type="button"
         class="card cursor-pointer p-3.5 text-left transition hover:border-[var(--accent)]"
@@ -2654,6 +2749,21 @@ function exportDirectoryCsv() {
         <div class="text-[11.5px] text-[var(--muted)]">低成功率预警 (&lt;60%)</div>
         <div class="mt-1 tabular-nums text-xl font-bold text-rose-600 dark:text-rose-400">
           {{ liveSummary.low_health_groups }}
+        </div>
+      </button>
+      <button
+        type="button"
+        class="card cursor-pointer p-3.5 text-left transition hover:border-[var(--accent)]"
+        :class="scopeFilter === 'write_blocked' ? 'ring-1 ring-rose-500' : ''"
+        title="近 7 日在批量群发或活跃角色中被 Telegram 拒绝发言的群组（系统已自动降级避让，点击可筛查并一键解除）"
+        @click="scopeFilter = scopeFilter === 'write_blocked' ? 'all' : 'write_blocked'"
+      >
+        <div class="text-[11.5px] text-[var(--muted)]">近7日禁言拒发</div>
+        <div
+          class="mt-1 tabular-nums text-xl font-bold"
+          :class="liveSummary.write_blocked_groups > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-[var(--ink)]'"
+        >
+          {{ liveSummary.write_blocked_groups }}
         </div>
       </button>
       <button
@@ -2880,6 +2990,7 @@ function exportDirectoryCsv() {
                 { value: 'channels', label: '仅频道' },
                 { value: 'forum', label: '仅话题群 (Forum)' },
                 { value: 'low_health', label: '低成功率 (<60%)' },
+                { value: 'write_blocked', label: `近7日禁言拒发 (${liveSummary.write_blocked_groups})` },
                 { value: 'tagged', label: '已打业务标签' },
                 { value: 'untagged', label: '尚未打标' },
               ]"
@@ -3001,6 +3112,15 @@ function exportDirectoryCsv() {
           >
             <Shield class="h-3 w-3 text-emerald-600" />
             批量群安全策略
+          </button>
+          <button
+            v-if="selectedWriteBlockedEntries.length > 0"
+            class="btn btn-xs text-rose-600 dark:text-rose-400"
+            :disabled="batchClearingWriteBlocks || Boolean(clearingWriteBlockKey)"
+            title="一次性解除所选群组的近 7 日禁言/拒发跳过标记"
+            @click="batchClearSelectedWriteBlocks"
+          >
+            {{ batchClearingWriteBlocks ? '解除中…' : `解除禁言跳过 (${selectedWriteBlockedEntries.length}群)` }}
           </button>
           <button
             class="btn btn-danger btn-xs"
@@ -3196,12 +3316,24 @@ function exportDirectoryCsv() {
                 <div class="tabular-nums text-xs font-medium text-[var(--ink)]">
                   {{ e.participants_count != null ? `${e.participants_count.toLocaleString()} 人` : '人数未知' }}
                 </div>
-                <span
-                  class="badge mt-0.5 !text-[10.5px]"
-                  :class="e.can_post_any ? 'badge-green' : 'badge-gray'"
-                >
-                  {{ e.can_post_any ? '允许发言' : '只读/禁言' }}
-                </span>
+                <div class="mt-0.5 flex flex-wrap items-center gap-1">
+                  <span
+                    class="badge !text-[10.5px]"
+                    :class="e.can_post_any ? 'badge-green' : 'badge-gray'"
+                  >
+                    {{ e.can_post_any ? '允许发言' : '只读/禁言' }}
+                  </span>
+                  <button
+                    v-if="groupWriteBlockedAccounts(e).length > 0"
+                    type="button"
+                    class="cursor-pointer rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-rose-700 transition hover:bg-rose-500/25 disabled:opacity-50 dark:text-rose-300"
+                    :disabled="clearingWriteBlockKey === `${e.group_id}:*`"
+                    :title="groupWriteBlockTooltip(e)"
+                    @click="clearGroupWriteBlock(e)"
+                  >
+                    禁言跳过 {{ groupWriteBlockedAccounts(e).length }} 号
+                  </button>
+                </div>
               </td>
               <td>
                 <button
@@ -3827,7 +3959,24 @@ function exportDirectoryCsv() {
               <span class="badge" :class="c.status === '可用' ? 'badge-green' : 'badge-gray'">
                 {{ c.status }}
               </span>
-              <span class="badge" :class="c.can_post ? 'badge-blue' : 'badge-gray'">
+              <template v-if="c.write_blocked_reason">
+                <span
+                  class="rounded bg-rose-500/15 px-1.5 py-0.5 text-[10.5px] font-semibold text-rose-700 dark:text-rose-300"
+                  :title="`近 7 日禁言/拒发跳过原因：${c.write_blocked_reason}`"
+                >
+                  近7日禁言拒发
+                </span>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-xs !px-1.5 !py-0.5 !text-[10.5px] text-rose-600 hover:text-rose-700 dark:text-rose-300"
+                  :disabled="clearingWriteBlockKey === `${liveInspectEntry.group_id}:${c.account_id}`"
+                  title="手动解除该账号在本群的 7 日禁言跳过标记"
+                  @click="clearGroupWriteBlock(liveInspectEntry, c)"
+                >
+                  解除跳过
+                </button>
+              </template>
+              <span v-else class="badge" :class="c.can_post ? 'badge-blue' : 'badge-gray'">
                 {{ c.can_post ? '可发言' : '只读' }}
               </span>
               <span v-if="c.is_creator" class="badge badge-amber">群主</span>

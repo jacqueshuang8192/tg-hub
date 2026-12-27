@@ -3214,6 +3214,9 @@ pub(crate) async fn run_auto_reply(
                                     }
                                 }
                                 task.succeeded = task.succeeded.saturating_add(1);
+                                let _ = mgr
+                                    .storage
+                                    .clear_engage_write_blocks(&[(sess.account_id.clone(), gt.group_id)]);
                                 record_auto_reply_rule_hit(
                                     &mgr.storage,
                                     &rule.id,
@@ -3309,14 +3312,24 @@ pub(crate) async fn run_auto_reply(
                                         });
                                     } else {
                                         sess.group_peers.retain(|(g, _)| g.group_id != gt.group_id);
+                                        let _ = mgr.storage.record_engage_write_block(
+                                            &sess.account_id,
+                                            gt.group_id,
+                                            &err_msg,
+                                        );
                                     }
                                     mgr.append_log(
                                         &sess.phone,
                                         "群聊自动答疑",
                                         "跳过",
                                         &format!(
-                                            "群「{}」禁言或无发言权限（{err_msg}），已移出本号群聊答疑监听列表",
-                                            gt.group_title
+                                            "群「{}」禁言或无发言权限（{err_msg}），已移出本号群聊答疑监听列表{}",
+                                            gt.group_title,
+                                            if is_topic_only_loss_note(&err_msg) {
+                                                ""
+                                            } else {
+                                                "并同步记入7日禁言账本"
+                                            }
                                         ),
                                     );
                                     group_batch_completed = false;

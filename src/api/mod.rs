@@ -120,6 +120,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/proxies/batch-note", post(system::batch_update_proxy_note))
         .route("/proxies/batch-delete", post(system::batch_delete_proxies))
         .route("/proxies/probe-exit-ips", post(system::probe_proxy_exit_ips))
+        .route("/proxies/patrol-now", post(system::patrol_proxies_now))
         .route(
             "/proxies/{id}",
             patch(system::update_proxy).delete(system::delete_proxy),
@@ -260,6 +261,11 @@ pub fn build_router(state: AppState) -> Router {
             post(roles::batch_toggle_account_roles_handler),
         )
         .route("/roles/export", get(roles::export_account_roles_handler))
+        .route("/roles/ai-scripts", post(roles::generate_role_engage_scripts_handler))
+        .route(
+            "/roles/schedule-timeline",
+            get(roles::role_schedule_timeline_handler),
+        )
         .route("/roles/import", post(roles::import_account_roles_handler))
         .route("/roles/drafts", get(roles::list_role_digest_drafts_handler))
         .route(
@@ -292,6 +298,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/roles/{id}/invite-ledger",
             delete(roles::clear_role_invite_ledger_handler),
+        )
+        .route(
+            "/roles/{id}/engage-memory",
+            delete(roles::clear_role_engage_memory_handler),
+        )
+        .route(
+            "/roles/{id}/write-blocks",
+            delete(roles::clear_role_write_blocks_handler),
         )
         .route("/accounts/engage", post(growth::start_engage_task))
         .route("/accounts/appeal-restriction", post(growth::start_spam_appeal_task))
@@ -543,6 +557,7 @@ pub fn build_router(state: AppState) -> Router {
             post(groups::batch_group_security_handler),
         )
         .route("/groups/directory/tags/manage", post(groups::manage_group_tag))
+        .route("/groups/directory/write-blocks", delete(groups::clear_group_write_blocks_handler))
         .route("/groups/directory/{group_id}/meta", axum::routing::put(groups::save_group_meta))
         .route("/groups/parse", post(groups::parse_links))
         .route("/groups/precheck", post(groups::precheck_links))
@@ -730,6 +745,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/direct/leads/tags/manage", post(direct::manage_lead_pool_tag))
         .route("/direct/leads/import", post(direct::import_lead_pool))
         .route("/direct/leads/delete", post(direct::delete_lead_pool))
+        .route("/direct/leads/hygiene", post(direct::lead_pool_hygiene_handler))
         .route("/direct/leads/export", get(direct::export_lead_pool_csv))
         .route("/direct/leads/{user_id}", patch(direct::update_lead_pool_item))
         .route(

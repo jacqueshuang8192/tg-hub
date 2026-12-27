@@ -490,6 +490,11 @@ body::before {
     border-color: var(--accent-ring);
     color: var(--accent);
   }
+  .badge-purple {
+    background: rgba(124, 58, 237, 0.11);
+    border-color: rgba(124, 58, 237, 0.22);
+    color: #6d28d9;
+  }
   .badge-gray {
     background: var(--surface-alt);
     border-color: var(--line-subtle);
@@ -702,6 +707,11 @@ html.dark .badge-blue {
   background: rgba(20, 184, 154, 0.18);
   border-color: rgba(20, 184, 154, 0.3);
   color: #5eead4;
+}
+html.dark .badge-purple {
+  background: rgba(139, 92, 246, 0.18);
+  border-color: rgba(139, 92, 246, 0.32);
+  color: #c4b5fd;
 }
 html.dark .modal-backdrop {
   background: rgba(6, 7, 9, 0.72);

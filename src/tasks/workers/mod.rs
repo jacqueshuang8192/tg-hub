@@ -25,29 +25,42 @@ pub(crate) use account_tasks::{
     seed_username_check_state, should_preserve_dead_status_on_login_check,
 };
 #[cfg(test)]
-pub(crate) use direct_tasks::{extract_skipped_direct_list_usernames, select_followup_step_text};
+pub(crate) use direct_tasks::{
+    apply_direct_failure_crm_feedback, extract_skipped_direct_list_usernames,
+    select_followup_step_text,
+};
+#[cfg(test)]
+pub(crate) use growth_ops_tasks::{
+    apply_invite_skip_crm_feedback, is_invite_group_write_block_rpc,
+    is_invite_privacy_dm_fallback_rpc, record_invite_crm_outcome,
+};
 #[cfg(test)]
 pub(crate) use group_tasks::{
-    extract_mute_archive_skip_gids, resolve_mute_archive_target_ids, run_join_groups,
-    run_leave_groups, run_sync_groups, sync_groups_item_outcome,
+    cleanup_left_groups_local_state, extract_mute_archive_skip_gids,
+    resolve_mute_archive_target_ids, run_join_groups, run_leave_groups, run_sync_groups,
+    sync_groups_item_outcome,
 };
 #[cfg(test)]
 pub(crate) use profile_tasks::{
     build_per_account_profile_plan, profile_edit_summary_state, run_profile_edit,
 };
 
+pub(crate) use relay_tasks::find_relay_write_blocked_targets;
+#[cfg(test)]
+pub(crate) use relay_tasks::rewrite_bot_relay_target_for_migration;
 pub use auto_reply_tasks::{
     AutoReplyTaskConfig, load_auto_reply_rule_stats, match_group_auto_reply_rule,
     reset_auto_reply_rule_stats,
 };
+pub(crate) use auto_reply_tasks::{is_permanent_group_loss_note, is_topic_only_loss_note};
 #[cfg(test)]
 pub(crate) use auto_reply_tasks::{
     AUTO_REPLY_MAX_INLINE_WAIT_SECS, advance_dm_watermark, apply_rule_crm_and_assign_actions,
     apply_rule_crm_and_assign_actions_with_admin, commit_dm_poll_watermarks,
     compute_poll_flood_backoff_secs, effective_auto_reply_read_max_id,
     group_auto_reply_cooldown_rule_key,
-    is_fatal_auto_reply_error, is_permanent_group_loss_note, is_pre_startup_dm_message,
-    is_topic_only_loss_note, message_matches_forum_topic, prune_cooldown_cache,
+    is_fatal_auto_reply_error, is_pre_startup_dm_message,
+    message_matches_forum_topic, prune_cooldown_cache,
     read_auto_reply_media_limited, record_auto_reply_rule_hit, render_auto_reply_static_text,
     resolve_auto_reply_assignee_with_admin, run_auto_reply, should_commit_group_auto_reply_poll,
     should_send_ar_off_hours_reply, should_skip_auto_reply_user, should_stop_dm_backfill,
@@ -58,14 +71,16 @@ pub(crate) use broadcast_tasks::{
     collect_previous_msg_ids_to_delete, count_live_capped_accounts,
     exclude_broadcast_target_after_failure, is_broadcast_round_fully_skipped,
     is_target_assigned_in_round, is_target_assigned_in_round_with_capped,
-    is_target_assigned_in_round_with_exclusions, quota_pause_item_state, run_broadcast,
+    is_target_assigned_in_round_with_exclusions, quota_pause_item_state,
+    resolve_broadcast_auto_leave_guard, run_broadcast,
 };
 pub(crate) use direct_tasks::parse_direct_list_target;
 #[cfg(test)]
 pub(crate) use direct_tasks::{
     BoundedSeenSet, DirectSendGate, direct_task_final_status, evaluate_direct_send_gate,
-    is_own_direct_pool_uid, precheck_direct_send_gate, run_direct,
-    should_release_dedup_on_direct_outcome, should_retry_direct_recipient_on_sender_failover,
+    evaluate_direct_send_gate_with_options, is_own_direct_pool_uid, precheck_direct_send_gate,
+    precheck_direct_send_gate_with_options, run_direct, should_release_dedup_on_direct_outcome,
+    should_retry_direct_recipient_on_sender_failover,
 };
 pub use growth_ops_tasks::{
     CleanDialogsTaskConfig, InviteGroupTaskConfig, PostEngageTaskConfig, SpamAppealTaskConfig,
@@ -102,9 +117,10 @@ pub(crate) use relay_tasks::{
 pub use warmup_tasks::{WarmupTaskConfig, prune_warmup_runs_for_accounts};
 #[cfg(test)]
 pub(crate) use warmup_tasks::{
-    canonical_p2p_pair_key, extract_completed_p2p_state, p2p_succeeded_participant_indices,
-    record_warmup_success_and_maybe_graduate, should_graduate_in_warmup_phase1, run_warmup,
-    sanitize_non_empty_pool, should_count_warmup_account_success,
+    canonical_p2p_pair_key, extract_completed_p2p_state, is_account_healthy_for_warmup_graduation,
+    p2p_succeeded_participant_indices, record_warmup_success_and_maybe_graduate,
+    should_graduate_in_warmup_phase1, run_warmup, sanitize_non_empty_pool,
+    should_count_warmup_account_success,
 };
 pub(crate) use warmup_tasks::{
     clean_channel_username, is_telegram_reserved_path_segment, resolve_warmup_account_ids,
@@ -387,6 +403,9 @@ pub struct DirectTaskConfig {
     /// 受控二次追单模式（Follow-up）：跳过一次性已发防重锁，但仍严格拦截黑名单以及 CRM 中已回复/已转化/已忽略的客户，成功发送后自动递增 `follow_up_count`
     #[serde(default)]
     pub followup_mode: bool,
+    /// 在二次追单模式下同时允许唤醒 CRM 状态为 `replied`（已回复但沉默超阈值、尚未转化）的升温客户（仍严格拦截黑名单与 `converted`/`ignored`）
+    #[serde(default)]
+    pub followup_include_replied: bool,
     /// 多步递进追单话术（Drip 序列，按线索当前 `follow_up_count` 匹配对应阶段文案：0→第1次追单，1→第2次追单……留空阶段自动回退主文案）
     #[serde(default)]
     pub followup_step_texts: Vec<String>,

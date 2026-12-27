@@ -9,7 +9,9 @@
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
+  AlertTriangle,
   Ban,
+  Bot,
   CheckCircle2,
   Clock,
   Database,
@@ -19,10 +21,12 @@ import {
   ShieldCheck,
   Sparkles,
   UserPlus,
+  Users,
   X,
 } from 'lucide-vue-next'
 import {
   api,
+  type CustomerCrossTouchpoints,
   type DialogNoteRecord,
   type DialogSummary,
   type InboxSummaryResult,
@@ -31,6 +35,7 @@ import {
   type LeadTimelineEvent,
 } from '../../api/client'
 import { askConfirm, store, toast } from '../../stores/app'
+import { timelineEventMeta } from '../../utils/chatFormat'
 import AppSelect from '../AppSelect.vue'
 
 const props = defineProps<{
@@ -41,6 +46,7 @@ const props = defineProps<{
   intentScore?: number
   timelineCount?: number
   recentTimeline?: LeadTimelineEvent[]
+  crossTouchpoints?: CustomerCrossTouchpoints | null
   blacklisted?: boolean
   loadingActiveLead: boolean
   isPrivateCustomer: boolean
@@ -59,6 +65,8 @@ const emit = defineEmits<{
     payload: { intentScore: number; timelineCount: number; recentTimeline: LeadTimelineEvent[] },
   ): void
   (e: 'handoff-role-inviter'): void
+  (e: 'jump-account', payload: { accountId: string; dialogId: number }): void
+  (e: 'jump-bot', payload: { botId: string; chatId: number }): void
   (e: 'blacklisted-changed', val: boolean): void
   (e: 'open-in-crm'): void
   (e: 'reload-lead', userId: number): void
@@ -471,6 +479,20 @@ const displayIntentScore = computed(
 const displayTimelineCount = computed(
   () => props.timelineCount ?? props.activeLead?.timeline_count ?? (props.recentTimeline?.length || 0),
 )
+const hasCrossCollisions = computed(() => {
+  const ct = props.crossTouchpoints
+  if (!ct) return false
+  return (
+    (ct.other_accounts?.length || 0) > 0 ||
+    (ct.other_bots?.length || 0) > 0 ||
+    ct.dm_dedup_status === 'sent'
+  )
+})
+function dialogNoteStatusText(status: string): string {
+  if (status === 'following') return '跟进中'
+  if (status === 'resolved') return '已结单'
+  return '待跟进'
+}
 function scoreBadgeClass(score: number): string {
   if (score >= 75) return 'badge-green'
   if (score >= 45) return 'badge-amber'
@@ -630,6 +652,52 @@ function scoreBadgeClass(score: number): string {
     </div>
   </div>
 
+  <!-- 跨号 / 跨 Bot 防撞单触达预警条（防多客服/多账号/多 Bot 重复营销同一客户） -->
+  <div
+    v-if="isPrivateCustomer && hasCrossCollisions && crossTouchpoints"
+    class="flex flex-wrap items-center gap-1.5 border-b border-amber-500/25 bg-amber-500/8 px-4 py-1.5 text-[11px] text-amber-900 dark:text-amber-200"
+  >
+    <span class="inline-flex shrink-0 items-center gap-1 font-semibold text-amber-700 dark:text-amber-300">
+      <AlertTriangle class="h-3 w-3" />
+      防撞单 · 多渠道触达
+    </span>
+    <button
+      v-for="oa in crossTouchpoints.other_accounts"
+      :key="`oa_${oa.account_id}`"
+      type="button"
+      class="inline-flex cursor-pointer items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-900 transition hover:bg-amber-500/25 dark:text-amber-100"
+      :title="`其他个人号已跟进此客户：${oa.account_label} · ${dialogNoteStatusText(oa.status)}${oa.assignee ? ` (${oa.assignee})` : ''}${oa.note_preview ? ` · ${oa.note_preview}` : ''}，点击切换查看该号会话`"
+      @click="emit('jump-account', { accountId: oa.account_id, dialogId: dialog.dialog_id })"
+    >
+      <Users class="h-2.5 w-2.5" />
+      {{ oa.account_label }}
+      <span class="opacity-80">· {{ dialogNoteStatusText(oa.status) }}{{ oa.assignee ? `(${oa.assignee})` : '' }}</span>
+    </button>
+    <button
+      v-for="ob in crossTouchpoints.other_bots"
+      :key="`ob_${ob.bot_id}`"
+      type="button"
+      class="inline-flex cursor-pointer items-center gap-1 rounded bg-blue-500/14 px-1.5 py-0.5 text-[10.5px] font-medium text-blue-800 transition hover:bg-blue-500/24 dark:text-blue-200"
+      :title="`托管 Bot 已触达此客户：${ob.bot_name}${ob.bot_username ? ` (@${ob.bot_username})` : ''} · 消息 ${ob.message_count} 条，点击直达 Bot 客服会话`"
+      @click="emit('jump-bot', { botId: ob.bot_id, chatId: dialog.dialog_id })"
+    >
+      <Bot class="h-2.5 w-2.5" />
+      {{ ob.bot_name }}
+      <span v-if="ob.unread_count > 0" class="rounded bg-rose-500 px-1 text-[9.5px] font-bold text-white tabular-nums">
+        {{ ob.unread_count }} 未读
+      </span>
+      <span v-else-if="ob.message_count > 0" class="opacity-80 tabular-nums">· {{ ob.message_count }}条</span>
+      <span v-else class="opacity-80">· 已订阅</span>
+    </button>
+    <span
+      v-if="crossTouchpoints.dm_dedup_status === 'sent'"
+      class="rounded bg-[var(--surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--muted)]"
+      title="该用户位于全局私信防重账本（曾通过批量/监控私信触达过）"
+    >
+      曾发过批量私信
+    </span>
+  </div>
+
   <!-- 客户最近跨渠道跟进轨迹速览条 -->
   <div
     v-if="isPrivateCustomer && activeLead && showRecentTimeline && (recentTimeline?.length || 0) > 0"
@@ -652,6 +720,12 @@ function scoreBadgeClass(score: number): string {
         class="flex flex-wrap items-baseline justify-between gap-2 py-1"
       >
         <div class="min-w-0 flex-1">
+          <span
+            class="mr-1.5 inline-block rounded px-1.5 py-0 text-[9.5px] font-semibold"
+            :class="timelineEventMeta(ev.event_type).badgeClass"
+          >
+            {{ timelineEventMeta(ev.event_type).label }}
+          </span>
           <span class="font-semibold text-[var(--ink)]">{{ ev.title }}</span>
           <span v-if="ev.detail" class="ml-1.5 text-[var(--ink-secondary)]">· {{ ev.detail }}</span>
         </div>

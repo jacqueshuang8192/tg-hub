@@ -7,7 +7,7 @@
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { CalendarClock } from 'lucide-vue-next'
-import { api } from '../../api/client'
+import { api, isAccountRestricted, isAccountUnavailable } from '../../api/client'
 import { refreshSchedules, store, toast } from '../../stores/app'
 import { useEscapeKey } from '../../composables/useEscapeKey'
 import AppSelect from '../AppSelect.vue'
@@ -32,6 +32,9 @@ const fuSilentHours = ref(48)
 const fuMaxFollowups = ref(1)
 const fuTagFilter = ref('')
 const fuMaxLeads = ref(80)
+const fuMinIntentScore = ref(0)
+const fuSortBy = ref<'intent_desc' | 'oldest'>('intent_desc')
+const fuIncludeReplied = ref(false)
 const fuAccountTags = ref<Set<string>>(new Set())
 const fuDailyLimit = ref(20)
 const fuInterval = ref(20)
@@ -86,6 +89,44 @@ const availableAccountTags = computed(() => {
     for (const t of a.tags || []) s.add(t)
   }
   return Array.from(s).sort()
+})
+
+/** 实时估算当前标签匹配到的健康发送号数量、单日触达容量上限与热备池健康余量 */
+const followupPoolPreview = computed(() => {
+  const tagsLower = new Set(Array.from(fuAccountTags.value).map((t) => t.trim().toLowerCase()))
+  const matched = store.accounts.filter((a) => {
+    if (tagsLower.size === 0) return !isAccountScoped.value
+    return (a.tags || []).some((t) => tagsLower.has(t.trim().toLowerCase()))
+  })
+  const healthy = matched.filter((a) => !isAccountUnavailable(a.status) && !isAccountRestricted(a))
+  const restricted = matched.filter((a) => !isAccountUnavailable(a.status) && isAccountRestricted(a))
+  const perAccLimit =
+    Number(fuDailyLimit.value) > 0
+      ? Math.floor(Number(fuDailyLimit.value))
+      : Number(store.settings?.global_daily_direct_limit || 0)
+  const capacity = perAccLimit > 0 ? healthy.length * perAccLimit : 0
+
+  const matchedIdSet = new Set(matched.map((a) => a.id))
+  let standbyHealthy = 0
+  const sb = fuStandbyTag.value.trim().toLowerCase()
+  if (sb) {
+    standbyHealthy = store.accounts.filter(
+      (a) =>
+        !matchedIdSet.has(a.id) &&
+        !isAccountUnavailable(a.status) &&
+        !isAccountRestricted(a) &&
+        (a.tags || []).some((t) => t.trim().toLowerCase() === sb),
+    ).length
+  }
+  return {
+    matchedTotal: matched.length,
+    healthyCount: healthy.length,
+    restrictedCount: restricted.length,
+    perAccLimit,
+    capacity,
+    standbyConfigured: Boolean(sb),
+    standbyHealthy,
+  }
 })
 
 watch(
@@ -194,6 +235,9 @@ async function submitFollowupSchedule() {
         max_followups: Math.floor(Math.max(0, Math.min(20, Number(fuMaxFollowups.value) || 0))),
         tag_filter: cleanTagFilter,
         max_leads_per_run: Math.floor(Math.max(1, Math.min(1000, Number(fuMaxLeads.value) || 80))),
+        min_intent_score: Math.floor(Math.max(0, Math.min(100, Number(fuMinIntentScore.value) || 0))),
+        sort_by: fuSortBy.value,
+        include_replied: Boolean(fuIncludeReplied.value),
         sender_account_ids: [],
         account_tags: Array.from(fuAccountTags.value),
         daily_limit_per_account: Math.floor(Math.max(0, Math.min(1000, Number(fuDailyLimit.value) || 0))),
@@ -340,6 +384,27 @@ async function submitFollowupSchedule() {
         </div>
       </div>
 
+      <div class="grid grid-cols-1 gap-2.5 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/55 p-2.5 sm:grid-cols-3">
+        <div>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">最低意向分阈值 (0–100)</label>
+          <input v-model.number="fuMinIntentScore" type="number" min="0" max="100" class="input !bg-[var(--surface)] tabular-nums text-xs" placeholder="0 = 不限" />
+        </div>
+        <div>
+          <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">配额择优排序</label>
+          <AppSelect
+            v-model="fuSortBy"
+            :options="[
+              { value: 'intent_desc', label: '高意向分优先' },
+              { value: 'oldest', label: '最久未跟进优先' },
+            ]"
+          />
+        </div>
+        <label class="flex cursor-pointer items-center gap-2 self-end pb-1.5 text-xs text-[var(--ink)]">
+          <input v-model="fuIncludeReplied" type="checkbox" />
+          <span>同时唤醒「已回复但沉默」客户</span>
+        </label>
+      </div>
+
       <div class="grid grid-cols-3 gap-2.5">
         <div>
           <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">单号日上限(0=全局)</label>
@@ -387,6 +452,39 @@ async function submitFollowupSchedule() {
             #{{ tg }}
           </button>
         </div>
+        <div
+          class="flex flex-wrap items-center gap-x-3 gap-y-0.5 rounded-[6px] border px-2.5 py-1.5 text-[11px] tabular-nums"
+          :class="
+            followupPoolPreview.healthyCount === 0 || (followupPoolPreview.standbyConfigured && followupPoolPreview.standbyHealthy === 0)
+              ? 'border-amber-300/75 bg-amber-50/80 text-amber-900 dark:border-amber-500/35 dark:bg-amber-500/12 dark:text-amber-200'
+              : 'border-[var(--line-subtle)] bg-[var(--surface-alt)] text-[var(--ink-secondary)]'
+          "
+        >
+          <span>
+            匹配健康发送号 <strong class="text-[var(--ink)]">{{ followupPoolPreview.healthyCount }}</strong>
+            / {{ followupPoolPreview.matchedTotal }}
+          </span>
+          <span v-if="followupPoolPreview.restrictedCount > 0" class="text-amber-700 dark:text-amber-300">
+            · 受限 {{ followupPoolPreview.restrictedCount }}（自动避让）
+          </span>
+          <span v-if="followupPoolPreview.capacity > 0">
+            · 预计单日私信容量 <strong>{{ followupPoolPreview.capacity }}</strong> 人
+            <template v-if="fuMaxLeads > followupPoolPreview.capacity">
+              （低于单次上限 {{ fuMaxLeads }}）
+            </template>
+          </span>
+          <span
+            v-if="followupPoolPreview.standbyConfigured"
+            :class="followupPoolPreview.standbyHealthy === 0 ? 'font-medium text-rose-600 dark:text-rose-400' : 'text-emerald-700 dark:text-emerald-300'"
+          >
+            · 热备 #{{ fuStandbyTag }}
+            {{
+              followupPoolPreview.standbyHealthy === 0
+                ? '0 可替补（已枯竭或与发送池重合）'
+                : `余 ${followupPoolPreview.standbyHealthy} 号可替补`
+            }}
+          </span>
+        </div>
       </div>
 
       <div class="space-y-1.5">
@@ -406,7 +504,7 @@ async function submitFollowupSchedule() {
             align="right"
           />
         </div>
-        <MessageTemplateBar v-model="fuText" category="direct" />
+        <MessageTemplateBar v-model="fuText" category="direct" :parse-mode="fuParseMode" />
         <textarea
           v-model="fuText"
           rows="3"

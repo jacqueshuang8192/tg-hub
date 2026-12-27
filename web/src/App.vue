@@ -905,7 +905,11 @@ onBeforeUnmount(() => {
           />
           <JoinGroupsView v-else-if="activeTab === 'join'" key="join" />
           <BroadcastView v-else-if="activeTab === 'broadcast'" key="broadcast" @navigate="selectTab" />
-          <ChannelRelayView v-else-if="activeTab === 'channel_relay'" key="channel_relay" />
+          <ChannelRelayView
+            v-else-if="activeTab === 'channel_relay'"
+            key="channel_relay"
+            @navigate="selectTab"
+          />
           <LeaveGroupsView v-else-if="activeTab === 'leave'" key="leave" />
           <LeadScrapeView v-else-if="activeTab === 'leads'" key="leads" @navigate="selectTab" />
           <DirectView v-else-if="activeTab === 'direct_list'" key="direct_list" mode="list" @navigate="selectTab" />

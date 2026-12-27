@@ -10,6 +10,9 @@ import {
   buildStandbyTagOptions,
   canResumeTask,
   canRetryFailedTask,
+  countStandbyReserveAccounts,
+  extractTelegramUsername,
+  isAccountRestricted,
   isAccountUnavailable,
   isTaskRunning,
   matchesAccountQuery,
@@ -79,6 +82,7 @@ onMounted(() => {
     store.inviteGroupDraftTargets = ''
     activeTab.value = 'invite'
   }
+  loadDirCoverageMap()
 })
 
 watch(
@@ -112,52 +116,16 @@ watch(
   },
 )
 
-const RESERVED_TG_PATHS = new Set([
-  'addlist',
-  'joinchat',
-  'c',
-  's',
-  'proxy',
-  'socks',
-  'share',
-  'iv',
-  'addstickers',
-  'addemoji',
-  'addtheme',
-  'bg',
-  'setlanguage',
-  'boost',
-  'giftcode',
-  'contact',
-  'login',
-])
-
 function extractInviteUsername(token: string): string | null {
-  let s = token.trim().replace(/^["'`(（<\[【]+|["'`)）>\]】.!！?？]+$/g, '')
-  if (!s) return null
-  // 去掉可选 URL 协议与 Telegram 域名，并拒绝私有邀请码 (+)
-  s = s.replace(/^https?:\/\//i, '')
-  const domainMatch = s.match(/^(?:www\.)?(?:t\.me|telegram\.me|telegram\.dog)\/(.+)$/i)
-  if (domainMatch) {
-    s = domainMatch[1].split(/[?#]/)[0]
-    if (!s || s.startsWith('+')) return null
-    const segs = s.split('/').filter(Boolean)
-    if (segs.length !== 1) return null
-    s = segs[0]
-    if (RESERVED_TG_PATHS.has(s.toLowerCase())) return null
-  } else if (s.includes('/') || s.includes('://') || s.startsWith('+')) {
-    return null
-  }
-  s = s.replace(/^@+/, '')
-  // 对齐后端 extract_clean_username 规则：必须字母开头，4-32 位字母/数字/下划线（纯数字 ID 不可用于拉人）
-  if (!/^[A-Za-z][A-Za-z0-9_]{3,31}$/.test(s)) return null
-  return `@${s}`
+  const u = extractTelegramUsername(token)
+  return u ? `@${u}` : null
 }
 
 const parsedInviteStats = computed(() => {
   const seen = new Set<string>()
   const out: string[] = []
   let skipped = 0
+  let duplicates = 0
   for (const segment of inviteTargetsText.value.split(/[\n,，;；]+/)) {
     const lineStripped = segment
       .trim()
@@ -173,17 +141,83 @@ const parsedInviteStats = computed(() => {
         continue
       }
       const k = uname.toLowerCase()
-      if (!seen.has(k)) {
+      if (seen.has(k)) {
+        duplicates++
+      } else {
         seen.add(k)
         out.push(uname)
       }
     }
   }
-  return { targets: out, skipped }
+  return { targets: out, skipped, duplicates }
 })
 
 const parsedInviteTargets = computed(() => parsedInviteStats.value.targets)
 const skippedInviteTokensCount = computed(() => parsedInviteStats.value.skipped)
+const duplicateInviteTokensCount = computed(() => parsedInviteStats.value.duplicates)
+
+function cleanInviteTargetsText() {
+  const valid = parsedInviteTargets.value
+  const removed = skippedInviteTokensCount.value + duplicateInviteTokensCount.value
+  inviteTargetsText.value = valid.join('\n')
+  toast(
+    removed > 0
+      ? `已清洗去重并保留 ${valid.length} 个有效 @用户名（移除 ${removed} 项重复/无效内容）`
+      : '当前名单已干净无重复',
+    removed > 0 ? 'success' : 'info',
+  )
+}
+
+const invitePoolEstimate = computed(() => {
+  const targetCount = parsedInviteTargets.value.length
+  const accMap = new Map(store.accounts.map((a) => [a.id, a]))
+  let healthySenders = 0
+  let restrictedSenders = 0
+  for (const id of inviteSelectedIds.value) {
+    const a = accMap.get(id)
+    if (!a || isAccountUnavailable(a.status)) continue
+    healthySenders += 1
+    if (isAccountRestricted(a.restriction_status)) restrictedSenders += 1
+  }
+  const taskLim = Math.max(0, Math.min(500, Math.floor(Number(inviteDailyLimit.value) || 0)))
+  const globalLim = Math.max(0, Number(store.settings?.global_daily_invite_limit || 0))
+  const effectivePerAcc =
+    taskLim > 0 && globalLim > 0
+      ? Math.min(taskLim, globalLim)
+      : taskLim > 0
+        ? taskLim
+        : globalLim
+  const dailyCap = effectivePerAcc > 0 ? effectivePerAcc * healthySenders : 0
+  const minIv = Math.max(2, Number(inviteInterval.value) || 20)
+  const rawMax =
+    inviteIntervalMax.value === '' || inviteIntervalMax.value === null
+      ? minIv
+      : Number(inviteIntervalMax.value)
+  const avgIv = Number.isFinite(rawMax) && rawMax > minIv ? (minIv + rawMax) / 2 : minIv
+  const estSecs = Math.round(targetCount * avgIv)
+  const estDuration =
+    estSecs < 60
+      ? `${estSecs} 秒`
+      : estSecs < 3600
+        ? `${Math.ceil(estSecs / 60)} 分钟`
+        : `${(estSecs / 3600).toFixed(1)} 小时`
+  const standbyReserve = countStandbyReserveAccounts(
+    store.accounts,
+    inviteStandbyTag.value,
+    inviteSelectedIds.value,
+  )
+  return {
+    targetCount,
+    healthySenders,
+    restrictedSenders,
+    dailyCap,
+    overCap: dailyCap > 0 && targetCount > dailyCap,
+    estDuration,
+    standbyTag: standbyReserve.tag,
+    standbyDepleted: standbyReserve.depleted,
+    standbyHealthy: standbyReserve.unassignedHealthy,
+  }
+})
 
 const inviteTasks = computed(() => store.tasks.filter((t) => t.kind === 'invite_group'))
 
@@ -537,6 +571,181 @@ function appendDiscoveredLinksToInput() {
 const precheckResult = ref<LinkPrecheckResponse | null>(null)
 let linksVersion = 0
 let precheckSeq = 0
+
+/** 本地跨账号公开群覆盖索引 (`username_lower` -> 已加该群的 `account_id` 集合)，用于加群前零延迟防重复加群与防多号撞群。 */
+const dirCoverageByUsername = ref<Map<string, Set<string>>>(new Map())
+
+interface InviteDirGroupInfo {
+  group_id: number
+  title: string
+  username: string
+  member_account_ids: string[]
+}
+const dirInviteGroups = ref<InviteDirGroupInfo[]>([])
+const inviteGroupQuickPick = ref('')
+
+const inviteGroupQuickOptions = computed(() => [
+  { value: '', label: '从已有群组快选…' },
+  ...dirInviteGroups.value.slice(0, 60).map((g) => ({
+    value: g.username ? `@${g.username}` : String(g.group_id),
+    label: `${g.title}${g.username ? ` (@${g.username})` : ''} · ${g.member_account_ids.length}号`,
+  })),
+])
+
+const matchedInviteDirGroup = computed<InviteDirGroupInfo | null>(() => {
+  const raw = inviteGroupLink.value.trim()
+  if (!raw || dirInviteGroups.value.length === 0) return null
+  const pub = extractPublicUsernameForDedup(raw)
+  if (pub) {
+    const byUname = dirInviteGroups.value.find((g) => g.username.toLowerCase() === pub)
+    if (byUname) return byUname
+  }
+  const num = Number(raw)
+  if (Number.isFinite(num) && num !== 0) {
+    return dirInviteGroups.value.find((g) => g.group_id === num) || null
+  }
+  return null
+})
+
+const matchedInviteHealthyMemberIds = computed<string[]>(() => {
+  const g = matchedInviteDirGroup.value
+  if (!g) return []
+  const healthySet = new Set(
+    store.accounts.filter((a) => !isAccountUnavailable(a.status)).map((a) => a.id),
+  )
+  return g.member_account_ids.filter((id) => healthySet.has(id))
+})
+
+const selectedInviteNotInGroupCount = computed(() => {
+  const g = matchedInviteDirGroup.value
+  if (!g || inviteSelectedIds.value.size === 0) return 0
+  const memSet = new Set(g.member_account_ids)
+  let miss = 0
+  for (const id of inviteSelectedIds.value) {
+    if (!memSet.has(id)) miss += 1
+  }
+  return miss
+})
+
+function pickInviteGroupFromDirectory(val: string) {
+  inviteGroupQuickPick.value = ''
+  if (!val) return
+  inviteGroupLink.value = val
+  const healthyIds = matchedInviteHealthyMemberIds.value
+  if (healthyIds.length > 0 && inviteSelectedIds.value.size === 0) {
+    inviteSelectedIds.value = new Set(healthyIds)
+    toast(`已填入目标群并自动勾选群内 ${healthyIds.length} 个健康账号`, 'success')
+  }
+}
+
+function selectOnlyJoinedInviteAccounts() {
+  const healthyIds = matchedInviteHealthyMemberIds.value
+  if (healthyIds.length === 0) {
+    return toast('该群暂无已记录的健康成员账号，请先刷新账号群缓存', 'info')
+  }
+  inviteSelectedIds.value = new Set(healthyIds)
+  toast(`已精准切换为该群内 ${healthyIds.length} 个健康成员账号`, 'success')
+}
+
+function loadDirCoverageMap() {
+  api
+    .listGroupDirectory()
+    .then((res) => {
+      if (isUnmounted) return
+      const m = new Map<string, Set<string>>()
+      const inviteList: InviteDirGroupInfo[] = []
+      for (const e of res.entries || []) {
+        const cleanUname = (e.username || '').trim().replace(/^@+/, '')
+        const u = cleanUname.toLowerCase()
+        const accIds = (e.covered_accounts || []).map((c) => c.account_id)
+        if (!e.is_broadcast && accIds.length > 0) {
+          inviteList.push({
+            group_id: e.group_id,
+            title: e.title || `群 ${e.group_id}`,
+            username: cleanUname,
+            member_account_ids: Array.from(new Set(accIds)),
+          })
+        }
+        if (!u) continue
+        const set = m.get(u) || new Set<string>()
+        for (const aid of accIds) {
+          set.add(aid)
+        }
+        m.set(u, set)
+      }
+      inviteList.sort((a, b) => b.member_account_ids.length - a.member_account_ids.length)
+      dirInviteGroups.value = inviteList
+      dirCoverageByUsername.value = m
+    })
+    .catch(() => {})
+}
+
+function extractPublicUsernameForDedup(rawLine: string): string {
+  let s = rawLine.trim()
+  if (!s) return ''
+  s = s.replace(/^https?:\/\/(?:www\.)?(?:t\.me|telegram\.me)\/(?:s\/)?/i, '')
+  s = s.replace(/^(?:t\.me|telegram\.me)\/(?:s\/)?/i, '')
+  const token = s.replace(/^@+/, '').split(/[/?#\s,，;；]+/)[0]?.trim() || ''
+  if (!token || token.startsWith('+') || token.toLowerCase() === 'joinchat' || token.toLowerCase() === 'addlist') {
+    return ''
+  }
+  if (!/^[A-Za-z][A-Za-z0-9_]{3,31}$/.test(token)) return ''
+  return token.toLowerCase()
+}
+
+const joinLinkCoverageAudit = computed(() => {
+  const covMap = dirCoverageByUsername.value
+  if (covMap.size === 0 || !linksText.value.trim()) {
+    return { alreadyCoveredCount: 0, allSelectedJoinedCount: 0 }
+  }
+  const selIds = Array.from(selectedIds.value)
+  let alreadyCoveredCount = 0
+  let allSelectedJoinedCount = 0
+  for (const line of linksText.value.split('\n')) {
+    const u = extractPublicUsernameForDedup(line)
+    if (!u) continue
+    const holders = covMap.get(u)
+    if (!holders || holders.size === 0) continue
+    alreadyCoveredCount += 1
+    if (selIds.length > 0 && selIds.every((id) => holders.has(id))) {
+      allSelectedJoinedCount += 1
+    }
+  }
+  return { alreadyCoveredCount, allSelectedJoinedCount }
+})
+
+function pruneCoveredJoinLinks(mode: 'any_covered' | 'all_selected_joined') {
+  const covMap = dirCoverageByUsername.value
+  const selIds = Array.from(selectedIds.value)
+  const lines = linksText.value.split('\n')
+  const kept: string[] = []
+  let removed = 0
+  for (const line of lines) {
+    const u = extractPublicUsernameForDedup(line)
+    const holders = u ? covMap.get(u) : undefined
+    const shouldDrop =
+      holders && holders.size > 0
+        ? mode === 'any_covered'
+          ? true
+          : selIds.length > 0 && selIds.every((id) => holders.has(id))
+        : false
+    if (shouldDrop) {
+      removed += 1
+    } else if (line.trim()) {
+      kept.push(line)
+    }
+  }
+  if (removed > 0) {
+    linksText.value = kept.join('\n')
+    markLinksMutated()
+    toast(
+      mode === 'any_covered'
+        ? `已剔除 ${removed} 个号池中已有账号覆盖的公开群链接，避免多号扎堆撞群`
+        : `已剔除 ${removed} 个当前所选账号均已加入的冗余群链接，节省加群配额`,
+      'success',
+    )
+  }
+}
 
 function markLinksMutated() {
   linksVersion++
@@ -1367,6 +1576,31 @@ async function del(id: string) {
           placeholder="粘贴后可自动分行去重，支持空格、换行和逗号：&#10;@群组或频道用户名&#10;https://t.me/+邀请代码&#10;https://t.me/addlist/共享文件夹代码"
           @input="markLinksMutated"
         ></textarea>
+        <div
+          v-if="joinLinkCoverageAudit.alreadyCoveredCount > 0"
+          class="flex flex-wrap items-center justify-between gap-2 rounded-[7px] border border-amber-300/75 bg-amber-50/75 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/35 dark:bg-amber-500/12 dark:text-amber-200"
+        >
+          <span>
+            本地资产库防重提示：待加列表中有 <strong class="tabular-nums">{{ joinLinkCoverageAudit.alreadyCoveredCount }}</strong> 个公开群已有号池账号在群内<template v-if="joinLinkCoverageAudit.allSelectedJoinedCount > 0">（其中 <strong class="tabular-nums">{{ joinLinkCoverageAudit.allSelectedJoinedCount }}</strong> 个已被当前所选账号全部加入）</template>。
+          </span>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button
+              v-if="joinLinkCoverageAudit.allSelectedJoinedCount > 0"
+              type="button"
+              class="btn btn-xs"
+              @click="pruneCoveredJoinLinks('all_selected_joined')"
+            >
+              剔除所选号全已加 ({{ joinLinkCoverageAudit.allSelectedJoinedCount }})
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs"
+              @click="pruneCoveredJoinLinks('any_covered')"
+            >
+              剔除号池已覆盖 ({{ joinLinkCoverageAudit.alreadyCoveredCount }})
+            </button>
+          </div>
+        </div>
         <div class="space-y-3 pt-1">
           <div class="surface-muted grid grid-cols-2 gap-3 rounded-[8px] p-3 text-xs text-[var(--ink-secondary)] sm:grid-cols-4">
             <div>
@@ -1683,8 +1917,42 @@ async function del(id: string) {
           </div>
           <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
-              <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">目标群组（@群用户名 / t.me 链接 / 群 ID）</label>
+              <div class="mb-1 flex flex-wrap items-center justify-between gap-1.5">
+                <label class="text-xs font-medium text-[var(--ink-secondary)]">目标群组（@群用户名 / t.me 链接 / 群 ID）</label>
+                <AppSelect
+                  v-if="dirInviteGroups.length > 0"
+                  :model-value="inviteGroupQuickPick"
+                  :options="inviteGroupQuickOptions"
+                  size="xs"
+                  fit
+                  @update:model-value="pickInviteGroupFromDirectory(String($event || ''))"
+                />
+              </div>
               <input v-model="inviteGroupLink" class="input mono text-xs" placeholder="例如：@my_vip_group 或 https://t.me/my_vip_group" />
+              <div
+                v-if="matchedInviteDirGroup"
+                class="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-[6px] border px-2.5 py-1.5 text-[11px]"
+                :class="
+                  selectedInviteNotInGroupCount > 0
+                    ? 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                    : 'border-emerald-500/30 bg-emerald-500/8 text-emerald-800 dark:text-emerald-200'
+                "
+              >
+                <span>
+                  匹配资产库「{{ matchedInviteDirGroup.title }}」· 群内健康号 <strong class="tabular-nums">{{ matchedInviteHealthyMemberIds.length }}</strong> 个
+                  <template v-if="selectedInviteNotInGroupCount > 0">
+                    （当前已选中有 <strong class="tabular-nums">{{ selectedInviteNotInGroupCount }}</strong> 个未在该群缓存中）
+                  </template>
+                </span>
+                <button
+                  v-if="matchedInviteHealthyMemberIds.length > 0"
+                  type="button"
+                  class="cursor-pointer font-semibold underline hover:opacity-80"
+                  @click="selectOnlyJoinedInviteAccounts"
+                >
+                  仅选已进群健康号 ({{ matchedInviteHealthyMemberIds.length }})
+                </button>
+              </div>
             </div>
             <div>
               <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">任务名称（选填）</label>
@@ -1714,12 +1982,26 @@ async function del(id: string) {
                 </label>
                 <span class="badge badge-blue tabular-nums">已识别 {{ parsedInviteTargets.length }} 个 @用户名</span>
                 <span
+                  v-if="duplicateInviteTokensCount > 0"
+                  class="badge badge-gray tabular-nums"
+                >
+                  重复 {{ duplicateInviteTokensCount }}
+                </span>
+                <span
                   v-if="skippedInviteTokensCount > 0"
                   class="badge badge-amber tabular-nums"
                   title="批量拉人仅支持有效 @username 或 t.me/username（纯数字 ID / 表头 / 邀请链接会自动忽略）"
                 >
-                  已忽略 {{ skippedInviteTokensCount }} 项非用户名
+                  忽略 {{ skippedInviteTokensCount }} 项无效
                 </span>
+                <button
+                  v-if="skippedInviteTokensCount > 0 || duplicateInviteTokensCount > 0"
+                  type="button"
+                  class="btn btn-xs text-[var(--accent)]"
+                  @click="cleanInviteTargetsText"
+                >
+                  一键清洗去重
+                </button>
               </div>
             </div>
 
@@ -1772,6 +2054,38 @@ async function del(id: string) {
               class="textarea mono text-xs"
               placeholder="@alice_crypto&#10;@bob_trader&#10;https://t.me/charlie_dev"
             ></textarea>
+          </div>
+          <div
+            v-if="invitePoolEstimate.targetCount > 0 || invitePoolEstimate.standbyDepleted"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-[7px] border px-3 py-2 text-[11.5px]"
+            :class="
+              invitePoolEstimate.healthySenders === 0 || invitePoolEstimate.standbyDepleted
+                ? 'border-rose-500/35 bg-rose-500/10 text-rose-800 dark:text-rose-200'
+                : invitePoolEstimate.overCap
+                  ? 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                  : 'border-[var(--line-subtle)] bg-[var(--surface-alt)] text-[var(--ink-secondary)]'
+            "
+          >
+            <span class="tabular-nums">
+              号池预估：可用拉人号 <strong>{{ invitePoolEstimate.healthySenders }}</strong> 个<template v-if="invitePoolEstimate.restrictedSenders > 0">（含受限 {{ invitePoolEstimate.restrictedSenders }}）</template>
+              <template v-if="invitePoolEstimate.targetCount > 0">
+                · 预计耗时约 <strong>{{ invitePoolEstimate.estDuration }}</strong>
+                <template v-if="invitePoolEstimate.dailyCap > 0">
+                  · 今日总配额 <strong>{{ invitePoolEstimate.dailyCap }}</strong> 人<template v-if="invitePoolEstimate.overCap">（低于待拉名单 {{ invitePoolEstimate.targetCount }} 人，建议加号或配热备池）</template>
+                </template>
+              </template>
+            </span>
+            <span
+              v-if="invitePoolEstimate.standbyTag"
+              class="font-medium tabular-nums"
+              :class="invitePoolEstimate.standbyDepleted ? 'text-rose-600 dark:text-rose-300' : 'text-emerald-700 dark:text-emerald-300'"
+            >
+              {{
+                invitePoolEstimate.standbyDepleted
+                  ? `热备池 #${invitePoolEstimate.standbyTag} 已枯竭（0 可替补健康号）`
+                  : `热备池 #${invitePoolEstimate.standbyTag} 余 ${invitePoolEstimate.standbyHealthy} 号`
+              }}
+            </span>
           </div>
           <div class="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--line-subtle)] pt-3 text-xs">
             <div class="flex flex-wrap items-center gap-3 text-[var(--ink-secondary)]">

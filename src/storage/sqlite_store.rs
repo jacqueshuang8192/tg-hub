@@ -57,6 +57,8 @@ pub struct SqliteSnapshot {
     pub group_annotations: Vec<crate::models::GroupAnnotation>,
     pub account_roles: Vec<crate::models::AccountRoleProfile>,
     pub role_digest_seen: HashMap<String, Vec<(String, i64)>>,
+    pub role_engage_memory: HashMap<String, Vec<(String, i64, String)>>,
+    pub engage_write_block: HashMap<String, (i64, String)>,
     pub role_invite_ledger: HashMap<String, Vec<(String, i64)>>,
     pub role_digest_drafts: Vec<crate::models::RoleDigestDraft>,
     pub warmup_runs: HashMap<String, u32>,
@@ -70,6 +72,9 @@ pub struct SqliteSnapshot {
     pub lead_timeline: HashMap<i64, Vec<crate::models::LeadTimelineEvent>>,
     pub auto_reply_unmatched: Vec<crate::models::AutoReplyUnmatchedEntry>,
     pub relay_source_health: Vec<crate::models::RelaySourceHealthRecord>,
+    pub role_source_health: HashMap<String, Vec<crate::models::RoleSourceHealthRecord>>,
+    pub scheduled_job_fail_streaks: HashMap<String, u32>,
+    pub proxy_patrol_last_summary: Option<serde_json::Value>,
 }
 
 /// 逐行宽容读取 JSONL 日志（使用字节级 `read_until(b'\n')` + `from_utf8_lossy`）：
@@ -605,6 +610,8 @@ impl SqliteStore {
             group_annotations: Vec::new(),
             account_roles: Vec::new(),
             role_digest_seen: HashMap::new(),
+            role_engage_memory: HashMap::new(),
+            engage_write_block: HashMap::new(),
             role_invite_ledger: HashMap::new(),
             role_digest_drafts: Vec::new(),
             warmup_runs: HashMap::new(),
@@ -618,6 +625,9 @@ impl SqliteStore {
             lead_timeline: HashMap::new(),
             auto_reply_unmatched: Vec::new(),
             relay_source_health: Vec::new(),
+            role_source_health: HashMap::new(),
+            scheduled_job_fail_streaks: HashMap::new(),
+            proxy_patrol_last_summary: None,
         };
 
         if db_path.is_file() {
@@ -1137,6 +1147,76 @@ impl SqliteStore {
                         serde_json::from_str::<HashMap<String, Vec<(String, i64)>>>(&raw_seen)
                     {
                         snap.role_digest_seen = map;
+                    }
+                }
+                if let Ok(Some(raw_eng)) = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'role_engage_memory_json'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                {
+                    if let Ok(map) = serde_json::from_str::<
+                        HashMap<String, Vec<(String, i64, String)>>,
+                    >(&raw_eng)
+                    {
+                        snap.role_engage_memory = map;
+                    }
+                }
+                if let Ok(Some(raw_wb)) = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'engage_write_block_json'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                {
+                    if let Ok(map) =
+                        serde_json::from_str::<HashMap<String, (i64, String)>>(&raw_wb)
+                    {
+                        snap.engage_write_block = map;
+                    }
+                }
+                if let Ok(Some(raw_sj)) = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'scheduled_job_fail_streaks_json'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                {
+                    if let Ok(map) = serde_json::from_str::<HashMap<String, u32>>(&raw_sj) {
+                        snap.scheduled_job_fail_streaks = map;
+                    }
+                }
+                if let Ok(Some(raw_rsh)) = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'role_source_health_json'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                {
+                    if let Ok(map) = serde_json::from_str::<
+                        HashMap<String, Vec<crate::models::RoleSourceHealthRecord>>,
+                    >(&raw_rsh)
+                    {
+                        snap.role_source_health = map;
+                    }
+                }
+                if let Ok(Some(raw_pp)) = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'proxy_patrol_last_summary_json'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_pp) {
+                        if val.is_object() {
+                            snap.proxy_patrol_last_summary = Some(val);
+                        }
                     }
                 }
                 if let Ok(Some(raw_inv)) = conn

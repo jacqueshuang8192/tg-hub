@@ -4,7 +4,7 @@
  */
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { BookmarkPlus, BookOpen, Copy, Download, Languages, Pencil, Search, Shuffle, Sparkles, Trash2, Upload, X } from 'lucide-vue-next'
-import { api, type MessageTemplate } from '../api/client'
+import { api, checkTelegramHtmlTagBalance, type MessageTemplate } from '../api/client'
 import { useEscapeKey } from '../composables/useEscapeKey'
 import { askConfirm, refreshTemplates, store, toast } from '../stores/app'
 import AppSelect from './AppSelect.vue'
@@ -487,6 +487,13 @@ function checkSpintaxBraceBalance(rawText: string): string {
 /** 实时检测单花括号 Spintax 是否存在未闭合或多余的 `{` / `}`（自动跳过 `{{var}}` 模板变量），防错发乱码。 */
 const spintaxBraceWarning = computed<string>(() => checkSpintaxBraceBalance(props.modelValue || ''))
 const tplContentBraceWarning = computed<string>(() => checkSpintaxBraceBalance(tplContent.value || ''))
+/** HTML 富文本模式下实时检测 Telegram HTML 标签闭合与非法网页标签（如 `<br>` / `<p>` / `<div>`），防整批拒发。 */
+const htmlTagBalanceWarning = computed<string>(() =>
+  props.parseMode === 'html' ? checkTelegramHtmlTagBalance(props.modelValue || '') : '',
+)
+const tplContentHtmlWarning = computed<string>(() =>
+  props.parseMode === 'html' ? checkTelegramHtmlTagBalance(tplContent.value || '') : '',
+)
 
 const tplModalVariableChips = computed<{ token: string; label: string }[]>(() => {
   if (tplCategory.value === 'broadcast') {
@@ -634,12 +641,18 @@ function insertModalToken(token: string) {
       </template>
     </div>
 
-    <!-- 实时 Spintax 花括号配对体检告警 -->
+    <!-- 实时 Spintax 花括号配对与 Telegram HTML 标签体检告警 -->
     <div
       v-if="spintaxBraceWarning"
       class="rounded-[5px] border border-amber-300/80 bg-amber-50/80 px-2.5 py-1.5 text-[11.5px] font-medium text-amber-800 dark:border-amber-500/35 dark:bg-amber-500/10 dark:text-amber-200"
     >
       ⚠ {{ spintaxBraceWarning }}
+    </div>
+    <div
+      v-if="htmlTagBalanceWarning"
+      class="rounded-[5px] border border-rose-300/80 bg-rose-50/80 px-2.5 py-1.5 text-[11.5px] font-medium text-rose-700 dark:border-rose-500/35 dark:bg-rose-500/10 dark:text-rose-200"
+    >
+      ⚠ {{ htmlTagBalanceWarning }}
     </div>
 
     <div
@@ -757,6 +770,12 @@ function insertModalToken(token: string) {
               class="mt-1.5 rounded-[5px] border border-amber-300/80 bg-amber-50/80 px-2 py-1 text-[11px] font-medium text-amber-800 dark:border-amber-500/35 dark:bg-amber-500/10 dark:text-amber-200"
             >
               ⚠ {{ tplContentBraceWarning }}
+            </div>
+            <div
+              v-if="tplContentHtmlWarning"
+              class="mt-1.5 rounded-[5px] border border-rose-300/80 bg-rose-50/80 px-2 py-1 text-[11px] font-medium text-rose-700 dark:border-rose-500/35 dark:bg-rose-500/10 dark:text-rose-200"
+            >
+              ⚠ {{ tplContentHtmlWarning }}
             </div>
           </div>
         </div>

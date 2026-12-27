@@ -234,6 +234,25 @@ pub(crate) fn are_all_live_targets_excluded(
     })
 }
 
+/// 根据业务受保护群组绑定表判断单条群发目标在失败时是否允许执行 `auto_leave` 自动退群：
+/// 返回 `(是否放行自动退群, 若被业务安全护栏拦截则附带的保护原因列表)`。
+pub(crate) fn resolve_broadcast_auto_leave_guard<'a>(
+    cfg_auto_leave: bool,
+    protected_bindings: &'a HashMap<(String, i64), Vec<String>>,
+    account_id: &str,
+    group_id: i64,
+) -> (bool, Option<&'a [String]>) {
+    if !cfg_auto_leave {
+        return (false, None);
+    }
+    if let Some(reasons) = protected_bindings.get(&(account_id.trim().to_string(), group_id)) {
+        if !reasons.is_empty() {
+            return (false, Some(reasons.as_slice()));
+        }
+    }
+    (true, None)
+}
+
 /// 在群发目标触发确定性失败后更新排除集合：
 /// - 始终排除当前 `(aid, group_id, topic_id)`；
 /// - 若已触发自动退群（`auto_left == true`），说明该账号已退出整个超级群，必须一并排除同号名下该群的全部论坛子话题，
@@ -464,6 +483,16 @@ pub(crate) async fn run_broadcast(
         }
         // 每轮动态刷新系统设置，确保无限循环群发实时生效最新全局日配额与新号护栏
         let settings = Arc::new(mgr.storage.get_settings().unwrap_or_default());
+        // 若开启失败自动退群，每轮动态刷新除当前任务外的业务受保护群组绑定，防止误退角色/搬运/自动回复/监听源频道
+        let protected_bindings: Arc<HashMap<(String, i64), Vec<String>>> = if cfg_arc.auto_leave {
+            let cur_tid = lock_or_recover(&task_lock).id.clone();
+            Arc::new(
+                mgr.storage
+                    .collect_protected_group_bindings_excluding_task(Some(&cur_tid)),
+            )
+        } else {
+            Arc::new(HashMap::new())
+        };
         // 断点恢复/容器重启自动续跑快进：若整轮所有目标已处理，零等待跳过本轮并保持 total 单调不回退
         if is_broadcast_round_fully_skipped(round, per_round, skip_keys) {
             if cfg.rounds == 0 {
@@ -552,6 +581,7 @@ pub(crate) async fn run_broadcast(
             let cfg_arc = Arc::clone(&cfg_arc);
             let skip_arc = Arc::clone(&skip_arc);
             let settings = Arc::clone(&settings);
+            let protected_bindings = Arc::clone(&protected_bindings);
             let acc_map = Arc::clone(&acc_map);
             let preloaded_images = Arc::clone(&preloaded_images);
             let cancel = cancel.clone();
@@ -1117,6 +1147,12 @@ pub(crate) async fn run_broadcast(
                         pos,
                         cfg_arc.shuffle_targets,
                     );
+                    let (allow_auto_leave, protected_reasons) = resolve_broadcast_auto_leave_guard(
+                        cfg_arc.auto_leave,
+                        &protected_bindings,
+                        &aid,
+                        target.group_id,
+                    );
                     let mut persisted_wait = false;
                     let (outcome, client_for_delete) = {
                         let mut sess = session_arc.lock().await;
@@ -1134,7 +1170,7 @@ pub(crate) async fn run_broadcast(
                             seq as usize,
                             &mut sess.photo_cache,
                             fwd_clone.as_ref(),
-                            cfg_arc.auto_leave,
+                            allow_auto_leave,
                             max_inline_slowmode,
                             &mgr.limiter,
                             &cancel,
@@ -1281,6 +1317,9 @@ pub(crate) async fn run_broadcast(
                                 "成功",
                                 &note,
                             );
+                            let _ = mgr
+                                .storage
+                                .clear_engage_write_blocks(&[(aid.clone(), target.group_id)]);
                             mgr.append_log(
                                 &phone_str,
                                 &format!("群发 · {}", target.group_title),
@@ -1323,7 +1362,19 @@ pub(crate) async fn run_broadcast(
                                 target_display.clone(),
                             ));
                         }
-                        SendOutcome::DefinitiveFailure { note, auto_left } => {
+                        SendOutcome::DefinitiveFailure {
+                            mut note,
+                            auto_left,
+                            write_blocked,
+                        } => {
+                            if !auto_left {
+                                if let Some(reasons) = protected_reasons {
+                                    note.push_str(&format!(
+                                        "（业务护栏保护：已绑定{}，已跳过自动退群）",
+                                        reasons.join("、")
+                                    ));
+                                }
+                            }
                             sent_in_round = true;
                             exclude_broadcast_target_after_failure(
                                 &mut lock_or_recover(&excluded_targets),
@@ -1334,6 +1385,9 @@ pub(crate) async fn run_broadcast(
                                 auto_left,
                             );
                             if auto_left {
+                                let _ = mgr
+                                    .storage
+                                    .clear_engage_write_blocks(&[(aid.clone(), target.group_id)]);
                                 let mut sess = session_arc.lock().await;
                                 sess.dialogs.remove(&target.group_id);
                                 drop(sess);
@@ -1352,6 +1406,12 @@ pub(crate) async fn run_broadcast(
                                         );
                                     }
                                 }
+                            } else if write_blocked {
+                                let _ = mgr.storage.record_engage_write_block(
+                                    &aid,
+                                    target.group_id,
+                                    &note,
+                                );
                             }
                             mgr.record_item(
                                 &task_id,
@@ -1637,6 +1697,12 @@ pub(crate) async fn run_broadcast(
                         pos,
                         cfg_arc.shuffle_targets,
                     );
+                    let (allow_auto_leave, protected_reasons) = resolve_broadcast_auto_leave_guard(
+                        cfg_arc.auto_leave,
+                        &protected_bindings,
+                        &aid,
+                        target.group_id,
+                    );
                     let (retry_outcome, client_for_delete) = {
                         let mut sess = session_arc.lock().await;
                         let client_clone = sess.lease.client().clone();
@@ -1653,7 +1719,7 @@ pub(crate) async fn run_broadcast(
                             seq as usize,
                             &mut sess.photo_cache,
                             fwd_clone.as_ref(),
-                            cfg_arc.auto_leave,
+                            allow_auto_leave,
                             max_inline_slowmode,
                             &mgr.limiter,
                             &cancel,
@@ -1769,6 +1835,9 @@ pub(crate) async fn run_broadcast(
                                 "成功",
                                 &format!("慢速冷却后补发成功 · {note}"),
                             );
+                            let _ = mgr
+                                .storage
+                                .clear_engage_write_blocks(&[(aid.clone(), target.group_id)]);
                             mgr.append_log(
                                 &phone_str,
                                 &format!("群发 · {}", target.group_title),
@@ -1800,7 +1869,19 @@ pub(crate) async fn run_broadcast(
                             finalize_deferred_as_stopped(&deferred_slowmode, d_idx);
                             return;
                         }
-                        SendOutcome::DefinitiveFailure { note, auto_left } => {
+                        SendOutcome::DefinitiveFailure {
+                            mut note,
+                            auto_left,
+                            write_blocked,
+                        } => {
+                            if !auto_left {
+                                if let Some(reasons) = protected_reasons {
+                                    note.push_str(&format!(
+                                        "（业务护栏保护：已绑定{}，已跳过自动退群）",
+                                        reasons.join("、")
+                                    ));
+                                }
+                            }
                             exclude_broadcast_target_after_failure(
                                 &mut lock_or_recover(&excluded_targets),
                                 &cfg_arc.targets,
@@ -1810,6 +1891,9 @@ pub(crate) async fn run_broadcast(
                                 auto_left,
                             );
                             if auto_left {
+                                let _ = mgr
+                                    .storage
+                                    .clear_engage_write_blocks(&[(aid.clone(), target.group_id)]);
                                 let mut sess = session_arc.lock().await;
                                 sess.dialogs.remove(&target.group_id);
                                 drop(sess);
@@ -1827,6 +1911,12 @@ pub(crate) async fn run_broadcast(
                                         );
                                     }
                                 }
+                            } else if write_blocked {
+                                let _ = mgr.storage.record_engage_write_block(
+                                    &aid,
+                                    target.group_id,
+                                    &note,
+                                );
                             }
                             mgr.record_item(
                                 &task_id,

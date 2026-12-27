@@ -19,7 +19,9 @@ use crate::auth::AuthPrincipal;
 use crate::error::{AppError, AppResult};
 use crate::models::{AccountRoleProfile, BroadcastTarget};
 use crate::storage::{Storage, now_str};
-use crate::tasks::workers::{dedup_account_ids_ordered, extract_clean_username};
+use crate::tasks::workers::{
+    clean_channel_username, dedup_account_ids_ordered, extract_clean_username, parse_invite_group_id,
+};
 use crate::tasks::workers::role_tasks::{
     collect_role_sources, collected_item_fingerprint, compose_role_digest_text,
     is_role_task_running, parse_role_schedule_slots, preview_role_engage_reply,
@@ -252,6 +254,10 @@ pub struct SaveAccountRoleReq {
     pub collector_followup_role_id: String,
     #[serde(default)]
     pub collector_followup_delay_secs: Option<u64>,
+    #[serde(default)]
+    pub collector_review_timeout_mins: Option<u32>,
+    #[serde(default)]
+    pub collector_review_timeout_action: Option<String>,
 }
 
 fn default_true_api_role() -> bool {
@@ -311,6 +317,101 @@ pub(crate) fn detect_account_role_conflicts(
 }
 
 /// 列出全部可见的账号角色方案、7 日产出看板、冲突风控提醒、信息源健康度、待审草稿及 `account_id -> 角色列表` 映射。
+/// 账号角色未来 24 小时排班时间轴（含确定性抖动实际触发时刻、已执行/已错过/活跃时段外死槽位与共享账号撞车预警）。
+pub async fn role_schedule_timeline_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> AppResult<Json<serde_json::Value>> {
+    let allowed = load_allowed_account_ids(&state.storage, &principal)?;
+    let roles: Vec<AccountRoleProfile> = state
+        .storage
+        .list_account_roles()?
+        .into_iter()
+        .filter(|r| role_visible_to_principal(r, &principal, &allowed))
+        .collect();
+    let now_dt = chrono::Local::now().naive_local();
+    let (slots, mut collisions) =
+        crate::tasks::workers::role_tasks::build_role_schedule_timeline(&roles, now_dt, 10);
+    let all_accounts = state.storage.list_accounts().unwrap_or_default();
+    // 跨模块：合并其它定时计划（定时群发 / 养号 / 巡检等）未来 24 小时的下一次触发点（含动态 account_tags 展开）
+    let horizon_end = now_dt + chrono::Duration::hours(24);
+    let external_slots: Vec<crate::tasks::workers::role_tasks::ExternalScheduleSlot> = state
+        .storage
+        .list_scheduled_jobs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|j| j.enabled)
+        .filter(|j| {
+            !principal.is_account_scoped()
+                || crate::api::system::templates_schedules::schedule_allowed_for_principal_with_storage(
+                    &state.storage,
+                    &j.job_type,
+                    &j.payload,
+                    &principal,
+                    &allowed,
+                )
+        })
+        .filter_map(|j| {
+            let next = crate::scheduler::compute_next_run_at(&j, now_dt)?;
+            let next_dt = chrono::NaiveDateTime::parse_from_str(&next, "%Y-%m-%d %H:%M").ok()?;
+            if next_dt > horizon_end || next_dt < now_dt - chrono::Duration::minutes(15) {
+                return None;
+            }
+            let account_ids =
+                crate::tasks::workers::role_tasks::extract_schedule_payload_account_ids_with_accounts(
+                    &j.job_type,
+                    &j.payload,
+                    &all_accounts,
+                );
+            Some(crate::tasks::workers::role_tasks::ExternalScheduleSlot {
+                id: j.id.clone(),
+                name: j.name.clone(),
+                job_type: j.job_type.clone(),
+                next_run_at: next,
+                offset_mins: (next_dt - now_dt).num_minutes(),
+                account_ids,
+            })
+        })
+        .collect();
+    collisions.extend(crate::tasks::workers::role_tasks::detect_external_schedule_collisions(
+        &slots,
+        &external_slots,
+        10,
+    ));
+    let account_labels: HashMap<String, String> = all_accounts
+        .into_iter()
+        .map(|a| (a.id.clone(), a.display_label()))
+        .collect();
+    let collisions_json: Vec<serde_json::Value> = collisions
+        .iter()
+        .map(|c| {
+            let labels: Vec<String> = c
+                .shared_account_ids
+                .iter()
+                .map(|id| account_labels.get(id).cloned().unwrap_or_else(|| id.clone()))
+                .collect();
+            let mut v = serde_json::to_value(c).unwrap_or_else(|_| json!({}));
+            v["shared_account_labels"] = json!(labels);
+            v
+        })
+        .collect();
+    let count = |st: &str| slots.iter().filter(|s| s.state == st).count();
+    Ok(Json(json!({
+        "now": now_dt.format("%Y-%m-%d %H:%M").to_string(),
+        "slots": slots,
+        "schedule_jobs": external_slots,
+        "collisions": collisions_json,
+        "summary": {
+            "done": count("done"),
+            "due": count("due"),
+            "pending": count("pending"),
+            "missed": count("missed"),
+            "blocked": count("blocked"),
+            "collisions": collisions.len(),
+        },
+    })))
+}
+
 pub async fn list_account_roles_handler(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
@@ -324,13 +425,41 @@ pub async fn list_account_roles_handler(
         .collect();
     let visible_role_ids: HashSet<String> = roles.iter().map(|r| r.id.clone()).collect();
 
-    let account_labels: HashMap<String, String> = state
-        .storage
-        .list_accounts()
-        .unwrap_or_default()
-        .into_iter()
+    let all_accounts = state.storage.list_accounts().unwrap_or_default();
+    let account_labels: HashMap<String, String> = all_accounts
+        .iter()
         .map(|a| (a.id.clone(), a.display_label()))
         .collect();
+    let healthy_account_ids: HashSet<String> = all_accounts
+        .iter()
+        .filter(|a| !matches!(a.status.as_str(), "登录失效" | "疑似冻结"))
+        .map(|a| a.id.clone())
+        .collect();
+    // 汇总各账号已加群缓存，零网络调用检测启用角色中的「绑定号尚未加入目标群」缺口并自动反查公开 @username 链接
+    let mut joined_ids_by_acc: HashMap<String, HashSet<i64>> = HashMap::new();
+    let mut group_username_by_id: HashMap<i64, String> = HashMap::new();
+    for acc in &all_accounts {
+        if let Ok(Some((_, complete, _, gs))) = state.storage.get_joined_groups_cache(&acc.id) {
+            for g in &gs {
+                if !g.username.trim().is_empty() {
+                    group_username_by_id
+                        .entry(g.id)
+                        .or_insert_with(|| g.username.trim().trim_start_matches('@').to_string());
+                }
+            }
+            // 仅对完整缓存（complete == true 且非空）的账号做缺群判定，杜绝首次未拉缓存产生误报
+            if complete && !gs.is_empty() {
+                joined_ids_by_acc.insert(acc.id.clone(), gs.into_iter().map(|g| g.id).collect());
+            }
+        }
+    }
+    let membership_gaps = detect_role_membership_gaps(
+        &roles,
+        &healthy_account_ids,
+        &account_labels,
+        &joined_ids_by_acc,
+        &group_username_by_id,
+    );
 
     let mut inviter_cnt = 0usize;
     let mut engager_cnt = 0usize;
@@ -340,6 +469,9 @@ pub async fn list_account_roles_handler(
     let mut account_roles_map: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
     let mut invite_ledger_counts: HashMap<String, usize> = HashMap::new();
     let mut digest_seen_counts: HashMap<String, usize> = HashMap::new();
+    let mut engage_memory_counts: HashMap<String, usize> = HashMap::new();
+    let mut engage_write_blocks: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
+    let write_block_ledger = state.storage.get_engage_write_blocks();
 
     for r in &roles {
         match r.role_type.as_str() {
@@ -350,7 +482,17 @@ pub async fn list_account_roles_handler(
                     invite_ledger_counts.insert(r.id.clone(), cnt);
                 }
             }
-            "engager" => engager_cnt += 1,
+            "engager" => {
+                engager_cnt += 1;
+                let mem_cnt = state.storage.count_role_engage_memory(&r.id);
+                if mem_cnt > 0 {
+                    engage_memory_counts.insert(r.id.clone(), mem_cnt);
+                }
+                let blocks = role_engage_write_block_rows(r, &write_block_ledger, &account_labels);
+                if !blocks.is_empty() {
+                    engage_write_blocks.insert(r.id.clone(), blocks);
+                }
+            }
             "collector" => {
                 collector_cnt += 1;
                 let seen_cnt = state.storage.count_role_digest_seen(&r.id);
@@ -462,6 +604,9 @@ pub async fn list_account_roles_handler(
         "account_roles_map": account_roles_map,
         "invite_ledger_counts": invite_ledger_counts,
         "digest_seen_counts": digest_seen_counts,
+        "engage_memory_counts": engage_memory_counts,
+        "engage_write_blocks": engage_write_blocks,
+        "membership_gaps": membership_gaps,
         "conflicts": conflicts,
         "source_health_map": source_health_map,
         "drafts": drafts,
@@ -555,6 +700,11 @@ pub(crate) fn validate_and_build_role_profile(
     let schedule_time = slots.join(",");
     let active_start = clean_hhmm_opt(&req.active_start, "活跃开始时间")?;
     let active_end = clean_hhmm_opt(&req.active_end, "活跃结束时间")?;
+    if active_start.is_empty() != active_end.is_empty() {
+        return Err(AppError::bad_request(
+            "活跃时段需同时填写开始和结束时间（均留空表示全天生效）",
+        ));
+    }
 
     let persona_prompt: String = req
         .persona_prompt
@@ -611,6 +761,11 @@ pub(crate) fn validate_and_build_role_profile(
         .collect::<String>()
         .trim()
         .to_string();
+    if !req.invite_lead_tag.trim().is_empty() && invite_lead_tag.is_empty() {
+        return Err(AppError::bad_request(
+            "拉群专员 CRM 线索筛选标签格式无效（请勿仅包含 # 或控制字符；不按标签筛选请留空）",
+        ));
+    }
     let invite_standby_tag: String = req
         .invite_standby_tag
         .trim()
@@ -622,6 +777,11 @@ pub(crate) fn validate_and_build_role_profile(
         .collect::<String>()
         .trim()
         .to_string();
+    if !req.invite_standby_tag.trim().is_empty() && invite_standby_tag.is_empty() {
+        return Err(AppError::bad_request(
+            "拉群专员热备标签池格式无效（请勿仅包含 # 或控制字符；不启用热备请留空）",
+        ));
+    }
     if !invite_standby_tag.is_empty() && principal.is_account_scoped() && !principal.allows_tag(&invite_standby_tag) {
         return Err(AppError::forbidden(format!(
             "当前账号无权引用未授权的热备标签「#{invite_standby_tag}」"
@@ -659,9 +819,18 @@ pub(crate) fn validate_and_build_role_profile(
     let engage_reaction_probability = req.engage_reaction_probability.unwrap_or(60).min(100);
     let engage_messages_per_run = req.engage_messages_per_run.unwrap_or(2).clamp(1, 10);
     let engage_interval_min = req.engage_interval_min.unwrap_or(15).clamp(3, 600);
+    if role_type == "engager" {
+        if let Some(raw_max) = req.engage_interval_max {
+            if raw_max < engage_interval_min {
+                return Err(AppError::bad_request(
+                    "气氛活跃员发言随机间隔上限不能小于下限",
+                ));
+            }
+        }
+    }
     let engage_interval_max = req
         .engage_interval_max
-        .unwrap_or(45)
+        .unwrap_or_else(|| 45u64.max(engage_interval_min))
         .clamp(engage_interval_min, 600);
     let engage_context_messages = req.engage_context_messages.unwrap_or(10).clamp(3, 25);
 
@@ -708,6 +877,14 @@ pub(crate) fn validate_and_build_role_profile(
             if invite_group_link.is_empty() && target_groups.is_empty() {
                 return Err(AppError::bad_request("拉群专员必须选择负责的目标群组或填写目标群链接"));
             }
+            if !invite_group_link.is_empty()
+                && parse_invite_group_id(&invite_group_link).is_none()
+                && extract_clean_username(&invite_group_link).is_none()
+            {
+                return Err(AppError::bad_request(
+                    "拉群目标群标识无效：请填写公开群 @用户名、t.me/username、t.me/c/<数字ID> 或数字群 ID（不支持私有 +邀请码）",
+                ));
+            }
             if invite_targets.is_empty() && invite_lead_tag.is_empty() {
                 return Err(AppError::bad_request(
                     "拉群专员请至少填写待拉 @用户名名单，或指定一个 CRM 线索标签",
@@ -735,6 +912,69 @@ pub(crate) fn validate_and_build_role_profile(
                 return Err(AppError::bad_request(
                     "每日信息收集员至少需要配置 1 个信息来源（RSS 订阅源 / 网页链接 / Telegram 源频道）",
                 ));
+            }
+            if !collector_tg_channels.is_empty() {
+                let mut target_gids: HashSet<i64> = HashSet::new();
+                for tg in &target_groups {
+                    target_gids.insert(tg.group_id);
+                    if tg.group_id < -1_000_000_000_000 {
+                        let bare = -(tg.group_id + 1_000_000_000_000);
+                        if bare > 0 {
+                            target_gids.insert(bare);
+                        }
+                    } else if tg.group_id > 0 {
+                        if let Some(bot_id) = tg
+                            .group_id
+                            .checked_add(1_000_000_000_000i64)
+                            .and_then(|v| v.checked_neg())
+                        {
+                            target_gids.insert(bot_id);
+                        }
+                    }
+                }
+                let mut target_usernames: HashSet<String> = HashSet::new();
+                let mut cache_aids: HashSet<&str> =
+                    account_ids.iter().map(String::as_str).collect();
+                for tg in &target_groups {
+                    let taid = tg.account_id.trim();
+                    if !taid.is_empty() {
+                        cache_aids.insert(taid);
+                    }
+                }
+                for aid in cache_aids {
+                    if let Ok(Some((_, _, _, gs))) = storage.get_joined_groups_cache(aid) {
+                        for g in gs {
+                            if target_gids.contains(&g.id) {
+                                let uname = g.username.trim().trim_start_matches('@').trim();
+                                if !uname.is_empty() {
+                                    target_usernames.insert(uname.to_ascii_lowercase());
+                                }
+                            }
+                        }
+                    }
+                }
+                for src in &collector_tg_channels {
+                    let parsed_gid = parse_invite_group_id(src);
+                    let parsed_uname = if parsed_gid.is_none() {
+                        clean_channel_username(src)
+                    } else {
+                        None
+                    };
+                    if parsed_gid.is_none() && parsed_uname.is_none() {
+                        return Err(AppError::bad_request(format!(
+                            "Telegram 源频道「{src}」格式无效：请填写公开 @频道名、t.me/频道名、t.me/c/<数字ID> 或数字群/频道 ID"
+                        )));
+                    }
+                    let is_self_loop = parsed_gid.is_some_and(|gid| target_gids.contains(&gid))
+                        || parsed_uname
+                            .as_deref()
+                            .is_some_and(|u| target_usernames.contains(&u.to_ascii_lowercase()));
+                    if is_self_loop {
+                        return Err(AppError::bad_request(format!(
+                            "Telegram 源频道「{src}」同时被设为发布目标群/频道，可能造成收集员自抓自发循环，请移除冲突源或目标"
+                        )));
+                    }
+                }
             }
         }
         _ => {}
@@ -766,6 +1006,11 @@ pub(crate) fn validate_and_build_role_profile(
         .collect::<String>()
         .trim()
         .to_string();
+    if !req.invite_mark_lead_tag.trim().is_empty() && invite_mark_lead_tag.is_empty() {
+        return Err(AppError::bad_request(
+            "拉群成功后 CRM 打标标签格式无效（请勿仅包含 # 或控制字符；不自动打标请留空）",
+        ));
+    }
     let invite_multi_group_mode = match req.invite_multi_group_mode.trim().to_ascii_lowercase().as_str() {
         "first" => "first".to_string(),
         _ => "round_robin".to_string(),
@@ -777,6 +1022,25 @@ pub(crate) fn validate_and_build_role_profile(
     let engage_min_silent_mins = req.engage_min_silent_mins.unwrap_or(0).min(10080);
     let collector_exclude_keywords = sanitize_string_list(&req.collector_exclude_keywords, 60, 64);
     let collector_review_mode = req.collector_review_mode.unwrap_or(false);
+    let collector_review_timeout_mins = if collector_review_mode {
+        req.collector_review_timeout_mins.unwrap_or(0).min(2880)
+    } else {
+        0
+    };
+    let collector_review_timeout_action = match req
+        .collector_review_timeout_action
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("publish")
+    {
+        "" | "publish" => "publish".to_string(),
+        "discard" => "discard".to_string(),
+        other => {
+            return Err(AppError::bad_request(format!(
+                "无效的审核超时兜底动作「{other}」，仅支持 publish / discard"
+            )));
+        }
+    };
     let collector_notify_webhook = req.collector_notify_webhook.unwrap_or(false);
     let collector_notify_bot_id: String = req
         .collector_notify_bot_id
@@ -785,8 +1049,15 @@ pub(crate) fn validate_and_build_role_profile(
         .filter(|c| !c.is_control())
         .take(64)
         .collect();
-    if !collector_notify_bot_id.is_empty() && storage.get_managed_bot(&collector_notify_bot_id)?.is_none() {
-        return Err(AppError::bad_request("指定的联动 Telegram Bot 不存在"));
+    if !collector_notify_bot_id.is_empty() {
+        let Some(bot) = storage.get_managed_bot(&collector_notify_bot_id)? else {
+            return Err(AppError::bad_request("指定的联动 Telegram Bot 不存在"));
+        };
+        if !crate::api::bots::principal_allows_bot(principal, &bot) {
+            return Err(AppError::forbidden(
+                "当前账号受分组标签隔离约束，无权绑定未授权分组下的联动 Telegram Bot",
+            ));
+        }
     }
     let collector_cover_image_url = req.collector_cover_image_url.trim().to_string();
     if !collector_cover_image_url.is_empty() {
@@ -803,6 +1074,11 @@ pub(crate) fn validate_and_build_role_profile(
         .collect::<String>()
         .trim()
         .to_string();
+    if !req.standby_tag.trim().is_empty() && standby_tag.is_empty() {
+        return Err(AppError::bad_request(
+            "角色热备替补标签池格式无效（请勿仅包含 # 或控制字符；不启用热备请留空）",
+        ));
+    }
     if !standby_tag.is_empty() && !principal.allows_tag(&standby_tag) {
         return Err(AppError::forbidden(format!(
             "当前账号无权绑定未授权的热备标签池「#{standby_tag}」"
@@ -825,6 +1101,12 @@ pub(crate) fn validate_and_build_role_profile(
         };
         if target_follow.role_type != "engager" {
             return Err(AppError::bad_request("早报后置联动仅支持绑定「气氛活跃员」角色"));
+        }
+        let allowed_for_follow = load_allowed_account_ids(storage, principal)?;
+        if !role_visible_to_principal(&target_follow, principal, &allowed_for_follow) {
+            return Err(AppError::forbidden(
+                "当前账号受分组标签隔离约束，无权联动其他分组下的气氛活跃员角色",
+            ));
         }
     }
 
@@ -901,6 +1183,8 @@ pub(crate) fn validate_and_build_role_profile(
         collector_cover_image_url,
         collector_followup_role_id,
         collector_followup_delay_secs,
+        collector_review_timeout_mins,
+        collector_review_timeout_action,
         last_run_at: existing.map(|e| e.last_run_at.clone()).unwrap_or_default(),
         last_run_slot: existing.map(|e| e.last_run_slot.clone()).unwrap_or_default(),
         last_status: existing.map(|e| e.last_status.clone()).unwrap_or_default(),
@@ -1136,6 +1420,7 @@ pub async fn preview_role_engage_handler(
     let settings = state.storage.get_settings()?;
     let (reply_text, used_ai, ai_note, fallback_sample, sample_emoji) =
         preview_role_engage_reply(&role, &settings, &req.group_title, &req.sample_messages).await;
+    let (script_pool_total, group_pool_status) = role_engage_script_pool_status(&state.storage, &role);
     Ok(Json(json!({
         "ok": true,
         "reply_text": reply_text,
@@ -1143,7 +1428,41 @@ pub async fn preview_role_engage_handler(
         "ai_note": ai_note,
         "fallback_sample": fallback_sample,
         "sample_emoji": sample_emoji,
+        "script_pool_total": script_pool_total,
+        "group_pool_status": group_pool_status,
     })))
+}
+
+/// 计算气氛活跃员各目标群的话术池余量：话术池去重总句数，以及每群近 5 日已用/仍可用的新鲜句数（供试听弹窗预警话术枯竭）。
+pub fn role_engage_script_pool_status(
+    storage: &Storage,
+    role: &AccountRoleProfile,
+) -> (usize, Vec<serde_json::Value>) {
+    let script_fps: HashSet<String> = role
+        .engage_scripts
+        .iter()
+        .map(|s| Storage::engage_line_fingerprint(s))
+        .filter(|f| !f.is_empty())
+        .collect();
+    let mut seen_gids = HashSet::new();
+    let status = role
+        .target_groups
+        .iter()
+        .filter(|g| g.group_id != 0 && seen_gids.insert(g.group_id))
+        .take(40)
+        .map(|g| {
+            let mem = storage.get_role_engage_memory(&role.id, g.group_id);
+            let used: HashSet<&str> = mem.iter().map(|(fp, _)| fp.as_str()).collect();
+            let fresh = script_fps.iter().filter(|f| !used.contains(f.as_str())).count();
+            json!({
+                "group_id": g.group_id,
+                "group_title": g.group_title,
+                "memory_lines": mem.len(),
+                "fresh_scripts": fresh,
+            })
+        })
+        .collect();
+    (script_fps.len(), status)
 }
 
 /// 清空指定信息收集员角色的近 7 日跨运行资讯去重指纹账本。
@@ -1271,6 +1590,142 @@ pub async fn clear_role_invite_ledger_handler(
         "清空拉群去重账本",
         "成功",
         &format!("角色「{}」已清空 {cleared} 条历史拉群去重记录", role.name),
+        &principal.username,
+    );
+    Ok(Json(json!({ "ok": true, "cleared": cleared })))
+}
+
+/// 纯函数：基于本地完整已加群缓存检测启用角色中「健康绑定账号尚未加入目标群」的成员缺口，
+/// 自动借其他账号缓存反查缺失群组的公开 `@username`，支持前端一键转交「批量加群」补齐。
+pub fn detect_role_membership_gaps(
+    roles: &[AccountRoleProfile],
+    healthy_account_ids: &HashSet<String>,
+    account_labels: &HashMap<String, String>,
+    joined_ids_by_acc: &HashMap<String, HashSet<i64>>,
+    group_username_by_id: &HashMap<i64, String>,
+) -> HashMap<String, Vec<serde_json::Value>> {
+    let mut out: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
+    for r in roles {
+        if !r.enabled || r.target_groups.is_empty() {
+            continue;
+        }
+        let mut gaps = Vec::new();
+        let mut seen = HashSet::new();
+        for aid in dedup_account_ids_ordered(&r.account_ids) {
+            if !healthy_account_ids.contains(&aid) {
+                continue;
+            }
+            let Some(joined_set) = joined_ids_by_acc.get(&aid) else {
+                continue;
+            };
+            for g in &r.target_groups {
+                if g.group_id == 0 || joined_set.contains(&g.group_id) {
+                    continue;
+                }
+                if !seen.insert((aid.clone(), g.group_id)) {
+                    continue;
+                }
+                let username = group_username_by_id
+                    .get(&g.group_id)
+                    .cloned()
+                    .unwrap_or_default();
+                gaps.push(json!({
+                    "account_id": aid,
+                    "account_label": account_labels.get(&aid).cloned().unwrap_or_else(|| aid.clone()),
+                    "group_id": g.group_id,
+                    "group_title": g.group_title,
+                    "username": username,
+                }));
+                if gaps.len() >= 100 {
+                    break;
+                }
+            }
+            if gaps.len() >= 100 {
+                break;
+            }
+        }
+        if !gaps.is_empty() {
+            out.insert(r.id.clone(), gaps);
+        }
+    }
+    out
+}
+
+/// 汇总气氛活跃员「绑定账号 × 负责群」范围内仍在 7 天有效期的禁言/无发言权限记录。
+pub fn role_engage_write_block_rows(
+    role: &AccountRoleProfile,
+    ledger: &HashMap<(String, i64), (i64, String)>,
+    account_labels: &HashMap<String, String>,
+) -> Vec<serde_json::Value> {
+    if ledger.is_empty() {
+        return Vec::new();
+    }
+    let mut rows = Vec::new();
+    let mut seen = HashSet::new();
+    for acc_id in dedup_account_ids_ordered(&role.account_ids) {
+        for g in &role.target_groups {
+            if !seen.insert((acc_id.clone(), g.group_id)) {
+                continue;
+            }
+            if let Some((ts, reason)) = ledger.get(&(acc_id.clone(), g.group_id)) {
+                let at = chrono::DateTime::from_timestamp(*ts, 0)
+                    .map(|d| d.with_timezone(&chrono::Local).format("%m-%d %H:%M").to_string())
+                    .unwrap_or_default();
+                rows.push(json!({
+                    "account_id": acc_id,
+                    "account_label": account_labels.get(&acc_id).cloned().unwrap_or_else(|| acc_id.clone()),
+                    "group_id": g.group_id,
+                    "group_title": g.group_title,
+                    "reason": reason,
+                    "blocked_at": at,
+                }));
+            }
+        }
+    }
+    rows
+}
+
+/// 解除指定气氛活跃员角色范围内全部「账号 × 群」禁言跳过记录（运营确认已解禁后恢复调度）。
+pub async fn clear_role_write_blocks_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(role_id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let role = load_authorized_role(&state, &principal, &role_id)?;
+    if role.role_type != "engager" {
+        return Err(AppError::bad_request("仅「气氛活跃员」角色存在禁言跳过记录"));
+    }
+    let pairs: Vec<(String, i64)> = dedup_account_ids_ordered(&role.account_ids)
+        .into_iter()
+        .flat_map(|acc| role.target_groups.iter().map(move |g| (acc.clone(), g.group_id)))
+        .collect();
+    let cleared = state.storage.clear_engage_write_blocks(&pairs)?;
+    state.tasks.append_audit_log(
+        "-",
+        "解除活跃禁言记录",
+        "成功",
+        &format!("角色「{}」已解除 {cleared} 条「账号 × 群」禁言跳过记录", role.name),
+        &principal.username,
+    );
+    Ok(Json(json!({ "ok": true, "cleared": cleared })))
+}
+
+/// 清空指定气氛活跃员角色的近 5 日跨天按群防复读发言记忆。
+pub async fn clear_role_engage_memory_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(role_id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let role = load_authorized_role(&state, &principal, &role_id)?;
+    if role.role_type != "engager" {
+        return Err(AppError::bad_request("仅「气氛活跃员」角色存在发言防复读记忆"));
+    }
+    let cleared = state.storage.clear_role_engage_memory(&role.id)?;
+    state.tasks.append_audit_log(
+        "-",
+        "清空活跃发言记忆",
+        "成功",
+        &format!("角色「{}」已清空 {cleared} 条近 5 日防复读发言记忆", role.name),
         &principal.username,
     );
     Ok(Json(json!({ "ok": true, "cleared": cleared })))
@@ -1418,67 +1873,131 @@ pub struct ImportAccountRolesReq {
     pub fallback_account_ids: Vec<String>,
 }
 
-/// 批量导入账号角色方案 JSON（默认关闭定时以防导入瞬间误触发，严格校验 SSRF 与 RBAC 权限）。
-pub async fn import_account_roles_handler(
-    State(state): State<AppState>,
-    Extension(principal): Extension<AuthPrincipal>,
-    Json(req): Json<ImportAccountRolesReq>,
-) -> AppResult<Json<serde_json::Value>> {
+/// 批量导入账号角色方案核心逻辑（优先导入非收集员角色以无损重映射 `collector_followup_role_id` 联动链、
+/// 自动清理跨实例失效/越权 Bot 与热备标签引用、并将跨实例失效的 `target_groups.account_id` 换绑至可用账号且清除旧 `access_hash`）。
+pub(crate) fn import_account_roles_inner(
+    storage: &Storage,
+    principal: &AuthPrincipal,
+    req: ImportAccountRolesReq,
+) -> AppResult<(usize, usize, Vec<String>)> {
     if req.roles.is_empty() {
         return Err(AppError::bad_request("导入列表为空"));
     }
     if req.roles.len() > 100 {
         return Err(AppError::bad_request("单次最多导入 100 套角色方案"));
     }
-    let allowed = load_allowed_account_ids(&state.storage, &principal)?;
-    let visible_acc_ids: HashSet<String> = state
-        .storage
+    let allowed = load_allowed_account_ids(storage, principal)?;
+    let visible_accounts: HashMap<String, String> = storage
         .list_accounts()?
         .into_iter()
         .filter(|a| !principal.is_account_scoped() || allowed.contains(&a.id))
-        .map(|a| a.id)
+        .map(|a| {
+            let lbl = a.display_label();
+            (a.id, lbl)
+        })
         .collect();
     let fallback_ids: Vec<String> = dedup_account_ids_ordered(&req.fallback_account_ids)
         .into_iter()
-        .filter(|id| visible_acc_ids.contains(id))
+        .filter(|id| visible_accounts.contains_key(id))
         .collect();
+
+    // 非收集员（engager/inviter）先入库，收集员（collector）后入库，确保同包导出的「收集员 → 活跃员」接力链路按新 ID 自动重连
+    let mut ordered: Vec<(usize, SaveAccountRoleReq)> = req.roles.into_iter().enumerate().collect();
+    ordered.sort_by_key(|(idx, r)| {
+        let is_collector = r.role_type.trim().eq_ignore_ascii_case("collector");
+        (if is_collector { 1u8 } else { 0u8 }, *idx)
+    });
 
     let mut imported = 0usize;
     let mut skipped = 0usize;
     let mut errors: Vec<String> = Vec::new();
+    let mut orig_to_new_id: HashMap<String, String> = HashMap::new();
 
-    for (idx, mut item) in req.roles.into_iter().enumerate() {
+    for (idx, mut item) in ordered {
+        let orig_id = item
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
         // 导入作为新副本，且默认关闭定时防止跨环境导入立即触发
         item.id = None;
         item.schedule_enabled = false;
         let kept_accs: Vec<String> = item
             .account_ids
             .into_iter()
-            .filter(|id| visible_acc_ids.contains(id.trim()))
+            .map(|id| id.trim().to_string())
+            .filter(|id| visible_accounts.contains_key(id))
             .collect();
         item.account_ids = if kept_accs.is_empty() {
             fallback_ids.clone()
         } else {
             kept_accs
         };
-        if !item.collector_notify_bot_id.trim().is_empty()
-            && state
-                .storage
+        if let Some(primary_aid) = item.account_ids.first().cloned() {
+            let primary_label = visible_accounts
+                .get(&primary_aid)
+                .cloned()
+                .unwrap_or_else(|| primary_aid.clone());
+            for tg in &mut item.target_groups {
+                if !visible_accounts.contains_key(tg.account_id.trim()) {
+                    tg.account_id = primary_aid.clone();
+                    tg.account_label = primary_label.clone();
+                    // Telegram access_hash 与具体账号强绑定，换绑至其他账号后必须清空旧哈希防 RPC 错配
+                    tg.access_hash = None;
+                }
+            }
+        }
+        if principal.is_account_scoped() {
+            let st_clean = item.standby_tag.trim().trim_start_matches('#').trim();
+            if !st_clean.is_empty() && !principal.allows_tag(st_clean) {
+                item.standby_tag.clear();
+            }
+            let ist_clean = item.invite_standby_tag.trim().trim_start_matches('#').trim();
+            if !ist_clean.is_empty() && !principal.allows_tag(ist_clean) {
+                item.invite_standby_tag.clear();
+            }
+        }
+        if !item.collector_notify_bot_id.trim().is_empty() {
+            let bot_ok = storage
                 .get_managed_bot(item.collector_notify_bot_id.trim())
                 .ok()
                 .flatten()
-                .is_none()
-        {
-            item.collector_notify_bot_id.clear();
+                .is_some_and(|b| crate::api::bots::principal_allows_bot(principal, &b));
+            if !bot_ok {
+                item.collector_notify_bot_id.clear();
+            }
+        }
+        let follow_id = item.collector_followup_role_id.trim().to_string();
+        if !follow_id.is_empty() {
+            if let Some(mapped_id) = orig_to_new_id.get(&follow_id) {
+                item.collector_followup_role_id = mapped_id.clone();
+            } else {
+                let follow_ok = storage
+                    .get_account_role(&follow_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|r| {
+                        r.role_type == "engager" && role_visible_to_principal(&r, principal, &allowed)
+                    });
+                if !follow_ok {
+                    item.collector_followup_role_id.clear();
+                }
+            }
         }
         let label = if item.name.trim().is_empty() {
             format!("第 {} 项", idx + 1)
         } else {
             item.name.trim().to_string()
         };
-        match validate_and_build_role_profile(item, None, &principal, &state.storage) {
-            Ok(profile) => match state.storage.upsert_account_role(&profile) {
-                Ok(()) => imported += 1,
+        match validate_and_build_role_profile(item, None, principal, storage) {
+            Ok(profile) => match storage.upsert_account_role(&profile) {
+                Ok(()) => {
+                    if let Some(old_id) = orig_id {
+                        orig_to_new_id.insert(old_id, profile.id.clone());
+                    }
+                    imported += 1;
+                }
                 Err(e) => {
                     skipped += 1;
                     errors.push(format!("{label}: {e}"));
@@ -1490,6 +2009,16 @@ pub async fn import_account_roles_handler(
             }
         }
     }
+    Ok((imported, skipped, errors))
+}
+
+/// 批量导入账号角色方案 JSON（默认关闭定时以防导入瞬间误触发，严格校验 SSRF 与 RBAC 权限）。
+pub async fn import_account_roles_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<ImportAccountRolesReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let (imported, skipped, errors) = import_account_roles_inner(&state.storage, &principal, req)?;
 
     if imported > 0 {
         state.tasks.append_audit_log(
@@ -1506,5 +2035,43 @@ pub async fn import_account_roles_handler(
         "imported": imported,
         "skipped": skipped,
         "errors": errors,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct GenerateRoleEngageScriptsReq {
+    #[serde(default)]
+    pub persona: String,
+    #[serde(default)]
+    pub existing_scripts: Vec<String>,
+    #[serde(default)]
+    pub count: Option<usize>,
+}
+
+/// 为活跃气氛员（engager）角色使用全局 OpenAI 兼容大模型一键批量扩写不重复的拟人暖群话术（`POST /api/roles/ai-scripts`）。
+pub async fn generate_role_engage_scripts_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<GenerateRoleEngageScriptsReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if principal.role == "support" {
+        return Err(AppError::forbidden("客服角色无权操作账号角色配置"));
+    }
+    if req.existing_scripts.len() > 200 {
+        return Err(AppError::bad_request("现有话术池条数过多，请精简至 200 条以内"));
+    }
+    let settings = state.storage.get_settings()?;
+    let count = req.count.unwrap_or(8).clamp(3, 15);
+    let scripts = crate::notify::generate_role_engage_scripts(
+        &settings,
+        &req.persona,
+        &req.existing_scripts,
+        count,
+    )
+    .await?;
+    Ok(Json(json!({
+        "ok": true,
+        "count": scripts.len(),
+        "scripts": scripts,
     })))
 }

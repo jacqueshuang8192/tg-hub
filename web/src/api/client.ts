@@ -86,6 +86,7 @@ import type {
   RoleDigestDraft,
   RoleDigestPreviewResult,
   RoleEngagePreviewResult,
+  RoleScheduleTimelineResponse,
   SaveAccountRolePayload,
   ScheduledJob,
   ScheduledMessageItem,
@@ -182,6 +183,16 @@ export const api = {
   listProxies: () =>
     request<{
       proxies: ProxyPoolItem[]
+      last_patrol?: {
+        checked_at: string
+        total: number
+        ok_count: number
+        fail_count: number
+        tripped_count: number
+        migrated_accounts: number
+        auto_failover: boolean
+        failover_threshold: number
+      } | null
       summary: {
         total: number
         ok: number
@@ -290,6 +301,22 @@ export const api = {
         proxy_ids,
         ...(exclude_proxy_ids && exclude_proxy_ids.length > 0 ? { exclude_proxy_ids } : {}),
       }),
+    }),
+  patrolProxiesNow: (payload?: { auto_failover?: boolean; failover_threshold?: number }) =>
+    request<{
+      ok: boolean
+      checked_at: string
+      total: number
+      ok_count: number
+      fail_count: number
+      tripped_count: number
+      migrated_accounts: number
+      auto_failover: boolean
+      failover_threshold?: number
+      details: { account_id: string; phone: string; from: string; to: string; same_batch?: boolean }[]
+    }>('/api/proxies/patrol-now', {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
     }),
   rebalanceOverloadedProxies: (max_per_proxy = 4) =>
     request<{
@@ -779,6 +806,7 @@ export const api = {
         complete?: boolean
         note: string
         groups: JoinedGroupInfo[]
+        write_blocks?: Record<string, string>
       }[]
       skipped_unavailable?: number
     }>('/api/accounts/batch-refresh-groups', {
@@ -1031,12 +1059,16 @@ export const api = {
       updated_rules?: number
       updated_schedules: number
       updated_relay_presets: number
+      updated_roles?: number
+      updated_settings_nurture?: number
       updated_users: number
       updated_api_keys: number
       remaining_bot_refs?: number
       remaining_rule_refs?: number
       remaining_schedule_refs: number
       remaining_relay_preset_refs: number
+      remaining_role_refs?: number
+      remaining_settings_refs?: number
       remaining_user_refs: number
       remaining_api_key_refs: number
     }>('/api/accounts/tags/manage', {
@@ -1167,9 +1199,14 @@ export const api = {
   qrLoginCancel: (login_id: string) =>
     request<{ ok: boolean }>(`/api/accounts/qr-login/${encodeURIComponent(login_id)}`, { method: 'DELETE' }),
   getJoinedGroups: (id: string) =>
-    request<{ cached: boolean; fetched_at: string; complete: boolean; note: string; groups: JoinedGroupInfo[] }>(
-      `/api/accounts/${encodeURIComponent(id)}/joined-groups`,
-    ),
+    request<{
+      cached: boolean
+      fetched_at: string
+      complete: boolean
+      note: string
+      groups: JoinedGroupInfo[]
+      write_blocks?: Record<string, string>
+    }>(`/api/accounts/${encodeURIComponent(id)}/joined-groups`),
   listForumTopics: (
     accountId: string,
     groupId: number,
@@ -1617,10 +1654,14 @@ export const api = {
       },
     ),
   refreshJoinedGroups: (id: string) =>
-    request<{ cached: boolean; fetched_at: string; complete: boolean; note: string; groups: JoinedGroupInfo[] }>(
-      `/api/accounts/${encodeURIComponent(id)}/joined-groups`,
-      { method: 'POST' },
-    ),
+    request<{
+      cached: boolean
+      fetched_at: string
+      complete: boolean
+      note: string
+      groups: JoinedGroupInfo[]
+      write_blocks?: Record<string, string>
+    }>(`/api/accounts/${encodeURIComponent(id)}/joined-groups`, { method: 'POST' }),
   startMuteArchive: (id: string, exclusions: string[], save_exclusions: boolean) =>
     request<TaskRecord>(`/api/accounts/${encodeURIComponent(id)}/mute-archive`, {
       method: 'POST',
@@ -1786,14 +1827,17 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  getInboxLead: (user_id: number) =>
-    request<{
+  getInboxLead: (user_id: number, account_id?: string) => {
+    const qs = account_id ? `?account_id=${encodeURIComponent(account_id)}` : ''
+    return request<{
       lead: LeadPoolEntry | null
       blacklisted?: boolean
       intent_score?: number
       timeline_count?: number
       recent_timeline?: import('./types').LeadTimelineEvent[]
-    }>(`/api/inbox/lead/${user_id}`),
+      cross_touchpoints?: import('./types').CustomerCrossTouchpoints | null
+    }>(`/api/inbox/lead/${user_id}${qs}`)
+  },
   listInboxAgents: () => request<{ agents: InboxAgentInfo[] }>('/api/inbox/agents'),
   quickBlacklistInboxUser: (user_id: number, title = '') =>
     request<{ ok: boolean; blacklisted?: boolean; lead?: LeadPoolEntry | null }>(
@@ -2291,8 +2335,17 @@ export const api = {
         overlapping_groups: number
         low_health_groups: number
         tagged_groups: number
+        write_blocked_groups?: number
       }
     }>('/api/groups/directory'),
+  clearGroupWriteBlocks: (group_id: number, account_id?: string) =>
+    request<{ ok: boolean; group_id: number; account_id: string; cleared: number }>(
+      '/api/groups/directory/write-blocks',
+      {
+        method: 'DELETE',
+        body: JSON.stringify({ group_id, account_id: account_id || '' }),
+      },
+    ),
   saveGroupMeta: (groupId: number, payload: { tags: string[]; note: string }) =>
     request<{ group_id: number; tags: string[]; note: string; updated_at: string }>(
       `/api/groups/directory/${groupId}/meta`,
@@ -2630,6 +2683,7 @@ export const api = {
     capture_only?: boolean
     simulate_typing?: boolean
     followup_mode?: boolean
+    followup_include_replied?: boolean
     standby_tag?: string
   }) =>
     request<TaskRecord>('/api/direct/tasks', { method: 'POST', body: JSON.stringify(payload) }),
@@ -2703,8 +2757,10 @@ export const api = {
       updated_leads: number
       updated_rules: number
       updated_schedules: number
+      updated_roles?: number
       remaining_rule_refs: number
       remaining_schedule_refs: number
+      remaining_role_refs?: number
       tag_counts: { tag: string; count: number }[]
     }>('/api/direct/leads/tags/manage', {
       method: 'POST',
@@ -2756,6 +2812,39 @@ export const api = {
     request<{ removed: number; total: number }>('/api/direct/leads/delete', {
       method: 'POST',
       body: JSON.stringify({ user_ids }),
+    }),
+  runLeadPoolHygiene: (payload: {
+    dry_run: boolean
+    merge_duplicates?: boolean
+    sync_blacklisted?: boolean
+    archive_exhausted?: boolean
+    exhausted_min_followups?: number
+    exhausted_stale_days?: number
+  }) =>
+    request<{
+      ok: boolean
+      dry_run: boolean
+      total_scanned: number
+      duplicate_groups_count: number
+      duplicate_extra_rows: number
+      duplicate_samples: {
+        username: string
+        winner_id: number
+        winner_status: string
+        loser_ids: number[]
+        count: number
+      }[]
+      blacklisted_unsynced_count: number
+      exhausted_cold_count: number
+      exhausted_min_followups: number
+      exhausted_stale_days: number
+      merged_rows: number
+      synced_blacklisted: number
+      archived_exhausted: number
+      total_after: number
+    }>('/api/direct/leads/hygiene', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
   clearLeadPool: () => request<{ cleared: number }>('/api/direct/leads', { method: 'DELETE' }),
   buildLeadPoolExportUrl: (params?: {
@@ -3983,6 +4072,31 @@ export const api = {
         body: JSON.stringify(payload || {}),
       },
     ),
+  generateRoleEngageScripts: (payload: {
+    persona?: string
+    existing_scripts?: string[]
+    count?: number
+  }) =>
+    request<{ ok: boolean; count: number; scripts: string[] }>('/api/roles/ai-scripts', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getRoleScheduleTimeline: () =>
+    request<RoleScheduleTimelineResponse>('/api/roles/schedule-timeline'),
+  clearRoleWriteBlocks: (id: string) =>
+    request<{ ok: boolean; cleared: number }>(
+      `/api/roles/${encodeURIComponent(id)}/write-blocks`,
+      {
+        method: 'DELETE',
+      },
+    ),
+  clearRoleEngageMemory: (id: string) =>
+    request<{ ok: boolean; cleared: number }>(
+      `/api/roles/${encodeURIComponent(id)}/engage-memory`,
+      {
+        method: 'DELETE',
+      },
+    ),
   clearRoleDigestSeen: (id: string) =>
     request<{ ok: boolean; cleared: number }>(
       `/api/roles/${encodeURIComponent(id)}/seen-digest`,
@@ -4081,7 +4195,13 @@ export const api = {
     chatId: number,
     payload: { text: string; parse_mode?: string; reply_to_message_id?: number; photo_url?: string },
   ) =>
-    request<{ ok: boolean; message_id: number; message: import('./types').BotChatMessageRecord }>(
+    request<{
+      ok: boolean
+      message_id: number
+      effective_chat_id?: number
+      migrated?: boolean
+      message: import('./types').BotChatMessageRecord
+    }>(
       `/api/bots/${encodeURIComponent(botId)}/inbox/${encodeURIComponent(String(chatId))}/reply`,
       { method: 'POST', body: JSON.stringify(payload) },
     ),
@@ -4139,6 +4259,7 @@ export const api = {
     sender_account_ids?: string[]
     use_dedup_ledger?: boolean
     followup_mode?: boolean
+    followup_include_replied?: boolean
     daily_limit_per_account?: number
   }) =>
     request<import('./types').DirectListPrecheckResult>('/api/direct/list-precheck', {

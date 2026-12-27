@@ -2923,6 +2923,19 @@ pub(crate) fn normalize_telegram_username_input(raw_input: &str) -> String {
             break;
         }
     }
+    if !matched_tg_domain {
+        let host_part = s.split(['/', '?', '#']).next().unwrap_or("");
+        let host_lower = host_part.to_ascii_lowercase();
+        let sub_len = host_lower
+            .strip_suffix(".t.me")
+            .or_else(|| host_lower.strip_suffix(".telegram.me"))
+            .or_else(|| host_lower.strip_suffix(".telegram.dog"))
+            .filter(|sub| !sub.is_empty() && !sub.contains('.') && !sub.eq_ignore_ascii_case("www"))
+            .map(str::len);
+        if let Some(n) = sub_len {
+            return finalize(&host_part[..n]);
+        }
+    }
     if had_scheme && !matched_tg_domain {
         return String::new();
     }

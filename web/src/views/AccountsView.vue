@@ -205,6 +205,7 @@ const statusFilter = ref<
   | 'role_conflict'
   | 'crowded_proxy'
   | 'quota_high'
+  | 'quota_exhausted'
 >('all')
 const roleFilter = ref<'' | 'inviter' | 'engager' | 'collector' | '__unassigned__'>('')
 const sortBy = ref<'default' | 'health_asc' | 'health_desc' | 'warmup_desc' | 'quota_desc'>('default')
@@ -540,6 +541,64 @@ function accountTodayQuotaTotal(a: AccountRecord): number {
   return q.direct_sent + q.broadcast_sent + q.group_joins + (q.group_invites || 0)
 }
 
+function isAccountNewProtectedLocal(a: AccountRecord): boolean {
+  const days = Number(store.settings?.new_account_protect_days || 0)
+  if (days <= 0) return false
+  const tagMatch = (a.tags || []).some((t) => {
+    const k = t.trim().replace(/^#/, '').toLowerCase()
+    return k.includes('新号') || k.includes('孵化') || k === 'new' || k === 'warmup'
+  })
+  if (tagMatch) return true
+  if (a.created_at) {
+    const ms = new Date(a.created_at.replace(' ', 'T')).getTime()
+    if (Number.isFinite(ms)) {
+      const ageDays = (Date.now() - ms) / 86_400_000
+      if (ageDays >= 0 && ageDays < days) return true
+    }
+  }
+  return false
+}
+
+function effectiveDailyCapForAccount(globalCap: number, newProtected: boolean): number {
+  if (!globalCap || globalCap <= 0) return 0
+  if (!newProtected) return globalCap
+  const pct = Math.max(10, Math.min(100, Number(store.settings?.new_account_quota_percent || 40)))
+  return Math.max(1, Math.floor((globalCap * pct) / 100))
+}
+
+function accountQuotaCapState(a: AccountRecord): {
+  chips: { key: string; label: string; used: number; limit: number; full: boolean }[]
+  exhausted: boolean
+  newProtected: boolean
+} {
+  const q = todayQuotaMap.value.get(a.id)
+  const newProtected = isAccountNewProtectedLocal(a)
+  const defs: { key: string; label: string; used: number; cap: number }[] = [
+    { key: 'direct', label: '私', used: q?.direct_sent || 0, cap: Number(store.settings?.global_daily_direct_limit || 0) },
+    { key: 'broadcast', label: '群', used: q?.broadcast_sent || 0, cap: Number(store.settings?.global_daily_broadcast_limit || 0) },
+    { key: 'join', label: '加', used: q?.group_joins || 0, cap: Number(store.settings?.global_daily_join_limit || 0) },
+    { key: 'invite', label: '拉', used: q?.group_invites || 0, cap: Number(store.settings?.global_daily_invite_limit || 0) },
+  ]
+  const chips: { key: string; label: string; used: number; limit: number; full: boolean }[] = []
+  let exhausted = false
+  for (const d of defs) {
+    const eff = effectiveDailyCapForAccount(d.cap, newProtected)
+    const full = eff > 0 && d.used >= eff
+    if (full) exhausted = true
+    if (d.used > 0 || full) {
+      chips.push({ key: d.key, label: d.label, used: d.used, limit: eff, full })
+    }
+  }
+  return { chips, exhausted, newProtected }
+}
+
+const quotaExhaustedCount = computed(
+  () =>
+    store.accounts.filter(
+      (a) => !isAccountUnavailable(a.status) && accountQuotaCapState(a).exhausted,
+    ).length,
+)
+
 const hasActiveFilters = computed(
   () =>
     Boolean(search.value.trim()) ||
@@ -621,6 +680,7 @@ const filtered = computed(() => {
       }
     }
     if (statusFilter.value === 'quota_high' && accountTodayQuotaTotal(a) < 15) return false
+    if (statusFilter.value === 'quota_exhausted' && !accountQuotaCapState(a).exhausted) return false
     if (tagFilter.value === '__untagged__') {
       if ((a.tags || []).length > 0) return false
     } else if (tagFilter.value) {
@@ -1593,6 +1653,7 @@ function openJoinedGroups(a: AccountRecord) {
               { value: 'role_conflict', label: `角色职责冲突 (${store.roleConflicts.length})` },
               { value: 'crowded_proxy', label: '过密代理共用 (≥4号)' },
               { value: 'quota_high', label: '今日高配额负载 (≥15次)' },
+              { value: 'quota_exhausted', label: `今日配额已触顶 (${quotaExhaustedCount})` },
             ]"
             fit
             :menu-min-width="196"
@@ -1935,6 +1996,24 @@ function openJoinedGroups(a: AccountRecord) {
                       :title="`累计成功完成自动养号 ${a.warmup_runs} 次`"
                     >
                       养号 {{ a.warmup_runs }}次
+                    </span>
+                  </div>
+                  <div
+                    v-if="accountQuotaCapState(a).chips.length > 0"
+                    class="mt-1 flex flex-wrap items-center gap-1 text-[10px] tabular-nums"
+                  >
+                    <span
+                      v-for="qc in accountQuotaCapState(a).chips"
+                      :key="qc.key"
+                      class="rounded px-1.5 py-0.2"
+                      :class="
+                        qc.full
+                          ? 'bg-rose-500/15 font-semibold text-rose-700 dark:text-rose-300'
+                          : 'bg-[var(--surface-alt)] text-[var(--muted)]'
+                      "
+                      :title="qc.limit > 0 ? `今日已用 ${qc.used} / 生效上限 ${qc.limit}${accountQuotaCapState(a).newProtected ? '（新号折算保护生效中）' : ''}` : `今日已用 ${qc.used} 次（未设全局上限）`"
+                    >
+                      {{ qc.label }} {{ qc.used }}<template v-if="qc.limit > 0">/{{ qc.limit }}</template><template v-if="qc.full"> 满</template>
                     </span>
                   </div>
                 </td>

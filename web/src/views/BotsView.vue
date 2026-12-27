@@ -79,6 +79,7 @@ import {
   type BotSubscriberRecord,
   type ManagedBotView,
   type MatrixBroadcastBotReport,
+  checkTelegramHtmlTagBalance,
 } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
 import BotChatInboxPanel from '../components/bots/BotChatInboxPanel.vue'
@@ -116,6 +117,8 @@ const selectedBotId = ref('')
 const activeSubTab = ref<'profile' | 'config' | 'autoreply' | 'send' | 'subscribers' | 'chat_inbox' | 'events' | 'analytics'>('profile')
 const botInboxUnreadTotal = ref(0)
 const chatInboxAllUnreadTrigger = ref(0)
+const chatInboxTargetChatId = ref<number | null>(null)
+const chatInboxTargetChatTrigger = ref(0)
 
 // 添加 / 批量导入弹窗
 const addModalOpen = ref(false)
@@ -129,6 +132,68 @@ const batchDefaultTags = ref('')
 const batchPolling = ref(false)
 const creatingBot = ref(false)
 const batchImportErrors = ref<{ token_masked: string; error: string }[]>([])
+
+const BOT_TOKEN_RE = /^\d{5,15}:[A-Za-z0-9_-]{20,}$/
+
+/** 批量导入 Bot Token 实时格式预检（识别重复 Token、已在库 Bot ID 及格式错误行） */
+const batchBotImportPreview = computed(() => {
+  const existingUserIds = new Set(
+    bots.value.map((b) => String(b.bot_user_id || '')).filter((s) => s && s !== '0'),
+  )
+  const seenTokens = new Set<string>()
+  let validNew = 0
+  let alreadyExists = 0
+  let duplicates = 0
+  let invalid = 0
+  for (const raw of batchImportText.value.split(/\r?\n/)) {
+    const line = raw.trim()
+    if (!line || line.startsWith('#')) continue
+    const token = line.split('|')[0]?.trim() || ''
+    if (!BOT_TOKEN_RE.test(token)) {
+      invalid += 1
+      continue
+    }
+    if (seenTokens.has(token)) {
+      duplicates += 1
+      continue
+    }
+    seenTokens.add(token)
+    const uid = token.split(':')[0] || ''
+    if (uid && existingUserIds.has(uid)) {
+      alreadyExists += 1
+      continue
+    }
+    validNew += 1
+  }
+  return {
+    validNew,
+    alreadyExists,
+    duplicates,
+    invalid,
+    totalNonEmpty: validNew + alreadyExists + duplicates + invalid,
+  }
+})
+
+function cleanBatchBotImportText() {
+  const existingUserIds = new Set(
+    bots.value.map((b) => String(b.bot_user_id || '')).filter((s) => s && s !== '0'),
+  )
+  const seenTokens = new Set<string>()
+  const kept: string[] = []
+  for (const raw of batchImportText.value.split(/\r?\n/)) {
+    const line = raw.trim()
+    if (!line || line.startsWith('#')) continue
+    const token = line.split('|')[0]?.trim() || ''
+    if (!BOT_TOKEN_RE.test(token)) continue
+    if (seenTokens.has(token)) continue
+    seenTokens.add(token)
+    const uid = token.split(':')[0] || ''
+    if (uid && existingUserIds.has(uid)) continue
+    kept.push(line)
+  }
+  batchImportText.value = kept.join('\n')
+  toast(`已清洗去重并保留 ${kept.length} 条全新有效 Bot Token`, 'success')
+}
 
 // 当前 Bot 详情操作状态
 const busyAction = ref('')
@@ -1495,6 +1560,8 @@ function hydrateEditorFromBot(bot: ManagedBotView | null) {
     webhookUrlInput.value = ''
     webhookSecretInput.value = ''
     editRules.value = []
+    botRuleSearch.value = ''
+    botRuleFilter.value = 'all'
     editInlineArticles.value = []
     aiFallbackEnabled.value = false
     aiPromptInput.value = ''
@@ -1560,6 +1627,8 @@ function hydrateEditorFromBot(bot: ManagedBotView | null) {
   webhookUrlInput.value = bot.webhook_url || ''
   webhookSecretInput.value = ''
   webhookProbeResult.value = null
+  botRuleSearch.value = ''
+  botRuleFilter.value = 'all'
   editRules.value = (bot.auto_replies || []).map((r) => ({
     ...r,
     photo_url: r.photo_url || '',
@@ -1820,7 +1889,10 @@ function consumeBotsPresetAction() {
   }
   if (act.openChatInbox) {
     activeSubTab.value = 'chat_inbox'
-    if (act.chatInboxAllUnread) {
+    if (act.chatId && act.chatId > 0) {
+      chatInboxTargetChatId.value = act.chatId
+      chatInboxTargetChatTrigger.value += 1
+    } else if (act.chatInboxAllUnread) {
       chatInboxAllUnreadTrigger.value += 1
     }
   }
@@ -2128,6 +2200,16 @@ function jumpToBotAnalyticsFromMatrix(botId: string) {
   if (!changed) {
     void loadBotAnalytics(botId)
   }
+}
+
+function jumpToBotChatFromMatrixOverlap(botId: string, chatId: number) {
+  matrixAnalyticsOpen.value = false
+  if (botId && bots.value.some((b) => b.id === botId)) {
+    selectedBotId.value = botId
+  }
+  activeSubTab.value = 'chat_inbox'
+  chatInboxTargetChatId.value = chatId
+  chatInboxTargetChatTrigger.value += 1
 }
 
 async function submitQuickTagFromEvent(ev: BotActivityEvent) {
@@ -3090,10 +3172,166 @@ function createMissingCallbackRules() {
       hit_count: 0,
     })
   }
+  resetBotRuleFilters()
   toast(`已自动补齐 ${orphans.length} 条按钮回调（callback）规则草稿，填写文案后点击右上角保存即可生效`, 'success')
 }
 
+const botRuleImportInput = ref<HTMLInputElement | null>(null)
+const botRuleSearch = ref('')
+const botRuleFilter = ref<'all' | 'enabled' | 'disabled' | 'command' | 'callback' | 'zero_hits'>('all')
+
+const botRuleZeroHitsCount = computed(() =>
+  editRules.value.filter((r) => r.enabled && (r.hit_count || 0) === 0).length,
+)
+const botRuleCommandCount = computed(() =>
+  editRules.value.filter((r) => r.match_type === 'command').length,
+)
+const botRuleCallbackCount = computed(() =>
+  editRules.value.filter((r) => r.match_type === 'callback').length,
+)
+const isBotRulesFiltered = computed(
+  () => Boolean(botRuleSearch.value.trim()) || botRuleFilter.value !== 'all',
+)
+const filteredEditRuleEntries = computed(() => {
+  const q = botRuleSearch.value.trim().toLowerCase()
+  const f = botRuleFilter.value
+  const out: { rule: BotAutoReplyRule; ridx: number }[] = []
+  for (let ridx = 0; ridx < editRules.value.length; ridx++) {
+    const rule = editRules.value[ridx]
+    if (f === 'enabled' && !rule.enabled) continue
+    if (f === 'disabled' && rule.enabled) continue
+    if (f === 'command' && rule.match_type !== 'command') continue
+    if (f === 'callback' && rule.match_type !== 'callback') continue
+    if (f === 'zero_hits' && (!rule.enabled || (rule.hit_count || 0) > 0)) continue
+    if (q) {
+      const hay = [
+        rule.pattern || '',
+        rule.reply_text || '',
+        rule.auto_tag || '',
+        rule.callback_toast || '',
+        ...(rule.inline_buttons || [])
+          .flat()
+          .map((b) => `${b.text || ''} ${b.callback_data || ''} ${b.url || ''}`),
+      ]
+        .join(' ')
+        .toLowerCase()
+      if (!hay.includes(q)) continue
+    }
+    out.push({ rule, ridx })
+  }
+  return out
+})
+
+function resetBotRuleFilters() {
+  botRuleSearch.value = ''
+  botRuleFilter.value = 'all'
+}
+
+function pauseZeroHitBotRules() {
+  let changed = 0
+  for (const r of editRules.value) {
+    if (r.enabled && (r.hit_count || 0) === 0) {
+      r.enabled = false
+      changed += 1
+    }
+  }
+  if (changed > 0) {
+    toast(`已暂停 ${changed} 条 0 命中自动回复规则草稿，点击右上角「保存全部规则」生效`, 'info')
+  }
+}
+
+function exportBotRulesJson() {
+  if (editRules.value.length === 0) return toast('当前 Bot 暂无可导出的自动回复规则', 'info')
+  const bot = selectedBot.value
+  const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '')
+  const safeName = (bot?.username || bot?.name || 'bot').replace(/[^a-zA-Z0-9_-]/g, '_')
+  const payload = {
+    version: 1,
+    exported_at: new Date().toISOString(),
+    bot_name: bot?.name || '',
+    bot_username: bot?.username || '',
+    rules: editRules.value.map((r) => ({ ...r, hit_count: 0 })),
+  }
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `bot-rules-${safeName}-${stamp}.json`
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+  toast(`已导出 ${editRules.value.length} 条 Bot 自动回复规则 JSON`, 'success')
+}
+
+async function onImportBotRulesFile(e: Event) {
+  const input = e.target as HTMLInputElement
+  const f = input.files?.[0]
+  input.value = ''
+  if (!f) return
+  if (f.size > 1024 * 1024) return toast('规则 JSON 文件不能超过 1MB', 'error')
+  try {
+    const raw = await f.text()
+    const parsed = JSON.parse(raw)
+    const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.rules) ? parsed.rules : null
+    if (!list || list.length === 0) {
+      return toast('未在 JSON 中找到有效的 rules 规则数组', 'error')
+    }
+    const validMatchTypes = new Set(['command', 'exact', 'contains', 'regex', 'callback', 'fallback'])
+    let added = 0
+    for (const item of list.slice(0, 100)) {
+      if (!item || typeof item !== 'object') continue
+      const mt = typeof item.match_type === 'string' && validMatchTypes.has(item.match_type) ? item.match_type : 'contains'
+      const pat = typeof item.pattern === 'string' ? item.pattern.trim() : ''
+      const reply = typeof item.reply_text === 'string' ? item.reply_text : ''
+      if (mt !== 'fallback' && !pat) continue
+      if (!reply.trim() && !(typeof item.photo_url === 'string' && item.photo_url.trim())) continue
+      editRules.value.push({
+        id: `rule_imp_${Date.now()}_${added}_${Math.random().toString(36).slice(2, 6)}`,
+        match_type: mt as any,
+        pattern: pat,
+        reply_text: reply,
+        photo_url: typeof item.photo_url === 'string' ? item.photo_url : '',
+        auto_tag: typeof item.auto_tag === 'string' ? item.auto_tag : '',
+        react_emoji: typeof item.react_emoji === 'string' ? item.react_emoji : '',
+        parse_mode: item.parse_mode === 'markdown' || item.parse_mode === 'plain' ? item.parse_mode : 'html',
+        inline_buttons: Array.isArray(item.inline_buttons) ? item.inline_buttons : [],
+        reply_keyboard: Array.isArray(item.reply_keyboard) ? item.reply_keyboard : [],
+        chat_scope: item.chat_scope === 'private' || item.chat_scope === 'group' ? item.chat_scope : 'all',
+        cooldown_secs: Math.max(0, Math.min(86400, Number(item.cooldown_secs) || 0)),
+        reply_to_trigger: Boolean(item.reply_to_trigger),
+        auto_delete_after_mins: Math.max(0, Math.min(10080, Number(item.auto_delete_after_mins) || 0)),
+        edit_in_place: Boolean(item.edit_in_place),
+        callback_toast: typeof item.callback_toast === 'string' ? item.callback_toast : '',
+        message_effect_id: typeof item.message_effect_id === 'string' ? item.message_effect_id : '',
+        enabled: item.enabled !== false,
+        hit_count: 0,
+      })
+      added += 1
+    }
+    if (added === 0) {
+      return toast('JSON 中没有通过校验的有效规则条目', 'error')
+    }
+    resetBotRuleFilters()
+    toast(`已导入 ${added} 条规则草稿，核对后请点击上方「保存配置」生效`, 'success')
+  } catch (err: any) {
+    toast(err?.message || '解析规则 JSON 失败，请确认文件格式', 'error')
+  }
+}
+
+function toggleAllBotRulesEnabled(enable: boolean) {
+  if (editRules.value.length === 0) return
+  for (const r of editRules.value) r.enabled = enable
+  toast(
+    enable
+      ? `已将全部 ${editRules.value.length} 条规则设为启用（点击保存生效）`
+      : `已将全部 ${editRules.value.length} 条规则设为暂停（点击保存生效）`,
+    'info',
+  )
+}
+
 function addAutoReplyRule() {
+  resetBotRuleFilters()
   editRules.value.push({
     id: `rule_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
     match_type: 'command',
@@ -3118,6 +3356,7 @@ function addAutoReplyRule() {
 }
 
 function addStarterMenuRules() {
+  resetBotRuleFilters()
   editRules.value.push(
     {
       id: `rule_start_${Date.now()}`,
@@ -3159,6 +3398,7 @@ function createDeepLinkWelcomeRule() {
   )
   activeSubTab.value = 'autoreply'
   autoReplySection.value = 'rules'
+  resetBotRuleFilters()
   if (existing) {
     expandedRuleIds.value = new Set([...expandedRuleIds.value, existing.id])
     toast(`已存在渠道规则「${pattern}」，已为您定位到自动回复规则页`, 'info')
@@ -3716,6 +3956,40 @@ function openMatrixBroadcastModal() {
   )
   matrixReport.value = null
   matrixModalOpen.value = true
+}
+
+const matrixSelectedStats = computed(() => {
+  const cap = Math.max(1, Math.min(5000, Number(matrixMaxPerBot.value) || 200))
+  let rawActive = 0
+  let cappedActive = 0
+  let zeroActiveCount = 0
+  let abnormalCount = 0
+  for (const b of bots.value) {
+    if (!matrixSelectedBotIds.value.has(b.id)) continue
+    const active = Math.max(0, Number(b.active_subscriber_count || 0))
+    rawActive += active
+    cappedActive += Math.min(active, cap)
+    if (active === 0) zeroActiveCount += 1
+    if (b.status !== '正常') abnormalCount += 1
+  }
+  return {
+    selectedCount: matrixSelectedBotIds.value.size,
+    rawActive,
+    cappedActive,
+    zeroActiveCount,
+    abnormalCount,
+  }
+})
+
+function selectHealthyActiveMatrixBots() {
+  const eligible = bots.value.filter(
+    (b) => b.status === '正常' && (b.active_subscriber_count || 0) > 0,
+  )
+  if (eligible.length === 0) {
+    return toast('当前没有状态正常且拥有活跃受众的 Bot', 'info')
+  }
+  matrixSelectedBotIds.value = new Set(eligible.map((b) => b.id))
+  toast(`已仅选 ${eligible.length} 个状态正常且有活跃受众的 Bot`, 'success')
 }
 
 function toggleMatrixBot(id: string) {
@@ -5100,6 +5374,57 @@ const matchedBroadcastTargetCount = computed(() => {
     return true
   }).length
 })
+
+/** 单 Bot 发送/广播正文 Telegram UTF-16 长度上限校验（带图/附件 1024，纯文本 4096）及未填完整 CTA 按钮计数 */
+const sendHasMediaAttachment = computed(() =>
+  Boolean(localPhotoFile.value || localDocFile.value || sendPhotoUrl.value.trim()),
+)
+const sendTextUtf16Limit = computed(() => (sendHasMediaAttachment.value ? 1024 : 4096))
+const sendTextUtf16Len = computed(() => sendText.value.length)
+const sendTextOverLimit = computed(() => sendTextUtf16Len.value > sendTextUtf16Limit.value)
+const sendIncompleteButtonsCount = computed(() => {
+  let bad = 0
+  for (const row of sendButtons.value) {
+    for (const btn of row) {
+      const hasText = Boolean(btn.text?.trim())
+      const hasVal = Boolean(botBtnValue(btn).trim())
+      if ((hasText && !hasVal) || (!hasText && hasVal)) bad += 1
+    }
+  }
+  return bad
+})
+const broadcastEstimatedDurationLabel = computed(() => {
+  const n = matchedBroadcastTargetCount.value
+  if (n <= 0) return ''
+  const delayMs = Math.min(5000, Math.max(50, Number(broadcastDelayMs.value) || 80))
+  const totalSecs = Math.max(1, Math.round((n * (delayMs + 120)) / 1000))
+  if (totalSecs < 60) return `预计约 ${totalSecs} 秒`
+  if (totalSecs < 3600) return `预计约 ${(totalSecs / 60).toFixed(1)} 分钟`
+  return `预计约 ${(totalSecs / 3600).toFixed(1)} 小时`
+})
+
+/** 多 Bot 矩阵协同广播正文 UTF-16 长度上限校验与未完善 CTA / 异常 Bot 预警 */
+const matrixTextUtf16Limit = computed(() => (matrixPhotoUrl.value.trim() ? 1024 : 4096))
+const matrixTextUtf16Len = computed(() => matrixText.value.length)
+const matrixTextOverLimit = computed(() => matrixTextUtf16Len.value > matrixTextUtf16Limit.value)
+const matrixIncompleteButtonsCount = computed(() => {
+  let bad = 0
+  for (const row of matrixButtons.value) {
+    for (const btn of row) {
+      const hasText = Boolean(btn.text?.trim())
+      const hasVal = Boolean(botBtnValue(btn).trim())
+      if ((hasText && !hasVal) || (!hasText && hasVal)) bad += 1
+    }
+  }
+  return bad
+})
+const matrixSelectedAbnormalBotsCount = computed(() => {
+  const sel = matrixSelectedBotIds.value
+  return bots.value.filter((b) => sel.has(b.id) && b.status === 'Token异常').length
+})
+const matrixHtmlWarning = computed(() =>
+  matrixParseMode.value === 'html' ? checkTelegramHtmlTagBalance(matrixText.value) : '',
+)
 
 function openSubMetaEditor(sub: BotSubscriberRecord) {
   if (editingSubChatId.value === sub.chat_id) {
@@ -7959,6 +8284,41 @@ async function copyText(val: string, label = '内容') {
                   </span>
                 </div>
                 <div class="flex flex-wrap items-center gap-1.5">
+                  <input
+                    ref="botRuleImportInput"
+                    type="file"
+                    accept=".json,application/json"
+                    class="hidden"
+                    @change="onImportBotRulesFile"
+                  />
+                  <button
+                    v-if="editRules.length > 0"
+                    type="button"
+                    class="btn btn-xs"
+                    :title="activeAutoReplyRulesCount < editRules.length ? '一键启用全部规则' : '一键暂停全部规则'"
+                    @click="toggleAllBotRulesEnabled(activeAutoReplyRulesCount < editRules.length)"
+                  >
+                    {{ activeAutoReplyRulesCount < editRules.length ? '全部启用' : '全部暂停' }}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-xs"
+                    title="从 JSON 规则模板文件导入规则（追加至当前草稿）"
+                    @click="botRuleImportInput?.click()"
+                  >
+                    <Upload class="h-3 w-3" />
+                    导入 JSON
+                  </button>
+                  <button
+                    v-if="editRules.length > 0"
+                    type="button"
+                    class="btn btn-xs"
+                    title="将当前 Bot 全部自动回复规则导出为可移植 JSON 文件"
+                    @click="exportBotRulesJson"
+                  >
+                    <Download class="h-3 w-3" />
+                    导出 JSON
+                  </button>
                   <button type="button" class="btn btn-xs" @click="addStarterMenuRules">
                     填入 /start 菜单示例
                   </button>
@@ -8016,8 +8376,100 @@ async function copyText(val: string, label = '内容') {
               尚未配置自动回复规则，点击右上角「填入 /start 菜单示例」或「新增规则」快速创建
             </div>
             <div v-else class="space-y-3">
+              <!-- Bot 自动回复规则搜索与状态/类型/0命中快筛条 -->
+              <div class="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/75 px-3 py-2 text-[11px]">
+                <div class="relative min-w-[190px] flex-1 max-w-xs">
+                  <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
+                  <input
+                    v-model="botRuleSearch"
+                    class="input !py-1 !pl-8 !pr-7 text-xs"
+                    placeholder="搜触发词 / 回复文案 / 按钮文字 / 标签…"
+                  />
+                  <button
+                    v-if="botRuleSearch"
+                    type="button"
+                    class="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--muted)] hover:text-[var(--ink)]"
+                    @click="botRuleSearch = ''"
+                  >
+                    <X class="h-3 w-3" />
+                  </button>
+                </div>
+                <div class="flex flex-wrap items-center gap-1">
+                  <button
+                    type="button"
+                    class="rounded-full border px-2 py-0.5 transition"
+                    :class="botRuleFilter === 'all' ? 'border-[var(--accent)] bg-[var(--accent-soft)] font-semibold text-[var(--accent)]' : 'border-[var(--line-subtle)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)]'"
+                    @click="botRuleFilter = 'all'"
+                  >
+                    全部 ({{ editRules.length }})
+                  </button>
+                  <button
+                    type="button"
+                    class="rounded-full border px-2 py-0.5 transition"
+                    :class="botRuleFilter === 'enabled' ? 'border-emerald-500/60 bg-emerald-500/12 font-semibold text-emerald-700 dark:text-emerald-300' : 'border-[var(--line-subtle)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)]'"
+                    @click="botRuleFilter = 'enabled'"
+                  >
+                    已启用 ({{ activeAutoReplyRulesCount }})
+                  </button>
+                  <button
+                    v-if="editRules.length > activeAutoReplyRulesCount"
+                    type="button"
+                    class="rounded-full border px-2 py-0.5 transition"
+                    :class="botRuleFilter === 'disabled' ? 'border-slate-500/60 bg-slate-500/15 font-semibold text-[var(--ink)]' : 'border-[var(--line-subtle)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)]'"
+                    @click="botRuleFilter = 'disabled'"
+                  >
+                    已暂停 ({{ editRules.length - activeAutoReplyRulesCount }})
+                  </button>
+                  <button
+                    v-if="botRuleCommandCount > 0"
+                    type="button"
+                    class="rounded-full border px-2 py-0.5 transition"
+                    :class="botRuleFilter === 'command' ? 'border-sky-500/60 bg-sky-500/12 font-semibold text-sky-700 dark:text-sky-300' : 'border-[var(--line-subtle)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)]'"
+                    @click="botRuleFilter = 'command'"
+                  >
+                    命令 ({{ botRuleCommandCount }})
+                  </button>
+                  <button
+                    v-if="botRuleCallbackCount > 0"
+                    type="button"
+                    class="rounded-full border px-2 py-0.5 transition"
+                    :class="botRuleFilter === 'callback' ? 'border-violet-500/60 bg-violet-500/12 font-semibold text-violet-700 dark:text-violet-300' : 'border-[var(--line-subtle)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)]'"
+                    @click="botRuleFilter = 'callback'"
+                  >
+                    回调 ({{ botRuleCallbackCount }})
+                  </button>
+                  <button
+                    v-if="botRuleZeroHitsCount > 0"
+                    type="button"
+                    class="rounded-full border px-2 py-0.5 transition"
+                    :class="botRuleFilter === 'zero_hits' ? 'border-amber-500/60 bg-amber-500/15 font-semibold text-amber-700 dark:text-amber-300' : 'border-[var(--line-subtle)] bg-[var(--surface)] text-[var(--muted)] hover:text-[var(--ink)]'"
+                    title="已启用但累计命中为 0 的潜在僵尸规则"
+                    @click="botRuleFilter = 'zero_hits'"
+                  >
+                    0命中 ({{ botRuleZeroHitsCount }})
+                  </button>
+                  <button
+                    v-if="botRuleFilter === 'zero_hits' && botRuleZeroHitsCount > 0"
+                    type="button"
+                    class="btn btn-xs !py-0.5 !text-[10.5px] text-amber-700 dark:text-amber-300"
+                    @click="pauseZeroHitBotRules"
+                  >
+                    一键暂停 0 命中 ({{ botRuleZeroHitsCount }})
+                  </button>
+                </div>
+              </div>
+
               <div
-                v-for="(rule, ridx) in editRules"
+                v-if="filteredEditRuleEntries.length === 0"
+                class="flex flex-col items-center gap-2 rounded-[10px] border border-dashed border-[var(--line)] py-7 text-center text-xs text-[var(--muted)]"
+              >
+                <span>当前搜索/筛选条件下没有匹配的自动回复规则</span>
+                <button type="button" class="btn btn-xs" @click="resetBotRuleFilters">
+                  重置筛选条件
+                </button>
+              </div>
+              <div
+                v-for="{ rule, ridx } in filteredEditRuleEntries"
                 :key="rule.id"
                 class="space-y-2.5 rounded-[8px] border border-[var(--line-subtle)] p-3.5"
               >
@@ -8058,8 +8510,8 @@ async function copyText(val: string, label = '内容') {
                     <button
                       type="button"
                       class="btn btn-ghost btn-xs !px-1.5"
-                      title="上移匹配优先级（规则按从上到下优先命中）"
-                      :disabled="ridx === 0"
+                      :title="isBotRulesFiltered ? '筛选态已锁定排序，清空筛选后可调整优先级' : '上移匹配优先级（规则按从上到下优先命中）'"
+                      :disabled="isBotRulesFiltered || ridx === 0"
                       @click="moveAutoReplyRule(ridx, -1)"
                     >
                       ↑
@@ -8067,8 +8519,8 @@ async function copyText(val: string, label = '内容') {
                     <button
                       type="button"
                       class="btn btn-ghost btn-xs !px-1.5"
-                      title="下移匹配优先级"
-                      :disabled="ridx === editRules.length - 1"
+                      :title="isBotRulesFiltered ? '筛选态已锁定排序，清空筛选后可调整优先级' : '下移匹配优先级'"
+                      :disabled="isBotRulesFiltered || ridx === editRules.length - 1"
                       @click="moveAutoReplyRule(ridx, 1)"
                     >
                       ↓
@@ -9168,9 +9620,36 @@ async function copyText(val: string, label = '内容') {
                 </div>
               </div>
               <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--muted)]">
-                <span class="tabular-nums">
-                  当前条件预计触达 <strong class="text-[var(--ink)]">{{ matchedBroadcastTargetCount }}</strong> 个活跃目标
-                </span>
+                <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1 tabular-nums">
+                  <span>
+                    当前条件预计触达
+                    <strong :class="matchedBroadcastTargetCount === 0 ? 'text-amber-600 dark:text-amber-400' : 'text-[var(--ink)]'">
+                      {{ matchedBroadcastTargetCount }}
+                    </strong>
+                    个活跃目标
+                  </span>
+                  <span v-if="broadcastEstimatedDurationLabel" class="text-[var(--ink-secondary)]">
+                    · {{ broadcastEstimatedDurationLabel }}
+                  </span>
+                  <span
+                    v-if="matchedBroadcastTargetCount === 0"
+                    class="font-medium text-amber-700 dark:text-amber-300"
+                  >
+                    · 暂无匹配活跃目标，请调整范围或筛选条件
+                  </span>
+                  <span
+                    v-if="selectedBot?.status === 'Token异常'"
+                    class="font-semibold text-rose-600 dark:text-rose-400"
+                  >
+                    · 当前 Bot Token 异常，建议先校验或更换 Token
+                  </span>
+                  <span
+                    v-if="sendIncompleteButtonsCount > 0"
+                    class="font-medium text-amber-700 dark:text-amber-300"
+                  >
+                    · {{ sendIncompleteButtonsCount }} 个 CTA 按钮缺少标题或跳转值
+                  </span>
+                </div>
                 <span
                   v-if="broadcastSelectedChatIds.length > 0"
                   class="inline-flex items-center gap-1.5 rounded-full bg-[var(--accent-soft)] px-2.5 py-0.5 font-medium text-[var(--accent)]"
@@ -9264,6 +9743,21 @@ async function copyText(val: string, label = '内容') {
                 <label class="block font-medium text-[var(--ink-secondary)]">
                   消息正文（支持 <code class="mono">{first_name}</code> / <code class="mono">{username}</code> 变量与 <code class="mono">{你好|哈喽}</code> Spintax 变体）
                 </label>
+                <span
+                  v-if="sendTextUtf16Len > 0"
+                  class="tabular-nums text-[11px]"
+                  :class="
+                    sendTextOverLimit
+                      ? 'font-semibold text-rose-600 dark:text-rose-400'
+                      : sendTextUtf16Len > sendTextUtf16Limit * 0.85
+                        ? 'font-medium text-amber-600 dark:text-amber-400'
+                        : 'text-[var(--muted)]'
+                  "
+                  :title="sendHasMediaAttachment ? '附带图片/文件时 Telegram 配文上限 1024 字符' : '纯文本消息 Telegram 上限 4096 字符'"
+                >
+                  {{ sendTextUtf16Len }} / {{ sendTextUtf16Limit }}
+                  <span v-if="sendTextOverLimit">（超出{{ sendHasMediaAttachment ? '配文' : '消息' }}上限）</span>
+                </span>
               </div>
               <MessageTemplateBar
                 v-model="sendText"
@@ -10541,6 +11035,8 @@ async function copyText(val: string, label = '内容') {
               :bot-id="selectedBot.id"
               :bot-name="selectedBot.name"
               :all-unread-trigger="chatInboxAllUnreadTrigger"
+              :target-chat-id="chatInboxTargetChatId"
+              :target-chat-trigger="chatInboxTargetChatTrigger"
               @unread-change="(n) => (botInboxUnreadTotal = n)"
               @navigate="(tab) => emit('navigate', tab)"
             />
@@ -11188,22 +11684,32 @@ async function copyText(val: string, label = '内容') {
         <div class="flex-1 space-y-4 overflow-y-auto p-6 text-xs">
           <!-- 勾选参与协同广播的 Bot -->
           <div class="space-y-1.5">
-            <div class="flex items-center justify-between">
+            <div class="flex flex-wrap items-center justify-between gap-2">
               <span class="font-medium text-[var(--ink-secondary)]">
                 勾选参与协同广播的 Bot（已选 {{ matrixSelectedBotIds.size }} / {{ bots.length }}）
               </span>
-              <button
-                type="button"
-                class="text-[11px] text-[var(--accent)] hover:underline"
-                @click="
-                  matrixSelectedBotIds =
-                    matrixSelectedBotIds.size === bots.length
-                      ? new Set()
-                      : new Set(bots.map((b) => b.id))
-                "
-              >
-                全选 / 取消全选
-              </button>
+              <div class="flex items-center gap-3">
+                <button
+                  type="button"
+                  class="text-[11px] text-emerald-700 hover:underline dark:text-emerald-400"
+                  title="自动剔除状态异常或当前活跃受众为 0 的 Bot"
+                  @click="selectHealthyActiveMatrixBots"
+                >
+                  仅选健康有受众 Bot
+                </button>
+                <button
+                  type="button"
+                  class="text-[11px] text-[var(--accent)] hover:underline"
+                  @click="
+                    matrixSelectedBotIds =
+                      matrixSelectedBotIds.size === bots.length
+                        ? new Set()
+                        : new Set(bots.map((b) => b.id))
+                  "
+                >
+                  全选 / 取消全选
+                </button>
+              </div>
             </div>
             <div v-if="allBotTags.length > 0" class="flex flex-wrap items-center gap-1.5 text-[11px]">
               <span class="text-[var(--muted)]">按分组标签快选：</span>
@@ -11239,6 +11745,47 @@ async function copyText(val: string, label = '内容') {
                   活跃 {{ b.active_subscriber_count }}
                 </span>
               </label>
+            </div>
+            <!-- 协同广播受众覆盖预估与空受众/异常 Bot 自检条 -->
+            <div
+              v-if="matrixSelectedStats.selectedCount > 0"
+              class="flex flex-wrap items-center justify-between gap-2 rounded-[6px] border px-2.5 py-1.5 text-[11px]"
+              :class="
+                matrixSelectedStats.abnormalCount > 0 || matrixSelectedStats.cappedActive === 0
+                  ? 'border-amber-300/75 bg-amber-50/80 text-amber-900 dark:border-amber-500/35 dark:bg-amber-500/10 dark:text-amber-200'
+                  : 'border-[var(--line-subtle)] bg-[var(--surface-alt)]/75 text-[var(--ink-secondary)]'
+              "
+            >
+              <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                <span>
+                  预估触达上限
+                  <strong class="tabular-nums text-[var(--ink)]">{{ matrixSelectedStats.cappedActive }}</strong>
+                  <template v-if="matrixSelectedStats.rawActive > matrixSelectedStats.cappedActive">
+                    （总活跃 {{ matrixSelectedStats.rawActive }}，受单 Bot 上限截断）
+                  </template>
+                </span>
+                <span v-if="matrixSelectedStats.zeroActiveCount > 0" class="text-amber-700 dark:text-amber-300">
+                  · {{ matrixSelectedStats.zeroActiveCount }} 个已选 Bot 活跃受众为 0
+                </span>
+                <span v-if="matrixSelectedStats.abnormalCount > 0" class="font-medium text-rose-600 dark:text-rose-400">
+                  · {{ matrixSelectedStats.abnormalCount }} 个状态异常（可能发信失败）
+                </span>
+                <span
+                  v-if="matrixSelectedStats.selectedCount >= 2 && matrixDedupAcrossBots"
+                  class="text-emerald-700 dark:text-emerald-300"
+                >
+                  · 已开启跨 Bot 去重
+                </span>
+              </div>
+              <button
+                v-if="matrixSelectedStats.selectedCount >= 2"
+                type="button"
+                class="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-[var(--accent)] hover:underline"
+                @click="matrixModalOpen = false; openMatrixAnalyticsModal()"
+              >
+                <BarChart3 class="h-3 w-3" />
+                查看跨 Bot 受众重合率
+              </button>
             </div>
           </div>
 
@@ -11308,15 +11855,50 @@ async function copyText(val: string, label = '内容') {
           </div>
 
           <div>
-            <label class="mb-1 block font-medium text-[var(--ink-secondary)]">
-              广播文案（支持 <code class="mono">{first_name}</code> / <code class="mono">{username}</code> / <code class="mono">{bot_name}</code>）
-            </label>
+            <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
+              <label class="block font-medium text-[var(--ink-secondary)]">
+                广播文案（支持 <code class="mono">{first_name}</code> / <code class="mono">{username}</code> / <code class="mono">{bot_name}</code>）
+              </label>
+              <div class="flex flex-wrap items-center gap-2 text-[11px] tabular-nums">
+                <span
+                  v-if="matrixSelectedAbnormalBotsCount > 0"
+                  class="font-semibold text-rose-600 dark:text-rose-400"
+                >
+                  含 {{ matrixSelectedAbnormalBotsCount }} 个 Token 异常 Bot（将跳过）
+                </span>
+                <span
+                  v-if="matrixIncompleteButtonsCount > 0"
+                  class="font-medium text-amber-700 dark:text-amber-300"
+                >
+                  {{ matrixIncompleteButtonsCount }} 个 CTA 按钮未填全
+                </span>
+                <span
+                  v-if="matrixTextUtf16Len > 0"
+                  :class="
+                    matrixTextOverLimit
+                      ? 'font-semibold text-rose-600 dark:text-rose-400'
+                      : matrixTextUtf16Len > matrixTextUtf16Limit * 0.85
+                        ? 'font-medium text-amber-600 dark:text-amber-400'
+                        : 'text-[var(--muted)]'
+                  "
+                >
+                  {{ matrixTextUtf16Len }} / {{ matrixTextUtf16Limit }}
+                  <span v-if="matrixTextOverLimit">（超限）</span>
+                </span>
+              </div>
+            </div>
             <textarea
               v-model="matrixText"
               rows="4"
               class="textarea text-xs"
               placeholder="输入面向全矩阵多 Bot 用户的统一活动公告…"
             ></textarea>
+            <div
+              v-if="matrixHtmlWarning"
+              class="mt-1.5 rounded-[5px] border border-rose-300/80 bg-rose-50/80 px-2.5 py-1 text-[11px] font-medium text-rose-700 dark:border-rose-500/35 dark:bg-rose-500/10 dark:text-rose-200"
+            >
+              ⚠ {{ matrixHtmlWarning }}
+            </div>
           </div>
 
           <!-- 协同广播底部 CTA 按钮 -->
@@ -11705,6 +12287,38 @@ async function copyText(val: string, label = '内容') {
                 class="textarea mono text-xs"
                 placeholder="123456789:AAH... | 客服主Bot | #客服,#品牌A&#10;987654321:BBG... | 通知Bot | #告警"
               ></textarea>
+              <div
+                v-if="batchBotImportPreview.totalNonEmpty > 0"
+                class="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-[6px] border px-2.5 py-1.5 text-[11px] tabular-nums"
+                :class="
+                  batchBotImportPreview.invalid > 0
+                    ? 'border-amber-300/75 bg-amber-50/80 text-amber-900 dark:border-amber-500/35 dark:bg-amber-500/12 dark:text-amber-200'
+                    : 'border-[var(--line-subtle)] bg-[var(--surface-alt)] text-[var(--ink-secondary)]'
+                "
+              >
+                <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                  <span>
+                    全新有效 <strong class="text-emerald-700 dark:text-emerald-300">{{ batchBotImportPreview.validNew }}</strong> 条
+                  </span>
+                  <span v-if="batchBotImportPreview.alreadyExists > 0" class="text-[var(--muted)]">
+                    · 已在库 {{ batchBotImportPreview.alreadyExists }} 条
+                  </span>
+                  <span v-if="batchBotImportPreview.duplicates > 0" class="text-amber-700 dark:text-amber-300">
+                    · 粘贴重复 {{ batchBotImportPreview.duplicates }} 条
+                  </span>
+                  <span v-if="batchBotImportPreview.invalid > 0" class="font-medium text-rose-600 dark:text-rose-400">
+                    · 格式无效 {{ batchBotImportPreview.invalid }} 条
+                  </span>
+                </div>
+                <button
+                  v-if="batchBotImportPreview.invalid > 0 || batchBotImportPreview.duplicates > 0 || batchBotImportPreview.alreadyExists > 0"
+                  type="button"
+                  class="btn btn-xs !py-0.5 !text-[10.5px]"
+                  @click="cleanBatchBotImportText"
+                >
+                  一键清洗去重
+                </button>
+              </div>
             </div>
             <div>
               <label class="mb-1 block font-medium text-[var(--ink-secondary)]">默认追加标签（可选）</label>
@@ -12079,7 +12693,7 @@ async function copyText(val: string, label = '内容') {
             正在聚合全矩阵 Bot 运营数据…
           </div>
           <template v-else-if="matrixAnalytics">
-            <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <div class="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
               <div class="rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-3">
                 <div class="text-[11px] text-[var(--muted)]">活跃托管 Bot</div>
                 <div class="mt-1 text-lg font-bold text-[var(--ink)] tabular-nums">
@@ -12087,10 +12701,30 @@ async function copyText(val: string, label = '内容') {
                 </div>
               </div>
               <div class="rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-3">
-                <div class="text-[11px] text-[var(--muted)]">矩阵总活跃订阅</div>
+                <div class="text-[11px] text-[var(--muted)]">矩阵累计活跃订阅</div>
                 <div class="mt-1 text-lg font-bold text-emerald-600 dark:text-emerald-400 tabular-nums">
                   {{ matrixAnalytics.active_subscribers }}
-                  <span class="text-[11px] font-normal text-[var(--muted)]">({{ matrixAnalytics.avg_retention_pct }}% 留存)</span>
+                  <span class="text-[11px] font-normal text-[var(--muted)]">({{ matrixAnalytics.avg_retention_pct }}%)</span>
+                </div>
+              </div>
+              <div
+                class="rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-3"
+                title="跨授权 Bot 按 Chat ID 去重后的真实独立活跃客户数，衡量全矩阵真实触达规模"
+              >
+                <div class="text-[11px] text-[var(--muted)]">去重真实独立活跃</div>
+                <div class="mt-1 text-lg font-bold text-indigo-600 dark:text-indigo-400 tabular-nums">
+                  {{ matrixAnalytics.unique_active_subscribers ?? matrixAnalytics.active_subscribers }}
+                  <span class="text-[11px] font-normal text-[var(--muted)]">/ {{ matrixAnalytics.unique_subscribers ?? matrixAnalytics.total_subscribers }}</span>
+                </div>
+              </div>
+              <div
+                class="rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-3"
+                title="同时订阅 ≥2 个 Bot 的重合用户数与重合占比；全矩阵群发时建议开启跨 Bot 去重避免重复触达"
+              >
+                <div class="text-[11px] text-[var(--muted)]">跨 Bot 重合客户</div>
+                <div class="mt-1 text-lg font-bold text-amber-600 dark:text-amber-400 tabular-nums">
+                  {{ matrixAnalytics.overlapping_subscribers ?? 0 }}
+                  <span class="text-[11px] font-normal text-[var(--muted)]">({{ matrixAnalytics.overlap_rate_pct ?? 0 }}%)</span>
                 </div>
               </div>
               <div class="rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-3">
@@ -12178,6 +12812,57 @@ async function copyText(val: string, label = '内容') {
                   </tr>
                 </tbody>
               </table>
+            </div>
+
+            <!-- 跨多 Bot 高粘性重合 VIP 客户榜 -->
+            <div
+              v-if="matrixAnalytics.top_overlapping_customers && matrixAnalytics.top_overlapping_customers.length > 0"
+              class="space-y-2 pt-1"
+            >
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-semibold text-[var(--ink)]">
+                  跨多 Bot 高粘性重合活跃客户（Top {{ matrixAnalytics.top_overlapping_customers.length }}）
+                </span>
+                <span class="text-[11px] text-[var(--muted)]">
+                  同时活跃于多个 Bot 的核心用户 · 点击直达双向客服对话
+                </span>
+              </div>
+              <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <button
+                  v-for="cust in matrixAnalytics.top_overlapping_customers"
+                  :key="cust.chat_id"
+                  type="button"
+                  class="flex cursor-pointer items-center justify-between gap-2 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2 text-left transition hover:border-[var(--accent)] hover:bg-[var(--surface-hover)]"
+                  @click="jumpToBotChatFromMatrixOverlap(cust.bot_ids[0] || '', cust.chat_id)"
+                >
+                  <div class="min-w-0">
+                    <div class="flex items-center gap-1.5">
+                      <span class="truncate font-semibold text-[var(--ink)]">{{ cust.title }}</span>
+                      <span v-if="cust.username" class="mono truncate text-[10.5px] text-[var(--accent)]">
+                        @{{ cust.username }}
+                      </span>
+                    </div>
+                    <div class="mt-0.5 flex flex-wrap items-center gap-1 text-[10.5px] text-[var(--muted)]">
+                      <span
+                        v-for="bn in cust.bot_names.slice(0, 3)"
+                        :key="bn"
+                        class="rounded bg-[var(--surface)] px-1.5 py-0.5 text-[10px]"
+                      >
+                        {{ bn }}
+                      </span>
+                      <span v-if="cust.bot_names.length > 3">+{{ cust.bot_names.length - 3 }}</span>
+                    </div>
+                  </div>
+                  <div class="shrink-0 text-right">
+                    <span class="badge badge-amber !py-0 !text-[10.5px] tabular-nums">
+                      {{ cust.bot_count }} 个 Bot
+                    </span>
+                    <div v-if="cust.last_seen_at" class="mt-0.5 text-[10px] tabular-nums text-[var(--muted)]">
+                      {{ cust.last_seen_at.slice(5, 16) }}
+                    </div>
+                  </div>
+                </button>
+              </div>
             </div>
           </template>
         </div>

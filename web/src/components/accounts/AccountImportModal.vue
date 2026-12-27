@@ -46,19 +46,95 @@ onBeforeUnmount(() => {
   isUnmounted = true
 })
 
+/** 自动孵化目标标签（若全局开启自动养号孵化且当前权限允许，置顶提供一键挂标） */
+const autoNurtureImportTag = computed(() => {
+  const tag = (store.settings?.auto_nurture_tag || '').trim().replace(/^#+/, '').trim()
+  if (!tag) return ''
+  if (
+    store.role !== 'admin' &&
+    store.allowedTags.length > 0 &&
+    !store.allowedTags.some((t) => t.toLowerCase() === tag.toLowerCase())
+  ) {
+    return ''
+  }
+  return tag
+})
+
 /** 汇总所有已知账号标签（含受限子账号授权标签）供一键点选，避免手输拼写漂移。 */
 const quickImportTags = computed(() => {
   const set = new Set<string>()
+  const nurture = autoNurtureImportTag.value
   for (const t of store.allowedTags || []) {
-    if (t.trim()) set.add(t.trim())
+    if (t.trim() && t.trim().toLowerCase() !== nurture.toLowerCase()) set.add(t.trim())
   }
   for (const a of store.accounts) {
     for (const t of a.tags || []) {
-      if (t.trim()) set.add(t.trim())
+      if (t.trim() && t.trim().toLowerCase() !== nurture.toLowerCase()) set.add(t.trim())
     }
   }
   return Array.from(set).sort().slice(0, 12)
 })
+
+/** 协议号/ZIP 待导入文件配对实时自检（提示缺少配对的 .session/.json 文件数） */
+const importFilesPreview = computed(() => {
+  const sessionStems = new Set<string>()
+  const jsonStems = new Set<string>()
+  let zipCount = 0
+  let otherCount = 0
+  for (const f of importFiles.value) {
+    const lower = f.name.toLowerCase()
+    if (lower.endsWith('.session')) sessionStems.add(lower.slice(0, -8))
+    else if (lower.endsWith('.json')) jsonStems.add(lower.slice(0, -5))
+    else if (lower.endsWith('.zip')) zipCount += 1
+    else otherCount += 1
+  }
+  let paired = 0
+  let sessionOnly = 0
+  for (const s of sessionStems) {
+    if (jsonStems.has(s)) paired += 1
+    else sessionOnly += 1
+  }
+  let orphanJson = 0
+  for (const j of jsonStems) {
+    if (!sessionStems.has(j)) orphanJson += 1
+  }
+  return { paired, sessionOnly, orphanJson, zipCount, otherCount }
+})
+
+/** StringSession 粘贴框实时去重与格式预检 */
+const importStringsPreview = computed(() => {
+  const lines = importStringText.value
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+  const seen = new Set<string>()
+  let unique = 0
+  let duplicates = 0
+  let suspectShort = 0
+  for (const line of lines) {
+    if (seen.has(line)) {
+      duplicates += 1
+      continue
+    }
+    seen.add(line)
+    unique += 1
+    if (line.length < 40 || /\s/.test(line)) suspectShort += 1
+  }
+  return { total: lines.length, unique, duplicates, suspectShort }
+})
+
+function dedupImportStrings() {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const raw of importStringText.value.split(/\r?\n/)) {
+    const line = raw.trim()
+    if (!line || seen.has(line)) continue
+    seen.add(line)
+    out.push(line)
+  }
+  importStringText.value = out.join('\n')
+  toast(`已去重并保留 ${out.length} 条 StringSession`, 'success')
+}
 
 function parsedImportTagList(): string[] {
   return importTagsText.value
@@ -278,6 +354,15 @@ async function doImport() {
             </span>
             <span v-if="importFiles.length > 0" class="badge badge-blue mt-3 tabular-nums">
               已选择 {{ importFiles.length }} 个文件
+              <template v-if="importFilesPreview.paired > 0"> · 配对 {{ importFilesPreview.paired }} 套</template>
+              <template v-if="importFilesPreview.sessionOnly > 0"> · 仅 session {{ importFilesPreview.sessionOnly }}</template>
+              <template v-if="importFilesPreview.zipCount > 0"> · ZIP {{ importFilesPreview.zipCount }}</template>
+            </span>
+            <span
+              v-if="importFilesPreview.orphanJson > 0"
+              class="mt-1 text-[11px] font-medium text-amber-700 dark:text-amber-300"
+            >
+              提示：有 {{ importFilesPreview.orphanJson }} 个 .json 缺少同名 .session 文件，导入时将自动忽略
             </span>
             <input type="file" multiple accept=".session,.json,.zip" class="hidden" :disabled="importing" @change="onPickFiles" />
           </label>
@@ -297,6 +382,28 @@ async function doImport() {
               class="textarea mono text-xs"
               placeholder="1BVtsOHoBu...（Telethon v1）&#10;BQAAAA...（Pyrogram v2）"
             ></textarea>
+            <div
+              v-if="importStringsPreview.total > 0"
+              class="mt-1.5 flex flex-wrap items-center justify-between gap-2 rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-2.5 py-1 text-[11px] tabular-nums text-[var(--ink-secondary)]"
+            >
+              <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                <span>已识别 <strong>{{ importStringsPreview.unique }}</strong> 条不重复会话</span>
+                <span v-if="importStringsPreview.duplicates > 0" class="text-amber-700 dark:text-amber-300">
+                  · 重复 {{ importStringsPreview.duplicates }} 条
+                </span>
+                <span v-if="importStringsPreview.suspectShort > 0" class="text-rose-600 dark:text-rose-400">
+                  · {{ importStringsPreview.suspectShort }} 条疑似格式过短或含空格
+                </span>
+              </div>
+              <button
+                v-if="importStringsPreview.duplicates > 0"
+                type="button"
+                class="btn btn-xs !py-0.5 !text-[10.5px]"
+                @click="dedupImportStrings"
+              >
+                一键去重
+              </button>
+            </div>
             <p class="mt-1 text-[11px] text-[var(--muted)]">
               自动识别 Telethon v1 与 Pyrogram v1/v2 StringSession，并沿用已有账号 API 配置（或桌面端默认 API），导入后可直接一键检测登录读取真实手机号。
             </p>
@@ -321,7 +428,22 @@ async function doImport() {
           <div>
             <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">初始分组标签（可选，逗号分隔）</label>
             <input v-model="importTagsText" class="input" placeholder="如：新号池, 欧美, 客服号" />
-            <div v-if="quickImportTags.length > 0" class="mt-1.5 flex flex-wrap gap-1">
+            <div v-if="autoNurtureImportTag || quickImportTags.length > 0" class="mt-1.5 flex flex-wrap gap-1">
+              <button
+                v-if="autoNurtureImportTag"
+                type="button"
+                class="rounded-[4px] border px-1.5 py-0.5 text-[10.5px] transition disabled:opacity-50"
+                :class="
+                  isQuickTagActive(autoNurtureImportTag)
+                    ? 'border-emerald-500 bg-emerald-500/15 font-semibold text-emerald-700 dark:text-emerald-300'
+                    : 'border-emerald-300/70 bg-emerald-50/70 text-emerald-700 hover:bg-emerald-100/80 dark:border-emerald-500/35 dark:bg-emerald-500/10 dark:text-emerald-300'
+                "
+                :disabled="importing"
+                :title="store.settings?.auto_nurture_enabled ? '点击挂标以自动纳入每日新号渐进式养号孵化池' : '自动孵化标签（可在养号页开启自动孵化）'"
+                @click="toggleQuickImportTag(autoNurtureImportTag)"
+              >
+                #{{ autoNurtureImportTag }}{{ store.settings?.auto_nurture_enabled ? ' · 自动养号' : '' }}
+              </button>
               <button
                 v-for="tg in quickImportTags"
                 :key="tg"

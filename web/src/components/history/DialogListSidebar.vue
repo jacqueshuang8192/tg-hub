@@ -36,6 +36,7 @@ import {
 import {
   accountLabel,
   api,
+  checkTelegramHtmlTagBalance,
   isAccountUnavailable,
   type DialogFolderInfo,
   type DialogNoteRecord,
@@ -1021,6 +1022,11 @@ const batchReplyAutoMarkRead = ref(true)
 const batchReplyTargets = computed(() => visibleSelectedInboxItems.value.slice(0, 30))
 const batchReplyDistinctAccounts = computed(
   () => new Set(batchReplyTargets.value.map((it) => it.account_id)).size,
+)
+const batchReplyUtf16Len = computed(() => batchReplyText.value.trim().length)
+const batchReplyOverLimit = computed(() => batchReplyUtf16Len.value > 4096)
+const batchReplyHtmlWarning = computed(() =>
+  batchReplyParseMode.value === 'html' ? checkTelegramHtmlTagBalance(batchReplyText.value) : '',
 )
 
 function openBatchReplyModal() {
@@ -2672,6 +2678,27 @@ defineExpose({
               placeholder="例：{您好|哈喽} {{name}}，刚看到您的消息！请问您具体想了解哪款服务呢？"
               :disabled="inboxBatchBusy"
             />
+            <div class="mt-1 flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums">
+              <span class="text-[var(--muted)]">单条群回上限 4096 UTF-16 字符</span>
+              <span
+                v-if="batchReplyUtf16Len > 0"
+                :class="
+                  batchReplyOverLimit
+                    ? 'font-semibold text-rose-600 dark:text-rose-400'
+                    : batchReplyUtf16Len > 3400
+                      ? 'font-medium text-amber-600 dark:text-amber-400'
+                      : 'text-[var(--muted)]'
+                "
+              >
+                {{ batchReplyUtf16Len }} / 4096{{ batchReplyOverLimit ? '（超出上限）' : '' }}
+              </span>
+            </div>
+            <div
+              v-if="batchReplyHtmlWarning"
+              class="mt-1.5 rounded-[5px] border border-rose-300/80 bg-rose-50/80 px-2.5 py-1 text-[11px] font-medium text-rose-700 dark:border-rose-500/35 dark:bg-rose-500/10 dark:text-rose-200"
+            >
+              ⚠ {{ batchReplyHtmlWarning }}
+            </div>
           </div>
 
           <div class="flex flex-wrap items-center justify-between gap-3 rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2">
@@ -2713,7 +2740,7 @@ defineExpose({
           <button
             type="button"
             class="btn btn-primary btn-sm"
-            :disabled="inboxBatchBusy || !batchReplyText.trim() || batchReplyTargets.length === 0"
+            :disabled="inboxBatchBusy || !batchReplyText.trim() || batchReplyOverLimit || batchReplyTargets.length === 0"
             @click="submitInboxBatchReply"
           >
             <Send class="h-3.5 w-3.5" />

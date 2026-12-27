@@ -79,6 +79,33 @@ async fn handle_history_rpc_err(state: &AppState, account_id: &str, err_msg: &st
     }
 }
 
+/// 聚合收件箱向群组/频道（`dialog_id < 0`）人工发消息/附件/投票/批量回复时，同步维护 7 日禁言拒发台账：
+/// - 发送成功：立即清除陈旧的 `(account_id, dialog_id)` 禁言跳过标记，让群发/角色/搬运即刻恢复使用；
+/// - 命中永久禁言/被踢/无权发言错误：立即记录进台账，防止后续自动化任务重复撞墙浪费配额；
+/// - 私聊对话（`dialog_id >= 0`）：直接忽略，绝不污染群组台账。
+pub(crate) fn sync_inbox_group_write_block(
+    storage: &crate::storage::Storage,
+    account_id: &str,
+    dialog_id: i64,
+    send_err: Option<&str>,
+) {
+    if dialog_id >= 0 {
+        return;
+    }
+    match send_err {
+        None => {
+            let _ = storage.clear_engage_write_blocks(&[(account_id.to_string(), dialog_id)]);
+        }
+        Some(err_msg) => {
+            if crate::tasks::workers::is_permanent_group_loss_note(err_msg)
+                && !crate::tasks::workers::is_topic_only_loss_note(err_msg)
+            {
+                let _ = storage.record_engage_write_block(account_id, dialog_id, err_msg);
+            }
+        }
+    }
+}
+
 /// 判断某启用子账号是否对当前主体可见/可作为客服派单与交接目标（防止标签隔离租户间泄露坐席名单或跨组派单）。
 pub(crate) fn agent_visible_to_principal(
     principal: &AuthPrincipal,
@@ -965,10 +992,14 @@ pub async fn send_poll_message_handler(
     )
     .await
     {
-        Ok(Ok(id)) => id,
+        Ok(Ok(id)) => {
+            sync_inbox_group_write_block(&state.storage, &acc.id, req.dialog_id, None);
+            id
+        }
         Ok(Err(e)) => {
             let msg = crate::error::safe_invocation_error(&e);
             handle_history_rpc_err(&state, &acc.id, &msg).await;
+            sync_inbox_group_write_block(&state.storage, &acc.id, req.dialog_id, Some(&msg));
             return Err(AppError::bad_request(msg));
         }
         Err(_) => return Err(AppError::bad_request("发送原生投票超时")),
@@ -1137,9 +1168,14 @@ pub async fn send_message(
     )
     .await
     {
-        Ok(m) => m,
+        Ok(m) => {
+            sync_inbox_group_write_block(&state.storage, &acc.id, req.dialog_id, None);
+            m
+        }
         Err(e) => {
-            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            let err_s = e.to_string();
+            handle_history_rpc_err(&state, &acc.id, &err_s).await;
+            sync_inbox_group_write_block(&state.storage, &acc.id, req.dialog_id, Some(&err_s));
             return Err(e);
         }
     };
@@ -1710,9 +1746,14 @@ pub async fn send_media_message(
     )
     .await
     {
-        Ok(m) => m,
+        Ok(m) => {
+            sync_inbox_group_write_block(&state.storage, &acc.id, did, None);
+            m
+        }
         Err(e) => {
-            handle_history_rpc_err(&state, &acc.id, &e.to_string()).await;
+            let err_s = e.to_string();
+            handle_history_rpc_err(&state, &acc.id, &err_s).await;
+            sync_inbox_group_write_block(&state.storage, &acc.id, did, Some(&err_s));
             return Err(e);
         }
     };
@@ -1856,9 +1897,13 @@ pub async fn forward_message(
     .map_err(|_| AppError::bad_request("转发消息超时（20s）"))?;
 
     let sent_msg_id = match fwd_res {
-        Ok(id) => id,
+        Ok(id) => {
+            sync_inbox_group_write_block(&state.storage, &acc.id, req.to_dialog_id, None);
+            id
+        }
         Err(e) => {
             let msg = crate::error::safe_invocation_error(&e);
+            sync_inbox_group_write_block(&state.storage, &acc.id, req.to_dialog_id, Some(&msg));
             handle_history_rpc_err(&state, &acc.id, &msg).await;
             return Err(AppError::bad_request(msg));
         }
@@ -2264,7 +2309,7 @@ pub fn extract_otp_from_text(text: &str) -> Option<String> {
 
     let re_labeled = RE_LABELED.get_or_init(|| {
         regex::Regex::new(
-            r"(?i)(?:login code|code|验证码|驗證碼|登入代碼|登录代码|код для входа|код)[:：\s]+([0-9]{5,6})\b",
+            r"(?i)(?:login code|verification code|code|验证码|驗證碼|登入代碼|登录代码|код для входа|код)(?:[:：\s]+|\s*(?:is|为|為|是)\s*)+([0-9]{5,6})\b",
         )
         .expect("valid OTP labeled regex")
     });
@@ -2814,6 +2859,7 @@ pub async fn auto_assign_inbox_dialogs(
                 .iter()
                 .filter(|u| {
                     u.enabled
+                        && matches!(u.role.as_str(), "admin" | "operator" | "support")
                         && agent_visible_to_principal(&principal, u)
                         && panel_user_can_access_account(u, acc)
                 })
@@ -3501,6 +3547,12 @@ pub async fn batch_inbox_action(
                     };
                     match send_res {
                         Ok(()) => {
+                            sync_inbox_group_write_block(
+                                &state_c.storage,
+                                &it.acc.id,
+                                it.dialog_id,
+                                None,
+                            );
                             if auto_mark_read {
                                 let _ = mark_dialog_read_with_max_id(
                                     &managed.client,
@@ -3526,6 +3578,12 @@ pub async fn batch_inbox_action(
                         }
                         Err(msg) => {
                             handle_history_rpc_err(&state_c, &it.acc.id, &msg).await;
+                            sync_inbox_group_write_block(
+                                &state_c.storage,
+                                &it.acc.id,
+                                it.dialog_id,
+                                Some(&msg),
+                            );
                             if should_abort_inbox_batch_account(action, &msg) {
                                 fatal_acc_err = Some(msg.clone());
                             }
@@ -3645,10 +3703,147 @@ pub async fn delete_inbox_note(
     Ok(Json(json!({ "removed": removed })))
 }
 
-/// 查询指定私聊客户在本地 CRM 线索池中的建档记录及全局私信黑名单状态（供收件箱头部直显客户来源、标签、跟进阶段与拉黑状态）。
+#[derive(Debug, Default, Deserialize)]
+pub struct InboxLeadQuery {
+    #[serde(default)]
+    pub account_id: Option<String>,
+}
+
+/// 跨号 / 跨 Bot 客户触达碰撞检测（防多号多 Bot 撞单预警，严格遵守多租户 RBAC 标签隔离，零额外 Telegram 网络调用）：
+/// - `other_accounts`：除当前账号外，本主体可见的其他个人号中已存在该客户客服跟进记录/认领/备注/回访的账号列表；
+/// - `other_bots`：除当前 Bot 外，本主体可见的其他托管 Bot 中已订阅或存在持久化客服聊天记录的 Bot 列表（含未读数）；
+/// - `dm_dedup_status`：该客户在全局私信防重账本中的状态（`"sent"` / `"reserved"` / `"blacklisted"`）。
+pub(crate) fn collect_customer_cross_touchpoints(
+    storage: &crate::storage::Storage,
+    principal: &AuthPrincipal,
+    user_id: i64,
+    exclude_account_id: Option<&str>,
+    exclude_bot_id: Option<&str>,
+) -> serde_json::Value {
+    if user_id <= 0 {
+        return json!({
+            "other_accounts": [],
+            "other_bots": [],
+            "dm_dedup_status": serde_json::Value::Null,
+            "total_collisions": 0,
+        });
+    }
+    let excl_acc = exclude_account_id.map(str::trim).filter(|s| !s.is_empty());
+    let excl_bot = exclude_bot_id.map(str::trim).filter(|s| !s.is_empty());
+
+    // 1. 检索其他已授权个人号对该客户的会话跟进/认领记录
+    let acc_map: std::collections::HashMap<String, crate::models::AccountRecord> = storage
+        .list_accounts()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| principal.allows_account(a))
+        .map(|a| (a.id.clone(), a))
+        .collect();
+    let mut other_accounts: Vec<serde_json::Value> = storage
+        .list_dialog_notes(None)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|n| n.dialog_id == user_id && Some(n.account_id.as_str()) != excl_acc)
+        .filter_map(|n| {
+            let acc = acc_map.get(&n.account_id)?;
+            let note_preview: String = n.note.trim().chars().take(48).collect();
+            Some(json!({
+                "account_id": acc.id,
+                "account_label": acc.display_label(),
+                "status": if n.status.trim().is_empty() { "open" } else { n.status.as_str() },
+                "assignee": n.assignee,
+                "follow_up_at": n.follow_up_at,
+                "note_preview": note_preview,
+                "updated_at": n.updated_at,
+            }))
+        })
+        .collect();
+    other_accounts.sort_by(|a, b| {
+        b["updated_at"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(a["updated_at"].as_str().unwrap_or(""))
+    });
+    other_accounts.truncate(12);
+
+    // 2. 检索其他已授权托管 Bot 对该客户的订阅档案与实时聊天记录
+    let mut other_bots: Vec<serde_json::Value> = Vec::new();
+    let bots = storage.list_managed_bots().unwrap_or_default();
+    let all_bot_msgs = storage.list_all_bot_chat_messages().unwrap_or_default();
+    for bot in bots {
+        if Some(bot.id.as_str()) == excl_bot || !crate::api::bots::principal_allows_bot(principal, &bot) {
+            continue;
+        }
+        let sub = storage
+            .list_bot_subscribers(&bot.id)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|s| s.chat_id == user_id);
+        let mut msg_count = 0usize;
+        let mut unread_count = 0usize;
+        let mut last_msg_at = String::new();
+        for m in all_bot_msgs.iter().filter(|m| m.bot_id == bot.id && m.chat_id == user_id) {
+            msg_count += 1;
+            if m.direction == "in" && !m.read {
+                unread_count += 1;
+            }
+            if m.created_at > last_msg_at {
+                last_msg_at = m.created_at.clone();
+            }
+        }
+        if sub.is_some() || msg_count > 0 {
+            let last_active = if !last_msg_at.is_empty() {
+                last_msg_at
+            } else {
+                sub.as_ref()
+                    .map(|s| s.last_seen_at.clone())
+                    .unwrap_or_default()
+            };
+            other_bots.push(json!({
+                "bot_id": bot.id,
+                "bot_name": bot.display_label(),
+                "bot_username": bot.username,
+                "unread_count": unread_count,
+                "message_count": msg_count,
+                "last_active_at": last_active,
+                "blocked": sub.as_ref().map(|s| s.blocked).unwrap_or(false),
+                "tags": sub.as_ref().map(|s| s.tags.clone()).unwrap_or_default(),
+            }));
+        }
+    }
+    other_bots.sort_by(|a, b| {
+        b["unread_count"]
+            .as_u64()
+            .unwrap_or(0)
+            .cmp(&a["unread_count"].as_u64().unwrap_or(0))
+            .then_with(|| {
+                b["last_active_at"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(a["last_active_at"].as_str().unwrap_or(""))
+            })
+    });
+    other_bots.truncate(12);
+
+    let dm_dedup_status = storage
+        .dedup_lookup_statuses(&[user_id])
+        .ok()
+        .and_then(|m| m.get(&user_id).cloned());
+    let total_collisions = other_accounts.len() + other_bots.len();
+    json!({
+        "other_accounts": other_accounts,
+        "other_bots": other_bots,
+        "dm_dedup_status": dm_dedup_status,
+        "total_collisions": total_collisions,
+    })
+}
+
+/// 查询指定私聊客户在本地 CRM 线索池中的建档记录、全局私信黑名单状态及跨号/跨 Bot 防撞单触达记录。
 pub async fn get_inbox_lead(
     State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(user_id): Path<i64>,
+    Query(query): Query<InboxLeadQuery>,
 ) -> AppResult<Json<serde_json::Value>> {
     if user_id <= 0 {
         return Ok(Json(json!({
@@ -3657,6 +3852,12 @@ pub async fn get_inbox_lead(
             "intent_score": 0,
             "timeline_count": 0,
             "recent_timeline": [],
+            "cross_touchpoints": {
+                "other_accounts": [],
+                "other_bots": [],
+                "dm_dedup_status": serde_json::Value::Null,
+                "total_collisions": 0,
+            },
         })));
     }
     let lead = state.storage.get_lead_by_user_id(user_id)?;
@@ -3670,12 +3871,20 @@ pub async fn get_inbox_lead(
     } else {
         (0, 0, Vec::new())
     };
+    let cross_touchpoints = collect_customer_cross_touchpoints(
+        &state.storage,
+        &principal,
+        user_id,
+        query.account_id.as_deref(),
+        None,
+    );
     Ok(Json(json!({
         "lead": lead,
         "blacklisted": blacklisted,
         "intent_score": intent_score,
         "timeline_count": timeline_count,
         "recent_timeline": recent_timeline,
+        "cross_touchpoints": cross_touchpoints,
     })))
 }
 

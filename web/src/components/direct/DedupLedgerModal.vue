@@ -6,7 +6,7 @@
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { Ban, Copy, Download, ExternalLink, Search, Trash2, Upload, X } from 'lucide-vue-next'
-import { api, downloadAuthenticatedFile, type DedupEntry } from '../../api/client'
+import { api, downloadAuthenticatedFile, extractTelegramUsername, type DedupEntry } from '../../api/client'
 import { askConfirm, refreshDashboard, store, toast } from '../../stores/app'
 import { useEscapeKey } from '../../composables/useEscapeKey'
 
@@ -36,6 +36,75 @@ const dedupEntries = ref<DedupEntry[]>([])
 const dedupLoading = ref(false)
 const blacklistInput = ref('')
 const blacklistBusy = ref(false)
+
+/** 黑名单粘贴框实时格式与去重预检（区分纯数字 User ID、@用户名/链接与重复条目） */
+const blacklistInputPreview = computed(() => {
+  const raw = blacklistInput.value.trim()
+  if (!raw) return { directIds: 0, usernames: 0, duplicates: 0, invalid: 0, totalUnique: 0 }
+  const seen = new Set<string>()
+  let directIds = 0
+  let usernames = 0
+  let duplicates = 0
+  let invalid = 0
+  for (const part of raw.split(/[\r\n,\t;；\s]+/)) {
+    const tok = part.trim()
+    if (!tok) continue
+    if (/^\d{5,15}$/.test(tok)) {
+      const k = `id:${tok}`
+      if (seen.has(k)) duplicates += 1
+      else {
+        seen.add(k)
+        directIds += 1
+      }
+      continue
+    }
+    const u = extractTelegramUsername(tok)
+    if (u) {
+      const k = `u:${u.toLowerCase()}`
+      if (seen.has(k)) duplicates += 1
+      else {
+        seen.add(k)
+        usernames += 1
+      }
+    } else {
+      invalid += 1
+    }
+  }
+  return {
+    directIds,
+    usernames,
+    duplicates,
+    invalid,
+    totalUnique: directIds + usernames,
+  }
+})
+
+function cleanBlacklistInput() {
+  const seen = new Set<string>()
+  const kept: string[] = []
+  for (const part of blacklistInput.value.split(/[\r\n,\t;；\s]+/)) {
+    const tok = part.trim()
+    if (!tok) continue
+    if (/^\d{5,15}$/.test(tok)) {
+      const k = `id:${tok}`
+      if (!seen.has(k)) {
+        seen.add(k)
+        kept.push(tok)
+      }
+      continue
+    }
+    const u = extractTelegramUsername(tok)
+    if (u) {
+      const k = `u:${u.toLowerCase()}`
+      if (!seen.has(k)) {
+        seen.add(k)
+        kept.push(`@${u}`)
+      }
+    }
+  }
+  blacklistInput.value = kept.join(' ')
+  toast(`已清洗去重并保留 ${kept.length} 条有效黑名单目标`, 'success')
+}
 const removingUserId = ref<number | null>(null)
 const blacklistingUserId = ref<number | null>(null)
 const selectedUserIds = ref<number[]>([])
@@ -494,6 +563,38 @@ async function exportDedupCsv() {
           <button class="btn btn-xs" :disabled="blacklistBusy" @click="addBlacklist">
             <Ban class="h-3 w-3" />
             {{ blacklistBusy ? '加入中…' : '加入黑名单' }}
+          </button>
+        </div>
+        <div
+          v-if="blacklistInput.trim()"
+          class="flex flex-wrap items-center justify-between gap-2 rounded-[6px] border px-2.5 py-1 text-[11px] tabular-nums"
+          :class="
+            blacklistInputPreview.usernames > 50 || blacklistInputPreview.invalid > 0
+              ? 'border-amber-300/75 bg-amber-50/80 text-amber-900 dark:border-amber-500/35 dark:bg-amber-500/12 dark:text-amber-200'
+              : 'border-[var(--line-subtle)] bg-[var(--surface)] text-[var(--ink-secondary)]'
+          "
+        >
+          <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+            <span>有效去重 <strong>{{ blacklistInputPreview.totalUnique }}</strong> 条</span>
+            <span v-if="blacklistInputPreview.directIds > 0">· 纯 ID {{ blacklistInputPreview.directIds }}</span>
+            <span v-if="blacklistInputPreview.usernames > 0">· @用户名 {{ blacklistInputPreview.usernames }}</span>
+            <span v-if="blacklistInputPreview.duplicates > 0" class="text-[var(--muted)]">
+              · 重复 {{ blacklistInputPreview.duplicates }}
+            </span>
+            <span v-if="blacklistInputPreview.invalid > 0" class="text-amber-700 dark:text-amber-300">
+              · 无法识别 {{ blacklistInputPreview.invalid }}
+            </span>
+            <span v-if="blacklistInputPreview.usernames > 50" class="font-medium text-rose-600 dark:text-rose-400">
+              · 超出单次 50 个 @用户名在线解析上限，建议分批加入
+            </span>
+          </div>
+          <button
+            v-if="blacklistInputPreview.duplicates > 0 || blacklistInputPreview.invalid > 0"
+            type="button"
+            class="btn btn-xs !py-0.5 !text-[10.5px]"
+            @click="cleanBlacklistInput"
+          >
+            一键清洗去重
           </button>
         </div>
         <div

@@ -4,8 +4,9 @@
  *
  * 支持「代理池一对一/循环分配」与「统一设置全局/直连/共享独立代理」两种批量更新模式。
  */
-import { onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { api, type AccountConnection, type ProxyType } from '../../api/client'
+import { extractProxyEndpointKey, isProxyCommentOrBlank } from '../../api/formatters'
 import { toast } from '../../stores/app'
 import { useEscapeKey } from '../../composables/useEscapeKey'
 import AppSelect from '../AppSelect.vue'
@@ -34,6 +35,48 @@ const singleConn = ref<AccountConnection>({
 })
 const busy = ref(false)
 let isUnmounted = false
+
+/** 批量代理行实时解析预检：识别去重有效条数、重复条数、账号覆盖数与单代理最大密度预警 */
+const poolLinesPreview = computed(() => {
+  const rawLines = proxyLines.value
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => !isProxyCommentOrBlank(l))
+  const seen = new Set<string>()
+  let unique = 0
+  let duplicates = 0
+  let invalid = 0
+  for (const line of rawLines) {
+    const k = line.toLowerCase()
+    if (seen.has(k)) {
+      duplicates += 1
+      continue
+    }
+    seen.add(k)
+    if (!extractProxyEndpointKey(line)) invalid += 1
+    else unique += 1
+  }
+  const accCnt = props.accountIds.length
+  const covered = unique === 0 ? 0 : cycle.value ? accCnt : Math.min(unique, accCnt)
+  const untouched = Math.max(0, accCnt - covered)
+  const maxDensity = unique > 0 && covered > 0 ? Math.ceil(covered / unique) : 0
+  return { total: rawLines.length, unique, duplicates, invalid, covered, untouched, maxDensity }
+})
+
+function dedupBatchProxyLines() {
+  const seen = new Set<string>()
+  const kept: string[] = []
+  for (const raw of proxyLines.value.split(/\r?\n/)) {
+    const line = raw.trim()
+    if (isProxyCommentOrBlank(line) || !extractProxyEndpointKey(line)) continue
+    const k = line.toLowerCase()
+    if (seen.has(k)) continue
+    seen.add(k)
+    kept.push(line)
+  }
+  proxyLines.value = kept.join('\n')
+  toast(`已清洗去重并保留 ${kept.length} 条代理配置`, 'success')
+}
 onBeforeUnmount(() => {
   isUnmounted = true
 })
@@ -158,6 +201,40 @@ async function submit() {
             class="textarea mono text-xs leading-relaxed"
             placeholder="socks5://user:pass@1.2.3.4:1080&#10;http://user:pass@5.6.7.8:8080&#10;9.10.11.12:1080:user:pass&#10;13.14.15.16:7890"
           ></textarea>
+          <div
+            v-if="poolLinesPreview.total > 0"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-[6px] border px-2.5 py-1.5 text-[11px] tabular-nums"
+            :class="
+              poolLinesPreview.invalid > 0 || poolLinesPreview.maxDensity >= 5 || poolLinesPreview.untouched > 0
+                ? 'border-amber-300/75 bg-amber-50/80 text-amber-900 dark:border-amber-500/35 dark:bg-amber-500/12 dark:text-amber-200'
+                : 'border-[var(--line-subtle)] bg-[var(--surface-alt)] text-[var(--ink-secondary)]'
+            "
+          >
+            <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+              <span>有效代理 <strong>{{ poolLinesPreview.unique }}</strong> 条</span>
+              <span>· 覆盖 <strong>{{ poolLinesPreview.covered }}</strong> / {{ accountIds.length }} 号</span>
+              <span v-if="poolLinesPreview.maxDensity > 0" :class="poolLinesPreview.maxDensity >= 5 ? 'font-semibold text-rose-600 dark:text-rose-400' : ''">
+                · 密度 ≤{{ poolLinesPreview.maxDensity }} 号/IP
+              </span>
+              <span v-if="poolLinesPreview.untouched > 0" class="text-amber-700 dark:text-amber-300">
+                · 剩余 {{ poolLinesPreview.untouched }} 号未覆盖（可勾选循环复用）
+              </span>
+              <span v-if="poolLinesPreview.duplicates > 0" class="text-amber-700 dark:text-amber-300">
+                · 重复 {{ poolLinesPreview.duplicates }}
+              </span>
+              <span v-if="poolLinesPreview.invalid > 0" class="font-medium text-rose-600 dark:text-rose-400">
+                · 疑似格式异常 {{ poolLinesPreview.invalid }}
+              </span>
+            </div>
+            <button
+              v-if="poolLinesPreview.duplicates > 0 || poolLinesPreview.invalid > 0"
+              type="button"
+              class="btn btn-xs !py-0.5 !text-[10.5px]"
+              @click="dedupBatchProxyLines"
+            >
+              一键清洗去重
+            </button>
+          </div>
           <label class="flex cursor-pointer items-center gap-2 text-xs text-[var(--ink-secondary)]">
             <input type="checkbox" v-model="cycle" :disabled="busy" />
             <span>代理条数少于账号数时自动循环复用</span>

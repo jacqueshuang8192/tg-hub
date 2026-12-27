@@ -96,7 +96,16 @@ const accountOptions = computed(() =>
   }),
 )
 const groupsByAccount = ref<
-  Record<string, { fetched_at: string; complete: boolean; note: string; groups: JoinedGroupInfo[] }>
+  Record<
+    string,
+    {
+      fetched_at: string
+      complete: boolean
+      note: string
+      groups: JoinedGroupInfo[]
+      write_blocks?: Record<string, string>
+    }
+  >
 >({})
 const loadingAccount = ref(false)
 const loadingCached = ref(false)
@@ -320,6 +329,7 @@ async function refreshAllAccounts() {
           complete: Boolean(r.complete),
           note: r.note,
           groups: r.groups,
+          write_blocks: r.write_blocks || {},
         }
         if (activeAccountId.value === r.account_id) {
           ++loadCachedSeq
@@ -571,13 +581,26 @@ async function removePreset(preset: TargetPreset) {
 }
 
 const currentMeta = computed(() => groupsByAccount.value[activeAccountId.value] || null)
+
+function writeBlockReason(aid: string, gid: number): string {
+  return groupsByAccount.value[aid]?.write_blocks?.[String(gid)] || ''
+}
+
+const currentWriteBlockedCount = computed(() => {
+  const list = currentMeta.value?.groups || []
+  const aid = activeAccountId.value
+  if (!aid) return 0
+  return list.filter((g) => Boolean(writeBlockReason(aid, g.id))).length
+})
+
 const visibleGroups = computed(() => {
   const list = currentMeta.value?.groups || []
+  const aid = activeAccountId.value
   const q = search.value.trim().toLowerCase()
   const minM = Number(minMembers.value) || 0
   return list.filter((g) => {
     if (props.groupsOnly && g.is_broadcast) return false
-    if (onlyPostable.value && !g.can_post) return false
+    if (onlyPostable.value && (!g.can_post || Boolean(writeBlockReason(aid, g.id)))) return false
     if (hideArchived.value && g.archived) return false
     if (minM > 0 && (g.participants_count ?? 0) < minM) return false
     if (!q) return true
@@ -712,7 +735,7 @@ async function dedupAndBalanceTargets() {
       if (!meta?.groups?.length) continue
       for (const g of meta.groups) {
         if (props.groupsOnly && g.is_broadcast) continue
-        if (onlyPostable.value && !g.can_post) continue
+        if (onlyPostable.value && (!g.can_post || Boolean(writeBlockReason(acc.id, g.id)))) continue
         if (hideArchived.value && g.archived) continue
         if (minM > 0 && (g.participants_count ?? 0) < minM) continue
         if (
@@ -739,6 +762,28 @@ async function dedupAndBalanceTargets() {
     return toast('请先勾选目标，或先点击「批量刷新全部账号」加载群组后再执行跨号去重分配', 'info')
   }
 
+  // 对手动预选的跨账号目标补齐本地数据库缓存（零 Telegram 网络请求），确保禁言台账 writeBlockReason 完整命中
+  if (!fromAllLoaded) {
+    const poolAids = Array.from(new Set(pool.map((t) => t.account_id))).filter(
+      (aid) => aid && !groupsByAccount.value[aid],
+    )
+    if (poolAids.length > 0) {
+      await Promise.all(
+        poolAids.map(async (aid) => {
+          try {
+            const res = await api.getJoinedGroups(aid)
+            if (!isUnmounted && props.open) {
+              groupsByAccount.value[aid] = res
+            }
+          } catch {
+            // ignore single cache miss
+          }
+        }),
+      )
+      if (isUnmounted || !props.open) return
+    }
+  }
+
   // 按 (group_id, topic_id) 分组，保留同群不同论坛子话题
   const byGroup = new Map<string, BroadcastTarget[]>()
   for (const t of pool) {
@@ -754,6 +799,9 @@ async function dedupAndBalanceTargets() {
   const nextMap: Record<string, BroadcastTarget> = {}
   for (const [, candidates] of orderedGroups) {
     candidates.sort((a, b) => {
+      const wa = writeBlockReason(a.account_id, a.group_id) ? 1 : 0
+      const wb = writeBlockReason(b.account_id, b.group_id) ? 1 : 0
+      if (wa !== wb) return wa - wb
       const ha = accountHealthScore(a.account_id)
       const hb = accountHealthScore(b.account_id)
       if (hb !== ha) return hb - ha
@@ -1138,6 +1186,13 @@ function confirm() {
       <div v-if="currentMeta" class="px-6 py-2 text-xs text-[var(--muted)]">
         <span v-if="currentMeta.fetched_at" class="tabular-nums">上次读取：{{ currentMeta.fetched_at }} · </span>
         <span>{{ currentMeta.note }}（符合条件 {{ visibleGroups.length }} 个）</span>
+        <span
+          v-if="currentWriteBlockedCount > 0"
+          class="ml-2 rounded bg-rose-500/15 px-1.5 py-0.5 text-[11px] font-medium text-rose-700 dark:text-rose-300"
+          title="近 7 日该账号曾在这些群遭遇禁言/拒发，勾选「仅可发言」将自动排除；跨号智能分配也会自动优先选择未被禁言的其他账号"
+        >
+          近7日禁言 {{ currentWriteBlockedCount }} 群
+        </span>
       </div>
 
       <div class="table-wrap flex-1 overflow-y-auto px-2 pb-2">
@@ -1181,6 +1236,13 @@ function confirm() {
               <td class="font-medium text-[var(--ink)]">
                 {{ g.title }}
                 <span v-if="!g.can_post" class="badge badge-amber ml-1.5">只读</span>
+                <span
+                  v-if="writeBlockReason(activeAccountId, g.id)"
+                  class="badge badge-red ml-1.5"
+                  :title="`近 7 日发言曾被拦截（${writeBlockReason(activeAccountId, g.id)}），建议改用其他健康账号或先至群组资产库解除`"
+                >
+                  近7日禁言
+                </span>
                 <span
                   v-for="tid in topicIdsForGroup(g.id)"
                   :key="tid"

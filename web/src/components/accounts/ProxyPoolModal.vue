@@ -8,6 +8,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Activity, ArrowRightLeft, Check, ChevronDown, Copy, Download, FileSpreadsheet, Globe, MoreHorizontal, Pencil, Plus, Radar, RefreshCw, Search, ShieldAlert, Trash2, Upload, X } from 'lucide-vue-next'
 import { api, type ProxyPoolItem, type ProxyType } from '../../api/client'
+import { extractProxyEndpointKey, isProxyCommentOrBlank } from '../../api/formatters'
 import { askConfirm, store, toast } from '../../stores/app'
 import { useEscapeKey } from '../../composables/useEscapeKey'
 import AppSelect from '../AppSelect.vue'
@@ -79,6 +80,17 @@ onBeforeUnmount(() => {
 })
 
 const proxies = ref<ProxyPoolItem[]>([])
+const lastPatrol = ref<{
+  checked_at: string
+  total: number
+  ok_count: number
+  fail_count: number
+  tripped_count: number
+  migrated_accounts: number
+  auto_failover: boolean
+  failover_threshold: number
+} | null>(null)
+const patrolling = ref(false)
 const summary = ref<{
   total: number
   ok: number
@@ -99,6 +111,7 @@ const proxyFileInput = ref<HTMLInputElement | null>(null)
 const isProxyModalBusy = computed(
   () =>
     testing.value ||
+    patrolling.value ||
     probingExitIps.value ||
     importing.value ||
     syncingFromAccounts.value ||
@@ -156,19 +169,87 @@ const duplicateIpRedundantPlan = computed(() => {
   return { redundantIds, keptIds, redundantBoundAccounts }
 })
 
+const noteFilter = ref('')
+
+const proxyBatchSummary = computed(() => {
+  const map = new Map<
+    string,
+    {
+      key: string
+      label: string
+      total: number
+      ok: number
+      failed: number
+      untested: number
+      boundAccounts: number
+      failedBoundAccounts: number
+    }
+  >()
+  for (const p of proxies.value) {
+    const rawNote = (p.note || '').trim()
+    const key = rawNote || '__untagged__'
+    const label = rawNote || '未标批次'
+    let row = map.get(key)
+    if (!row) {
+      row = {
+        key,
+        label,
+        total: 0,
+        ok: 0,
+        failed: 0,
+        untested: 0,
+        boundAccounts: 0,
+        failedBoundAccounts: 0,
+      }
+      map.set(key, row)
+    }
+    row.total += 1
+    if (p.status === 'ok') row.ok += 1
+    else if (p.status === 'failed') {
+      row.failed += 1
+      row.failedBoundAccounts += p.bound_accounts || 0
+    } else {
+      row.untested += 1
+    }
+    row.boundAccounts += p.bound_accounts || 0
+  }
+  return Array.from(map.values()).sort(
+    (a, b) =>
+      (b.failedBoundAccounts > 0 ? 1 : 0) - (a.failedBoundAccounts > 0 ? 1 : 0) ||
+      b.failed - a.failed ||
+      b.total - a.total ||
+      a.label.localeCompare(b.label),
+  )
+})
+
+const hasNamedProxyBatches = computed(() =>
+  proxyBatchSummary.value.some((b) => b.key !== '__untagged__'),
+)
+
 const hasProxyFilters = computed(
-  () => Boolean(searchQuery.value.trim() || statusFilter.value !== 'all' || sortBy.value !== 'default'),
+  () =>
+    Boolean(
+      searchQuery.value.trim() ||
+        statusFilter.value !== 'all' ||
+        noteFilter.value ||
+        sortBy.value !== 'default',
+    ),
 )
 
 function resetProxyFilters() {
   searchQuery.value = ''
   statusFilter.value = 'all'
+  noteFilter.value = ''
   sortBy.value = 'default'
 }
 
 const filteredProxies = computed(() => {
   const q = searchQuery.value.trim().toLowerCase()
   const list = proxies.value.filter((p) => {
+    if (noteFilter.value) {
+      const pKey = (p.note || '').trim() || '__untagged__'
+      if (pKey !== noteFilter.value) return false
+    }
     if (statusFilter.value === 'unbound') {
       if (p.bound_accounts !== 0) return false
     } else if (statusFilter.value === 'overloaded') {
@@ -421,6 +502,7 @@ async function loadProxies() {
     const res = await api.listProxies()
     if (!props.open || seq !== loadProxySeq) return
     proxies.value = res.proxies
+    lastPatrol.value = res.last_patrol || null
     summary.value = res.summary
     const liveIds = new Set(res.proxies.map((p) => p.id))
     selectedProxyIds.value = selectedProxyIds.value.filter((id) => liveIds.has(id))
@@ -449,6 +531,54 @@ async function loadProxies() {
   } finally {
     if (!isUnmounted && seq === loadProxySeq) loading.value = false
   }
+}
+
+/** 代理资产池批量导入实时预检：统计有效条数、已在池中重合数、重复行与格式异常行 */
+const importLinesPreview = computed(() => {
+  const existingKeys = new Set(
+    proxies.value.map((p) => `${p.addr.trim().toLowerCase()}:${p.port}`),
+  )
+  const rawLines = importLines.value
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => !isProxyCommentOrBlank(l))
+  const seen = new Set<string>()
+  let unique = 0
+  let duplicates = 0
+  let invalid = 0
+  let alreadyInPool = 0
+  for (const line of rawLines) {
+    const k = line.toLowerCase()
+    if (seen.has(k)) {
+      duplicates += 1
+      continue
+    }
+    seen.add(k)
+    const ep = extractProxyEndpointKey(line)
+    if (!ep) {
+      invalid += 1
+    } else {
+      unique += 1
+      if (existingKeys.has(ep)) alreadyInPool += 1
+    }
+  }
+  return { total: rawLines.length, unique, duplicates, invalid, alreadyInPool }
+})
+
+function cleanImportProxyLines() {
+  const seen = new Set<string>()
+  const kept: string[] = []
+  for (const raw of importLines.value.split(/\r?\n/)) {
+    const line = raw.trim()
+    if (isProxyCommentOrBlank(line)) continue
+    if (!extractProxyEndpointKey(line)) continue
+    const k = line.toLowerCase()
+    if (seen.has(k)) continue
+    seen.add(k)
+    kept.push(line)
+  }
+  importLines.value = kept.join('\n')
+  toast(`已清洗去重并保留 ${kept.length} 条有效代理配置`, 'success')
 }
 
 async function doImport() {
@@ -610,7 +740,9 @@ async function replaceFailed(deadProxyId?: string) {
     if (res.replaced === 0) {
       toast('没有发现绑定在失效代理上的账号需要迁移', 'info')
     } else {
-      toast(`已平滑迁移 ${res.replaced} 个受影响账号至健康备用代理`, 'success')
+      const sameBatchCnt = (res.details || []).filter((d: any) => d?.same_batch).length
+      const batchHint = sameBatchCnt > 0 ? `（其中 ${sameBatchCnt} 个保留原地区/批次节点）` : ''
+      toast(`已平滑迁移 ${res.replaced} 个受影响账号至健康备用代理${batchHint}`, 'success')
       if (props.open) await loadProxies()
     }
   } catch (e: any) {
@@ -643,7 +775,9 @@ async function isolateDuplicateExitIpAccounts() {
     if (res.replaced === 0) {
       toast('当前没有可迁移的活跃绑定账号', 'info')
     } else {
-      toast(`已将 ${res.replaced} 个账号从冗余撞 IP 节点平滑隔离至独立健康代理`, 'success')
+      const sameBatchCnt = (res.details || []).filter((d: any) => d?.same_batch).length
+      const batchHint = sameBatchCnt > 0 ? `（${sameBatchCnt} 个优先同批次）` : ''
+      toast(`已将 ${res.replaced} 个账号从冗余撞 IP 节点平滑隔离至独立健康代理${batchHint}`, 'success')
       if (props.open) await loadProxies()
     }
   } catch (e: any) {
@@ -673,7 +807,9 @@ async function batchMigrateSelectedProxies() {
     if (res.replaced === 0) {
       toast('所选节点上没有活跃账号需要迁移', 'info')
     } else {
-      toast(`已批量迁移 ${res.replaced} 个账号至其他健康代理`, 'success')
+      const sameBatchCnt = (res.details || []).filter((d: any) => d?.same_batch).length
+      const batchHint = sameBatchCnt > 0 ? `（其中 ${sameBatchCnt} 个保留原地区/批次节点）` : ''
+      toast(`已批量迁移 ${res.replaced} 个账号至其他健康代理${batchHint}`, 'success')
       if (props.open) await loadProxies()
     }
   } catch (e: any) {
@@ -795,6 +931,25 @@ async function removeProxy(p: ProxyPoolItem) {
   }
 }
 
+async function patrolAndAutoHeal() {
+  if (patrolling.value || summary.value.total === 0) return
+  patrolling.value = true
+  try {
+    const res = await api.patrolProxiesNow({ auto_failover: true, failover_threshold: 1 })
+    if (!props.open || isUnmounted) return
+    await loadProxies()
+    const mig = res.migrated_accounts > 0 ? `，已自动迁移 ${res.migrated_accounts} 个账号` : ''
+    toast(
+      `巡检自愈完成：健康 ${res.ok_count} / 失效 ${res.fail_count}${mig}`,
+      res.migrated_accounts > 0 ? 'success' : 'info',
+    )
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '代理池巡检自愈失败', 'error')
+  } finally {
+    if (!isUnmounted) patrolling.value = false
+  }
+}
+
 function proxyStatusBadge(st: ProxyPoolItem['status']): string {
   if (st === 'ok') return 'badge-green'
   if (st === 'failed') return 'badge-red'
@@ -820,6 +975,12 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
             <h3 class="text-[15.5px] font-semibold text-[var(--ink)]">持久化代理资产池与故障切换</h3>
             <p class="mt-0.5 text-xs text-[var(--muted)] tabular-nums">
               共 {{ summary.total }} 条 · 健康 {{ summary.ok }} · 失效 {{ summary.failed }} · 未测速 {{ summary.untested }}
+              <template v-if="lastPatrol?.checked_at">
+                · 最近巡检 {{ lastPatrol.checked_at.slice(5, 16) }}
+                <span v-if="lastPatrol.migrated_accounts > 0" class="text-emerald-600 dark:text-emerald-400">
+                  (自愈迁出 {{ lastPatrol.migrated_accounts }} 号)
+                </span>
+              </template>
             </p>
           </div>
         </div>
@@ -840,9 +1001,19 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
             <Plus class="h-3.5 w-3.5" />
             {{ showImport ? '收起导入框' : '批量导入代理' }}
           </button>
-          <button v-if="!isAccountScoped" class="btn btn-xs" :disabled="testing || summary.total === 0" @click="testAll()">
+          <button v-if="!isAccountScoped" class="btn btn-xs" :disabled="testing || patrolling || summary.total === 0" @click="testAll()">
             <Activity class="h-3.5 w-3.5" :class="{ 'animate-pulse': testing }" />
             {{ testing ? '全池测速中…' : '全池并发测速' }}
+          </button>
+          <button
+            v-if="!isAccountScoped && summary.total > 0"
+            class="btn btn-xs"
+            :disabled="patrolling || testing"
+            title="立即全池健康探测并对失效代理自动执行同批次优先的坏代理热切换自愈"
+            @click="patrolAndAutoHeal"
+          >
+            <RefreshCw class="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" :class="{ 'animate-spin': patrolling }" />
+            {{ patrolling ? '巡检自愈中…' : '一键巡检+自愈' }}
           </button>
           <button
             v-if="!isAccountScoped"
@@ -1064,6 +1235,43 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
         </div>
       </div>
 
+      <!-- 按供应商/地区批次备注聚合的健康概览条 -->
+      <div
+        v-if="hasNamedProxyBatches && proxyBatchSummary.length > 0"
+        class="flex flex-wrap items-center gap-1.5 border-b border-[var(--line-subtle)] bg-[var(--surface-alt)]/55 px-6 py-2 text-[11px]"
+      >
+        <span class="shrink-0 font-medium text-[var(--muted)]">供应商 / 批次健康：</span>
+        <button
+          v-for="b in proxyBatchSummary.slice(0, 12)"
+          :key="b.key"
+          type="button"
+          class="inline-flex cursor-pointer items-center gap-1 rounded-full border px-2 py-0.5 tabular-nums transition"
+          :class="
+            noteFilter === b.key
+              ? 'border-[var(--accent)] bg-[var(--accent)] text-[var(--accent-ink)]'
+              : b.failedBoundAccounts > 0
+                ? 'border-rose-300 bg-rose-50/90 text-rose-700 hover:border-rose-400 dark:border-rose-500/40 dark:bg-rose-500/15 dark:text-rose-300'
+                : b.failed > 0
+                  ? 'border-amber-300 bg-amber-50/90 text-amber-800 hover:border-amber-400 dark:border-amber-500/40 dark:bg-amber-500/15 dark:text-amber-300'
+                  : 'border-[var(--line-subtle)] bg-[var(--surface)] text-[var(--ink-secondary)] hover:border-[var(--accent)]'
+          "
+          :title="`${b.label}：可用 ${b.ok} / 失效 ${b.failed} / 未测 ${b.untested} · 已绑 ${b.boundAccounts} 号${b.failedBoundAccounts > 0 ? `（其中 ${b.failedBoundAccounts} 号绑在失效节点！）` : ''} · 点击按此批次筛选`"
+          @click="noteFilter = noteFilter === b.key ? '' : b.key"
+        >
+          <span class="max-w-[110px] truncate font-medium">{{ b.label }}</span>
+          <span class="opacity-85">{{ b.ok }}/{{ b.total }}</span>
+          <span v-if="b.boundAccounts > 0" class="opacity-75">·{{ b.boundAccounts }}号</span>
+        </button>
+        <button
+          v-if="noteFilter"
+          type="button"
+          class="ml-auto cursor-pointer text-[11px] text-[var(--accent)] hover:underline"
+          @click="noteFilter = ''"
+        >
+          显示全部批次
+        </button>
+      </div>
+
       <!-- 折叠导入抽屉 -->
       <div
         v-if="showImport && !isAccountScoped"
@@ -1110,6 +1318,37 @@ function proxyStatusLabel(st: ProxyPoolItem['status']): string {
           class="textarea mono !bg-[var(--surface)] text-xs"
           placeholder="socks5://user:pass@1.2.3.4:1080&#10;5.6.7.8:1080:user:pass"
         ></textarea>
+        <div
+          v-if="importLinesPreview.total > 0"
+          class="flex flex-wrap items-center justify-between gap-2 rounded-[6px] border px-2.5 py-1.5 text-[11px] tabular-nums"
+          :class="
+            importLinesPreview.invalid > 0
+              ? 'border-amber-300/75 bg-amber-50/85 text-amber-900 dark:border-amber-500/35 dark:bg-amber-500/12 dark:text-amber-200'
+              : 'border-[var(--line-subtle)] bg-[var(--surface)] text-[var(--ink-secondary)]'
+          "
+        >
+          <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+            <span>有效代理 <strong>{{ importLinesPreview.unique }}</strong> 条</span>
+            <span v-if="importLinesPreview.alreadyInPool > 0" class="text-[var(--muted)]">
+              · 已在池中 {{ importLinesPreview.alreadyInPool }}（同节点自动更新鉴权或跳过）
+            </span>
+            <span v-if="importLinesPreview.duplicates > 0" class="text-amber-700 dark:text-amber-300">
+              · 重复 {{ importLinesPreview.duplicates }}
+            </span>
+            <span v-if="importLinesPreview.invalid > 0" class="font-medium text-rose-600 dark:text-rose-400">
+              · 格式异常 {{ importLinesPreview.invalid }}
+            </span>
+          </div>
+          <button
+            v-if="importLinesPreview.duplicates > 0 || importLinesPreview.invalid > 0"
+            type="button"
+            class="btn btn-xs !py-0.5 !text-[10.5px]"
+            :disabled="importing"
+            @click="cleanImportProxyLines"
+          >
+            一键清洗去重
+          </button>
+        </div>
         <div class="flex justify-end gap-2">
           <button class="btn btn-xs" :disabled="importing" @click="showImport = false">取消</button>
           <button class="btn btn-primary btn-xs" :disabled="importing" @click="doImport">

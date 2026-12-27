@@ -8,6 +8,8 @@ import {
   api,
   canResumeTask,
   canRetryFailedTask,
+  checkTelegramHtmlTagBalance,
+  countStandbyReserveAccounts,
   isTaskRunning,
   statusBadgeClass,
   taskKindName,
@@ -56,8 +58,8 @@ function toggleTaskRowMenu(taskId: string, ev: MouseEvent) {
 }
 
 watch(
-  () => [store.tasksOpenSection, store.tasksSchedSearch] as const,
-  ([section, q]) => {
+  () => [store.tasksOpenSection, store.tasksSchedSearch, store.tasksSchedStatus] as const,
+  ([section, q, status]) => {
     if (section) {
       activeSection.value = section
       store.tasksOpenSection = ''
@@ -66,10 +68,26 @@ watch(
       schedSearch.value = q
       store.tasksSchedSearch = ''
     }
+    if (status) {
+      activeSection.value = 'schedules'
+      schedStatusFilter.value = status
+      store.tasksSchedStatus = ''
+    }
   },
   { immediate: true },
 )
-const schedStatusFilter = ref<'all' | 'enabled' | 'paused' | 'failed'>('all')
+const schedStatusFilter = ref<'all' | 'enabled' | 'paused' | 'failed' | 'circuit_broken'>('all')
+
+function isScheduleCircuitBroken(j: ScheduledJob): boolean {
+  return (
+    !j.enabled &&
+    ((j.last_status || '').includes('自动熔断暂停') || (j.consecutive_failures || 0) >= 3)
+  )
+}
+
+const circuitBrokenSchedules = computed(() =>
+  store.schedules.filter((j) => isScheduleCircuitBroken(j)),
+)
 
 /** 与后端 is_scheduled_job_last_status_failed 对齐：精确识别真实失败/异常（自动排除「失败 0」「异常 0」健康摘要）。 */
 function isScheduleLastFailed(lastStatus?: string): boolean {
@@ -92,7 +110,10 @@ function isScheduleLastFailed(lastStatus?: string): boolean {
 }
 
 const failedSchedulesCount = computed(
-  () => store.schedules.filter((j) => isScheduleLastFailed(j.last_status)).length,
+  () =>
+    store.schedules.filter(
+      (j) => isScheduleLastFailed(j.last_status) || (j.consecutive_failures || 0) > 0,
+    ).length,
 )
 const schedTypeFilter = ref<'all' | ScheduledJob['job_type']>('all')
 const batchToggleSchedBusy = ref(false)
@@ -178,9 +199,43 @@ const editSchedFuSilentHours = ref(48)
 const editSchedFuMaxFollowups = ref(1)
 const editSchedFuMaxLeads = ref(80)
 const editSchedFuTagFilter = ref('')
+const editSchedFuMinIntent = ref(0)
+const editSchedFuSortBy = ref<'oldest' | 'intent_desc'>('oldest')
+const editSchedFuIncludeReplied = ref(false)
 const editSchedFuText = ref('')
 const editSchedFuStepTexts = ref<string[]>(['', '', '', ''])
 const editSchedStandbyTag = ref('')
+
+const editSchedStandbyReserve = computed(() => {
+  const job = editingSched.value
+  const tag = editSchedStandbyTag.value.trim()
+  if (!job || !tag) {
+    return { tag: '', totalHealthy: 0, unassignedHealthy: 0, depleted: false }
+  }
+  const activeIds = new Set<string>()
+  const pl = (job.payload || {}) as Record<string, any>
+  if (Array.isArray(pl.targets)) {
+    for (const t of pl.targets) {
+      if (typeof t?.account_id === 'string' && t.account_id) activeIds.add(t.account_id)
+    }
+  }
+  if (Array.isArray(pl.sender_account_ids)) {
+    for (const id of pl.sender_account_ids) {
+      if (typeof id === 'string' && id) activeIds.add(id)
+    }
+  }
+  if (editSchedTags.value.size > 0) {
+    const tagSetLower = new Set(
+      Array.from(editSchedTags.value).map((t) => t.trim().replace(/^#+/, '').trim().toLowerCase()),
+    )
+    for (const a of store.accounts) {
+      if ((a.tags || []).some((t) => tagSetLower.has(t.trim().replace(/^#+/, '').trim().toLowerCase()))) {
+        activeIds.add(a.id)
+      }
+    }
+  }
+  return countStandbyReserveAccounts(store.accounts, tag, activeIds)
+})
 // Bot 定时广播专属在线编辑器状态
 const editSchedBotScope = ref<'all' | 'private' | 'groups'>('all')
 const editSchedBotCampaign = ref('')
@@ -245,6 +300,9 @@ function openEditSchedule(job: ScheduledJob) {
     editSchedFuMaxFollowups.value = Math.max(0, Number(job.payload?.max_followups ?? 1))
     editSchedFuMaxLeads.value = Math.max(1, Number(job.payload?.max_leads_per_run || 80))
     editSchedFuTagFilter.value = typeof job.payload?.tag_filter === 'string' ? job.payload.tag_filter : ''
+    editSchedFuMinIntent.value = Math.max(0, Math.min(100, Number(job.payload?.min_intent_score || 0)))
+    editSchedFuSortBy.value = job.payload?.sort_by === 'intent_desc' ? 'intent_desc' : 'oldest'
+    editSchedFuIncludeReplied.value = Boolean(job.payload?.include_replied)
     editSchedFuText.value = typeof job.payload?.content?.text === 'string' ? job.payload.content.text : ''
     const rawSteps = Array.isArray(job.payload?.followup_step_texts) ? job.payload.followup_step_texts : []
     editSchedFuStepTexts.value = [0, 1, 2, 3].map((i) => (typeof rawSteps[i] === 'string' ? rawSteps[i] : ''))
@@ -407,6 +465,9 @@ async function saveEditedSchedule() {
       nextPayload.max_followups = Math.max(0, Math.min(100, Math.floor(Number(editSchedFuMaxFollowups.value) || 0)))
       nextPayload.max_leads_per_run = Math.max(1, Math.min(1000, Math.floor(Number(editSchedFuMaxLeads.value) || 80)))
       nextPayload.tag_filter = cleanFuTag
+      nextPayload.min_intent_score = Math.max(0, Math.min(100, Math.floor(Number(editSchedFuMinIntent.value) || 0)))
+      nextPayload.sort_by = editSchedFuSortBy.value
+      nextPayload.include_replied = Boolean(editSchedFuIncludeReplied.value)
       nextPayload.content = {
         ...(job.payload?.content || { kind: 'text', parse_mode: 'plain', link: '' }),
         text: baseText,
@@ -434,6 +495,13 @@ async function saveEditedSchedule() {
           `${purl ? '配图附言' : '广播正文'}长度 (${txt.length}) 超过 Telegram 上限（${botTextLimit} UTF-16 字符单位）`,
           'error',
         )
+      }
+      if (txt && editSchedBotParseMode.value === 'html') {
+        const htmlWarn = checkTelegramHtmlTagBalance(txt)
+        if (htmlWarn) {
+          savingEditSched.value = false
+          return toast(`广播文案 HTML 排版存在异常（${htmlWarn}），请修正或切换纯文本`, 'error')
+        }
       }
       const rawBotTag = editSchedBotTag.value.trim()
       const cleanBotTag = rawBotTag.replace(/^#+/, '').replace(/[\u0000-\u001F\u007F]/g, '').trim()
@@ -1066,7 +1134,14 @@ const filteredSchedules = computed(() => {
   return store.schedules.filter((j) => {
     if (schedStatusFilter.value === 'enabled' && !j.enabled) return false
     if (schedStatusFilter.value === 'paused' && j.enabled) return false
-    if (schedStatusFilter.value === 'failed' && !isScheduleLastFailed(j.last_status)) return false
+    if (
+      schedStatusFilter.value === 'failed' &&
+      !isScheduleLastFailed(j.last_status) &&
+      (j.consecutive_failures || 0) === 0
+    ) {
+      return false
+    }
+    if (schedStatusFilter.value === 'circuit_broken' && !isScheduleCircuitBroken(j)) return false
     if (schedTypeFilter.value !== 'all' && j.job_type !== schedTypeFilter.value) return false
     if (!q) return true
     const accTags = Array.isArray(j.payload?.account_tags) ? j.payload.account_tags.join(' ') : ''
@@ -1160,6 +1235,35 @@ function toggleAllVisibleSchedules() {
     for (const j of filteredSchedules.value) next.add(j.id)
   }
   selectedScheduleIds.value = next
+}
+
+async function recoverAllCircuitBrokenSchedules() {
+  if (scheduleMutating.value || store.role === 'support') return
+  const targets = circuitBrokenSchedules.value
+  if (targets.length === 0) return
+  const ok = await askConfirm({
+    title: `一键解除熔断并重启 ${targets.length} 条定时计划`,
+    message: `确认重新启用已自动熔断暂停的 ${targets.length} 条定时计划？恢复后将自动清零连败计数并按原定周期继续自动调度，请先确认对应代理或账号已恢复健康。`,
+    confirmText: `确认恢复 (${targets.length})`,
+  })
+  if (!ok || isUnmounted) return
+  batchToggleSchedBusy.value = true
+  try {
+    const res = await api.batchToggleSchedules(
+      true,
+      targets.map((j) => j.id),
+    )
+    if (isUnmounted) return
+    if (schedStatusFilter.value === 'circuit_broken') schedStatusFilter.value = 'all'
+    await refreshSchedules()
+    if (!isUnmounted) {
+      toast(`已解除熔断并恢复启用 ${res.updated} 条定时计划（连败计数已清零）`, 'success')
+    }
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '批量恢复熔断计划失败', 'error')
+  } finally {
+    if (!isUnmounted) batchToggleSchedBusy.value = false
+  }
 }
 
 async function batchToggleSelectedSchedules(enable: boolean) {
@@ -1713,6 +1817,19 @@ onBeforeUnmount(() => {
               已暂停
             </button>
             <button
+              v-if="circuitBrokenSchedules.length > 0 || schedStatusFilter === 'circuit_broken'"
+              type="button"
+              class="segmented-btn !px-2.5 !py-0.5 !text-[11px]"
+              :class="{ 'segmented-btn-active': schedStatusFilter === 'circuit_broken' }"
+              title="筛选因连续失败达到阈值而被系统自动熔断暂停的定时计划"
+              @click="schedStatusFilter = 'circuit_broken'"
+            >
+              已熔断
+              <span class="ml-1 rounded bg-rose-700 px-1 py-0 text-[10px] font-bold text-white tabular-nums">
+                {{ circuitBrokenSchedules.length }}
+              </span>
+            </button>
+            <button
               v-if="failedSchedulesCount > 0 || schedStatusFilter === 'failed'"
               type="button"
               class="segmented-btn !px-2.5 !py-0.5 !text-[11px]"
@@ -1765,6 +1882,36 @@ onBeforeUnmount(() => {
         <span class="tabular-nums text-xs text-[var(--muted)]">
           展示 {{ filteredSchedules.length }} / {{ store.schedules.length }} 条
         </span>
+      </div>
+      <div
+        v-if="circuitBrokenSchedules.length > 0"
+        class="flex flex-wrap items-center justify-between gap-2 border-b border-rose-500/25 bg-rose-50/75 px-5 py-2.5 text-xs text-rose-900 dark:bg-rose-500/10 dark:text-rose-200"
+      >
+        <div class="flex flex-wrap items-center gap-2">
+          <span class="badge badge-red">熔断告警</span>
+          <span>
+            当前有 <strong class="tabular-nums">{{ circuitBrokenSchedules.length }}</strong> 条定时计划因连续 3 次自动触发失败已被系统熔断暂停，避免持续空跑损耗。
+          </span>
+        </div>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            class="btn btn-xs"
+            @click="schedStatusFilter = schedStatusFilter === 'circuit_broken' ? 'all' : 'circuit_broken'"
+          >
+            {{ schedStatusFilter === 'circuit_broken' ? '显示全部计划' : '仅看熔断计划' }}
+          </button>
+          <button
+            v-if="store.role !== 'support'"
+            type="button"
+            class="btn btn-primary btn-xs"
+            :disabled="scheduleMutating"
+            @click="recoverAllCircuitBrokenSchedules"
+          >
+            <Play class="h-3 w-3" />
+            全部解除熔断并重启 ({{ circuitBrokenSchedules.length }})
+          </button>
+        </div>
       </div>
       <div
         v-if="store.role !== 'support' && selectedVisibleSchedules.length > 0"
@@ -1872,6 +2019,27 @@ onBeforeUnmount(() => {
                   >
                     递进 ×{{ scheduleDripStepCount(j) }}
                   </span>
+                  <span
+                    v-if="j.job_type === 'lead_followup' && Number(j.payload?.min_intent_score || 0) > 0"
+                    class="badge badge-green tabular-nums"
+                    title="仅向达到该意向分阈值的沉默客户投递追单"
+                  >
+                    意向≥{{ j.payload?.min_intent_score }}
+                  </span>
+                  <span
+                    v-if="j.job_type === 'lead_followup' && j.payload?.sort_by === 'intent_desc'"
+                    class="badge badge-gray"
+                    title="每日配额优先投递高意向客户"
+                  >
+                    高意向优先
+                  </span>
+                  <span
+                    v-if="j.job_type === 'lead_followup' && j.payload?.include_replied"
+                    class="badge badge-amber"
+                    title="同时唤醒已回复但沉默超阈值、尚未成交的升温客户"
+                  >
+                    含已回复
+                  </span>
                 </div>
               </td>
               <td class="mono text-xs text-[var(--ink-secondary)]">
@@ -1908,9 +2076,33 @@ onBeforeUnmount(() => {
                 </div>
               </td>
               <td>
-                <span class="badge" :class="j.enabled ? 'badge-green' : 'badge-gray'">
-                  {{ j.enabled ? '已启用' : '已暂停' }}
-                </span>
+                <div class="flex flex-col items-start gap-1">
+                  <span
+                    class="badge"
+                    :class="
+                      j.enabled
+                        ? 'badge-green'
+                        : (j.last_status || '').includes('自动熔断暂停')
+                          ? 'badge-red'
+                          : 'badge-gray'
+                    "
+                  >
+                    {{
+                      j.enabled
+                        ? '已启用'
+                        : (j.last_status || '').includes('自动熔断暂停')
+                          ? '已熔断暂停'
+                          : '已暂停'
+                    }}
+                  </span>
+                  <span
+                    v-if="(j.consecutive_failures || 0) > 0"
+                    class="rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-rose-700 dark:text-rose-300"
+                    title="连续自动触发失败次数（每日计划连败 3 次将自动熔断暂停；编辑保存或重新启用后自动清零）"
+                  >
+                    连败 {{ j.consecutive_failures }} 次
+                  </span>
+                </div>
               </td>
               <td class="text-xs text-[var(--muted)]">
                 <div :class="isScheduleLastFailed(j.last_status) ? 'font-medium text-rose-600 dark:text-rose-400' : ''">
@@ -2693,9 +2885,22 @@ onBeforeUnmount(() => {
         </div>
         <div
           v-if="supportsActiveWindow(editingSched.job_type) && availableSchedTags.length > 0"
-          class="flex items-center justify-between gap-2 text-xs"
+          class="flex flex-wrap items-center justify-between gap-2 text-xs"
         >
-          <span class="font-medium text-[var(--ink-secondary)]">掉号热备替补标签池</span>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span class="font-medium text-[var(--ink-secondary)]">掉号热备替补标签池</span>
+            <span
+              v-if="editSchedStandbyReserve.tag"
+              class="badge !px-1.5 !py-0 !text-[10px] tabular-nums"
+              :class="editSchedStandbyReserve.depleted ? 'badge-red' : 'badge-green'"
+            >
+              {{
+                editSchedStandbyReserve.depleted
+                  ? '0 可替补（已枯竭）'
+                  : `余 ${editSchedStandbyReserve.unassignedHealthy} 号可替补`
+              }}
+            </span>
+          </div>
           <AppSelect
             v-model="editSchedStandbyTag"
             :options="[
@@ -2731,6 +2936,27 @@ onBeforeUnmount(() => {
               <label class="mb-0.5 block text-[11px] text-[var(--muted)]">线索标签过滤</label>
               <input v-model="editSchedFuTagFilter" maxlength="40" class="input !h-8 !bg-[var(--surface)] text-xs" placeholder="留空不限" />
             </div>
+          </div>
+          <div class="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            <div>
+              <label class="mb-0.5 block text-[11px] text-[var(--muted)]">最低意向分 (0–100)</label>
+              <input v-model.number="editSchedFuMinIntent" type="number" min="0" max="100" class="input !h-8 !bg-[var(--surface)] tabular-nums text-xs" />
+            </div>
+            <div>
+              <label class="mb-0.5 block text-[11px] text-[var(--muted)]">追单优先排序</label>
+              <AppSelect
+                v-model="editSchedFuSortBy"
+                :options="[
+                  { value: 'intent_desc', label: '高意向分优先' },
+                  { value: 'oldest', label: '最久未跟进优先' },
+                ]"
+                size="xs"
+              />
+            </div>
+            <label class="flex cursor-pointer items-center gap-1.5 self-end pb-1 text-xs text-[var(--ink)]">
+              <input v-model="editSchedFuIncludeReplied" type="checkbox" />
+              <span>同时唤醒已回复沉默客户</span>
+            </label>
           </div>
           <div>
             <label class="mb-0.5 block text-[11px] text-[var(--muted)]">默认兜底追单话术</label>
@@ -2836,6 +3062,19 @@ onBeforeUnmount(() => {
               </span>
             </div>
             <textarea v-model="editSchedBotText" rows="3" class="textarea !bg-[var(--surface)] text-xs"></textarea>
+            <div
+              v-if="editSchedBotParseMode === 'html' && checkTelegramHtmlTagBalance(editSchedBotText)"
+              class="mt-1.5 flex items-center justify-between gap-2 rounded-lg border border-amber-300/70 bg-amber-50/90 px-2.5 py-1.5 text-[11px] text-amber-800 dark:border-amber-700/60 dark:bg-amber-950/35 dark:text-amber-300"
+            >
+              <span>HTML 排版提示：{{ checkTelegramHtmlTagBalance(editSchedBotText) }}</span>
+              <button
+                type="button"
+                class="shrink-0 font-medium underline hover:opacity-80"
+                @click="editSchedBotParseMode = 'plain'"
+              >
+                改用纯文本
+              </button>
+            </div>
           </div>
           <div class="flex flex-wrap items-center gap-4 text-[11.5px] text-[var(--ink-secondary)]">
             <label class="inline-flex cursor-pointer items-center gap-1.5">

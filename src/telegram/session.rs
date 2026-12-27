@@ -378,12 +378,12 @@ fn try_parse_pyrogram_string_session(raw: &str) -> AppResult<Option<TelethonSess
     }))
 }
 
-/// Parse a Telethon v1 OR Pyrogram v1/v2 StringSession (tolerating BOM, zero-width chars, and pasted line wraps).
+/// Parse a Telethon v1 OR Pyrogram v1/v2 StringSession (tolerating BOM, zero-width chars, `.env` `KEY=` prefix, surrounding quotes, trailing comma/semicolon, and pasted line wraps).
 pub fn parse_telethon_string_session(raw: &str) -> AppResult<TelethonSessionData> {
     if raw.len() > 4096 {
         return Err(AppError::bad_request("StringSession 长度超出有效范围"));
     }
-    let cleaned: String = raw
+    let mut cleaned: String = raw
         .chars()
         .filter(|c| {
             !matches!(
@@ -392,7 +392,28 @@ pub fn parse_telethon_string_session(raw: &str) -> AppResult<TelethonSessionData
             ) && !c.is_whitespace()
         })
         .collect();
-    let trimmed = cleaned.as_str();
+    // 兼容从 .env / 脚本直接整行粘贴的 `STRING_SESSION="..."` / `SESSION_STRING=...`（避免误伤尾部 Base64 `=` 填充符）
+    if let Some(eq_idx) = cleaned.find('=') {
+        if eq_idx > 0
+            && eq_idx <= 40
+            && cleaned.len().saturating_sub(eq_idx + 1) >= 100
+            && cleaned[..eq_idx]
+                .bytes()
+                .enumerate()
+                .all(|(i, b)| {
+                    if i == 0 {
+                        b.is_ascii_alphabetic() || b == b'_'
+                    } else {
+                        b.is_ascii_alphanumeric() || b == b'_'
+                    }
+                })
+        {
+            cleaned = cleaned[eq_idx + 1..].to_string();
+        }
+    }
+    let trimmed = cleaned
+        .trim_end_matches([',', ';'])
+        .trim_matches(['"', '\'', '`']);
     if trimmed.len() < 100 {
         return Err(AppError::bad_request("StringSession 长度无效"));
     }
