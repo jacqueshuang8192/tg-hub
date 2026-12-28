@@ -706,7 +706,7 @@ function exportVisibleSchedulesJson() {
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
-  a.download = `tg-hub-schedules-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}.json`
+  a.download = `asp-schedules-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}.json`
   document.body.appendChild(a)
   a.click()
   a.remove()

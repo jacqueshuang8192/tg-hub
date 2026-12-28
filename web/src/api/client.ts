@@ -4281,5 +4281,205 @@ export const api = {
       method: 'DELETE',
     })
   },
+  // Omnichannel Social Media Hub & Unified Inbox (Chatwoot-inspired)
+  listOmniInboxes: () =>
+    request<{
+      inboxes: import('./types').OmniInboxView[]
+      total_unread: number
+      total_open: number
+    }>('/api/omni/inboxes'),
+  createOmniInbox: (payload: Record<string, unknown>) =>
+    request<{
+      ok: boolean
+      inbox: import('./types').OmniInboxView
+      generated_verify_token?: string
+    }>('/api/omni/inboxes', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateOmniInbox: (id: string, payload: Record<string, unknown>) =>
+    request<{ ok: boolean; inbox: import('./types').OmniInboxView }>(
+      `/api/omni/inboxes/${encodeURIComponent(id)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      },
+    ),
+  deleteOmniInbox: (id: string) =>
+    request<{ ok: boolean }>(`/api/omni/inboxes/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  testOmniInbox: (id: string) =>
+    request<{ ok: boolean; message: string }>(
+      `/api/omni/inboxes/${encodeURIComponent(id)}/test`,
+      { method: 'POST' },
+    ),
+  simulateOmniInbound: (
+    id: string,
+    payload: {
+      source_id?: string
+      sender_name?: string
+      content: string
+      phone?: string
+      email?: string
+    },
+  ) =>
+    request<{ ok: boolean; accepted: number; conversation_id: string | null }>(
+      `/api/omni/inboxes/${encodeURIComponent(id)}/simulate`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  broadcastOmniInbox: (id: string, payload: { content: string; source_ids?: string[] }) =>
+    request<{ ok: boolean; succeeded: number; failed: number; errors: string[] }>(
+      `/api/omni/inboxes/${encodeURIComponent(id)}/broadcast`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  listOmniConversations: (params?: {
+    channel_type?: string
+    inbox_id?: string
+    status?: string
+    assignee_scope?: string
+    priority?: string
+    label?: string
+    search?: string
+  }) => {
+    const qs = new URLSearchParams()
+    if (params?.channel_type) qs.set('channel_type', params.channel_type)
+    if (params?.inbox_id) qs.set('inbox_id', params.inbox_id)
+    if (params?.status) qs.set('status', params.status)
+    if (params?.assignee_scope) qs.set('assignee_scope', params.assignee_scope)
+    if (params?.priority) qs.set('priority', params.priority)
+    if (params?.label) qs.set('label', params.label)
+    if (params?.search) qs.set('search', params.search)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<{
+      conversations: import('./types').OmniConversationRow[]
+      summary: import('./types').OmniConversationsSummary
+    }>(`/api/omni/conversations${suffix}`)
+  },
+  getOmniConversationMessages: (id: string) =>
+    request<{
+      conversation: import('./types').OmniConversation
+      inbox: import('./types').OmniInboxView
+      contact: import('./types').OmniContact | null
+      contact_inboxes: import('./types').OmniContactInbox[]
+      messages: import('./types').OmniMessage[]
+    }>(`/api/omni/conversations/${encodeURIComponent(id)}/messages`),
+  sendOmniMessage: (
+    id: string,
+    payload: {
+      content: string
+      private_note?: boolean
+      attachments?: import('./types').OmniAttachment[]
+    },
+  ) =>
+    request<{ ok: boolean; message: import('./types').OmniMessage; error?: string | null }>(
+      `/api/omni/conversations/${encodeURIComponent(id)}/messages`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  updateOmniConversation: (
+    id: string,
+    payload: {
+      status?: string
+      priority?: string
+      assignee?: string
+      labels?: string[]
+      snooze_until?: string
+      mark_read?: boolean
+      csat_rating?: number
+      csat_feedback?: string
+    },
+  ) =>
+    request<{ ok: boolean; conversation: import('./types').OmniConversation }>(
+      `/api/omni/conversations/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    ),
+  omniAiDraft: (id: string, hint = '') =>
+    request<{ ok: boolean; draft: string; kb_matched: number }>(
+      `/api/omni/conversations/${encodeURIComponent(id)}/ai-draft`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ hint }),
+      },
+    ),
+  omniTranslate: (id: string, text: string, target_lang = 'zh-CN') =>
+    request<{ ok: boolean; translated: string }>(
+      `/api/omni/conversations/${encodeURIComponent(id)}/translate`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ text, target_lang }),
+      },
+    ),
+  runOmniMacro: (id: string, macro_id: string) =>
+    request<{
+      ok: boolean
+      conversation: import('./types').OmniConversation
+      executed_steps: number
+    }>(`/api/omni/conversations/${encodeURIComponent(id)}/run-macro`, {
+      method: 'POST',
+      body: JSON.stringify({ macro_id }),
+    }),
+  listOmniContacts: (search = '') => {
+    const qs = search.trim() ? `?search=${encodeURIComponent(search.trim())}` : ''
+    return request<{
+      contacts: {
+        contact: import('./types').OmniContact
+        contact_inboxes: import('./types').OmniContactInbox[]
+      }[]
+    }>(`/api/omni/contacts${qs}`)
+  },
+  updateOmniContact: (
+    id: string,
+    payload: {
+      name?: string
+      email?: string
+      phone?: string
+      company?: string
+      tags?: string[]
+      note?: string
+      crm_status?: string
+      custom_attributes?: Record<string, string>
+    },
+  ) =>
+    request<{ ok: boolean; contact: import('./types').OmniContact }>(
+      `/api/omni/contacts/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    ),
+  mergeOmniContacts: (base_id: string, mergee_id: string) =>
+    request<{ ok: boolean; contact: import('./types').OmniContact }>('/api/omni/contacts/merge', {
+      method: 'POST',
+      body: JSON.stringify({ base_id, mergee_id }),
+    }),
+  listOmniMacros: () =>
+    request<{ macros: import('./types').OmniMacro[] }>('/api/omni/macros'),
+  saveOmniMacro: (payload: {
+    id?: string
+    name: string
+    description?: string
+    visibility?: string
+    actions: import('./types').OmniMacroAction[]
+  }) =>
+    request<{ ok: boolean; macro: import('./types').OmniMacro }>('/api/omni/macros', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteOmniMacro: (id: string) =>
+    request<{ ok: boolean }>(`/api/omni/macros/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
 }
 

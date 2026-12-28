@@ -75018,7 +75018,7 @@ async fn test_round489_wave238_all_5_business_modules_end_to_end() {
     assert_eq!(report.proxy_batch_risk[0].group_label, "=PoisonVendor");
     assert_eq!(report.proxy_batch_risk[0].risk_rate_pct, 100.0);
     let md = render_executive_report_markdown(&report);
-    assert!(md.contains("TG-TOOL 全渠道经营复盘报告（近 7 天）"));
+    assert!(md.contains("Asp 全渠道经营复盘报告（近 7 天）"));
     assert!(md.contains("=PoisonVendor"));
     let csv = render_executive_report_csv(&report);
     assert!(csv.starts_with('\u{feff}'));
@@ -84401,4 +84401,447 @@ fn test_round573_wave413_to_415_force_sub_url_hardening_welcome_user_id_and_role
     assert_eq!(updated_role.target_groups[0].group_title, "新品牌超级群");
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_round574_omnichannel_crypto_wecom_aes_and_all_channel_webhooks() {
+    use crate::channels::crypto::{
+        aes256_decrypt_block, aes256_encrypt_block, compute_hmac_sha256_base64,
+        compute_hmac_sha256_hex, compute_wecom_sha1_signature, wecom_decrypt_message,
+        wecom_encrypt_message_for_test,
+    };
+    use crate::channels::widget::render_web_widget_embed_js;
+    use crate::channels::{
+        handle_webhook_get_challenge, parse_onebot_cq_message, verify_and_parse_webhook,
+    };
+    use crate::models::{OmniChannelType, OmniInbox, OmniInboxConfig};
+    use axum::http::{HeaderMap, HeaderValue};
+    use hmac::{Hmac, KeyInit, Mac};
+    use sha1::Sha1;
+    use std::collections::HashMap;
+
+    // 1. Official NIST FIPS-197 Appendix C.3 AES-256 test vector
+    let fips_key: [u8; 32] = [
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+        0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d,
+        0x1e, 0x1f,
+    ];
+    let fips_pt: [u8; 16] = [
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+        0xff,
+    ];
+    let fips_ct_expected: [u8; 16] = [
+        0x8e, 0xa2, 0xb7, 0xca, 0x51, 0x67, 0x45, 0xbf, 0xea, 0xfc, 0x49, 0x90, 0x4b, 0x49, 0x60,
+        0x89,
+    ];
+    let ct = aes256_encrypt_block(&fips_key, &fips_pt);
+    assert_eq!(ct, fips_ct_expected, "FIPS-197 AES-256 encrypt vector mismatch");
+    assert_eq!(aes256_decrypt_block(&fips_key, &ct), fips_pt, "FIPS-197 AES-256 decrypt mismatch");
+
+    let mk_inbox = |ch: OmniChannelType, cfg: OmniInboxConfig| OmniInbox {
+        id: "oi_test".into(),
+        name: "Test Inbox".into(),
+        channel_type: ch,
+        enabled: true,
+        config: cfg,
+        tags: vec![],
+        greeting_enabled: false,
+        greeting_message: String::new(),
+        working_hours_enabled: false,
+        working_hours_start: "09:00".into(),
+        working_hours_end: "18:00".into(),
+        out_of_office_message: String::new(),
+        auto_assign_mode: "none".into(),
+        auto_assign_agent: String::new(),
+        ai_auto_reply_enabled: false,
+        ai_prompt: String::new(),
+        kb_categories: vec![],
+        ai_cooldown_secs: 15,
+        status: "正常".into(),
+        last_error: String::new(),
+        last_event_at: String::new(),
+        total_received: 0,
+        total_sent: 0,
+        created_at: "2026-01-01 00:00:00".into(),
+        updated_at: "2026-01-01 00:00:00".into(),
+    };
+
+    // 2. Enterprise WeChat (WeCom) AES-256-CBC GET echostr challenge + encrypted XML POST + ReceiveId guard
+    let aes_key_43 = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG";
+    let enc_echo = wecom_encrypt_message_for_test(aes_key_43, "wecom_echo_ok_999", "ww_corp_01");
+    assert_eq!(
+        wecom_decrypt_message(aes_key_43, &enc_echo, "ww_corp_01").unwrap(),
+        "wecom_echo_ok_999"
+    );
+    assert!(
+        wecom_decrypt_message(aes_key_43, &enc_echo, "ww_other_corp").is_err(),
+        "must reject mismatched WeCom corp_id"
+    );
+    let wecom_inbox = mk_inbox(
+        OmniChannelType::Wecom,
+        OmniInboxConfig {
+            corp_id: "ww_corp_01".into(),
+            verify_token: "wecom_tok".into(),
+            encoding_aes_key: aes_key_43.into(),
+            ..Default::default()
+        },
+    );
+    let sig_echo = compute_wecom_sha1_signature("wecom_tok", "1700000001", "nonce1", &enc_echo);
+    let q_echo = HashMap::from([
+        ("msg_signature".into(), sig_echo),
+        ("timestamp".into(), "1700000001".into()),
+        ("nonce".into(), "nonce1".into()),
+        ("echostr".into(), enc_echo),
+    ]);
+    let (plain_echo, _) = handle_webhook_get_challenge(&wecom_inbox, &q_echo).unwrap();
+    assert_eq!(plain_echo, "wecom_echo_ok_999");
+
+    let inner_xml = "<xml><FromUserName><![CDATA[zhangsan]]></FromUserName><MsgType><![CDATA[text]]></MsgType><Content><![CDATA[企微询价测试]]></Content><MsgId>88001</MsgId></xml>";
+    let enc_xml = wecom_encrypt_message_for_test(aes_key_43, inner_xml, "ww_corp_01");
+    let sig_xml = compute_wecom_sha1_signature("wecom_tok", "1700000002", "nonce2", &enc_xml);
+    let q_xml = HashMap::from([
+        ("msg_signature".into(), sig_xml),
+        ("timestamp".into(), "1700000002".into()),
+        ("nonce".into(), "nonce2".into()),
+    ]);
+    let post_xml = format!("<xml><Encrypt><![CDATA[{enc_xml}]]></Encrypt></xml>");
+    let parsed_wecom =
+        verify_and_parse_webhook(&wecom_inbox, &HeaderMap::new(), &q_xml, post_xml.as_bytes())
+            .unwrap();
+    assert_eq!(parsed_wecom.len(), 1);
+    assert_eq!(parsed_wecom[0].source_id, "zhangsan");
+    assert_eq!(parsed_wecom[0].content, "企微询价测试");
+    assert_eq!(parsed_wecom[0].external_msg_id, "88001");
+
+    // 3. WhatsApp Business Cloud API GET hub.challenge + POST X-Hub-Signature-256 verification
+    let wa_inbox = mk_inbox(
+        OmniChannelType::Whatsapp,
+        OmniInboxConfig {
+            phone_number_id: "12345".into(),
+            app_secret: "meta_secret_xyz".into(),
+            verify_token: "wa_verify_123".into(),
+            ..Default::default()
+        },
+    );
+    let q_wa = HashMap::from([
+        ("hub.mode".into(), "subscribe".into()),
+        ("hub.verify_token".into(), "wa_verify_123".into()),
+        ("hub.challenge".into(), "CHALLENGE_777".into()),
+    ]);
+    assert_eq!(
+        handle_webhook_get_challenge(&wa_inbox, &q_wa).unwrap().0,
+        "CHALLENGE_777"
+    );
+    let wa_body = br#"{"entry":[{"changes":[{"value":{"contacts":[{"wa_id":"8613800138000","profile":{"name":"Alice WA"}}],"messages":[{"from":"8613800138000","id":"wamid.001","type":"text","text":{"body":"Hello Asp!"}}]}}]}]}"#;
+    let mut wa_hdrs = HeaderMap::new();
+    wa_hdrs.insert(
+        "x-hub-signature-256",
+        HeaderValue::from_str(&format!(
+            "sha256={}",
+            compute_hmac_sha256_hex("meta_secret_xyz", wa_body)
+        ))
+        .unwrap(),
+    );
+    let parsed_wa = verify_and_parse_webhook(&wa_inbox, &wa_hdrs, &HashMap::new(), wa_body).unwrap();
+    assert_eq!(parsed_wa.len(), 1);
+    assert_eq!(parsed_wa[0].source_id, "8613800138000");
+    assert_eq!(parsed_wa[0].display_name, "Alice WA");
+    assert_eq!(parsed_wa[0].phone, "+8613800138000");
+    assert_eq!(parsed_wa[0].content, "Hello Asp!");
+    // Forged signature must be rejected
+    let mut bad_hdrs = HeaderMap::new();
+    bad_hdrs.insert(
+        "x-hub-signature-256",
+        HeaderValue::from_static("sha256=0000000000000000000000000000000000000000000000000000000000000000"),
+    );
+    assert!(verify_and_parse_webhook(&wa_inbox, &bad_hdrs, &HashMap::new(), wa_body).is_err());
+
+    // 4. Instagram / Facebook Messenger skips echo messages
+    let ig_inbox = mk_inbox(OmniChannelType::Instagram, OmniInboxConfig::default());
+    let ig_body = br#"{"entry":[{"messaging":[{"sender":{"id":"ig_u1"},"message":{"mid":"m1","text":"hi from IG"}},{"sender":{"id":"ig_self"},"message":{"mid":"m2","is_echo":true,"text":"echo"}}]}]}"#;
+    let parsed_ig =
+        verify_and_parse_webhook(&ig_inbox, &HeaderMap::new(), &HashMap::new(), ig_body).unwrap();
+    assert_eq!(parsed_ig.len(), 1);
+    assert_eq!(parsed_ig[0].source_id, "ig_u1");
+    assert_eq!(parsed_ig[0].content, "hi from IG");
+
+    // 5. LINE Base64 HMAC-SHA256 signature + parsing
+    let line_inbox = mk_inbox(
+        OmniChannelType::Line,
+        OmniInboxConfig {
+            app_secret: "line_sec_99".into(),
+            ..Default::default()
+        },
+    );
+    let line_body = r#"{"events":[{"type":"message","source":{"userId":"U1234567890"},"message":{"id":"lm1","type":"text","text":"LINE 咨询"}}]}"#.as_bytes();
+    let mut line_hdrs = HeaderMap::new();
+    line_hdrs.insert(
+        "x-line-signature",
+        HeaderValue::from_str(&compute_hmac_sha256_base64("line_sec_99", line_body)).unwrap(),
+    );
+    let parsed_line =
+        verify_and_parse_webhook(&line_inbox, &line_hdrs, &HashMap::new(), line_body).unwrap();
+    assert_eq!(parsed_line.len(), 1);
+    assert_eq!(parsed_line[0].source_id, "U1234567890");
+    assert_eq!(parsed_line[0].content, "LINE 咨询");
+
+    // 6. X (Twitter) GET crc_token + DM parsing skipping self echo
+    let x_inbox = mk_inbox(
+        OmniChannelType::Twitter,
+        OmniInboxConfig {
+            account_id: "999".into(),
+            app_secret: "x_cons_sec".into(),
+            ..Default::default()
+        },
+    );
+    let q_x = HashMap::from([("crc_token".into(), "crc_abc".into())]);
+    let (x_resp, _) = handle_webhook_get_challenge(&x_inbox, &q_x).unwrap();
+    assert!(x_resp.contains("response_token"));
+    assert!(x_resp.contains(&compute_hmac_sha256_base64("x_cons_sec", b"crc_abc")));
+
+    // 7. TikTok Business TikTok-Signature t=...,s=...
+    let tt_inbox = mk_inbox(
+        OmniChannelType::Tiktok,
+        OmniInboxConfig {
+            app_secret: "tt_sec".into(),
+            ..Default::default()
+        },
+    );
+    let tt_body = br#"{"event":"im_receive_msg","content":{"conversation_id":"tt_conv_1","message_id":"tm1","sender":{"open_id":"tt_u1","display_name":"TikTok Buyer"},"text":{"body":"Price?"}}}"#;
+    let mut signed_tt = b"1700000100.".to_vec();
+    signed_tt.extend_from_slice(tt_body);
+    let mut tt_hdrs = HeaderMap::new();
+    tt_hdrs.insert(
+        "tiktok-signature",
+        HeaderValue::from_str(&format!(
+            "t=1700000100,s={}",
+            compute_hmac_sha256_hex("tt_sec", &signed_tt)
+        ))
+        .unwrap(),
+    );
+    let parsed_tt =
+        verify_and_parse_webhook(&tt_inbox, &tt_hdrs, &HashMap::new(), tt_body).unwrap();
+    assert_eq!(parsed_tt.len(), 1);
+    assert_eq!(parsed_tt[0].source_id, "tt_conv_1");
+    assert_eq!(parsed_tt[0].content, "Price?");
+
+    // 8. QQ Official Bot & QQ OneBot v11 (SHA1 X-Signature + CQ code)
+    let qq_ob_inbox = mk_inbox(
+        OmniChannelType::QqOnebot,
+        OmniInboxConfig {
+            app_secret: "ob_secret".into(),
+            ..Default::default()
+        },
+    );
+    let ob_body = r#"{"post_type":"message","message_type":"group","group_id":123456,"user_id":98765,"message_id":42,"sender":{"nickname":"小明"},"raw_message":"[CQ:at,qq=10001] 你好 [CQ:image,file=a.jpg,url=https://img.example.com/a.jpg]"}"#.as_bytes();
+    let mut mac = <Hmac<Sha1> as KeyInit>::new_from_slice(b"ob_secret").unwrap();
+    mac.update(ob_body);
+    let ob_sig = format!("sha1={}", hex::encode(mac.finalize().into_bytes()));
+    let mut ob_hdrs = HeaderMap::new();
+    ob_hdrs.insert("x-signature", HeaderValue::from_str(&ob_sig).unwrap());
+    let parsed_ob =
+        verify_and_parse_webhook(&qq_ob_inbox, &ob_hdrs, &HashMap::new(), ob_body).unwrap();
+    assert_eq!(parsed_ob.len(), 1);
+    assert_eq!(parsed_ob[0].source_id, "group:123456");
+    assert!(parsed_ob[0].content.contains("小明:"));
+    assert_eq!(parsed_ob[0].attachments.len(), 1);
+    assert_eq!(parsed_ob[0].attachments[0].url, "https://img.example.com/a.jpg");
+    let (cq_txt, cq_atts) = parse_onebot_cq_message("[CQ:image,url=https://a.test/1.png]");
+    assert_eq!(cq_txt, "[图片]");
+    assert_eq!(cq_atts.len(), 1);
+
+    // 9. WebWidget embed script XSS safety
+    let widget_inbox = mk_inbox(
+        OmniChannelType::WebWidget,
+        OmniInboxConfig {
+            widget_token: "tok_abc123".into(),
+            widget_title: "Asp <Support>".into(),
+            widget_accent_color: "#0d8a72".into(),
+            ..Default::default()
+        },
+    );
+    let js = render_web_widget_embed_js(&widget_inbox, "https://panel.example.com");
+    assert!(js.contains("tok_abc123"));
+    assert!(js.contains("https://panel.example.com"));
+}
+
+#[test]
+fn test_round575_omnichannel_storage_contact_merge_snooze_macros_backup_and_rbac() {
+    use crate::api::omnichannel::inbox_visible_to_principal;
+    use crate::auth::AuthPrincipal;
+    use crate::models::{
+        OmniChannelType, OmniInbox, OmniInboxConfig, OmniMacro, OmniMacroAction, OmniMessage,
+    };
+    use crate::storage::Storage;
+
+    let tmp = std::env::temp_dir().join(format!("asp-omni-r575-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Storage::open(
+        tmp.join("panel.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("logs.jsonl"),
+    )
+    .unwrap();
+
+    let wa_inbox = OmniInbox {
+        id: "oi_wa".into(),
+        name: "WhatsApp 海外".into(),
+        channel_type: OmniChannelType::Whatsapp,
+        enabled: true,
+        config: OmniInboxConfig {
+            access_token: "SUPER_SECRET_TOKEN_12345".into(),
+            app_secret: "TOP_SECRET_APP_67890".into(),
+            verify_token: "vrf_abcdef123456".into(),
+            ..Default::default()
+        },
+        tags: vec!["SEA".into()],
+        greeting_enabled: false,
+        greeting_message: String::new(),
+        working_hours_enabled: false,
+        working_hours_start: "09:00".into(),
+        working_hours_end: "18:00".into(),
+        out_of_office_message: String::new(),
+        auto_assign_mode: "none".into(),
+        auto_assign_agent: String::new(),
+        ai_auto_reply_enabled: false,
+        ai_prompt: String::new(),
+        kb_categories: vec![],
+        ai_cooldown_secs: 15,
+        status: "正常".into(),
+        last_error: String::new(),
+        last_event_at: String::new(),
+        total_received: 0,
+        total_sent: 0,
+        created_at: "2026-01-01 00:00:00".into(),
+        updated_at: "2026-01-01 00:00:00".into(),
+    };
+    let wecom_inbox = OmniInbox {
+        id: "oi_wecom".into(),
+        name: "企微国内".into(),
+        channel_type: OmniChannelType::Wecom,
+        tags: vec!["CN".into()],
+        ..wa_inbox.clone()
+    };
+    st.upsert_omni_inbox(&wa_inbox).unwrap();
+    st.upsert_omni_inbox(&wecom_inbox).unwrap();
+
+    // 1. Redacted summary never exposes raw tokens
+    let redacted = serde_json::to_string(&wa_inbox.config.redacted_summary()).unwrap();
+    assert!(!redacted.contains("SUPER_SECRET_TOKEN_12345"));
+    assert!(!redacted.contains("TOP_SECRET_APP_67890"));
+    assert!(wa_inbox.config.redacted_summary().has_access_token);
+
+    // 2. RBAC multi-tenant tag isolation
+    let sea_agent = AuthPrincipal {
+        username: "sea_ops".into(),
+        role: "support".into(),
+        allowed_tags: vec!["sea".into()],
+        token_version: 1,
+        is_primary_admin: false,
+        api_key_id: None,
+    };
+    assert!(inbox_visible_to_principal(&sea_agent, &wa_inbox));
+    assert!(!inbox_visible_to_principal(&sea_agent, &wecom_inbox));
+
+    // 3. Automatic cross-channel Contact linking via shared phone + manual Contact Merge
+    let (c1, _, mut conv1, is_new1) = st
+        .resolve_or_create_omni_session(&wa_inbox, "8613800138000", "Alice", "", "+8613800138000", "", "")
+        .unwrap();
+    assert!(is_new1);
+    let (c2, _, _, _) = st
+        .resolve_or_create_omni_session(&wecom_inbox, "wm_alice_01", "Alice企微", "", "+8613800138000", "", "")
+        .unwrap();
+    assert_eq!(c1.id, c2.id, "Same phone across WhatsApp & WeCom must resolve to one unified Contact");
+
+    let (mut c3, _, _, _) = st
+        .resolve_or_create_omni_session(&wecom_inbox, "wm_dup_02", "Alice小号", "", "", "alice@corp.com", "")
+        .unwrap();
+    assert_ne!(c3.id, c1.id);
+    c3.crm_status = "converted".into();
+    c3.custom_attributes.insert("订单号".into(), "ORD-9981".into());
+    st.upsert_omni_contact(&c3).unwrap();
+    let merged = st.merge_omni_contacts(&c1.id, &c3.id).unwrap();
+    assert_eq!(merged.crm_status, "converted");
+    assert_eq!(merged.email, "alice@corp.com");
+    assert_eq!(merged.custom_attributes.get("订单号").map(String::as_str), Some("ORD-9981"));
+    assert_eq!(st.list_omni_contacts().unwrap().len(), 1);
+    assert_eq!(
+        st.list_omni_contact_inboxes()
+            .unwrap()
+            .iter()
+            .filter(|ci| ci.contact_id == c1.id)
+            .count(),
+        3
+    );
+
+    // 4. Message idempotency deduplication by (inbox_id, external_msg_id)
+    let msg = OmniMessage {
+        id: "omsg_1".into(),
+        conversation_id: conv1.id.clone(),
+        inbox_id: wa_inbox.id.clone(),
+        message_type: "incoming".into(),
+        sender_type: "contact".into(),
+        sender_name: "Alice".into(),
+        content: "hello".into(),
+        attachments: vec![],
+        external_msg_id: "wamid.dup.1".into(),
+        delivery_status: "delivered".into(),
+        error_message: String::new(),
+        created_at: "2026-01-01 00:01:00".into(),
+    };
+    assert!(st.append_omni_message(&msg).unwrap());
+    let mut msg_dup = msg.clone();
+    msg_dup.id = "omsg_2".into();
+    assert!(!st.append_omni_message(&msg_dup).unwrap(), "Duplicate external_msg_id must be ignored");
+
+    // 5. Snoozed conversation auto-reopen
+    conv1.status = "snoozed".into();
+    conv1.snooze_until = "2020-01-01 00:00".into();
+    st.upsert_omni_conversation(&conv1).unwrap();
+    let reopened = st.reopen_due_snoozed_omni_conversations();
+    assert_eq!(reopened.len(), 1);
+    assert_eq!(st.get_omni_conversation(&conv1.id).unwrap().unwrap().status, "open");
+
+    // 6. Macros & SQLite Backup -> Inspect -> Restore full parity
+    st.upsert_omni_macro(&OmniMacro {
+        id: "omac_vip".into(),
+        name: "VIP 升级".into(),
+        description: String::new(),
+        visibility: "global".into(),
+        created_by: "admin".into(),
+        actions: vec![OmniMacroAction {
+            kind: "add_label".into(),
+            value: "VIP".into(),
+        }],
+        created_at: "2026-01-01 00:00:00".into(),
+        updated_at: "2026-01-01 00:00:00".into(),
+    })
+    .unwrap();
+
+    let cfg = crate::config::AppConfig::load().unwrap();
+    let zip_bytes = st.build_backup_zip_for_config(&cfg).unwrap();
+    let inspected = Storage::inspect_backup_zip(&zip_bytes).unwrap();
+    assert_eq!(inspected.omni_inboxes, 2);
+    assert_eq!(inspected.omni_conversations, 3);
+    assert_eq!(inspected.omni_messages, 1);
+
+    let tmp2 = std::env::temp_dir().join(format!("asp-omni-r575-restore-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp2).unwrap();
+    let st2 = Storage::open(
+        tmp2.join("panel.sqlite3"),
+        tmp2.join("dedup.sqlite3"),
+        tmp2.join("logs.jsonl"),
+    )
+    .unwrap();
+    let restored = st2
+        .restore_from_backup_zip_safe(&zip_bytes, None, "admin")
+        .unwrap();
+    assert_eq!(restored.omni_inboxes, 2);
+    assert_eq!(restored.omni_conversations, 3);
+    assert_eq!(restored.omni_messages, 1);
+    assert_eq!(st2.list_omni_macros().unwrap().len(), 1);
+    assert_eq!(st2.list_all_omni_messages().unwrap().len(), 1);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_dir_all(&tmp2);
 }

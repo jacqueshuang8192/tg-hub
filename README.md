@@ -1,4 +1,4 @@
-# tg-panel-rs — Rust + Docker 电报多账号 Web 控制台
+# Asp — Rust + Docker 电报多账号 Web 控制台
 
 使用 **Rust (`axum` + `tokio` + `grammers 0.12` + `rusqlite` / `mysql`)** 与 **Vue 3 + TypeScript** 完全重构的服务端版本，单 Docker 容器运行，浏览器访问控制，支持 **内置 SQLite** 与 **MySQL / MariaDB** 双存储引擎、7×24 小时后台挂机执行任务与容器重启后的断点恢复。
 

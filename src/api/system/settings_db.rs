@@ -632,7 +632,7 @@ pub async fn test_notification(
         &settings,
         "test",
         "告警推送通道测试",
-        "这是一条来自 TG 运营控制台的测试通知，通道配置正常工作。",
+        "这是一条来自 Asp 运营控制台的测试通知，通道配置正常工作。",
     )
     .await?;
     Ok(Json(json!({ "ok": true, "message": msg })))
@@ -691,7 +691,7 @@ pub async fn test_event_webhook_handler(
         &settings,
         "test",
         json!({
-            "message": "TG-Hub 结构化 JSON 业务事件 Webhook 联调测试成功",
+            "message": "Asp 结构化 JSON 业务事件 Webhook 联调测试成功",
             "signed": !settings.event_webhook_secret.trim().is_empty(),
         }),
     )

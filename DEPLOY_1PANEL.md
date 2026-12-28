@@ -1,4 +1,4 @@
-# tg-panel-rs — 1Panel 面板生产部署指南
+# Asp — 1Panel 面板生产部署指南
 
 本文档面向在 **1Panel（v1 / v2）** 面板中部署与长期运维 `tg-panel-rs`（对应仓库 `https://github.com/jacqueshuang8192/tg-hub.git`），涵盖 **GitHub Actions 自动打包 GHCR 镜像零编译部署（最推荐）**、**SQLite / 1Panel 内置 MySQL 双方案编排**、**OpenResty 反向代理与 HTTPS/SSE 避坑配置**、**宿主机代理连通** 及 **定时备份与排障**。
 

@@ -525,9 +525,9 @@ pub async fn download_backup_zip(
     .await
     .map_err(|e| AppError::internal(format!("后台打包备份任务异常: {e}")))??;
     let prefix = if is_mysql {
-        "tg-panel-mysql-backup"
+        "asp-mysql-backup"
     } else {
-        "tg-panel-backup"
+        "asp-backup"
     };
     let fname = format!(
         "{prefix}-{}.zip",

@@ -1,6 +1,6 @@
 //! 自托管 OpenAPI 3.0.3 规范生成接口（`GET /api/openapi.json`）。
 //!
-//! 便于 Swagger UI、Postman、Apifox、n8n、FastAPI/SDK 生成器一键导入 TG-Hub 开放 REST API 定义。
+//! 便于 Swagger UI、Postman、Apifox、n8n、FastAPI/SDK 生成器一键导入 Asp 开放 REST API 定义。
 
 use std::sync::OnceLock;
 
@@ -10,14 +10,14 @@ use serde_json::{Value, json};
 const OPENAPI_TEMPLATE: &str = r##"{
   "openapi": "3.0.3",
   "info": {
-    "title": "TG-Hub (tg-panel-rs) REST API",
+    "title": "Asp REST API",
     "version": "0.5.0",
     "description": "Self-hosted Telegram multi-account operations, Multi-Bot matrix (polling/webhooks/antispam/force-sub/Stars), broadcast, 7x24 channel relay, CRM lead funnel, auto-reply AI KB, and unified customer support inbox API. Supports RBAC roles (admin/operator/support) and account-tag multi-tenant isolation."
   },
   "servers": [
     {
       "url": "/api",
-      "description": "Current TG-Hub Panel API Base Path"
+      "description": "Current Asp Panel API Base Path"
     }
   ],
   "security": [
@@ -34,6 +34,7 @@ const OPENAPI_TEMPLATE: &str = r##"{
     { "name": "Groups & Topics", "description": "跨账号群组资产库、加退群、论坛超级群子话题发现" },
     { "name": "Broadcast & Relay", "description": "批量群发（含相册组/剧透遮罩/自毁）与 7x24 频道搬运洗稿" },
     { "name": "Bots", "description": "Telegram 多 Bot 矩阵管理、长轮询/自托管 Webhook、防广告/真人验证/强关/Stars 变现与协同广播" },
+    { "name": "Omnichannel", "description": "Chatwoot 风格全渠道社媒接入（WhatsApp/Messenger/Instagram/LINE/TikTok/X/企微/QQ/官网小组件/Custom API）、三栏统一收件箱、内部私密备注、联系人合并与客服宏" },
     { "name": "Direct & CRM Leads", "description": "私信触达、线索采集、CRM 漏斗、多步递进追单与永久防重账本" },
     { "name": "Auto-Reply & AI KB", "description": "私聊/群聊自动回复规则（支持场景/账号标签/知识库分类隔离）与 AI 知识库" },
     { "name": "Unified Inbox", "description": "全号聚合收件箱、原生定时发送、多客服派单/交接/批量处理与 AI 辅助" },
@@ -2196,7 +2197,7 @@ const OPENAPI_TEMPLATE: &str = r##"{
     "/bots/{id}/set-alert-bot": {
       "post": {
         "tags": ["Bots"],
-        "summary": "Promote a managed Bot as the global TG-Hub System Alert Bot (admin only)",
+        "summary": "Promote a managed Bot as the global Asp System Alert Bot (admin only)",
         "parameters": [
           { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
         ],
@@ -2433,8 +2434,8 @@ const EXTRA_OPENAPI_OPERATIONS: &[(&str, &str, &str, &str)] = &[
     ("/system/storage", "get", "System & Backup", "Get storage engine, disk usage, and row-count diagnostics"),
     ("/system/storage/clean", "post", "System & Backup", "Clean expired caches, temp uploads, and old logs"),
     ("/system/storage/compact", "post", "System & Backup", "Compact/VACUUM SQLite database or optimize storage"),
-    ("/system/backup/inspect", "post", "System & Backup", "Inspect an uploaded TG-Hub backup ZIP archive without applying it (admin only)"),
-    ("/system/backup/restore", "post", "System & Backup", "Restore system state from an uploaded TG-Hub backup ZIP archive (admin only)"),
+    ("/system/backup/inspect", "post", "System & Backup", "Inspect an uploaded Asp backup ZIP archive without applying it (admin only)"),
+    ("/system/backup/restore", "post", "System & Backup", "Restore system state from an uploaded Asp backup ZIP archive (admin only)"),
     ("/system/backups", "get", "System & Backup", "List local rolling auto-backup ZIP snapshots (admin only)"),
     ("/system/backups/run", "post", "System & Backup", "Trigger an immediate local backup ZIP snapshot (admin only)"),
     ("/system/backups/batch-delete", "post", "System & Backup", "Batch delete local backup snapshots (admin only)"),
@@ -2444,6 +2445,32 @@ const EXTRA_OPENAPI_OPERATIONS: &[(&str, &str, &str, &str)] = &[
     ("/system/backups/{name}/restore", "post", "System & Backup", "Restore system state from a local backup snapshot (admin only)"),
     ("/system/mysql/test", "post", "System & Backup", "Test MySQL/MariaDB DSN connectivity (admin only)"),
     ("/system/mysql/migrate-from-sqlite", "post", "System & Backup", "Migrate full local SQLite dataset losslessly into MySQL/MariaDB (admin only)"),
+    // Omnichannel Social Media Hub & Unified Inbox (Chatwoot-inspired)
+    ("/webhooks/channels/{inbox_id}", "get", "Omnichannel", "Verify social channel webhook handshake (Meta hub.challenge / X crc_token / WeCom echostr)"),
+    ("/webhooks/channels/{inbox_id}", "post", "Omnichannel", "Receive verified inbound webhook events for WhatsApp, Facebook, Instagram, LINE, TikTok, X, WeCom, QQ, or Custom API"),
+    ("/widget/{token}/embed.js", "get", "Omnichannel", "Serve embeddable Website Live-Chat Widget JavaScript snippet"),
+    ("/widget/{token}/messages", "get", "Omnichannel", "Poll visitor-visible messages for an embedded Website Live-Chat session"),
+    ("/widget/{token}/messages", "post", "Omnichannel", "Send an inbound visitor message from an embedded Website Live-Chat widget"),
+    ("/omni/inboxes", "get", "Omnichannel", "List visible omnichannel social media inboxes with redacted credentials and unread stats"),
+    ("/omni/inboxes", "post", "Omnichannel", "Create a new social media, IM, web widget, or custom API inbox"),
+    ("/omni/inboxes/{id}", "put", "Omnichannel", "Update omnichannel inbox settings and credentials"),
+    ("/omni/inboxes/{id}", "delete", "Omnichannel", "Delete an omnichannel inbox and cascade its sessions/messages"),
+    ("/omni/inboxes/{id}/test", "post", "Omnichannel", "Test live connectivity and credentials for an omnichannel inbox"),
+    ("/omni/inboxes/{id}/simulate", "post", "Omnichannel", "Simulate an inbound customer message on any omnichannel inbox for sandbox testing"),
+    ("/omni/inboxes/{id}/broadcast", "post", "Omnichannel", "Broadcast or push a message to selected contacts or WeCom group robot on an omnichannel inbox"),
+    ("/omni/conversations", "get", "Omnichannel", "List and filter omnichannel conversations across all social channels"),
+    ("/omni/conversations/{id}", "patch", "Omnichannel", "Update conversation status, priority, assignee, labels, snooze time, read state, or CSAT"),
+    ("/omni/conversations/{id}/messages", "get", "Omnichannel", "Get full message timeline, unified contact, and cross-channel bindings for a conversation"),
+    ("/omni/conversations/{id}/messages", "post", "Omnichannel", "Send an external reply or internal private note in an omnichannel conversation"),
+    ("/omni/conversations/{id}/ai-draft", "post", "Omnichannel", "Generate an AI + Knowledge Base draft reply for an omnichannel conversation"),
+    ("/omni/conversations/{id}/translate", "post", "Omnichannel", "Translate customer message text inside an omnichannel conversation"),
+    ("/omni/conversations/{id}/run-macro", "post", "Omnichannel", "Execute a Chatwoot-style multi-action customer support macro on a conversation"),
+    ("/omni/contacts", "get", "Omnichannel", "List and search unified cross-channel customer contacts"),
+    ("/omni/contacts/merge", "post", "Omnichannel", "Merge two omnichannel contacts and combine their channel identities and conversations"),
+    ("/omni/contacts/{id}", "patch", "Omnichannel", "Update unified contact profile, CRM status, tags, note, and custom attributes"),
+    ("/omni/macros", "get", "Omnichannel", "List visible global and personal multi-action support macros"),
+    ("/omni/macros", "post", "Omnichannel", "Create or update a multi-action support macro"),
+    ("/omni/macros/{id}", "delete", "Omnichannel", "Delete a multi-action support macro"),
 ];
 
 fn extract_openapi_path_params(path: &str) -> Vec<Value> {
@@ -2474,14 +2501,14 @@ fn extract_openapi_path_params(path: &str) -> Vec<Value> {
     out
 }
 
-/// 构造并缓存完整的 TG-Hub OpenAPI 3.0.3 JSON 规范文档（自动注入当前 Crate 版本号并补全 100% 路由操作）。
+/// 构造并缓存完整的 Asp OpenAPI 3.0.3 JSON 规范文档（自动注入当前 Crate 版本号并补全 100% 路由操作）。
 pub fn build_openapi_spec() -> Value {
     static SPEC: OnceLock<Value> = OnceLock::new();
     SPEC.get_or_init(|| {
         let mut doc: Value = serde_json::from_str(OPENAPI_TEMPLATE).unwrap_or_else(|_| {
             json!({
                 "openapi": "3.0.3",
-                "info": { "title": "TG-Hub REST API", "version": env!("CARGO_PKG_VERSION") },
+                "info": { "title": "Asp REST API", "version": env!("CARGO_PKG_VERSION") },
                 "paths": {}
             })
         });

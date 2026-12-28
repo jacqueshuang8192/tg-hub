@@ -1,6 +1,6 @@
 <script setup lang="ts" generic="T extends string | number = string | number">
 /**
- * 统一质感下拉选择框组件（TG-Hub Atelier）。
+ * 统一质感下拉选择框组件（Asp Atelier）。
  *
  * 替代原生 <select>：
  * - 彻底消除不同 OS / 浏览器原生下拉箭头重叠与系统白灰弹窗割裂问题；

@@ -680,7 +680,7 @@ function downloadQrSvg() {
   const href = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = href
-  a.download = `tghub-qr-${Date.now()}.svg`
+  a.download = `asp-qr-${Date.now()}.svg`
   document.body.appendChild(a)
   a.click()
   document.body.removeChild(a)
@@ -2820,7 +2820,7 @@ async function promoteAsAlertBot() {
   try {
     const ok = await askConfirm({
       title: '设为全局系统告警 Bot',
-      message: `确定将 @${bot.username || bot.name} 的 Token 设为 TG-Hub 系统告警通知 Bot（用于推送账号掉线、任务完成与回访预警）？`,
+      message: `确定将 @${bot.username || bot.name} 的 Token 设为 Asp 系统告警通知 Bot（用于推送账号掉线、任务完成与回访预警）？`,
       confirmText: '确认设为告警 Bot',
     })
     if (!ok) return
@@ -3732,7 +3732,7 @@ function exportBotBlueprintJson() {
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
-  a.download = `tghub-bot-blueprint-${bot.username || bot.id.slice(0, 8)}.json`
+  a.download = `asp-bot-blueprint-${bot.username || bot.id.slice(0, 8)}.json`
   document.body.appendChild(a)
   a.click()
   document.body.removeChild(a)
@@ -5651,7 +5651,7 @@ function exportBotsMatrixCsv() {
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
-  a.download = `tghub-bots-matrix-${new Date().toISOString().slice(0, 10)}.csv`
+  a.download = `asp-bots-matrix-${new Date().toISOString().slice(0, 10)}.csv`
   document.body.appendChild(a)
   a.click()
   document.body.removeChild(a)

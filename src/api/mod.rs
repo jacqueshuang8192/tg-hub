@@ -11,6 +11,7 @@ pub mod direct;
 pub mod groups;
 pub mod growth;
 pub mod history;
+pub mod omnichannel;
 pub mod profile;
 pub mod roles;
 pub mod system;
@@ -27,7 +28,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
 use rust_embed::Embed;
@@ -771,10 +772,100 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(direct::clear_auto_reply_unmatched_handler),
         )
         .route("/auto-reply/tasks", post(direct::start_auto_reply_task))
+        // Omnichannel Social Media Hub & Unified Inbox (Chatwoot-inspired)
+        .route(
+            "/omni/inboxes",
+            get(omnichannel::list_omni_inboxes_handler)
+                .post(omnichannel::create_omni_inbox_handler),
+        )
+        .route(
+            "/omni/inboxes/{id}",
+            put(omnichannel::update_omni_inbox_handler)
+                .delete(omnichannel::delete_omni_inbox_handler),
+        )
+        .route(
+            "/omni/inboxes/{id}/test",
+            post(omnichannel::test_omni_inbox_handler),
+        )
+        .route(
+            "/omni/inboxes/{id}/simulate",
+            post(omnichannel::simulate_omni_inbound_handler),
+        )
+        .route(
+            "/omni/inboxes/{id}/broadcast",
+            post(omnichannel::broadcast_omni_inbox_handler),
+        )
+        .route(
+            "/omni/conversations",
+            get(omnichannel::list_omni_conversations_handler),
+        )
+        .route(
+            "/omni/conversations/{id}",
+            patch(omnichannel::update_omni_conversation_handler),
+        )
+        .route(
+            "/omni/conversations/{id}/messages",
+            get(omnichannel::get_omni_conversation_messages_handler)
+                .post(omnichannel::send_omni_message_handler),
+        )
+        .route(
+            "/omni/conversations/{id}/ai-draft",
+            post(omnichannel::omni_ai_draft_handler),
+        )
+        .route(
+            "/omni/conversations/{id}/translate",
+            post(omnichannel::omni_translate_handler),
+        )
+        .route(
+            "/omni/conversations/{id}/run-macro",
+            post(omnichannel::run_omni_macro_handler),
+        )
+        .route(
+            "/omni/contacts",
+            get(omnichannel::list_omni_contacts_handler),
+        )
+        .route(
+            "/omni/contacts/merge",
+            post(omnichannel::merge_omni_contacts_handler),
+        )
+        .route(
+            "/omni/contacts/{id}",
+            patch(omnichannel::update_omni_contact_handler),
+        )
+        .route(
+            "/omni/macros",
+            get(omnichannel::list_omni_macros_handler)
+                .post(omnichannel::save_omni_macro_handler),
+        )
+        .route(
+            "/omni/macros/{id}",
+            delete(omnichannel::delete_omni_macro_handler),
+        )
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_auth_middleware,
         ))
+        .with_state(state.clone());
+
+    // 跨站公开入口（外部社媒 Webhook 与官网嵌入 Live-Chat 小组件不依赖 HttpOnly Cookie，独立走签名/Widget Token 校验）
+    let cross_origin_public_api = Router::new()
+        .route(
+            "/webhooks/channels/{inbox_id}",
+            get(omnichannel::verify_channel_webhook_handler)
+                .post(omnichannel::receive_channel_webhook_handler)
+                .layer(RequestBodyLimitLayer::new(2 * 1024 * 1024)),
+        )
+        .route(
+            "/widget/{token}/embed.js",
+            get(omnichannel::serve_web_widget_embed_js_handler),
+        )
+        .route(
+            "/widget/{token}/messages",
+            get(omnichannel::widget_list_messages_handler)
+                .post(omnichannel::widget_send_message_handler)
+                .options(omnichannel::widget_messages_options_handler)
+                .layer(RequestBodyLimitLayer::new(64 * 1024)),
+        )
         .with_state(state.clone());
 
     // 为所有 /api/** 状态变更接口统一挂载同源 CSRF 校验（防止跨站表单或恶意页面借用 HttpOnly Cookie 发起写入）
@@ -783,7 +874,8 @@ pub fn build_router(state: AppState) -> Router {
         .layer(middleware::from_fn_with_state(
             state,
             csrf_origin_guard_middleware,
-        ));
+        ))
+        .merge(cross_origin_public_api);
 
     // 为静态资源与大体积 JSON 启用 Gzip 响应压缩，同时显式排除 SSE 流防止缓冲阻塞
     let compression = CompressionLayer::new()
@@ -1202,6 +1294,30 @@ pub(crate) fn apply_scoped_sse_filter_with_storage(
             };
             if visible {
                 Some(SseEvent::LogAdded(entry))
+            } else {
+                None
+            }
+        }
+        SseEvent::OmniUpdated {
+            inbox_id,
+            conversation_id,
+            inbox_tags,
+        } => {
+            let visible = !inbox_tags.is_empty()
+                && inbox_tags.iter().any(|t| {
+                    let norm = t.trim().trim_start_matches('#').trim();
+                    !norm.is_empty()
+                        && principal.allowed_tags.iter().any(|at| {
+                            let na = at.trim().trim_start_matches('#').trim();
+                            !na.is_empty() && na.eq_ignore_ascii_case(norm)
+                        })
+                });
+            if visible {
+                Some(SseEvent::OmniUpdated {
+                    inbox_id,
+                    conversation_id,
+                    inbox_tags,
+                })
             } else {
                 None
             }

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * TG-Hub 电报多账号运营控制台根组件。
+ * Asp 电报多账号运营控制台根组件。
  *
  * 负责全局登录态引导、5 大语义分组可折叠侧栏、磨砂悬浮顶栏、Hash 路由切换、
  * 全局快捷键（⌘K / Esc）、悬浮 Toast 通知及各业务视图按需懒加载。
@@ -15,6 +15,7 @@ import {
   FileText,
   Flame,
   FolderKanban,
+  Globe,
   History,
   Home,
   Inbox,
@@ -45,6 +46,7 @@ import { api, roleLabel, type UserRole } from './api/client'
 import { hasActiveEscapeHandler } from './composables/useEscapeKey'
 import ConfirmDialog from './components/ConfirmDialog.vue'
 import TaskDetailModal from './components/TaskDetailModal.vue'
+import AspLogoMark from './components/layout/AspLogoMark.vue'
 import CommandPalette from './components/layout/CommandPalette.vue'
 import LoginBoard from './components/layout/LoginBoard.vue'
 import {
@@ -71,6 +73,7 @@ const ChannelRelayView = defineAsyncComponent(() => import('./views/ChannelRelay
 const DirectView = defineAsyncComponent(() => import('./views/DirectView.vue'))
 const GroupDirectoryView = defineAsyncComponent(() => import('./views/GroupDirectoryView.vue'))
 const HistoryView = defineAsyncComponent(() => import('./views/HistoryView.vue'))
+const OmnichannelView = defineAsyncComponent(() => import('./views/OmnichannelView.vue'))
 const JoinGroupsView = defineAsyncComponent(() => import('./views/JoinGroupsView.vue'))
 const LeadScrapeView = defineAsyncComponent(() => import('./views/LeadScrapeView.vue'))
 const LeaveGroupsView = defineAsyncComponent(() => import('./views/LeaveGroupsView.vue'))
@@ -171,6 +174,13 @@ const allNavGroups: NavGroup[] = [
         label: '聚合收件箱',
         subtitle: '跨账号实时聚合未读、777000 验证码提取、多语翻译与 AI 拟稿回复',
         icon: Inbox,
+        roles: ['admin', 'operator', 'support'],
+      },
+      {
+        key: 'omnichannel',
+        label: '全渠道社媒',
+        subtitle: 'Chatwoot 风格社媒矩阵（WhatsApp/Messenger/Instagram/LINE/TikTok/X/企微/QQ/官网组件/API）统一收件箱与快捷宏',
+        icon: Globe,
         roles: ['admin', 'operator', 'support'],
       },
       {
@@ -390,7 +400,7 @@ async function bootstrapAuth() {
       }
     }
   } catch (e: any) {
-    toast(e?.message || '无法连接 TG-Hub 服务端，请检查服务状态后刷新重试', 'error')
+    toast(e?.message || '无法连接 Asp 服务端，请检查服务状态后刷新重试', 'error')
   } finally {
     store.authChecked = true
   }
@@ -513,8 +523,9 @@ onBeforeUnmount(() => {
   <div v-if="!store.authChecked" class="flex min-h-dvh items-center justify-center p-4">
     <div class="bezel-outer">
       <div class="bezel-inner flex items-center gap-3 px-6 py-4 text-sm font-medium text-[var(--ink)]">
-        <span class="h-2.5 w-2.5 animate-pulse rounded-full bg-[var(--accent)]"></span>
-        正在连接 TG-Hub 服务端…
+        <AspLogoMark size="sm" />
+        <span class="h-2 w-2 animate-pulse rounded-full bg-[var(--accent)]"></span>
+        正在连接 Asp 服务端…
       </div>
     </div>
   </div>
@@ -552,20 +563,10 @@ onBeforeUnmount(() => {
           :class="railCollapsed ? 'lg:hidden' : ''"
           @click="selectTab('dashboard')"
         >
-          <div
-            class="flex h-8.5 w-8.5 shrink-0 items-center justify-center rounded-[10px] bg-[var(--ink-field)] text-[var(--ink-field-text)] ring-1 ring-black/10 dark:ring-white/15"
-          >
-            <svg viewBox="0 0 24 24" class="h-4.5 w-4.5" fill="none">
-              <path
-                d="M4.5 12.1L19.4 6.2c.65-.26 1.3.36 1.04 1.02l-4.35 12.6c-.2.64-1.02.83-1.5.36l-3.8-3.15-2.35 2.25c-.36.35-.98.1-.98-.42v-3.5l8.7-6.5-9.75 5.2-1.91-.95c-.55-.28-.45-1.1.1-.01z"
-                fill="currentColor"
-              />
-              <circle cx="19.5" cy="5.5" r="2.2" fill="var(--accent)" />
-            </svg>
-          </div>
+          <AspLogoMark size="md" />
           <div class="min-w-0">
-            <div class="truncate text-[14.5px] font-bold leading-tight tracking-[-0.025em] text-[var(--ink)]">
-              TG-Hub
+            <div class="truncate text-[15px] font-bold leading-tight tracking-[-0.03em] text-[var(--ink)]">
+              Asp
             </div>
             <div class="truncate text-[10.5px] text-[var(--muted)]">
               v{{ store.dashboard?.version || '0.5.0' }} · 运营控制台
@@ -687,6 +688,19 @@ onBeforeUnmount(() => {
                 v-if="item.key === 'bots' && botInboxUnreadCount > 0 && railCollapsed"
                 class="hidden h-2 w-2 rounded-full bg-amber-500 lg:absolute lg:right-2.5 lg:top-2.5 lg:block"
                 :title="`${botInboxUnreadCount} 条托管 Bot 客服消息待读`"
+              ></span>
+              <span
+                v-if="item.key === 'omnichannel' && store.omniUnreadCount > 0"
+                class="tabular-nums rounded-full bg-[var(--accent)] px-1.5 py-0.5 text-[10px] font-bold text-[var(--accent-ink)]"
+                :class="railCollapsed ? 'lg:hidden' : ''"
+                :title="`${store.omniUnreadCount} 条全渠道社媒未读消息`"
+              >
+                {{ store.omniUnreadCount > 99 ? '99+' : store.omniUnreadCount }}
+              </span>
+              <span
+                v-if="item.key === 'omnichannel' && store.omniUnreadCount > 0 && railCollapsed"
+                class="hidden h-2 w-2 rounded-full bg-[var(--accent)] lg:absolute lg:right-2.5 lg:top-2.5 lg:block"
+                :title="`${store.omniUnreadCount} 条全渠道社媒未读消息`"
               ></span>
             </button>
           </div>
@@ -897,6 +911,11 @@ onBeforeUnmount(() => {
           <ProfileView v-else-if="activeTab === 'profile'" key="profile" />
           <WarmupView v-else-if="activeTab === 'warmup'" key="warmup" @navigate="selectTab" />
           <HistoryView v-else-if="activeTab === 'history'" key="history" @navigate="selectTab" />
+          <OmnichannelView
+            v-else-if="activeTab === 'omnichannel'"
+            key="omnichannel"
+            @navigate="selectTab"
+          />
           <AutoReplyView v-else-if="activeTab === 'auto_reply'" key="auto_reply" />
           <GroupDirectoryView
             v-else-if="activeTab === 'group_directory'"

@@ -800,7 +800,7 @@ function exportKbJson() {
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
-  a.download = `tg-hub-kb-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}.json`
+  a.download = `asp-kb-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}.json`
   document.body.appendChild(a)
   a.click()
   a.remove()

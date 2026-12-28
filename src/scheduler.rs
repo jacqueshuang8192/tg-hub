@@ -2356,6 +2356,38 @@ pub fn spawn_scheduler(
                                 }
                             }
                         }
+                        // Chatwoot 延后（snoozed）全渠道会话到期自动唤醒
+                        let reopened_omni = st_fu.reopen_due_snoozed_omni_conversations();
+                        if !reopened_omni.is_empty() {
+                            let all_inboxes = st_fu.list_omni_inboxes().unwrap_or_default();
+                            let now_s = crate::storage::now_str();
+                            for (inbox_id, conv_id) in reopened_omni {
+                                let _ = st_fu.append_omni_message(&crate::models::OmniMessage {
+                                    id: format!("omsg_{}", uuid::Uuid::new_v4().simple()),
+                                    conversation_id: conv_id.clone(),
+                                    inbox_id: inbox_id.clone(),
+                                    message_type: "activity".to_string(),
+                                    sender_type: "system".to_string(),
+                                    sender_name: "系统".to_string(),
+                                    content: "延后提醒时间已到，系统已自动重新打开该会话".to_string(),
+                                    attachments: Vec::new(),
+                                    external_msg_id: String::new(),
+                                    delivery_status: "local".to_string(),
+                                    error_message: String::new(),
+                                    created_at: now_s.clone(),
+                                });
+                                let tags = all_inboxes
+                                    .iter()
+                                    .find(|i| i.id == inbox_id)
+                                    .map(|i| i.tags.clone())
+                                    .unwrap_or_default();
+                                let _ = tasks_fu.sse_tx.send(crate::models::SseEvent::OmniUpdated {
+                                    inbox_id,
+                                    conversation_id: conv_id,
+                                    inbox_tags: tags,
+                                });
+                            }
+                        }
                     })
                     .await;
                 }

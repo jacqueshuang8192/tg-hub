@@ -2407,4 +2407,194 @@ export interface RelaySourceHealthResponse {
   items: RelaySourceHealthItem[]
 }
 
+// ======================== 全渠道社媒与统一收件箱（Chatwoot 架构） ========================
+
+export type OmniChannelType =
+  | 'whatsapp'
+  | 'facebook'
+  | 'instagram'
+  | 'line'
+  | 'tiktok'
+  | 'twitter'
+  | 'wecom'
+  | 'qq_official'
+  | 'qq_onebot'
+  | 'web_widget'
+  | 'custom_api'
+
+export interface OmniInboxConfigView {
+  phone_number_id: string
+  page_id: string
+  ig_account_id: string
+  business_id: string
+  account_id: string
+  has_access_token: boolean
+  has_app_secret: boolean
+  has_verify_token: boolean
+  verify_token_hint: string
+  corp_id: string
+  agent_id: string
+  has_encoding_aes_key: boolean
+  open_kfid: string
+  webhook_url: string
+  api_base: string
+  widget_token: string
+  widget_accent_color: string
+  widget_title: string
+  widget_welcome_text: string
+  widget_allowed_origins: string[]
+  sandbox: boolean
+}
+
+export interface OmniInboxView {
+  id: string
+  name: string
+  channel_type: OmniChannelType
+  channel_label: string
+  enabled: boolean
+  config: OmniInboxConfigView
+  tags: string[]
+  greeting_enabled: boolean
+  greeting_message: string
+  working_hours_enabled: boolean
+  working_hours_start: string
+  working_hours_end: string
+  out_of_office_message: string
+  auto_assign_mode: 'none' | 'round_robin' | 'specific' | string
+  auto_assign_agent: string
+  ai_auto_reply_enabled: boolean
+  ai_prompt: string
+  kb_categories: string[]
+  ai_cooldown_secs: number
+  status: string
+  last_error: string
+  last_event_at: string
+  total_received: number
+  total_sent: number
+  webhook_path: string
+  open_conversations: number
+  unread_messages: number
+  created_at: string
+  updated_at: string
+}
+
+export interface OmniContact {
+  id: string
+  name: string
+  email: string
+  phone: string
+  avatar_url: string
+  company: string
+  tags: string[]
+  note: string
+  custom_attributes: Record<string, string>
+  crm_status: 'new' | 'contacted' | 'replied' | 'converted' | 'ignored' | string
+  created_at: string
+  updated_at: string
+}
+
+export interface OmniContactInbox {
+  id: string
+  contact_id: string
+  inbox_id: string
+  channel_type: OmniChannelType
+  source_id: string
+  handle: string
+  created_at: string
+  updated_at: string
+}
+
+export interface OmniConversation {
+  id: string
+  inbox_id: string
+  channel_type: OmniChannelType
+  contact_id: string
+  contact_inbox_id: string
+  source_id: string
+  status: 'open' | 'pending' | 'snoozed' | 'resolved' | string
+  priority: 'none' | 'low' | 'medium' | 'high' | 'urgent' | string
+  assignee: string
+  labels: string[]
+  unread_count: number
+  snooze_until: string
+  first_reply_at: string
+  last_incoming_at: string
+  last_message_at: string
+  last_message_preview: string
+  last_ai_replied_at: number
+  csat_rating?: number | null
+  csat_feedback: string
+  created_at: string
+  updated_at: string
+}
+
+export interface OmniConversationRow extends OmniConversation {
+  inbox_name: string
+  channel_label: string
+  contact_name: string
+  contact_phone: string
+  contact_email: string
+  contact_crm_status: string
+  contact_tags: string[]
+}
+
+export interface OmniConversationsSummary {
+  total_unread: number
+  open_count: number
+  pending_count: number
+  snoozed_count: number
+  resolved_count: number
+  mine_count: number
+  unassigned_count: number
+}
+
+export interface OmniAttachment {
+  kind: 'image' | 'video' | 'audio' | 'file' | 'location' | string
+  url: string
+  name: string
+  mime_type: string
+}
+
+export interface OmniMessage {
+  id: string
+  conversation_id: string
+  inbox_id: string
+  message_type: 'incoming' | 'outgoing' | 'private_note' | 'activity' | string
+  sender_type: 'contact' | 'agent' | 'bot' | 'system' | string
+  sender_name: string
+  content: string
+  attachments: OmniAttachment[]
+  external_msg_id: string
+  delivery_status: 'sent' | 'delivered' | 'failed' | 'local' | string
+  error_message: string
+  created_at: string
+}
+
+export interface OmniMacroAction {
+  kind:
+    | 'send_message'
+    | 'add_private_note'
+    | 'add_label'
+    | 'remove_label'
+    | 'set_status'
+    | 'set_priority'
+    | 'assign_agent'
+    | 'snooze_mins'
+    | 'set_crm_status'
+    | string
+  value: string
+}
+
+export interface OmniMacro {
+  id: string
+  name: string
+  description: string
+  visibility: 'global' | 'personal' | string
+  created_by: string
+  actions: OmniMacroAction[]
+  created_at: string
+  updated_at: string
+}
+
+
 

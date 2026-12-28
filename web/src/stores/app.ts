@@ -24,6 +24,7 @@ import {
   type LogEntry,
   type ManagedBotView,
   type MessageTemplate,
+  type OmniInboxView,
   type PanelUser,
   type RoleDigestDraft,
   type RoleMatrixAnalytics7d,
@@ -111,6 +112,7 @@ let sseReconnectTimer: ReturnType<typeof setTimeout> | null = null
 let sseReconnectAttempt = 0
 let dashboardRefreshTimer: ReturnType<typeof setTimeout> | null = null
 let accountRolesRefreshTimer: ReturnType<typeof setTimeout> | null = null
+let omniRefreshTimer: ReturnType<typeof setTimeout> | null = null
 let itemSubscribers = new Set<(item: TaskItemRecord) => void>()
 let confirmResolver: ((ok: boolean) => void) | null = null
 
@@ -168,6 +170,9 @@ export const store = reactive({
   roleEngageWriteBlocks: {} as Record<string, RoleEngageWriteBlock[]>,
   roleMembershipGaps: {} as Record<string, RoleMembershipGap[]>,
   roleConflicts: [] as AccountRoleConflict[],
+  omniInboxes: [] as OmniInboxView[],
+  omniUnreadCount: 0,
+  omniEventSeq: 0,
   roleSourceHealthMap: {} as Record<string, RoleSourceHealthRecord[]>,
   roleDigestDrafts: [] as RoleDigestDraft[],
   roleAnalytics7d: null as RoleMatrixAnalytics7d | null,
@@ -307,6 +312,8 @@ export function clearSessionState() {
   store.accounts = []
   store.tasks = []
   store.logs = []
+  store.omniInboxes = []
+  store.omniUnreadCount = 0
   store.templates = []
   store.presets = []
   store.schedules = []
@@ -473,6 +480,7 @@ export async function refreshAll() {
     autoReplyRules,
     accountRolesRes,
     managedBots,
+    omniInboxesRes,
     settings,
     dashboard,
     dedup,
@@ -513,6 +521,11 @@ export async function refreshAll() {
           .listBots()
           .then((r) => r.bots || [])
           .catch((e) => (isForbiddenError(e) ? ([] as ManagedBotView[]) : null)),
+    api
+      .listOmniInboxes()
+      .catch((e) =>
+        isForbiddenError(e) ? { inboxes: [] as OmniInboxView[], total_unread: 0, total_open: 0 } : null,
+      ),
     api.getSettings().catch(() => null as AppSettings | null),
     api.dashboard(store.dashboardDays).catch((e) => {
       dashboardErr = e
@@ -547,6 +560,10 @@ export async function refreshAll() {
     store.roleAnalytics7d = accountRolesRes.analytics_7d || null
   }
   if (managedBots !== null) store.managedBots = managedBots
+  if (omniInboxesRes !== null) {
+    store.omniInboxes = omniInboxesRes.inboxes || []
+    store.omniUnreadCount = Number(omniInboxesRes.total_unread || 0)
+  }
   if (settings) store.settings = settings
   if (dashSeq === dashboardRefreshSeq) {
     if (dashboard !== null) {
@@ -861,6 +878,24 @@ export function connectSse() {
           }
           break
         }
+        case 'omni_updated': {
+          store.omniEventSeq += 1
+          if (omniRefreshTimer) clearTimeout(omniRefreshTimer)
+          omniRefreshTimer = setTimeout(() => {
+            omniRefreshTimer = null
+            if (!store.authenticated) return
+            api
+              .listOmniInboxes()
+              .then((res) => {
+                if (store.authenticated) {
+                  store.omniInboxes = res.inboxes || []
+                  store.omniUnreadCount = Number(res.total_unread || 0)
+                }
+              })
+              .catch(() => {})
+          }, 350)
+          break
+        }
       }
     } catch {
       // ignore parse errors
@@ -877,6 +912,10 @@ export function disconnectSse() {
   if (accountRolesRefreshTimer) {
     clearTimeout(accountRolesRefreshTimer)
     accountRolesRefreshTimer = null
+  }
+  if (omniRefreshTimer) {
+    clearTimeout(omniRefreshTimer)
+    omniRefreshTimer = null
   }
   if (sseReconnectTimer) {
     clearTimeout(sseReconnectTimer)

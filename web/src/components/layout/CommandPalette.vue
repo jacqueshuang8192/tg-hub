@@ -9,6 +9,7 @@ import { computed, nextTick, ref, watch } from 'vue'
 import { Search, X } from 'lucide-vue-next'
 import { accountRoleTypeMeta, api, taskKindName } from '../../api/client'
 import { store, toggleTheme } from '../../stores/app'
+import AspLogoMark from './AspLogoMark.vue'
 
 export interface PaletteNavItem {
   key: string
@@ -715,7 +716,10 @@ function onKeydown(e: KeyboardEvent) {
         </div>
         <div class="flex items-center justify-between border-t border-[var(--line-subtle)] bg-[var(--surface-alt)] px-4 py-2 text-[11px] text-[var(--muted)]">
           <span>↑ ↓ 切换条目 · Enter 确认执行</span>
-          <span class="mono">TG-Hub Command</span>
+          <span class="inline-flex items-center gap-1.5 mono">
+            <AspLogoMark size="xs" />
+            <span>Asp Command</span>
+          </span>
         </div>
       </div>
     </div>

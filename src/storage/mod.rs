@@ -5,6 +5,7 @@
 //! - 提供媒体缓存 / 上传目录磁盘占用统计、清理及 CSV 导出格式化工具。
 
 mod mysql_store;
+mod omni_store;
 mod sqlite_store;
 
 use std::collections::{HashMap, HashSet};
@@ -106,6 +107,12 @@ pub struct SqliteMigrationReport {
     pub bot_chat_messages: usize,
     #[serde(default)]
     pub lead_timeline_events: usize,
+    #[serde(default)]
+    pub omni_inboxes: usize,
+    #[serde(default)]
+    pub omni_conversations: usize,
+    #[serde(default)]
+    pub omni_messages: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -152,6 +159,12 @@ pub struct BackupRestoreReport {
     pub bot_chat_messages: usize,
     #[serde(default)]
     pub lead_timeline_events: usize,
+    #[serde(default)]
+    pub omni_inboxes: usize,
+    #[serde(default)]
+    pub omni_conversations: usize,
+    #[serde(default)]
+    pub omni_messages: usize,
 }
 
 /// 数据库在线整理与碎片压缩报告（SQLite 执行 WAL 截断 + VACUUM + optimize；MySQL 执行核心表 ANALYZE TABLE）。
@@ -205,6 +218,12 @@ pub struct BackupInspectReport {
     pub bot_chat_messages: usize,
     #[serde(default)]
     pub lead_timeline_events: usize,
+    #[serde(default)]
+    pub omni_inboxes: usize,
+    #[serde(default)]
+    pub omni_conversations: usize,
+    #[serde(default)]
+    pub omni_messages: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -855,6 +874,30 @@ impl Storage {
                     )?
                     .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
                     .filter(|v| v.is_object());
+                let omni_inboxes: Vec<crate::models::OmniInbox> = mysql
+                    .get_meta_value(omni_store::OMNI_INBOXES_META_KEY)?
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                let omni_contacts: Vec<crate::models::OmniContact> = mysql
+                    .get_meta_value(omni_store::OMNI_CONTACTS_META_KEY)?
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                let omni_contact_inboxes: Vec<crate::models::OmniContactInbox> = mysql
+                    .get_meta_value(omni_store::OMNI_CONTACT_INBOXES_META_KEY)?
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                let omni_conversations: Vec<crate::models::OmniConversation> = mysql
+                    .get_meta_value(omni_store::OMNI_CONVERSATIONS_META_KEY)?
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                let omni_messages: Vec<crate::models::OmniMessage> = mysql
+                    .get_meta_value(omni_store::OMNI_MESSAGES_META_KEY)?
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                let omni_macros: Vec<crate::models::OmniMacro> = mysql
+                    .get_meta_value(omni_store::OMNI_MACROS_META_KEY)?
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
 
                 let meta = serde_json::json!({
                     "engine": "mysql",
@@ -884,6 +927,9 @@ impl Storage {
                         "pending_bot_auto_deletes": pending_bot_auto_deletes.len(),
                         "managed_bots": managed_bots.len(),
                         "bot_subscribers": bot_subscribers.len(),
+                        "omni_inboxes": omni_inboxes.len(),
+                        "omni_conversations": omni_conversations.len(),
+                        "omni_messages": omni_messages.len(),
                         "logs": logs.len(),
                     }
                 });
@@ -952,6 +998,17 @@ impl Storage {
                     if let Some(ref patrol) = proxy_patrol_last_summary {
                         write_json(&mut zw, opts, "proxy_patrol_last_summary.json", patrol)?;
                     }
+                    write_json(&mut zw, opts, "omni_inboxes.json", &omni_inboxes)?;
+                    write_json(&mut zw, opts, "omni_contacts.json", &omni_contacts)?;
+                    write_json(
+                        &mut zw,
+                        opts,
+                        "omni_contact_inboxes.json",
+                        &omni_contact_inboxes,
+                    )?;
+                    write_json(&mut zw, opts, "omni_conversations.json", &omni_conversations)?;
+                    write_json(&mut zw, opts, "omni_messages.json", &omni_messages)?;
+                    write_json(&mut zw, opts, "omni_macros.json", &omni_macros)?;
                     write_json(&mut zw, opts, "warmup_runs.json", &warmup_runs)?;
                     write_json(
                         &mut zw,
@@ -2306,6 +2363,12 @@ impl Storage {
                     report.lead_timeline_events = map.values().map(|v| v.len()).sum();
                 }
             }
+            report.omni_inboxes =
+                count_json_array(read_entry(&mut archive, "omni_inboxes.json")?);
+            report.omni_conversations =
+                count_json_array(read_entry(&mut archive, "omni_conversations.json")?);
+            report.omni_messages =
+                count_json_array(read_entry(&mut archive, "omni_messages.json")?);
             report.total_uncompressed_bytes = total_extracted;
             return Ok(report);
         }
@@ -2369,6 +2432,9 @@ impl Storage {
         report.role_digest_drafts = snap.role_digest_drafts.len();
         report.bot_chat_messages = snap.bot_chat_messages.len();
         report.lead_timeline_events = snap.lead_timeline.values().map(|v| v.len()).sum();
+        report.omni_inboxes = snap.omni_inboxes.len();
+        report.omni_conversations = snap.omni_conversations.len();
+        report.omni_messages = snap.omni_messages.len();
         Ok(report)
     }
 
@@ -2690,6 +2756,43 @@ impl Storage {
                 >(&bytes)
                 {
                     report.lead_timeline_events += self.merge_lead_timeline_map(map).unwrap_or(0);
+                }
+            }
+            if let Some(bytes) = read_entry(&mut archive, "omni_inboxes.json")? {
+                if let Ok(list) = serde_json::from_slice::<Vec<crate::models::OmniInbox>>(&bytes) {
+                    report.omni_inboxes += self.merge_omni_inboxes(list).unwrap_or(0);
+                }
+            }
+            if let Some(bytes) = read_entry(&mut archive, "omni_contacts.json")? {
+                if let Ok(list) = serde_json::from_slice::<Vec<crate::models::OmniContact>>(&bytes)
+                {
+                    let _ = self.merge_omni_contacts_batch(list);
+                }
+            }
+            if let Some(bytes) = read_entry(&mut archive, "omni_contact_inboxes.json")? {
+                if let Ok(list) =
+                    serde_json::from_slice::<Vec<crate::models::OmniContactInbox>>(&bytes)
+                {
+                    let _ = self.merge_omni_contact_inboxes_batch(list);
+                }
+            }
+            if let Some(bytes) = read_entry(&mut archive, "omni_conversations.json")? {
+                if let Ok(list) =
+                    serde_json::from_slice::<Vec<crate::models::OmniConversation>>(&bytes)
+                {
+                    report.omni_conversations +=
+                        self.merge_omni_conversations_batch(list).unwrap_or(0);
+                }
+            }
+            if let Some(bytes) = read_entry(&mut archive, "omni_messages.json")? {
+                if let Ok(list) = serde_json::from_slice::<Vec<crate::models::OmniMessage>>(&bytes)
+                {
+                    report.omni_messages += self.merge_omni_messages_batch(list).unwrap_or(0);
+                }
+            }
+            if let Some(bytes) = read_entry(&mut archive, "omni_macros.json")? {
+                if let Ok(list) = serde_json::from_slice::<Vec<crate::models::OmniMacro>>(&bytes) {
+                    let _ = self.merge_omni_macros_batch(list);
                 }
             }
             if let Some(bytes) = read_entry(&mut archive, "auto_reply_unmatched.json")? {
@@ -3014,6 +3117,28 @@ impl Storage {
             report.lead_timeline_events += self
                 .merge_lead_timeline_map(snap.lead_timeline)
                 .unwrap_or(0);
+        }
+        if !snap.omni_inboxes.is_empty() {
+            report.omni_inboxes += self.merge_omni_inboxes(snap.omni_inboxes).unwrap_or(0);
+        }
+        if !snap.omni_contacts.is_empty() {
+            let _ = self.merge_omni_contacts_batch(snap.omni_contacts);
+        }
+        if !snap.omni_contact_inboxes.is_empty() {
+            let _ = self.merge_omni_contact_inboxes_batch(snap.omni_contact_inboxes);
+        }
+        if !snap.omni_conversations.is_empty() {
+            report.omni_conversations += self
+                .merge_omni_conversations_batch(snap.omni_conversations)
+                .unwrap_or(0);
+        }
+        if !snap.omni_messages.is_empty() {
+            report.omni_messages += self
+                .merge_omni_messages_batch(snap.omni_messages)
+                .unwrap_or(0);
+        }
+        if !snap.omni_macros.is_empty() {
+            let _ = self.merge_omni_macros_batch(snap.omni_macros);
         }
         if !snap.auto_reply_unmatched.is_empty() {
             let _ = self.merge_auto_reply_unmatched(snap.auto_reply_unmatched);

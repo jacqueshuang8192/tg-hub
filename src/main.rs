@@ -6,6 +6,7 @@
 
 mod api;
 mod auth;
+mod channels;
 mod config;
 mod error;
 mod models;
@@ -96,7 +97,7 @@ async fn main() -> anyhow::Result<()> {
 
     let app = build_router(state);
     info!(
-        "tg-panel-rs v{} 正在监听 http://{} (数据目录={}, 存储引擎={})",
+        "Asp (tg-panel-rs) v{} 正在监听 http://{} (数据目录={}, 存储引擎={})",
         env!("CARGO_PKG_VERSION"),
         addr,
         cfg.data_dir.display(),

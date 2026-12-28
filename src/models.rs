@@ -2805,6 +2805,491 @@ pub fn normalize_unmatched_query_key(text: &str) -> Option<String> {
     }
 }
 
+// ======================== 全渠道社媒与统一收件箱（Chatwoot 架构参考） ========================
+
+/// 全渠道社媒与通讯接入类型（参考 Chatwoot `Channel::*` 多态模型 + 企微/QQ 生态扩展）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OmniChannelType {
+    /// WhatsApp Business Cloud API (Meta Graph API)
+    Whatsapp,
+    /// Facebook Messenger (Meta Page Messaging API)
+    Facebook,
+    /// Instagram Direct Messages (Meta IG Messaging API)
+    Instagram,
+    /// LINE Messaging API
+    Line,
+    /// TikTok Business Messaging API
+    Tiktok,
+    /// X (Twitter) Direct Messages v2
+    Twitter,
+    /// 企业微信（自建应用 / 微信客服 / 群机器人 Webhook）
+    Wecom,
+    /// QQ 官方开放平台机器人 v2（单聊 / 群聊 / 频道）
+    QqOfficial,
+    /// QQ OneBot v11 协议网关（NapCat / Lagrange / LLOneBot 等）
+    QqOnebot,
+    /// 官网实时在线客服小组件（Chatwoot WebWidget 同款，一行 JS 嵌入）
+    WebWidget,
+    /// 自定义双向 API 万能通道（Chatwoot Channel::Api 同款，可桥接个人微信/公众号/飞书/钉钉/App）
+    #[default]
+    CustomApi,
+}
+
+impl OmniChannelType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Whatsapp => "whatsapp",
+            Self::Facebook => "facebook",
+            Self::Instagram => "instagram",
+            Self::Line => "line",
+            Self::Tiktok => "tiktok",
+            Self::Twitter => "twitter",
+            Self::Wecom => "wecom",
+            Self::QqOfficial => "qq_official",
+            Self::QqOnebot => "qq_onebot",
+            Self::WebWidget => "web_widget",
+            Self::CustomApi => "custom_api",
+        }
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::Whatsapp => "WhatsApp Business",
+            Self::Facebook => "Facebook Messenger",
+            Self::Instagram => "Instagram Direct",
+            Self::Line => "LINE",
+            Self::Tiktok => "TikTok Business",
+            Self::Twitter => "X (Twitter) DM",
+            Self::Wecom => "企业微信 / 微信客服",
+            Self::QqOfficial => "QQ 官方机器人",
+            Self::QqOnebot => "QQ OneBot v11",
+            Self::WebWidget => "官网在线客服组件",
+            Self::CustomApi => "自定义 API 通道",
+        }
+    }
+
+    pub fn from_str_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "whatsapp" | "wa" => Some(Self::Whatsapp),
+            "facebook" | "messenger" | "fb" => Some(Self::Facebook),
+            "instagram" | "ig" => Some(Self::Instagram),
+            "line" => Some(Self::Line),
+            "tiktok" | "tt" => Some(Self::Tiktok),
+            "twitter" | "x" => Some(Self::Twitter),
+            "wecom" | "wechat_work" | "wxwork" | "wechat" => Some(Self::Wecom),
+            "qq_official" | "qq_bot" | "qq" => Some(Self::QqOfficial),
+            "qq_onebot" | "onebot" | "onebot11" => Some(Self::QqOnebot),
+            "web_widget" | "widget" | "website" | "web" => Some(Self::WebWidget),
+            "custom_api" | "api" | "custom" => Some(Self::CustomApi),
+            _ => None,
+        }
+    }
+}
+
+/// 单个全渠道收件箱（Inbox）的平台专属连接凭据与展示配置（所有敏感密钥对外响应一律脱敏）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OmniInboxConfig {
+    /// WhatsApp Phone Number ID
+    #[serde(default)]
+    pub phone_number_id: String,
+    /// Facebook Page ID
+    #[serde(default)]
+    pub page_id: String,
+    /// Instagram Business Account ID
+    #[serde(default)]
+    pub ig_account_id: String,
+    /// TikTok Business ID
+    #[serde(default)]
+    pub business_id: String,
+    /// X (Twitter) 自身用户 ID 或 LINE Channel ID
+    #[serde(default)]
+    pub account_id: String,
+    /// 平台访问令牌（Meta Access Token / LINE Channel Access Token / TikTok Access Token / X Bearer / OneBot Token / Custom API Outbound Token）
+    #[serde(default)]
+    pub access_token: String,
+    /// 平台签名密钥（Meta App Secret / LINE Channel Secret / TikTok Client Secret / X Consumer Secret / QQ Client Secret / OneBot Secret / Custom API HMAC Secret）
+    #[serde(default)]
+    pub app_secret: String,
+    /// Webhook 验证令牌（Meta `hub.verify_token` / 企业微信回调 Token / Custom API 入站校验 Token）
+    #[serde(default)]
+    pub verify_token: String,
+    /// 企业微信 CorpID
+    #[serde(default)]
+    pub corp_id: String,
+    /// 企业微信 AgentID 或 QQ 官方 Bot AppID
+    #[serde(default)]
+    pub agent_id: String,
+    /// 企业微信 43 位 Base64 `EncodingAESKey`
+    #[serde(default)]
+    pub encoding_aes_key: String,
+    /// 企业微信「微信客服」账号 `open_kfid`（可选，填写后自动走 `kf/send_msg` 直连外部个人微信客户）
+    #[serde(default)]
+    pub open_kfid: String,
+    /// 企业微信群机器人 Webhook URL 或 Custom API 出站回调 URL
+    #[serde(default)]
+    pub webhook_url: String,
+    /// OneBot HTTP API 地址（如 `http://127.0.0.1:3000`）或自定义上游 API 基址
+    #[serde(default)]
+    pub api_base: String,
+    /// 官网在线客服组件公开嵌入令牌（创建 WebWidget 通道时自动生成 32 位随机 Hex）
+    #[serde(default)]
+    pub widget_token: String,
+    /// 官网在线客服组件主题色（默认 `#0d8a72`）
+    #[serde(default)]
+    pub widget_accent_color: String,
+    /// 官网在线客服组件顶部标题
+    #[serde(default)]
+    pub widget_title: String,
+    /// 官网在线客服组件欢迎副标题
+    #[serde(default)]
+    pub widget_welcome_text: String,
+    /// 官网在线客服组件允许嵌入的来源域名白名单（留空表示允许任意网站嵌入）
+    #[serde(default)]
+    pub widget_allowed_origins: Vec<String>,
+    /// QQ 官方机器人沙箱环境开关
+    #[serde(default)]
+    pub sandbox: bool,
+}
+
+impl OmniInboxConfig {
+    /// 生成不含明文密钥的前端只读脱敏视图。
+    pub fn redacted_summary(&self) -> OmniInboxConfigView {
+        OmniInboxConfigView {
+            phone_number_id: self.phone_number_id.clone(),
+            page_id: self.page_id.clone(),
+            ig_account_id: self.ig_account_id.clone(),
+            business_id: self.business_id.clone(),
+            account_id: self.account_id.clone(),
+            has_access_token: !self.access_token.trim().is_empty(),
+            has_app_secret: !self.app_secret.trim().is_empty(),
+            has_verify_token: !self.verify_token.trim().is_empty(),
+            verify_token_hint: mask_short_hint(&self.verify_token),
+            corp_id: self.corp_id.clone(),
+            agent_id: self.agent_id.clone(),
+            has_encoding_aes_key: !self.encoding_aes_key.trim().is_empty(),
+            open_kfid: self.open_kfid.clone(),
+            webhook_url: self.webhook_url.clone(),
+            api_base: self.api_base.clone(),
+            widget_token: self.widget_token.clone(),
+            widget_accent_color: if self.widget_accent_color.trim().is_empty() {
+                "#0d8a72".to_string()
+            } else {
+                self.widget_accent_color.clone()
+            },
+            widget_title: self.widget_title.clone(),
+            widget_welcome_text: self.widget_welcome_text.clone(),
+            widget_allowed_origins: self.widget_allowed_origins.clone(),
+            sandbox: self.sandbox,
+        }
+    }
+}
+
+fn mask_short_hint(secret: &str) -> String {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 6 {
+        "******".to_string()
+    } else {
+        let head: String = chars.iter().take(3).collect();
+        let tail: String = chars.iter().skip(chars.len() - 3).collect();
+        format!("{head}…{tail}")
+    }
+}
+
+/// 面向前端展示的全渠道收件箱脱敏配置视图。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OmniInboxConfigView {
+    pub phone_number_id: String,
+    pub page_id: String,
+    pub ig_account_id: String,
+    pub business_id: String,
+    pub account_id: String,
+    pub has_access_token: bool,
+    pub has_app_secret: bool,
+    pub has_verify_token: bool,
+    pub verify_token_hint: String,
+    pub corp_id: String,
+    pub agent_id: String,
+    pub has_encoding_aes_key: bool,
+    pub open_kfid: String,
+    pub webhook_url: String,
+    pub api_base: String,
+    pub widget_token: String,
+    pub widget_accent_color: String,
+    pub widget_title: String,
+    pub widget_welcome_text: String,
+    pub widget_allowed_origins: Vec<String>,
+    pub sandbox: bool,
+}
+
+fn default_true_omni() -> bool {
+    true
+}
+
+fn default_ai_cooldown_15() -> u64 {
+    15
+}
+
+fn default_assign_mode_none() -> String {
+    "none".to_string()
+}
+
+/// 全渠道社媒收件箱（对应 Chatwoot `Inbox` + `Channel` 实例）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OmniInbox {
+    pub id: String,
+    pub name: String,
+    pub channel_type: OmniChannelType,
+    #[serde(default = "default_true_omni")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub config: OmniInboxConfig,
+    /// RBAC 多租户分组标签（子账号仅可访问命中 `allowed_tags` 的收件箱与会话）
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// 新会话首条入站自动欢迎语开关
+    #[serde(default)]
+    pub greeting_enabled: bool,
+    #[serde(default)]
+    pub greeting_message: String,
+    /// 工作时段开关与非工作时段自动离岗回复（Chatwoot Working Hours）
+    #[serde(default)]
+    pub working_hours_enabled: bool,
+    #[serde(default)]
+    pub working_hours_start: String,
+    #[serde(default)]
+    pub working_hours_end: String,
+    #[serde(default)]
+    pub out_of_office_message: String,
+    /// 新会话自动分派策略：`"none"` | `"round_robin"` | `"specific"`
+    #[serde(default = "default_assign_mode_none")]
+    pub auto_assign_mode: String,
+    #[serde(default)]
+    pub auto_assign_agent: String,
+    /// 是否启用 Asp 企业知识库 + AI 大模型自动客服兜底回复
+    #[serde(default)]
+    pub ai_auto_reply_enabled: bool,
+    #[serde(default)]
+    pub ai_prompt: String,
+    #[serde(default)]
+    pub kb_categories: Vec<String>,
+    #[serde(default = "default_ai_cooldown_15")]
+    pub ai_cooldown_secs: u64,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub last_error: String,
+    #[serde(default)]
+    pub last_event_at: String,
+    #[serde(default)]
+    pub total_received: u64,
+    #[serde(default)]
+    pub total_sent: u64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// 面向前端展示的脱敏收件箱视图（附带计算好的回调 Webhook 路径与未读会话数）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OmniInboxView {
+    pub id: String,
+    pub name: String,
+    pub channel_type: OmniChannelType,
+    pub channel_label: String,
+    pub enabled: bool,
+    pub config: OmniInboxConfigView,
+    pub tags: Vec<String>,
+    pub greeting_enabled: bool,
+    pub greeting_message: String,
+    pub working_hours_enabled: bool,
+    pub working_hours_start: String,
+    pub working_hours_end: String,
+    pub out_of_office_message: String,
+    pub auto_assign_mode: String,
+    pub auto_assign_agent: String,
+    pub ai_auto_reply_enabled: bool,
+    pub ai_prompt: String,
+    pub kb_categories: Vec<String>,
+    pub ai_cooldown_secs: u64,
+    pub status: String,
+    pub last_error: String,
+    pub last_event_at: String,
+    pub total_received: u64,
+    pub total_sent: u64,
+    pub webhook_path: String,
+    pub open_conversations: usize,
+    pub unread_messages: u64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// 全渠道统一客户档案（对应 Chatwoot `Contact`，支持跨多个社媒渠道身份归并与自定义属性）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OmniContact {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub phone: String,
+    #[serde(default)]
+    pub avatar_url: String,
+    #[serde(default)]
+    pub company: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub note: String,
+    /// Chatwoot Custom Attributes（如订单号、VIP等级、来源广告等结构化键值对）
+    #[serde(default)]
+    pub custom_attributes: std::collections::HashMap<String, String>,
+    /// 统一 CRM 漏斗阶段：`"new"` | `"contacted"` | `"replied"` | `"converted"` | `"ignored"`
+    #[serde(default = "default_lead_status")]
+    pub crm_status: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// 客户与具体社媒收件箱的外部身份桥接记录（对应 Chatwoot `ContactInbox`，以字符串 `source_id` 兼容任意平台 ID）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OmniContactInbox {
+    pub id: String,
+    pub contact_id: String,
+    pub inbox_id: String,
+    pub channel_type: OmniChannelType,
+    /// 外部平台唯一标识（WhatsApp 手机号、Meta PSID/IGSID、LINE userId、企微 userid/external_userid、QQ openid/群号、Web 访客 ID 等）
+    pub source_id: String,
+    #[serde(default)]
+    pub handle: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+fn default_conv_status_open() -> String {
+    "open".to_string()
+}
+
+fn default_conv_priority_none() -> String {
+    "none".to_string()
+}
+
+/// 全渠道统一会话状态机（对应 Chatwoot `Conversation`：open/pending/snoozed/resolved + 优先级 + 标签 + SLA + CSAT）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OmniConversation {
+    pub id: String,
+    pub inbox_id: String,
+    pub channel_type: OmniChannelType,
+    pub contact_id: String,
+    pub contact_inbox_id: String,
+    pub source_id: String,
+    /// `"open"` | `"pending"` | `"snoozed"` | `"resolved"`
+    #[serde(default = "default_conv_status_open")]
+    pub status: String,
+    /// `"none"` | `"low"` | `"medium"` | `"high"` | `"urgent"`
+    #[serde(default = "default_conv_priority_none")]
+    pub priority: String,
+    #[serde(default)]
+    pub assignee: String,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub unread_count: u32,
+    /// 延后唤醒时间（`YYYY-MM-DD HH:MM`，到期由后台调度器自动重开为 `open`）
+    #[serde(default)]
+    pub snooze_until: String,
+    /// 首次响应时间（计算 First Response Time SLA）
+    #[serde(default)]
+    pub first_reply_at: String,
+    #[serde(default)]
+    pub last_incoming_at: String,
+    #[serde(default)]
+    pub last_message_at: String,
+    #[serde(default)]
+    pub last_message_preview: String,
+    #[serde(default)]
+    pub last_ai_replied_at: i64,
+    /// 客户满意度评分（Chatwoot CSAT 1–5 分）
+    #[serde(default)]
+    pub csat_rating: Option<u8>,
+    #[serde(default)]
+    pub csat_feedback: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// 全渠道消息附件元数据。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OmniAttachment {
+    /// `"image"` | `"video"` | `"audio"` | `"file"` | `"location"`
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub mime_type: String,
+}
+
+/// 全渠道统一消息记录（对应 Chatwoot `Message`，支持客户来信、坐席/AI 回复、内部私密备注与系统动态）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OmniMessage {
+    pub id: String,
+    pub conversation_id: String,
+    pub inbox_id: String,
+    /// `"incoming"` | `"outgoing"` | `"private_note"` | `"activity"`
+    pub message_type: String,
+    /// `"contact"` | `"agent"` | `"bot"` | `"system"`
+    pub sender_type: String,
+    #[serde(default)]
+    pub sender_name: String,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub attachments: Vec<OmniAttachment>,
+    /// 外部平台消息 ID（用于 Webhook 重试幂等去重）
+    #[serde(default)]
+    pub external_msg_id: String,
+    /// `"sent"` | `"delivered"` | `"failed"` | `"local"`
+    #[serde(default)]
+    pub delivery_status: String,
+    #[serde(default)]
+    pub error_message: String,
+    pub created_at: String,
+}
+
+/// Chatwoot 风格一键多动作客服宏单步动作。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OmniMacroAction {
+    /// `"send_message"` | `"add_private_note"` | `"add_label"` | `"remove_label"` | `"set_status"` | `"set_priority"` | `"assign_agent"` | `"snooze_mins"` | `"set_crm_status"`
+    pub kind: String,
+    #[serde(default)]
+    pub value: String,
+}
+
+/// Chatwoot 风格一键多动作客服宏（Macro），供客服在会话工具栏一键编排并批量执行高频动作组合。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OmniMacro {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// `"global"` | `"personal"`
+    #[serde(default)]
+    pub visibility: String,
+    #[serde(default)]
+    pub created_by: String,
+    #[serde(default)]
+    pub actions: Vec<OmniMacroAction>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", content = "data", rename_all = "snake_case")]
 pub enum SseEvent {
@@ -2817,5 +3302,12 @@ pub enum SseEvent {
     AccountUpdated(Box<AccountRecord>),
     AccountDeleted { id: String },
     LogAdded(LogEntry),
+    /// 全渠道社媒会话与消息实时变更通知（携带收件箱标签用于 SSE 多租户隔离）
+    OmniUpdated {
+        inbox_id: String,
+        conversation_id: String,
+        #[serde(default)]
+        inbox_tags: Vec<String>,
+    },
     Heartbeat { ts: i64 },
 }

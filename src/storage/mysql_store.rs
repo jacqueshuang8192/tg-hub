@@ -4374,6 +4374,162 @@ impl MysqlStore {
                 }
             }
         }
+        if !snap.omni_inboxes.is_empty() {
+            let _guard = Storage::omni_inboxes_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut merged: Vec<crate::models::OmniInbox> = self
+                .get_meta_value(super::omni_store::OMNI_INBOXES_META_KEY)?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            let mut added = 0usize;
+            for item in snap.omni_inboxes {
+                if item.id.trim().is_empty() || merged.iter().any(|x| x.id == item.id) {
+                    continue;
+                }
+                merged.push(item);
+                added += 1;
+            }
+            if added > 0 {
+                if let Ok(raw) = serde_json::to_string(&merged) {
+                    let _ = self.set_meta_value(super::omni_store::OMNI_INBOXES_META_KEY, &raw);
+                    report.omni_inboxes += added;
+                }
+            }
+        }
+        if !snap.omni_contacts.is_empty() {
+            let _guard = Storage::omni_crm_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut merged: Vec<crate::models::OmniContact> = self
+                .get_meta_value(super::omni_store::OMNI_CONTACTS_META_KEY)?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            let mut seen: std::collections::HashSet<String> =
+                merged.iter().map(|x| x.id.clone()).collect();
+            let mut added = 0usize;
+            for item in snap.omni_contacts {
+                if item.id.trim().is_empty() || !seen.insert(item.id.clone()) {
+                    continue;
+                }
+                merged.push(item);
+                added += 1;
+            }
+            if added > 0 {
+                if let Ok(raw) = serde_json::to_string(&merged) {
+                    let _ = self.set_meta_value(super::omni_store::OMNI_CONTACTS_META_KEY, &raw);
+                }
+            }
+        }
+        if !snap.omni_contact_inboxes.is_empty() {
+            let _guard = Storage::omni_crm_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut merged: Vec<crate::models::OmniContactInbox> = self
+                .get_meta_value(super::omni_store::OMNI_CONTACT_INBOXES_META_KEY)?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            let mut seen: std::collections::HashSet<(String, String)> = merged
+                .iter()
+                .map(|x| (x.inbox_id.clone(), x.source_id.clone()))
+                .collect();
+            let mut added = 0usize;
+            for item in snap.omni_contact_inboxes {
+                if item.id.trim().is_empty()
+                    || !seen.insert((item.inbox_id.clone(), item.source_id.clone()))
+                {
+                    continue;
+                }
+                merged.push(item);
+                added += 1;
+            }
+            if added > 0 {
+                if let Ok(raw) = serde_json::to_string(&merged) {
+                    let _ = self
+                        .set_meta_value(super::omni_store::OMNI_CONTACT_INBOXES_META_KEY, &raw);
+                }
+            }
+        }
+        if !snap.omni_conversations.is_empty() {
+            let _guard = Storage::omni_crm_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut merged: Vec<crate::models::OmniConversation> = self
+                .get_meta_value(super::omni_store::OMNI_CONVERSATIONS_META_KEY)?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            let mut seen: std::collections::HashSet<String> =
+                merged.iter().map(|x| x.id.clone()).collect();
+            let mut added = 0usize;
+            for item in snap.omni_conversations {
+                if item.id.trim().is_empty() || !seen.insert(item.id.clone()) {
+                    continue;
+                }
+                merged.push(item);
+                added += 1;
+            }
+            if added > 0 {
+                if let Ok(raw) = serde_json::to_string(&merged) {
+                    let _ =
+                        self.set_meta_value(super::omni_store::OMNI_CONVERSATIONS_META_KEY, &raw);
+                    report.omni_conversations += added;
+                }
+            }
+        }
+        if !snap.omni_messages.is_empty() {
+            let _guard = Storage::omni_messages_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut merged: Vec<crate::models::OmniMessage> = self
+                .get_meta_value(super::omni_store::OMNI_MESSAGES_META_KEY)?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            let mut seen: std::collections::HashSet<String> =
+                merged.iter().map(|x| x.id.clone()).collect();
+            let mut added = 0usize;
+            for item in snap.omni_messages {
+                if item.id.trim().is_empty() || !seen.insert(item.id.clone()) {
+                    continue;
+                }
+                merged.push(item);
+                added += 1;
+            }
+            if added > 0 {
+                merged.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+                if merged.len() > 12_000 {
+                    let drop_n = merged.len() - 12_000;
+                    merged.drain(0..drop_n);
+                }
+                if let Ok(raw) = serde_json::to_string(&merged) {
+                    let _ = self.set_meta_value(super::omni_store::OMNI_MESSAGES_META_KEY, &raw);
+                    report.omni_messages += added;
+                }
+            }
+        }
+        if !snap.omni_macros.is_empty() {
+            let _guard = Storage::omni_macros_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut merged: Vec<crate::models::OmniMacro> = self
+                .get_meta_value(super::omni_store::OMNI_MACROS_META_KEY)?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            let mut seen: std::collections::HashSet<String> =
+                merged.iter().map(|x| x.id.clone()).collect();
+            let mut added = 0usize;
+            for item in snap.omni_macros {
+                if item.id.trim().is_empty() || !seen.insert(item.id.clone()) {
+                    continue;
+                }
+                merged.push(item);
+                added += 1;
+            }
+            if added > 0 {
+                if let Ok(raw) = serde_json::to_string(&merged) {
+                    let _ = self.set_meta_value(super::omni_store::OMNI_MACROS_META_KEY, &raw);
+                }
+            }
+        }
         if !snap.lead_timeline.is_empty() {
             let _guard = Storage::lead_timeline_lock()
                 .lock()

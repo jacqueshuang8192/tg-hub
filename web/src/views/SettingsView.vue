@@ -643,7 +643,7 @@ function formatUptime(secs: number): string {
 async function copyPrometheusSnippet() {
   const origin = window.location.origin
   const snippet = `# prometheus.yml scrape_configs 示例（先在上方签发 admin 角色 API Key）
-- job_name: 'tg-hub'
+- job_name: 'asp'
   metrics_path: '/api/system/metrics'
   params:
     format: ['prometheus']
@@ -1859,7 +1859,7 @@ async function submitPasswordChange() {
               <input
                 v-model="draft.event_webhook_url"
                 class="input mono !bg-[var(--surface)]"
-                placeholder="https://crm.example.com/webhooks/tg-hub"
+                placeholder="https://crm.example.com/webhooks/asp"
               />
             </div>
             <form @submit.prevent>

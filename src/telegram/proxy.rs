@@ -1377,7 +1377,7 @@ pub async fn probe_proxy_exit_ip(cfg: &ProxyConfig) -> Result<(String, u64), Str
         .timeout(Duration::from_secs(8))
         .connect_timeout(Duration::from_secs(6))
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent("TG-Hub/0.5 ProxyExitProbe")
+        .user_agent("Asp/0.5 ProxyExitProbe")
         .build()
         .map_err(|e| format!("初始化探测客户端失败: {e}"))?;
 

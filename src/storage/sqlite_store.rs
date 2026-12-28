@@ -75,6 +75,12 @@ pub struct SqliteSnapshot {
     pub role_source_health: HashMap<String, Vec<crate::models::RoleSourceHealthRecord>>,
     pub scheduled_job_fail_streaks: HashMap<String, u32>,
     pub proxy_patrol_last_summary: Option<serde_json::Value>,
+    pub omni_inboxes: Vec<crate::models::OmniInbox>,
+    pub omni_contacts: Vec<crate::models::OmniContact>,
+    pub omni_contact_inboxes: Vec<crate::models::OmniContactInbox>,
+    pub omni_conversations: Vec<crate::models::OmniConversation>,
+    pub omni_messages: Vec<crate::models::OmniMessage>,
+    pub omni_macros: Vec<crate::models::OmniMacro>,
 }
 
 /// 逐行宽容读取 JSONL 日志（使用字节级 `read_until(b'\n')` + `from_utf8_lossy`）：
@@ -628,6 +634,12 @@ impl SqliteStore {
             role_source_health: HashMap::new(),
             scheduled_job_fail_streaks: HashMap::new(),
             proxy_patrol_last_summary: None,
+            omni_inboxes: Vec::new(),
+            omni_contacts: Vec::new(),
+            omni_contact_inboxes: Vec::new(),
+            omni_conversations: Vec::new(),
+            omni_messages: Vec::new(),
+            omni_macros: Vec::new(),
         };
 
         if db_path.is_file() {
@@ -1289,6 +1301,84 @@ impl SqliteStore {
                         )
                     {
                         snap.lead_timeline = map;
+                    }
+                }
+                if let Ok(Some(raw)) = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'omni_inboxes_json'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                {
+                    if let Ok(list) = serde_json::from_str::<Vec<crate::models::OmniInbox>>(&raw) {
+                        snap.omni_inboxes = list;
+                    }
+                }
+                if let Ok(Some(raw)) = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'omni_contacts_json'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                {
+                    if let Ok(list) = serde_json::from_str::<Vec<crate::models::OmniContact>>(&raw)
+                    {
+                        snap.omni_contacts = list;
+                    }
+                }
+                if let Ok(Some(raw)) = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'omni_contact_inboxes_json'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                {
+                    if let Ok(list) =
+                        serde_json::from_str::<Vec<crate::models::OmniContactInbox>>(&raw)
+                    {
+                        snap.omni_contact_inboxes = list;
+                    }
+                }
+                if let Ok(Some(raw)) = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'omni_conversations_json'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                {
+                    if let Ok(list) =
+                        serde_json::from_str::<Vec<crate::models::OmniConversation>>(&raw)
+                    {
+                        snap.omni_conversations = list;
+                    }
+                }
+                if let Ok(Some(raw)) = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'omni_messages_json'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                {
+                    if let Ok(list) = serde_json::from_str::<Vec<crate::models::OmniMessage>>(&raw)
+                    {
+                        snap.omni_messages = list;
+                    }
+                }
+                if let Ok(Some(raw)) = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'omni_macros_json'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                {
+                    if let Ok(list) = serde_json::from_str::<Vec<crate::models::OmniMacro>>(&raw) {
+                        snap.omni_macros = list;
                     }
                 }
                 if let Ok(Some(raw_unm)) = conn

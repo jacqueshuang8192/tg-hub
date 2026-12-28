@@ -154,7 +154,7 @@ async function downloadOpenApiSpec() {
   if (downloadingOpenApi.value) return
   downloadingOpenApi.value = true
   try {
-    const res = await downloadAuthenticatedFile('/api/openapi.json', 'tg-hub-openapi.json')
+    const res = await downloadAuthenticatedFile('/api/openapi.json', 'asp-openapi.json')
     toast(`已下载 OpenAPI 3.0 规范文件 ${res.filename}`, 'success')
   } catch (e: any) {
     toast(e?.message || '下载 OpenAPI 规范失败', 'error')
@@ -255,7 +255,7 @@ curl -s -X POST "${base}/api/inbox/batch-action" \\
 
 # 11. 拉取自托管 OpenAPI 3.0.3 规范或订阅 SSE 实时事件流
 curl -s "${base}/api/openapi.json" \\
-  -H "X-API-Key: tghub_YOUR_API_KEY" -o tg-hub-openapi.json
+  -H "X-API-Key: tghub_YOUR_API_KEY" -o asp-openapi.json
 
 curl -N "${base}/api/events" \\
   -H "Authorization: Bearer tghub_YOUR_API_KEY"`
@@ -1426,7 +1426,7 @@ async function removeApiKey(k: ApiKeyRecord) {
           <div>
             <h3 class="flex items-center gap-1.5 text-[15.5px] font-semibold text-[var(--ink)]">
               <Code2 class="h-4.5 w-4.5 text-[var(--accent)]" />
-              TG-Hub 开放 API 与 Webhook 自动化接入指南
+              Asp 开放 API 与 Webhook 自动化接入指南
             </h3>
             <p class="mt-0.5 text-xs text-[var(--muted)]">
               支持通过 <code>X-API-Key</code> 或 <code>Authorization: Bearer</code> 从 n8n / Zapier / Python / ERP 自动化调度全站接口。
@@ -1526,7 +1526,7 @@ async function removeApiKey(k: ApiKeyRecord) {
           <pre class="mono overflow-x-auto whitespace-pre rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-3.5 text-[11.5px] leading-relaxed text-[var(--ink)]"># 携带长期 API Key 直接拉取最新 OpenAPI 3.0.3 规范文件
 curl -fsSL "{{ apiBaseOrigin }}/api/openapi.json" \
   -H "X-API-Key: tghub_YOUR_API_KEY" \
-  -o tg-hub-openapi.json</pre>
+  -o asp-openapi.json</pre>
         </div>
 
         <div class="flex justify-end pt-1">

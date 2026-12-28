@@ -335,7 +335,7 @@ pub(crate) fn should_bypass_proxy_for_url(raw_url: &str) -> bool {
 }
 
 /// 按目标 URL 自动选择直连或全局代理客户端（内网/Docker 内部服务自动直连，公网 API 遵循全局代理设置）。
-fn build_http_client_for_url(
+pub(crate) fn build_http_client_for_url(
     settings: &AppSettings,
     target_url: &str,
 ) -> AppResult<reqwest::Client> {
@@ -847,7 +847,7 @@ pub async fn send_notification(
     }
 
     let now = now_str();
-    let full_text = format!("【TG 控制台 · {title}】\n{body}\n时间：{now}");
+    let full_text = format!("【Asp · {title}】\n{body}\n时间：{now}");
     let mut delivered = Vec::new();
     let mut errors = Vec::new();
 
@@ -3034,7 +3034,7 @@ async fn send_business_event_webhook_once(
     let safe_url = redact_webhook_url_for_log(url);
     let envelope = json!({
         "event": event,
-        "source": "tg-hub",
+        "source": "asp",
         "version": env!("CARGO_PKG_VERSION"),
         "timestamp": chrono::Utc::now().to_rfc3339(),
         "data": data,
@@ -3503,7 +3503,7 @@ pub async fn fetch_public_url_bytes_bounded(
                 .get(&current_url)
                 .header(
                     reqwest::header::USER_AGENT,
-                    "Mozilla/5.0 (compatible; TG-Hub-Collector/1.0)",
+                    "Mozilla/5.0 (compatible; Asp-Collector/1.0)",
                 )
                 .header(
                     reqwest::header::ACCEPT,

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * TG-Hub 管理后台双栏建筑美学登录屏。
+ * Asp 管理后台双栏建筑美学登录屏。
  *
  * 采用 Double-Bezel 嵌套工艺与非对称 7/5 编辑排版：
  * 左侧呈现品牌徽章、核心引擎能力卡片与安全架构说明；右侧提供高对比管理员/子账号登录表单。
@@ -9,6 +9,7 @@ import { ref } from 'vue'
 import { ArrowUpRight, Bot, Cpu, Eye, EyeOff, Lock, Moon, QrCode, ShieldAlert, Sun } from 'lucide-vue-next'
 import { api } from '../../api/client'
 import { connectSse, refreshAll, store, toast, toggleTheme } from '../../stores/app'
+import AspLogoMark from './AspLogoMark.vue'
 
 const loginUser = ref('admin')
 const loginPass = ref('')
@@ -48,7 +49,7 @@ async function doLogin() {
     if (store.authenticated) {
       store.workspaceReady = true
       connectSse()
-      toast('已进入 TG-Hub 控制台', 'success')
+      toast('已进入 Asp 控制台', 'success')
     }
   } catch (e: any) {
     loginError.value = e?.message || '用户名或密码不正确'
@@ -78,20 +79,10 @@ async function doLogin() {
 
           <div class="relative flex items-center justify-between">
             <div class="flex items-center gap-3">
-              <div
-                class="flex h-10 w-10 items-center justify-center rounded-[11px] bg-[var(--ink-field)] text-[var(--ink-field-text)] shadow-sm ring-1 ring-black/10 dark:ring-white/15"
-              >
-                <svg viewBox="0 0 24 24" class="h-5 w-5" fill="none">
-                  <path
-                    d="M4.5 12.1L19.4 6.2c.65-.26 1.3.36 1.04 1.02l-4.35 12.6c-.2.64-1.02.83-1.5.36l-3.8-3.15-2.35 2.25c-.36.35-.98.1-.98-.42v-3.5l8.7-6.5-9.75 5.2-1.91-.95c-.55-.28-.45-1.1.1-.01z"
-                    fill="currentColor"
-                  />
-                  <circle cx="19.5" cy="5.5" r="2.2" fill="var(--accent)" />
-                </svg>
-              </div>
+              <AspLogoMark size="lg" />
               <div>
                 <div class="flex items-center gap-2">
-                  <span class="text-[15px] font-bold tracking-[-0.02em] text-[var(--ink)]">TG-Hub</span>
+                  <span class="text-[16px] font-bold tracking-[-0.03em] text-[var(--ink)]">Asp</span>
                   <span class="badge badge-blue !py-0.5 !text-[10.5px]">Self-Hosted</span>
                 </div>
                 <div class="text-[11.5px] text-[var(--muted)]">Telegram 多账号矩阵运营与私域客服中台</div>

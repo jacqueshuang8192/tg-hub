@@ -2773,7 +2773,7 @@ pub fn compute_risk_attribution_report(
 pub fn render_executive_report_markdown(r: &RiskAttributionReport) -> String {
     let mut md = String::with_capacity(2048);
     md.push_str(&format!(
-        "# TG-TOOL 全渠道经营复盘报告（近 {} 天）\n\n",
+        "# Asp 全渠道经营复盘报告（近 {} 天）\n\n",
         r.days
     ));
     md.push_str(&format!("> 生成时间：{}\n\n", r.generated_at));

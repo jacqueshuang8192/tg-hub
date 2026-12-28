@@ -265,7 +265,7 @@ function exportCurrentThreadTxt() {
     return toast('当前会话暂无可导出的消息记录', 'info')
   }
   const header = [
-    `# TG-Hub Bot 客服对话导出`,
+    `# Asp Bot 客服对话导出`,
     `# 客户: ${t.chat_title}${t.username ? ` (@${t.username})` : ''} [ID: ${t.chat_id}]`,
     `# 接待 Bot: ${t.bot_name || props.botName || t.bot_id}`,
     `# 导出时间: ${new Date().toISOString()}`,

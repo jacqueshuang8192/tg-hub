@@ -443,7 +443,7 @@ const inboxLoadedOnce = ref(false)
 let inboxPollTimer: ReturnType<typeof setInterval> | null = null
 let lastInboxSnapshotKeys = new Set<string>()
 let sharedAudioCtx: AudioContext | null = null
-const BASE_DOC_TITLE = 'TG-Hub · 电报运营控制台'
+const BASE_DOC_TITLE = 'Asp · 电报运营控制台'
 
 function readStoredBool(key: string, fallback: boolean): boolean {
   try {
@@ -1362,7 +1362,7 @@ async function loadUnifiedInbox(silent = false) {
               freshItems.length > 1 ? `（另有 ${freshItems.length - 1} 条新会话）` : ''
             }`
         try {
-          const notif = new Notification(title, { body, tag: 'tg-hub-inbox-alert' })
+          const notif = new Notification(title, { body, tag: 'asp-inbox-alert' })
           notif.onclick = () => {
             window.focus()
             notif.close()

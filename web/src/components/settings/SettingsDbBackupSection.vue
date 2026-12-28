@@ -395,7 +395,7 @@ async function downloadBackup() {
   try {
     const res = await downloadAuthenticatedFile(
       '/api/system/backup',
-      `tg-panel-backup-${Date.now()}.zip`,
+      `asp-backup-${Date.now()}.zip`,
     )
     if (!isUnmounted) toast(`已导出整库备份 ${res.filename}`, 'success')
   } catch (e: any) {

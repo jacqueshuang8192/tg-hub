@@ -13182,7 +13182,7 @@ pub async fn test_bot_webhook_endpoint(
     let mut req = client
         .post(clean_url)
         .timeout(Duration::from_secs(8))
-        .header("User-Agent", "TG-Panel-Webhook-Probe/1.0")
+        .header("User-Agent", "Asp-Webhook-Probe/1.0")
         .json(&json!({
             "update_id": 0,
             "_tg_panel_probe": true
