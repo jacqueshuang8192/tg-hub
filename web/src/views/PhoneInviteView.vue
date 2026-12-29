@@ -84,7 +84,9 @@ const resolveBatchSize = ref<number>(15)
 const resolveInterval = ref<number>(12)
 const resolveIntervalMax = ref<number | ''>(25)
 const resolveDailyLimit = ref<number>(100)
+const resolveLookupMode = ref<'import_contacts' | 'resolve_phone'>('import_contacts')
 const resolveCleanupContacts = ref(true)
+const resolveResetSaved = ref(true)
 const resolveAutoSaveLeads = ref(false)
 const resolveLeadTag = ref('手机号筛号')
 const resolveStandbyTag = ref('')
@@ -135,12 +137,87 @@ function parseRawLines(text: string): string[] {
     .filter(Boolean)
 }
 
+/**
+ * 解析标准及国内常见变体 vCard (.vcf) 通讯录文件，自动提取去重后的 E.164 国际手机号：
+ * - 兼容 RFC 6350 折行、多 TEL 行与完整国际号；
+ * - 兼容导出工具常见的 `TEL;CELL:+86` 仅存区号、真实手机号存放在 `FN:` / `N:` 的格式；
+ * - 兼容无 `TEL` 行但 `FN:` 为 10–15 位纯数字国际号（如英国 `447...`）的名片。
+ */
+function extractPhonesFromVcf(raw: string, defaultCc: string): string[] {
+  const unfolded = raw.replace(/\r?\n[ \t]/g, '')
+  const cards = unfolded.split(/BEGIN:VCARD/i).slice(1)
+  const fallbackCcDigits = (defaultCc || '').replace(/\D/g, '')
+  const seen = new Set<string>()
+  const out: string[] = []
+
+  const pushClean = (candidate: string) => {
+    const clean = candidate.trim()
+    if (!/^\+[1-9]\d{6,14}$/.test(clean)) return
+    if (!seen.has(clean)) {
+      seen.add(clean)
+      out.push(clean)
+    }
+  }
+
+  for (const card of cards) {
+    const lines = card
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+    const fn = (lines.find((l) => /^FN[:;]/i.test(l)) || '').replace(/^FN[^:]*:/i, '').trim()
+    const n = (lines.find((l) => /^N[:;]/i.test(l)) || '')
+      .replace(/^N[^:]*:/i, '')
+      .split(';')
+      .join('')
+      .trim()
+    const tels = lines
+      .filter((l) => /^TEL[:;]/i.test(l))
+      .map((l) => l.replace(/^TEL[^:]*:/i, '').trim())
+
+    if (tels.length === 0) {
+      if (/^\+?\d{10,15}$/.test(fn)) {
+        const d = fn.replace(/\D/g, '')
+        pushClean(`+${d}`)
+      }
+      continue
+    }
+
+    for (const t of tels) {
+      const td = t.replace(/\D/g, '')
+      if (td.length >= 7) {
+        if (t.startsWith('+')) {
+          pushClean(`+${td}`)
+        } else if (td.startsWith('00') && td.length >= 9) {
+          pushClean(`+${td.slice(2)}`)
+        } else if (fallbackCcDigits) {
+          const local =
+            td.startsWith(fallbackCcDigits) && td.length >= fallbackCcDigits.length + 7
+              ? td
+              : `${fallbackCcDigits}${td.replace(/^0+/, '')}`
+          pushClean(`+${local}`)
+        } else {
+          pushClean(`+${td}`)
+        }
+      } else if (/^\+?\d{1,4}$/.test(t)) {
+        const cc = t.startsWith('+') ? t : `+${t}`
+        const local = (fn || n).replace(/\D/g, '').replace(/^0+/, '')
+        if (local.length >= 6) pushClean(`${cc}${local}`)
+      }
+    }
+  }
+  return out
+}
+
+function isVcfFile(file: File, content: string): boolean {
+  return /\.vcf$/i.test(file.name) || /BEGIN:VCARD/i.test(content.slice(0, 512))
+}
+
 function onLoadPhoneFile(ev: Event) {
   const input = ev.target as HTMLInputElement
   const file = input.files?.[0]
   if (!file) return
-  if (file.size > 5 * 1024 * 1024) {
-    toast('文件大小不能超过 5MB', 'error')
+  if (file.size > 10 * 1024 * 1024) {
+    toast('文件大小不能超过 10MB', 'error')
     input.value = ''
     return
   }
@@ -148,11 +225,25 @@ function onLoadPhoneFile(ev: Event) {
   reader.onload = () => {
     const content = typeof reader.result === 'string' ? reader.result : ''
     if (content.trim()) {
-      resolvePhonesRaw.value = resolvePhonesRaw.value.trim()
-        ? `${resolvePhonesRaw.value.trim()}\n${content.trim()}`
-        : content.trim()
-      phonePrecheck.value = null
-      toast(`已载入 ${parseRawLines(content).length} 行手机号`, 'success')
+      if (isVcfFile(file, content)) {
+        const extracted = extractPhonesFromVcf(content, resolveDefaultCc.value || '+86')
+        if (extracted.length === 0) {
+          toast('未在该 VCF 通讯录文件中解析到有效手机号', 'error')
+        } else {
+          const joined = extracted.join('\n')
+          resolvePhonesRaw.value = resolvePhonesRaw.value.trim()
+            ? `${resolvePhonesRaw.value.trim()}\n${joined}`
+            : joined
+          phonePrecheck.value = null
+          toast(`已从 VCF 通讯录自动提取 ${extracted.length} 个去重国际手机号`, 'success')
+        }
+      } else {
+        resolvePhonesRaw.value = resolvePhonesRaw.value.trim()
+          ? `${resolvePhonesRaw.value.trim()}\n${content.trim()}`
+          : content.trim()
+        phonePrecheck.value = null
+        toast(`已载入 ${parseRawLines(content).length} 行手机号`, 'success')
+      }
     }
     input.value = ''
   }
@@ -195,13 +286,16 @@ async function startPhoneResolve() {
     resolveIntervalMax.value === '' || resolveIntervalMax.value === null
       ? null
       : Math.max(baseIv, Math.min(3600, Math.floor(Number(resolveIntervalMax.value) || baseIv)))
-  const batchSz = Math.max(1, Math.min(50, Math.floor(Number(resolveBatchSize.value) || 15)))
+  const isDirectResolve = resolveLookupMode.value === 'resolve_phone'
+  const batchSz = isDirectResolve
+    ? 1
+    : Math.max(1, Math.min(50, Math.floor(Number(resolveBatchSize.value) || 15)))
   const dailyLim = Math.max(0, Math.min(5000, Math.floor(Number(resolveDailyLimit.value) || 0)))
 
   const ok = await askConfirm({
-    title: '确认启动批量手机号转 TG UID 任务',
-    message: `查号轮询池：${ids.length} 个账号\n待解析行数：${lines.length} 行（后端自动 E.164 去重）\n单批查号数：${batchSz} 条 · 间隔 ${baseIv}${maxIv ? `–${maxIv}` : ''} 秒\n单号上限：${dailyLim > 0 ? `${dailyLim} 条` : '不限'} · 清理临时通讯录：${resolveCleanupContacts.value ? '开启' : '保留联系人'}`,
-    confirmText: '开始批量筛号',
+    title: isDirectResolve ? '确认启动单号直查 TG UID 任务' : '确认启动批量手机号转 TG UID 任务',
+    message: `查号轮询池：${ids.length} 个账号 · 模式：${isDirectResolve ? 'contacts.resolvePhone（逐条直查，零通讯录写入）' : 'contacts.importContacts（批量同步通讯录）'}\n待解析行数：${lines.length} 行（后端自动 E.164 去重）\n单批查号数：${batchSz} 条 · 间隔 ${baseIv}${maxIv ? `–${maxIv}` : ''} 秒\n单号上限：${dailyLim > 0 ? `${dailyLim} 条` : '不限'}${isDirectResolve ? '' : ` · 通讯录清痕：${resolveCleanupContacts.value ? (resolveResetSaved.value ? '删联系人 + 云端 resetSaved' : '仅删本批联系人') : '保留联系人'}`}`,
+    confirmText: '开始筛号',
   })
   if (!ok || isUnmounted) return
 
@@ -216,7 +310,9 @@ async function startPhoneResolve() {
       interval: baseIv,
       interval_max: maxIv,
       daily_limit_per_account: dailyLim,
+      lookup_mode: resolveLookupMode.value,
       cleanup_contacts: resolveCleanupContacts.value,
+      reset_saved_contacts: resolveResetSaved.value,
       auto_save_leads: resolveAutoSaveLeads.value,
       lead_tag: resolveLeadTag.value.trim() || '手机号筛号',
       standby_tag: resolveStandbyTag.value,
@@ -248,7 +344,9 @@ const selectedResolveTask = computed(
 )
 const resolveResultsResp = ref<PhoneResolveResultsResponse | null>(null)
 const loadingResults = ref(false)
-const resultsFilter = ref<'all' | 'matched' | 'with_username' | 'uid_only' | 'not_found' | 'failed'>('all')
+const resultsFilter = ref<
+  'all' | 'matched' | 'with_username' | 'uid_only' | 'popular' | 'not_found' | 'failed'
+>('all')
 const resultsSearch = ref('')
 const savingLeads = ref(false)
 const saveLeadsTag = ref('手机号筛号')
@@ -292,6 +390,12 @@ const filteredResolveRows = computed<PhoneResolveResultRecord[]>(() => {
       return false
     }
     if (resultsFilter.value === 'uid_only' && !(r.status === 'matched' && !r.username.trim())) {
+      return false
+    }
+    if (
+      resultsFilter.value === 'popular' &&
+      !(r.status === 'not_found' && (r.popular_importers || 0) > 0)
+    ) {
       return false
     }
     if (resultsFilter.value === 'not_found' && r.status !== 'not_found') return false
@@ -542,8 +646,8 @@ function onLoadInviteFile(ev: Event) {
   const input = ev.target as HTMLInputElement
   const file = input.files?.[0]
   if (!file) return
-  if (file.size > 5 * 1024 * 1024) {
-    toast('文件大小不能超过 5MB', 'error')
+  if (file.size > 10 * 1024 * 1024) {
+    toast('文件大小不能超过 10MB', 'error')
     input.value = ''
     return
   }
@@ -551,11 +655,25 @@ function onLoadInviteFile(ev: Event) {
   reader.onload = () => {
     const content = typeof reader.result === 'string' ? reader.result : ''
     if (content.trim()) {
-      inviteTargetsRaw.value = inviteTargetsRaw.value.trim()
-        ? `${inviteTargetsRaw.value.trim()}\n${content.trim()}`
-        : content.trim()
-      invitePrecheck.value = null
-      toast(`已载入 ${parseRawLines(content).length} 行拉群目标`, 'success')
+      if (isVcfFile(file, content)) {
+        const extracted = extractPhonesFromVcf(content, resolveDefaultCc.value || '+86')
+        if (extracted.length === 0) {
+          toast('未在该 VCF 文件中解析到有效手机号', 'error')
+        } else {
+          const joined = extracted.join('\n')
+          inviteTargetsRaw.value = inviteTargetsRaw.value.trim()
+            ? `${inviteTargetsRaw.value.trim()}\n${joined}`
+            : joined
+          invitePrecheck.value = null
+          toast(`已从 VCF 通讯录提取 ${extracted.length} 个国际手机号作为拉群目标`, 'success')
+        }
+      } else {
+        inviteTargetsRaw.value = inviteTargetsRaw.value.trim()
+          ? `${inviteTargetsRaw.value.trim()}\n${content.trim()}`
+          : content.trim()
+        invitePrecheck.value = null
+        toast(`已载入 ${parseRawLines(content).length} 行拉群目标`, 'success')
+      }
     }
     input.value = ''
   }
@@ -858,10 +976,10 @@ onBeforeUnmount(() => {
             <div class="flex items-center gap-1.5">
               <label class="btn btn-xs cursor-pointer">
                 <Upload class="h-3 w-3" />
-                载入 TXT/CSV
+                载入 TXT/CSV/VCF
                 <input
                   type="file"
-                  accept=".txt,.csv,text/plain,text/csv"
+                  accept=".txt,.csv,.vcf,text/plain,text/csv,text/vcard,text/x-vcard"
                   class="hidden"
                   @change="onLoadPhoneFile"
                 />
@@ -949,11 +1067,58 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
+          <!-- 查号接口模式切换 -->
+          <div class="space-y-1.5">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-[11px] font-medium text-[var(--muted)]">MTProto 查号接口模式</span>
+              <span class="text-[10.5px] text-[var(--muted)]">
+                {{ resolveLookupMode === 'resolve_phone' ? '零通讯录写入 · 单号直查' : '批量高效 · 支持圈内热度' }}
+              </span>
+            </div>
+            <div class="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                class="rounded-[7px] border px-2.5 py-1.5 text-left text-xs transition-colors"
+                :class="
+                  resolveLookupMode === 'import_contacts'
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] font-semibold text-[var(--accent)]'
+                    : 'border-[var(--line-subtle)] bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:text-[var(--ink)]'
+                "
+                @click="resolveLookupMode = 'import_contacts'"
+              >
+                <div>批量同步通讯录（推荐）</div>
+                <div class="mt-0.5 text-[10px] font-normal opacity-75">importContacts · 多条并发</div>
+              </button>
+              <button
+                type="button"
+                class="rounded-[7px] border px-2.5 py-1.5 text-left text-xs transition-colors"
+                :class="
+                  resolveLookupMode === 'resolve_phone'
+                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] font-semibold text-[var(--accent)]'
+                    : 'border-[var(--line-subtle)] bg-[var(--surface-alt)] text-[var(--ink-secondary)] hover:text-[var(--ink)]'
+                "
+                @click="resolveLookupMode = 'resolve_phone'"
+              >
+                <div>单号直查（零写入）</div>
+                <div class="mt-0.5 text-[10px] font-normal opacity-75">resolvePhone · 适合小批量</div>
+              </button>
+            </div>
+          </div>
+
           <!-- 策略与风控参数 -->
           <div class="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
             <div>
-              <label class="mb-1 block text-[11px] font-medium text-[var(--muted)]">单批查号 (1–50)</label>
-              <input v-model.number="resolveBatchSize" type="number" min="1" max="50" class="input mono text-xs" />
+              <label class="mb-1 block text-[11px] font-medium text-[var(--muted)]">
+                {{ resolveLookupMode === 'resolve_phone' ? '单批固定 1 条' : '单批查号 (1–50)' }}
+              </label>
+              <input
+                v-model.number="resolveBatchSize"
+                type="number"
+                min="1"
+                max="50"
+                :disabled="resolveLookupMode === 'resolve_phone'"
+                class="input mono text-xs disabled:opacity-50"
+              />
             </div>
             <div>
               <label class="mb-1 block text-[11px] font-medium text-[var(--muted)]">批间隔最小(秒)</label>
@@ -990,15 +1155,32 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="space-y-2 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-3 text-xs">
-            <label class="flex cursor-pointer items-start gap-2">
-              <input v-model="resolveCleanupContacts" type="checkbox" class="mt-0.5" />
-              <span>
-                <span class="font-medium text-[var(--ink)]">每批查完自动清理临时通讯录联系人</span>
-                <span class="block text-[11px] text-[var(--muted)]">
-                  避免占满 Telegram 5000 联系人上限；若马上用同一批查号账号拉纯 UID 进群，可先取消勾选以保留联系人关系。
+            <template v-if="resolveLookupMode === 'import_contacts'">
+              <label class="flex cursor-pointer items-start gap-2">
+                <input v-model="resolveCleanupContacts" type="checkbox" class="mt-0.5" />
+                <span>
+                  <span class="font-medium text-[var(--ink)]">每批查完自动清理临时通讯录（deleteContacts + deleteByPhones）</span>
+                  <span class="block text-[11px] text-[var(--muted)]">
+                    同时删掉已匹配联系人和本批上传号码；若马上用同一批查号账号拉纯 UID 进群，可先取消勾选。
+                  </span>
                 </span>
-              </span>
-            </label>
+              </label>
+              <label
+                v-if="resolveCleanupContacts"
+                class="flex cursor-pointer items-start gap-2 pl-5"
+              >
+                <input v-model="resolveResetSaved" type="checkbox" class="mt-0.5" />
+                <span>
+                  <span class="font-medium text-[var(--ink)]">任务结束执行云端 resetSaved 彻底清痕（推荐）</span>
+                  <span class="block text-[11px] text-[var(--muted)]">
+                    清空 Telegram 云端未注册通讯录残留队列，显著降低长期查号触发 retry_contacts 频控的概率。
+                  </span>
+                </span>
+              </label>
+            </template>
+            <div v-else class="text-[11px] text-[var(--muted)]">
+              当前为 <code class="mono">contacts.resolvePhone</code> 直查模式：不会写入账号通讯录，建议保持较长间隔（≥ 15s）并配合多号轮询。
+            </div>
             <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
               <label class="flex cursor-pointer items-center gap-2">
                 <input v-model="resolveAutoSaveLeads" type="checkbox" />
@@ -1237,6 +1419,10 @@ onBeforeUnmount(() => {
                 { key: 'matched', label: '已匹配' },
                 { key: 'with_username', label: '有 @用户名' },
                 { key: 'uid_only', label: '仅纯 UID' },
+                {
+                  key: 'popular',
+                  label: `圈内活跃${(resolveResultsResp?.summary.popular_not_found || 0) > 0 ? ` (${resolveResultsResp?.summary.popular_not_found})` : ''}`,
+                },
                 { key: 'not_found', label: '未注册/隐藏' },
                 { key: 'failed', label: '失败' },
               ]"
@@ -1335,25 +1521,34 @@ onBeforeUnmount(() => {
                   {{ r.last_seen_label || '-' }}
                 </td>
                 <td class="whitespace-nowrap px-3 py-2">
-                  <span
-                    class="badge"
-                    :class="
-                      r.status === 'matched'
-                        ? 'badge-green'
-                        : r.status === 'not_found'
-                          ? 'badge-gray'
-                          : 'badge-amber'
-                    "
-                    :title="r.note"
-                  >
-                    {{
-                      r.status === 'matched'
-                        ? '已注册'
-                        : r.status === 'not_found'
-                          ? '未注册/隐藏'
-                          : '频控失败'
-                    }}
-                  </span>
+                  <div class="flex flex-wrap items-center gap-1">
+                    <span
+                      class="badge"
+                      :class="
+                        r.status === 'matched'
+                          ? 'badge-green'
+                          : r.status === 'not_found'
+                            ? 'badge-gray'
+                            : 'badge-amber'
+                      "
+                      :title="r.note"
+                    >
+                      {{
+                        r.status === 'matched'
+                          ? '已注册'
+                          : r.status === 'not_found'
+                            ? '未注册/隐藏'
+                            : '频控失败'
+                      }}
+                    </span>
+                    <span
+                      v-if="(r.popular_importers || 0) > 0"
+                      class="badge badge-blue !px-1.5 !py-0 text-[10px] tabular-nums"
+                      :title="`该号码被 ${r.popular_importers} 位 Telegram 用户的通讯录保存过`"
+                    >
+                      被 {{ r.popular_importers }} 人存过
+                    </span>
+                  </div>
                 </td>
                 <td class="max-w-[140px] truncate px-3 py-2 text-[11px] text-[var(--muted)]">
                   {{ r.resolved_by_account_label || '-' }}
@@ -1515,10 +1710,10 @@ onBeforeUnmount(() => {
               </button>
               <label class="btn btn-xs cursor-pointer">
                 <Upload class="h-3 w-3" />
-                载入 TXT/CSV
+                载入 TXT/CSV/VCF
                 <input
                   type="file"
-                  accept=".txt,.csv,text/plain,text/csv"
+                  accept=".txt,.csv,.vcf,text/plain,text/csv,text/vcard,text/x-vcard"
                   class="hidden"
                   @change="onLoadInviteFile"
                 />

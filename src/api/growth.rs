@@ -29,8 +29,9 @@ use crate::tasks::workers::{
     PhoneResolveTaskConfig, PostEngageTaskConfig, SpamAppealTaskConfig, TextReplacementRule,
     apply_relay_body_pipeline, combine_relay_affixes, extract_clean_username,
     find_bot_relay_self_loop_with_storage, fit_relay_text_with_affixes,
-    normalize_bot_relay_targets, parse_batch_phone_targets, parse_invite_target_entry,
-    render_relay_footer, should_skip_relay_content_ext, validate_relay_replacements,
+    normalize_bot_relay_targets, normalize_phone_resolve_lookup_mode, parse_batch_phone_targets,
+    parse_invite_target_entry, render_relay_footer, should_skip_relay_content_ext,
+    validate_relay_replacements,
 };
 use crate::telegram::bot_ops::validate_inline_buttons;
 use crate::telegram::parser::parse_message_link;
@@ -1483,14 +1484,22 @@ pub struct StartPhoneResolveReq {
     pub interval_max: Option<u64>,
     #[serde(default = "default_pr_req_limit")]
     pub daily_limit_per_account: usize,
+    #[serde(default = "default_pr_req_mode")]
+    pub lookup_mode: String,
     #[serde(default = "default_true_req")]
     pub cleanup_contacts: bool,
+    #[serde(default = "default_true_req")]
+    pub reset_saved_contacts: bool,
     #[serde(default)]
     pub auto_save_leads: bool,
     #[serde(default)]
     pub lead_tag: String,
     #[serde(default)]
     pub standby_tag: String,
+}
+
+fn default_pr_req_mode() -> String {
+    "import_contacts".to_string()
 }
 
 fn default_pr_req_batch() -> usize {
@@ -1567,7 +1576,12 @@ pub async fn start_phone_resolve_task(
         .filter(|c| c.is_ascii_digit() || *c == '+')
         .take(8)
         .collect();
-    let batch_size = req.batch_size.clamp(1, 50);
+    let lookup_mode = normalize_phone_resolve_lookup_mode(&req.lookup_mode).to_string();
+    let batch_size = if lookup_mode == "resolve_phone" {
+        1
+    } else {
+        req.batch_size.clamp(1, 50)
+    };
     let interval = req.interval.clamp(2, 3600);
     let interval_max = req
         .interval_max
@@ -1585,7 +1599,9 @@ pub async fn start_phone_resolve_task(
         interval,
         interval_max,
         daily_limit_per_account,
+        lookup_mode: lookup_mode.clone(),
         cleanup_contacts: req.cleanup_contacts,
+        reset_saved_contacts: req.reset_saved_contacts,
         auto_save_leads: req.auto_save_leads,
         lead_tag,
         standby_tag,
@@ -1603,7 +1619,13 @@ pub async fn start_phone_resolve_task(
                 .to_string()
         })
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("手机号转 TG UID ({total}个)"));
+        .unwrap_or_else(|| {
+            if lookup_mode == "resolve_phone" {
+                format!("手机号直查 TG UID ({total}个)")
+            } else {
+                format!("手机号转 TG UID ({total}个)")
+            }
+        });
 
     let task = state.tasks.start_task(
         name.clone(),
@@ -1616,7 +1638,14 @@ pub async fn start_phone_resolve_task(
         "-",
         "创建手机号转UID任务",
         "成功",
-        &format!("{name} · {acc_cnt} 号轮询 · 每批 {batch_size} 条"),
+        &format!(
+            "{name} · {acc_cnt} 号轮询 · 模式 {} · 每批 {batch_size} 条",
+            if lookup_mode == "resolve_phone" {
+                "resolvePhone直查"
+            } else {
+                "importContacts批量"
+            }
+        ),
         &principal.username,
     );
     Ok(Json(task))
@@ -1635,6 +1664,10 @@ fn filter_phone_resolve_rows(
         "uid_only" => rows
             .into_iter()
             .filter(|r| r.status == "matched" && r.username.trim().is_empty())
+            .collect(),
+        "popular" => rows
+            .into_iter()
+            .filter(|r| r.status == "not_found" && r.popular_importers > 0)
             .collect(),
         "not_found" => rows.into_iter().filter(|r| r.status == "not_found").collect(),
         "failed" => rows.into_iter().filter(|r| r.status == "failed").collect(),
@@ -1666,6 +1699,7 @@ pub async fn get_phone_resolve_results_handler(
     let mut with_username = 0usize;
     let mut uid_only = 0usize;
     let mut not_found = 0usize;
+    let mut popular_not_found = 0usize;
     let mut failed = 0usize;
     for r in &rows {
         match r.status.as_str() {
@@ -1677,7 +1711,12 @@ pub async fn get_phone_resolve_results_handler(
                     with_username += 1;
                 }
             }
-            "not_found" => not_found += 1,
+            "not_found" => {
+                not_found += 1;
+                if r.popular_importers > 0 {
+                    popular_not_found += 1;
+                }
+            }
             _ => failed += 1,
         }
     }
@@ -1692,6 +1731,7 @@ pub async fn get_phone_resolve_results_handler(
             "with_username": with_username,
             "uid_only": uid_only,
             "not_found": not_found,
+            "popular_not_found": popular_not_found,
             "failed": failed,
         },
         "results": rows,
@@ -1765,14 +1805,14 @@ pub async fn export_phone_resolve_results_handler(
     }
 
     let mut csv = String::from(
-        "\u{feff}phone,user_id,access_hash,username,name,premium,activity,status,resolved_by,note,resolved_at\n",
+        "\u{feff}phone,user_id,access_hash,username,name,premium,activity,popular_importers,status,resolved_by,note,resolved_at\n",
     );
     let count = filtered.len();
     for r in &filtered {
         let uid_s = r.user_id.map(|v| v.to_string()).unwrap_or_default();
         let ah_s = r.access_hash.as_deref().unwrap_or("");
         csv.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{},{},{},{},{}\n",
             csv_escape_cell(&r.phone),
             uid_s,
             csv_escape_cell(ah_s),
@@ -1780,6 +1820,7 @@ pub async fn export_phone_resolve_results_handler(
             csv_escape_cell(&r.name),
             if r.is_premium { "yes" } else { "no" },
             csv_escape_cell(&r.last_seen_label),
+            r.popular_importers,
             csv_escape_cell(&r.status),
             csv_escape_cell(&r.resolved_by_account_label),
             csv_escape_cell(&r.note),

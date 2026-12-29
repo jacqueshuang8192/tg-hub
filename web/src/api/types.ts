@@ -2606,6 +2606,7 @@ export interface PhoneResolveResultRecord {
   name: string
   is_premium: boolean
   last_seen_label: string
+  popular_importers?: number
   resolved_by_account_id: string
   resolved_by_account_label: string
   note: string
@@ -2633,6 +2634,7 @@ export interface PhoneResolveResultsResponse {
     with_username: number
     uid_only: number
     not_found: number
+    popular_not_found?: number
     failed: number
   }
   results: PhoneResolveResultRecord[]

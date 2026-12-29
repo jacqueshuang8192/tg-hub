@@ -678,6 +678,9 @@ pub struct PhoneResolveResultRecord {
     pub is_premium: bool,
     #[serde(default)]
     pub last_seen_label: String,
+    /// 未注册/隐藏号码在 Telegram 通讯录网络中被多少用户保存（来自 `contacts.ImportedContacts.popular_invites`）
+    #[serde(default)]
+    pub popular_importers: i32,
     #[serde(default)]
     pub resolved_by_account_id: String,
     #[serde(default)]

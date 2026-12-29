@@ -84873,8 +84873,9 @@ fn test_round576_phone_resolve_parser_storage_and_invite_multiformat_parser() {
     use crate::models::{PhoneResolveResultRecord, TaskKind};
     use crate::storage::Storage;
     use crate::tasks::workers::{
-        InviteGroupTaskConfig, InviteTargetKind, normalize_e164_phone_with_default_cc,
-        parse_batch_phone_targets, parse_invite_target_entry,
+        InviteGroupTaskConfig, InviteTargetKind, PhoneResolveTaskConfig,
+        classify_resolve_phone_rpc_not_found, normalize_e164_phone_with_default_cc,
+        normalize_phone_resolve_lookup_mode, parse_batch_phone_targets, parse_invite_target_entry,
     };
 
     // 1. TaskKind::PhoneResolve round-trip
@@ -84995,6 +84996,7 @@ fn test_round576_phone_resolve_parser_storage_and_invite_multiformat_parser() {
         name: "Alice".into(),
         is_premium: true,
         last_seen_label: "近期在线".into(),
+        popular_importers: 0,
         resolved_by_account_id: "acc_1".into(),
         resolved_by_account_label: "+10001".into(),
         note: "已注册".into(),
@@ -85009,9 +85011,10 @@ fn test_round576_phone_resolve_parser_storage_and_invite_multiformat_parser() {
         name: String::new(),
         is_premium: false,
         last_seen_label: String::new(),
+        popular_importers: 14,
         resolved_by_account_id: "acc_1".into(),
         resolved_by_account_label: "+10001".into(),
-        note: "未注册或隐私隐藏".into(),
+        note: "未注册或隐私隐藏 · 被 14 位 TG 用户存过通讯录".into(),
         resolved_at: "2026-12-29 23:55:01".into(),
     };
     st.append_phone_resolve_results("task_pr_1", &[r1.clone(), r2]).unwrap();
@@ -85025,6 +85028,24 @@ fn test_round576_phone_resolve_parser_storage_and_invite_multiformat_parser() {
     assert_eq!(loaded[0].name, "Alice Updated");
     assert_eq!(loaded[0].user_id, Some(77889900));
     assert_eq!(loaded[1].status, "not_found");
+    assert_eq!(loaded[1].popular_importers, 14);
+
+    // 5b. Lookup mode normalization, ResolvePhone RPC classifier & backward-compatible config defaults
+    assert_eq!(normalize_phone_resolve_lookup_mode("resolve_phone"), "resolve_phone");
+    assert_eq!(normalize_phone_resolve_lookup_mode("RESOLVE_PHONE"), "resolve_phone");
+    assert_eq!(normalize_phone_resolve_lookup_mode("import_contacts"), "import_contacts");
+    assert_eq!(normalize_phone_resolve_lookup_mode("anything_else"), "import_contacts");
+    assert!(classify_resolve_phone_rpc_not_found("PHONE_NOT_OCCUPIED").is_some());
+    assert!(classify_resolve_phone_rpc_not_found("PHONE_NUMBER_INVALID").is_some());
+    assert!(classify_resolve_phone_rpc_not_found("FLOOD_WAIT_30").is_none());
+    let legacy_pr: PhoneResolveTaskConfig = serde_json::from_value(serde_json::json!({
+        "account_ids": ["acc_1"],
+        "phones": ["+8613800138000"]
+    }))
+    .unwrap();
+    assert_eq!(legacy_pr.lookup_mode, "import_contacts");
+    assert!(legacy_pr.cleanup_contacts);
+    assert!(legacy_pr.reset_saved_contacts);
 
     st.delete_phone_resolve_results("task_pr_1").unwrap();
     assert!(st.list_phone_resolve_results("task_pr_1").unwrap().is_empty());

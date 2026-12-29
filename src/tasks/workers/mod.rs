@@ -87,10 +87,13 @@ pub use growth_ops_tasks::{
     CleanDialogsTaskConfig, InviteGroupTaskConfig, PostEngageTaskConfig, SpamAppealTaskConfig,
 };
 pub use phone_resolve_tasks::{
-    InviteTargetKind, PhoneResolveTaskConfig, parse_batch_phone_targets, parse_invite_target_entry,
+    InviteTargetKind, PhoneResolveTaskConfig, normalize_phone_resolve_lookup_mode,
+    parse_batch_phone_targets, parse_invite_target_entry,
 };
 #[cfg(test)]
-pub(crate) use phone_resolve_tasks::normalize_e164_phone_with_default_cc;
+pub(crate) use phone_resolve_tasks::{
+    classify_resolve_phone_rpc_not_found, normalize_e164_phone_with_default_cc,
+};
 pub(crate) use growth_ops_tasks::{dedup_account_ids_ordered, extract_clean_username, parse_invite_group_id};
 #[cfg(test)]
 pub(crate) use growth_ops_tasks::{

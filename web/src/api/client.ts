@@ -2465,7 +2465,9 @@ export const api = {
     interval?: number
     interval_max?: number | null
     daily_limit_per_account?: number
+    lookup_mode?: 'import_contacts' | 'resolve_phone'
     cleanup_contacts?: boolean
+    reset_saved_contacts?: boolean
     auto_save_leads?: boolean
     lead_tag?: string
     standby_tag?: string
