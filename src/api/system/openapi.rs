@@ -2471,6 +2471,13 @@ const EXTRA_OPENAPI_OPERATIONS: &[(&str, &str, &str, &str)] = &[
     ("/omni/macros", "get", "Omnichannel", "List visible global and personal multi-action support macros"),
     ("/omni/macros", "post", "Omnichannel", "Create or update a multi-action support macro"),
     ("/omni/macros/{id}", "delete", "Omnichannel", "Delete a multi-action support macro"),
+    // Phone -> TG UID Resolver & Multi-Format Batch Group Inviter
+    ("/growth/invite/precheck", "post", "Groups & Topics", "Offline precheck and format classification (@username, +phone, TG UID) for batch group invite targets"),
+    ("/growth/phone-resolve/precheck", "post", "Direct & CRM Leads", "Offline E.164 normalization, default country code completion, and deduplication precheck for international phone numbers"),
+    ("/growth/phone-resolve", "post", "Direct & CRM Leads", "Start a multi-account round-robin international phone-to-Telegram-UID resolution task via contacts.importContacts"),
+    ("/growth/phone-resolve/{task_id}/results", "get", "Direct & CRM Leads", "Fetch structured phone-to-Telegram-UID resolution records and summary stats for a PhoneResolve task"),
+    ("/growth/phone-resolve/{task_id}/export", "get", "Direct & CRM Leads", "Export phone-to-Telegram-UID resolution results as formula-safe CSV or plain UID list"),
+    ("/growth/phone-resolve/{task_id}/save-leads", "post", "Direct & CRM Leads", "Upsert matched phone-to-Telegram-UID users into the persistent CRM lead pool"),
 ];
 
 fn extract_openapi_path_params(path: &str) -> Vec<Value> {

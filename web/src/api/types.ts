@@ -166,6 +166,7 @@ export type TaskKind =
   | 'sync_groups'
   | 'role_engage'
   | 'role_digest'
+  | 'phone_resolve'
 
 export interface TaskRecord {
   id: string
@@ -2594,6 +2595,61 @@ export interface OmniMacro {
   actions: OmniMacroAction[]
   created_at: string
   updated_at: string
+}
+
+export interface PhoneResolveResultRecord {
+  phone: string
+  status: 'matched' | 'not_found' | 'failed' | string
+  user_id: number | null
+  access_hash: string | null
+  username: string
+  name: string
+  is_premium: boolean
+  last_seen_label: string
+  resolved_by_account_id: string
+  resolved_by_account_label: string
+  note: string
+  resolved_at: string
+}
+
+export interface PhoneResolvePrecheckResult {
+  ok: boolean
+  total_lines: number
+  valid_unique: number
+  duplicate_count: number
+  invalid_count: number
+  invalid_samples: Array<{ raw: string; reason: string }>
+  clean_phones: string[]
+}
+
+export interface PhoneResolveResultsResponse {
+  ok: boolean
+  task_id: string
+  task_name: string
+  task_status: string
+  summary: {
+    total: number
+    matched: number
+    with_username: number
+    uid_only: number
+    not_found: number
+    failed: number
+  }
+  results: PhoneResolveResultRecord[]
+}
+
+export interface InviteTargetsPrecheckResult {
+  ok: boolean
+  total_lines: number
+  valid_unique: number
+  usernames: number
+  phones: number
+  uids: number
+  uids_with_hash: number
+  duplicates: number
+  invalid_count: number
+  invalid_samples: Array<{ raw: string; reason: string }>
+  clean_targets: string[]
 }
 
 

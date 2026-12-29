@@ -62,6 +62,7 @@ import type {
   GroupNativeStats,
   InboxAgentInfo,
   InboxSummaryResult,
+  InviteTargetsPrecheckResult,
   JoinRequestItem,
   JoinedGroupInfo,
   KnowledgeBaseEntry,
@@ -79,6 +80,8 @@ import type {
   PanelUser,
   PendingAutoDeleteItem,
   PendingBotAutoDeleteItem,
+  PhoneResolvePrecheckResult,
+  PhoneResolveResultsResponse,
   ProxyPoolItem,
   ProxyTestResult,
   ProxyType,
@@ -2432,14 +2435,61 @@ export const api = {
   startInviteTask: (payload: {
     name?: string
     account_ids: string[]
-    group_link: string
+    group_link?: string
+    group_links?: string[]
     targets: string[]
     interval?: number
     interval_max?: number | null
     daily_limit_per_account?: number
     standby_tag?: string
+    cleanup_imported_contacts?: boolean
+    fallback_dm_text?: string
   }) =>
     request<TaskRecord>('/api/groups/invite', { method: 'POST', body: JSON.stringify(payload) }),
+  precheckInviteTargets: (payload: { targets: string[] }) =>
+    request<InviteTargetsPrecheckResult>('/api/growth/invite/precheck', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  precheckPhoneResolve: (payload: { phones: string[]; default_country_code?: string }) =>
+    request<PhoneResolvePrecheckResult>('/api/growth/phone-resolve/precheck', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  startPhoneResolveTask: (payload: {
+    name?: string
+    account_ids: string[]
+    phones: string[]
+    default_country_code?: string
+    batch_size?: number
+    interval?: number
+    interval_max?: number | null
+    daily_limit_per_account?: number
+    cleanup_contacts?: boolean
+    auto_save_leads?: boolean
+    lead_tag?: string
+    standby_tag?: string
+  }) =>
+    request<TaskRecord>('/api/growth/phone-resolve', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  getPhoneResolveResults: (taskId: string) =>
+    request<PhoneResolveResultsResponse>(
+      `/api/growth/phone-resolve/${encodeURIComponent(taskId)}/results`,
+    ),
+  exportPhoneResolveUrl: (taskId: string, format: 'csv' | 'uids' = 'csv', filter = 'all') => {
+    const qs = new URLSearchParams({ format, filter })
+    return `/api/growth/phone-resolve/${encodeURIComponent(taskId)}/export?${qs.toString()}`
+  },
+  savePhoneResolveToLeads: (
+    taskId: string,
+    payload: { tag?: string; phones?: string[] },
+  ) =>
+    request<{ ok: boolean; saved: number; tag: string }>(
+      `/api/growth/phone-resolve/${encodeURIComponent(taskId)}/save-leads`,
+      { method: 'POST', body: JSON.stringify(payload) },
+    ),
   startLeaveTask: (payload: {
     name?: string
     targets: BroadcastTarget[]

@@ -1915,11 +1915,14 @@ pub fn start_account_role_task_with_seed(
             let cfg = InviteGroupTaskConfig {
                 account_ids: healthy_ids,
                 group_link,
+                group_links: Vec::new(),
                 targets,
                 interval: role.invite_interval_secs.clamp(5, 3600),
                 interval_max: None,
                 daily_limit_per_account: role.invite_daily_limit.min(200),
                 standby_tag: effective_inv_standby,
+                cleanup_imported_contacts: true,
+                fallback_dm_text: String::new(),
             };
             let mut cfg_val = serde_json::to_value(cfg)
                 .map_err(|e| AppError::internal(format!("序列化拉群角色配置失败: {e}")))?;

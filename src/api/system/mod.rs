@@ -764,7 +764,7 @@ pub(crate) fn ensure_task_mutation_allowed(
     Ok(())
 }
 
-fn ensure_task_record_allowed(
+pub(crate) fn ensure_task_record_allowed(
     state: &AppState,
     principal: &AuthPrincipal,
     task: &TaskRecord,
@@ -782,7 +782,11 @@ fn ensure_task_record_allowed(
     Ok(())
 }
 
-fn ensure_task_id_allowed(state: &AppState, principal: &AuthPrincipal, id: &str) -> AppResult<()> {
+pub(crate) fn ensure_task_id_allowed(
+    state: &AppState,
+    principal: &AuthPrincipal,
+    id: &str,
+) -> AppResult<()> {
     if principal.role == "admin" {
         return Ok(());
     }

@@ -26,6 +26,7 @@ import {
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
+  Phone,
   Radio,
   RefreshCw,
   Repeat,
@@ -74,6 +75,7 @@ const DirectView = defineAsyncComponent(() => import('./views/DirectView.vue'))
 const GroupDirectoryView = defineAsyncComponent(() => import('./views/GroupDirectoryView.vue'))
 const HistoryView = defineAsyncComponent(() => import('./views/HistoryView.vue'))
 const OmnichannelView = defineAsyncComponent(() => import('./views/OmnichannelView.vue'))
+const PhoneInviteView = defineAsyncComponent(() => import('./views/PhoneInviteView.vue'))
 const JoinGroupsView = defineAsyncComponent(() => import('./views/JoinGroupsView.vue'))
 const LeadScrapeView = defineAsyncComponent(() => import('./views/LeadScrapeView.vue'))
 const LeaveGroupsView = defineAsyncComponent(() => import('./views/LeaveGroupsView.vue'))
@@ -235,6 +237,13 @@ const allNavGroups: NavGroup[] = [
   {
     title: '线索与私信',
     items: [
+      {
+        key: 'phone_invite',
+        label: '筛号与拉群',
+        subtitle: '批量国际手机号转 TG UID 筛号，以及支持 @用户名/+手机号/UID 与多群轮询的批量拉人进群',
+        icon: Phone,
+        roles: ['admin', 'operator'],
+      },
       {
         key: 'leads',
         label: '线索 CRM',
@@ -930,6 +939,11 @@ onBeforeUnmount(() => {
             @navigate="selectTab"
           />
           <LeaveGroupsView v-else-if="activeTab === 'leave'" key="leave" />
+          <PhoneInviteView
+            v-else-if="activeTab === 'phone_invite'"
+            key="phone_invite"
+            @navigate="selectTab"
+          />
           <LeadScrapeView v-else-if="activeTab === 'leads'" key="leads" @navigate="selectTab" />
           <DirectView v-else-if="activeTab === 'direct_list'" key="direct_list" mode="list" @navigate="selectTab" />
           <DirectView v-else-if="activeTab === 'direct_batch'" key="direct_batch" mode="batch" @navigate="selectTab" />

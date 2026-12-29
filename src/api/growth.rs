@@ -8,20 +8,29 @@
 use std::collections::HashSet;
 
 use axum::Json;
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Extension, Path, Query, State};
+use axum::http::header;
+use axum::response::IntoResponse;
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::api::AppState;
+use crate::api::direct::csv_escape_cell;
+use crate::api::system::ensure_task_record_allowed;
 use crate::auth::AuthPrincipal;
 use crate::error::{AppError, AppResult};
-use crate::models::{BotInlineButton, BroadcastTarget, RelayPreset, TaskKind, TaskRecord};
+use crate::models::{
+    BotInlineButton, BroadcastTarget, LeadPoolEntry, PhoneResolveResultRecord, RelayPreset,
+    TaskKind, TaskRecord,
+};
+use crate::storage::now_str;
 use crate::tasks::workers::{
-    ChannelRelayTaskConfig, CleanDialogsTaskConfig, InviteGroupTaskConfig, PostEngageTaskConfig,
-    SpamAppealTaskConfig, TextReplacementRule, apply_relay_body_pipeline, combine_relay_affixes,
-    extract_clean_username, find_bot_relay_self_loop_with_storage, fit_relay_text_with_affixes,
-    normalize_bot_relay_targets, render_relay_footer, should_skip_relay_content_ext,
-    validate_relay_replacements,
+    ChannelRelayTaskConfig, CleanDialogsTaskConfig, InviteGroupTaskConfig, InviteTargetKind,
+    PhoneResolveTaskConfig, PostEngageTaskConfig, SpamAppealTaskConfig, TextReplacementRule,
+    apply_relay_body_pipeline, combine_relay_affixes, extract_clean_username,
+    find_bot_relay_self_loop_with_storage, fit_relay_text_with_affixes,
+    normalize_bot_relay_targets, parse_batch_phone_targets, parse_invite_target_entry,
+    render_relay_footer, should_skip_relay_content_ext, validate_relay_replacements,
 };
 use crate::telegram::bot_ops::validate_inline_buttons;
 use crate::telegram::parser::parse_message_link;
@@ -1114,13 +1123,16 @@ pub async fn preview_relay_pipeline(
     })))
 }
 
-// ---------- 2. Group Member Inviter ----------
+// ---------- 2. Group Member Inviter (Multi-Format & Multi-Group Rotation) ----------
 
 #[derive(Debug, Deserialize)]
 pub struct StartInviteReq {
     pub name: Option<String>,
     pub account_ids: Vec<String>,
+    #[serde(default)]
     pub group_link: String,
+    #[serde(default)]
+    pub group_links: Vec<String>,
     pub targets: Vec<String>,
     #[serde(default = "default_inv_20")]
     pub interval: u64,
@@ -1130,6 +1142,10 @@ pub struct StartInviteReq {
     pub daily_limit_per_account: usize,
     #[serde(default)]
     pub standby_tag: String,
+    #[serde(default = "default_true_req")]
+    pub cleanup_imported_contacts: bool,
+    #[serde(default)]
+    pub fallback_dm_text: String,
 }
 
 fn default_inv_20() -> u64 {
@@ -1137,6 +1153,110 @@ fn default_inv_20() -> u64 {
 }
 fn default_inv_limit_20() -> usize {
     20
+}
+
+fn serialize_invite_target_entry(kind: &InviteTargetKind) -> String {
+    match kind {
+        InviteTargetKind::Username(u) => format!("@{u}"),
+        InviteTargetKind::Phone(p) => p.clone(),
+        InviteTargetKind::UserId {
+            uid,
+            access_hash,
+            preferred_account_id,
+        } => {
+            if access_hash.is_none() && preferred_account_id.is_none() {
+                uid.to_string()
+            } else {
+                let mut out = format!("uid:{uid}");
+                if let Some(ah) = access_hash {
+                    out.push_str(&format!(":ah:{ah}"));
+                }
+                if let Some(acc) = preferred_account_id {
+                    out.push_str(&format!(":acc:{acc}"));
+                }
+                out
+            }
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PrecheckInviteTargetsReq {
+    #[serde(default)]
+    pub targets: Vec<String>,
+}
+
+/// 离线预检批量拉群目标名单：自动识别 `@username` / `t.me/...` / `+国际手机号` / `TG UID`（含 `uid:...:ah:...:acc:...` 令牌）并去重统计。
+pub async fn precheck_invite_targets_handler(
+    Json(req): Json<PrecheckInviteTargetsReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if req.targets.len() > 20_000 {
+        return Err(AppError::bad_request("单次预检拉群目标最多支持 20000 行"));
+    }
+    let mut seen = HashSet::new();
+    let mut clean_targets = Vec::new();
+    let mut usernames = 0usize;
+    let mut phones = 0usize;
+    let mut uids = 0usize;
+    let mut uids_with_hash = 0usize;
+    let mut duplicates = 0usize;
+    let mut invalid_count = 0usize;
+    let mut invalid_samples = Vec::new();
+    let mut non_empty_lines = 0usize;
+
+    for raw in &req.targets {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        non_empty_lines += 1;
+        match parse_invite_target_entry(trimmed) {
+            Some(parsed) => {
+                let key = parsed.canonical_key();
+                if !seen.insert(key) {
+                    duplicates += 1;
+                    continue;
+                }
+                if clean_targets.len() >= 5_000 {
+                    continue;
+                }
+                match &parsed {
+                    InviteTargetKind::Username(_) => usernames += 1,
+                    InviteTargetKind::Phone(_) => phones += 1,
+                    InviteTargetKind::UserId { access_hash, .. } => {
+                        uids += 1;
+                        if access_hash.is_some() {
+                            uids_with_hash += 1;
+                        }
+                    }
+                }
+                clean_targets.push(serialize_invite_target_entry(&parsed));
+            }
+            None => {
+                invalid_count += 1;
+                if invalid_samples.len() < 15 {
+                    invalid_samples.push(json!({
+                        "raw": trimmed.chars().take(80).collect::<String>(),
+                        "reason": "无法识别为 @用户名、t.me/链接、+国际手机号或合法 TG UID"
+                    }));
+                }
+            }
+        }
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "total_lines": non_empty_lines,
+        "valid_unique": clean_targets.len(),
+        "usernames": usernames,
+        "phones": phones,
+        "uids": uids,
+        "uids_with_hash": uids_with_hash,
+        "duplicates": duplicates,
+        "invalid_count": invalid_count,
+        "invalid_samples": invalid_samples,
+        "clean_targets": clean_targets,
+    })))
 }
 
 pub async fn start_invite_task(
@@ -1150,37 +1270,70 @@ pub async fn start_invite_task(
     if req.targets.len() > 20_000 {
         return Err(AppError::bad_request("单次提交待拉入目标最多支持 20000 条"));
     }
+    if req.group_links.len() > 50 {
+        return Err(AppError::bad_request("单次提交目标群组数量过多（上限 20 个不同群组）"));
+    }
     let account_ids = dedup_growth_account_ids(&req.account_ids);
     if account_ids.is_empty() {
         return Err(AppError::bad_request("请至少选择一个用于拉人的健康操作账号"));
     }
-    let group_link = req.group_link.trim().to_string();
-    if group_link.is_empty() {
-        return Err(AppError::bad_request("请填写目标群组的 @用户名、链接或数字群 ID"));
+
+    // 合并并校验单群 `group_link` 与多群轮询 `group_links`
+    let mut raw_groups: Vec<String> = req
+        .group_links
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let primary_raw = req.group_link.trim();
+    if !primary_raw.is_empty() {
+        raw_groups.insert(0, primary_raw.to_string());
     }
-    if group_link.chars().count() > 256 {
-        return Err(AppError::bad_request("目标群组链接或标识长度不能超过 256 字符"));
+    let mut seen_groups = HashSet::new();
+    let mut group_links = Vec::new();
+    for g in raw_groups {
+        if g.chars().count() > 256 {
+            return Err(AppError::bad_request("目标群组链接或标识长度不能超过 256 字符"));
+        }
+        let dedup_key = if let Some(gid) = crate::tasks::workers::parse_invite_group_id(&g) {
+            format!("id:{gid}")
+        } else if let Some(uname) = extract_clean_username(&g) {
+            format!("u:{}", uname.to_ascii_lowercase())
+        } else {
+            return Err(AppError::bad_request(format!(
+                "目标群组标识「{g}」无效：请填写有效的公开群 @用户名、t.me/username、t.me/c/<数字ID> 或数字群 ID"
+            )));
+        };
+        if seen_groups.insert(dedup_key) {
+            group_links.push(g);
+            if group_links.len() >= 20 {
+                break;
+            }
+        }
     }
-    if crate::tasks::workers::parse_invite_group_id(&group_link).is_none()
-        && extract_clean_username(&group_link).is_none()
-    {
-        return Err(AppError::bad_request(
-            "目标群组标识无效：请填写有效的公开群 @用户名、t.me/username、t.me/c/<数字ID> 或数字群 ID",
-        ));
+    if group_links.is_empty() {
+        return Err(AppError::bad_request("请至少填写一个目标群组的 @用户名、链接或数字群 ID"));
     }
+    let group_link = group_links[0].clone();
+
     principal.ensure_scoped_existing_account_ids_access(&state.storage, &account_ids)?;
 
     let mut seen = HashSet::new();
-    let targets: Vec<String> = req
-        .targets
-        .into_iter()
-        .filter_map(|s| extract_clean_username(&s))
-        .filter(|u| seen.insert(u.to_ascii_lowercase()))
-        .take(5000)
-        .collect();
+    let mut targets = Vec::new();
+    for raw in req.targets {
+        let Some(parsed) = parse_invite_target_entry(&raw) else {
+            continue;
+        };
+        if seen.insert(parsed.canonical_key()) {
+            targets.push(serialize_invite_target_entry(&parsed));
+            if targets.len() >= 5_000 {
+                break;
+            }
+        }
+    }
     if targets.is_empty() {
         return Err(AppError::bad_request(
-            "请至少填写一个有效的待拉入 @用户名（如 @alice 或 https://t.me/alice）",
+            "请至少填写一个有效的待拉入目标（支持 @用户名、t.me/链接、+国际手机号 或 TG UID）",
         ));
     }
 
@@ -1210,15 +1363,231 @@ pub async fn start_invite_task(
             "当前账号无权绑定未授权的热备标签池「#{standby_tag}」"
         )));
     }
+    let fallback_dm_text: String = req
+        .fallback_dm_text
+        .trim()
+        .chars()
+        .take(2000)
+        .collect::<String>()
+        .trim()
+        .to_string();
+
     let total = targets.len();
     let acc_cnt = account_ids.len();
+    let grp_cnt = group_links.len();
     let cfg = InviteGroupTaskConfig {
         account_ids,
         group_link: group_link.clone(),
+        group_links,
         targets,
         interval,
         interval_max,
         daily_limit_per_account: req.daily_limit_per_account.min(1000),
+        standby_tag,
+        cleanup_imported_contacts: req.cleanup_imported_contacts,
+        fallback_dm_text,
+    };
+    let name = req
+        .name
+        .as_deref()
+        .map(|s| {
+            s.trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(80)
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if grp_cnt > 1 {
+                format!("批量拉人进群 ({total}人 · {grp_cnt}群轮询)")
+            } else {
+                format!("批量拉人进群 ({total}人)")
+            }
+        });
+    let task = state.tasks.start_task(
+        name.clone(),
+        TaskKind::InviteGroup,
+        serde_json::to_value(cfg)
+            .map_err(|e| AppError::internal(format!("序列化任务配置失败: {e}")))?,
+        total,
+    )?;
+    state.tasks.append_audit_log(
+        "-",
+        "创建批量拉人进群",
+        "成功",
+        &format!(
+            "{name} · 目标群 {}{} · {acc_cnt} 号轮询",
+            group_link,
+            if grp_cnt > 1 {
+                format!(" 等 {grp_cnt} 个群")
+            } else {
+                String::new()
+            }
+        ),
+        &principal.username,
+    );
+    Ok(Json(task))
+}
+
+// ---------- 2b. Batch Phone -> Telegram UID Resolver ----------
+
+#[derive(Debug, Deserialize)]
+pub struct PrecheckPhoneResolveReq {
+    #[serde(default)]
+    pub phones: Vec<String>,
+    #[serde(default)]
+    pub default_country_code: String,
+}
+
+/// 离线预检国际手机号名单：执行 E.164 清洗、自动补齐默认区号、CSV 首列提取与去重，返回汇总统计。
+pub async fn precheck_phone_resolve_handler(
+    Json(req): Json<PrecheckPhoneResolveReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    if req.phones.len() > 20_000 {
+        return Err(AppError::bad_request("单次预检手机号最多支持 20000 行"));
+    }
+    let total_lines = req.phones.iter().filter(|s| !s.trim().is_empty()).count();
+    let (clean_phones, duplicate_count, invalid_list) =
+        parse_batch_phone_targets(&req.phones, &req.default_country_code);
+    let invalid_samples: Vec<serde_json::Value> = invalid_list
+        .iter()
+        .take(15)
+        .map(|(raw, reason)| json!({ "raw": raw, "reason": reason }))
+        .collect();
+    Ok(Json(json!({
+        "ok": true,
+        "total_lines": total_lines,
+        "valid_unique": clean_phones.len(),
+        "duplicate_count": duplicate_count,
+        "invalid_count": invalid_list.len(),
+        "invalid_samples": invalid_samples,
+        "clean_phones": clean_phones,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StartPhoneResolveReq {
+    pub name: Option<String>,
+    pub account_ids: Vec<String>,
+    pub phones: Vec<String>,
+    #[serde(default)]
+    pub default_country_code: String,
+    #[serde(default = "default_pr_req_batch")]
+    pub batch_size: usize,
+    #[serde(default = "default_pr_req_iv")]
+    pub interval: u64,
+    #[serde(default)]
+    pub interval_max: Option<u64>,
+    #[serde(default = "default_pr_req_limit")]
+    pub daily_limit_per_account: usize,
+    #[serde(default = "default_true_req")]
+    pub cleanup_contacts: bool,
+    #[serde(default)]
+    pub auto_save_leads: bool,
+    #[serde(default)]
+    pub lead_tag: String,
+    #[serde(default)]
+    pub standby_tag: String,
+}
+
+fn default_pr_req_batch() -> usize {
+    15
+}
+fn default_pr_req_iv() -> u64 {
+    12
+}
+fn default_pr_req_limit() -> usize {
+    100
+}
+
+pub async fn start_phone_resolve_task(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<StartPhoneResolveReq>,
+) -> AppResult<Json<TaskRecord>> {
+    if req.account_ids.len() > 500 {
+        return Err(AppError::bad_request("单次手机号筛号最多支持 500 个操作账号"));
+    }
+    if req.phones.len() > 20_000 {
+        return Err(AppError::bad_request("单次提交手机号最多支持 20000 行"));
+    }
+    let account_ids = dedup_growth_account_ids(&req.account_ids);
+    if account_ids.is_empty() {
+        return Err(AppError::bad_request("请至少选择一个用于筛号的健康操作账号"));
+    }
+    principal.ensure_scoped_existing_account_ids_access(&state.storage, &account_ids)?;
+
+    let (clean_phones, _, _) = parse_batch_phone_targets(&req.phones, &req.default_country_code);
+    if clean_phones.is_empty() {
+        return Err(AppError::bad_request(
+            "未解析到任何有效的国际手机号（如 +8613800138000，或填写默认国家区号后输入本地手机号）",
+        ));
+    }
+
+    let standby_tag: String = req
+        .standby_tag
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(40)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if !req.standby_tag.trim().is_empty() && standby_tag.is_empty() {
+        return Err(AppError::bad_request(
+            "热备替补标签池格式无效（请勿仅包含 # 或控制字符；不启用热备请留空）",
+        ));
+    }
+    if !standby_tag.is_empty() && !principal.allows_tag(&standby_tag) {
+        return Err(AppError::forbidden(format!(
+            "当前账号无权绑定未授权的热备标签池「#{standby_tag}」"
+        )));
+    }
+
+    let lead_tag: String = req
+        .lead_tag
+        .trim()
+        .trim_start_matches('#')
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(40)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    let default_cc: String = req
+        .default_country_code
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '+')
+        .take(8)
+        .collect();
+    let batch_size = req.batch_size.clamp(1, 50);
+    let interval = req.interval.clamp(2, 3600);
+    let interval_max = req
+        .interval_max
+        .filter(|&m| m > 0)
+        .map(|m| m.clamp(interval, 3600));
+    let daily_limit_per_account = req.daily_limit_per_account.min(5000);
+
+    let total = clean_phones.len();
+    let acc_cnt = account_ids.len();
+    let cfg = PhoneResolveTaskConfig {
+        account_ids,
+        phones: clean_phones,
+        default_country_code: default_cc,
+        batch_size,
+        interval,
+        interval_max,
+        daily_limit_per_account,
+        cleanup_contacts: req.cleanup_contacts,
+        auto_save_leads: req.auto_save_leads,
+        lead_tag,
         standby_tag,
     };
     let name = req
@@ -1234,22 +1603,316 @@ pub async fn start_invite_task(
                 .to_string()
         })
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("批量拉人进群 ({total}人)"));
+        .unwrap_or_else(|| format!("手机号转 TG UID ({total}个)"));
+
     let task = state.tasks.start_task(
         name.clone(),
-        TaskKind::InviteGroup,
+        TaskKind::PhoneResolve,
         serde_json::to_value(cfg)
             .map_err(|e| AppError::internal(format!("序列化任务配置失败: {e}")))?,
         total,
     )?;
     state.tasks.append_audit_log(
         "-",
-        "创建批量拉人进群",
+        "创建手机号转UID任务",
         "成功",
-        &format!("{name} · 目标群 {group_link} · {acc_cnt} 号轮询"),
+        &format!("{name} · {acc_cnt} 号轮询 · 每批 {batch_size} 条"),
         &principal.username,
     );
     Ok(Json(task))
+}
+
+fn filter_phone_resolve_rows(
+    rows: Vec<PhoneResolveResultRecord>,
+    filter: &str,
+) -> Vec<PhoneResolveResultRecord> {
+    match filter.trim().to_ascii_lowercase().as_str() {
+        "matched" => rows.into_iter().filter(|r| r.status == "matched").collect(),
+        "with_username" => rows
+            .into_iter()
+            .filter(|r| r.status == "matched" && !r.username.trim().is_empty())
+            .collect(),
+        "uid_only" => rows
+            .into_iter()
+            .filter(|r| r.status == "matched" && r.username.trim().is_empty())
+            .collect(),
+        "not_found" => rows.into_iter().filter(|r| r.status == "not_found").collect(),
+        "failed" => rows.into_iter().filter(|r| r.status == "failed").collect(),
+        _ => rows,
+    }
+}
+
+/// 查询某个手机号转 UID 任务的结构化筛号结果与汇总统计（`GET /api/growth/phone-resolve/{task_id}/results`）。
+pub async fn get_phone_resolve_results_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(task_id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let task = state
+        .storage
+        .get_task(&task_id)?
+        .ok_or_else(|| AppError::not_found("任务不存在"))?;
+    ensure_task_record_allowed(&state, &principal, &task)?;
+    if task.kind != TaskKind::PhoneResolve {
+        return Err(AppError::bad_request("该任务不是「手机号转 TG UID」任务"));
+    }
+    let storage = state.storage.clone();
+    let tid = task_id.clone();
+    let rows = tokio::task::spawn_blocking(move || storage.list_phone_resolve_results(&tid))
+        .await
+        .map_err(|e| AppError::internal(format!("加载筛号结果线程异常: {e}")))??;
+
+    let mut matched = 0usize;
+    let mut with_username = 0usize;
+    let mut uid_only = 0usize;
+    let mut not_found = 0usize;
+    let mut failed = 0usize;
+    for r in &rows {
+        match r.status.as_str() {
+            "matched" => {
+                matched += 1;
+                if r.username.trim().is_empty() {
+                    uid_only += 1;
+                } else {
+                    with_username += 1;
+                }
+            }
+            "not_found" => not_found += 1,
+            _ => failed += 1,
+        }
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "task_id": task.id,
+        "task_name": task.name,
+        "task_status": task.status,
+        "summary": {
+            "total": rows.len(),
+            "matched": matched,
+            "with_username": with_username,
+            "uid_only": uid_only,
+            "not_found": not_found,
+            "failed": failed,
+        },
+        "results": rows,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ExportPhoneResolveQuery {
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub filter: Option<String>,
+}
+
+/// 导出手机号转 UID 任务结果（`GET /api/growth/phone-resolve/{task_id}/export?format=csv|uids&filter=...`）。
+pub async fn export_phone_resolve_results_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(task_id): Path<String>,
+    Query(q): Query<ExportPhoneResolveQuery>,
+) -> AppResult<impl IntoResponse> {
+    let task = state
+        .storage
+        .get_task(&task_id)?
+        .ok_or_else(|| AppError::not_found("任务不存在"))?;
+    ensure_task_record_allowed(&state, &principal, &task)?;
+    if task.kind != TaskKind::PhoneResolve {
+        return Err(AppError::bad_request("该任务不是「手机号转 TG UID」任务"));
+    }
+    let fmt = q
+        .format
+        .as_deref()
+        .unwrap_or("csv")
+        .trim()
+        .to_ascii_lowercase();
+    let filter = q.filter.unwrap_or_else(|| "all".to_string());
+    let storage = state.storage.clone();
+    let tid = task_id.clone();
+    let rows = tokio::task::spawn_blocking(move || storage.list_phone_resolve_results(&tid))
+        .await
+        .map_err(|e| AppError::internal(format!("导出筛号结果线程异常: {e}")))??;
+    let filtered = filter_phone_resolve_rows(rows, &filter);
+
+    if fmt == "uids" {
+        let mut out = String::new();
+        let mut count = 0usize;
+        for r in &filtered {
+            if let Some(uid) = r.user_id {
+                out.push_str(&uid.to_string());
+                out.push('\n');
+                count += 1;
+            }
+        }
+        state.tasks.append_audit_log(
+            "-",
+            "导出筛号纯UID",
+            "成功",
+            &format!("任务「{}」导出 {count} 条 TG UID", task.name),
+            &principal.username,
+        );
+        return Ok((
+            [
+                (header::CONTENT_TYPE, "text/plain; charset=utf-8".to_string()),
+                (
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"tg-uids.txt\"".to_string(),
+                ),
+            ],
+            out,
+        ));
+    }
+
+    let mut csv = String::from(
+        "\u{feff}phone,user_id,access_hash,username,name,premium,activity,status,resolved_by,note,resolved_at\n",
+    );
+    let count = filtered.len();
+    for r in &filtered {
+        let uid_s = r.user_id.map(|v| v.to_string()).unwrap_or_default();
+        let ah_s = r.access_hash.as_deref().unwrap_or("");
+        csv.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{},{},{}\n",
+            csv_escape_cell(&r.phone),
+            uid_s,
+            csv_escape_cell(ah_s),
+            csv_escape_cell(&r.username),
+            csv_escape_cell(&r.name),
+            if r.is_premium { "yes" } else { "no" },
+            csv_escape_cell(&r.last_seen_label),
+            csv_escape_cell(&r.status),
+            csv_escape_cell(&r.resolved_by_account_label),
+            csv_escape_cell(&r.note),
+            csv_escape_cell(&r.resolved_at),
+        ));
+    }
+    state.tasks.append_audit_log(
+        "-",
+        "导出筛号结果CSV",
+        "成功",
+        &format!("任务「{}」导出 {count} 条筛号记录", task.name),
+        &principal.username,
+    );
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"phone-resolve-results.csv\"".to_string(),
+            ),
+        ],
+        csv,
+    ))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct SavePhoneResolveLeadsReq {
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default)]
+    pub phones: Vec<String>,
+}
+
+/// 将手机号转 UID 任务中已匹配的用户一键写入持久化 CRM 线索池（`POST /api/growth/phone-resolve/{task_id}/save-leads`）。
+pub async fn save_phone_resolve_to_leads_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(task_id): Path<String>,
+    Json(req): Json<SavePhoneResolveLeadsReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let task = state
+        .storage
+        .get_task(&task_id)?
+        .ok_or_else(|| AppError::not_found("任务不存在"))?;
+    ensure_task_record_allowed(&state, &principal, &task)?;
+    if task.kind != TaskKind::PhoneResolve {
+        return Err(AppError::bad_request("该任务不是「手机号转 TG UID」任务"));
+    }
+    let clean_tag: String = {
+        let t: String = req
+            .tag
+            .trim()
+            .trim_start_matches('#')
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(40)
+            .collect::<String>()
+            .trim()
+            .to_string();
+        if t.is_empty() {
+            "手机号筛号".to_string()
+        } else {
+            t
+        }
+    };
+    let phone_filter: HashSet<String> = req
+        .phones
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let storage = state.storage.clone();
+    let tid = task_id.clone();
+    let tag_for_blk = clean_tag.clone();
+    let saved = tokio::task::spawn_blocking(move || -> AppResult<usize> {
+        let rows = storage.list_phone_resolve_results(&tid)?;
+        let now_s = now_str();
+        let mut entries = Vec::new();
+        for r in rows {
+            if r.status != "matched" {
+                continue;
+            }
+            let Some(uid) = r.user_id else {
+                continue;
+            };
+            if !phone_filter.is_empty() && !phone_filter.contains(&r.phone) {
+                continue;
+            }
+            entries.push(LeadPoolEntry {
+                user_id: uid,
+                username: r.username,
+                name: r.name,
+                phone: r.phone,
+                source_group: if r.resolved_by_account_label.is_empty() {
+                    "手机号筛号".to_string()
+                } else {
+                    format!("手机号筛号 · {}", r.resolved_by_account_label)
+                },
+                source: "phone_resolve".to_string(),
+                last_seen_label: r.last_seen_label,
+                is_premium: r.is_premium,
+                tag: tag_for_blk.clone(),
+                status: "new".to_string(),
+                note: String::new(),
+                follow_up_count: 0,
+                last_contacted_at: String::new(),
+                last_variant: String::new(),
+                created_at: now_s.clone(),
+                updated_at: now_s.clone(),
+            });
+        }
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        storage.upsert_leads(&entries)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("写入 CRM 线索池线程异常: {e}")))??;
+
+    state.tasks.append_audit_log(
+        "-",
+        "筛号结果入CRM",
+        "成功",
+        &format!("任务「{}」导入 {saved} 条已注册用户至 CRM（标签 #{clean_tag}）", task.name),
+        &principal.username,
+    );
+    Ok(Json(json!({
+        "ok": true,
+        "saved": saved,
+        "tag": clean_tag,
+    })))
 }
 
 // ---------- 3. Post Engage / Reactions / Vote / Comments ----------

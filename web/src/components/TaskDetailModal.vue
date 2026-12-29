@@ -689,9 +689,9 @@ function recoverFailedTargetsToComposer() {
     emit('navigate', 'direct_list')
   } else if (act.mode === 'invite') {
     store.inviteGroupDraftTargets = targets.join('\n')
-    store.joinOpenTab = 'invite'
+    store.phoneInviteOpenTab = 'invite'
     store.detailTaskId = null
-    emit('navigate', 'join')
+    emit('navigate', 'phone_invite')
   } else if (act.mode === 'join') {
     store.joinGroupsDraftLinks = targets.join('\n')
     store.joinOpenTab = 'join'
@@ -922,6 +922,20 @@ async function retryFailedCurrent() {
           </p>
         </div>
         <div class="flex flex-wrap items-center gap-2">
+          <button
+            v-if="task.kind === 'phone_resolve' && store.role !== 'support'"
+            type="button"
+            class="btn btn-primary btn-sm"
+            title="打开「筛号与拉群」工作台查看结构化 UID 结果、导出 CSV 或一键拉群"
+            @click="
+              store.phoneInviteTaskId = task.id;
+              store.phoneInviteOpenTab = 'resolve';
+              store.detailTaskId = null;
+              emit('navigate', 'phone_invite')
+            "
+          >
+            查看筛号明细
+          </button>
           <button
             v-if="hasConfigData"
             type="button"

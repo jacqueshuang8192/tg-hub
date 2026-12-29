@@ -13,6 +13,7 @@ mod broadcast_tasks;
 mod direct_tasks;
 mod group_tasks;
 mod growth_ops_tasks;
+mod phone_resolve_tasks;
 mod profile_tasks;
 mod relay_tasks;
 pub mod role_tasks;
@@ -85,6 +86,11 @@ pub(crate) use direct_tasks::{
 pub use growth_ops_tasks::{
     CleanDialogsTaskConfig, InviteGroupTaskConfig, PostEngageTaskConfig, SpamAppealTaskConfig,
 };
+pub use phone_resolve_tasks::{
+    InviteTargetKind, PhoneResolveTaskConfig, parse_batch_phone_targets, parse_invite_target_entry,
+};
+#[cfg(test)]
+pub(crate) use phone_resolve_tasks::normalize_e164_phone_with_default_cc;
 pub(crate) use growth_ops_tasks::{dedup_account_ids_ordered, extract_clean_username, parse_invite_group_id};
 #[cfg(test)]
 pub(crate) use growth_ops_tasks::{
@@ -513,6 +519,9 @@ pub async fn run_task(
         }
         TaskKind::RoleDigest => {
             role_tasks::run_role_digest(&mgr, &mut task, &skip_keys, &cancel).await
+        }
+        TaskKind::PhoneResolve => {
+            phone_resolve_tasks::run_phone_resolve(&mgr, &mut task, &skip_keys, &cancel).await
         }
     }
 }

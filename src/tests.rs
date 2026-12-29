@@ -18403,11 +18403,14 @@ async fn test_round108_prometheus_openmetrics_headers_group_tags_and_growth_boun
             name: None,
             account_ids: vec!["acc1".into()],
             group_link: format!("https://t.me/{}", "x".repeat(260)),
+            group_links: vec![],
             targets: vec!["@alice".into()],
             interval: 20,
             interval_max: None,
             daily_limit_per_account: 20,
             standby_tag: String::new(),
+            cleanup_imported_contacts: true,
+            fallback_dm_text: String::new(),
         }),
     )
     .await
@@ -21116,11 +21119,14 @@ async fn test_round120_growth_broadcast_history_bounds_and_clean_scope_validatio
                 name: None,
                 account_ids: over_500,
                 group_link: "@mygroup".into(),
+                group_links: vec![],
                 targets: vec!["@alice".into()],
                 interval: 5,
                 interval_max: None,
                 daily_limit_per_account: 20,
                 standby_tag: String::new(),
+                cleanup_imported_contacts: true,
+                fallback_dm_text: String::new(),
             }),
         )
         .await
@@ -31059,11 +31065,14 @@ async fn test_r182_growth_ops_and_relay_cancel_fast_exit() {
     let invite_cfg = InviteGroupTaskConfig {
         account_ids: vec!["acc-r182".into()],
         group_link: "@demo_group".into(),
+        group_links: Vec::new(),
         targets: vec!["@target_one".into()],
         interval: 20,
         interval_max: None,
         daily_limit_per_account: 20,
         standby_tag: String::new(),
+        cleanup_imported_contacts: true,
+        fallback_dm_text: String::new(),
     };
     let mut invite_task = mk_task(
         "task-r182-invite",
@@ -38063,11 +38072,14 @@ async fn test_round228_accounts_profile_groups_growth_hardening() {
                 name: None,
                 account_ids: vec![acc.id.clone(); 501],
                 group_link: "@demo_group".into(),
+                group_links: vec![],
                 targets: vec!["@alice_demo".into()],
                 interval: 20,
                 interval_max: None,
                 daily_limit_per_account: 20,
                 standby_tag: String::new(),
+                cleanup_imported_contacts: true,
+                fallback_dm_text: String::new(),
             }),
         )
         .await
@@ -39709,11 +39721,14 @@ async fn test_round240_api_security_oom_overflow_and_storage_hardening() {
             name: None,
             account_ids: vec!["a1".into()],
             group_link: "https://t.me/c/9223372036854775807/1".into(),
+            group_links: vec![],
             targets: vec!["@alice_user".into()],
             interval: 5,
             interval_max: None,
             daily_limit_per_account: 20,
             standby_tag: String::new(),
+            cleanup_imported_contacts: true,
+            fallback_dm_text: String::new(),
         }),
     )
     .await;
@@ -39906,11 +39921,14 @@ async fn test_round240_api_security_oom_overflow_and_storage_hardening() {
             name: None,
             account_ids: vec!["a1".into(), "deleted_acc".into()],
             group_link: "@public_group".into(),
+            group_links: vec![],
             targets: vec!["@alice_user".into()],
             interval: 5,
             interval_max: None,
             daily_limit_per_account: 20,
             standby_tag: String::new(),
+            cleanup_imported_contacts: true,
+            fallback_dm_text: String::new(),
         }),
     )
     .await;
@@ -44037,11 +44055,14 @@ async fn test_round264_multi_post_engage_and_invite_standby_rbac() {
             name: None,
             account_ids: vec!["acc_r264_1".into()],
             group_link: "@target_grp".into(),
+            group_links: vec![],
             targets: vec!["@lead1".into()],
             interval: 20,
             interval_max: None,
             daily_limit_per_account: 10,
             standby_tag: "#other_team".into(),
+            cleanup_imported_contacts: true,
+            fallback_dm_text: String::new(),
         }),
     )
     .await
@@ -84844,4 +84865,183 @@ fn test_round575_omnichannel_storage_contact_merge_snooze_macros_backup_and_rbac
 
     let _ = std::fs::remove_dir_all(&tmp);
     let _ = std::fs::remove_dir_all(&tmp2);
+}
+
+#[test]
+fn test_round576_phone_resolve_parser_storage_and_invite_multiformat_parser() {
+    use crate::auth::role_allows_route;
+    use crate::models::{PhoneResolveResultRecord, TaskKind};
+    use crate::storage::Storage;
+    use crate::tasks::workers::{
+        InviteGroupTaskConfig, InviteTargetKind, normalize_e164_phone_with_default_cc,
+        parse_batch_phone_targets, parse_invite_target_entry,
+    };
+
+    // 1. TaskKind::PhoneResolve round-trip
+    assert_eq!(TaskKind::PhoneResolve.as_str(), "phone_resolve");
+    assert_eq!(TaskKind::from_str("phone_resolve"), Some(TaskKind::PhoneResolve));
+    assert_eq!(TaskKind::PhoneResolve.display_name(), "手机号转 TG UID");
+
+    // 2. E.164 phone normalization & batch parser (CSV, 00-prefix, default CC, dedup, headers)
+    assert_eq!(
+        normalize_e164_phone_with_default_cc("+86 138-0013-8000", "").unwrap(),
+        "+8613800138000"
+    );
+    assert_eq!(
+        normalize_e164_phone_with_default_cc("0086 138 0013 8000", "").unwrap(),
+        "+8613800138000"
+    );
+    assert_eq!(
+        normalize_e164_phone_with_default_cc("013800138000", "+86").unwrap(),
+        "+8613800138000"
+    );
+    assert_eq!(
+        normalize_e164_phone_with_default_cc("07911 123456", "+44").unwrap(),
+        "+447911123456"
+    );
+    assert_eq!(
+        normalize_e164_phone_with_default_cc("Alice,tel:+1 (415) 555-2671,VIP", "+86").unwrap(),
+        "+14155552671"
+    );
+    assert!(normalize_e164_phone_with_default_cc("phone_number", "+86").is_err());
+    assert!(normalize_e164_phone_with_default_cc("12345", "+86").is_err());
+
+    let raw_phones: Vec<String> = vec![
+        "phone,name".into(),
+        "+86 138-0013-8000".into(),
+        "13800138000".into(), // duplicate after default CC +86
+        "0014155552671".into(),
+        "invalid_row".into(),
+    ];
+    let (clean_phones, dup_cnt, invalids) = parse_batch_phone_targets(&raw_phones, "+86");
+    assert_eq!(clean_phones, vec!["+8613800138000", "+14155552671"]);
+    assert_eq!(dup_cnt, 1);
+    assert_eq!(invalids.len(), 2);
+
+    // 3. Multi-format batch invite target parser (@username, t.me, +phone, bare UID, enriched uid:...:ah:...:acc:...)
+    assert_eq!(
+        parse_invite_target_entry("@Alice_99"),
+        Some(InviteTargetKind::Username("Alice_99".into()))
+    );
+    assert_eq!(
+        parse_invite_target_entry("https://t.me/Bob_01"),
+        Some(InviteTargetKind::Username("Bob_01".into()))
+    );
+    assert_eq!(
+        parse_invite_target_entry("+86 138-0013-8000"),
+        Some(InviteTargetKind::Phone("+8613800138000".into()))
+    );
+    assert_eq!(
+        parse_invite_target_entry("0014155552671"),
+        Some(InviteTargetKind::Phone("+14155552671".into()))
+    );
+    assert_eq!(
+        parse_invite_target_entry("123456789"),
+        Some(InviteTargetKind::UserId {
+            uid: 123456789,
+            access_hash: None,
+            preferred_account_id: None,
+        })
+    );
+    let enriched = parse_invite_target_entry("uid:123456789:ah:-99887766:acc:acc_01").unwrap();
+    assert_eq!(
+        enriched,
+        InviteTargetKind::UserId {
+            uid: 123456789,
+            access_hash: Some(-99887766),
+            preferred_account_id: Some("acc_01".into()),
+        }
+    );
+    assert_eq!(enriched.canonical_key(), "id:123456789");
+    assert_eq!(
+        parse_invite_target_entry("123456789").unwrap().canonical_key(),
+        "id:123456789"
+    );
+    assert!(parse_invite_target_entry("-1001234567890").is_none());
+    assert!(parse_invite_target_entry("123").is_none());
+
+    // 4. Backward-compatible InviteGroupTaskConfig deserialization
+    let legacy_json = serde_json::json!({
+        "account_ids": ["acc_1"],
+        "group_link": "@legacy_group",
+        "targets": ["@alice"],
+        "interval": 20,
+        "daily_limit_per_account": 20
+    });
+    let parsed_cfg: InviteGroupTaskConfig = serde_json::from_value(legacy_json).unwrap();
+    assert!(parsed_cfg.group_links.is_empty());
+    assert!(parsed_cfg.cleanup_imported_contacts);
+    assert!(parsed_cfg.fallback_dm_text.is_empty());
+
+    // 5. PhoneResolveResultRecord persistent storage round-trip & idempotent phone upsert
+    let tmp = std::env::temp_dir().join(format!(
+        "asp-phone-resolve-r576-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = Storage::open(
+        tmp.join("panel.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("logs.jsonl"),
+    )
+    .unwrap();
+
+    let r1 = PhoneResolveResultRecord {
+        phone: "+8613800138000".into(),
+        status: "matched".into(),
+        user_id: Some(77889900),
+        access_hash: Some("-11223344".into()),
+        username: "alice_tg".into(),
+        name: "Alice".into(),
+        is_premium: true,
+        last_seen_label: "近期在线".into(),
+        resolved_by_account_id: "acc_1".into(),
+        resolved_by_account_label: "+10001".into(),
+        note: "已注册".into(),
+        resolved_at: "2026-12-29 23:55:00".into(),
+    };
+    let r2 = PhoneResolveResultRecord {
+        phone: "+14155552671".into(),
+        status: "not_found".into(),
+        user_id: None,
+        access_hash: None,
+        username: String::new(),
+        name: String::new(),
+        is_premium: false,
+        last_seen_label: String::new(),
+        resolved_by_account_id: "acc_1".into(),
+        resolved_by_account_label: "+10001".into(),
+        note: "未注册或隐私隐藏".into(),
+        resolved_at: "2026-12-29 23:55:01".into(),
+    };
+    st.append_phone_resolve_results("task_pr_1", &[r1.clone(), r2]).unwrap();
+    let mut r1_upd = r1.clone();
+    r1_upd.name = "Alice Updated".into();
+    st.append_phone_resolve_results("task_pr_1", &[r1_upd]).unwrap();
+
+    let loaded = st.list_phone_resolve_results("task_pr_1").unwrap();
+    assert_eq!(loaded.len(), 2);
+    assert_eq!(loaded[0].phone, "+8613800138000");
+    assert_eq!(loaded[0].name, "Alice Updated");
+    assert_eq!(loaded[0].user_id, Some(77889900));
+    assert_eq!(loaded[1].status, "not_found");
+
+    st.delete_phone_resolve_results("task_pr_1").unwrap();
+    assert!(st.list_phone_resolve_results("task_pr_1").unwrap().is_empty());
+
+    // 6. RBAC checks on all 6 new growth endpoints
+    for (method, path) in [
+        ("POST", "/api/growth/invite/precheck"),
+        ("POST", "/api/growth/phone-resolve/precheck"),
+        ("POST", "/api/growth/phone-resolve"),
+        ("GET", "/api/growth/phone-resolve/t1/results"),
+        ("GET", "/api/growth/phone-resolve/t1/export"),
+        ("POST", "/api/growth/phone-resolve/t1/save-leads"),
+    ] {
+        assert!(role_allows_route("admin", method, path), "admin denied {path}");
+        assert!(role_allows_route("operator", method, path), "operator denied {path}");
+        assert!(!role_allows_route("support", method, path), "support allowed {path}");
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

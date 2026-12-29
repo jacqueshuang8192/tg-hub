@@ -114,6 +114,7 @@ export function taskKindName(k: TaskKind): string {
     sync_groups: '同步群缓存',
     role_engage: '角色活跃气氛',
     role_digest: '每日信息收集',
+    phone_resolve: '手机号转 TG UID',
   }
   return m[k] || k
 }

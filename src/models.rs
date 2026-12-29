@@ -562,6 +562,8 @@ pub enum TaskKind {
     RoleEngage,
     /// 账号角色：每日信息收集员（RSS / 网页 / Telegram 源频道采集 + AI 日报整理发布）
     RoleDigest,
+    /// 批量国际手机号转 Telegram UID / 用户名筛号任务
+    PhoneResolve,
 }
 
 impl TaskKind {
@@ -591,6 +593,7 @@ impl TaskKind {
             Self::SyncGroups => "sync_groups",
             Self::RoleEngage => "role_engage",
             Self::RoleDigest => "role_digest",
+            Self::PhoneResolve => "phone_resolve",
         }
     }
 
@@ -620,6 +623,7 @@ impl TaskKind {
             "sync_groups" => Some(Self::SyncGroups),
             "role_engage" => Some(Self::RoleEngage),
             "role_digest" => Some(Self::RoleDigest),
+            "phone_resolve" => Some(Self::PhoneResolve),
             _ => None,
         }
     }
@@ -651,8 +655,36 @@ impl TaskKind {
             Self::SyncGroups => "同步群缓存",
             Self::RoleEngage => "角色活跃气氛",
             Self::RoleDigest => "每日信息收集",
+            Self::PhoneResolve => "手机号转 TG UID",
         }
     }
+}
+
+/// 单条批量「手机号转 TG UID」查询结果明细（用于前端表格筛选、CSV/UID 导出、一键写入 CRM 与无用户名 UID 精准路由拉群）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhoneResolveResultRecord {
+    pub phone: String,
+    /// `"matched"` | `"not_found"` | `"invalid"` | `"failed"`
+    pub status: String,
+    #[serde(default)]
+    pub user_id: Option<i64>,
+    #[serde(default)]
+    pub access_hash: Option<String>,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub is_premium: bool,
+    #[serde(default)]
+    pub last_seen_label: String,
+    #[serde(default)]
+    pub resolved_by_account_id: String,
+    #[serde(default)]
+    pub resolved_by_account_label: String,
+    #[serde(default)]
+    pub note: String,
+    pub resolved_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

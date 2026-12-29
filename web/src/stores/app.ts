@@ -200,8 +200,13 @@ export const store = reactive({
   directListDraftText: '' as string,
   /** 若由「线索 CRM → 沉默待追单」一键带入，则自动在名单私发页开启受控二次追单模式 */
   directListDraftFollowup: false as boolean,
-  /** 由「线索 CRM」一键带入「批量拉人进群」的 @用户名草稿列表 */
+  /** 由「线索 CRM」一键带入「批量拉人进群」的 @用户名/手机号/UID 草稿列表 */
   inviteGroupDraftTargets: '' as string,
+  /** 由「手机号转 TG UID」一键带入「批量拉人进群」时建议优先复用的操作账号 ID */
+  inviteGroupDraftAccountIds: [] as string[],
+  /** 「筛号与拉群」工作台的一次性子标签/结果任务跳转指令 */
+  phoneInviteOpenTab: '' as '' | 'resolve' | 'invite',
+  phoneInviteTaskId: '' as string,
   /** 由「群组资产库」一键带入「批量群发」的防撞车目标列表 */
   broadcastDraftTargets: [] as import('../api/client').BroadcastTarget[],
   /** 由「账号角色 · 信息收集简报草稿箱」一键复用带入「批量群发」的正文与排版模式 */

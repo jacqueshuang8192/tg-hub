@@ -1372,26 +1372,36 @@ async function copyScrapeUsernames() {
 function sendPoolToInviteGroup() {
   const src = selectedPoolEntries.value.length > 0 ? selectedPoolEntries.value : sortedPoolEntries.value
   const lines = src
-    .map((l) => (l.username ? `@${l.username}` : ''))
+    .map((l) => {
+      if (l.username?.trim()) return `@${l.username.trim().replace(/^@+/, '')}`
+      if (l.phone?.trim()) return l.phone.trim().startsWith('+') ? l.phone.trim() : `+${l.phone.trim()}`
+      return l.user_id ? String(l.user_id) : ''
+    })
     .filter(Boolean)
   if (lines.length === 0) {
-    return toast('所选线索中无 @用户名（批量拉人进群需目标具备 @用户名）', 'info')
+    return toast('所选线索中没有可带入的 @用户名、手机号或 TG UID', 'info')
   }
   store.inviteGroupDraftTargets = lines.join('\n')
-  toast(`已带入 ${lines.length} 个 @用户名至「批量加群 → 批量拉人进群」`, 'success')
-  emit('navigate', 'join')
+  store.phoneInviteOpenTab = 'invite'
+  toast(`已带入 ${lines.length} 条目标至「筛号与拉群 → 批量拉人进群」`, 'success')
+  emit('navigate', 'phone_invite')
 }
 
 function sendScrapeToInviteGroup() {
   const lines = filteredLeads.value
-    .map((l) => (l.username ? `@${l.username}` : ''))
+    .map((l) => {
+      if (l.username?.trim()) return `@${l.username.trim().replace(/^@+/, '')}`
+      if (l.phone?.trim()) return l.phone.trim().startsWith('+') ? l.phone.trim() : `+${l.phone.trim()}`
+      return l.user_id ? String(l.user_id) : ''
+    })
     .filter(Boolean)
   if (lines.length === 0) {
-    return toast('当前采集结果中没有带 @用户名的目标', 'info')
+    return toast('当前采集结果中没有可带入拉群的目标', 'info')
   }
   store.inviteGroupDraftTargets = lines.join('\n')
-  toast(`已带入 ${lines.length} 个 @用户名至「批量加群 → 批量拉人进群」`, 'success')
-  emit('navigate', 'join')
+  store.phoneInviteOpenTab = 'invite'
+  toast(`已带入 ${lines.length} 条目标至「筛号与拉群 → 批量拉人进群」`, 'success')
+  emit('navigate', 'phone_invite')
 }
 
 function sendToDirectList() {

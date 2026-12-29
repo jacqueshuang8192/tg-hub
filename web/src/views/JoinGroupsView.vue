@@ -1855,6 +1855,18 @@ async function del(id: string) {
 
     <!-- Tab 2: 批量拉人进群 (InviteGroup) -->
     <template v-else>
+      <div class="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-[var(--accent)]/25 bg-[var(--accent-soft)] px-4 py-2.5 text-xs">
+        <span class="text-[var(--ink-secondary)]">
+          已上线独立「<strong class="text-[var(--ink)]">筛号与拉群</strong>」工作台：支持 <strong class="text-[var(--ink)]">批量手机号转 TG UID</strong>、以及 <strong class="text-[var(--ink)]">+手机号 / TG UID / 多群轮询 / 隐私降级私信</strong> 升级版拉群。
+        </span>
+        <a
+          href="#/phone_invite"
+          class="btn btn-primary btn-xs shrink-0"
+          @click="store.phoneInviteOpenTab = 'invite'"
+        >
+          打开升级版筛号与拉群 →
+        </a>
+      </div>
       <div class="grid grid-cols-1 gap-3.5 xl:grid-cols-12">
         <!-- 左 5 列：拉人号池 -->
         <div class="card flex flex-col p-5 xl:col-span-5">

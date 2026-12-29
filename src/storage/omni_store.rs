@@ -22,12 +22,15 @@ pub(crate) const OMNI_CONTACT_INBOXES_META_KEY: &str = "omni_contact_inboxes_jso
 pub(crate) const OMNI_CONVERSATIONS_META_KEY: &str = "omni_conversations_json";
 pub(crate) const OMNI_MESSAGES_META_KEY: &str = "omni_messages_json";
 pub(crate) const OMNI_MACROS_META_KEY: &str = "omni_macros_json";
+pub(crate) const PHONE_RESOLVE_RESULTS_META_KEY: &str = "phone_resolve_results_json";
 
 const MAX_OMNI_INBOXES: usize = 200;
 const MAX_OMNI_CONTACTS: usize = 5_000;
 const MAX_OMNI_CONVERSATIONS: usize = 3_000;
 const MAX_OMNI_MESSAGES: usize = 12_000;
 const MAX_OMNI_MACROS: usize = 200;
+const MAX_PHONE_RESOLVE_TASKS: usize = 30;
+const MAX_PHONE_RESOLVE_ROWS_PER_TASK: usize = 10_000;
 
 impl Storage {
     pub(crate) fn omni_inboxes_lock() -> &'static Mutex<()> {
@@ -935,5 +938,101 @@ impl Storage {
             self.set_meta_value(OMNI_MACROS_META_KEY, &raw)?;
         }
         Ok(added)
+    }
+
+    // ---------- PhoneResolve Structured Results ----------
+
+    pub(crate) fn phone_resolve_results_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    /// 读取指定「手机号转 TG UID」任务的结构化查询结果列表。
+    pub fn list_phone_resolve_results(
+        &self,
+        task_id: &str,
+    ) -> AppResult<Vec<crate::models::PhoneResolveResultRecord>> {
+        let want = task_id.trim();
+        if want.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _guard = Self::phone_resolve_results_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let map: HashMap<String, Vec<crate::models::PhoneResolveResultRecord>> = self
+            .get_meta_value(PHONE_RESOLVE_RESULTS_META_KEY)?
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        Ok(map.get(want).cloned().unwrap_or_default())
+    }
+
+    /// 原子追加（按手机号幂等更新）某「手机号转 TG UID」任务的查询结果并限制最多保留最近 30 个任务。
+    pub fn append_phone_resolve_results(
+        &self,
+        task_id: &str,
+        rows: &[crate::models::PhoneResolveResultRecord],
+    ) -> AppResult<()> {
+        let tid = task_id.trim();
+        if tid.is_empty() || rows.is_empty() {
+            return Ok(());
+        }
+        let _guard = Self::phone_resolve_results_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut map: HashMap<String, Vec<crate::models::PhoneResolveResultRecord>> = self
+            .get_meta_value(PHONE_RESOLVE_RESULTS_META_KEY)?
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let entry = map.entry(tid.to_string()).or_default();
+        for row in rows {
+            if let Some(pos) = entry.iter().position(|x| x.phone == row.phone) {
+                entry[pos] = row.clone();
+            } else if entry.len() < MAX_PHONE_RESOLVE_ROWS_PER_TASK {
+                entry.push(row.clone());
+            }
+        }
+        if map.len() > MAX_PHONE_RESOLVE_TASKS {
+            let mut keys: Vec<(String, String)> = map
+                .iter()
+                .map(|(k, v)| {
+                    let latest = v
+                        .iter()
+                        .map(|r| r.resolved_at.as_str())
+                        .max()
+                        .unwrap_or("")
+                        .to_string();
+                    (k.clone(), latest)
+                })
+                .collect();
+            keys.sort_by(|a, b| b.1.cmp(&a.1));
+            let keep: HashSet<String> = keys
+                .into_iter()
+                .take(MAX_PHONE_RESOLVE_TASKS)
+                .map(|(k, _)| k)
+                .collect();
+            map.retain(|k, _| k == tid || keep.contains(k));
+        }
+        let raw = serde_json::to_string(&map).unwrap_or_else(|_| "{}".to_string());
+        self.set_meta_value(PHONE_RESOLVE_RESULTS_META_KEY, &raw)
+    }
+
+    #[cfg(test)]
+    pub fn delete_phone_resolve_results(&self, task_id: &str) -> AppResult<()> {
+        let tid = task_id.trim();
+        if tid.is_empty() {
+            return Ok(());
+        }
+        let _guard = Self::phone_resolve_results_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut map: HashMap<String, Vec<crate::models::PhoneResolveResultRecord>> = self
+            .get_meta_value(PHONE_RESOLVE_RESULTS_META_KEY)?
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        if map.remove(tid).is_some() {
+            let raw = serde_json::to_string(&map).unwrap_or_else(|_| "{}".to_string());
+            self.set_meta_value(PHONE_RESOLVE_RESULTS_META_KEY, &raw)?;
+        }
+        Ok(())
     }
 }

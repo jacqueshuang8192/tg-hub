@@ -2313,6 +2313,7 @@ onBeforeUnmount(() => {
               { value: 'channel_relay', label: '频道搬运' },
               { value: 'join_groups', label: '批量加群' },
               { value: 'invite_group', label: '批量拉人进群' },
+              { value: 'phone_resolve', label: '手机号转 TG UID' },
               { value: 'leave_groups', label: '批量退群' },
               { value: 'direct_batch', label: '批量单发' },
               { value: 'direct_watch', label: '检测私发' },
