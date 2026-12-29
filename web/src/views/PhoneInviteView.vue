@@ -69,7 +69,9 @@ const healthyAccounts = computed(() =>
   store.accounts.filter((a) => a.status === '可用' && !isAccountRestricted(a.status === '可用' ? a.restriction_status : '')),
 )
 
-const standbyTagOptions = computed(() => buildStandbyTagOptions(store.accounts))
+const standbyTagOptions = computed(() =>
+  buildStandbyTagOptions(store.accounts, store.role, store.allowedTags, '不启用热备池'),
+)
 
 // ==================== Tab 1: 批量手机号转 TG UID ====================
 
@@ -975,8 +977,12 @@ onBeforeUnmount(() => {
             <div>
               <label class="mb-1 block text-[11px] font-medium text-[var(--muted)]">
                 热备替补池
-                <span v-if="resolveStandbyTag" class="tabular-nums text-[var(--accent)]">
-                  （可用 {{ resolveStandbyReserveCount }} 号）
+                <span
+                  v-if="resolveStandbyTag"
+                  class="tabular-nums"
+                  :class="resolveStandbyReserveCount.depleted ? 'text-amber-600 dark:text-amber-400' : 'text-[var(--accent)]'"
+                >
+                  （可用 {{ resolveStandbyReserveCount.unassignedHealthy }} 号）
                 </span>
               </label>
               <AppSelect v-model="resolveStandbyTag" :options="standbyTagOptions" size="sm" />
@@ -1640,8 +1646,12 @@ onBeforeUnmount(() => {
             <div>
               <label class="mb-1 block text-[11px] font-medium text-[var(--muted)]">
                 热备池
-                <span v-if="inviteStandbyTag" class="tabular-nums text-[var(--accent)]">
-                  ({{ inviteStandbyReserveCount }})
+                <span
+                  v-if="inviteStandbyTag"
+                  class="tabular-nums"
+                  :class="inviteStandbyReserveCount.depleted ? 'text-amber-600 dark:text-amber-400' : 'text-[var(--accent)]'"
+                >
+                  ({{ inviteStandbyReserveCount.unassignedHealthy }})
                 </span>
               </label>
               <AppSelect v-model="inviteStandbyTag" :options="standbyTagOptions" size="sm" />

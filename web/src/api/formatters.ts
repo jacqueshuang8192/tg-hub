@@ -424,16 +424,17 @@ export function computeAccountHealthScore(
  */
 export function buildStandbyTagOptions(
   accounts: AccountRecord[],
-  role: string,
-  allowedTags: string[],
+  role: string = 'admin',
+  allowedTags: string[] = [],
   emptyLabel = '不启用热备接管',
 ): { value: string; label: string }[] {
-  const isScoped = role !== 'admin' && allowedTags.length > 0
+  const safeTags = Array.isArray(allowedTags) ? allowedTags : []
+  const isScoped = role !== 'admin' && safeTags.length > 0
   const allowedLower = isScoped
-    ? new Set(allowedTags.map((t) => t.trim().toLowerCase()).filter(Boolean))
+    ? new Set(safeTags.map((t) => t.trim().toLowerCase()).filter(Boolean))
     : null
   const counts = new Map<string, number>()
-  for (const a of accounts) {
+  for (const a of accounts || []) {
     if (a.status !== '可用' || isAccountRestricted(a.restriction_status)) continue
     for (const tg of a.tags || []) {
       const clean = tg.trim()
