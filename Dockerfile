@@ -47,10 +47,18 @@ RUN mkdir -p src web/dist \
     && rm -rf src web/dist
 
 # Copy full source & built frontend assets
+# 注意：当依赖缓存层(#23)未命中时，占位 fn main() {} 的构建时间会晚于 git checkout 后 COPY 进来的真实源码 mtime；
+# 必须先清理 tg-panel-rs 自身产物与 .fingerprint 并 touch src/main.rs，再做字节数与特征串校验，严防打包进空壳二进制！
 COPY src ./src
 COPY --from=web-builder /app/web/dist ./web/dist
-RUN rm -f target/release/tg-panel-rs target/release/deps/tg_panel_rs* \
-    && cargo build --release --locked
+RUN cargo clean --release -p tg-panel-rs \
+    && rm -rf target/release/tg-panel-rs target/release/deps/tg_panel_rs* target/release/deps/tg-panel-rs* target/release/.fingerprint/tg-panel-rs* \
+    && find src web/dist -type f -exec touch {} + \
+    && cargo build --release --locked \
+    && BIN_SIZE="$(wc -c < target/release/tg-panel-rs | tr -d '[:space:]')" \
+    && echo "Built tg-panel-rs release binary: ${BIN_SIZE} bytes" \
+    && test "${BIN_SIZE}" -gt 5000000 \
+    && grep -aFq "Asp (tg-panel-rs)" target/release/tg-panel-rs
 
 # ============================================================
 # Stage 3: Minimal Runtime Image
