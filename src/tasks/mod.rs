@@ -951,6 +951,7 @@ impl TaskManager {
         if !self.storage.delete_task(task_id)? {
             return Err(AppError::not_found("任务不存在"));
         }
+        let _ = self.storage.delete_phone_resolve_results(task_id);
         self.emit(SseEvent::TaskDeleted {
             id: task_id.to_string(),
         });
@@ -1150,6 +1151,7 @@ impl TaskManager {
     pub fn purge_finished_tasks(&self) -> AppResult<usize> {
         let protected = self.running_ids();
         let deleted = self.storage.delete_finished_tasks(&protected)?;
+        let _ = self.storage.delete_phone_resolve_results_batch(&deleted);
         let count = deleted.len();
         for id in deleted {
             self.emit(SseEvent::TaskDeleted { id });

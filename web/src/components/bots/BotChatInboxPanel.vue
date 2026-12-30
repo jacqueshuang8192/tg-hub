@@ -39,6 +39,7 @@ import {
   type LeadPoolEntry,
 } from '../../api/client'
 import AppSelect from '../AppSelect.vue'
+import EntityAvatar from '../EntityAvatar.vue'
 import { askConfirm, refreshDashboard, store, toast } from '../../stores/app'
 import { checkTelegramHtmlTagBalance } from '../../api/formatters'
 import { timelineEventMeta } from '../../utils/chatFormat'
@@ -360,9 +361,19 @@ async function updateActiveBotCrmStatus(nextStatus: string) {
 function handoffBotCustomerToRoleInviter() {
   const t = activeThread.value
   const cleanUname = (t?.username || activeCrmLead.value?.username || '').trim().replace(/^@+/, '')
-  if (!cleanUname) return toast('该客户尚未设置公开 @用户名，暂时无法直接拉入群组', 'info')
+  const phoneRaw = (activeCrmLead.value?.phone || '').trim()
+  const target = cleanUname
+    ? `@${cleanUname}`
+    : phoneRaw
+      ? phoneRaw.startsWith('+')
+        ? phoneRaw
+        : `+${phoneRaw}`
+      : t && t.chat_id > 0
+        ? String(t.chat_id)
+        : ''
+  if (!target) return toast('当前会话不是可拉入的个人客户目标', 'info')
   store.rolesDraftInvite = {
-    targets: [`@${cleanUname}`],
+    targets: [target],
     leadTag: (activeCrmLead.value?.tag || '').trim() || undefined,
   }
   emit('navigate', 'roles')
@@ -1213,7 +1224,14 @@ onBeforeUnmount(() => {
           @click="selectThread(t)"
         >
           <div class="flex items-center justify-between gap-2">
-            <div class="flex min-w-0 items-center gap-1.5">
+            <div class="flex min-w-0 items-center gap-2">
+              <EntityAvatar
+                kind="user"
+                :seed="t.chat_id"
+                :alt="t.chat_title"
+                size="sm"
+                shape="circle"
+              />
               <span class="truncate font-semibold text-[var(--ink)]">{{ t.chat_title }}</span>
               <span v-if="t.username" class="truncate text-[10.5px] text-[var(--accent)]">@{{ t.username }}</span>
             </div>
@@ -1259,7 +1277,10 @@ onBeforeUnmount(() => {
         v-if="!activeThread"
         class="flex flex-1 flex-col items-center justify-center p-6 text-center text-[var(--muted)]"
       >
-        <MessageSquare class="mb-2 h-8 w-8 opacity-35" />
+        <div class="mb-3 flex items-center -space-x-2">
+          <EntityAvatar kind="user" seed="bot-chat-empty-u" size="lg" shape="circle" class="ring-2 ring-[var(--surface)] shadow-sm" />
+          <EntityAvatar kind="bot" :seed="props.botId || 'bot'" size="lg" shape="circle" class="ring-2 ring-[var(--surface)] shadow-md" />
+        </div>
         <div class="text-sm font-medium text-[var(--ink)]">选择一个客户会话开始双向对话</div>
         <p class="mt-1 max-w-sm text-xs">
           支持跨重启持久化查看客户与 Bot 的全部历史记录、手动标已读、一键 AI 拟稿及直录 CRM 线索池。
@@ -1269,9 +1290,17 @@ onBeforeUnmount(() => {
       <template v-else>
         <!-- 对话顶栏 -->
         <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] bg-[var(--surface)] px-4 py-2.5">
-          <div class="min-w-0">
-            <div class="flex flex-wrap items-center gap-1.5">
-              <span class="font-semibold text-[var(--ink)]">{{ activeThread.chat_title }}</span>
+          <div class="flex min-w-0 items-center gap-2.5">
+            <EntityAvatar
+              kind="user"
+              :seed="activeThread.chat_id"
+              :alt="activeThread.chat_title"
+              size="md"
+              shape="circle"
+            />
+            <div class="min-w-0">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="font-semibold text-[var(--ink)]">{{ activeThread.chat_title }}</span>
               <span v-if="activeThread.username" class="mono text-[11px] text-[var(--accent)]">
                 @{{ activeThread.username }}
               </span>
@@ -1332,6 +1361,7 @@ onBeforeUnmount(() => {
                 #{{ tg }}
               </span>
             </div>
+            </div>
           </div>
 
           <div class="flex flex-wrap items-center gap-1.5">
@@ -1366,10 +1396,10 @@ onBeforeUnmount(() => {
               {{ syncingCrm ? '录入中…' : '录入 CRM' }}
             </button>
             <button
-              v-if="activeThread.chat_id > 0 && activeThread.username && store.role !== 'support'"
+              v-if="activeThread.chat_id > 0 && store.role !== 'support'"
               type="button"
               class="btn btn-xs"
-              title="将该高意向客户一键转交「账号角色矩阵 · 拉群专员」邀入核心群"
+              title="将该高意向客户（@用户名 / +手机号 / TG UID）一键转交「账号角色矩阵 · 拉群专员」邀入核心群"
               @click="handoffBotCustomerToRoleInviter"
             >
               <UserCheck class="h-3.5 w-3.5 text-blue-500" />

@@ -448,6 +448,7 @@ export const api = {
       to_category: string
       updated: number
       updated_rules?: number
+      updated_bots?: number
     }>('/api/kb/categories/manage', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -2480,8 +2481,21 @@ export const api = {
     request<PhoneResolveResultsResponse>(
       `/api/growth/phone-resolve/${encodeURIComponent(taskId)}/results`,
     ),
-  exportPhoneResolveUrl: (taskId: string, format: 'csv' | 'uids' = 'csv', filter = 'all') => {
+  searchPhoneResolveDirectory: (q = '', filter = 'all') => {
+    const qs = new URLSearchParams()
+    if (q.trim()) qs.set('q', q.trim())
+    if (filter && filter !== 'all') qs.set('filter', filter)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<PhoneResolveResultsResponse>(`/api/growth/phone-resolve/search${suffix}`)
+  },
+  exportPhoneResolveUrl: (
+    taskId: string,
+    format: 'csv' | 'uids' = 'csv',
+    filter = 'all',
+    q = '',
+  ) => {
     const qs = new URLSearchParams({ format, filter })
+    if (q.trim()) qs.set('q', q.trim())
     return `/api/growth/phone-resolve/${encodeURIComponent(taskId)}/export?${qs.toString()}`
   },
   savePhoneResolveToLeads: (
@@ -4384,7 +4398,13 @@ export const api = {
       },
     ),
   broadcastOmniInbox: (id: string, payload: { content: string; source_ids?: string[] }) =>
-    request<{ ok: boolean; succeeded: number; failed: number; errors: string[] }>(
+    request<{
+      ok: boolean
+      succeeded: number
+      failed: number
+      timeline_logged?: number
+      errors: string[]
+    }>(
       `/api/omni/inboxes/${encodeURIComponent(id)}/broadcast`,
       {
         method: 'POST',
@@ -4398,19 +4418,22 @@ export const api = {
     assignee_scope?: string
     priority?: string
     label?: string
+    unread_only?: boolean
     search?: string
   }) => {
     const qs = new URLSearchParams()
-    if (params?.channel_type) qs.set('channel_type', params.channel_type)
+    if (params?.channel_type && params.channel_type !== 'all') qs.set('channel_type', params.channel_type)
     if (params?.inbox_id) qs.set('inbox_id', params.inbox_id)
     if (params?.status) qs.set('status', params.status)
     if (params?.assignee_scope) qs.set('assignee_scope', params.assignee_scope)
-    if (params?.priority) qs.set('priority', params.priority)
+    if (params?.priority && params.priority !== 'all') qs.set('priority', params.priority)
     if (params?.label) qs.set('label', params.label)
+    if (params?.unread_only) qs.set('unread_only', 'true')
     if (params?.search) qs.set('search', params.search)
     const suffix = qs.toString() ? `?${qs.toString()}` : ''
     return request<{
       conversations: import('./types').OmniConversationRow[]
+      available_labels?: string[]
       summary: import('./types').OmniConversationsSummary
     }>(`/api/omni/conversations${suffix}`)
   },
@@ -4421,6 +4444,19 @@ export const api = {
       contact: import('./types').OmniContact | null
       contact_inboxes: import('./types').OmniContactInbox[]
       messages: import('./types').OmniMessage[]
+      linked_tg_profile?: {
+        user_id: number
+        access_hash?: string
+        username: string
+        name: string
+        phone: string
+        is_premium: boolean
+        last_seen_label: string
+        resolved_by_account_id?: string
+        crm_status?: string
+        crm_tag?: string
+        source: 'phone_resolve' | 'crm_lead' | 'both'
+      } | null
     }>(`/api/omni/conversations/${encodeURIComponent(id)}/messages`),
   sendOmniMessage: (
     id: string,
@@ -4435,6 +4471,13 @@ export const api = {
       {
         method: 'POST',
         body: JSON.stringify(payload),
+      },
+    ),
+  retryOmniMessage: (convId: string, msgId: string) =>
+    request<{ ok: boolean; message: import('./types').OmniMessage; error?: string | null }>(
+      `/api/omni/conversations/${encodeURIComponent(convId)}/messages/${encodeURIComponent(msgId)}/retry`,
+      {
+        method: 'POST',
       },
     ),
   updateOmniConversation: (
@@ -4457,6 +4500,10 @@ export const api = {
         body: JSON.stringify(payload),
       },
     ),
+  deleteOmniConversation: (id: string) =>
+    request<{ ok: boolean }>(`/api/omni/conversations/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
   omniAiDraft: (id: string, hint = '') =>
     request<{ ok: boolean; draft: string; kb_matched: number }>(
       `/api/omni/conversations/${encodeURIComponent(id)}/ai-draft`,
@@ -4465,6 +4512,32 @@ export const api = {
         body: JSON.stringify({ hint }),
       },
     ),
+  omniAiSummarize: (id: string, save_as_note = false) =>
+    request<import('./types').OmniAiSummaryResult>(
+      `/api/omni/conversations/${encodeURIComponent(id)}/summarize`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ save_as_note }),
+      },
+    ),
+  batchUpdateOmniConversations: (payload: {
+    ids: string[]
+    action:
+      | 'resolve'
+      | 'reopen'
+      | 'pending'
+      | 'mark_read'
+      | 'mark_unread'
+      | 'assign'
+      | 'add_label'
+      | 'set_priority'
+      | 'delete'
+    value?: string
+  }) =>
+    request<{ ok: boolean; updated: number; skipped: number }>('/api/omni/conversations/batch', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   omniTranslate: (id: string, text: string, target_lang = 'zh-CN') =>
     request<{ ok: boolean; translated: string }>(
       `/api/omni/conversations/${encodeURIComponent(id)}/translate`,
@@ -4482,14 +4555,25 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ macro_id }),
     }),
-  listOmniContacts: (search = '') => {
-    const qs = search.trim() ? `?search=${encodeURIComponent(search.trim())}` : ''
+  listOmniContacts: (search = '', crmStatus = '') => {
+    const qs = new URLSearchParams()
+    if (search.trim()) qs.set('search', search.trim())
+    if (crmStatus && crmStatus !== 'all') qs.set('crm_status', crmStatus)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
     return request<{
       contacts: {
         contact: import('./types').OmniContact
         contact_inboxes: import('./types').OmniContactInbox[]
+        latest_conversation_id?: string | null
       }[]
-    }>(`/api/omni/contacts${qs}`)
+    }>(`/api/omni/contacts${suffix}`)
+  },
+  exportOmniContactsUrl: (params?: { search?: string; crm_status?: string }) => {
+    const qs = new URLSearchParams()
+    if (params?.search?.trim()) qs.set('search', params.search.trim())
+    if (params?.crm_status && params.crm_status !== 'all') qs.set('crm_status', params.crm_status)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return `/api/omni/contacts/export${suffix}`
   },
   updateOmniContact: (
     id: string,
@@ -4511,6 +4595,10 @@ export const api = {
         body: JSON.stringify(payload),
       },
     ),
+  deleteOmniContact: (id: string) =>
+    request<{ ok: boolean }>(`/api/omni/contacts/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
   mergeOmniContacts: (base_id: string, mergee_id: string) =>
     request<{ ok: boolean; contact: import('./types').OmniContact }>('/api/omni/contacts/merge', {
       method: 'POST',
@@ -4533,5 +4621,46 @@ export const api = {
     request<{ ok: boolean }>(`/api/omni/macros/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
+  getOmniAnalytics: () =>
+    request<{
+      ok: boolean
+      summary: {
+        inboxes_total: number
+        total_conversations: number
+        open_conversations: number
+        pending_conversations: number
+        snoozed_conversations: number
+        resolved_conversations: number
+        unassigned_open: number
+        sla_overdue_count: number
+        total_unread: number
+        resolution_rate_pct: number
+        avg_first_reply_secs: number | null
+        avg_csat: number | null
+        csat_count: number
+        total_received: number
+        total_sent: number
+      }
+      channels: {
+        channel_type: string
+        label: string
+        inboxes: number
+        conversations: number
+        open: number
+        resolved: number
+        unread: number
+        avg_csat: number | null
+        avg_first_reply_secs: number | null
+      }[]
+      agents: {
+        agent: string
+        open: number
+        resolved: number
+        total: number
+        unread: number
+        avg_csat: number | null
+        avg_first_reply_secs: number | null
+      }[]
+    }>('/api/omni/analytics'),
 }
 

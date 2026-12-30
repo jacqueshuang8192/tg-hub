@@ -583,10 +583,10 @@ function scoreBadgeClass(score: number): string {
         {{ editingLeadProfile ? '收起编辑' : '标签/备注' }}
       </button>
       <button
-        v-if="store.role !== 'support' && dialog.username"
+        v-if="store.role !== 'support' && (dialog.username || activeLead?.phone || dialog.dialog_id > 0)"
         type="button"
         class="btn btn-xs !bg-[var(--surface)]"
-        title="一键将该客户 @username 转交给「账号角色矩阵 · 拉群专员」执行拉群"
+        title="一键将该客户（@username / +手机号 / TG UID）转交给「账号角色矩阵 · 拉群专员」执行拉群"
         @click="emit('handoff-role-inviter')"
       >
         <UserPlus class="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
@@ -617,10 +617,10 @@ function scoreBadgeClass(score: number): string {
     </div>
     <div v-else-if="!loadingActiveLead" class="flex shrink-0 flex-wrap items-center gap-1.5">
       <button
-        v-if="store.role !== 'support' && dialog.username"
+        v-if="store.role !== 'support' && (dialog.username || activeLead?.phone || dialog.dialog_id > 0)"
         type="button"
         class="btn btn-xs !bg-[var(--surface)]"
-        title="一键将该客户 @username 转交给「账号角色矩阵 · 拉群专员」执行拉群"
+        title="一键将该客户（@username / +手机号 / TG UID）转交给「账号角色矩阵 · 拉群专员」执行拉群"
         @click="emit('handoff-role-inviter')"
       >
         <UserPlus class="h-3 w-3 text-emerald-600 dark:text-emerald-400" />

@@ -888,6 +888,10 @@ fn default_event_webhook_events() -> Vec<String> {
         "task_finished".to_string(),
         "account_error".to_string(),
         "follow_up_due".to_string(),
+        "omni_inbound_message".to_string(),
+        "omni_high_intent".to_string(),
+        "omni_csat_submitted".to_string(),
+        "omni_sla_overdue".to_string(),
     ]
 }
 
@@ -2438,6 +2442,9 @@ pub struct AccountRoleProfile {
     pub invite_interval_secs: u64,
     #[serde(default)]
     pub invite_standby_tag: String,
+    /// 可选：当被拉目标触发隐私拦截（USER_PRIVACY_RESTRICTED 等）时自动降级发送的私信邀请文案（支持 Spintax）
+    #[serde(default)]
+    pub invite_fallback_dm_text: String,
 
     // ---- 2. 气氛活跃员（engager）专属配置 ----
     #[serde(default = "default_true_role")]
@@ -2573,6 +2580,7 @@ impl Default for AccountRoleProfile {
             invite_daily_limit: default_role_invite_daily_limit(),
             invite_interval_secs: default_role_invite_interval(),
             invite_standby_tag: String::new(),
+            invite_fallback_dm_text: String::new(),
             engage_use_ai: true,
             engage_reply_to_recent: true,
             engage_persona_pool: Vec::new(),
@@ -3126,6 +3134,17 @@ pub struct OmniInbox {
     pub total_sent: u64,
     pub created_at: String,
     pub updated_at: String,
+}
+
+impl OmniInbox {
+    /// 统一判定全渠道收件箱是否处于凭证/连通异常状态（兼容中文「异常/失败」、英文 `error` 以及非空 `last_error`）。
+    pub fn is_error_status(&self) -> bool {
+        let st = self.status.trim();
+        st.eq_ignore_ascii_case("error")
+            || st.contains("异常")
+            || st.contains("失败")
+            || !self.last_error.trim().is_empty()
+    }
 }
 
 /// 面向前端展示的脱敏收件箱视图（附带计算好的回调 Webhook 路径与未读会话数）。

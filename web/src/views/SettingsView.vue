@@ -151,7 +151,18 @@ const draft = ref<AppSettings>({
   daily_digest_time: '21:30',
   event_webhook_url: '',
   event_webhook_secret: '',
-  event_webhook_events: ['inbound_dm', 'lead_created', 'lead_status_changed', 'task_finished', 'account_error', 'follow_up_due'],
+  event_webhook_events: [
+    'inbound_dm',
+    'lead_created',
+    'lead_status_changed',
+    'task_finished',
+    'account_error',
+    'follow_up_due',
+    'omni_inbound_message',
+    'omni_high_intent',
+    'omni_csat_submitted',
+    'omni_sla_overdue',
+  ],
 })
 const exclText = ref('')
 const nurtureChannelsText = ref('@telegram\n@durov')
@@ -206,8 +217,12 @@ const EVENT_WEBHOOK_OPTIONS = [
   { key: 'bot_force_sub_verified', label: 'Bot 强制关注验证通过 (bot_force_sub_verified)' },
   { key: 'bot_captcha_verified', label: 'Bot 群新成员真人验证通过 (bot_captcha_verified)' },
   { key: 'bot_health_alert', label: 'Bot 定时巡检 Token/Webhook 异常告警 (bot_health_alert)' },
+  { key: 'bot_business_connection', label: 'Bot Telegram Business 企业托管变更 (bot_business_connection)' },
   { key: 'bot_payment', label: 'Bot Telegram Stars 收款成交 (bot_payment)' },
-  { key: 'bot_business_connection', label: 'Bot Telegram Business 商业号接入/断开 (bot_business_connection)' },
+  { key: 'omni_inbound_message', label: '全渠道社媒新来信 (omni_inbound_message)' },
+  { key: 'omni_high_intent', label: '全渠道高意向询价/紧急投诉信号 (omni_high_intent)' },
+  { key: 'omni_csat_submitted', label: '全渠道访客满意度评价提交 (omni_csat_submitted)' },
+  { key: 'omni_sla_overdue', label: '全渠道客服 SLA 超时未回复告警 (omni_sla_overdue)' },
 ]
 
 function toggleEventWebhookType(key: string) {
@@ -2304,6 +2319,36 @@ async function submitPasswordChange() {
                 >
                   高退订预警 {{ systemMetrics.bots_high_churn }} 个
                 </span>
+              </div>
+            </div>
+          </div>
+          <div class="col-span-2 rounded-[6px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-3 py-2.5 sm:col-span-4">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="text-[11px] font-medium text-[var(--muted)]">全渠道社媒客服与手机号筛号遥测（Prometheus 已暴露）</div>
+              <div class="flex flex-wrap items-center gap-x-4 gap-y-1 tabular-nums text-xs">
+                <button
+                  type="button"
+                  class="cursor-pointer font-semibold text-[var(--ink)] hover:text-[var(--accent)]"
+                  @click="emit('navigate', 'omnichannel')"
+                >
+                  社媒渠道 {{ systemMetrics.omni_inboxes_total ?? 0 }} 个
+                  <span
+                    v-if="(systemMetrics.omni_inboxes_error ?? 0) > 0"
+                    class="text-rose-600 dark:text-rose-400"
+                  >
+                    （异常 {{ systemMetrics.omni_inboxes_error }}）
+                  </span>
+                </button>
+                <span class="text-[var(--muted)]">
+                  待处理 {{ systemMetrics.omni_open_conversations ?? 0 }} · 未认领 {{ systemMetrics.omni_unassigned_conversations ?? 0 }} · 未读 {{ systemMetrics.omni_unread_messages ?? 0 }}
+                </span>
+                <button
+                  type="button"
+                  class="cursor-pointer text-[var(--muted)] hover:text-[var(--accent)]"
+                  @click="emit('navigate', 'phone_invite')"
+                >
+                  筛号留存命中 {{ (systemMetrics.phone_resolve_matched_total ?? 0).toLocaleString() }} / {{ (systemMetrics.phone_resolve_checked_total ?? 0).toLocaleString() }} →
+                </button>
               </div>
             </div>
           </div>

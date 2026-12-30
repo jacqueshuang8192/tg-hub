@@ -45,6 +45,7 @@ import {
   type SupergroupMemberRow,
 } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
+import EntityAvatar from '../components/EntityAvatar.vue'
 import { useEscapeKey } from '../composables/useEscapeKey'
 import { askConfirm, refreshPresets, store, toast } from '../stores/app'
 
@@ -2519,14 +2520,50 @@ function sendSelectedToRelay(role: 'sources' | 'targets') {
   emit('navigate', 'channel_relay')
 }
 
-/** 将所选或当前筛选的可发言群组以防撞车配号方式一键带入「账号角色矩阵」（气氛活跃员或每日信息收集员）。 */
-function sendSelectedToAccountRoles(roleType: 'engager' | 'collector') {
+/** 将所选或当前筛选的群组及其健康群内账号一键带入「筛号与拉群 → 批量拉人进群」。 */
+function sendSelectedToInviteGroup() {
+  const scope = selectedEntries.value.length > 0 ? selectedEntries.value : filtered.value
+  const groups = scope.filter((g) => g.group_type !== '频道')
+  if (groups.length === 0) {
+    return toast('所选条目均为纯广播频道，请勾选至少一个普通群或超级群', 'info')
+  }
+  const groupLines: string[] = []
+  const seenGroup = new Set<string>()
+  const accIds = new Set<string>()
+  for (const g of groups.slice(0, 20)) {
+    const token = g.username?.trim()
+      ? `@${g.username.trim().replace(/^@+/, '')}`
+      : String(g.group_id)
+    const key = token.toLowerCase()
+    if (!seenGroup.has(key)) {
+      seenGroup.add(key)
+      groupLines.push(token)
+    }
+    for (const c of g.covered_accounts || []) {
+      if (!isAccountUnavailable(c.status)) accIds.add(c.account_id)
+    }
+  }
+  store.inviteGroupDraftGroups = groupLines.join('\n')
+  if (accIds.size > 0) {
+    store.inviteGroupDraftAccountIds = Array.from(accIds)
+  }
+  store.phoneInviteOpenTab = 'invite'
+  toast(
+    `已带入 ${groupLines.length} 个目标群${accIds.size > 0 ? `及群内 ${accIds.size} 个健康操作号` : ''}至「批量拉人进群」`,
+    'success',
+  )
+  emit('navigate', 'phone_invite')
+}
+
+/** 将所选或当前筛选的可发言群组以防撞车配号方式一键带入「账号角色矩阵」（拉群专员 / 气氛活跃员 / 每日信息收集员）。 */
+function sendSelectedToAccountRoles(roleType: 'inviter' | 'engager' | 'collector') {
   const { targets, skippedNoPost } = buildAntiCollisionTargets()
   if (targets.length === 0) {
     return toast('所选群组均无具备发言权限的健康账号，无法设为角色目标群', 'info')
   }
   store.rolesDraftTargetGroups = { roleType, targets }
-  const roleLabel = roleType === 'engager' ? '气氛活跃员' : '每日信息收集员'
+  const roleLabel =
+    roleType === 'inviter' ? '拉群专员' : roleType === 'engager' ? '气氛活跃员' : '每日信息收集员'
   const skipHint = skippedNoPost > 0 ? `（跳过只读 ${skippedNoPost} 个）` : ''
   toast(`已防撞车带入 ${targets.length} 个目标群至「账号角色 · ${roleLabel}」${skipHint}`, 'success')
   emit('navigate', 'roles')
@@ -2858,6 +2895,26 @@ function exportDirectoryCsv() {
                   <Crosshair class="h-3.5 w-3.5 text-[var(--muted)]" />
                   <span>{{ selectedEntries.length > 0 ? `带入线索采集 (${selectedEntries.length})` : '带入线索采集' }}</span>
                 </button>
+                  <button
+                    type="button"
+                    class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-[var(--ink)] transition hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                    :disabled="filtered.length === 0"
+                    title="将所选群组与群内健康操作号一键带入「筛号与拉群 → 批量拉人进群」工作台"
+                    @click="moreActionsOpen = false; sendSelectedToInviteGroup()"
+                  >
+                    <UserPlus class="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+                    <span>{{ selectedEntries.length > 0 ? `带入批量拉人进群 (${selectedEntries.length})` : '带入批量拉人进群' }}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-[var(--ink)] transition hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                    :disabled="filtered.length === 0"
+                    title="按负载均衡防撞车配号，将所选群一键带入「账号角色 · 拉群专员」作为定时拉人群"
+                    @click="moreActionsOpen = false; sendSelectedToAccountRoles('inviter')"
+                  >
+                    <UserCheck class="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+                    <span>{{ selectedEntries.length > 0 ? `设为拉群专员目标 (${selectedEntries.length})` : '带入角色：拉群目标群' }}</span>
+                  </button>
                   <button
                     type="button"
                     class="flex w-full cursor-pointer items-center gap-2 rounded-[6px] px-2.5 py-1.5 text-left text-xs text-[var(--ink)] transition hover:bg-[var(--surface-hover)] disabled:cursor-not-allowed disabled:opacity-45"
@@ -3277,19 +3334,28 @@ function exportDirectoryCsv() {
                 />
               </td>
               <td>
-                <div class="flex flex-wrap items-center gap-1.5">
-                  <span class="text-xs font-semibold text-[var(--ink)]">{{ e.title }}</span>
-                  <span class="badge badge-gray !text-[10.5px]">{{ e.group_type }}</span>
-                  <span v-if="e.is_forum" class="badge badge-blue !text-[10px]">话题群</span>
-                  <span
-                    v-if="groupProtectedReasonsMap.get(e.group_id)?.length"
-                    class="rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-violet-700 dark:text-violet-300"
-                    :title="`该群已被在用业务绑定保护：${groupProtectedReasonsMap.get(e.group_id)?.join('、')}`"
-                  >
-                    业务绑定
-                  </span>
-                </div>
-                <div class="mono mt-0.5 flex flex-wrap items-center gap-1 text-[11px] text-[var(--muted)]">
+                <div class="flex items-start gap-2.5">
+                  <EntityAvatar
+                    :kind="e.is_broadcast ? 'channel' : 'group'"
+                    :seed="e.group_id"
+                    :alt="e.title"
+                    size="sm"
+                    class="mt-0.5"
+                  />
+                  <div class="min-w-0 flex-1">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <span class="text-xs font-semibold text-[var(--ink)]">{{ e.title }}</span>
+                      <span class="badge badge-gray !text-[10.5px]">{{ e.group_type }}</span>
+                      <span v-if="e.is_forum" class="badge badge-blue !text-[10px]">话题群</span>
+                      <span
+                        v-if="groupProtectedReasonsMap.get(e.group_id)?.length"
+                        class="rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-violet-700 dark:text-violet-300"
+                        :title="`该群已被在用业务绑定保护：${groupProtectedReasonsMap.get(e.group_id)?.join('、')}`"
+                      >
+                        业务绑定
+                      </span>
+                    </div>
+                    <div class="mono mt-0.5 flex flex-wrap items-center gap-1 text-[11px] text-[var(--muted)]">
                   <template v-if="e.username">
                     <span class="text-[var(--accent)]">@{{ e.username }}</span>
                     <button
@@ -3310,6 +3376,8 @@ function exportDirectoryCsv() {
                   >
                     ID {{ e.group_id }}
                   </button>
+                    </div>
+                  </div>
                 </div>
               </td>
               <td>

@@ -7,14 +7,19 @@
  * 2. 「社媒渠道接入」：11 大社媒与通讯渠道向导（WhatsApp/Messenger/Instagram/LINE/TikTok/X/企微/QQ/官网小组件/Custom API），一键复制回调 URL / 嵌入脚本、在线连通自检、沙盒模拟来信与广播；
  * 3. 「联系人与快捷宏」：Chatwoot 多动作一键客服宏（Macros）编排与跨渠道联系人查重合并（Contact Merge）。
  */
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   Activity,
+  Bell,
+  BellOff,
   Bot,
   CheckCircle2,
+  CheckSquare,
   Clock,
   Copy,
+  Download,
   Edit3,
+  FileText,
   FlaskConical,
   GitMerge,
   Globe,
@@ -22,21 +27,26 @@ import {
   Lock,
   Megaphone,
   MessageSquare,
+  Phone,
   Plus,
   RefreshCw,
   Search,
   Send,
   Sparkles,
+  Square,
   Star,
   Tag,
   Trash2,
   UserCheck,
   Users,
   Wand2,
+  X,
   Zap,
 } from 'lucide-vue-next'
 import {
   api,
+  downloadAuthenticatedFile,
+  type OmniAiSummaryResult,
   type OmniChannelType,
   type OmniContact,
   type OmniContactInbox,
@@ -48,6 +58,7 @@ import {
   type OmniMacroAction,
   type OmniMessage,
 } from '../api/client'
+import EntityAvatar from '../components/EntityAvatar.vue'
 import OmniInboxModal, { OMNI_CHANNEL_CATALOG } from '../components/omnichannel/OmniInboxModal.vue'
 import { askConfirm, store, toast } from '../stores/app'
 
@@ -95,8 +106,13 @@ const summary = ref<OmniConversationsSummary>({
 })
 const loadingConvs = ref(false)
 const filterChannel = ref('all')
+const filterInboxId = ref('')
 const filterStatus = ref<'open' | 'pending' | 'snoozed' | 'resolved' | 'all'>('open')
 const filterScope = ref<'all' | 'mine' | 'unassigned'>('all')
+const filterUnreadOnly = ref(false)
+const filterPriority = ref('all')
+const filterLabel = ref('')
+const availableLabels = ref<string[]>([])
 const searchQuery = ref('')
 
 const activeConvId = ref('')
@@ -104,6 +120,9 @@ const activeConv = ref<OmniConversation | null>(null)
 const activeInbox = ref<OmniInboxView | null>(null)
 const activeContact = ref<OmniContact | null>(null)
 const activeContactInboxes = ref<OmniContactInbox[]>([])
+const linkedTgProfile = ref<
+  Awaited<ReturnType<typeof api.getOmniConversationMessages>>['linked_tg_profile']
+>(null)
 const messages = ref<OmniMessage[]>([])
 const loadingMessages = ref(false)
 const chatScrollRef = ref<HTMLElement | null>(null)
@@ -115,8 +134,154 @@ const composerAttachUrl = ref('')
 const showAttachInput = ref(false)
 const sendingMessage = ref(false)
 const aiDrafting = ref(false)
+const aiSummarizing = ref(false)
+const aiSummary = ref<OmniAiSummaryResult | null>(null)
 const translatedMap = ref<Record<string, string>>({})
 const translatingMsgId = ref('')
+const retryingMsgId = ref('')
+const omniAnalytics = ref<Awaited<ReturnType<typeof api.getOmniAnalytics>> | null>(null)
+
+function formatFrtSecs(secs?: number | null): string {
+  if (secs === null || secs === undefined || !Number.isFinite(secs) || secs < 0) return '—'
+  if (secs < 60) return `${Math.round(secs)}s`
+  if (secs < 3600) return `${Math.round(secs / 60)}m`
+  const h = Math.floor(secs / 3600)
+  const m = Math.round((secs % 3600) / 60)
+  return m > 0 ? `${h}h ${m}m` : `${h}h`
+}
+
+// Batch triage mode
+const batchMode = ref(false)
+const selectedConvIds = ref<Set<string>>(new Set())
+const batchBusy = ref(false)
+const batchAssignTarget = ref('')
+const batchLabelText = ref('')
+const claimingNext = ref(false)
+
+// Live audio & browser desktop alert toggle (persisted)
+const notifySoundEnabled = ref<boolean>(
+  typeof window !== 'undefined' && window.localStorage?.getItem('asp_omni_notify_sound') === '1',
+)
+let omniAudioCtx: AudioContext | null = null
+let lastNotifiedUnread = -1
+
+function playOmniChime() {
+  if (!notifySoundEnabled.value || typeof window === 'undefined') return
+  try {
+    const Ctx = window.AudioContext || (window as any).webkitAudioContext
+    if (!Ctx) return
+    if (!omniAudioCtx) omniAudioCtx = new Ctx()
+    if (omniAudioCtx.state === 'suspended') {
+      void omniAudioCtx.resume().catch(() => {})
+    }
+    const now = omniAudioCtx.currentTime
+    for (const [offset, freq] of [
+      [0, 660],
+      [0.11, 880],
+    ] as const) {
+      const osc = omniAudioCtx.createOscillator()
+      const gain = omniAudioCtx.createGain()
+      osc.type = 'sine'
+      osc.frequency.setValueAtTime(freq, now + offset)
+      gain.gain.setValueAtTime(0.001, now + offset)
+      gain.gain.exponentialRampToValueAtTime(0.08, now + offset + 0.02)
+      gain.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.14)
+      osc.connect(gain)
+      gain.connect(omniAudioCtx.destination)
+      osc.start(now + offset)
+      osc.stop(now + offset + 0.16)
+    }
+  } catch {
+    // ignore audio autoplay restrictions
+  }
+}
+
+function toggleOmniNotifySound() {
+  notifySoundEnabled.value = !notifySoundEnabled.value
+  try {
+    window.localStorage?.setItem('asp_omni_notify_sound', notifySoundEnabled.value ? '1' : '0')
+  } catch {
+    // ignore
+  }
+  if (notifySoundEnabled.value) {
+    playOmniChime()
+    if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
+      void Notification.requestPermission().catch(() => {})
+    }
+    toast('已开启全渠道新来信提示音与桌面提醒', 'success')
+  } else {
+    toast('已静音全渠道新来信提醒', 'info')
+  }
+}
+
+async function claimNextUnassigned() {
+  if (claimingNext.value) return
+  claimingNext.value = true
+  try {
+    const res = await api.listOmniConversations({
+      status: 'open',
+      assignee_scope: 'unassigned',
+    })
+    const rows = res.conversations || []
+    if (rows.length === 0) {
+      toast('当前没有待认领的未分配会话', 'info')
+      return
+    }
+    // 优先认领等待最久的一条（队列尾部的最早活跃会话）
+    const target = rows[rows.length - 1]
+    await api.updateOmniConversation(target.id, {
+      assignee: store.username || 'admin',
+      mark_read: true,
+    })
+    activeSubTab.value = 'inbox'
+    filterStatus.value = 'open'
+    filterScope.value = 'mine'
+    filterUnreadOnly.value = false
+    await loadConversations(true)
+    await selectConversation(target.id, false)
+    await loadInboxes()
+    toast(`已认领「${target.contact_name}」的 ${target.channel_label} 会话`, 'success')
+  } catch (e: any) {
+    toast(e?.message || '认领下一条会话失败', 'error')
+  } finally {
+    claimingNext.value = false
+  }
+}
+
+function handleGlobalOmniKeydown(e: KeyboardEvent) {
+  if (activeSubTab.value !== 'inbox' || !e.altKey || conversations.value.length === 0) return
+  if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
+  e.preventDefault()
+  const idx = conversations.value.findIndex((c) => c.id === activeConvId.value)
+  const delta = e.key === 'ArrowDown' ? 1 : -1
+  const nextIdx =
+    idx < 0
+      ? 0
+      : (idx + delta + conversations.value.length) % conversations.value.length
+  const nextConv = conversations.value[nextIdx]
+  if (nextConv) void selectConversation(nextConv.id)
+}
+
+// Slash `/` canned response picker
+const slashDismissed = ref(false)
+const slashActiveIdx = ref(0)
+const slashQuery = computed(() => {
+  if (slashDismissed.value) return null
+  if (!composerText.value.startsWith('/')) return null
+  if (composerText.value.includes('\n')) return null
+  return composerText.value.slice(1).trim().toLowerCase()
+})
+const slashTemplates = computed(() => {
+  if (slashQuery.value === null) return []
+  const q = slashQuery.value
+  return store.templates
+    .filter((t) => !q || t.name.toLowerCase().includes(q) || t.text.toLowerCase().includes(q))
+    .slice(0, 8)
+})
+watch(composerText, (val) => {
+  if (!val.startsWith('/')) slashDismissed.value = false
+  slashActiveIdx.value = 0
+})
 
 // Right pane quick edits
 const newConvLabel = ref('')
@@ -136,8 +301,16 @@ const savingContact = ref(false)
 
 // ======================== Contacts & Macros ========================
 
-const allContacts = ref<{ contact: OmniContact; contact_inboxes: OmniContactInbox[] }[]>([])
+const allContacts = ref<
+  {
+    contact: OmniContact
+    contact_inboxes: OmniContactInbox[]
+    latest_conversation_id?: string | null
+  }[]
+>([])
 const contactSearch = ref('')
+const contactCrmFilter = ref('all')
+const exportingContacts = ref(false)
 const mergeBaseId = ref('')
 const mergeSourceId = ref('')
 const mergingContacts = ref(false)
@@ -170,7 +343,7 @@ const agentOptions = computed(() => {
   const set = new Set<string>()
   if (store.username) set.add(store.username)
   for (const u of store.panelUsers) {
-    if (u.enabled && u.role !== 'viewer') set.add(u.username)
+    if (u.enabled) set.add(u.username)
   }
   return Array.from(set)
 })
@@ -241,11 +414,18 @@ async function loadConversations(silent = false) {
   try {
     const res = await api.listOmniConversations({
       channel_type: filterChannel.value,
+      inbox_id: filterInboxId.value || undefined,
       status: filterStatus.value,
       assignee_scope: filterScope.value,
+      priority: filterPriority.value,
+      label: filterLabel.value,
+      unread_only: filterUnreadOnly.value,
       search: searchQuery.value.trim(),
     })
     conversations.value = res.conversations || []
+    if (Array.isArray(res.available_labels)) {
+      availableLabels.value = res.available_labels
+    }
     summary.value = res.summary || summary.value
     store.omniUnreadCount = Number(summary.value.total_unread || 0)
     if (
@@ -265,6 +445,9 @@ async function loadConversations(silent = false) {
 }
 
 async function selectConversation(id: string, markRead = true) {
+  if (activeConvId.value !== id) {
+    aiSummary.value = null
+  }
   activeConvId.value = id
   loadingMessages.value = true
   try {
@@ -273,6 +456,7 @@ async function selectConversation(id: string, markRead = true) {
     activeInbox.value = res.inbox
     activeContact.value = res.contact
     activeContactInboxes.value = res.contact_inboxes || []
+    linkedTgProfile.value = res.linked_tg_profile || null
     messages.value = res.messages || []
     syncContactDraft(res.contact)
     if (markRead && res.conversation.unread_count > 0) {
@@ -318,15 +502,65 @@ async function loadMacros() {
 
 async function loadContacts() {
   try {
-    const res = await api.listOmniContacts(contactSearch.value.trim())
+    const res = await api.listOmniContacts(contactSearch.value.trim(), contactCrmFilter.value)
     allContacts.value = res.contacts || []
   } catch (e: any) {
     toast(e?.message || '加载全渠道联系人失败', 'error')
   }
 }
 
+async function exportContactsCsv() {
+  if (exportingContacts.value) return
+  exportingContacts.value = true
+  try {
+    const today = new Date().toISOString().slice(0, 10)
+    await downloadAuthenticatedFile(
+      api.exportOmniContactsUrl({
+        search: contactSearch.value.trim(),
+        crm_status: contactCrmFilter.value,
+      }),
+      `asp-omni-contacts-${today}.csv`,
+    )
+    toast('已导出全渠道统一客户名录 CSV', 'success')
+  } catch (e: any) {
+    toast(e?.message || '导出客户 CSV 失败', 'error')
+  } finally {
+    exportingContacts.value = false
+  }
+}
+
+function openInboxConversations(ib: OmniInboxView) {
+  filterInboxId.value = ib.id
+  filterChannel.value = 'all'
+  filterStatus.value = ib.open_conversations > 0 ? 'open' : 'all'
+  filterScope.value = 'all'
+  filterUnreadOnly.value = false
+  activeSubTab.value = 'inbox'
+}
+
+async function openContactConversation(convId: string) {
+  activeSubTab.value = 'inbox'
+  filterStatus.value = 'all'
+  filterUnreadOnly.value = false
+  await selectConversation(convId)
+}
+
+async function loadAnalytics() {
+  try {
+    omniAnalytics.value = await api.getOmniAnalytics()
+  } catch {
+    // ignore
+  }
+}
+
 async function refreshEverything() {
-  await Promise.all([loadInboxes(), loadConversations(false), loadMacros(), loadContacts()])
+  await Promise.all([
+    loadInboxes(),
+    loadConversations(false),
+    loadMacros(),
+    loadContacts(),
+    loadAnalytics(),
+  ])
   if (activeConvId.value) {
     await selectConversation(activeConvId.value, false)
   }
@@ -443,12 +677,19 @@ async function submitBroadcast() {
       content: bcContent.value.trim(),
       source_ids,
     })
+    const loggedNote =
+      res.timeline_logged && res.timeline_logged > 0
+        ? `，已回写 ${res.timeline_logged} 条客户会话时间线`
+        : ''
     toast(
-      `推送完成：成功 ${res.succeeded} / 失败 ${res.failed}${res.errors?.[0] ? `（${res.errors[0]}）` : ''}`,
+      `推送完成：成功 ${res.succeeded} / 失败 ${res.failed}${loggedNote}${res.errors?.[0] ? `（${res.errors[0]}）` : ''}`,
       res.failed === 0 ? 'success' : 'info',
     )
     bcModalInbox.value = null
     await loadInboxes()
+    if (res.timeline_logged && res.timeline_logged > 0) {
+      await loadConversations(true)
+    }
   } catch (e: any) {
     toast(e?.message || '跨渠道推送失败', 'error')
   } finally {
@@ -497,6 +738,312 @@ async function handleSendComposer() {
   }
 }
 
+function computeSlaWait(row: OmniConversationRow): { label: string; cls: string } | null {
+  if (row.status !== 'open') return null
+  if (row.unread_count <= 0 && row.first_reply_at) return null
+  const raw = (row.last_message_at || '').trim()
+  if (!raw) return null
+  const parsed = new Date(raw.replace(' ', 'T'))
+  if (Number.isNaN(parsed.getTime())) return null
+  const mins = Math.floor((Date.now() - parsed.getTime()) / 60_000)
+  if (mins >= 60) {
+    const hrs = Math.floor(mins / 60)
+    return {
+      label: `超时 ${hrs}h`,
+      cls: 'bg-rose-500/15 text-rose-700 dark:text-rose-300',
+    }
+  }
+  if (mins >= 15) {
+    return {
+      label: `等 ${mins}m`,
+      cls: 'bg-amber-500/15 text-amber-700 dark:text-amber-300',
+    }
+  }
+  return null
+}
+
+function toggleSelectConv(id: string) {
+  const next = new Set(selectedConvIds.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  selectedConvIds.value = next
+}
+
+function toggleSelectAllVisible() {
+  if (
+    conversations.value.length > 0 &&
+    conversations.value.every((c) => selectedConvIds.value.has(c.id))
+  ) {
+    selectedConvIds.value = new Set()
+  } else {
+    selectedConvIds.value = new Set(conversations.value.map((c) => c.id))
+  }
+}
+
+async function runBatchAction(
+  action:
+    | 'resolve'
+    | 'reopen'
+    | 'pending'
+    | 'mark_read'
+    | 'mark_unread'
+    | 'assign'
+    | 'add_label'
+    | 'set_priority'
+    | 'delete',
+  value = '',
+) {
+  const ids = Array.from(selectedConvIds.value)
+  if (ids.length === 0 || batchBusy.value) return
+  if (action === 'add_label' && !value.trim()) {
+    return toast('请输入要批量添加的标签名', 'info')
+  }
+  if (action === 'delete') {
+    const ok = await askConfirm({
+      title: '批量删除全渠道会话',
+      message: `确定永久删除已选中的 ${ids.length} 条全渠道会话及其历史聊天记录？此操作不可撤销。`,
+      confirmText: '确认删除',
+      danger: true,
+    })
+    if (!ok) return
+  }
+  batchBusy.value = true
+  try {
+    const res = await api.batchUpdateOmniConversations({ ids, action, value: value.trim() })
+    toast(`批量处置完成：生效 ${res.updated} 个会话`, 'success')
+    selectedConvIds.value = new Set()
+    batchLabelText.value = ''
+    if (action === 'delete' && activeConvId.value && ids.includes(activeConvId.value)) {
+      activeConvId.value = ''
+      activeConv.value = null
+      linkedTgProfile.value = null
+    }
+    await loadConversations(true)
+    await loadInboxes()
+    if (activeConvId.value) await selectConversation(activeConvId.value, false)
+  } catch (e: any) {
+    toast(e?.message || '批量处置失败', 'error')
+  } finally {
+    batchBusy.value = false
+  }
+}
+
+async function handleDeleteConversation() {
+  if (!activeConv.value || !canManageChannels.value) return
+  const targetId = activeConv.value.id
+  const name = activeContact.value?.name || activeConv.value.source_id
+  const ok = await askConfirm({
+    title: '删除全渠道会话',
+    message: `确定永久删除与「${name}」的该条会话及全部聊天记录？`,
+    confirmText: '确认删除',
+    danger: true,
+  })
+  if (!ok) return
+  try {
+    await api.deleteOmniConversation(targetId)
+    toast('已删除该条全渠道会话', 'success')
+    activeConvId.value = ''
+    activeConv.value = null
+    linkedTgProfile.value = null
+    await Promise.all([loadConversations(true), loadInboxes(), loadAnalytics()])
+  } catch (e: any) {
+    toast(e?.message || '删除会话失败', 'error')
+  }
+}
+
+async function handleDeleteContact(contact: OmniContact) {
+  if (!canManageChannels.value) return
+  const ok = await askConfirm({
+    title: '删除全渠道联系人',
+    message: `确定永久删除联系人「${contact.name}」及其全部关联社媒会话与消息记录？`,
+    confirmText: '确认删除',
+    danger: true,
+  })
+  if (!ok) return
+  try {
+    await api.deleteOmniContact(contact.id)
+    toast(`已删除联系人「${contact.name}」`, 'success')
+    if (activeContact.value?.id === contact.id) {
+      activeConvId.value = ''
+      activeConv.value = null
+      activeContact.value = null
+      linkedTgProfile.value = null
+    }
+    await Promise.all([loadContacts(), loadConversations(true), loadInboxes(), loadAnalytics()])
+  } catch (e: any) {
+    toast(e?.message || '删除联系人失败', 'error')
+  }
+}
+
+function handoffLinkedTgToDirect() {
+  const tg = linkedTgProfile.value
+  if (!tg) return
+  let target = ''
+  if (tg.username?.trim()) {
+    target = `@${tg.username.trim().replace(/^@+/, '')}`
+  } else if (tg.user_id && tg.access_hash) {
+    target = `uid:${tg.user_id}:ah:${tg.access_hash}`
+  } else if (tg.phone?.trim()) {
+    target = tg.phone.trim()
+  } else {
+    target = String(tg.user_id)
+  }
+  store.directListDraftTargets = target
+  if (tg.resolved_by_account_id) {
+    store.directListDraftAccountIds = [tg.resolved_by_account_id]
+  }
+  store.directListDraftFollowup = false
+  toast(`已带入关联 Telegram 身份（${target}）至「名单私发」`, 'success')
+  emit('navigate', 'direct_list')
+}
+
+function handoffLinkedTgToInvite() {
+  const tg = linkedTgProfile.value
+  if (!tg) return
+  let token = ''
+  if (tg.username?.trim()) {
+    token = `@${tg.username.trim().replace(/^@+/, '')}`
+  } else if (tg.user_id) {
+    token = `uid:${tg.user_id}`
+    if (tg.access_hash) token += `:ah:${tg.access_hash}`
+    if (tg.resolved_by_account_id) token += `:acc:${tg.resolved_by_account_id}`
+  }
+  store.inviteGroupDraftTargets = token
+  store.phoneInviteOpenTab = 'invite'
+  toast(`已带入关联 Telegram 身份至「批量拉人进群」`, 'success')
+  emit('navigate', 'phone_invite')
+}
+
+async function handleAiSummarize(saveAsNote = false) {
+  if (!activeConv.value || aiSummarizing.value) return
+  aiSummarizing.value = true
+  try {
+    const res = await api.omniAiSummarize(activeConv.value.id, saveAsNote)
+    aiSummary.value = res
+    if (saveAsNote && res.note_saved) {
+      toast('AI 会话摘要已生成并写入内部私密备注', 'success')
+      await selectConversation(activeConv.value.id, false)
+    } else {
+      toast('AI 会话洞察已生成', 'success')
+    }
+  } catch (e: any) {
+    toast(e?.message || 'AI 会话摘要失败，请检查系统设置中的 AI 大模型配置', 'error')
+  } finally {
+    aiSummarizing.value = false
+  }
+}
+
+async function applyAiSuggestedTag(tag: string) {
+  if (!activeConv.value) return
+  const clean = tag.trim().replace(/^#/, '')
+  if (!clean) return
+  const next = Array.from(new Set([...(activeConv.value.labels || []), clean]))
+  await patchConversation({ labels: next }, `已应用标签 #${clean}`)
+}
+
+function applySlashTemplate(tpl: { name: string; text: string }) {
+  composerText.value = tpl.text
+  slashDismissed.value = true
+}
+
+function handleComposerKeydown(e: KeyboardEvent) {
+  if (slashTemplates.value.length > 0) {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault()
+      slashActiveIdx.value = (slashActiveIdx.value + 1) % slashTemplates.value.length
+      return
+    }
+    if (e.key === 'ArrowUp') {
+      e.preventDefault()
+      slashActiveIdx.value =
+        (slashActiveIdx.value - 1 + slashTemplates.value.length) % slashTemplates.value.length
+      return
+    }
+    if (e.key === 'Enter' && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+      e.preventDefault()
+      const chosen = slashTemplates.value[slashActiveIdx.value] || slashTemplates.value[0]
+      if (chosen) applySlashTemplate(chosen)
+      return
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      slashDismissed.value = true
+      return
+    }
+  }
+  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+    e.preventDefault()
+    void handleSendComposer()
+  }
+}
+
+function handoffPhonesToResolve(phones: string[]) {
+  const clean = Array.from(new Set(phones.map((p) => p.trim()).filter(Boolean)))
+  if (clean.length === 0) return toast('暂无可带入筛号的手机号', 'info')
+  store.phoneResolveDraftPhones = clean.join('\n')
+  store.phoneInviteOpenTab = 'resolve'
+  toast(`已将 ${clean.length} 个社媒客户手机号带入「手机号转 TG UID」工作台`, 'success')
+  emit('navigate', 'phone_invite')
+}
+
+function handoffPhoneToInvite(phone: string) {
+  const clean = phone.trim()
+  if (!clean) return toast('该客户尚未填写手机号', 'info')
+  store.inviteGroupDraftTargets = clean
+  store.phoneInviteOpenTab = 'invite'
+  toast(`已将 ${clean} 带入「批量拉人进群」工作台`, 'success')
+  emit('navigate', 'phone_invite')
+}
+
+const phoneBearingContactsCount = computed(
+  () => allContacts.value.filter((r) => Boolean(r.contact.phone?.trim())).length,
+)
+
+function exportConversationTranscript() {
+  if (!activeConv.value || !activeInbox.value) return
+  const contactName = activeContact.value?.name || activeConv.value.source_id
+  const lines: string[] = [
+    `=== Asp 全渠道会话导出记录 ===`,
+    `渠道：${activeInbox.value.name} (${activeInbox.value.channel_label})`,
+    `客户：${contactName} (${activeConv.value.source_id})`,
+    `状态：${activeConv.value.status} · 优先级：${activeConv.value.priority} · 归属：${activeConv.value.assignee || '未认领'}`,
+    `标签：${(activeConv.value.labels || []).join(', ') || '无'}`,
+    `满意度：${activeConv.value.csat_rating ? `${activeConv.value.csat_rating}/5` : '未评价'}`,
+    `导出时间：${new Date().toLocaleString()}`,
+    `----------------------------------------`,
+    '',
+  ]
+  for (const m of messages.value) {
+    const role =
+      m.message_type === 'private_note'
+        ? `[内部私密备注 · ${m.sender_name}]`
+        : m.message_type === 'activity'
+          ? `[系统动态]`
+          : m.message_type === 'outgoing'
+            ? `[客服 · ${m.sender_name || '坐席'}]`
+            : `[客户 · ${m.sender_name || contactName}]`
+    lines.push(`${m.created_at} ${role}`)
+    lines.push(m.content || '')
+    if (m.attachments?.length) {
+      for (const att of m.attachments) {
+        lines.push(`  附件: ${att.name || att.kind} (${att.url})`)
+      }
+    }
+    lines.push('')
+  }
+  const blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  const safeName = contactName.replace(/[^a-zA-Z0-9\u4e00-\u9fa5_-]+/g, '_').slice(0, 32)
+  a.download = `omni-chat-${safeName || activeConv.value.id}.txt`
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+  toast('已导出当前会话完整文字记录 (.txt)', 'success')
+}
+
 async function handleAiDraft() {
   if (!activeConv.value || aiDrafting.value) return
   aiDrafting.value = true
@@ -525,13 +1072,33 @@ async function handleTranslateMsg(msg: OmniMessage) {
   }
 }
 
+async function handleRetryMsg(msg: OmniMessage) {
+  if (!activeConv.value || retryingMsgId.value) return
+  retryingMsgId.value = msg.id
+  try {
+    const res = await api.retryOmniMessage(activeConv.value.id, msg.id)
+    if (res.ok) {
+      toast('消息已重新投递成功', 'success')
+    } else {
+      toast(`重发仍失败：${res.error || '请检查通道凭据或网络'}`, 'error')
+    }
+    await selectConversation(activeConv.value.id, false)
+    await loadConversations(true)
+    await loadInboxes()
+  } catch (e: any) {
+    toast(e?.message || '重试发送失败', 'error')
+  } finally {
+    retryingMsgId.value = ''
+  }
+}
+
 async function patchConversation(payload: Parameters<typeof api.updateOmniConversation>[1], msg?: string) {
   if (!activeConv.value) return
   try {
     await api.updateOmniConversation(activeConv.value.id, payload)
     if (msg) toast(msg, 'success')
     await selectConversation(activeConv.value.id, false)
-    await loadConversations(true)
+    await Promise.all([loadConversations(true), loadInboxes()])
   } catch (e: any) {
     toast(e?.message || '更新会话失败', 'error')
   }
@@ -756,23 +1323,72 @@ function macroActionLabel(kind: string): string {
   return map[kind] || kind
 }
 
-watch([filterChannel, filterStatus, filterScope], () => {
+watch([filterChannel, filterInboxId, filterStatus, filterScope, filterUnreadOnly, filterPriority, filterLabel], () => {
   loadConversations(false)
+})
+
+watch(contactCrmFilter, () => {
+  loadContacts()
 })
 
 watch(
   () => store.omniEventSeq,
-  () => {
-    loadInboxes()
-    loadConversations(true)
+  async () => {
+    const prevUnread = lastNotifiedUnread >= 0 ? lastNotifiedUnread : Number(summary.value.total_unread || 0)
+    await loadInboxes()
+    await loadConversations(true)
+    const nextUnread = Number(summary.value.total_unread || 0)
+    lastNotifiedUnread = nextUnread
+    if (nextUnread > prevUnread && notifySoundEnabled.value) {
+      playOmniChime()
+      if (
+        typeof document !== 'undefined' &&
+        document.hidden &&
+        typeof Notification !== 'undefined' &&
+        Notification.permission === 'granted'
+      ) {
+        try {
+          new Notification('Asp 全渠道新客户消息', {
+            body: `当前共有 ${nextUnread} 条未读社媒消息（待认领 ${summary.value.unassigned_count} 个）`,
+            tag: 'asp-omni-alert',
+          })
+        } catch {
+          // ignore
+        }
+      }
+    }
     if (activeConvId.value) {
       selectConversation(activeConvId.value, false)
     }
   },
 )
 
+function consumeOmniPresetFilter() {
+  const preset = store.omniPresetFilter
+  if (!preset) return
+  store.omniPresetFilter = null
+  if (preset.subTab) activeSubTab.value = preset.subTab
+  if (preset.status) filterStatus.value = preset.status
+  if (preset.scope) filterScope.value = preset.scope
+}
+
+watch(
+  () => store.omniPresetFilter,
+  () => consumeOmniPresetFilter(),
+)
+
 onMounted(() => {
+  consumeOmniPresetFilter()
   refreshEverything()
+  window.addEventListener('keydown', handleGlobalOmniKeydown)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', handleGlobalOmniKeydown)
+  if (omniAudioCtx) {
+    void omniAudioCtx.close().catch(() => {})
+    omniAudioCtx = null
+  }
 })
 </script>
 
@@ -825,7 +1441,29 @@ onMounted(() => {
         </div>
       </div>
 
-      <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2">
+        <button
+          v-if="summary.unassigned_count > 0"
+          type="button"
+          class="btn btn-primary btn-sm"
+          :disabled="claimingNext"
+          title="FIFO 优先认领等待最久的一条未分配会话并直接打开"
+          @click="claimNextUnassigned"
+        >
+          <UserCheck class="h-3.5 w-3.5" />
+          {{ claimingNext ? '认领中…' : `认领下一条 (${summary.unassigned_count})` }}
+        </button>
+        <button
+          type="button"
+          class="btn btn-sm"
+          :class="notifySoundEnabled ? 'border-[var(--accent)]/40 text-[var(--accent)]' : ''"
+          :title="notifySoundEnabled ? '已开启新来信提示音与桌面通知（点击关闭）' : '开启全渠道新来信提示音与桌面通知'"
+          @click="toggleOmniNotifySound"
+        >
+          <Bell v-if="notifySoundEnabled" class="h-3.5 w-3.5" />
+          <BellOff v-else class="h-3.5 w-3.5" />
+          {{ notifySoundEnabled ? '提醒已开' : '静音' }}
+        </button>
         <button
           v-if="store.role !== 'support'"
           type="button"
@@ -950,12 +1588,160 @@ onMounted(() => {
               </option>
             </select>
           </div>
+
+          <!-- 仅未读 / 优先级 / 会话标签精准过滤条 -->
+          <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+            <button
+              type="button"
+              class="rounded border px-1.5 py-0.5 font-medium transition"
+              :class="
+                filterUnreadOnly
+                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                  : 'border-[var(--line-subtle)] bg-[var(--surface-alt)] text-[var(--muted)] hover:text-[var(--ink)]'
+              "
+              @click="filterUnreadOnly = !filterUnreadOnly"
+            >
+              仅未读
+            </button>
+            <select
+              v-if="inboxes.length > 1"
+              v-model="filterInboxId"
+              class="max-w-[130px] rounded border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-1.5 py-0.5 text-[11px] text-[var(--ink)] outline-none"
+            >
+              <option value="">全部收件箱</option>
+              <option v-for="ib in inboxes" :key="ib.id" :value="ib.id">
+                {{ ib.name }}
+              </option>
+            </select>
+            <select
+              v-model="filterPriority"
+              class="rounded border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-1.5 py-0.5 text-[11px] text-[var(--ink)] outline-none"
+            >
+              <option value="all">全部优先级</option>
+              <option value="urgent">紧急</option>
+              <option value="high">高优</option>
+              <option value="medium">普通</option>
+              <option value="low">低优</option>
+            </select>
+            <select
+              v-if="availableLabels.length > 0"
+              v-model="filterLabel"
+              class="max-w-[110px] rounded border border-[var(--line-subtle)] bg-[var(--surface-alt)] px-1.5 py-0.5 text-[11px] text-[var(--ink)] outline-none"
+            >
+              <option value="">全部标签</option>
+              <option v-for="lbl in availableLabels" :key="lbl" :value="lbl">#{{ lbl }}</option>
+            </select>
+          </div>
+
+          <!-- 批量处置开关与操作条 -->
+          <div class="flex items-center justify-between gap-2 pt-0.5 text-[11px]">
+            <button
+              type="button"
+              class="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium transition"
+              :class="
+                batchMode
+                  ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                  : 'text-[var(--muted)] hover:bg-[var(--surface-alt)] hover:text-[var(--ink)]'
+              "
+              @click="
+                batchMode = !batchMode;
+                if (!batchMode) selectedConvIds = new Set()
+              "
+            >
+              <CheckSquare class="h-3 w-3" />
+              {{ batchMode ? '退出批量' : '批量处置' }}
+            </button>
+            <button
+              v-if="batchMode && conversations.length > 0"
+              type="button"
+              class="text-[11px] text-[var(--accent)] hover:underline"
+              @click="toggleSelectAllVisible"
+            >
+              {{
+                conversations.every((c) => selectedConvIds.has(c.id))
+                  ? '取消全选'
+                  : `全选当前 (${conversations.length})`
+              }}
+            </button>
+          </div>
+
+          <div
+            v-if="batchMode && selectedConvIds.size > 0"
+            class="space-y-1.5 rounded-lg border border-[var(--accent)]/30 bg-[var(--accent-soft)]/50 p-2 text-[11px]"
+          >
+            <div class="flex items-center justify-between font-semibold text-[var(--accent)]">
+              <span>已选 {{ selectedConvIds.size }} 个会话</span>
+              <button type="button" class="opacity-75 hover:opacity-100" @click="selectedConvIds = new Set()">
+                清空
+              </button>
+            </div>
+            <div class="flex flex-wrap gap-1">
+              <button type="button" class="btn btn-xs" :disabled="batchBusy" @click="runBatchAction('resolve')">
+                批量解决
+              </button>
+              <button type="button" class="btn btn-xs" :disabled="batchBusy" @click="runBatchAction('reopen')">
+                重开
+              </button>
+              <button type="button" class="btn btn-xs" :disabled="batchBusy" @click="runBatchAction('mark_read')">
+                已读
+              </button>
+              <button type="button" class="btn btn-xs" :disabled="batchBusy" @click="runBatchAction('mark_unread')">
+                未读
+              </button>
+              <button
+                v-if="canManageChannels"
+                type="button"
+                class="btn btn-danger btn-xs"
+                :disabled="batchBusy"
+                @click="runBatchAction('delete')"
+              >
+                删除
+              </button>
+            </div>
+            <div class="flex items-center gap-1">
+              <select
+                v-model="batchAssignTarget"
+                class="input !h-6 flex-1 !py-0 text-[11px]"
+              >
+                <option value="">指派坐席…</option>
+                <option v-for="ag in agentOptions" :key="ag" :value="ag">@{{ ag }}</option>
+              </select>
+              <button
+                type="button"
+                class="btn btn-xs shrink-0"
+                :disabled="batchBusy || !batchAssignTarget"
+                @click="runBatchAction('assign', batchAssignTarget)"
+              >
+                指派
+              </button>
+            </div>
+            <div class="flex items-center gap-1">
+              <input
+                v-model="batchLabelText"
+                class="input !h-6 flex-1 !py-0 text-[11px]"
+                placeholder="批量加标签…"
+                @keyup.enter="runBatchAction('add_label', batchLabelText)"
+              />
+              <button
+                type="button"
+                class="btn btn-xs shrink-0"
+                :disabled="batchBusy || !batchLabelText.trim()"
+                @click="runBatchAction('add_label', batchLabelText)"
+              >
+                打标
+              </button>
+            </div>
+          </div>
         </div>
 
         <div class="flex-1 divide-y divide-[var(--line-subtle)] overflow-y-auto">
           <div v-if="conversations.length === 0" class="flex flex-col items-center justify-center p-8 text-center">
-            <Globe class="h-8 w-8 text-[var(--muted)]/40" />
-            <p class="mt-2 text-xs font-medium text-[var(--ink)]">暂无匹配的全渠道会话</p>
+            <div class="flex items-center -space-x-2">
+              <EntityAvatar kind="user" seed="omni-empty-1" size="md" shape="circle" class="ring-2 ring-[var(--surface)]" />
+              <EntityAvatar kind="bot" seed="omni-empty-2" size="lg" shape="circle" class="z-10 ring-2 ring-[var(--surface)] shadow-sm" />
+              <EntityAvatar kind="user" seed="omni-empty-3" size="md" shape="circle" class="ring-2 ring-[var(--surface)]" />
+            </div>
+            <p class="mt-3 text-xs font-medium text-[var(--ink)]">暂无匹配的全渠道会话</p>
             <p class="mt-1 text-[11.5px] text-[var(--muted)]">
               {{
                 inboxes.length === 0
@@ -979,10 +1765,25 @@ onMounted(() => {
             type="button"
             class="flex w-full flex-col gap-1.5 p-3 text-left transition hover:bg-[var(--surface-alt)]"
             :class="activeConvId === row.id ? 'bg-[var(--accent-soft)]/70' : ''"
-            @click="selectConversation(row.id)"
+            @click="batchMode ? toggleSelectConv(row.id) : selectConversation(row.id)"
           >
             <div class="flex items-center justify-between gap-2">
-              <div class="flex min-w-0 items-center gap-1.5">
+              <div class="flex min-w-0 items-center gap-2">
+                <span
+                  v-if="batchMode"
+                  class="shrink-0 text-[var(--accent)]"
+                  @click.stop="toggleSelectConv(row.id)"
+                >
+                  <CheckSquare v-if="selectedConvIds.has(row.id)" class="h-3.5 w-3.5" />
+                  <Square v-else class="h-3.5 w-3.5 text-[var(--muted)]" />
+                </span>
+                <EntityAvatar
+                  kind="user"
+                  :seed="row.contact_id || row.source_id"
+                  :alt="row.contact_name"
+                  size="sm"
+                  shape="circle"
+                />
                 <span
                   class="shrink-0 rounded border px-1 py-0.2 text-[9.5px] font-bold"
                   :class="channelMeta(row.channel_type).badgeClass"
@@ -1033,6 +1834,13 @@ onMounted(() => {
               >
                 ⏰ {{ row.snooze_until.slice(5, 16) }}
               </span>
+              <span
+                v-if="computeSlaWait(row)"
+                class="rounded px-1.5 py-0.2 font-semibold"
+                :class="computeSlaWait(row)!.cls"
+              >
+                {{ computeSlaWait(row)!.label }}
+              </span>
             </div>
           </button>
         </div>
@@ -1043,24 +1851,34 @@ onMounted(() => {
         <template v-if="activeConv && activeInbox">
           <!-- 会话顶栏 -->
           <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] px-4 py-3">
-            <div class="min-w-0">
-              <div class="flex items-center gap-2">
-                <span
-                  class="rounded border px-1.5 py-0.5 text-[10px] font-bold"
-                  :class="channelMeta(activeConv.channel_type).badgeClass"
-                >
-                  {{ activeInbox.channel_label }}
-                </span>
-                <h3 class="truncate text-sm font-bold text-[var(--ink)]">
-                  {{ activeContact?.name || activeConv.source_id }}
-                </h3>
-                <span class="mono hidden truncate text-[11px] text-[var(--muted)] sm:inline">
-                  {{ activeConv.source_id }}
-                </span>
-              </div>
+            <div class="flex min-w-0 items-center gap-2.5">
+              <EntityAvatar
+                :src="activeContact?.avatar_url"
+                kind="user"
+                :seed="activeContact?.id || activeConv.contact_id || activeConv.source_id"
+                :alt="activeContact?.name || activeConv.source_id"
+                size="md"
+                shape="circle"
+              />
+              <div class="min-w-0">
+                <div class="flex items-center gap-2">
+                  <span
+                    class="rounded border px-1.5 py-0.5 text-[10px] font-bold"
+                    :class="channelMeta(activeConv.channel_type).badgeClass"
+                  >
+                    {{ activeInbox.channel_label }}
+                  </span>
+                  <h3 class="truncate text-sm font-bold text-[var(--ink)]">
+                    {{ activeContact?.name || activeConv.source_id }}
+                  </h3>
+                  <span class="mono hidden truncate text-[11px] text-[var(--muted)] sm:inline">
+                    {{ activeConv.source_id }}
+                  </span>
+                </div>
               <div class="mt-0.5 text-[11px] text-[var(--muted)]">
                 渠道：{{ activeInbox.name }} · 状态：{{ activeConv.status }}
                 <span v-if="activeConv.first_reply_at"> · 首响：{{ activeConv.first_reply_at.slice(11, 16) }}</span>
+              </div>
               </div>
             </div>
 
@@ -1121,6 +1939,52 @@ onMounted(() => {
               <button
                 type="button"
                 class="btn btn-xs"
+                :disabled="aiSummarizing"
+                title="AI 一键提炼客户诉求、意向评级与下一步跟进建议"
+                @click="handleAiSummarize(false)"
+              >
+                <FileText class="h-3 w-3 text-purple-600 dark:text-purple-400" />
+                {{ aiSummarizing ? '总结中…' : 'AI 摘要' }}
+              </button>
+
+              <button
+                type="button"
+                class="btn btn-xs"
+                title="导出当前会话完整记录为 .txt 文本"
+                @click="exportConversationTranscript"
+              >
+                <Download class="h-3 w-3" />
+              </button>
+
+              <button
+                v-if="canManageChannels"
+                type="button"
+                class="btn btn-xs text-rose-600 hover:bg-rose-500/10 dark:text-rose-400"
+                title="永久删除当前全渠道会话与聊天记录"
+                @click="handleDeleteConversation"
+              >
+                <Trash2 class="h-3 w-3" />
+              </button>
+
+              <button
+                type="button"
+                class="btn btn-xs"
+                :title="activeConv.unread_count > 0 ? '手动标记为已读' : '手动标记为未读以便后续跟进'"
+                @click="
+                  patchConversation(
+                    { mark_read: activeConv.unread_count > 0 },
+                    activeConv.unread_count > 0 ? '已标记为已读' : '已标记为未读',
+                  )
+                "
+              >
+                <BellOff v-if="activeConv.unread_count > 0" class="h-3 w-3" />
+                <Bell v-else class="h-3 w-3 text-amber-600 dark:text-amber-400" />
+                {{ activeConv.unread_count > 0 ? '标已读' : '标未读' }}
+              </button>
+
+              <button
+                type="button"
+                class="btn btn-xs"
                 :class="activeConv.status === 'resolved' ? '' : 'btn-primary'"
                 @click="
                   patchConversation(
@@ -1131,6 +1995,73 @@ onMounted(() => {
               >
                 <CheckCircle2 class="h-3 w-3" />
                 {{ activeConv.status === 'resolved' ? '重新打开' : '标记解决' }}
+              </button>
+            </div>
+          </div>
+
+          <!-- AI 会话摘要与意向洞察卡片 -->
+          <div
+            v-if="aiSummary"
+            class="border-b border-purple-500/25 bg-purple-500/[0.06] px-4 py-2.5 text-xs"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <span class="font-semibold text-purple-800 dark:text-purple-300">
+                  AI 会话洞察
+                </span>
+                <span
+                  class="rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
+                  :class="
+                    aiSummary.intent_level === 'high'
+                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                      : aiSummary.intent_level === 'low'
+                        ? 'bg-slate-500/15 text-slate-600 dark:text-slate-300'
+                        : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                  "
+                >
+                  {{
+                    aiSummary.intent_level === 'high'
+                      ? '高意向商机'
+                      : aiSummary.intent_level === 'low'
+                        ? '普通/低意向'
+                        : '中等意向'
+                  }}
+                </span>
+              </div>
+              <div class="flex items-center gap-1.5">
+                <button
+                  v-if="!aiSummary.note_saved"
+                  type="button"
+                  class="btn btn-xs"
+                  :disabled="aiSummarizing"
+                  @click="handleAiSummarize(true)"
+                >
+                  <Lock class="h-3 w-3" />
+                  写入私密备注
+                </button>
+                <button
+                  type="button"
+                  class="rounded p-0.5 text-[var(--muted)] hover:text-[var(--ink)]"
+                  @click="aiSummary = null"
+                >
+                  <X class="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+            <p class="mt-1.5 leading-relaxed text-[var(--ink)]">{{ aiSummary.summary }}</p>
+            <p v-if="aiSummary.next_action" class="mt-1 text-[11.5px] text-purple-800 dark:text-purple-300">
+              下一步建议：{{ aiSummary.next_action }}
+            </p>
+            <div v-if="aiSummary.suggested_tags?.length" class="mt-1.5 flex flex-wrap items-center gap-1">
+              <span class="text-[10.5px] text-[var(--muted)]">点击应用推荐标签：</span>
+              <button
+                v-for="tg in aiSummary.suggested_tags"
+                :key="tg"
+                type="button"
+                class="rounded-full border border-purple-500/30 bg-[var(--surface)] px-2 py-0.5 text-[10.5px] text-purple-700 transition hover:bg-purple-500/15 dark:text-purple-300"
+                @click="applyAiSuggestedTag(tg)"
+              >
+                + #{{ tg }}
               </button>
             </div>
           </div>
@@ -1212,10 +2143,18 @@ onMounted(() => {
                     <span class="mono">{{ (m.created_at || '').slice(5, 16) }}</span>
                     <span
                       v-if="m.message_type === 'outgoing' && m.delivery_status === 'failed'"
-                      class="font-semibold text-rose-500"
+                      class="inline-flex items-center gap-1.5 font-semibold text-rose-500"
                       :title="m.error_message"
                     >
-                      投递失败：{{ m.error_message || '请检查凭据' }}
+                      <span>投递失败：{{ m.error_message || '请检查凭据' }}</span>
+                      <button
+                        type="button"
+                        class="rounded border border-rose-500/35 bg-rose-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-rose-600 transition hover:bg-rose-500/20 disabled:opacity-50 dark:text-rose-300"
+                        :disabled="retryingMsgId === m.id"
+                        @click="handleRetryMsg(m)"
+                      >
+                        {{ retryingMsgId === m.id ? '重发中…' : '重试发送' }}
+                      </button>
                     </span>
                     <button
                       v-if="m.message_type === 'incoming'"
@@ -1314,7 +2253,32 @@ onMounted(() => {
               placeholder="可选：填写公网 HTTPS 图片或文档链接（WhatsApp / Messenger / LINE 自动作为媒体发送）"
             />
 
-            <div class="flex items-end gap-2">
+            <div class="relative flex items-end gap-2">
+              <!-- Chatwoot `/` 快捷话术联想弹窗 -->
+              <div
+                v-if="slashTemplates.length > 0"
+                class="absolute bottom-full left-0 right-16 z-30 mb-1.5 max-h-56 overflow-y-auto rounded-[10px] border border-[var(--line)] bg-[var(--surface)] p-1.5 shadow-[var(--shadow-float)]"
+              >
+                <div class="mb-1 flex items-center justify-between px-2 text-[10.5px] text-[var(--muted)]">
+                  <span>快捷话术库（↑↓ 切换 · Enter 插入 · Esc 关闭）</span>
+                  <span>{{ slashTemplates.length }} 条匹配</span>
+                </div>
+                <button
+                  v-for="(tpl, tidx) in slashTemplates"
+                  :key="tpl.id"
+                  type="button"
+                  class="flex w-full flex-col rounded-md px-2.5 py-1.5 text-left text-xs transition"
+                  :class="
+                    tidx === slashActiveIdx
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                      : 'hover:bg-[var(--surface-alt)] text-[var(--ink)]'
+                  "
+                  @mousedown.prevent="applySlashTemplate(tpl)"
+                >
+                  <span class="font-semibold">/{{ tpl.name }}</span>
+                  <span class="truncate text-[11px] opacity-75">{{ tpl.text }}</span>
+                </button>
+              </div>
               <textarea
                 v-model="composerText"
                 rows="2"
@@ -1322,10 +2286,9 @@ onMounted(() => {
                 :placeholder="
                   composerMode === 'note'
                     ? '输入仅团队内部可见的协作备注（不会发给外部客户）… ⌘/Ctrl+Enter 提交'
-                    : `回复给 ${activeContact?.name || activeConv.source_id}（${activeInbox.channel_label}）… ⌘/Ctrl+Enter 发送`
+                    : `输入 / 触发快捷话术，或回复给 ${activeContact?.name || activeConv.source_id}（${activeInbox.channel_label}）… ⌘/Ctrl+Enter 发送`
                 "
-                @keydown.meta.enter.prevent="handleSendComposer"
-                @keydown.ctrl.enter.prevent="handleSendComposer"
+                @keydown="handleComposerKeydown"
               ></textarea>
               <button
                 type="button"
@@ -1347,8 +2310,12 @@ onMounted(() => {
         </template>
 
         <div v-else class="flex flex-1 flex-col items-center justify-center p-10 text-center">
-          <MessageSquare class="h-10 w-10 text-[var(--muted)]/35" />
-          <p class="mt-3 text-sm font-semibold text-[var(--ink)]">选择左侧全渠道会话开始接待</p>
+          <div class="flex items-center -space-x-2.5">
+            <EntityAvatar kind="user" seed="omni-stage-a" size="lg" shape="circle" class="ring-2 ring-[var(--surface)] shadow-sm" />
+            <EntityAvatar kind="bot" seed="omni-stage-b" size="xl" shape="circle" class="z-10 ring-2 ring-[var(--surface)] shadow-md" />
+            <EntityAvatar kind="user" seed="omni-stage-c" size="lg" shape="circle" class="ring-2 ring-[var(--surface)] shadow-sm" />
+          </div>
+          <p class="mt-3.5 text-sm font-semibold text-[var(--ink)]">选择左侧全渠道会话开始接待</p>
           <p class="mt-1 max-w-sm text-xs text-[var(--muted)]">
             支持 WhatsApp、Messenger、Instagram、LINE、TikTok、X、企业微信、QQ 与官网组件消息统一进件、内部私密协作与 AI 知识库拟稿。
           </p>
@@ -1474,8 +2441,18 @@ onMounted(() => {
 
           <!-- 统一客户 CRM 档案与自定义属性 -->
           <div class="space-y-2.5 pt-3.5 text-xs">
-            <div class="flex items-center justify-between">
-              <span class="font-bold text-[var(--ink)]">客户统一档案 (CRM)</span>
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex min-w-0 items-center gap-2">
+                <EntityAvatar
+                  :src="activeContact.avatar_url"
+                  kind="user"
+                  :seed="activeContact.id"
+                  :alt="activeContact.name"
+                  size="sm"
+                  shape="circle"
+                />
+                <span class="truncate font-bold text-[var(--ink)]">客户统一档案 (CRM)</span>
+              </div>
               <button
                 type="button"
                 class="btn btn-primary btn-xs"
@@ -1489,6 +2466,70 @@ onMounted(() => {
             <div class="grid grid-cols-2 gap-1.5">
               <input v-model="contactDraft.phone" class="input !py-1.5 text-xs" placeholder="手机号" />
               <input v-model="contactDraft.email" class="input !py-1.5 text-xs" placeholder="邮箱" />
+            </div>
+            <div
+              v-if="linkedTgProfile"
+              class="space-y-1.5 rounded-[10px] border border-emerald-500/30 bg-emerald-500/[0.08] p-2.5 text-[11px]"
+            >
+              <div class="flex items-center justify-between gap-1.5">
+                <span class="font-semibold text-emerald-700 dark:text-emerald-300">
+                  已关联 Telegram 身份
+                </span>
+                <span class="mono text-[10px] text-emerald-700/80 dark:text-emerald-300/80">
+                  UID {{ linkedTgProfile.user_id }}
+                </span>
+              </div>
+              <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--ink)]">
+                <span v-if="linkedTgProfile.username" class="mono font-semibold text-[var(--accent)]">
+                  @{{ linkedTgProfile.username }}
+                </span>
+                <span v-if="linkedTgProfile.name">{{ linkedTgProfile.name }}</span>
+                <span v-if="linkedTgProfile.is_premium" class="badge badge-blue !py-0 !text-[9.5px]">Premium</span>
+                <span v-if="linkedTgProfile.crm_status" class="badge !py-0 !text-[9.5px]">
+                  CRM:{{ linkedTgProfile.crm_status }}
+                </span>
+              </div>
+              <div v-if="store.role !== 'support'" class="flex flex-wrap gap-1.5 pt-0.5">
+                <button
+                  type="button"
+                  class="btn btn-primary btn-xs"
+                  @click="handoffLinkedTgToDirect"
+                >
+                  <Send class="h-3 w-3" />
+                  直发 TG 私信
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  @click="handoffLinkedTgToInvite"
+                >
+                  <UserCheck class="h-3 w-3" />
+                  拉入 TG 群
+                </button>
+              </div>
+            </div>
+            <div
+              v-else-if="contactDraft.phone.trim() && store.role !== 'support'"
+              class="flex flex-wrap items-center gap-1.5"
+            >
+              <button
+                type="button"
+                class="btn btn-xs text-[var(--accent)]"
+                title="一键查询该社媒客户手机号是否已注册 Telegram 并提取 UID"
+                @click="handoffPhonesToResolve([contactDraft.phone])"
+              >
+                <Phone class="h-3 w-3" />
+                查 TG UID
+              </button>
+              <button
+                type="button"
+                class="btn btn-xs"
+                title="直接以手机号格式带入批量拉群工作台"
+                @click="handoffPhoneToInvite(contactDraft.phone)"
+              >
+                <UserCheck class="h-3 w-3" />
+                直接拉群
+              </button>
             </div>
             <div class="grid grid-cols-2 gap-1.5">
               <input v-model="contactDraft.company" class="input !py-1.5 text-xs" placeholder="公司 / 品牌" />
@@ -1539,8 +2580,8 @@ onMounted(() => {
           </div>
         </template>
         <div v-else class="flex flex-1 flex-col items-center justify-center text-center text-xs text-[var(--muted)]">
-          <UserCheck class="h-7 w-7 opacity-35" />
-          <p class="mt-2">选中会话后可查看并编辑客户跨渠道档案</p>
+          <EntityAvatar kind="user" seed="omni-crm-empty" size="xl" shape="circle" class="opacity-85 shadow-sm" />
+          <p class="mt-2.5">选中会话后可查看并编辑客户跨渠道档案</p>
         </div>
       </div>
     </div>
@@ -1669,6 +2710,14 @@ onMounted(() => {
             </div>
 
             <div class="flex flex-wrap items-center justify-end gap-1.5 border-t border-[var(--line-subtle)] pt-2.5">
+              <button
+                type="button"
+                class="btn btn-xs"
+                @click="openInboxConversations(ib)"
+              >
+                <MessageSquare class="h-3 w-3 text-[var(--accent)]" />
+                查看会话 ({{ ib.open_conversations }})
+              </button>
               <button type="button" class="btn btn-xs" @click="openSimulateModal(ib)">
                 <FlaskConical class="h-3 w-3 text-[var(--accent)]" />
                 模拟来信
@@ -1706,8 +2755,109 @@ onMounted(() => {
       </div>
     </div>
 
-    <!-- ==================== TAB 3: Chatwoot 客服宏与跨渠道联系人 ==================== -->
-    <div v-else class="grid grid-cols-1 gap-4 lg:grid-cols-12">
+    <!-- ==================== TAB 3: Chatwoot 客服宏、效能看板与跨渠道联系人 ==================== -->
+    <div v-else class="space-y-4">
+      <!-- 全渠道客服效能看板（FRT / 解决率 / 分渠道 CSAT / 坐席工作量） -->
+      <div v-if="omniAnalytics && omniAnalytics.summary.inboxes_total > 0" class="card space-y-3 p-4">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 class="text-sm font-bold text-[var(--ink)]">全渠道客服效能总览</h3>
+            <p class="text-[11.5px] text-[var(--muted)]">
+              实时聚合当前可见社媒渠道的首次响应速度（FRT）、结单解决率、客户满意度与坐席工作量。
+            </p>
+          </div>
+          <button type="button" class="btn btn-xs" @click="loadAnalytics">
+            <RefreshCw class="h-3 w-3" />
+            刷新指标
+          </button>
+        </div>
+        <div class="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
+          <div class="surface-muted rounded-[9px] p-2.5">
+            <div class="text-[10.5px] text-[var(--muted)]">总会话 / 已解决</div>
+            <div class="mt-0.5 text-base font-bold tabular-nums text-[var(--ink)]">
+              {{ omniAnalytics.summary.total_conversations }}
+              <span class="text-xs font-normal text-emerald-600 dark:text-emerald-400">
+                / {{ omniAnalytics.summary.resolved_conversations }}
+              </span>
+            </div>
+          </div>
+          <div class="surface-muted rounded-[9px] p-2.5">
+            <div class="text-[10.5px] text-[var(--muted)]">结单解决率</div>
+            <div class="mt-0.5 text-base font-bold tabular-nums text-emerald-700 dark:text-emerald-300">
+              {{ omniAnalytics.summary.resolution_rate_pct }}%
+            </div>
+          </div>
+          <div class="surface-muted rounded-[9px] p-2.5">
+            <div class="text-[10.5px] text-[var(--muted)]">平均首次响应 (FRT)</div>
+            <div class="mt-0.5 text-base font-bold tabular-nums text-[var(--accent)]">
+              {{ formatFrtSecs(omniAnalytics.summary.avg_first_reply_secs) }}
+            </div>
+          </div>
+          <div class="surface-muted rounded-[9px] p-2.5">
+            <div class="text-[10.5px] text-[var(--muted)]">客户满意度 (CSAT)</div>
+            <div class="mt-0.5 text-base font-bold tabular-nums text-amber-600 dark:text-amber-300">
+              {{ omniAnalytics.summary.avg_csat !== null ? `${omniAnalytics.summary.avg_csat} / 5` : '—' }}
+              <span v-if="omniAnalytics.summary.csat_count > 0" class="text-[10.5px] font-normal text-[var(--muted)]">
+                ({{ omniAnalytics.summary.csat_count }}评)
+              </span>
+            </div>
+          </div>
+          <div class="surface-muted rounded-[9px] p-2.5">
+            <div class="text-[10.5px] text-[var(--muted)]">超 30m SLA 积压</div>
+            <div
+              class="mt-0.5 text-base font-bold tabular-nums"
+              :class="omniAnalytics.summary.sla_overdue_count > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-[var(--ink)]'"
+            >
+              {{ omniAnalytics.summary.sla_overdue_count }}
+            </div>
+          </div>
+          <div class="surface-muted rounded-[9px] p-2.5">
+            <div class="text-[10.5px] text-[var(--muted)]">累计收 / 发消息</div>
+            <div class="mt-0.5 text-base font-bold tabular-nums text-[var(--ink)]">
+              {{ omniAnalytics.summary.total_received }} / {{ omniAnalytics.summary.total_sent }}
+            </div>
+          </div>
+        </div>
+        <div
+          v-if="omniAnalytics.channels.length > 0 || omniAnalytics.agents.length > 0"
+          class="grid grid-cols-1 gap-3 lg:grid-cols-2"
+        >
+          <div v-if="omniAnalytics.channels.length > 0" class="surface-muted rounded-[9px] p-3 text-xs">
+            <div class="mb-2 text-[11px] font-semibold text-[var(--ink-secondary)]">按社媒渠道分布</div>
+            <div class="space-y-1.5">
+              <div
+                v-for="ch in omniAnalytics.channels.slice(0, 6)"
+                :key="ch.channel_type"
+                class="flex items-center justify-between gap-2"
+              >
+                <span class="truncate font-medium text-[var(--ink)]">{{ ch.label }}</span>
+                <span class="mono shrink-0 text-[11px] text-[var(--muted)]">
+                  会话 {{ ch.conversations }} · 已解 {{ ch.resolved }} · FRT {{ formatFrtSecs(ch.avg_first_reply_secs) }}
+                  <template v-if="ch.avg_csat !== null"> · ★{{ ch.avg_csat }}</template>
+                </span>
+              </div>
+            </div>
+          </div>
+          <div v-if="omniAnalytics.agents.length > 0" class="surface-muted rounded-[9px] p-3 text-xs">
+            <div class="mb-2 text-[11px] font-semibold text-[var(--ink-secondary)]">坐席接待与响应排行</div>
+            <div class="space-y-1.5">
+              <div
+                v-for="ag in omniAnalytics.agents.slice(0, 6)"
+                :key="ag.agent"
+                class="flex items-center justify-between gap-2"
+              >
+                <span class="truncate font-medium text-[var(--ink)]">@{{ ag.agent }}</span>
+                <span class="mono shrink-0 text-[11px] text-[var(--muted)]">
+                  待办 {{ ag.open }} · 已解 {{ ag.resolved }} · FRT {{ formatFrtSecs(ag.avg_first_reply_secs) }}
+                  <template v-if="ag.avg_csat !== null"> · ★{{ ag.avg_csat }}</template>
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 gap-4 lg:grid-cols-12">
       <!-- 左侧：Chatwoot 一键多动作客服宏（Macros） -->
       <div class="card space-y-4 p-4 lg:col-span-6">
         <div class="flex flex-wrap items-center justify-between gap-2">
@@ -1779,6 +2929,13 @@ onMounted(() => {
                 ×
               </button>
             </div>
+            <p class="text-[10.5px] text-[var(--muted)]">
+              提示：回复与备注支持动态变量
+              <code class="mono">{{'{'}}{{'{'}}name{{'}'}}{{'}'}}</code> /
+              <code class="mono">{{'{'}}{{'{'}}phone{{'}'}}{{'}'}}</code> /
+              <code class="mono">{{'{'}}{{'{'}}channel{{'}'}}{{'}'}}</code> /
+              <code class="mono">{{'{'}}{{'{'}}agent{{'}'}}{{'}'}}</code> 与 <code class="mono">{A|B}</code> Spintax。
+            </p>
           </div>
 
           <div class="flex justify-end">
@@ -1833,7 +2990,39 @@ onMounted(() => {
               同一客户在 WhatsApp、Instagram、企微、QQ 或官网的不同身份可一键合并归档。
             </p>
           </div>
-          <div class="flex items-center gap-1.5">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <select
+              v-model="contactCrmFilter"
+              class="input !w-24 !py-1 text-xs"
+            >
+              <option value="all">全部阶段</option>
+              <option value="new">新线索</option>
+              <option value="contacted">已触达</option>
+              <option value="replied">已回复</option>
+              <option value="converted">已转化</option>
+              <option value="ignored">已忽略</option>
+            </select>
+            <button
+              v-if="allContacts.length > 0"
+              type="button"
+              class="btn btn-xs"
+              :disabled="exportingContacts"
+              title="导出当前筛选的全渠道客户档案为 CSV"
+              @click="exportContactsCsv"
+            >
+              <Download class="h-3 w-3" />
+              {{ exportingContacts ? '导出中…' : '导出 CSV' }}
+            </button>
+            <button
+              v-if="phoneBearingContactsCount > 0 && store.role !== 'support'"
+              type="button"
+              class="btn btn-xs text-[var(--accent)]"
+              title="将当前全渠道名录中所有含手机号的客户批量带入 Telegram 筛号转 UID"
+              @click="handoffPhonesToResolve(allContacts.map((r) => r.contact.phone || ''))"
+            >
+              <Phone class="h-3 w-3" />
+              一键批量筛 TG ({{ phoneBearingContactsCount }})
+            </button>
             <input
               v-model="contactSearch"
               class="input !w-44 !py-1 text-xs"
@@ -1888,14 +3077,44 @@ onMounted(() => {
           <div
             v-for="row in allContacts"
             :key="row.contact.id"
-            class="flex items-start justify-between gap-2 py-2.5 text-xs"
+            class="flex items-start gap-2.5 py-2.5 text-xs"
           >
-            <div class="min-w-0 space-y-1">
-              <div class="flex flex-wrap items-center gap-1.5">
-                <span class="font-bold text-[var(--ink)]">{{ row.contact.name }}</span>
-                <span class="badge !py-0 !text-[10px]">{{ row.contact.crm_status }}</span>
-                <span v-if="row.contact.phone" class="mono text-[11px] text-[var(--muted)]">{{ row.contact.phone }}</span>
-                <span v-if="row.contact.email" class="mono text-[11px] text-[var(--muted)]">{{ row.contact.email }}</span>
+            <EntityAvatar
+              :src="row.contact.avatar_url"
+              kind="user"
+              :seed="row.contact.id"
+              :alt="row.contact.name"
+              size="sm"
+              shape="circle"
+              class="mt-0.5"
+            />
+            <div class="min-w-0 flex-1 space-y-1">
+              <div class="flex flex-wrap items-center justify-between gap-1.5">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="font-bold text-[var(--ink)]">{{ row.contact.name }}</span>
+                  <span class="badge !py-0 !text-[10px]">{{ row.contact.crm_status }}</span>
+                  <span v-if="row.contact.phone" class="mono text-[11px] text-[var(--muted)]">{{ row.contact.phone }}</span>
+                  <span v-if="row.contact.email" class="mono text-[11px] text-[var(--muted)]">{{ row.contact.email }}</span>
+                </div>
+                <div class="flex shrink-0 items-center gap-1">
+                  <button
+                    v-if="row.latest_conversation_id"
+                    type="button"
+                    class="btn btn-xs shrink-0 text-[var(--accent)]"
+                    @click="openContactConversation(row.latest_conversation_id)"
+                  >
+                    打开会话 →
+                  </button>
+                  <button
+                    v-if="canManageChannels"
+                    type="button"
+                    class="btn btn-danger btn-xs shrink-0"
+                    title="删除该联系人及其关联会话"
+                    @click="handleDeleteContact(row.contact)"
+                  >
+                    <Trash2 class="h-3 w-3" />
+                  </button>
+                </div>
               </div>
               <div class="flex flex-wrap gap-1">
                 <span
@@ -1910,6 +3129,7 @@ onMounted(() => {
             </div>
           </div>
         </div>
+      </div>
       </div>
     </div>
 
@@ -1991,8 +3211,8 @@ onMounted(() => {
         </div>
         <div class="space-y-2.5 text-xs">
           <div>
-            <label class="mb-1 block text-[11px] text-[var(--muted)]">推送正文</label>
-            <textarea v-model="bcContent" rows="4" class="input" placeholder="输入通知或营销文案…"></textarea>
+            <label class="mb-1 block text-[11px] text-[var(--muted)]">推送正文（支持 {{'{'}}{{'{'}}name{{'}'}}{{'}'}}、{{'{'}}{{'{'}}channel{{'}'}}{{'}'}} 与 {A|B} Spintax，发送后自动回写客户会话时间线）</label>
+            <textarea v-model="bcContent" rows="4" class="input" placeholder="如：你好 {{name}}，{新品已上线|限时福利开启}，欢迎随时回复咨询！"></textarea>
           </div>
           <div>
             <label class="mb-1 block text-[11px] text-[var(--muted)]">指定目标 source_id（可选，每行一个）</label>

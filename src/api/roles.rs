@@ -20,7 +20,8 @@ use crate::error::{AppError, AppResult};
 use crate::models::{AccountRoleProfile, BroadcastTarget};
 use crate::storage::{Storage, now_str};
 use crate::tasks::workers::{
-    clean_channel_username, dedup_account_ids_ordered, extract_clean_username, parse_invite_group_id,
+    clean_channel_username, dedup_account_ids_ordered, extract_clean_username,
+    parse_invite_group_id, parse_invite_target_entry, serialize_invite_target_entry,
 };
 use crate::tasks::workers::role_tasks::{
     collect_role_sources, collected_item_fingerprint, compose_role_digest_text,
@@ -184,6 +185,8 @@ pub struct SaveAccountRoleReq {
     pub invite_interval_secs: Option<u64>,
     #[serde(default)]
     pub invite_standby_tag: String,
+    #[serde(default)]
+    pub invite_fallback_dm_text: String,
     // Engager
     #[serde(default)]
     pub engage_use_ai: Option<bool>,
@@ -739,9 +742,9 @@ pub(crate) fn validate_and_build_role_profile(
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for raw in req.invite_targets.iter().take(2000) {
-            if let Some(u) = extract_clean_username(raw) {
-                if seen.insert(u.to_ascii_lowercase()) {
-                    out.push(format!("@{u}"));
+            if let Some(parsed) = parse_invite_target_entry(raw) {
+                if seen.insert(parsed.canonical_key()) {
+                    out.push(serialize_invite_target_entry(&parsed));
                     if out.len() >= 1000 {
                         break;
                     }
@@ -750,6 +753,14 @@ pub(crate) fn validate_and_build_role_profile(
         }
         out
     };
+    let invite_fallback_dm_text: String = req
+        .invite_fallback_dm_text
+        .trim()
+        .chars()
+        .take(2000)
+        .collect::<String>()
+        .trim()
+        .to_string();
     let invite_lead_tag: String = req
         .invite_lead_tag
         .trim()
@@ -887,7 +898,7 @@ pub(crate) fn validate_and_build_role_profile(
             }
             if invite_targets.is_empty() && invite_lead_tag.is_empty() {
                 return Err(AppError::bad_request(
-                    "拉群专员请至少填写待拉 @用户名名单，或指定一个 CRM 线索标签",
+                    "拉群专员请至少填写待拉目标（支持 @用户名、+国际手机号或 TG UID），或指定一个 CRM 线索标签",
                 ));
             }
         }
@@ -1013,6 +1024,7 @@ pub(crate) fn validate_and_build_role_profile(
     }
     let invite_multi_group_mode = match req.invite_multi_group_mode.trim().to_ascii_lowercase().as_str() {
         "first" => "first".to_string(),
+        "spread" => "spread".to_string(),
         _ => "round_robin".to_string(),
     };
     let engage_persona_pool = sanitize_string_list(&req.engage_persona_pool, 30, 400);
@@ -1149,6 +1161,7 @@ pub(crate) fn validate_and_build_role_profile(
         invite_daily_limit,
         invite_interval_secs,
         invite_standby_tag,
+        invite_fallback_dm_text,
         engage_use_ai,
         engage_reply_to_recent,
         engage_persona_pool,

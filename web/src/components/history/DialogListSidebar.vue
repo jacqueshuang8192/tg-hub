@@ -47,13 +47,10 @@ import {
 import { askConfirm, store, toast } from '../../stores/app'
 import { getChatDraft } from '../../composables/useChatDrafts'
 import AppSelect from '../AppSelect.vue'
+import EntityAvatar from '../EntityAvatar.vue'
 import InboxHandoverModal from './InboxHandoverModal.vue'
-import {
-  dialogAvatarClass,
-  dialogTypeLabel,
-  initialsOf,
-  shortTime,
-} from '../../utils/chatFormat'
+import { resolveDialogAvatarKind } from '../../utils/avatarAssets'
+import { dialogTypeLabel, shortTime } from '../../utils/chatFormat'
 
 type DialogFilter = 'all' | 'private' | 'group' | 'channel' | 'bot'
 type SidebarMode = 'single' | 'inbox'
@@ -2346,14 +2343,12 @@ defineExpose({
           "
           @click="emit('select-dialog', d)"
         >
-          <div
-            class="flex h-9 w-9 shrink-0 items-center justify-center rounded-[6px] text-[12px] font-bold tracking-tight"
-            :class="dialogAvatarClass(d)"
-          >
-            <Shield v-if="d.is_official" class="h-4 w-4" />
-            <Bookmark v-else-if="d.is_self" class="h-4 w-4" />
-            <span v-else>{{ initialsOf(d.title) }}</span>
-          </div>
+          <EntityAvatar
+            :kind="resolveDialogAvatarKind(d)"
+            :seed="d.dialog_id"
+            :alt="d.title"
+            size="md"
+          />
 
           <div class="min-w-0 flex-1">
             <div class="flex items-center justify-between gap-2">
@@ -2476,17 +2471,13 @@ defineExpose({
             :checked="inboxSelectedKeys.has(inboxItemKey(item))"
             @click.stop="toggleInboxSelect(item)"
           />
-          <div
-            class="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-[6px] text-[11px] font-bold"
-            :class="
-              item.is_official
-                ? 'bg-[#0b0c0e] text-white dark:bg-[#2a3142]'
-                : 'bg-[var(--surface-alt)] text-[var(--ink)]'
-            "
-          >
-            <Shield v-if="item.is_official" class="h-3.5 w-3.5" />
-            <span v-else>{{ initialsOf(item.title) }}</span>
-          </div>
+          <EntityAvatar
+            :kind="resolveDialogAvatarKind(item)"
+            :seed="item.dialog_id"
+            :alt="item.title"
+            size="sm"
+            class="mt-0.5"
+          />
 
           <div class="min-w-0 flex-1">
             <div class="flex items-center justify-between gap-2">

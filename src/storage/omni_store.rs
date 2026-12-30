@@ -442,15 +442,37 @@ impl Storage {
                 .map(|c| c.id.clone());
 
             let contact = if let Some(cid) = matched_contact_id {
-                let c = contacts.iter_mut().find(|c| c.id == cid).unwrap();
-                if !clean_name.is_empty() && c.name.trim().is_empty() {
-                    c.name = clean_name.to_string();
+                if let Some(c) = contacts.iter_mut().find(|c| c.id == cid) {
+                    if !clean_name.is_empty() && c.name.trim().is_empty() {
+                        c.name = clean_name.to_string();
+                    }
+                    if !clean_avatar.is_empty() && c.avatar_url.trim().is_empty() {
+                        c.avatar_url = clean_avatar.to_string();
+                    }
+                    c.updated_at = now.clone();
+                    c.clone()
+                } else {
+                    let c = OmniContact {
+                        id: cid,
+                        name: if !clean_name.is_empty() {
+                            clean_name.to_string()
+                        } else {
+                            clean_source.to_string()
+                        },
+                        email: clean_email.to_string(),
+                        phone: clean_phone.to_string(),
+                        avatar_url: clean_avatar.to_string(),
+                        company: String::new(),
+                        tags: Vec::new(),
+                        note: String::new(),
+                        custom_attributes: HashMap::new(),
+                        crm_status: "new".to_string(),
+                        created_at: now.clone(),
+                        updated_at: now.clone(),
+                    };
+                    contacts.push(c.clone());
+                    c
                 }
-                if !clean_avatar.is_empty() && c.avatar_url.trim().is_empty() {
-                    c.avatar_url = clean_avatar.to_string();
-                }
-                c.updated_at = now.clone();
-                c.clone()
             } else {
                 let fallback_name = if !clean_name.is_empty() {
                     clean_name.to_string()
@@ -702,6 +724,55 @@ impl Storage {
         Ok(true)
     }
 
+    /// 查找指定全渠道会话内的单条消息（用于失败出站消息一键原位重试）。
+    pub fn get_omni_message_in_conversation(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+    ) -> AppResult<Option<OmniMessage>> {
+        let _guard = Self::omni_messages_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cid = conversation_id.trim();
+        let mid = message_id.trim();
+        Ok(self
+            .list_omni_messages_unlocked()
+            .into_iter()
+            .find(|m| m.conversation_id == cid && m.id == mid))
+    }
+
+    /// 原位更新指定全渠道消息的投递状态、外部平台消息 ID 与错误信息（不产生重复气泡）。
+    pub fn update_omni_message_delivery(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+        delivery_status: &str,
+        external_msg_id: &str,
+        error_message: &str,
+    ) -> AppResult<Option<OmniMessage>> {
+        let _guard = Self::omni_messages_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cid = conversation_id.trim();
+        let mid = message_id.trim();
+        let mut list = self.list_omni_messages_unlocked();
+        let Some(pos) = list
+            .iter()
+            .position(|m| m.conversation_id == cid && m.id == mid)
+        else {
+            return Ok(None);
+        };
+        list[pos].delivery_status = delivery_status.to_string();
+        if !external_msg_id.trim().is_empty() {
+            list[pos].external_msg_id = external_msg_id.trim().to_string();
+        }
+        list[pos].error_message = error_message.chars().take(400).collect();
+        let updated = list[pos].clone();
+        let raw = serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string());
+        self.set_meta_value(OMNI_MESSAGES_META_KEY, &raw)?;
+        Ok(Some(updated))
+    }
+
     /// 到期自动唤醒延后（`snoozed`）会话，返回被自动重开的会话 `(inbox_id, conversation_id)` 列表。
     pub fn reopen_due_snoozed_omni_conversations(&self) -> Vec<(String, String)> {
         let now_minute = Local::now().format("%Y-%m-%d %H:%M").to_string();
@@ -728,6 +799,100 @@ impl Storage {
             }
         }
         reopened
+    }
+
+    /// 删除单条全渠道会话并级联清理其名下全部消息记录。
+    pub fn delete_omni_conversation(&self, id: &str) -> AppResult<bool> {
+        let want = id.trim();
+        if want.is_empty() {
+            return Ok(false);
+        }
+        let removed = {
+            let _guard = Self::omni_crm_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut convs = self.list_omni_conversations_unlocked();
+            let before = convs.len();
+            convs.retain(|c| c.id != want);
+            if convs.len() != before {
+                let raw = serde_json::to_string(&convs).unwrap_or_else(|_| "[]".to_string());
+                self.set_meta_value(OMNI_CONVERSATIONS_META_KEY, &raw)?;
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            let _mguard = Self::omni_messages_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut msgs = self.list_omni_messages_unlocked();
+            let before = msgs.len();
+            msgs.retain(|m| m.conversation_id != want);
+            if msgs.len() != before {
+                if let Ok(raw) = serde_json::to_string(&msgs) {
+                    let _ = self.set_meta_value(OMNI_MESSAGES_META_KEY, &raw);
+                }
+            }
+        }
+        Ok(removed)
+    }
+
+    /// 删除指定全渠道统一联系人，并级联清理其关联的跨渠道身份映射、历史会话与消息记录。
+    pub fn delete_omni_contact(&self, id: &str) -> AppResult<bool> {
+        let want = id.trim();
+        if want.is_empty() {
+            return Ok(false);
+        }
+        let (removed, dropped_conv_ids): (bool, HashSet<String>) = {
+            let _guard = Self::omni_crm_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut contacts = self.list_omni_contacts_unlocked();
+            let before = contacts.len();
+            contacts.retain(|c| c.id != want);
+            if contacts.len() == before {
+                (false, HashSet::new())
+            } else {
+                let raw = serde_json::to_string(&contacts).unwrap_or_else(|_| "[]".to_string());
+                self.set_meta_value(OMNI_CONTACTS_META_KEY, &raw)?;
+
+                let mut cibs = self.list_omni_contact_inboxes_unlocked();
+                cibs.retain(|ci| ci.contact_id != want);
+                if let Ok(raw_ci) = serde_json::to_string(&cibs) {
+                    let _ = self.set_meta_value(OMNI_CONTACT_INBOXES_META_KEY, &raw_ci);
+                }
+
+                let mut convs = self.list_omni_conversations_unlocked();
+                let mut dropped = HashSet::new();
+                convs.retain(|c| {
+                    if c.contact_id == want {
+                        dropped.insert(c.id.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if let Ok(raw_cv) = serde_json::to_string(&convs) {
+                    let _ = self.set_meta_value(OMNI_CONVERSATIONS_META_KEY, &raw_cv);
+                }
+                (true, dropped)
+            }
+        };
+        if removed && !dropped_conv_ids.is_empty() {
+            let _mguard = Self::omni_messages_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut msgs = self.list_omni_messages_unlocked();
+            let before = msgs.len();
+            msgs.retain(|m| !dropped_conv_ids.contains(&m.conversation_id));
+            if msgs.len() != before {
+                if let Ok(raw) = serde_json::to_string(&msgs) {
+                    let _ = self.set_meta_value(OMNI_MESSAGES_META_KEY, &raw);
+                }
+            }
+        }
+        Ok(removed)
     }
 
     // ---------- OmniMacros (Chatwoot Macros) ----------
@@ -1016,7 +1181,84 @@ impl Storage {
         self.set_meta_value(PHONE_RESOLVE_RESULTS_META_KEY, &raw)
     }
 
-    #[cfg(test)]
+    /// 读取全部「手机号转 TG UID」任务的结构化查询结果映射（供离线预检跨任务去重与全量备份导出使用）。
+    pub fn list_all_phone_resolve_results(
+        &self,
+    ) -> AppResult<HashMap<String, Vec<crate::models::PhoneResolveResultRecord>>> {
+        let _guard = Self::phone_resolve_results_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let map: HashMap<String, Vec<crate::models::PhoneResolveResultRecord>> = self
+            .get_meta_value(PHONE_RESOLVE_RESULTS_META_KEY)?
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        Ok(map)
+    }
+
+    /// 合并导入外部「手机号转 TG UID」结果映射（供备份恢复与 SQLite→MySQL 迁移调用，按 task_id + phone 幂等去重）。
+    pub fn merge_phone_resolve_results_map(
+        &self,
+        incoming: HashMap<String, Vec<crate::models::PhoneResolveResultRecord>>,
+    ) -> AppResult<usize> {
+        if incoming.is_empty() {
+            return Ok(0);
+        }
+        let _guard = Self::phone_resolve_results_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut map: HashMap<String, Vec<crate::models::PhoneResolveResultRecord>> = self
+            .get_meta_value(PHONE_RESOLVE_RESULTS_META_KEY)?
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let mut added = 0usize;
+        for (tid, rows) in incoming {
+            let clean_tid = tid.trim();
+            if clean_tid.is_empty() || rows.is_empty() {
+                continue;
+            }
+            let entry = map.entry(clean_tid.to_string()).or_default();
+            for row in rows {
+                if row.phone.trim().is_empty() {
+                    continue;
+                }
+                if entry.iter().any(|x| x.phone == row.phone) {
+                    continue;
+                }
+                if entry.len() < MAX_PHONE_RESOLVE_ROWS_PER_TASK {
+                    entry.push(row);
+                    added += 1;
+                }
+            }
+        }
+        if map.len() > MAX_PHONE_RESOLVE_TASKS {
+            let mut keys: Vec<(String, String)> = map
+                .iter()
+                .map(|(k, v)| {
+                    let latest = v
+                        .iter()
+                        .map(|r| r.resolved_at.as_str())
+                        .max()
+                        .unwrap_or("")
+                        .to_string();
+                    (k.clone(), latest)
+                })
+                .collect();
+            keys.sort_by(|a, b| b.1.cmp(&a.1));
+            let keep: HashSet<String> = keys
+                .into_iter()
+                .take(MAX_PHONE_RESOLVE_TASKS)
+                .map(|(k, _)| k)
+                .collect();
+            map.retain(|k, _| keep.contains(k));
+        }
+        if added > 0 {
+            let raw = serde_json::to_string(&map).unwrap_or_else(|_| "{}".to_string());
+            self.set_meta_value(PHONE_RESOLVE_RESULTS_META_KEY, &raw)?;
+        }
+        Ok(added)
+    }
+
+    /// 删除指定任务关联的「手机号转 TG UID」结构化结果（防止删除任务后孤儿记录污染离线预检和占用配额）。
     pub fn delete_phone_resolve_results(&self, task_id: &str) -> AppResult<()> {
         let tid = task_id.trim();
         if tid.is_empty() {
@@ -1034,5 +1276,31 @@ impl Storage {
             self.set_meta_value(PHONE_RESOLVE_RESULTS_META_KEY, &raw)?;
         }
         Ok(())
+    }
+
+    /// 批量清理多个已删除任务关联的「手机号转 TG UID」结构化结果（供一键清理已完成任务级联调用）。
+    pub fn delete_phone_resolve_results_batch(&self, task_ids: &[String]) -> AppResult<usize> {
+        if task_ids.is_empty() {
+            return Ok(0);
+        }
+        let _guard = Self::phone_resolve_results_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut map: HashMap<String, Vec<crate::models::PhoneResolveResultRecord>> = self
+            .get_meta_value(PHONE_RESOLVE_RESULTS_META_KEY)?
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let mut removed = 0usize;
+        for tid in task_ids {
+            let clean = tid.trim();
+            if !clean.is_empty() && map.remove(clean).is_some() {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            let raw = serde_json::to_string(&map).unwrap_or_else(|_| "{}".to_string());
+            self.set_meta_value(PHONE_RESOLVE_RESULTS_META_KEY, &raw)?;
+        }
+        Ok(removed)
     }
 }

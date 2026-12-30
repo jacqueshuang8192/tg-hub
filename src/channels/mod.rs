@@ -193,6 +193,120 @@ pub fn parse_onebot_cq_message(raw: &str) -> (String, Vec<OmniAttachment>) {
     (text.trim().to_string(), attachments)
 }
 
+/// 解析 OneBot v11 消息体（同时兼容 NapCat/LLOneBot 默认 JSON 数组消息段 `[{type, data}]` 与传统 CQ 码字符串）。
+pub fn parse_onebot_message_value(val: &Value) -> (String, Vec<OmniAttachment>) {
+    if let Some(arr) = val["message"].as_array() {
+        let mut text = String::new();
+        let mut attachments = Vec::new();
+        for seg in arr {
+            let stype = seg["type"].as_str().unwrap_or("");
+            let data = &seg["data"];
+            match stype {
+                "text" => {
+                    if let Some(t) = data["text"].as_str() {
+                        text.push_str(t);
+                    }
+                }
+                "image" => {
+                    let url = data["url"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| data["file"].as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if !url.is_empty() {
+                        attachments.push(OmniAttachment {
+                            kind: "image".to_string(),
+                            url: url.to_string(),
+                            name: data["file"]
+                                .as_str()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or("image")
+                                .to_string(),
+                            mime_type: "image/*".to_string(),
+                        });
+                    }
+                }
+                "at" => {
+                    let qq = data["qq"]
+                        .as_str()
+                        .map(String::from)
+                        .or_else(|| data["qq"].as_i64().map(|n| n.to_string()))
+                        .unwrap_or_default();
+                    if !qq.is_empty() {
+                        text.push_str(&format!("@{qq} "));
+                    }
+                }
+                "file" => {
+                    let url = data["url"]
+                        .as_str()
+                        .or_else(|| data["file"].as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let name = data["name"]
+                        .as_str()
+                        .or_else(|| data["file"].as_str())
+                        .unwrap_or("文件");
+                    if !url.is_empty() {
+                        attachments.push(OmniAttachment {
+                            kind: "file".to_string(),
+                            url: url.to_string(),
+                            name: name.to_string(),
+                            mime_type: "application/octet-stream".to_string(),
+                        });
+                    }
+                    if text.trim().is_empty() {
+                        text.push_str(&format!("[文件] {name}"));
+                    }
+                }
+                "record" => text.push_str("[语音]"),
+                "video" => text.push_str("[视频]"),
+                "face" => text.push_str("[表情]"),
+                _ => {}
+            }
+        }
+        let cleaned = text.trim().to_string();
+        let final_text = if cleaned.is_empty() && !attachments.is_empty() {
+            if attachments[0].kind == "image" {
+                "[图片]".to_string()
+            } else {
+                format!("[文件] {}", attachments[0].name)
+            }
+        } else {
+            cleaned
+        };
+        return (final_text, attachments);
+    }
+    let raw_msg = val["raw_message"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| val["message"].as_str())
+        .unwrap_or("");
+    parse_onebot_cq_message(raw_msg)
+}
+
+fn verify_shared_inbox_token(
+    expected_tok: &str,
+    headers: &HeaderMap,
+    query: &HashMap<String, String>,
+) -> bool {
+    let auth_hdr = header_str(headers, "authorization");
+    let bearer = auth_hdr
+        .strip_prefix("Bearer ")
+        .or_else(|| auth_hdr.strip_prefix("bearer "))
+        .unwrap_or("");
+    let x_tok = header_str(headers, "x-inbox-token");
+    let q_tok = query.get("token").map(String::as_str).unwrap_or("");
+    let provided = if !x_tok.is_empty() {
+        x_tok
+    } else if !bearer.is_empty() {
+        bearer
+    } else {
+        q_tok
+    };
+    !provided.is_empty() && crypto::constant_time_eq(expected_tok.as_bytes(), provided.as_bytes())
+}
+
 /// 校验入站 Webhook 签名并将各平台原始载荷解析为统一的 [`ParsedInboundMessage`] 列表。
 pub fn verify_and_parse_webhook(
     inbox: &OmniInbox,
@@ -567,6 +681,25 @@ pub fn verify_and_parse_webhook(
                         }
                         "[企业微信图片]".to_string()
                     }
+                    "voice" => "[企业微信语音]".to_string(),
+                    "video" | "shortvideo" => "[企业微信视频]".to_string(),
+                    "location" => {
+                        let lbl = crypto::extract_xml_tag(&decrypted_xml, "Label").unwrap_or_default();
+                        if lbl.trim().is_empty() {
+                            "[企业微信位置]".to_string()
+                        } else {
+                            format!("[位置] {}", lbl.trim())
+                        }
+                    }
+                    "link" => {
+                        let title = crypto::extract_xml_tag(&decrypted_xml, "Title").unwrap_or_default();
+                        let url = crypto::extract_xml_tag(&decrypted_xml, "Url").unwrap_or_default();
+                        if title.trim().is_empty() && url.trim().is_empty() {
+                            "[企业微信链接]".to_string()
+                        } else {
+                            format!("[链接] {} {}", title.trim(), url.trim()).trim().to_string()
+                        }
+                    }
                     "event" => {
                         let ev = crypto::extract_xml_tag(&decrypted_xml, "Event").unwrap_or_default();
                         if ev == "kf_msg_or_event" {
@@ -590,7 +723,13 @@ pub fn verify_and_parse_webhook(
                 }]);
             }
 
-            // JSON 格式（支持微信客服中间件或测试桥接）
+            // JSON 格式（支持微信客服中间件或桥接器）：若配置了 verify_token 则强制校验共享令牌，防止绕过 XML 验签
+            let expected_tok = inbox.config.verify_token.trim();
+            if !expected_tok.is_empty() && !verify_shared_inbox_token(expected_tok, headers, query) {
+                return Err(AppError::forbidden(
+                    "企业微信 JSON 桥接缺少有效 X-Inbox-Token / Bearer 鉴权令牌",
+                ));
+            }
             let val: Value = serde_json::from_slice(raw_body)
                 .map_err(|_| AppError::bad_request("企业微信回调体既非有效 XML 也非 JSON"))?;
             let src = val["external_userid"]
@@ -620,6 +759,10 @@ pub fn verify_and_parse_webhook(
         }
 
         OmniChannelType::QqOfficial => {
+            let expected_tok = inbox.config.verify_token.trim();
+            if !expected_tok.is_empty() && !verify_shared_inbox_token(expected_tok, headers, query) {
+                return Err(AppError::forbidden("QQ 官方 Bot Webhook 鉴权令牌校验失败"));
+            }
             let val: Value = serde_json::from_slice(raw_body)
                 .map_err(|_| AppError::bad_request("QQ 官方 Bot Webhook JSON 格式无效"))?;
             let event_type = val["t"].as_str().unwrap_or("");
@@ -653,18 +796,60 @@ pub fn verify_and_parse_webhook(
                     (src.to_string(), val["sender_name"].as_str().unwrap_or(src).to_string())
                 }
             };
-            let content = d["content"]
+            let mut attachments = Vec::new();
+            for att in d["attachments"].as_array().into_iter().flatten() {
+                let raw_url = att["url"].as_str().unwrap_or("").trim();
+                if raw_url.is_empty() {
+                    continue;
+                }
+                let norm_url = if raw_url.starts_with("//") {
+                    format!("https:{raw_url}")
+                } else if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
+                    raw_url.to_string()
+                } else {
+                    format!("https://{raw_url}")
+                };
+                let ctype = att["content_type"].as_str().unwrap_or("");
+                let kind = if ctype.starts_with("image/") {
+                    "image"
+                } else {
+                    "file"
+                };
+                attachments.push(OmniAttachment {
+                    kind: kind.to_string(),
+                    url: norm_url,
+                    name: att["filename"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(if kind == "image" { "qq-image" } else { "qq-file" })
+                        .to_string(),
+                    mime_type: ctype.to_string(),
+                });
+            }
+            let text_raw = d["content"]
                 .as_str()
                 .or_else(|| val["content"].as_str())
                 .unwrap_or("")
                 .trim();
-            if source_id.is_empty() || content.is_empty() {
+            let content = if !text_raw.is_empty() {
+                text_raw.to_string()
+            } else if !attachments.is_empty() {
+                if attachments[0].kind == "image" {
+                    "[QQ 图片]".to_string()
+                } else {
+                    format!("[文件] {}", attachments[0].name)
+                }
+            } else {
+                String::new()
+            };
+            if source_id.is_empty() || (content.is_empty() && attachments.is_empty()) {
                 return Ok(Vec::new());
             }
             Ok(vec![ParsedInboundMessage {
                 source_id,
                 display_name,
-                content: content.to_string(),
+                content,
+                attachments,
                 external_msg_id: d["id"].as_str().unwrap_or("").to_string(),
                 ..Default::default()
             }])
@@ -707,11 +892,7 @@ pub fn verify_and_parse_webhook(
             } else {
                 return Ok(Vec::new());
             };
-            let raw_msg = val["raw_message"]
-                .as_str()
-                .or_else(|| val["message"].as_str())
-                .unwrap_or("");
-            let (mut content, attachments) = parse_onebot_cq_message(raw_msg);
+            let (mut content, attachments) = parse_onebot_message_value(&val);
             if msg_type == "group" && !sender_nick.is_empty() && !content.is_empty() {
                 content = format!("{sender_nick}: {content}");
             }
@@ -734,26 +915,14 @@ pub fn verify_and_parse_webhook(
             }])
         }
 
-        OmniChannelType::CustomApi | OmniChannelType::WebWidget => {
+        OmniChannelType::WebWidget => Err(AppError::forbidden(
+            "官网在线客服组件仅支持通过 /api/widget/{token}/messages 接入",
+        )),
+
+        OmniChannelType::CustomApi => {
             let expected_tok = inbox.config.verify_token.trim();
-            if !expected_tok.is_empty() && inbox.channel_type == OmniChannelType::CustomApi {
-                let auth_hdr = header_str(headers, "authorization");
-                let bearer = auth_hdr
-                    .strip_prefix("Bearer ")
-                    .or_else(|| auth_hdr.strip_prefix("bearer "))
-                    .unwrap_or("");
-                let x_tok = header_str(headers, "x-inbox-token");
-                let q_tok = query.get("token").map(String::as_str).unwrap_or("");
-                let provided = if !x_tok.is_empty() {
-                    x_tok
-                } else if !bearer.is_empty() {
-                    bearer
-                } else {
-                    q_tok
-                };
-                if !crypto::constant_time_eq(expected_tok.as_bytes(), provided.as_bytes()) {
-                    return Err(AppError::forbidden("Custom API 通道鉴权令牌无效"));
-                }
+            if !expected_tok.is_empty() && !verify_shared_inbox_token(expected_tok, headers, query) {
+                return Err(AppError::forbidden("Custom API 通道鉴权令牌无效"));
             }
             let val: Value = serde_json::from_slice(raw_body)
                 .map_err(|_| AppError::bad_request("Custom API JSON 格式无效"))?;
@@ -1282,10 +1451,11 @@ pub async fn dispatch_outbound_message(
             } else {
                 "https://api.sgroup.qq.com"
             };
+            let msg_seq = ((Utc::now().timestamp_millis() % 900_000) + 1) as i64;
             let (url, payload) = if let Some(gid) = target.strip_prefix("group:") {
                 (
                     format!("{host}/v2/groups/{}/messages", urlencoding_component(gid)),
-                    json!({ "content": content, "msg_type": 0 }),
+                    json!({ "content": content, "msg_type": 0, "msg_seq": msg_seq }),
                 )
             } else if let Some(cid) = target.strip_prefix("channel:") {
                 (
@@ -1295,7 +1465,7 @@ pub async fn dispatch_outbound_message(
             } else {
                 (
                     format!("{host}/v2/users/{}/messages", urlencoding_component(target)),
-                    json!({ "content": content, "msg_type": 0 }),
+                    json!({ "content": content, "msg_type": 0, "msg_seq": msg_seq }),
                 )
             };
             let client = build_http_client_for_url(settings, &url).map_err(|e| e.to_string())?;
@@ -1327,13 +1497,26 @@ pub async fn dispatch_outbound_message(
             if base.is_empty() {
                 return Err("QQ OneBot v11 未配置 HTTP API 地址（如 http://127.0.0.1:3000）".to_string());
             }
+            let onebot_message: Value = if let Some(img_att) = attachments
+                .iter()
+                .find(|a| a.kind == "image" && (a.url.starts_with("https://") || a.url.starts_with("http://")))
+            {
+                let mut segs = Vec::new();
+                if !content.trim().is_empty() && content.trim() != "[附件]" {
+                    segs.push(json!({ "type": "text", "data": { "text": content } }));
+                }
+                segs.push(json!({ "type": "image", "data": { "file": img_att.url } }));
+                Value::Array(segs)
+            } else {
+                Value::String(content.to_string())
+            };
             let (endpoint, payload) = if let Some(gid_str) = target.strip_prefix("group:") {
                 let gid: i64 = gid_str
                     .parse()
                     .map_err(|_| format!("无效的 OneBot 群号: {gid_str}"))?;
                 (
                     format!("{base}/send_group_msg"),
-                    json!({ "group_id": gid, "message": content }),
+                    json!({ "group_id": gid, "message": onebot_message }),
                 )
             } else {
                 let uid_str = target.strip_prefix("private:").unwrap_or(target);
@@ -1342,7 +1525,7 @@ pub async fn dispatch_outbound_message(
                     .map_err(|_| format!("无效的 OneBot QQ 号: {uid_str}"))?;
                 (
                     format!("{base}/send_private_msg"),
-                    json!({ "user_id": uid, "message": content }),
+                    json!({ "user_id": uid, "message": onebot_message }),
                 )
             };
             let client = build_http_client_for_url(settings, &endpoint).map_err(|e| e.to_string())?;
@@ -1742,6 +1925,93 @@ fn pick_auto_assignee_for_inbox(state: &AppState, inbox: &OmniInbox) -> Option<S
     eligible.into_iter().next()
 }
 
+fn omni_priority_rank(priority: &str) -> u8 {
+    match priority.trim() {
+        "urgent" => 4,
+        "high" => 3,
+        "medium" => 2,
+        "low" => 1,
+        _ => 0,
+    }
+}
+
+fn contains_ascii_word(haystack_lower: &str, needle_lower: &str) -> bool {
+    let bytes = haystack_lower.as_bytes();
+    let nbytes = needle_lower.as_bytes();
+    if nbytes.is_empty() || nbytes.len() > bytes.len() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(pos) = haystack_lower[start..].find(needle_lower) {
+        let abs = start + pos;
+        let end = abs + nbytes.len();
+        let left_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+        if start >= bytes.len() {
+            break;
+        }
+    }
+    false
+}
+
+/// 纯函数：识别全渠道客户入站消息中的紧急投诉/高意向采购信号，返回 `(建议优先级, 建议标签)`。
+pub(crate) fn classify_omni_inbound_intent(content: &str) -> Option<(&'static str, &'static str)> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    const URGENT_CN: &[&str] = &[
+        "投诉", "退款", "退钱", "骗子", "诈骗", "报警", "维权", "差评", "举报", "拉黑", "假货",
+        "紧急", "立刻处理", "马上处理", "封号了",
+    ];
+    if URGENT_CN.iter().any(|k| trimmed.contains(k)) {
+        return Some(("urgent", "投诉退款"));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const URGENT_EN: &[&str] = &[
+        "refund",
+        "chargeback",
+        "scam",
+        "fraud",
+        "complaint",
+        "urgent",
+        "lawsuit",
+    ];
+    if URGENT_EN.iter().any(|k| contains_ascii_word(&lower, k)) {
+        return Some(("urgent", "投诉退款"));
+    }
+
+    const HIGH_CN: &[&str] = &[
+        "报价", "多少钱", "什么价", "怎么买", "购买", "付款", "支付", "下单", "充值", "套餐",
+        "代理", "合作", "批发", "开户", "试用", "收款", "转账", "打款",
+    ];
+    if HIGH_CN.iter().any(|k| trimmed.contains(k)) {
+        return Some(("high", "高意向"));
+    }
+    const HIGH_EN: &[&str] = &[
+        "pricing",
+        "price",
+        "quote",
+        "how much",
+        "buy",
+        "purchase",
+        "order",
+        "payment",
+        "usdt",
+        "invoice",
+        "wholesale",
+        "reseller",
+    ];
+    if HIGH_EN.iter().any(|k| contains_ascii_word(&lower, k)) {
+        return Some(("high", "高意向"));
+    }
+    None
+}
+
 /// 统一全渠道入站消息管线（所有 Webhook / 官网小组件 / 模拟测试共享同一条原子处理链路）。
 ///
 /// 返回成功写入的新消息数量与命中的最后一个会话 ID。
@@ -1798,6 +2068,60 @@ pub async fn ingest_inbound_messages(
         conv.last_message_at = now.clone();
         conv.last_message_preview = item.content.chars().take(120).collect();
         conv.updated_at = now.clone();
+
+        // 智能意向 / 紧急投诉分诊：自动向上提权并打标，触发业务 Webhook 通知
+        if let Some((suggested_pri, intent_label)) = classify_omni_inbound_intent(&item.content) {
+            let mut upgraded_pri = false;
+            if omni_priority_rank(suggested_pri) > omni_priority_rank(&conv.priority) {
+                conv.priority = suggested_pri.to_string();
+                upgraded_pri = true;
+            }
+            let has_label = conv
+                .labels
+                .iter()
+                .any(|l| l.trim().eq_ignore_ascii_case(intent_label));
+            if !has_label && conv.labels.len() < 12 {
+                conv.labels.push(intent_label.to_string());
+            }
+            if upgraded_pri || !has_label {
+                let pri_cn = if conv.priority == "urgent" {
+                    "紧急"
+                } else {
+                    "高优先"
+                };
+                let _ = state.storage.append_omni_message(&OmniMessage {
+                    id: format!("omsg_{}", uuid::Uuid::new_v4().simple()),
+                    conversation_id: conv.id.clone(),
+                    inbox_id: inbox.id.clone(),
+                    message_type: "activity".to_string(),
+                    sender_type: "system".to_string(),
+                    sender_name: "系统".to_string(),
+                    content: format!(
+                        "智能分诊识别到「{intent_label}」信号，已自动标记并提升为 {pri_cn}"
+                    ),
+                    attachments: Vec::new(),
+                    external_msg_id: String::new(),
+                    delivery_status: "local".to_string(),
+                    error_message: String::new(),
+                    created_at: now.clone(),
+                });
+                emit_business_event_async(
+                    state.storage.clone(),
+                    "omni_high_intent",
+                    json!({
+                        "inbox_id": inbox.id,
+                        "inbox_name": inbox.name,
+                        "channel_type": inbox.channel_type.as_str(),
+                        "conversation_id": conv.id,
+                        "contact_id": contact.id,
+                        "contact_name": contact.name,
+                        "priority": conv.priority,
+                        "intent_label": intent_label,
+                        "content": item.content,
+                    }),
+                );
+            }
+        }
 
         if (is_new_conv || conv.assignee.trim().is_empty())
             && inbox.auto_assign_mode != "none"
@@ -1856,12 +2180,24 @@ pub async fn ingest_inbound_messages(
                 chrono::Local::now().time(),
             )
         {
-            auto_reply_text = Some((inbox.out_of_office_message.trim().to_string(), "离岗助手"));
+            let rendered = crate::api::omnichannel::render_omni_message_template(
+                inbox.out_of_office_message.trim(),
+                Some(&contact),
+                inbox,
+                "离岗助手",
+            );
+            auto_reply_text = Some((rendered, "离岗助手"));
         } else if is_new_conv
             && inbox.greeting_enabled
             && !inbox.greeting_message.trim().is_empty()
         {
-            auto_reply_text = Some((inbox.greeting_message.trim().to_string(), "欢迎助手"));
+            let rendered = crate::api::omnichannel::render_omni_message_template(
+                inbox.greeting_message.trim(),
+                Some(&contact),
+                inbox,
+                "欢迎助手",
+            );
+            auto_reply_text = Some((rendered, "欢迎助手"));
         } else if inbox.ai_auto_reply_enabled && settings.translate_enabled {
             let now_ts = Utc::now().timestamp();
             let cd = inbox.ai_cooldown_secs.min(3600) as i64;

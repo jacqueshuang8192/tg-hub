@@ -284,6 +284,23 @@ pub(crate) fn is_invite_privacy_dm_fallback_rpc(rpc_name: &str) -> bool {
     )
 }
 
+/// 渲染拉群隐私拦截降级私信文案：支持 `{{group}}`（目标群标识）、`{{group_url}}`（公开群自动补 `https://t.me/...`）与 `{A|B}` Spintax。
+pub(crate) fn render_invite_fallback_dm_text(template: &str, group_raw: &str) -> String {
+    let clean_group = group_raw.trim();
+    let group_url = if clean_group.starts_with("http://") || clean_group.starts_with("https://") {
+        clean_group.to_string()
+    } else if let Some(uname) = extract_clean_username(clean_group) {
+        format!("https://t.me/{uname}")
+    } else {
+        clean_group.to_string()
+    };
+    let replaced = template
+        .trim()
+        .replace("{{group_url}}", &group_url)
+        .replace("{{group}}", clean_group);
+    render_spintax(&replaced)
+}
+
 /// 判断拉人进群失败是否属于目标用户侧「已注销 / 无效 / 机器人」永久不可拉群的 RPC 错误（可自动将 CRM 中的 `new`/`contacted` 线索归档为 `ignored`）。
 pub(crate) fn is_invite_permanent_unreachable_rpc(rpc_name: &str) -> bool {
     matches!(
@@ -1047,6 +1064,7 @@ pub(crate) async fn run_invite_group(
             let mut resolved_input_user: Option<tl::enums::InputUser> = None;
             let mut resolved_dm_peer: Option<tl::enums::InputPeer> = None;
             let mut imported_temp_contact_for_cleanup: Option<tl::enums::InputUser> = None;
+            let mut imported_temp_phone_for_cleanup: Option<String> = None;
 
             match &parsed_target {
                 super::phone_resolve_tasks::InviteTargetKind::Username(uname) => {
@@ -1210,6 +1228,7 @@ pub(crate) async fn run_invite_group(
                                     ));
                                     if cfg.cleanup_imported_contacts {
                                         imported_temp_contact_for_cleanup = Some(iu);
+                                        imported_temp_phone_for_cleanup = Some(phone.clone());
                                     }
                                 }
                             } else if !imported.retry_contacts.is_empty() {
@@ -1377,12 +1396,21 @@ pub(crate) async fn run_invite_group(
             .await;
             task.countdown.clear();
 
-            // 清理通过 +手机号 临时导入的联系人
+            // 清理通过 +手机号 临时导入的联系人（同时清理已匹配联系人与云端号码队列）
             if let Some(cleanup_iu) = imported_temp_contact_for_cleanup {
                 let _ = tokio::time::timeout(
                     Duration::from_secs(10),
                     client.invoke(&tl::functions::contacts::DeleteContacts {
                         id: vec![cleanup_iu],
+                    }),
+                )
+                .await;
+            }
+            if let Some(cleanup_phone) = imported_temp_phone_for_cleanup {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    client.invoke(&tl::functions::contacts::DeleteByPhones {
+                        phones: vec![cleanup_phone],
                     }),
                 )
                 .await;
@@ -1478,12 +1506,18 @@ pub(crate) async fn run_invite_group(
                     };
                     if let Some(reason) = classify_invite_target_skip_rpc(rpc_name) {
                         let mut final_note = reason.to_string();
-                        // 若用户开启了拉群隐私保护且配置了降级私信邀请语，自动补发一条私信邀请链接
+                        // 若用户开启了拉群隐私保护且配置了降级私信邀请语，先校验全局黑名单再补发私信邀请链接并计入私信配额
+                        let is_blacklisted = resolved_user_uid
+                            .filter(|&id| id > 0)
+                            .and_then(|uid| mgr.storage.dedup_is_blacklisted(uid).ok())
+                            .unwrap_or(false);
                         if is_invite_privacy_dm_fallback_rpc(rpc_name)
                             && !cfg.fallback_dm_text.trim().is_empty()
+                            && !is_blacklisted
                         {
                             if let Some(dm_peer) = resolved_dm_peer {
-                                let dm_body = render_spintax(cfg.fallback_dm_text.trim());
+                                let dm_body =
+                                    render_invite_fallback_dm_text(&cfg.fallback_dm_text, group_raw);
                                 let rnd: i64 = rand::rng().random();
                                 let dm_req = tl::functions::messages::SendMessage {
                                     no_webpage: false,
@@ -1516,9 +1550,21 @@ pub(crate) async fn run_invite_group(
                                 .await
                                 .is_ok_and(|r| r.is_ok())
                                 {
+                                    let dm_day = Local::now().format("%Y-%m-%d").to_string();
+                                    let _ = mgr.storage.increment_daily_quota(
+                                        &slot.account_id,
+                                        &dm_day,
+                                        DailyQuotaKind::Direct,
+                                        1,
+                                    );
                                     final_note = format!("{reason} · 已自动降级发送私信邀请");
                                 }
                             }
+                        } else if is_blacklisted
+                            && is_invite_privacy_dm_fallback_rpc(rpc_name)
+                            && !cfg.fallback_dm_text.trim().is_empty()
+                        {
+                            final_note = format!("{reason} · 命中全局黑名单已拦截降级私信");
                         }
                         if let Some(ref rid) = role_id_opt {
                             let _ = mgr

@@ -6,11 +6,13 @@
  * 同一账号下的另一对话（如内部核对群、主管私聊或收藏夹），支持无痕去来源与静默发送。
  */
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { Bookmark, Forward, RefreshCw, Search, Shield, X } from 'lucide-vue-next'
+import { Forward, RefreshCw, Search, X } from 'lucide-vue-next'
 import { api, type ChatMessageItem, type DialogSummary } from '../../api/client'
 import { toast } from '../../stores/app'
 import { useEscapeKey } from '../../composables/useEscapeKey'
-import { dialogAvatarClass, dialogTypeLabel, initialsOf } from '../../utils/chatFormat'
+import EntityAvatar from '../EntityAvatar.vue'
+import { resolveDialogAvatarKind } from '../../utils/avatarAssets'
+import { dialogTypeLabel } from '../../utils/chatFormat'
 
 const props = defineProps<{
   open: boolean
@@ -292,14 +294,12 @@ async function forwardTo(target: DialogSummary) {
           @click="forwardTo(d)"
         >
           <div class="flex min-w-0 items-center gap-2.5">
-            <div
-              class="flex h-8 w-8 shrink-0 items-center justify-center rounded-[5px] text-[11px] font-bold"
-              :class="dialogAvatarClass(d)"
-            >
-              <Bookmark v-if="d.is_self" class="h-3.5 w-3.5" />
-              <Shield v-else-if="d.is_official" class="h-3.5 w-3.5" />
-              <span v-else>{{ initialsOf(d.title) }}</span>
-            </div>
+            <EntityAvatar
+              :kind="resolveDialogAvatarKind(d)"
+              :seed="d.dialog_id"
+              :alt="d.title"
+              size="sm"
+            />
             <div class="min-w-0">
               <div class="flex items-center gap-1.5">
                 <span class="truncate text-xs font-medium text-[var(--ink)]">{{ d.title }}</span>

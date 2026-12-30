@@ -810,6 +810,8 @@ const EDITABLE_COMPOSER_TAB: Partial<Record<string, string>> = {
   direct_watch: 'direct_watch',
   direct_keyword: 'direct_keyword',
   direct_list: 'direct_list',
+  phone_resolve: 'phone_invite',
+  invite_group: 'phone_invite',
 }
 
 const canLoadToComposer = computed(() => {

@@ -98,8 +98,12 @@ const followupPoolPreview = computed(() => {
     if (tagsLower.size === 0) return !isAccountScoped.value
     return (a.tags || []).some((t) => tagsLower.has(t.trim().toLowerCase()))
   })
-  const healthy = matched.filter((a) => !isAccountUnavailable(a.status) && !isAccountRestricted(a))
-  const restricted = matched.filter((a) => !isAccountUnavailable(a.status) && isAccountRestricted(a))
+  const healthy = matched.filter(
+    (a) => !isAccountUnavailable(a.status) && !isAccountRestricted(a.restriction_status),
+  )
+  const restricted = matched.filter(
+    (a) => !isAccountUnavailable(a.status) && isAccountRestricted(a.restriction_status),
+  )
   const perAccLimit =
     Number(fuDailyLimit.value) > 0
       ? Math.floor(Number(fuDailyLimit.value))
@@ -114,7 +118,7 @@ const followupPoolPreview = computed(() => {
       (a) =>
         !matchedIdSet.has(a.id) &&
         !isAccountUnavailable(a.status) &&
-        !isAccountRestricted(a) &&
+        !isAccountRestricted(a.restriction_status) &&
         (a.tags || []).some((t) => t.trim().toLowerCase() === sb),
     ).length
   }

@@ -32,7 +32,7 @@ use crate::models::{
 };
 use crate::notify::{
     format_kb_context, generate_ai_auto_reply, select_relevant_kb_entries_for_categories,
-    translate_text_with_settings,
+    summarize_inbox_conversation, translate_text_with_settings,
 };
 use crate::storage::now_str;
 
@@ -107,6 +107,29 @@ fn apply_optional_secret(target: &mut String, incoming: Option<String>) {
 
 fn generate_random_hex_token() -> String {
     format!("{}", uuid::Uuid::new_v4().simple())
+}
+
+/// 渲染全渠道坐席回复与快捷宏文本中的动态客户变量与 Spintax（`{{name}}` / `{{phone}}` / `{{email}}` / `{{channel}}` / `{{agent}}` / `{A|B}`）。
+pub(crate) fn render_omni_message_template(
+    raw: &str,
+    contact: Option<&OmniContact>,
+    inbox: &OmniInbox,
+    agent_name: &str,
+) -> String {
+    let customer_name = contact
+        .map(|c| c.name.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("客户");
+    let customer_phone = contact.map(|c| c.phone.trim()).unwrap_or("");
+    let customer_email = contact.map(|c| c.email.trim()).unwrap_or("");
+    let channel_label = inbox.channel_type.display_name();
+    let substituted = raw
+        .replace("{{name}}", customer_name)
+        .replace("{{phone}}", customer_phone)
+        .replace("{{email}}", customer_email)
+        .replace("{{channel}}", channel_label)
+        .replace("{{agent}}", agent_name.trim());
+    crate::telegram::parser::render_spintax(&substituted)
 }
 
 fn build_inbox_view(
@@ -363,30 +386,132 @@ pub async fn widget_list_messages_handler(
         return Err(AppError::bad_request("无效的访客 source_id"));
     }
     let convs = state.storage.list_omni_conversations()?;
-    let visible_msgs: Vec<Value> = if let Some(conv) = convs
+    let matched_conv = convs
         .iter()
-        .find(|c| c.inbox_id == inbox.id && c.source_id == sid)
-    {
-        state
-            .storage
-            .list_omni_messages_for_conversation(&conv.id, 100)?
-            .into_iter()
-            .filter(|m| matches!(m.message_type.as_str(), "incoming" | "outgoing"))
-            .map(|m| {
-                json!({
-                    "id": m.id,
-                    "message_type": m.message_type,
-                    "sender_name": m.sender_name,
-                    "content": m.content,
-                    "attachments": m.attachments,
-                    "created_at": m.created_at,
+        .find(|c| c.inbox_id == inbox.id && c.source_id == sid);
+    let (conv_id, conv_status, csat_rating, visible_msgs): (String, String, Option<u8>, Vec<Value>) =
+        if let Some(conv) = matched_conv {
+            let msgs = state
+                .storage
+                .list_omni_messages_for_conversation(&conv.id, 100)?
+                .into_iter()
+                .filter(|m| matches!(m.message_type.as_str(), "incoming" | "outgoing"))
+                .map(|m| {
+                    json!({
+                        "id": m.id,
+                        "message_type": m.message_type,
+                        "sender_name": m.sender_name,
+                        "content": m.content,
+                        "attachments": m.attachments,
+                        "created_at": m.created_at,
+                    })
                 })
-            })
-            .collect()
-    } else {
-        Vec::new()
+                .collect();
+            (conv.id.clone(), conv.status.clone(), conv.csat_rating, msgs)
+        } else {
+            (String::new(), "open".to_string(), None, Vec::new())
+        };
+    let mut resp = Json(json!({
+        "ok": true,
+        "conversation_id": conv_id,
+        "conversation_status": conv_status,
+        "csat_rating": csat_rating,
+        "messages": visible_msgs,
+    }))
+    .into_response();
+    attach_cors_headers(&mut resp, &allow);
+    Ok(resp)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WidgetSubmitCsatReq {
+    pub source_id: String,
+    pub rating: u8,
+    #[serde(default)]
+    pub feedback: String,
+}
+
+/// `POST /api/widget/{token}/csat`：官网访客提交 1–5 星客服满意度评分与评价留言（结单后自动弹出）。
+pub async fn widget_submit_csat_handler(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<WidgetSubmitCsatReq>,
+) -> AppResult<Response> {
+    let Some(inbox) = state.storage.find_omni_inbox_by_widget_token(&token)? else {
+        return Err(AppError::not_found("在线客服组件不存在或已停用"));
     };
-    let mut resp = Json(json!({ "ok": true, "messages": visible_msgs })).into_response();
+    let allow = resolve_widget_cors_origin(&inbox, &headers)?;
+    let sid = req.source_id.trim();
+    if sid.is_empty() || sid.len() > 128 {
+        return Err(AppError::bad_request("无效的访客 source_id"));
+    }
+    if !(1..=5).contains(&req.rating) {
+        return Err(AppError::bad_request("满意度评分范围须为 1–5 星"));
+    }
+    let Some(mut conv) = state
+        .storage
+        .list_omni_conversations()?
+        .into_iter()
+        .find(|c| c.inbox_id == inbox.id && c.source_id == sid)
+    else {
+        return Err(AppError::not_found("未找到该访客的客服会话"));
+    };
+
+    let clean_feedback: String = req.feedback.trim().chars().take(400).collect();
+    let now = now_str();
+    conv.csat_rating = Some(req.rating);
+    conv.csat_feedback = clean_feedback.clone();
+    conv.updated_at = now.clone();
+    state.storage.upsert_omni_conversation(&conv)?;
+
+    let act_text = if clean_feedback.is_empty() {
+        format!("官网访客提交了满意度评价：{} / 5 星", req.rating)
+    } else {
+        format!(
+            "官网访客提交了满意度评价：{} / 5 星（{}）",
+            req.rating, clean_feedback
+        )
+    };
+    let _ = state.storage.append_omni_message(&OmniMessage {
+        id: format!("omsg_{}", uuid::Uuid::new_v4().simple()),
+        conversation_id: conv.id.clone(),
+        inbox_id: inbox.id.clone(),
+        message_type: "activity".to_string(),
+        sender_type: "system".to_string(),
+        sender_name: "系统".to_string(),
+        content: act_text,
+        attachments: Vec::new(),
+        external_msg_id: String::new(),
+        delivery_status: "local".to_string(),
+        error_message: String::new(),
+        created_at: now,
+    });
+    let _ = state.sse_tx.send(SseEvent::OmniUpdated {
+        inbox_id: inbox.id.clone(),
+        conversation_id: conv.id.clone(),
+        inbox_tags: inbox.tags.clone(),
+    });
+    crate::notify::emit_business_event_async(
+        state.storage.clone(),
+        "omni_csat_submitted",
+        json!({
+            "inbox_id": inbox.id,
+            "inbox_name": inbox.name,
+            "conversation_id": conv.id,
+            "source_id": sid,
+            "rating": req.rating,
+            "feedback": clean_feedback,
+        }),
+    );
+
+    let mut resp = Json(json!({
+        "ok": true,
+        "conversation_id": conv.id,
+        "csat_rating": req.rating,
+        "csat_feedback": clean_feedback,
+    }))
+    .into_response();
     attach_cors_headers(&mut resp, &allow);
     Ok(resp)
 }
@@ -918,23 +1043,25 @@ pub async fn broadcast_omni_inbox_handler(
         return Err(AppError::bad_request("推送正文不能为空"));
     }
     let settings = state.storage.get_settings().unwrap_or_default();
+    let mut seen_targets = HashSet::new();
     let mut targets: Vec<String> = req
         .source_ids
         .into_iter()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && seen_targets.insert(s.clone()))
         .collect();
+    let cibs = state.storage.list_omni_contact_inboxes()?;
     if targets.is_empty() {
         if inbox.channel_type == OmniChannelType::Wecom
             && !inbox.config.webhook_url.trim().is_empty()
         {
             targets.push("wecom_group_robot".to_string());
         } else {
-            let cibs = state.storage.list_omni_contact_inboxes()?;
             targets = cibs
-                .into_iter()
+                .iter()
                 .filter(|ci| ci.inbox_id == inbox.id)
-                .map(|ci| ci.source_id)
+                .map(|ci| ci.source_id.clone())
+                .filter(|s| seen_targets.insert(s.clone()))
                 .take(100)
                 .collect();
         }
@@ -945,9 +1072,35 @@ pub async fn broadcast_omni_inbox_handler(
         ));
     }
 
+    let contacts_by_id: HashMap<String, OmniContact> = state
+        .storage
+        .list_omni_contacts()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| (c.id.clone(), c))
+        .collect();
+    let contact_by_source: HashMap<String, OmniContact> = cibs
+        .iter()
+        .filter(|ci| ci.inbox_id == inbox.id)
+        .filter_map(|ci| {
+            contacts_by_id
+                .get(&ci.contact_id)
+                .map(|c| (ci.source_id.clone(), c.clone()))
+        })
+        .collect();
+    let mut conv_by_source: HashMap<String, OmniConversation> = state
+        .storage
+        .list_omni_conversations()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|cv| cv.inbox_id == inbox.id)
+        .map(|cv| (cv.source_id.clone(), cv))
+        .collect();
+
     let mut succeeded = 0usize;
     let mut failed = 0usize;
     let mut errors = Vec::new();
+    let mut timeline_logged = 0usize;
     let now = now_str();
     let dummy_conv = OmniConversation {
         id: String::new(),
@@ -970,12 +1123,55 @@ pub async fn broadcast_omni_inbox_handler(
         csat_rating: None,
         csat_feedback: String::new(),
         created_at: now.clone(),
-        updated_at: now,
+        updated_at: now.clone(),
     };
 
     for sid in targets.iter().take(100) {
-        match dispatch_outbound_message(&settings, &inbox, sid, text, &[], &dummy_conv, None).await {
-            Ok(_) => succeeded += 1,
+        let recipient_contact = contact_by_source.get(sid);
+        let rendered =
+            render_omni_message_template(text, recipient_contact, &inbox, &principal.username);
+        let conv_ref = conv_by_source.get(sid).unwrap_or(&dummy_conv);
+        match dispatch_outbound_message(
+            &settings,
+            &inbox,
+            sid,
+            &rendered,
+            &[],
+            conv_ref,
+            recipient_contact,
+        )
+        .await
+        {
+            Ok((delivery_status, ext_id)) => {
+                succeeded += 1;
+                if let Some(existing_conv) = conv_by_source.get_mut(sid) {
+                    let msg_now = now_str();
+                    let _ = state.storage.append_omni_message(&OmniMessage {
+                        id: format!("omsg_{}", uuid::Uuid::new_v4().simple()),
+                        conversation_id: existing_conv.id.clone(),
+                        inbox_id: inbox.id.clone(),
+                        message_type: "outgoing".to_string(),
+                        sender_type: "agent".to_string(),
+                        sender_name: format!("{} (广播)", principal.username),
+                        content: rendered.clone(),
+                        attachments: Vec::new(),
+                        external_msg_id: ext_id,
+                        delivery_status,
+                        error_message: String::new(),
+                        created_at: msg_now.clone(),
+                    });
+                    existing_conv.last_message_at = msg_now.clone();
+                    existing_conv.last_message_preview = rendered.chars().take(120).collect();
+                    existing_conv.updated_at = msg_now;
+                    let _ = state.storage.upsert_omni_conversation(existing_conv);
+                    let _ = state.sse_tx.send(SseEvent::OmniUpdated {
+                        inbox_id: inbox.id.clone(),
+                        conversation_id: existing_conv.id.clone(),
+                        inbox_tags: inbox.tags.clone(),
+                    });
+                    timeline_logged += 1;
+                }
+            }
             Err(e) => {
                 failed += 1;
                 if errors.len() < 5 {
@@ -995,13 +1191,14 @@ pub async fn broadcast_omni_inbox_handler(
         "-",
         &format!("社媒广播 · {}", inbox.name),
         if failed == 0 { "成功" } else { "部分失败" },
-        &format!("成功 {succeeded} / 失败 {failed}"),
+        &format!("成功 {succeeded} / 失败 {failed}（已回写 {timeline_logged} 条会话时间线）"),
         &principal.username,
     );
     Ok(Json(json!({
         "ok": failed == 0,
         "succeeded": succeeded,
         "failed": failed,
+        "timeline_logged": timeline_logged,
         "errors": errors,
     })))
 }
@@ -1022,6 +1219,8 @@ pub struct ListOmniConversationsQuery {
     pub priority: String,
     #[serde(default)]
     pub label: String,
+    #[serde(default)]
+    pub unread_only: bool,
     #[serde(default)]
     pub search: String,
 }
@@ -1074,11 +1273,18 @@ pub async fn list_omni_conversations_handler(
     let want_label = q.label.trim().to_ascii_lowercase();
     let want_search = q.search.trim().to_ascii_lowercase();
 
+    let mut label_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut rows = Vec::new();
     for c in all_convs {
         let Some(inbox) = visible_inboxes.get(&c.inbox_id) else {
             continue;
         };
+        for l in &c.labels {
+            let clean = l.trim();
+            if !clean.is_empty() {
+                label_set.insert(clean.to_string());
+            }
+        }
         total_unread = total_unread.saturating_add(u64::from(c.unread_count));
         match c.status.as_str() {
             "open" => open_count += 1,
@@ -1094,6 +1300,10 @@ pub async fn list_omni_conversations_handler(
             if c.assignee.trim().is_empty() {
                 unassigned_count += 1;
             }
+        }
+
+        if q.unread_only && c.unread_count == 0 {
+            continue;
         }
 
         if !want_channel.is_empty()
@@ -1174,8 +1384,11 @@ pub async fn list_omni_conversations_handler(
     });
     rows.truncate(300);
 
+    let available_labels: Vec<String> = label_set.into_iter().take(100).collect();
+
     Ok(Json(json!({
         "conversations": rows,
+        "available_labels": available_labels,
         "summary": {
             "total_unread": total_unread,
             "open_count": open_count,
@@ -1186,6 +1399,145 @@ pub async fn list_omni_conversations_handler(
             "unassigned_count": unassigned_count,
         }
     })))
+}
+
+fn extract_phone_digits(raw: &str) -> String {
+    raw.chars().filter(|c| c.is_ascii_digit()).collect()
+}
+
+/// 按规范化手机号跨库自动关联已筛出的 Telegram UID 档案与 CRM 线索，打通「外部社媒客户 ↔ Telegram 私域」身份图谱。
+fn resolve_linked_tg_profile(
+    state: &AppState,
+    principal: &AuthPrincipal,
+    contact: Option<&OmniContact>,
+    conv: &OmniConversation,
+) -> Option<Value> {
+    let mut candidate_digits = contact
+        .map(|c| extract_phone_digits(&c.phone))
+        .unwrap_or_default();
+    if candidate_digits.len() < 7 && conv.channel_type == OmniChannelType::Whatsapp {
+        let from_src = extract_phone_digits(&conv.source_id);
+        if from_src.len() >= 7 {
+            candidate_digits = from_src;
+        }
+    }
+    if candidate_digits.len() < 7 {
+        return None;
+    }
+
+    let allowed_pr_tasks: Option<HashSet<String>> = if principal.is_account_scoped() {
+        let tasks = state
+            .storage
+            .list_tasks(Some(&[crate::models::TaskKind::PhoneResolve]))
+            .unwrap_or_default();
+        Some(
+            tasks
+                .into_iter()
+                .filter(|t| super::system::ensure_task_record_allowed(state, principal, t).is_ok())
+                .map(|t| t.id)
+                .collect(),
+        )
+    } else {
+        None
+    };
+
+    let mut matched_pr: Option<crate::models::PhoneResolveResultRecord> = None;
+    if let Ok(all_pr) = state.storage.list_all_phone_resolve_results() {
+        for (tid, rows) in all_pr {
+            if let Some(ref allowed) = allowed_pr_tasks {
+                if !allowed.contains(&tid) {
+                    continue;
+                }
+            }
+            for row in rows {
+                if row.status != "matched" || row.user_id.is_none() {
+                    continue;
+                }
+                if extract_phone_digits(&row.phone) == candidate_digits {
+                    let take = matched_pr
+                        .as_ref()
+                        .map(|prev| row.resolved_at >= prev.resolved_at)
+                        .unwrap_or(true);
+                    if take {
+                        matched_pr = Some(row);
+                    }
+                }
+            }
+        }
+    }
+
+    let matched_lead = if let Some(uid) = matched_pr.as_ref().and_then(|r| r.user_id) {
+        state.storage.get_lead_by_user_id(uid).ok().flatten()
+    } else {
+        state
+            .storage
+            .list_leads(None, None, None, 2_000)
+            .ok()
+            .and_then(|leads| {
+                leads
+                    .into_iter()
+                    .find(|l| extract_phone_digits(&l.phone) == candidate_digits)
+            })
+    };
+
+    match (matched_pr, matched_lead) {
+        (None, None) => None,
+        (pr, lead) => {
+            let source = match (pr.is_some(), lead.is_some()) {
+                (true, true) => "both",
+                (true, false) => "phone_resolve",
+                _ => "crm_lead",
+            };
+            let user_id = pr
+                .as_ref()
+                .and_then(|r| r.user_id)
+                .or_else(|| lead.as_ref().map(|l| l.user_id))
+                .unwrap_or(0);
+            if user_id <= 0 {
+                return None;
+            }
+            let username = pr
+                .as_ref()
+                .map(|r| r.username.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| lead.as_ref().map(|l| l.username.trim().to_string()))
+                .unwrap_or_default();
+            let name = pr
+                .as_ref()
+                .map(|r| r.name.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| lead.as_ref().map(|l| l.name.trim().to_string()))
+                .unwrap_or_default();
+            let phone = pr
+                .as_ref()
+                .map(|r| r.phone.clone())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| lead.as_ref().map(|l| l.phone.clone()))
+                .unwrap_or_else(|| format!("+{candidate_digits}"));
+            Some(json!({
+                "user_id": user_id,
+                "access_hash": pr.as_ref().and_then(|r| r.access_hash.clone()).unwrap_or_default(),
+                "username": username,
+                "name": name,
+                "phone": phone,
+                "is_premium": pr.as_ref().map(|r| r.is_premium).unwrap_or(false)
+                    || lead.as_ref().map(|l| l.is_premium).unwrap_or(false),
+                "last_seen_label": pr
+                    .as_ref()
+                    .map(|r| r.last_seen_label.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| lead.as_ref().map(|l| l.last_seen_label.clone()))
+                    .unwrap_or_default(),
+                "resolved_by_account_id": pr
+                    .as_ref()
+                    .map(|r| r.resolved_by_account_id.clone())
+                    .unwrap_or_default(),
+                "crm_status": lead.as_ref().map(|l| l.status.clone()).unwrap_or_default(),
+                "crm_tag": lead.as_ref().map(|l| l.tag.clone()).unwrap_or_default(),
+                "source": source,
+            }))
+        }
+    }
 }
 
 pub async fn get_omni_conversation_messages_handler(
@@ -1212,12 +1564,14 @@ pub async fn get_omni_conversation_messages_handler(
         .into_iter()
         .filter(|ci| ci.contact_id == conv.contact_id)
         .collect();
+    let linked_tg_profile = resolve_linked_tg_profile(&state, &principal, contact.as_ref(), &conv);
     Ok(Json(json!({
         "conversation": conv,
         "inbox": build_inbox_view(&inbox, &[]),
         "contact": contact,
         "contact_inboxes": contact_inboxes,
         "messages": messages,
+        "linked_tg_profile": linked_tg_profile,
     })))
 }
 
@@ -1281,11 +1635,13 @@ pub async fn send_omni_message_handler(
 
     let settings = state.storage.get_settings().unwrap_or_default();
     let contact = state.storage.get_omni_contact(&conv.contact_id)?;
+    let rendered_content =
+        render_omni_message_template(content, contact.as_ref(), &inbox, &principal.username);
     let (delivery_status, external_msg_id, error_message) = match dispatch_outbound_message(
         &settings,
         &inbox,
         &conv.source_id,
-        content,
+        &rendered_content,
         &req.attachments,
         &conv,
         contact.as_ref(),
@@ -1303,7 +1659,7 @@ pub async fn send_omni_message_handler(
         message_type: "outgoing".to_string(),
         sender_type: "agent".to_string(),
         sender_name: principal.username.clone(),
-        content: content.to_string(),
+        content: rendered_content.clone(),
         attachments: req.attachments,
         external_msg_id,
         delivery_status: delivery_status.clone(),
@@ -1317,7 +1673,7 @@ pub async fn send_omni_message_handler(
     }
     conv.unread_count = 0;
     conv.last_message_at = now.clone();
-    conv.last_message_preview = content.chars().take(120).collect();
+    conv.last_message_preview = rendered_content.chars().take(120).collect();
     if conv.assignee.trim().is_empty() {
         conv.assignee = principal.username.clone();
     }
@@ -1327,12 +1683,36 @@ pub async fn send_omni_message_handler(
         &inbox.id,
         0,
         if delivery_status == "failed" { 0 } else { 1 },
-        None,
-        if error_message.is_empty() {
+        if delivery_status == "failed" {
             None
+        } else {
+            Some("正常")
+        },
+        if error_message.is_empty() {
+            Some("")
         } else {
             Some(error_message.as_str())
         },
+    );
+    state.tasks.append_audit_log(
+        "-",
+        "全渠道回复",
+        if delivery_status == "failed" { "失败" } else { "成功" },
+        &format!(
+            "{} · {} ({})",
+            inbox.name,
+            contact
+                .as_ref()
+                .map(|c| c.name.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&conv.source_id),
+            if error_message.is_empty() {
+                inbox.channel_type.display_name()
+            } else {
+                error_message.as_str()
+            }
+        ),
+        &principal.username,
     );
     let _ = state.sse_tx.send(SseEvent::OmniUpdated {
         inbox_id: inbox.id.clone(),
@@ -1344,6 +1724,141 @@ pub async fn send_omni_message_handler(
         "message": msg,
         "error": if error_message.is_empty() { Value::Null } else { Value::String(error_message) },
     })))
+}
+
+/// 原位重试一条投递失败的对外回复消息（不产生重复气泡，成功后同步更新收件箱计数与「全渠道回复」审计日志）。
+pub async fn retry_omni_message_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path((conv_id, msg_id)): Path<(String, String)>,
+) -> AppResult<Json<Value>> {
+    require_agent_write(&principal)?;
+    let Some(mut conv) = state.storage.get_omni_conversation(&conv_id)? else {
+        return Err(AppError::not_found("全渠道会话不存在"));
+    };
+    let Some(inbox) = state.storage.get_omni_inbox(&conv.inbox_id)? else {
+        return Err(AppError::not_found("所属渠道收件箱不存在"));
+    };
+    if !inbox_visible_to_principal(&principal, &inbox) {
+        return Err(AppError::forbidden("无权操作该全渠道会话"));
+    }
+    let Some(orig_msg) = state
+        .storage
+        .get_omni_message_in_conversation(&conv.id, &msg_id)?
+    else {
+        return Err(AppError::not_found("目标消息不存在于当前会话"));
+    };
+    if orig_msg.message_type != "outgoing" || orig_msg.delivery_status != "failed" {
+        return Err(AppError::bad_request(
+            "仅支持重试投递失败的对外回复消息",
+        ));
+    }
+
+    let settings = state.storage.get_settings().unwrap_or_default();
+    let contact = state.storage.get_omni_contact(&conv.contact_id)?;
+    let (delivery_status, external_msg_id, error_message) = match dispatch_outbound_message(
+        &settings,
+        &inbox,
+        &conv.source_id,
+        &orig_msg.content,
+        &orig_msg.attachments,
+        &conv,
+        contact.as_ref(),
+    )
+    .await
+    {
+        Ok((st, eid)) => (st, eid, String::new()),
+        Err(e) => ("failed".to_string(), String::new(), e),
+    };
+
+    let updated_msg = state
+        .storage
+        .update_omni_message_delivery(
+            &conv.id,
+            &orig_msg.id,
+            &delivery_status,
+            &external_msg_id,
+            &error_message,
+        )?
+        .unwrap_or(orig_msg);
+
+    let now = now_str();
+    if delivery_status != "failed" {
+        if conv.first_reply_at.trim().is_empty() {
+            conv.first_reply_at = now.clone();
+        }
+        conv.unread_count = 0;
+        conv.updated_at = now;
+        state.storage.upsert_omni_conversation(&conv)?;
+    }
+    state.storage.bump_omni_inbox_stats(
+        &inbox.id,
+        0,
+        if delivery_status == "failed" { 0 } else { 1 },
+        if delivery_status == "failed" {
+            None
+        } else {
+            Some("正常")
+        },
+        if error_message.is_empty() {
+            Some("")
+        } else {
+            Some(error_message.as_str())
+        },
+    );
+    state.tasks.append_audit_log(
+        "-",
+        "全渠道回复",
+        if delivery_status == "failed" { "失败" } else { "成功" },
+        &format!(
+            "重试发送 · {} · {} ({})",
+            inbox.name,
+            contact
+                .as_ref()
+                .map(|c| c.name.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&conv.source_id),
+            if error_message.is_empty() {
+                inbox.channel_type.display_name()
+            } else {
+                error_message.as_str()
+            }
+        ),
+        &principal.username,
+    );
+    let _ = state.sse_tx.send(SseEvent::OmniUpdated {
+        inbox_id: inbox.id.clone(),
+        conversation_id: conv.id.clone(),
+        inbox_tags: inbox.tags.clone(),
+    });
+    Ok(Json(json!({
+        "ok": delivery_status != "failed",
+        "message": updated_msg,
+        "error": if error_message.is_empty() { Value::Null } else { Value::String(error_message) },
+    })))
+}
+
+/// 校验并规范化全渠道延后唤醒时间（兼容 `YYYY-MM-DD HH:MM`、`YYYY-MM-DD HH:MM:SS` 与 HTML5 `datetime-local` 的 `YYYY-MM-DDTHH:MM`），
+/// 统一落盘为 `YYYY-MM-DD HH:MM`，避免因 ASCII `'T' > ' '` 或非法文本导致调度器字典序比较永久不唤醒。
+pub(crate) fn normalize_omni_snooze_until(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    const FORMATS: &[&str] = &[
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%dT%H:%M:%S",
+    ];
+    for fmt in FORMATS {
+        if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(trimmed, fmt) {
+            return Ok(dt.format("%Y-%m-%d %H:%M").to_string());
+        }
+    }
+    Err(AppError::bad_request(
+        "延后唤醒时间格式无效，请使用 YYYY-MM-DD HH:MM（例如 2026-12-31 09:00）",
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1412,7 +1927,15 @@ pub async fn update_omni_conversation_handler(
         }
     }
     if let Some(assignee) = req.assignee {
-        let clean = assignee.trim().trim_start_matches('@').to_string();
+        let clean: String = assignee
+            .trim()
+            .trim_start_matches('@')
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect::<String>()
+            .trim()
+            .to_string();
         if conv.assignee != clean {
             conv.assignee = clean.clone();
             if clean.is_empty() {
@@ -1426,15 +1949,19 @@ pub async fn update_omni_conversation_handler(
         conv.labels = normalize_tags(&labels);
     }
     if let Some(snooze) = req.snooze_until {
-        let clean = snooze.trim().to_string();
+        let clean = normalize_omni_snooze_until(&snooze)?;
         conv.snooze_until = clean.clone();
         if !clean.is_empty() {
             conv.status = "snoozed".to_string();
             activities.push(format!("{} 将会话延后至 {clean} 自动唤醒", principal.username));
         }
     }
-    if req.mark_read == Some(true) {
-        conv.unread_count = 0;
+    if let Some(mark_read) = req.mark_read {
+        if mark_read {
+            conv.unread_count = 0;
+        } else if conv.unread_count == 0 {
+            conv.unread_count = 1;
+        }
     }
     if let Some(rating) = req.csat_rating {
         if !(1..=5).contains(&rating) {
@@ -1471,6 +1998,368 @@ pub async fn update_omni_conversation_handler(
         inbox_tags: inbox.tags.clone(),
     });
     Ok(Json(json!({ "ok": true, "conversation": conv })))
+}
+
+/// 删除单条全渠道会话及其消息记录（仅管理员/运营可用，常用于清理垃圾/沙盒测试会话）。
+pub async fn delete_omni_conversation_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    require_operator_or_admin(&principal)?;
+    let Some(conv) = state.storage.get_omni_conversation(&id)? else {
+        return Err(AppError::not_found("全渠道会话不存在"));
+    };
+    let Some(inbox) = state.storage.get_omni_inbox(&conv.inbox_id)? else {
+        return Err(AppError::not_found("所属渠道收件箱不存在"));
+    };
+    if !inbox_visible_to_principal(&principal, &inbox) {
+        return Err(AppError::forbidden("无权删除该全渠道会话"));
+    }
+    state.storage.delete_omni_conversation(&conv.id)?;
+    state.tasks.append_audit_log(
+        "-",
+        "删除全渠道会话",
+        "成功",
+        &format!("{} · {} ({})", inbox.name, conv.source_id, conv.id),
+        &principal.username,
+    );
+    let _ = state.sse_tx.send(SseEvent::OmniUpdated {
+        inbox_id: inbox.id.clone(),
+        conversation_id: conv.id.clone(),
+        inbox_tags: inbox.tags.clone(),
+    });
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchUpdateOmniConversationsReq {
+    pub ids: Vec<String>,
+    /// `"resolve"` | `"reopen"` | `"pending"` | `"mark_read"` | `"mark_unread"` | `"assign"` | `"add_label"` | `"set_priority"` | `"delete"`
+    pub action: String,
+    #[serde(default)]
+    pub value: String,
+}
+
+/// 批量处置多条全渠道客服会话（支持一键解决/重开/等待/标为已读或未读/指派坐席/加标签/调优先级/批量删除，遵守标签范围权限隔离）。
+pub async fn batch_update_omni_conversations_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<BatchUpdateOmniConversationsReq>,
+) -> AppResult<Json<Value>> {
+    require_agent_write(&principal)?;
+    if req.ids.is_empty() {
+        return Err(AppError::bad_request("请至少选择一个全渠道会话"));
+    }
+    if req.ids.len() > 200 {
+        return Err(AppError::bad_request("单次批量处置最多支持 200 个会话"));
+    }
+    let action = req.action.trim().to_ascii_lowercase();
+    if !matches!(
+        action.as_str(),
+        "resolve"
+            | "reopen"
+            | "pending"
+            | "mark_read"
+            | "mark_unread"
+            | "assign"
+            | "add_label"
+            | "set_priority"
+            | "delete"
+    ) {
+        return Err(AppError::bad_request(
+            "不支持的批量处置动作（可选：resolve/reopen/pending/mark_read/mark_unread/assign/add_label/set_priority/delete）",
+        ));
+    }
+    if action == "delete" {
+        require_operator_or_admin(&principal)?;
+    }
+    if action == "set_priority" {
+        let p = req.value.trim().to_ascii_lowercase();
+        if !matches!(p.as_str(), "none" | "low" | "medium" | "high" | "urgent") {
+            return Err(AppError::bad_request(
+                "优先级须为 none / low / medium / high / urgent",
+            ));
+        }
+    }
+    if action == "add_label" && req.value.trim().trim_start_matches('#').trim().is_empty() {
+        return Err(AppError::bad_request("请填写要批量添加的标签名"));
+    }
+
+    let inboxes: HashMap<String, OmniInbox> = state
+        .storage
+        .list_omni_inboxes()?
+        .into_iter()
+        .map(|i| (i.id.clone(), i))
+        .collect();
+    let now = now_str();
+    let mut seen = HashSet::new();
+    let mut updated = 0usize;
+    let mut skipped = 0usize;
+
+    for raw_id in &req.ids {
+        let cid = raw_id.trim();
+        if cid.is_empty() || !seen.insert(cid.to_string()) {
+            continue;
+        }
+        let Some(mut conv) = state.storage.get_omni_conversation(cid)? else {
+            skipped += 1;
+            continue;
+        };
+        let Some(inbox) = inboxes.get(&conv.inbox_id) else {
+            skipped += 1;
+            continue;
+        };
+        if !inbox_visible_to_principal(&principal, inbox) {
+            skipped += 1;
+            continue;
+        }
+
+        if action == "delete" {
+            if state.storage.delete_omni_conversation(&conv.id)? {
+                let _ = state.sse_tx.send(SseEvent::OmniUpdated {
+                    inbox_id: inbox.id.clone(),
+                    conversation_id: conv.id.clone(),
+                    inbox_tags: inbox.tags.clone(),
+                });
+                updated += 1;
+            }
+            continue;
+        }
+
+        let mut act_msg: Option<String> = None;
+        let mut changed = false;
+        match action.as_str() {
+            "resolve" => {
+                if conv.status != "resolved" || conv.unread_count > 0 {
+                    conv.status = "resolved".to_string();
+                    conv.snooze_until.clear();
+                    conv.unread_count = 0;
+                    act_msg = Some(format!("{} 批量将状态修改为「resolved」", principal.username));
+                    changed = true;
+                }
+            }
+            "reopen" => {
+                if conv.status != "open" {
+                    conv.status = "open".to_string();
+                    conv.snooze_until.clear();
+                    act_msg = Some(format!("{} 批量重新打开会话", principal.username));
+                    changed = true;
+                }
+            }
+            "pending" => {
+                if conv.status != "pending" {
+                    conv.status = "pending".to_string();
+                    conv.snooze_until.clear();
+                    act_msg = Some(format!("{} 批量将状态修改为「pending」", principal.username));
+                    changed = true;
+                }
+            }
+            "mark_read" => {
+                if conv.unread_count > 0 {
+                    conv.unread_count = 0;
+                    changed = true;
+                }
+            }
+            "mark_unread" => {
+                if conv.unread_count == 0 {
+                    conv.unread_count = 1;
+                    changed = true;
+                }
+            }
+            "assign" => {
+                let clean: String = req
+                    .value
+                    .trim()
+                    .trim_start_matches('@')
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(64)
+                    .collect::<String>()
+                    .trim()
+                    .to_string();
+                if conv.assignee != clean {
+                    conv.assignee = clean.clone();
+                    act_msg = Some(if clean.is_empty() {
+                        format!("{} 批量释放了会话归属", principal.username)
+                    } else {
+                        format!("{} 批量将会话指派给 @{clean}", principal.username)
+                    });
+                    changed = true;
+                }
+            }
+            "add_label" => {
+                let clean: String = req
+                    .value
+                    .trim()
+                    .trim_start_matches('#')
+                    .trim()
+                    .chars()
+                    .take(32)
+                    .collect();
+                if !clean.is_empty()
+                    && !conv
+                        .labels
+                        .iter()
+                        .any(|x| x.eq_ignore_ascii_case(&clean))
+                {
+                    conv.labels.push(clean.clone());
+                    act_msg = Some(format!("{} 批量添加标签 #{clean}", principal.username));
+                    changed = true;
+                }
+            }
+            "set_priority" => {
+                let norm = req.value.trim().to_ascii_lowercase();
+                if conv.priority != norm {
+                    conv.priority = norm.clone();
+                    act_msg = Some(format!("{} 批量将优先级设为「{norm}」", principal.username));
+                    changed = true;
+                }
+            }
+            _ => {}
+        }
+
+        if changed {
+            conv.updated_at = now.clone();
+            state.storage.upsert_omni_conversation(&conv)?;
+            if let Some(act) = act_msg {
+                let _ = state.storage.append_omni_message(&OmniMessage {
+                    id: format!("omsg_{}", uuid::Uuid::new_v4().simple()),
+                    conversation_id: conv.id.clone(),
+                    inbox_id: inbox.id.clone(),
+                    message_type: "activity".to_string(),
+                    sender_type: "system".to_string(),
+                    sender_name: "系统".to_string(),
+                    content: act,
+                    attachments: Vec::new(),
+                    external_msg_id: String::new(),
+                    delivery_status: "local".to_string(),
+                    error_message: String::new(),
+                    created_at: now.clone(),
+                });
+            }
+            let _ = state.sse_tx.send(SseEvent::OmniUpdated {
+                inbox_id: inbox.id.clone(),
+                conversation_id: conv.id.clone(),
+                inbox_tags: inbox.tags.clone(),
+            });
+            updated += 1;
+        }
+    }
+
+    if updated > 0 {
+        state.tasks.append_audit_log(
+            "-",
+            "批量处置全渠道会话",
+            "成功",
+            &format!("动作={action} · 生效 {updated} 条 / 跳过 {skipped} 条"),
+            &principal.username,
+        );
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "updated": updated,
+        "skipped": skipped,
+    })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct OmniAiSummarizeReq {
+    #[serde(default)]
+    pub save_as_note: bool,
+}
+
+/// 借助全局 OpenAI 兼容模型对全渠道会话做一键中文摘要、意向评级、标签建议与下一步行动建议（可选写入内部私密备注）。
+pub async fn omni_ai_summarize_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(id): Path<String>,
+    Json(req): Json<OmniAiSummarizeReq>,
+) -> AppResult<Json<Value>> {
+    require_agent_write(&principal)?;
+    let Some(conv) = state.storage.get_omni_conversation(&id)? else {
+        return Err(AppError::not_found("全渠道会话不存在"));
+    };
+    let Some(inbox) = state.storage.get_omni_inbox(&conv.inbox_id)? else {
+        return Err(AppError::not_found("所属渠道收件箱不存在"));
+    };
+    if !inbox_visible_to_principal(&principal, &inbox) {
+        return Err(AppError::forbidden("无权操作该全渠道会话"));
+    }
+    let settings = state.storage.get_settings()?;
+    let msgs = state
+        .storage
+        .list_omni_messages_for_conversation(&conv.id, 30)?;
+    let turns: Vec<(bool, String)> = msgs
+        .into_iter()
+        .filter(|m| matches!(m.message_type.as_str(), "incoming" | "outgoing"))
+        .map(|m| (m.message_type == "outgoing", m.content))
+        .collect();
+    if turns.is_empty() {
+        return Err(AppError::bad_request("当前全渠道会话暂无客户/坐席对话记录可供 AI 总结"));
+    }
+    let customer_name = state
+        .storage
+        .get_omni_contact(&conv.contact_id)?
+        .map(|c| c.name)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| conv.source_id.clone());
+
+    let result = summarize_inbox_conversation(&settings, &customer_name, &turns).await?;
+    let mut note_saved = false;
+    if req.save_as_note {
+        let intent_zh = match result.intent_level.as_str() {
+            "high" => "高意向",
+            "low" => "低意向",
+            _ => "中等意向",
+        };
+        let tags_str = if result.suggested_tags.is_empty() {
+            String::new()
+        } else {
+            format!("\n建议标签：{}", result.suggested_tags.join("、"))
+        };
+        let next_str = if result.next_action.trim().is_empty() {
+            String::new()
+        } else {
+            format!("\n下一步建议：{}", result.next_action.trim())
+        };
+        let note_body = format!(
+            "【AI 会话洞察 · {intent_zh}】\n{}{tags_str}{next_str}",
+            result.summary.trim()
+        );
+        let _ = state.storage.append_omni_message(&OmniMessage {
+            id: format!("omsg_{}", uuid::Uuid::new_v4().simple()),
+            conversation_id: conv.id.clone(),
+            inbox_id: inbox.id.clone(),
+            message_type: "private_note".to_string(),
+            sender_type: "agent".to_string(),
+            sender_name: format!("{} (AI摘要)", principal.username),
+            content: note_body,
+            attachments: Vec::new(),
+            external_msg_id: String::new(),
+            delivery_status: "local".to_string(),
+            error_message: String::new(),
+            created_at: now_str(),
+        });
+        let _ = state.sse_tx.send(SseEvent::OmniUpdated {
+            inbox_id: inbox.id.clone(),
+            conversation_id: conv.id.clone(),
+            inbox_tags: inbox.tags.clone(),
+        });
+        note_saved = true;
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "summary": result.summary,
+        "intent_level": result.intent_level,
+        "suggested_status": result.suggested_status,
+        "suggested_tags": result.suggested_tags,
+        "next_action": result.next_action,
+        "model": result.model,
+        "note_saved": note_saved,
+    })))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1587,32 +2476,56 @@ pub async fn omni_translate_handler(
 pub struct ListOmniContactsQuery {
     #[serde(default)]
     pub search: String,
+    #[serde(default)]
+    pub crm_status: String,
 }
 
-pub async fn list_omni_contacts_handler(
-    State(state): State<AppState>,
-    Extension(principal): Extension<AuthPrincipal>,
-    Query(q): Query<ListOmniContactsQuery>,
-) -> AppResult<Json<Value>> {
-    let all_inboxes = state.storage.list_omni_inboxes()?;
+fn filter_visible_omni_contacts(
+    storage: &crate::storage::Storage,
+    principal: &AuthPrincipal,
+    q: &ListOmniContactsQuery,
+) -> AppResult<Vec<(OmniContact, Vec<OmniContactInbox>, Option<String>)>> {
+    let all_inboxes = storage.list_omni_inboxes()?;
     let visible_ids: HashSet<String> = all_inboxes
         .into_iter()
-        .filter(|i| inbox_visible_to_principal(&principal, i))
+        .filter(|i| inbox_visible_to_principal(principal, i))
         .map(|i| i.id)
         .collect();
-    let all_cibs = state.storage.list_omni_contact_inboxes()?;
+    let all_cibs = storage.list_omni_contact_inboxes()?;
     let mut by_contact: HashMap<String, Vec<OmniContactInbox>> = HashMap::new();
     for ci in all_cibs {
         if visible_ids.contains(&ci.inbox_id) {
             by_contact.entry(ci.contact_id.clone()).or_default().push(ci);
         }
     }
+    let mut latest_conv_by_contact: HashMap<String, (String, String)> = HashMap::new();
+    for conv in storage.list_omni_conversations().unwrap_or_default() {
+        if !visible_ids.contains(&conv.inbox_id) {
+            continue;
+        }
+        let replace = latest_conv_by_contact
+            .get(&conv.contact_id)
+            .is_none_or(|(ts, _)| conv.last_message_at > *ts);
+        if replace {
+            latest_conv_by_contact.insert(
+                conv.contact_id.clone(),
+                (conv.last_message_at.clone(), conv.id.clone()),
+            );
+        }
+    }
     let search = q.search.trim().to_ascii_lowercase();
-    let contacts = state.storage.list_omni_contacts()?;
+    let want_crm = q.crm_status.trim().to_ascii_lowercase();
+    let contacts = storage.list_omni_contacts()?;
     let mut out = Vec::new();
     for c in contacts {
         let bindings = by_contact.remove(&c.id).unwrap_or_default();
         if principal.is_account_scoped() && bindings.is_empty() {
+            continue;
+        }
+        if !want_crm.is_empty()
+            && want_crm != "all"
+            && !c.crm_status.eq_ignore_ascii_case(&want_crm)
+        {
             continue;
         }
         if !search.is_empty() {
@@ -1634,12 +2547,73 @@ pub async fn list_omni_contacts_handler(
                 continue;
             }
         }
-        out.push(json!({
-            "contact": c,
-            "contact_inboxes": bindings,
-        }));
+        let latest_conv_id = latest_conv_by_contact.get(&c.id).map(|(_, id)| id.clone());
+        out.push((c, bindings, latest_conv_id));
     }
+    Ok(out)
+}
+
+pub async fn list_omni_contacts_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Query(q): Query<ListOmniContactsQuery>,
+) -> AppResult<Json<Value>> {
+    let rows = filter_visible_omni_contacts(&state.storage, &principal, &q)?;
+    let out: Vec<Value> = rows
+        .into_iter()
+        .map(|(c, bindings, latest_conv_id)| {
+            json!({
+                "contact": c,
+                "contact_inboxes": bindings,
+                "latest_conversation_id": latest_conv_id,
+            })
+        })
+        .collect();
     Ok(Json(json!({ "contacts": out })))
+}
+
+/// 导出全渠道统一客户名录为公式注入安全的 UTF-8 BOM CSV（遵守多租户标签范围隔离）。
+pub async fn export_omni_contacts_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Query(q): Query<ListOmniContactsQuery>,
+) -> AppResult<Response> {
+    let rows = filter_visible_omni_contacts(&state.storage, &principal, &q)?;
+    let mut csv = String::from(
+        "\u{feff}name,crm_status,phone,email,company,tags,channels,note,created_at,updated_at\n",
+    );
+    for (c, bindings, _) in rows {
+        let channels_str = bindings
+            .iter()
+            .map(|b| format!("{}:{}", b.channel_type.as_str(), b.source_id))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let tags_str = c.tags.join(", ");
+        csv.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{},{}\n",
+            crate::api::direct::csv_escape_cell(&c.name),
+            crate::api::direct::csv_escape_cell(&c.crm_status),
+            crate::api::direct::csv_escape_cell(&c.phone),
+            crate::api::direct::csv_escape_cell(&c.email),
+            crate::api::direct::csv_escape_cell(&c.company),
+            crate::api::direct::csv_escape_cell(&tags_str),
+            crate::api::direct::csv_escape_cell(&channels_str),
+            crate::api::direct::csv_escape_cell(&c.note),
+            crate::api::direct::csv_escape_cell(&c.created_at),
+            crate::api::direct::csv_escape_cell(&c.updated_at),
+        ));
+    }
+    let today = Local::now().format("%Y-%m-%d");
+    let filename = format!("asp-omni-contacts-{today}.csv");
+    let mut resp = csv.into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/csv; charset=utf-8"),
+    );
+    if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, cd);
+    }
+    Ok(resp)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1672,6 +2646,23 @@ pub async fn update_omni_contact_handler(
     let Some(mut contact) = state.storage.get_omni_contact(&id)? else {
         return Err(AppError::not_found("全渠道联系人不存在"));
     };
+    if principal.is_account_scoped() {
+        let visible_ids: HashSet<String> = state
+            .storage
+            .list_omni_inboxes()?
+            .into_iter()
+            .filter(|i| inbox_visible_to_principal(&principal, i))
+            .map(|i| i.id)
+            .collect();
+        let has_visible_binding = state
+            .storage
+            .list_omni_contact_inboxes()?
+            .into_iter()
+            .any(|ci| ci.contact_id == contact.id && visible_ids.contains(&ci.inbox_id));
+        if !has_visible_binding {
+            return Err(AppError::forbidden("无权修改未授权标签范围外的全渠道联系人"));
+        }
+    }
     if let Some(v) = req.name {
         contact.name = v.trim().chars().take(80).collect();
     }
@@ -1713,6 +2704,49 @@ pub async fn update_omni_contact_handler(
     Ok(Json(json!({ "ok": true, "contact": contact })))
 }
 
+/// 删除全渠道统一联系人并级联清理其身份映射、历史会话与聊天记录（仅管理员/运营可用）。
+pub async fn delete_omni_contact_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    require_operator_or_admin(&principal)?;
+    let Some(contact) = state.storage.get_omni_contact(&id)? else {
+        return Err(AppError::not_found("联系人不存在"));
+    };
+    if principal.is_account_scoped() {
+        let visible_inbox_ids: HashSet<String> = state
+            .storage
+            .list_omni_inboxes()?
+            .into_iter()
+            .filter(|i| inbox_visible_to_principal(&principal, i))
+            .map(|i| i.id)
+            .collect();
+        let belongs_to_visible = state
+            .storage
+            .list_omni_contact_inboxes()?
+            .into_iter()
+            .any(|ci| ci.contact_id == contact.id && visible_inbox_ids.contains(&ci.inbox_id));
+        if !belongs_to_visible {
+            return Err(AppError::forbidden("无权删除未授权标签范围外的联系人"));
+        }
+    }
+    state.storage.delete_omni_contact(&contact.id)?;
+    state.tasks.append_audit_log(
+        "-",
+        "删除全渠道联系人",
+        "成功",
+        &format!("{} ({})", contact.name, contact.id),
+        &principal.username,
+    );
+    let _ = state.sse_tx.send(SseEvent::OmniUpdated {
+        inbox_id: String::new(),
+        conversation_id: String::new(),
+        inbox_tags: Vec::new(),
+    });
+    Ok(Json(json!({ "ok": true })))
+}
+
 #[derive(Debug, Deserialize)]
 pub struct MergeOmniContactsReq {
     pub base_id: String,
@@ -1725,6 +2759,25 @@ pub async fn merge_omni_contacts_handler(
     Json(req): Json<MergeOmniContactsReq>,
 ) -> AppResult<Json<Value>> {
     require_agent_write(&principal)?;
+    if principal.is_account_scoped() {
+        let visible_inbox_ids: HashSet<String> = state
+            .storage
+            .list_omni_inboxes()?
+            .into_iter()
+            .filter(|i| inbox_visible_to_principal(&principal, i))
+            .map(|i| i.id)
+            .collect();
+        let all_ci = state.storage.list_omni_contact_inboxes()?;
+        let allowed_cids: HashSet<String> = all_ci
+            .into_iter()
+            .filter(|ci| visible_inbox_ids.contains(&ci.inbox_id))
+            .map(|ci| ci.contact_id)
+            .collect();
+        if !allowed_cids.contains(req.base_id.trim()) || !allowed_cids.contains(req.mergee_id.trim())
+        {
+            return Err(AppError::forbidden("无权合并未授权标签范围外的联系人"));
+        }
+    }
     let merged = state
         .storage
         .merge_omni_contacts(&req.base_id, &req.mergee_id)?;
@@ -1790,7 +2843,21 @@ pub async fn save_omni_macro_handler(
     let id = if req.id.trim().is_empty() {
         format!("omac_{}", &uuid::Uuid::new_v4().simple().to_string()[..10])
     } else {
-        req.id.trim().to_string()
+        let req_id = req.id.trim().to_string();
+        let existing_all = state.storage.list_omni_macros()?;
+        if let Some(prev) = existing_all.iter().find(|x| x.id == req_id) {
+            if prev.visibility == "global" && !matches!(principal.role.as_str(), "admin" | "operator")
+            {
+                return Err(AppError::forbidden("仅管理员或运营可修改全局客服宏"));
+            }
+            if prev.visibility == "personal"
+                && prev.created_by != principal.username
+                && principal.role != "admin"
+            {
+                return Err(AppError::forbidden("无权覆盖他人的个人客服宏"));
+            }
+        }
+        req_id
     };
     let item = OmniMacro {
         id,
@@ -1858,6 +2925,12 @@ pub async fn run_omni_macro_handler(
     else {
         return Err(AppError::not_found("指定的客服宏不存在"));
     };
+    if mac.visibility == "personal"
+        && mac.created_by != principal.username
+        && principal.role != "admin"
+    {
+        return Err(AppError::forbidden("无权执行他人的个人客服宏"));
+    }
 
     let settings = state.storage.get_settings().unwrap_or_default();
     let mut contact = state.storage.get_omni_contact(&conv.contact_id)?;
@@ -1868,11 +2941,17 @@ pub async fn run_omni_macro_handler(
         let val = act.value.trim();
         match act.kind.as_str() {
             "send_message" if !val.is_empty() => {
+                let rendered = render_omni_message_template(
+                    val,
+                    contact.as_ref(),
+                    &inbox,
+                    &principal.username,
+                );
                 let (st, eid, err) = match dispatch_outbound_message(
                     &settings,
                     &inbox,
                     &conv.source_id,
-                    val,
+                    &rendered,
                     &[],
                     &conv,
                     contact.as_ref(),
@@ -1889,21 +2968,55 @@ pub async fn run_omni_macro_handler(
                     message_type: "outgoing".to_string(),
                     sender_type: "agent".to_string(),
                     sender_name: principal.username.clone(),
-                    content: val.to_string(),
+                    content: rendered.clone(),
                     attachments: Vec::new(),
                     external_msg_id: eid,
-                    delivery_status: st,
-                    error_message: err,
+                    delivery_status: st.clone(),
+                    error_message: err.clone(),
                     created_at: now.clone(),
                 });
                 if conv.first_reply_at.trim().is_empty() {
                     conv.first_reply_at = now.clone();
                 }
+                conv.unread_count = 0;
                 conv.last_message_at = now.clone();
-                conv.last_message_preview = val.chars().take(120).collect();
+                conv.last_message_preview = rendered.chars().take(120).collect();
+                state.storage.bump_omni_inbox_stats(
+                    &inbox.id,
+                    0,
+                    if st == "failed" { 0 } else { 1 },
+                    None,
+                    if err.is_empty() {
+                        None
+                    } else {
+                        Some(err.as_str())
+                    },
+                );
+                state.tasks.append_audit_log(
+                    "-",
+                    "全渠道回复",
+                    if st == "failed" { "失败" } else { "成功" },
+                    &format!(
+                        "宏「{}」· {} · {}",
+                        mac.name,
+                        inbox.name,
+                        contact
+                            .as_ref()
+                            .map(|c| c.name.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(&conv.source_id),
+                    ),
+                    &principal.username,
+                );
                 executed.push("发送回复");
             }
             "add_private_note" if !val.is_empty() => {
+                let rendered = render_omni_message_template(
+                    val,
+                    contact.as_ref(),
+                    &inbox,
+                    &principal.username,
+                );
                 let _ = state.storage.append_omni_message(&OmniMessage {
                     id: format!("omsg_{}", uuid::Uuid::new_v4().simple()),
                     conversation_id: conv.id.clone(),
@@ -1911,7 +3024,7 @@ pub async fn run_omni_macro_handler(
                     message_type: "private_note".to_string(),
                     sender_type: "agent".to_string(),
                     sender_name: principal.username.clone(),
-                    content: val.to_string(),
+                    content: rendered,
                     attachments: Vec::new(),
                     external_msg_id: String::new(),
                     delivery_status: "local".to_string(),
@@ -2012,4 +3125,262 @@ pub async fn run_omni_macro_handler(
         "conversation": conv,
         "executed_steps": executed.len(),
     })))
+}
+
+/// 全渠道客服效能分析接口（`GET /api/omni/analytics`）：按当前角色可见渠道范围聚合首次响应时长（FRT）、结单解决率、CSAT、分渠道产出与坐席工作量排行。
+pub async fn omni_analytics_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> AppResult<Json<Value>> {
+    let storage = state.storage.clone();
+    let principal_b = principal.clone();
+    let out = tokio::task::spawn_blocking(move || -> AppResult<Value> {
+        let vis_inboxes: Vec<OmniInbox> = storage
+            .list_omni_inboxes()?
+            .into_iter()
+            .filter(|i| inbox_visible_to_principal(&principal_b, i))
+            .collect();
+        let inbox_map: HashMap<String, &OmniInbox> =
+            vis_inboxes.iter().map(|i| (i.id.clone(), i)).collect();
+        let vis_convs: Vec<OmniConversation> = storage
+            .list_omni_conversations()?
+            .into_iter()
+            .filter(|c| inbox_map.contains_key(&c.inbox_id))
+            .collect();
+
+        let total_received: u64 = vis_inboxes.iter().map(|i| i.total_received).sum();
+        let total_sent: u64 = vis_inboxes.iter().map(|i| i.total_sent).sum();
+
+        let mut open_convs = 0usize;
+        let mut pending_convs = 0usize;
+        let mut snoozed_convs = 0usize;
+        let mut resolved_convs = 0usize;
+        let mut unassigned_open = 0usize;
+        let mut total_unread = 0u64;
+        let mut frt_sum_secs = 0i64;
+        let mut frt_cnt = 0usize;
+        let mut csat_sum = 0u64;
+        let mut csat_cnt = 0usize;
+
+        #[derive(Default)]
+        struct ChAcc {
+            inboxes: usize,
+            conversations: usize,
+            open: usize,
+            resolved: usize,
+            unread: u64,
+            frt_sum: i64,
+            frt_cnt: usize,
+            csat_sum: u64,
+            csat_cnt: usize,
+        }
+        #[derive(Default)]
+        struct AgentAcc {
+            open: usize,
+            resolved: usize,
+            unread: u64,
+            frt_sum: i64,
+            frt_cnt: usize,
+            csat_sum: u64,
+            csat_cnt: usize,
+        }
+
+        let mut by_channel: HashMap<OmniChannelType, ChAcc> = HashMap::new();
+        for ib in &vis_inboxes {
+            by_channel.entry(ib.channel_type).or_default().inboxes += 1;
+        }
+        let mut by_agent: HashMap<String, AgentAcc> = HashMap::new();
+
+        for c in &vis_convs {
+            total_unread = total_unread.saturating_add(u64::from(c.unread_count));
+            let ch_acc = by_channel.entry(c.channel_type).or_default();
+            ch_acc.conversations += 1;
+            ch_acc.unread = ch_acc.unread.saturating_add(u64::from(c.unread_count));
+
+            let agent_name = c.assignee.trim();
+            match c.status.as_str() {
+                "resolved" => {
+                    resolved_convs += 1;
+                    ch_acc.resolved += 1;
+                    if !agent_name.is_empty() {
+                        by_agent.entry(agent_name.to_string()).or_default().resolved += 1;
+                    }
+                }
+                "pending" => {
+                    pending_convs += 1;
+                    ch_acc.open += 1;
+                    if !agent_name.is_empty() {
+                        let a = by_agent.entry(agent_name.to_string()).or_default();
+                        a.open += 1;
+                        a.unread = a.unread.saturating_add(u64::from(c.unread_count));
+                    }
+                }
+                "snoozed" => {
+                    snoozed_convs += 1;
+                    ch_acc.open += 1;
+                    if !agent_name.is_empty() {
+                        let a = by_agent.entry(agent_name.to_string()).or_default();
+                        a.open += 1;
+                        a.unread = a.unread.saturating_add(u64::from(c.unread_count));
+                    }
+                }
+                _ => {
+                    open_convs += 1;
+                    ch_acc.open += 1;
+                    if agent_name.is_empty() {
+                        unassigned_open += 1;
+                    } else {
+                        let a = by_agent.entry(agent_name.to_string()).or_default();
+                        a.open += 1;
+                        a.unread = a.unread.saturating_add(u64::from(c.unread_count));
+                    }
+                }
+            }
+
+            if !c.first_reply_at.trim().is_empty() && !c.created_at.trim().is_empty() {
+                if let (Some(dt_start), Some(dt_reply)) = (
+                    crate::scheduler::parse_follow_up_at(&c.created_at),
+                    crate::scheduler::parse_follow_up_at(&c.first_reply_at),
+                ) {
+                    let secs = (dt_reply - dt_start).num_seconds();
+                    if (0..=30 * 86_400).contains(&secs) {
+                        frt_sum_secs += secs;
+                        frt_cnt += 1;
+                        ch_acc.frt_sum += secs;
+                        ch_acc.frt_cnt += 1;
+                        if !agent_name.is_empty() {
+                            let a = by_agent.entry(agent_name.to_string()).or_default();
+                            a.frt_sum += secs;
+                            a.frt_cnt += 1;
+                        }
+                    }
+                }
+            }
+            if let Some(r) = c.csat_rating.filter(|&v| (1..=5).contains(&v)) {
+                csat_sum += u64::from(r);
+                csat_cnt += 1;
+                ch_acc.csat_sum += u64::from(r);
+                ch_acc.csat_cnt += 1;
+                if !agent_name.is_empty() {
+                    let a = by_agent.entry(agent_name.to_string()).or_default();
+                    a.csat_sum += u64::from(r);
+                    a.csat_cnt += 1;
+                }
+            }
+        }
+
+        let sla_overdue_count = crate::scheduler::find_overdue_omni_conversations(
+            &vis_convs,
+            Local::now().naive_local(),
+            30,
+            &HashSet::new(),
+        )
+        .len();
+        let total_convs = vis_convs.len();
+        let resolution_rate_pct = if total_convs > 0 {
+            ((resolved_convs as f64) * 1000.0 / (total_convs as f64)).round() / 10.0
+        } else {
+            0.0
+        };
+        let avg_first_reply_secs = if frt_cnt > 0 {
+            Some(frt_sum_secs / (frt_cnt as i64))
+        } else {
+            None
+        };
+        let avg_csat = if csat_cnt > 0 {
+            Some(((csat_sum as f64) / (csat_cnt as f64) * 10.0).round() / 10.0)
+        } else {
+            None
+        };
+
+        let mut channels_out: Vec<Value> = by_channel
+            .into_iter()
+            .map(|(ct, a)| {
+                let c_csat = if a.csat_cnt > 0 {
+                    Some(((a.csat_sum as f64) / (a.csat_cnt as f64) * 10.0).round() / 10.0)
+                } else {
+                    None
+                };
+                let c_frt = if a.frt_cnt > 0 {
+                    Some(a.frt_sum / (a.frt_cnt as i64))
+                } else {
+                    None
+                };
+                json!({
+                    "channel_type": ct,
+                    "label": ct.display_name(),
+                    "inboxes": a.inboxes,
+                    "conversations": a.conversations,
+                    "open": a.open,
+                    "resolved": a.resolved,
+                    "unread": a.unread,
+                    "avg_csat": c_csat,
+                    "avg_first_reply_secs": c_frt,
+                })
+            })
+            .collect();
+        channels_out.sort_by(|a, b| {
+            b["conversations"]
+                .as_u64()
+                .unwrap_or(0)
+                .cmp(&a["conversations"].as_u64().unwrap_or(0))
+        });
+
+        let mut agents_out: Vec<Value> = by_agent
+            .into_iter()
+            .map(|(name, a)| {
+                let a_csat = if a.csat_cnt > 0 {
+                    Some(((a.csat_sum as f64) / (a.csat_cnt as f64) * 10.0).round() / 10.0)
+                } else {
+                    None
+                };
+                let a_frt = if a.frt_cnt > 0 {
+                    Some(a.frt_sum / (a.frt_cnt as i64))
+                } else {
+                    None
+                };
+                json!({
+                    "agent": name,
+                    "open": a.open,
+                    "resolved": a.resolved,
+                    "total": a.open + a.resolved,
+                    "unread": a.unread,
+                    "avg_csat": a_csat,
+                    "avg_first_reply_secs": a_frt,
+                })
+            })
+            .collect();
+        agents_out.sort_by(|a, b| {
+            b["total"]
+                .as_u64()
+                .unwrap_or(0)
+                .cmp(&a["total"].as_u64().unwrap_or(0))
+        });
+
+        Ok(json!({
+            "ok": true,
+            "summary": {
+                "inboxes_total": vis_inboxes.len(),
+                "total_conversations": total_convs,
+                "open_conversations": open_convs,
+                "pending_conversations": pending_convs,
+                "snoozed_conversations": snoozed_convs,
+                "resolved_conversations": resolved_convs,
+                "unassigned_open": unassigned_open,
+                "sla_overdue_count": sla_overdue_count,
+                "total_unread": total_unread,
+                "resolution_rate_pct": resolution_rate_pct,
+                "avg_first_reply_secs": avg_first_reply_secs,
+                "avg_csat": avg_csat,
+                "csat_count": csat_cnt,
+                "total_received": total_received,
+                "total_sent": total_sent,
+            },
+            "channels": channels_out,
+            "agents": agents_out,
+        }))
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("聚合全渠道效能指标异常: {e}")))??;
+    Ok(Json(out))
 }

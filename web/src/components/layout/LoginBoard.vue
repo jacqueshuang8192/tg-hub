@@ -9,7 +9,16 @@ import { ref } from 'vue'
 import { ArrowUpRight, Bot, Cpu, Eye, EyeOff, Lock, Moon, QrCode, ShieldAlert, Sun } from 'lucide-vue-next'
 import { api } from '../../api/client'
 import { connectSse, refreshAll, store, toast, toggleTheme } from '../../stores/app'
+import { STUDIO_VISUAL_ASSETS } from '../../utils/avatarAssets'
 import AspLogoMark from './AspLogoMark.vue'
+
+const heroVisualNodes = [
+  { src: STUDIO_VISUAL_ASSETS.admin, label: '总控指挥官', sub: 'RBAC 权限隔离' },
+  { src: STUDIO_VISUAL_ASSETS.bot01, label: 'AI 客服矩阵', sub: '7×24 托管响应' },
+  { src: STUDIO_VISUAL_ASSETS.group, label: '社群矩阵引擎', sub: '多群防风控联动' },
+  { src: STUDIO_VISUAL_ASSETS.channel, label: '频道搬运分发', sub: 'AI 洗稿无痕转发' },
+  { src: STUDIO_VISUAL_ASSETS.official, label: '安全风控护航', sub: '会话加密与体检' },
+]
 
 const loginUser = ref('admin')
 const loginPass = ref('')
@@ -112,19 +121,41 @@ async function doLogin() {
             </p>
           </div>
 
-          <div class="relative mt-8 flex flex-wrap items-center gap-2 border-t border-[var(--line-subtle)] pt-5 text-xs text-[var(--muted)]">
-            <span class="inline-flex items-center gap-1.5 rounded-full bg-[var(--surface-alt)] px-3 py-1">
-              <QrCode class="h-3.5 w-3.5 text-[var(--accent)]" />
-              原生扫码免验证码登录
-            </span>
-            <span class="inline-flex items-center gap-1.5 rounded-full bg-[var(--surface-alt)] px-3 py-1">
-              <Bot class="h-3.5 w-3.5 text-[var(--accent)]" />
-              AI 客服拟稿与自动回复
-            </span>
-            <span class="inline-flex items-center gap-1.5 rounded-full bg-[var(--surface-alt)] px-3 py-1">
-              <Lock class="h-3.5 w-3.5 text-[var(--accent)]" />
-              RBAC 多角色权限隔离
-            </span>
+          <div class="relative mt-8 space-y-4">
+            <!-- 3D 工作室视觉节点展示带（真实生成图像填充，告别纯文字空白） -->
+            <div class="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
+              <div
+                v-for="node in heroVisualNodes"
+                :key="node.label"
+                class="group flex items-center gap-2.5 rounded-[11px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/80 p-2 backdrop-blur-sm transition hover:border-[var(--accent)]/40 sm:flex-col sm:items-start sm:gap-2 sm:p-2.5"
+              >
+                <img
+                  :src="node.src"
+                  :alt="node.label"
+                  draggable="false"
+                  class="h-10 w-10 shrink-0 rounded-[8px] object-cover ring-1 ring-black/10 transition-transform duration-300 group-hover:scale-105 dark:ring-white/12 sm:h-12 sm:w-12"
+                />
+                <div class="min-w-0">
+                  <div class="truncate text-[11.5px] font-semibold text-[var(--ink)]">{{ node.label }}</div>
+                  <div class="truncate text-[10px] text-[var(--muted)]">{{ node.sub }}</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-2 border-t border-[var(--line-subtle)] pt-4 text-xs text-[var(--muted)]">
+              <span class="inline-flex items-center gap-1.5 rounded-full bg-[var(--surface-alt)] px-3 py-1">
+                <QrCode class="h-3.5 w-3.5 text-[var(--accent)]" />
+                原生扫码免验证码登录
+              </span>
+              <span class="inline-flex items-center gap-1.5 rounded-full bg-[var(--surface-alt)] px-3 py-1">
+                <Bot class="h-3.5 w-3.5 text-[var(--accent)]" />
+                AI 客服拟稿与自动回复
+              </span>
+              <span class="inline-flex items-center gap-1.5 rounded-full bg-[var(--surface-alt)] px-3 py-1">
+                <Lock class="h-3.5 w-3.5 text-[var(--accent)]" />
+                RBAC 多角色权限隔离
+              </span>
+            </div>
           </div>
         </div>
       </div>

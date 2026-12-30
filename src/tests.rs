@@ -130,6 +130,7 @@ fn test_telethon_session_roundtrip() {
 }
 
 
+
 #[test]
 fn test_spambot_classifier_and_avatar_cropper() {
     assert_eq!(
@@ -267,6 +268,7 @@ fn test_storage_recovery_dedup_and_jwt() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -532,6 +534,7 @@ fn test_presets_schedules_dedup_csv_and_cache() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -1162,6 +1165,7 @@ fn test_mysql_storage_full_roundtrip() {
 }
 
 
+
 #[test]
 fn test_auth_v2_hash_token_revocation_and_storage_maintenance() {
     use crate::auth::{
@@ -1305,6 +1309,7 @@ fn test_auth_v2_hash_token_revocation_and_storage_maintenance() {
 }
 
 
+
 #[test]
 fn test_upload_path_sandbox_and_validation() {
     use crate::config::{
@@ -1387,6 +1392,7 @@ fn test_upload_path_sandbox_and_validation() {
 }
 
 
+
 #[test]
 fn test_ip_rate_limit_key_zip_bomb_range_and_utf8_filename() {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -1463,6 +1469,7 @@ fn test_ip_rate_limit_key_zip_bomb_range_and_utf8_filename() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -1714,6 +1721,7 @@ fn test_new_features_tags_rbac_autoreply_and_analytics() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -2126,6 +2134,7 @@ fn test_upload_protection_webhook_ssrf_proxy_status_and_scheduler_guard() {
 }
 
 
+
 #[test]
 fn test_rbac_hardening_secret_masking_token_isolation_and_pool_sig() {
     use crate::api::accounts::redact_account_for_role;
@@ -2388,6 +2397,7 @@ fn test_auth_error_classification_and_profile_recount() {
 }
 
 
+
 #[test]
 fn test_schedule_payload_validation_and_sandbox() {
     use crate::api::system::templates_schedules::validate_schedule_payload;
@@ -2467,6 +2477,7 @@ fn test_schedule_payload_validation_and_sandbox() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -2576,6 +2587,7 @@ fn test_round4_parser_matcher_image_limits_and_sqlite_indexes() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -2946,6 +2958,7 @@ fn test_round9_csp_preservation_sse_rbac_and_ring_logs() {
 }
 
 
+
 #[test]
 fn test_round10_backup_restore_sanitization() {
     use std::io::Write;
@@ -3112,6 +3125,7 @@ fn test_round10_backup_restore_sanitization() {
 }
 
 
+
 #[test]
 fn test_round11_photo_probe_manual_schedule_and_atomic_resume() {
     use std::sync::Arc;
@@ -3189,6 +3203,7 @@ fn test_round11_photo_probe_manual_schedule_and_atomic_resume() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -3371,6 +3386,7 @@ fn test_round12_p0_p1_hardening_and_1panel_readiness() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -3651,6 +3667,7 @@ async fn test_round13_business_phase1_risk_and_delivery_hardening() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -4609,6 +4626,7 @@ fn test_round16_ha_security_and_crm_suite() {
 }
 
 
+
 #[test]
 fn test_round17_resume_ai_precheck_qr_suite() {
     use crate::api::system::templates_schedules::validate_schedule_payload;
@@ -4808,6 +4826,7 @@ fn test_round17_resume_ai_precheck_qr_suite() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -5074,6 +5093,7 @@ fn test_round19_enterprise_ops_suite() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -6737,6 +6757,7 @@ fn test_round30_durable_auto_delete_and_scoped_rbac_closure() {
 }
 
 
+
 #[test]
 fn test_round31_auto_proxy_import_broadcast_standby_and_support_templates() {
     use std::collections::HashSet;
@@ -6864,6 +6885,7 @@ fn test_round31_auto_proxy_import_broadcast_standby_and_support_templates() {
 }
 
 
+
 #[test]
 fn test_round32_kb_bulk_import_and_pending_auto_delete_metrics() {
     use crate::api::system::kb_apikeys::parse_kb_bulk_import;
@@ -6923,6 +6945,7 @@ fn test_round32_kb_bulk_import_and_pending_auto_delete_metrics() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -7218,6 +7241,7 @@ async fn test_round33_inbox_handover_and_proxy_meta_update() {
 }
 
 
+
 #[test]
 fn test_round34_warmup_graduation_rule_stats_and_followup_standby() {
     use std::collections::HashSet;
@@ -7355,6 +7379,7 @@ fn test_round34_warmup_graduation_rule_stats_and_followup_standby() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -7576,6 +7601,7 @@ async fn test_round35_backup_meta_log_operator_and_broadcast_pin() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -7865,6 +7891,7 @@ async fn test_round36_task_rbac_closure_profile_clear_and_dashboard() {
 }
 
 
+
 #[tokio::test]
 async fn test_round37_reactions_pin_and_rbac_routes() {
     use std::sync::Arc;
@@ -8124,6 +8151,7 @@ async fn test_round37_reactions_pin_and_rbac_routes() {
 }
 
 
+
 #[tokio::test]
 async fn test_round38_scoped_import_export_and_phone_login_rbac() {
     use std::sync::Arc;
@@ -8341,6 +8369,7 @@ async fn test_round38_scoped_import_export_and_phone_login_rbac() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -8613,6 +8642,7 @@ async fn test_round39_crm_export_parity_batch_audit_and_archive_guard() {
 }
 
 
+
 #[tokio::test]
 async fn test_round40_keyword_test_and_global_clear_rbac() {
     use std::sync::Arc;
@@ -8765,6 +8795,7 @@ async fn test_round40_keyword_test_and_global_clear_rbac() {
 }
 
 
+
 #[tokio::test]
 async fn test_round41_digest_and_prometheus_warmup_rule_metrics() {
     use std::sync::Arc;
@@ -8911,6 +8942,7 @@ async fn test_round41_digest_and_prometheus_warmup_rule_metrics() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -9134,6 +9166,7 @@ async fn test_round42_proxy_scoped_rbac_and_account_batch_audit() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -9400,6 +9433,7 @@ async fn test_round43_ai_draft_rbac_and_rule_schedule_audit() {
 }
 
 
+
 #[tokio::test]
 async fn test_round44_task_lifecycle_audit_trails() {
     use std::sync::Arc;
@@ -9541,6 +9575,7 @@ async fn test_round44_task_lifecycle_audit_trails() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -9811,6 +9846,7 @@ async fn test_round45_growth_dedup_validation_and_backup_download_audit() {
 }
 
 
+
 #[test]
 fn test_round46_auto_delete_retry_backoff_and_flexible_silent_timestamps() {
     use crate::api::direct::{LeadPoolQuery, filter_lead_pool_entries};
@@ -9938,6 +9974,7 @@ fn test_round46_auto_delete_retry_backoff_and_flexible_silent_timestamps() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -10113,6 +10150,7 @@ async fn test_round47_admin_self_lockout_guard_and_realtime_user_audit() {
 }
 
 
+
 #[test]
 fn test_round48_auto_reply_rule_tag_only_lead_creation() {
     use crate::models::AutoReplyRule;
@@ -10209,6 +10247,7 @@ fn test_round48_auto_reply_rule_tag_only_lead_creation() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -10395,6 +10434,7 @@ async fn test_round49_telegram_utf16_truncation_and_groups_cache_rbac() {
 }
 
 
+
 #[tokio::test]
 async fn test_round50_account_delete_cascade_and_inbox_note_rbac() {
     use std::sync::Arc;
@@ -10569,6 +10609,7 @@ async fn test_round50_account_delete_cascade_and_inbox_note_rbac() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -10782,6 +10823,7 @@ async fn test_round51_groups_sync_rbac_and_dedup_group_audit() {
 }
 
 
+
 #[tokio::test]
 async fn test_round52_template_and_preset_crud_audit() {
     use std::sync::Arc;
@@ -10963,6 +11005,7 @@ async fn test_round52_template_and_preset_crud_audit() {
 }
 
 
+
 #[test]
 fn test_round53_cloud_metadata_ssrf_and_webhook_retry_classifier() {
     use std::net::IpAddr;
@@ -11067,6 +11110,7 @@ fn test_round54_daily_cap_hint_and_lead_followup_validation() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -11181,6 +11225,7 @@ fn test_round56_fatal_autoreply_classifier_and_settings_restore_bounds() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -11402,6 +11447,7 @@ async fn test_round57_sse_scope_revocation_resume_states_and_apikey_me() {
 }
 
 
+
 #[tokio::test]
 async fn test_round58_proxy_import_rbac_apikey_tag_norm_and_readable_audit() {
     use std::sync::Arc;
@@ -11566,6 +11612,7 @@ async fn test_round58_proxy_import_rbac_apikey_tag_norm_and_readable_audit() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -11825,6 +11872,7 @@ async fn test_round59_scoped_login_tags_api_fallback_isolation_owner_check_and_s
 }
 
 
+
 #[tokio::test]
 async fn test_round60_inbox_atomic_rbac_agent_validation_followup_format_and_quick_lead_bounds() {
     use std::sync::Arc;
@@ -12079,6 +12127,7 @@ async fn test_round60_inbox_atomic_rbac_agent_validation_followup_format_and_qui
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -12347,6 +12396,7 @@ async fn test_round61_direct_alt_text_bounds_tag_hash_normalization_and_readable
 }
 
 
+
 #[tokio::test]
 async fn test_round62_atomic_backup_log_export_audit_and_metrics_group_hits() {
     use std::sync::Arc;
@@ -12561,6 +12611,7 @@ async fn test_round62_atomic_backup_log_export_audit_and_metrics_group_hits() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -12829,6 +12880,7 @@ fn test_round63_scheduler_ghost_prune_tag_hash_autodelete_cascade_and_alt_bounds
 }
 
 
+
 #[test]
 fn test_round64_spintax_template_vars_proxy_bom_limiter_overflow_and_session() {
     use base64::Engine;
@@ -13061,6 +13113,7 @@ fn test_round65_auth_ip_sanitization_tag_hash_secret_mode_prompt_and_digest_filt
 }
 
 
+
 #[test]
 fn test_round66_mute_archive_recount_frozen_note_csrf_bearer_and_task_rename_bounds() {
     use std::collections::HashSet;
@@ -13165,6 +13218,7 @@ fn test_round66_mute_archive_recount_frozen_note_csrf_bearer_and_task_rename_bou
 }
 
 
+
 #[tokio::test]
 async fn test_round68_cached_regex_matcher_image_pool_dedup_and_case_parse_mode() {
     use crate::models::{AutoReplyRule, BroadcastContent};
@@ -13253,6 +13307,7 @@ async fn test_round68_cached_regex_matcher_image_pool_dedup_and_case_parse_mode(
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -13460,6 +13515,7 @@ fn test_round69_backup_restore_validation_wal_accounting_and_retryable_asset_gua
 }
 
 
+
 #[test]
 fn test_round70_relay_unicode_keywords_and_safe_strip_links() {
     use crate::tasks::workers::apply_relay_text_pipeline;
@@ -13581,6 +13637,7 @@ fn test_round71_auto_reply_crm_tag_normalization_and_group_loss_classifier() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -13705,6 +13762,7 @@ fn test_round72_recount_excludes_failover_and_broadcast_stop_status() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -14456,6 +14514,7 @@ async fn test_round78_api_dedup_scoped_group_dir_telemetry_and_validation() {
 }
 
 
+
 #[tokio::test]
 async fn test_round79_direct_crm_autoreply_validation_and_tag_trimming() {
     use std::sync::Arc;
@@ -14709,6 +14768,7 @@ async fn test_round79_direct_crm_autoreply_validation_and_tag_trimming() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -15013,6 +15073,7 @@ async fn test_round80_dashboard_schedule_rbac_metrics_frozen_and_preset_cleanup(
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -15325,6 +15386,7 @@ async fn test_round81_webhook_fqdn_ssrf_frozen_parity_and_scoped_inbox_agents() 
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -15683,6 +15745,7 @@ async fn test_round84_scoped_dashboard_analytics_isolation_and_frozen_recount() 
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -16145,6 +16208,7 @@ fn test_round86_storage_crash_recovery_batch_dedup_backup_sanitization_and_strea
 }
 
 
+
 #[test]
 fn test_round87_worker_standby_peer_isolation_topic_keys_bounded_caches_and_standby_filter() {
     use crate::models::{AccountConnection, AccountRecord, BroadcastTarget};
@@ -16290,6 +16354,7 @@ fn test_round87_worker_standby_peer_isolation_topic_keys_bounded_caches_and_stan
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -16518,6 +16583,7 @@ async fn test_round89_config_db_url_boot_resume_preservation_and_health_draining
 }
 
 
+
 #[tokio::test]
 async fn test_round90_telegram_peer_refs_cap_proxy_validation_range_and_preload_limits() {
     use std::collections::HashMap;
@@ -16633,6 +16699,7 @@ async fn test_round90_telegram_peer_refs_cap_proxy_validation_range_and_preload_
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -17013,6 +17080,7 @@ async fn test_round95_backup_symlink_and_mode_import_stem_and_scoped_dedup_remov
 }
 
 
+
 #[tokio::test]
 async fn test_round96_batch_toggle_schedules_rbac_and_idempotency() {
     use std::sync::Arc;
@@ -17213,6 +17281,7 @@ async fn test_round96_batch_toggle_schedules_rbac_and_idempotency() {
 }
 
 
+
 #[test]
 fn test_round97_lead_pool_premium_and_username_filters() {
     use crate::api::direct::{LeadPoolQuery, filter_lead_pool_entries};
@@ -17289,6 +17358,7 @@ fn test_round97_lead_pool_premium_and_username_filters() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -17370,6 +17440,7 @@ fn test_round99_storage_indexes_symlink_cleanup_and_session_metadata_limit() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -17465,6 +17536,7 @@ fn test_round103_lead_pool_search_matches_last_variant_and_source_group() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -17666,6 +17738,7 @@ async fn test_round104_batch_toggle_auto_reply_rules_and_keyword_bounds() {
 }
 
 
+
 #[tokio::test]
 async fn test_round105_batch_toggle_kb_rbac_and_idempotency() {
     use std::sync::Arc;
@@ -17823,6 +17896,7 @@ async fn test_round105_batch_toggle_kb_rbac_and_idempotency() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -18036,6 +18110,7 @@ async fn test_round106_save_inbox_note_assignee_rbac_and_delete_audit() {
 }
 
 
+
 #[tokio::test]
 async fn test_round107_spintax_bounds_and_batch_refresh_skips_unavailable() {
     use std::sync::Arc;
@@ -18171,6 +18246,7 @@ async fn test_round107_spintax_bounds_and_batch_refresh_skips_unavailable() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -18419,6 +18495,7 @@ async fn test_round108_prometheus_openmetrics_headers_group_tags_and_growth_boun
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -18675,6 +18752,7 @@ async fn test_round109_scheduled_broadcast_skips_dead_daily_digest_frozen_and_ba
 }
 
 
+
 #[tokio::test]
 async fn test_round110_dedup_list_status_filter_and_blacklist_size_guard() {
     use axum::Json;
@@ -18825,6 +18903,7 @@ async fn test_round110_dedup_list_status_filter_and_blacklist_size_guard() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -19056,6 +19135,7 @@ async fn test_round111_autoreply_tenant_aware_assignment_and_proxy_bounds() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -19336,6 +19416,7 @@ async fn test_round112_inbox_multitenant_assign_save_handover_and_agent_tags() {
 }
 
 
+
 #[tokio::test]
 async fn test_round113_user_lifecycle_dialog_reclaim_kb_apikey_and_batch_conn_bounds() {
     use std::sync::Arc;
@@ -19583,6 +19664,7 @@ async fn test_round113_user_lifecycle_dialog_reclaim_kb_apikey_and_batch_conn_bo
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -19858,6 +19940,7 @@ async fn test_round114_autoreply_assignee_rbac_dedup_export_filter_and_lead_boun
 }
 
 
+
 #[tokio::test]
 async fn test_round115_export_session_sandbox_and_dead_group_bounds() {
     use std::sync::Arc;
@@ -20113,6 +20196,7 @@ async fn test_round115_export_session_sandbox_and_dead_group_bounds() {
 }
 
 
+
 #[test]
 fn test_round116_pending_auto_deletes_backup_restore_and_snapshot_parity() {
     use std::io::{Cursor, Write};
@@ -20273,6 +20357,7 @@ fn test_round116_pending_auto_deletes_backup_restore_and_snapshot_parity() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -20438,6 +20523,7 @@ async fn test_round117_scoped_stop_all_purge_finished_and_dashboard_invalid_froz
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -20716,6 +20802,7 @@ async fn test_round118_profile_and_security_groups_task_bounds() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -21012,6 +21099,7 @@ async fn test_round119_groups_and_direct_task_bounds() {
 }
 
 
+
 #[tokio::test]
 async fn test_round120_growth_broadcast_history_bounds_and_clean_scope_validation() {
     use std::sync::Arc;
@@ -21263,6 +21351,7 @@ async fn test_round120_growth_broadcast_history_bounds_and_clean_scope_validatio
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -21657,6 +21746,7 @@ async fn test_round121_schedule_reschedule_bounds_task_2fa_guard_and_retry_faile
 }
 
 
+
 #[tokio::test]
 async fn test_round122_residential_sticky_proxy_balancing_failover_prune_and_overload_parity() {
     use std::collections::HashSet;
@@ -21965,6 +22055,7 @@ async fn test_round122_residential_sticky_proxy_balancing_failover_prune_and_ove
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -22289,6 +22380,7 @@ fn test_round125_direct_blacklist_gate_watch_dedup_policy_and_admin_extraction()
 }
 
 
+
 #[test]
 fn test_round126_quota_pause_resume_broadcast_collision_and_relay_footer_limit() {
     use crate::models::{BroadcastTarget, TaskItemRecord, TaskKind, TaskRecord};
@@ -22463,6 +22555,7 @@ fn test_round126_quota_pause_resume_broadcast_collision_and_relay_footer_limit()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -22850,6 +22943,7 @@ fn test_round130_scheduled_broadcast_standby_prebind_fifo_leads_autodelete_and_p
 }
 
 
+
 #[test]
 fn test_round131_worker_resume_status_frozen_rpc_and_proxy_remarks() {
     use grammers_mtsender::{InvocationError, RpcError};
@@ -23068,6 +23162,7 @@ fn test_round132_db_compact_backup_inspect_and_rbac_guard() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -24288,6 +24383,7 @@ fn test_round145_server_log_presets_errors_and_audit_filter() {
 }
 
 
+
 #[tokio::test]
 async fn test_round146_api_key_update_rotate_and_relay_preset_tag_governance() {
     use std::sync::Arc;
@@ -24611,6 +24707,7 @@ async fn test_round146_api_key_update_rotate_and_relay_preset_tag_governance() {
 }
 
 
+
 #[tokio::test]
 async fn test_round147_batch_tasks_and_group_directory_tag_governance() {
     use std::sync::Arc;
@@ -24921,6 +25018,7 @@ async fn test_round147_batch_tasks_and_group_directory_tag_governance() {
 }
 
 
+
 #[tokio::test]
 async fn test_round148_lead_pool_tag_counts_and_governance() {
     use std::sync::Arc;
@@ -25146,6 +25244,7 @@ async fn test_round148_lead_pool_tag_counts_and_governance() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -25376,6 +25475,7 @@ async fn test_round149_dedup_batch_remove_and_kb_batch_category_governance() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -25647,6 +25747,7 @@ async fn test_round150_proxy_password_cascade_and_batch_ops() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -25924,6 +26025,7 @@ async fn test_round151_batch_delete_schedules_rules_and_templates_rbac() {
 }
 
 
+
 static WEBHOOK_RING_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test]
@@ -26151,6 +26253,7 @@ async fn test_round152_webhook_delivery_ops_and_rbac() {
 }
 
 
+
 #[tokio::test]
 async fn test_round153_inbox_crm_inline_clear_and_blacklist_parity() {
     use crate::api::AppState;
@@ -26373,6 +26476,7 @@ async fn test_round153_inbox_crm_inline_clear_and_blacklist_parity() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -26604,6 +26708,7 @@ async fn test_round154_auto_delete_queue_and_backup_batch_delete() {
 }
 
 
+
 #[tokio::test]
 async fn test_round155_phone_login_proxy_pool_tags_and_relay_backoff() {
     use crate::api::AppState;
@@ -26821,6 +26926,7 @@ async fn test_round155_phone_login_proxy_pool_tags_and_relay_backoff() {
 }
 
 
+
 #[tokio::test]
 async fn test_round156_batch_delete_presets_rbac_and_bounds() {
     use crate::api::AppState;
@@ -27014,6 +27120,7 @@ async fn test_round156_batch_delete_presets_rbac_and_bounds() {
 }
 
 
+
 #[tokio::test]
 async fn test_r157_resume_task_rejects_completed_and_allows_recoverable_statuses() {
     use std::sync::Arc;
@@ -27096,6 +27203,7 @@ async fn test_r157_resume_task_rejects_completed_and_allows_recoverable_statuses
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -27337,6 +27445,7 @@ async fn test_r158_scoped_proxy_subset_assignment_filters_and_balances() {
 }
 
 
+
 #[tokio::test]
 async fn test_r159_test_proxy_handler_persists_pool_health_and_secret_override_clears_empty() {
     use crate::api::AppState;
@@ -27464,6 +27573,7 @@ async fn test_r159_test_proxy_handler_persists_pool_health_and_secret_override_c
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -27759,6 +27869,7 @@ async fn test_r161_batch_tasks_resume_skips_completed_and_enforces_rbac() {
 }
 
 
+
 #[test]
 fn test_r162_parse_group_targets_tolerates_bullets_numbers_and_wrappers() {
     use crate::models::GroupTargetKind;
@@ -27911,6 +28022,7 @@ async fn test_r163_relay_self_loop_guard_blocks_same_group_even_across_accounts_
 }
 
 
+
 #[tokio::test]
 async fn test_r163_batch_group_tags_rejects_empty_add_or_remove_but_allows_set_clear() {
     use crate::api::AppState;
@@ -28034,6 +28146,7 @@ async fn test_r163_batch_group_tags_rejects_empty_add_or_remove_but_allows_set_c
 }
 
 
+
 #[tokio::test]
 async fn test_r164_auto_reply_rejects_dual_media_and_blacklist_parser_strips_wrappers() {
     use crate::api::AppState;
@@ -28122,6 +28235,7 @@ async fn test_r164_auto_reply_rejects_dual_media_and_blacklist_parser_strips_wra
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -28246,6 +28360,7 @@ async fn test_r164_apply_profile_rejects_stale_foreign_usernames_before_creating
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -28375,6 +28490,7 @@ async fn test_r165_warmup_rejects_channels_when_both_read_and_reaction_disabled(
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -28510,6 +28626,7 @@ async fn test_r166_quick_unblacklist_restores_ignored_crm_lead_to_replied() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -28670,6 +28787,7 @@ async fn test_r168_csv_export_probe_limits_and_logs_truncation_headers() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -28837,6 +28955,7 @@ async fn test_r169_growth_parsers_engage_cancel_and_zero_prob_guard() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -29011,6 +29130,7 @@ async fn test_r170_broadcast_interval_max_respects_explicit_fixed_interval_and_t
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -29193,6 +29313,7 @@ async fn test_r171_export_accounts_synthesizes_missing_json_and_trims_ids_and_pr
 }
 
 
+
 #[tokio::test]
 async fn test_r172_kb_guards_multilingual_matching_ai_dedup_and_log_json_headers() {
     use std::sync::Arc;
@@ -29367,6 +29488,7 @@ async fn test_r172_kb_guards_multilingual_matching_ai_dedup_and_log_json_headers
 }
 
 
+
 #[test]
 fn test_r173_direct_precheck_dedup_release_and_list_target_parser() {
     use crate::models::LeadPoolEntry;
@@ -29515,6 +29637,7 @@ fn test_r173_direct_precheck_dedup_release_and_list_target_parser() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -29702,6 +29825,7 @@ async fn test_r174_batch_toggle_blank_ids_guard_and_login_proxy_pk_lookup() {
 }
 
 
+
 #[tokio::test]
 async fn test_r175_worker_cancel_safety_and_security_harden_outcome() {
     use std::collections::HashSet;
@@ -29796,6 +29920,7 @@ async fn test_r175_worker_cancel_safety_and_security_harden_outcome() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -30037,6 +30162,7 @@ async fn test_r176_silent_lead_dedup_skip_and_growth_guards() {
 }
 
 
+
 #[tokio::test]
 async fn test_r177_account_security_blank_ids_and_warmup_zero_prob_guard() {
     use std::sync::Arc;
@@ -30213,6 +30339,7 @@ async fn test_r177_account_security_blank_ids_and_warmup_zero_prob_guard() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -30429,6 +30556,7 @@ async fn test_r178_proxy_blank_ids_and_batch_account_tags_empty_guard() {
 }
 
 
+
 #[tokio::test]
 async fn test_r179_export_blank_ids_proxy_remark_at_and_blank_kind_filter() {
     use std::sync::Arc;
@@ -30621,6 +30749,7 @@ socks5://user:pass@[::1]:1080#node@1
 }
 
 
+
 #[tokio::test]
 async fn test_r180_webhook_replay_and_autodelete_cancel_blank_id_guards() {
     use std::sync::Arc;
@@ -30763,6 +30892,7 @@ async fn test_r180_webhook_replay_and_autodelete_cancel_blank_id_guards() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -30977,6 +31107,7 @@ async fn test_r181_worker_cancel_fast_exit_and_direct_startup_classification() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -31207,6 +31338,7 @@ async fn test_r182_growth_ops_and_relay_cancel_fast_exit() {
 }
 
 
+
 #[tokio::test]
 async fn test_r183_auto_reply_and_warmup_cancel_fast_exit() {
     use std::collections::HashSet;
@@ -31358,6 +31490,7 @@ async fn test_r183_auto_reply_and_warmup_cancel_fast_exit() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -31532,6 +31665,7 @@ fn test_r184_scheduler_auto_delete_requeue_and_lead_followup_zero_max_interval()
 }
 
 
+
 #[tokio::test]
 async fn test_r185_kick_device_hash_validation_and_http_guard() {
     use std::sync::Arc;
@@ -31671,6 +31805,7 @@ async fn test_r185_kick_device_hash_validation_and_http_guard() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -32038,6 +32173,7 @@ async fn test_r186_history_api_prevalidation_blank_guards_and_filename_sanitize(
 }
 
 
+
 #[tokio::test]
 async fn test_r187_zero_gid_guards_relay_trim_and_username_check_noop() {
     use std::collections::HashMap;
@@ -32398,6 +32534,7 @@ async fn test_r187_zero_gid_guards_relay_trim_and_username_check_noop() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -32826,6 +32963,7 @@ async fn test_r188_direct_blank_widening_positive_uid_and_dos_guards() {
 }
 
 
+
 #[tokio::test]
 async fn test_r189_schedule_logs_settings_and_import_guards() {
     use std::sync::Arc;
@@ -33161,6 +33299,7 @@ async fn test_r189_schedule_logs_settings_and_import_guards() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -33538,6 +33677,7 @@ async fn test_r190_auth_sse_rotation_config_and_system_guards() {
 }
 
 
+
 #[tokio::test]
 async fn test_r191_telegram_proxy_session_parser_and_twofa_guards() {
     use std::sync::Arc;
@@ -33734,6 +33874,7 @@ user:p@ss#1@2.3.4.5:1081#remark
 }
 
 
+
 #[test]
 fn test_r192_ssrf_nat64_error_classification_and_autodelete_permanent() {
     use std::net::IpAddr;
@@ -33880,6 +34021,7 @@ fn test_r192_ssrf_nat64_error_classification_and_autodelete_permanent() {
     assert_eq!(pending_auto_delete_count(&st), 0);
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -34361,6 +34503,7 @@ async fn test_r193_storage_analytics_dead_groups_and_backup_restore_hardening() 
 }
 
 
+
 #[test]
 fn test_r194_sqlite_mysql_parity_streaming_prune_and_corrupt_zip_400() {
     use std::io::Write;
@@ -34514,6 +34657,7 @@ fn test_r194_sqlite_mysql_parity_streaming_prune_and_corrupt_zip_400() {
 }
 
 
+
 #[tokio::test]
 async fn test_r195_runtime_classifier_false_positive_guard_atomic_stop_and_retry_failover() {
     use std::sync::Arc;
@@ -34663,6 +34807,7 @@ async fn test_r195_runtime_classifier_false_positive_guard_atomic_stop_and_retry
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -34873,6 +35018,7 @@ async fn test_r196_worker_empty_guards_twofa_raii_erasure_and_cancel_fast_exit()
 }
 
 
+
 #[tokio::test]
 async fn test_r197_auto_reply_group_loss_chinese_media_bounds_and_invite_retire() {
     use std::collections::HashSet;
@@ -35029,6 +35175,7 @@ async fn test_r197_auto_reply_group_loss_chinese_media_bounds_and_invite_retire(
 }
 
 
+
 #[tokio::test]
 async fn test_r198_telegram_ops_zeroize_rpc_errors_session_0600_and_watch_classifiers() {
     use crate::error::safe_rpc_error;
@@ -35175,6 +35322,7 @@ async fn test_r198_telegram_ops_zeroize_rpc_errors_session_0600_and_watch_classi
 }
 
 
+
 #[tokio::test]
 async fn test_r199_security_headers_ssrf_6to4_proxy_fail_closed_and_empty_proxy_check() {
     use crate::api::apply_default_security_headers;
@@ -35279,6 +35427,7 @@ async fn test_r199_security_headers_ssrf_6to4_proxy_fail_closed_and_empty_proxy_
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -35436,6 +35585,7 @@ async fn test_r201_private_atomic_writes_and_api_hardening() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -35601,6 +35751,7 @@ async fn test_r202_dsn_injection_guard_id_caps_and_masked_event_url() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -35785,6 +35936,7 @@ fn test_r203_sqlite_0600_backup_sanitizers_and_twofa_ephemeral() {
 }
 
 
+
 #[test]
 fn test_r204_backup_migration_sanitizers_upload_caps_and_overflow_guards() {
     use crate::config::{validate_content_upload_paths, validate_profile_upload_paths};
@@ -35941,6 +36093,7 @@ fn test_r204_backup_migration_sanitizers_upload_caps_and_overflow_guards() {
 }
 
 
+
 #[test]
 fn test_r206_auth_fail_closed_webhook_bounds_and_autodelete_zero_gid() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -36033,6 +36186,7 @@ fn test_r206_auth_fail_closed_webhook_bounds_and_autodelete_zero_gid() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -36153,6 +36307,7 @@ async fn test_r207_csrf_xfh_rightmost_trust_and_scheduled_job_runtime_clamps() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -36279,6 +36434,7 @@ async fn test_r208_global_direct_signature_media_symlink_guard_and_clone_name_ca
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -36576,6 +36732,7 @@ fn test_r211_storage_parity_and_integrity_guards() {
 }
 
 
+
 #[tokio::test]
 async fn test_round214_webhook_logs_profile_autoclaim_and_autodelete_guards() {
     use std::collections::{HashMap, HashSet};
@@ -36748,6 +36905,7 @@ async fn test_round214_webhook_logs_profile_autoclaim_and_autodelete_guards() {
 }
 
 
+
 #[tokio::test]
 async fn test_round215_worker_semaphore_cancel_and_twofa_cleanup() {
     use std::collections::HashSet;
@@ -36870,6 +37028,7 @@ async fn test_round215_worker_semaphore_cancel_and_twofa_cleanup() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -37181,6 +37340,7 @@ fn test_round219_monotonic_lead_upsert_tag_filter_and_atomic_task_purge() {
 }
 
 
+
 #[test]
 fn test_round221_tdata_dos_guard_analytics_kb_truncation_and_json_scan() {
     use std::io::Write;
@@ -37379,6 +37539,7 @@ fn test_round221_tdata_dos_guard_analytics_kb_truncation_and_json_scan() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -37780,6 +37941,7 @@ async fn test_round227_system_api_security_creator_protection_and_bounds() {
 }
 
 
+
 #[tokio::test]
 async fn test_round228_accounts_profile_groups_growth_hardening() {
     use std::collections::{HashMap, HashSet};
@@ -38155,6 +38317,7 @@ async fn test_round228_accounts_profile_groups_growth_hardening() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -38560,6 +38723,7 @@ async fn test_round229_history_and_direct_api_hardening() {
 }
 
 
+
 #[tokio::test]
 async fn test_round230_auth_scheduler_config_error_hardening() {
     use std::sync::Arc;
@@ -38788,6 +38952,7 @@ async fn test_round230_auth_scheduler_config_error_hardening() {
 }
 
 
+
 #[test]
 fn test_round231_storage_restore_sanitization_and_worker_hardening() {
     use crate::models::{
@@ -38983,6 +39148,7 @@ fn test_round231_storage_restore_sanitization_and_worker_hardening() {
 }
 
 
+
 #[tokio::test]
 async fn test_round232_notify_and_telegram_ops_hardening() {
     use crate::notify::{
@@ -39102,6 +39268,7 @@ async fn test_round232_notify_and_telegram_ops_hardening() {
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -39256,6 +39423,7 @@ fn test_round234_storage_dsn_permissions_lead_status_and_migration_hardening() {
 }
 
 
+
 #[tokio::test]
 async fn test_round236_workers_and_scheduler_hardening() {
     use crate::models::{TaskKind, TaskRecord};
@@ -39408,6 +39576,7 @@ async fn test_round236_workers_and_scheduler_hardening() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -40270,6 +40439,7 @@ async fn test_round240_api_security_oom_overflow_and_storage_hardening() {
 }
 
 
+
 #[tokio::test]
 async fn test_round242_system_rbac_schedules_users_kb_and_atomic_storage() {
     use crate::api::{AppState, filter_sse_event_for_role};
@@ -40850,6 +41020,7 @@ async fn test_round242_system_rbac_schedules_users_kb_and_atomic_storage() {
 }
 
 
+
 #[tokio::test]
 async fn test_round244_system_part2_backups_proxies_settings_and_atomic_toggles() {
     use crate::api::AppState;
@@ -41213,6 +41384,7 @@ async fn test_round244_system_part2_backups_proxies_settings_and_atomic_toggles(
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -41681,6 +41853,7 @@ async fn test_round246_core_runtime_deadlock_auth_notify_and_scheduler() {
 }
 
 
+
 #[test]
 fn test_round247_worker_logic_backfill_restriction_p2p_and_broadcast_capped_dedup() {
     use crate::models::{AccountConnection, AccountRecord, BroadcastTarget, ConnectionMode, ProxyType};
@@ -41988,6 +42161,7 @@ fn test_round250_access_hash_json_storage_parity_and_lossy_jsonl() {
 }
 
 
+
 #[tokio::test]
 async fn test_round251_rbac_proxy_redaction_tenant_tags_limiter_and_exports() {
     use crate::api::accounts::ensure_no_cross_tenant_tag_tampering;
@@ -42259,6 +42433,7 @@ async fn test_round251_rbac_proxy_redaction_tenant_tags_limiter_and_exports() {
 }
 
 
+
 #[tokio::test]
 async fn test_round253_atomic_account_columns_dialog_claim_and_batch_conn_redaction() {
     use crate::api::accounts::{BatchConnectionReq, batch_update_connection};
@@ -42477,6 +42652,7 @@ async fn test_round253_atomic_account_columns_dialog_claim_and_batch_conn_redact
 }
 
 
+
 #[tokio::test]
 async fn test_round254_session_dos_defense_http2_headers_scheduler_shutdown_and_limiter() {
     use crate::api::is_csrf_request_allowed;
@@ -42602,6 +42778,7 @@ async fn test_round254_session_dos_defense_http2_headers_scheduler_shutdown_and_
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -42969,6 +43146,7 @@ async fn test_round255_auto_reply_scoping_and_kb_categories() {
 }
 
 
+
 #[tokio::test]
 async fn test_round256_channel_relay_dedup_header_regex_and_min_len() {
     use std::sync::Arc;
@@ -43127,6 +43305,7 @@ async fn test_round256_channel_relay_dedup_header_regex_and_min_len() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -43322,6 +43501,7 @@ fn test_round259_crm_drip_steps_and_schedule_payload() {
     assert!(validate_schedule_payload(&tmp, "lead_followup", &over_len).is_err());
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -43569,6 +43749,7 @@ async fn test_round260_inbox_schedule_date_and_batch_action() {
 }
 
 
+
 #[tokio::test]
 async fn test_round261_batch_mute_archive_and_proxy_exit_ip() {
     use std::sync::Arc;
@@ -43768,6 +43949,7 @@ async fn test_round261_batch_mute_archive_and_proxy_exit_ip() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -44128,6 +44310,7 @@ async fn test_round264_multi_post_engage_and_invite_standby_rbac() {
 }
 
 
+
 #[test]
 fn test_round265_backup_restore_wave1_sanitization_and_roundtrip() {
     use crate::models::{AutoReplyRule, BroadcastTarget, RelayPreset, TextReplacementRule};
@@ -44289,6 +44472,7 @@ fn test_round265_backup_restore_wave1_sanitization_and_roundtrip() {
 }
 
 
+
 #[tokio::test]
 async fn test_round266_ai_persona_parser_and_endpoint_guards() {
     use crate::api::profile::{GenerateAiPersonasReq, generate_ai_personas_handler};
@@ -44413,6 +44597,7 @@ async fn test_round266_ai_persona_parser_and_endpoint_guards() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -44585,6 +44770,7 @@ async fn test_round267_crm_batch_note_append_replace_and_api() {
 }
 
 
+
 #[tokio::test]
 async fn test_round268_forum_flag_precheck_and_directory_aggregation() {
     use crate::api::groups::list_group_directory;
@@ -44698,6 +44884,7 @@ async fn test_round268_forum_flag_precheck_and_directory_aggregation() {
 }
 
 
+
 #[tokio::test]
 async fn test_round269_scheduled_send_now_guards_and_openapi_wave3_parity() {
     use crate::api::history::{DeleteMsgQuery, send_scheduled_message_now_handler};
@@ -44804,6 +44991,7 @@ async fn test_round269_scheduled_send_now_guards_and_openapi_wave3_parity() {
 }
 
 
+
 #[tokio::test]
 async fn test_round270_account_otp_rbac_and_missing_account_guard() {
     use crate::api::history::{AccountOtpQuery, get_account_otp_handler};
@@ -44876,6 +45064,7 @@ async fn test_round270_account_otp_rbac_and_missing_account_guard() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -44991,6 +45180,7 @@ async fn test_round271_dialog_native_action_guards_and_rbac() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -45143,6 +45333,7 @@ async fn test_round273_relay_require_media_pipeline_and_openapi_wave4_parity() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -45382,6 +45573,7 @@ async fn test_round275_poll_blocked_in_direct_and_followup_allowed_in_broadcast(
 }
 
 
+
 #[tokio::test]
 async fn test_round276_inbox_send_poll_guards_rbac_and_openapi_wave5_parity() {
     use crate::api::history::{SendPollMsgReq, send_poll_message_handler};
@@ -45497,6 +45689,7 @@ async fn test_round276_inbox_send_poll_guards_rbac_and_openapi_wave5_parity() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -45642,6 +45835,7 @@ async fn test_round278_create_group_and_topic_handler_guards_and_openapi_wave6_p
 }
 
 
+
 #[tokio::test]
 async fn test_round279_ai_kb_extractor_parser_and_endpoint_guards() {
     use crate::api::system::kb_apikeys::{AiExtractKbReq, ai_extract_kb};
@@ -45758,6 +45952,7 @@ async fn test_round279_ai_kb_extractor_parser_and_endpoint_guards() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -47571,6 +47766,7 @@ async fn test_round300_multi_bot_matrix_broadcast_poll_chat_actions_wave27_parit
 }
 
 
+
 #[tokio::test]
 async fn test_round301_bot_crm_sync_scheduled_bot_broadcast_and_webhooks_wave28_parity() {
     use std::collections::HashSet;
@@ -47850,6 +48046,7 @@ async fn test_round301_bot_crm_sync_scheduled_bot_broadcast_and_webhooks_wave28_
 }
 
 
+
 #[tokio::test]
 async fn test_round302_bot_join_request_funnel_group_welcome_and_rule_sandbox_wave29_parity() {
     use std::sync::Arc;
@@ -48076,6 +48273,7 @@ async fn test_round302_bot_join_request_funnel_group_welcome_and_rule_sandbox_wa
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -48461,6 +48659,7 @@ async fn test_round306_bot_inline_mode_command_scopes_and_sandbox_wave33_parity(
 }
 
 
+
 #[tokio::test]
 async fn test_round307_channel_relay_bot_dual_engine_publish_wave34_parity() {
     use axum::Json;
@@ -48733,6 +48932,7 @@ async fn test_round307_channel_relay_bot_dual_engine_publish_wave34_parity() {
 }
 
 
+
 #[tokio::test]
 async fn test_round308_bot_deeplink_attribution_and_batch_governance_wave35_parity() {
     use axum::Json;
@@ -49000,6 +49200,7 @@ async fn test_round308_bot_deeplink_attribution_and_batch_governance_wave35_pari
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -49439,6 +49640,7 @@ async fn test_round310_bot_group_antispam_guard_and_sandbox_wave37_parity() {
 }
 
 
+
 #[tokio::test]
 async fn test_round311_bot_force_sub_gate_and_message_actions_wave38_parity() {
     use axum::Json;
@@ -49637,6 +49839,7 @@ async fn test_round311_bot_force_sub_gate_and_message_actions_wave38_parity() {
 }
 
 
+
 #[tokio::test]
 async fn test_round312_system_diagnostics_8dim_scoring_and_rbac_wave39_parity() {
     use axum::Json;
@@ -49811,6 +50014,7 @@ async fn test_round312_system_diagnostics_8dim_scoring_and_rbac_wave39_parity() 
 }
 
 
+
 #[tokio::test]
 async fn test_round313_bot_persistent_auto_delete_and_member_moderation_wave40_parity() {
     use crate::api::system::openapi::build_openapi_spec;
@@ -49926,6 +50130,7 @@ async fn test_round313_bot_persistent_auto_delete_and_member_moderation_wave40_p
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -50494,6 +50699,7 @@ async fn test_round315_bot_telegram_stars_invoice_ledger_and_fulfillment_wave42_
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -51103,6 +51309,7 @@ async fn test_round320_bot_self_hosted_webhook_receiver_and_dedup_wave47_parity(
 }
 
 
+
 #[test]
 fn test_round321_bot_backup_ssrf_sanitization_and_webhook_metrics_wave48_parity() {
     use crate::models::{BotAutoReplyRule, BotInlineArticle, BotInlineButton, ManagedBotRecord};
@@ -51500,6 +51707,7 @@ async fn test_round323_bot_subscriber_tagging_auto_seg_and_tag_broadcast_wave50_
 }
 
 
+
 #[tokio::test]
 async fn test_round324_bot_subscribers_bulk_import_and_webhook_probe_wave51_parity() {
     use crate::api::system::openapi::build_openapi_spec;
@@ -51626,6 +51834,7 @@ not_a_number
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -52790,6 +52999,7 @@ async fn test_round339_unified_inbox_mark_all_dialogs_read_wave66_parity() {
 }
 
 
+
 #[test]
 fn test_round340_bot_group_captcha_gate_wave67_parity() {
     use crate::models::ManagedBotRecord;
@@ -53407,6 +53617,7 @@ async fn test_round347_bot_prune_blocked_and_daily_digest_bot_matrix_wave74_pari
 }
 
 
+
 #[test]
 fn test_round348_bot_subscriber_5k_blocked_first_eviction_and_sched_kb_wave75_parity() {
     use crate::api::system::templates_schedules::validate_schedule_payload;
@@ -53563,6 +53774,7 @@ fn test_round348_bot_subscriber_5k_blocked_first_eviction_and_sched_kb_wave75_pa
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -53795,6 +54007,7 @@ async fn test_round349_bot_antispam_domain_whitelist_and_text_link_antispoof_wav
 }
 
 
+
 #[tokio::test]
 async fn test_round350_saved_messages_alias_and_resolve_dialog_guard_wave77() {
     use crate::api::history::{ResolveDialogReq, resolve_dialog};
@@ -53887,6 +54100,7 @@ async fn test_round350_saved_messages_alias_and_resolve_dialog_guard_wave77() {
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -54387,6 +54601,7 @@ async fn test_round354_matrix_bot_subscriber_global_search_and_rbac_wave81() {
 }
 
 
+
 #[tokio::test]
 async fn test_round355_bot_multipart_media_group_and_relay_album_wave82() {
     use crate::models::AppSettings;
@@ -54598,6 +54813,7 @@ fn test_round356_scheduled_bot_sync_patrol_and_rbac_wave83() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -57119,6 +57335,7 @@ async fn test_round390_inbox_batch_action_hygiene_and_reply_validation_guards() 
 }
 
 
+
 #[tokio::test]
 async fn test_round391_chat_desk_parse_mode_and_daily_digest_batch_bots() {
     use crate::api::history::{EditMsgReq, SendReplyReq, edit_message, send_message};
@@ -57254,6 +57471,7 @@ async fn test_round391_chat_desk_parse_mode_and_daily_digest_batch_bots() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -57419,6 +57637,7 @@ async fn test_round392_bot_kb_unified_rag_category_cascade_and_jp_kr_recall() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -57661,6 +57880,7 @@ async fn test_round393_manage_account_tag_cascades_bots_bot_schedules_and_guards
 }
 
 
+
 #[tokio::test]
 async fn test_round394_shared_bot_cross_tenant_tag_tampering_and_proxy_check_validation() {
     use crate::api::bots::{
@@ -57826,6 +58046,7 @@ async fn test_round394_shared_bot_cross_tenant_tag_tampering_and_proxy_check_val
 }
 
 
+
 #[tokio::test]
 async fn test_round395_delete_user_cascades_auto_reply_assign_to_round_robin() {
     use crate::api::system::users::delete_user;
@@ -57954,6 +58175,7 @@ async fn test_round395_delete_user_cascades_auto_reply_assign_to_round_robin() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -58136,6 +58358,7 @@ async fn test_round396_bot_delete_cascades_relay_presets_schedules_and_purges_ru
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -58345,6 +58568,7 @@ async fn test_round397_delete_accounts_cascades_presets_relay_and_pauses_empty_s
 }
 
 
+
 #[test]
 fn test_round398_backup_inspect_restore_bot_subscribers_and_sanitization() {
     use crate::models::BotSubscriberRecord;
@@ -58472,6 +58696,7 @@ fn test_round398_backup_inspect_restore_bot_subscribers_and_sanitization() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -58812,6 +59037,7 @@ async fn test_round399_autoreply_multitenant_isolation_and_group_rename_cache_sy
 }
 
 
+
 #[tokio::test]
 async fn test_round400_crm_csv_roundtrip_import_preserves_metadata_and_unescapes_formula_guard() {
     use crate::api::direct::{
@@ -59009,6 +59235,7 @@ async fn test_round400_crm_csv_roundtrip_import_preserves_metadata_and_unescapes
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -59271,6 +59498,7 @@ async fn test_round401_dashboard_and_task_multitenant_bot_and_autoreply_parity()
 }
 
 
+
 #[test]
 fn test_round402_bot_auto_delete_eviction_keeps_earliest_and_respects_429_backoff() {
     use crate::scheduler::{
@@ -59446,6 +59674,7 @@ fn test_round404_bot_relay_username_self_loop_guard() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -59643,6 +59872,7 @@ async fn test_round405_auto_reply_ghost_assignee_elimination_and_tester_warning(
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -59872,6 +60102,7 @@ async fn test_round407_bot_only_relay_liveness_and_system_diagnostics_telemetry(
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -60413,6 +60644,7 @@ async fn test_round410_inbox_batch_apikey_handover_clear_and_ai_rule_rbac_wave13
 }
 
 
+
 #[tokio::test]
 async fn test_round411_orphan_dialog_status_reset_and_login_tag_tamper_file_cleanup_wave138() {
     use crate::api::AppState;
@@ -60640,6 +60872,7 @@ async fn test_round411_orphan_dialog_status_reset_and_login_tag_tamper_file_clea
 }
 
 
+
 #[tokio::test]
 async fn test_round412_album_full_delete_poll_spintax_and_relay_hhmm_guards_wave140() {
     use std::sync::Arc;
@@ -60790,6 +61023,7 @@ async fn test_round412_album_full_delete_poll_spintax_and_relay_hhmm_guards_wave
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -61216,6 +61450,7 @@ fn test_round417_growth_ops_bot_sync_status_and_schedule_guards_wave146() {
 }
 
 
+
 #[test]
 fn test_round418_cache_preservation_bot_kb_atomic_and_notify_chat_id_wave147() {
     use crate::api::accounts::import_export::validate_optional_import_api_creds;
@@ -61318,6 +61553,7 @@ fn test_round418_cache_preservation_bot_kb_atomic_and_notify_chat_id_wave147() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -61594,6 +61830,7 @@ fn test_round420_group_create_cache_forum_sync_and_inbox_peerflood_abort() {
 }
 
 
+
 #[test]
 fn test_round421_bot_poll_utf16_dup_and_401_token_revocation_guard() {
     use crate::api::bots::{mark_bot_token_unauthorized, push_retryable_failed_chat};
@@ -61673,6 +61910,7 @@ fn test_round421_bot_poll_utf16_dup_and_401_token_revocation_guard() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -61911,6 +62149,7 @@ fn test_round422_bot_restore_identity_dedup_remap_ssrf_and_401_single_send() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -62468,6 +62707,7 @@ fn test_round424_bot_401_stops_polling_runner_reconcile_schedule_ssrf_and_notify
 }
 
 
+
 #[test]
 fn test_round425_direct_list_resume_skip_usernames_and_profile_utf16_plan() {
     use std::collections::HashSet;
@@ -62988,6 +63228,7 @@ async fn test_round428_backup_bot_remap_profile_blank_lines_autoreply_preview_an
 }
 
 
+
 #[tokio::test]
 async fn test_round429_bot_token_redaction_html_escaping_join_req_and_autodelete_retry_wave162() {
     use crate::scheduler::{compute_bot_auto_delete_retry_secs, extract_bot_retry_after_secs};
@@ -63346,6 +63587,7 @@ async fn test_round430_bot_webhook_inactive_reject_crm_direct_campaign_and_diag_
 }
 
 
+
 #[test]
 fn test_round431_group_not_modified_poll_solution_render_and_delete_standby_wave164() {
     use crate::api::accounts::cleanup_deleted_account_references;
@@ -63467,6 +63709,7 @@ fn test_round431_group_not_modified_poll_solution_render_and_delete_standby_wave
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -63786,6 +64029,7 @@ fn test_round433_storage_cooldown_parity_relay_topics_proxy_overload_and_sse_bot
 }
 
 
+
 #[test]
 fn test_round434_unified_inbox_archive_filter_and_model_serialization_wave167() {
     use crate::api::history::{
@@ -64033,6 +64277,7 @@ async fn test_round435_scheduler_bot_status_race_snapshot_sync_and_wait_text_wav
 }
 
 
+
 #[tokio::test]
 async fn test_round436_bot_antiflood_channel_service_shortcircuit_webhook_reconcile_and_forcesub_wave171() {
     use crate::models::{AppSettings, ManagedBotRecord};
@@ -64241,6 +64486,7 @@ async fn test_round436_bot_antiflood_channel_service_shortcircuit_webhook_reconc
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -64531,6 +64777,7 @@ async fn test_round437_shared_tenant_delete_guard_welcome_caption_patch_and_revo
 }
 
 
+
 #[tokio::test]
 async fn test_round438_diagnostics_zero_fail_schedule_active_accounts_and_rebalance_skip_dead_wave173() {
     use crate::api::AppState;
@@ -64756,6 +65003,7 @@ async fn test_round438_diagnostics_zero_fail_schedule_active_accounts_and_rebala
 }
 
 
+
 #[test]
 fn test_round439_autoreply_burst_read_max_id_relay_failover_prune_and_bot_autodelete_topic_match_wave174() {
     use crate::models::BroadcastTarget;
@@ -64922,6 +65170,7 @@ fn test_round439_autoreply_burst_read_max_id_relay_failover_prune_and_bot_autode
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -65224,6 +65473,7 @@ async fn test_round440_otp_cached_peer_ref_global_search_777000_bot_scope_resolv
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -66097,6 +66347,7 @@ fn test_round447_storage_log_date_bounds_atomic_claim_tag_hash_and_secret_symlin
 }
 
 
+
 #[test]
 fn test_round448_history_connection_signature_collision_proof_wave186() {
     use crate::models::{AccountConnection, AccountRecord, AppSettings, ConnectionMode};
@@ -66751,6 +67002,7 @@ async fn test_round450_support_rbac_scoped_dedup_diagnostics_and_scheduled_bot_g
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 #[test]
 fn test_round451_atomic_account_updates_spambot_seconds_and_reserved_paths_wave190() {
     use crate::api::accounts::security_groups::sync_account_profile_fields_preserving_live;
@@ -67007,6 +67259,7 @@ fn test_round451_atomic_account_updates_spambot_seconds_and_reserved_paths_wave1
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 #[tokio::test]
 async fn test_round452_bot_matrix_validation_circuit_breaker_and_relay_parser_wave192() {
@@ -67444,6 +67697,7 @@ async fn test_round452_bot_matrix_validation_circuit_breaker_and_relay_parser_wa
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 #[tokio::test]
 async fn test_round453_account_security_fast_fail_group_guards_and_inline_btn_restore_wave193() {
     use std::sync::Arc;
@@ -67822,6 +68076,7 @@ async fn test_round453_account_security_fast_fail_group_guards_and_inline_btn_re
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 #[test]
 fn test_round454_parser_notify_session_and_username_hardening_wave195() {
     use crate::notify::{
@@ -67938,6 +68193,7 @@ fn test_round454_parser_notify_session_and_username_hardening_wave195() {
     assert_eq!(meta2.system_lang_code, "en");
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 #[tokio::test]
 async fn test_round455_growth_profile_settings_schedule_and_invite_guards_wave197() {
@@ -68137,6 +68393,7 @@ async fn test_round455_growth_profile_settings_schedule_and_invite_guards_wave19
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 #[tokio::test]
 async fn test_round456_rbac_relay_preset_csrf_connection_and_capture_only_wave198() {
@@ -68497,6 +68754,7 @@ async fn test_round456_rbac_relay_preset_csrf_connection_and_capture_only_wave19
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 #[tokio::test]
 async fn test_round457_upload_sandbox_metrics_parity_user_sentinels_login_conn_and_kb_wave199() {
     use std::sync::Arc;
@@ -68745,6 +69003,7 @@ async fn test_round457_upload_sandbox_metrics_parity_user_sentinels_login_conn_a
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 #[tokio::test]
 async fn test_round458_warmup_schedule_cross_tenant_graduation_bounds_and_min_gid_wave200() {
     use std::sync::Arc;
@@ -68986,6 +69245,7 @@ async fn test_round458_warmup_schedule_cross_tenant_graduation_bounds_and_min_gi
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 #[test]
 fn test_round459_restriction_parity_log_filter_and_backup_storage_hardening_wave201() {
@@ -69274,6 +69534,7 @@ fn test_round459_restriction_parity_log_filter_and_backup_storage_hardening_wave
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 #[tokio::test]
 async fn test_round460_bot_matrix_blank_widening_ssrf_bom_and_min_id_guards_wave202() {
     use std::sync::Arc;
@@ -69537,6 +69798,7 @@ async fn test_round460_bot_matrix_blank_widening_ssrf_bom_and_min_id_guards_wave
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 #[tokio::test]
 async fn test_round461_telegram_protocol_min_id_control_chars_and_metadata_hardening_wave204() {
     use crate::models::{AccountConnection, AccountRecord, AppSettings, ProxyType};
@@ -69734,6 +69996,7 @@ async fn test_round461_telegram_protocol_min_id_control_chars_and_metadata_harde
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 #[test]
 fn test_round462_scheduler_blank_widening_relay_min_id_and_kb_ai_sanitization_wave205() {
@@ -70545,6 +70808,7 @@ async fn test_round466_bot_autodelete_wipe_chat_ids_tag_wipe_and_control_char_pa
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 #[tokio::test]
 async fn test_round467_sse_warmup_tenant_isolation_schedule_widening_kb_settings_profile_wave212() {
     use std::collections::{HashMap, HashSet};
@@ -70946,6 +71210,7 @@ async fn test_round467_sse_warmup_tenant_isolation_schedule_widening_kb_settings
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 #[tokio::test]
 async fn test_round468_api_tag_wipe_filter_widening_control_char_guards_wave214() {
@@ -71360,6 +71625,7 @@ async fn test_round468_api_tag_wipe_filter_widening_control_char_guards_wave214(
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 #[test]
 fn test_round469_bot_antispam_unicode_panic_authority_bypass_and_validation_wave216() {
@@ -71867,6 +72133,7 @@ async fn test_round470_bots_api_filter_widening_mode_and_dos_guards_wave218() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 #[test]
 fn test_round471_scheduler_backup_restore_and_storage_parity_wave219() {
     use crate::api::system::templates_schedules::validate_schedule_payload;
@@ -72148,6 +72415,7 @@ fn test_round471_scheduler_backup_restore_and_storage_parity_wave219() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 #[tokio::test]
 async fn test_round472_api_strict_validation_multipart_and_filter_widening_wave220() {
@@ -72600,6 +72868,7 @@ async fn test_round472_api_strict_validation_multipart_and_filter_widening_wave2
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 #[test]
 fn test_round473_telegram_srp_session_nulls_forbidden_blocked_and_outgoing_updates_wave223() {
@@ -73289,6 +73558,7 @@ async fn test_round477_error_rpc_classification_upload_nul_and_peer_flood_until_
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 #[test]
 fn test_round478_storage_json_cooldowns_dedup_blacklist_and_forcesub_wave228() {
     use crate::models::{DedupEntry, ManagedBotRecord};
@@ -73366,6 +73636,7 @@ fn test_round478_storage_json_cooldowns_dedup_blacklist_and_forcesub_wave228() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 #[test]
 fn test_round479_workers_login_dead_guard_capped_dead_double_count_and_viewer_rbac_wave229() {
@@ -73482,6 +73753,7 @@ fn test_round479_workers_login_dead_guard_capped_dead_double_count_and_viewer_rb
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 #[test]
 fn test_round480_growth_ops_dedup_channel_banned_and_bot_action_target_wave230() {
     use crate::tasks::workers::{dedup_account_ids_ordered, is_invite_sender_retire_error};
@@ -73556,6 +73828,7 @@ fn test_round481_lead_csv_quotes_delim_markdownv2_schedule_and_caps_wave231() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 #[test]
 fn test_round482_accounts_warmup_channel_dedup_and_login_tag_fail_fast_wave232() {
     use crate::api::accounts::phone_login::validate_login_tags_for_principal;
@@ -73623,6 +73896,7 @@ fn test_round482_accounts_warmup_channel_dedup_and_login_tag_fail_fast_wave232()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 #[test]
 fn test_round483_groups_admin_username_validation_and_negative_batch_security_wave233() {
@@ -74030,6 +74304,7 @@ fn test_round485_account_roles_storage_rss_web_parser_schedule_rbac_and_cascade(
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 #[tokio::test]
 async fn test_round486_role_active_window_digest_seen_dedup_engage_preview_and_rbac_wave235() {
     use chrono::NaiveDateTime;
@@ -74139,6 +74414,7 @@ async fn test_round486_role_active_window_digest_seen_dedup_engage_preview_and_r
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 #[test]
 fn test_round487_wave236_role_jitter_web_hash_exclude_kw_invite_ledger_drafts_and_conflicts() {
@@ -74351,6 +74627,7 @@ fn test_round487_wave236_role_jitter_web_hash_exclude_kw_invite_ledger_drafts_an
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 #[test]
 fn test_round488_wave237_weekdays_smart_split_ledger_backup_and_diagnostics() {
@@ -74632,6 +74909,7 @@ fn test_round488_wave237_weekdays_smart_split_ledger_backup_and_diagnostics() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 
@@ -75067,6 +75345,7 @@ async fn test_round489_wave238_all_5_business_modules_end_to_end() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 #[tokio::test]
 async fn test_round490_wave239_inbox_crm_bot_autoread_unmatched_radar_and_broadcast_precheck() {
     use crate::auth::{AuthPrincipal, role_allows_route};
@@ -75347,6 +75626,7 @@ async fn test_round490_wave239_inbox_crm_bot_autoread_unmatched_radar_and_broadc
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 #[tokio::test]
 async fn test_round491_wave240_direct_list_precheck_ai_polish_and_relay_source_health() {
     use crate::api::direct::evaluate_direct_list_precheck;
@@ -75592,6 +75872,7 @@ async fn test_round491_wave240_direct_list_precheck_ai_polish_and_relay_source_h
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 #[test]
 fn test_round492_wave241_live_ops_diagnostics_radar_and_baseline_isolation() {
@@ -75839,6 +76120,7 @@ async fn test_round493_wave242_lead_csv_export_includes_intent_score_and_timelin
 }
 
 
+
 #[tokio::test]
 async fn test_round494_wave243_log_presets_roles_nurture_and_graduation_audit() {
     use crate::api::system::logs_backup::{LogsQuery, validate_log_filter};
@@ -75962,6 +76244,7 @@ async fn test_round494_wave243_log_presets_roles_nurture_and_graduation_audit() 
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -76120,6 +76403,7 @@ async fn test_round495_wave244_bot_inbox_batch_read_all_and_tenant_scope() {
 }
 
 
+
 #[tokio::test]
 async fn test_round496_wave245_bot_inbox_messages_enriched_crm_score_and_timeline() {
     use crate::api::AppState;
@@ -76244,6 +76528,7 @@ async fn test_round496_wave245_bot_inbox_messages_enriched_crm_score_and_timelin
 }
 
 
+
 #[tokio::test]
 async fn test_round497_wave246_dedup_list_crm_enrichment_and_username_search() {
     use crate::api::AppState;
@@ -76355,6 +76640,7 @@ async fn test_round497_wave246_dedup_list_crm_enrichment_and_username_search() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -76578,6 +76864,7 @@ async fn test_round498_wave247_daily_digest_roles_radar_and_batch_retry_failed()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -76886,6 +77173,7 @@ async fn test_round499_wave248_prometheus_ops_metrics_and_proxy_batch_migrate() 
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -77261,6 +77549,7 @@ async fn test_round501_wave250_executive_csv_channel_kpi_backlog_and_whitespace_
 }
 
 
+
 #[tokio::test]
 async fn test_round502_wave251_delete_bot_inbox_thread_rbac_and_openapi() {
     use crate::api::AppState;
@@ -77385,6 +77674,7 @@ async fn test_round502_wave251_delete_bot_inbox_thread_rbac_and_openapi() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[test]
@@ -77552,6 +77842,7 @@ fn test_round503_wave252_backup_inspect_and_restore_bot_chat_drafts_timeline_par
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -77741,6 +78032,7 @@ async fn test_round504_wave253_protected_group_bindings_and_leave_safety_guard()
 }
 
 
+
 #[test]
 fn test_round505_wave254_cross_entity_delete_cascades_bot_remap_and_digest_seen_count() {
     use crate::api::accounts::cleanup_deleted_account_references;
@@ -77887,6 +78179,7 @@ fn test_round505_wave254_cross_entity_delete_cascades_bot_remap_and_digest_seen_
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 
 #[tokio::test]
@@ -78049,6 +78342,7 @@ async fn test_round506_wave255_dedup_blacklist_syncs_crm_ignored_and_targetless_
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 #[tokio::test]
 async fn test_round507_wave256_engager_cross_day_anti_repeat_memory_and_pool_status() {
     use crate::api::AppState;
@@ -78197,6 +78491,7 @@ async fn test_round507_wave256_engager_cross_day_anti_repeat_memory_and_pool_sta
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 #[test]
 fn test_round508_wave257_role_schedule_timeline_blocked_slots_and_collisions() {
@@ -78426,6 +78721,7 @@ async fn test_round509_wave258_digest_review_timeout_policy_and_stale_draft_supe
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 #[tokio::test]
 async fn test_round510_wave259_engager_write_block_ledger_and_clear_handler() {
     use crate::api::AppState;
@@ -78565,6 +78861,7 @@ async fn test_round510_wave259_engager_write_block_ledger_and_clear_handler() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 #[test]
 fn test_round511_wave260_timeline_cross_module_schedule_collisions() {
@@ -78936,6 +79233,7 @@ fn test_round513_wave262_cross_channel_customer_collision_radar_and_rbac_isolati
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 #[test]
 fn test_round514_wave263_proxy_patrol_streaks_and_same_batch_auto_failover() {
     use crate::api::system::proxies::{
@@ -79049,6 +79347,7 @@ fn test_round514_wave263_proxy_patrol_streaks_and_same_batch_auto_failover() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 #[test]
 fn test_round515_wave265_lead_followup_intent_priority_and_warm_replied_wakeup() {
     use crate::models::LeadPoolEntry;
@@ -79128,6 +79427,7 @@ fn test_round515_wave265_lead_followup_intent_priority_and_warm_replied_wakeup()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 #[test]
 fn test_round516_wave266_role_membership_gap_detector_and_public_username_resolution() {
@@ -79347,6 +79647,7 @@ fn test_round518_wave268_crm_lead_pool_hygiene_duplicate_merge_blacklist_sync_an
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 #[tokio::test]
 async fn test_round519_wave269_group_directory_write_block_truth_and_rbac_clear() {
     use crate::api::groups::{
@@ -79551,6 +79852,7 @@ async fn test_round519_wave269_group_directory_write_block_truth_and_rbac_clear(
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 #[tokio::test]
 async fn test_round520_wave270_executive_report_and_daily_digest_ops_radar_parity() {
@@ -79761,6 +80063,7 @@ async fn test_round520_wave270_executive_report_and_daily_digest_ops_radar_parit
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 #[test]
 fn test_round521_wave271_bot_matrix_subscriber_overlap_and_dedup_reach() {
     use crate::models::{BotSubscriberRecord, ManagedBotRecord};
@@ -79903,6 +80206,7 @@ fn test_round522_wave273_relay_write_block_preflight_and_zero_network_skip() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 #[test]
 fn test_round523_wave274_invite_privacy_dm_fallback_and_crm_timeline_sync() {
     use crate::models::LeadPoolEntry;
@@ -79999,6 +80303,7 @@ fn test_round523_wave274_invite_privacy_dm_fallback_and_crm_timeline_sync() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 #[test]
 fn test_round524_wave275_direct_list_precheck_crm_and_active_claim_guard() {
@@ -80149,6 +80454,7 @@ fn test_round524_wave275_direct_list_precheck_crm_and_active_claim_guard() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 #[test]
 fn test_round525_wave276_scheduled_job_consecutive_failure_circuit_breaker() {
     use crate::models::ScheduledJob;
@@ -80260,6 +80566,7 @@ fn test_round525_wave276_scheduled_job_consecutive_failure_circuit_breaker() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 #[test]
 fn test_round526_wave278_engager_ai_script_dedup_merge() {
@@ -84333,6 +84640,7 @@ fn test_round572_wave406_to_409_include_replied_gate_direct_parser_blacklist_and
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 #[test]
 fn test_round573_wave413_to_415_force_sub_url_hardening_welcome_user_id_and_role_rename_cascade() {
     use crate::api::groups::sync_group_metadata_across_account_caches;
@@ -84423,6 +84731,7 @@ fn test_round573_wave413_to_415_force_sub_url_hardening_welcome_user_id_and_role
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 #[test]
 fn test_round574_omnichannel_crypto_wecom_aes_and_all_channel_webhooks() {
@@ -85066,3 +85375,2704 @@ fn test_round576_phone_resolve_parser_storage_and_invite_multiformat_parser() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+
+#[tokio::test]
+async fn test_wave2_wave3_backup_precheck_inviter_and_omnichannel_closed_loop() {
+    use crate::api::growth::{
+        PrecheckInviteTargetsReq, PrecheckPhoneResolveReq, precheck_invite_targets_handler,
+        precheck_phone_resolve_handler,
+    };
+    use crate::api::omnichannel::{
+        BatchUpdateOmniConversationsReq, batch_update_omni_conversations_handler,
+    };
+    use crate::api::system::{
+        DashboardQuery, SystemDiagnosticsInput, dashboard_handler, evaluate_system_diagnostics,
+    };
+    use crate::auth::{AuthPrincipal, role_allows_route};
+    use crate::models::{
+        LeadPoolEntry, OmniChannelType, OmniContact, OmniConversation, OmniInbox,
+        OmniInboxConfig, PhoneResolveResultRecord,
+    };
+    use crate::tasks::workers::{parse_invite_target_entry, serialize_invite_target_entry};
+    use axum::extract::{Extension, Query, State};
+    use std::io::Write as _;
+
+    let tmp = std::env::temp_dir().join(format!("tghub_w23_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = crate::config::AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18356,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "w23-jwt-secret-0123456789abcdef".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 25,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = std::sync::Arc::new(
+        crate::storage::Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+
+    // 1. Seed CRM leads (with username, phone-only, ignored, blacklisted) + historical phone resolve
+    storage
+        .upsert_leads(&[
+            LeadPoolEntry {
+                user_id: 90001,
+                username: "crm_alice".into(),
+                name: "CRM Alice".into(),
+                phone: "+8613800138001".into(),
+                source_group: "g1".into(),
+                source: "phone_resolve".into(),
+                last_seen_label: "近期在线".into(),
+                is_premium: false,
+                tag: "手机号筛号".into(),
+                status: "new".into(),
+                note: String::new(),
+                follow_up_count: 0,
+                last_contacted_at: String::new(),
+                last_variant: String::new(),
+                created_at: "2026-12-30 00:00:00".into(),
+                updated_at: "2026-12-30 00:00:00".into(),
+            },
+            LeadPoolEntry {
+                user_id: 90002,
+                username: String::new(),
+                name: "PhoneOnly Bob".into(),
+                phone: "+8613800138002".into(),
+                source_group: "g1".into(),
+                source: "phone_resolve".into(),
+                last_seen_label: String::new(),
+                is_premium: false,
+                tag: "手机号筛号".into(),
+                status: "ignored".into(),
+                note: String::new(),
+                follow_up_count: 0,
+                last_contacted_at: String::new(),
+                last_variant: String::new(),
+                created_at: "2026-12-30 00:00:00".into(),
+                updated_at: "2026-12-30 00:00:00".into(),
+            },
+            LeadPoolEntry {
+                user_id: 90003,
+                username: "bl_user".into(),
+                name: "Blacklisted".into(),
+                phone: "+8613800138003".into(),
+                source_group: "g1".into(),
+                source: "phone_resolve".into(),
+                last_seen_label: String::new(),
+                is_premium: false,
+                tag: "手机号筛号".into(),
+                status: "new".into(),
+                note: String::new(),
+                follow_up_count: 0,
+                last_contacted_at: String::new(),
+                last_variant: String::new(),
+                created_at: "2026-12-30 00:00:00".into(),
+                updated_at: "2026-12-30 00:00:00".into(),
+            },
+        ])
+        .unwrap();
+    storage.dedup_add_blacklist(&[90003]).unwrap();
+
+    // Verify list_leads(Some(tag), None, None, ...) returns tagged leads (Wave 2 inviter bug fix)
+    let tagged_leads = storage.list_leads(Some("手机号筛号"), None, None, 100).unwrap();
+    assert_eq!(tagged_leads.len(), 3);
+
+    storage
+        .append_phone_resolve_results(
+            "task_hist_pr",
+            &[PhoneResolveResultRecord {
+                phone: "+8613800138009".into(),
+                status: "matched".into(),
+                user_id: Some(90009),
+                access_hash: Some("-42".into()),
+                username: "hist_user".into(),
+                name: "Hist".into(),
+                is_premium: false,
+                last_seen_label: String::new(),
+                popular_importers: 5,
+                resolved_by_account_id: "acc1".into(),
+                resolved_by_account_label: "+1001".into(),
+                note: "已注册".into(),
+                resolved_at: "2026-12-30 00:01:00".into(),
+            }],
+        )
+        .unwrap();
+
+    // 2. Backup ZIP inspect & restore parity for phone_resolve_results.json
+    let mut zip_buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut zip_buf);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("backup_meta.json", opts).unwrap();
+        zw.write_all(br#"{"engine":"mysql","exported_at":"2026-12-30 00:02:00"}"#)
+            .unwrap();
+        zw.start_file("phone_resolve_results.json", opts).unwrap();
+        let pr_json = serde_json::json!({
+            "task_bak_pr": [{
+                "phone": "+14155550199",
+                "status": "matched",
+                "user_id": 777111,
+                "access_hash": "999",
+                "username": "bak_user",
+                "name": "Bak",
+                "is_premium": false,
+                "last_seen_label": "",
+                "popular_importers": 3,
+                "resolved_by_account_id": "acc1",
+                "resolved_by_account_label": "+1",
+                "note": "ok",
+                "resolved_at": "2026-12-30 00:02:00"
+            }]
+        });
+        zw.write_all(serde_json::to_string(&pr_json).unwrap().as_bytes())
+            .unwrap();
+        zw.finish().unwrap();
+    }
+    let inspected = crate::storage::Storage::inspect_backup_zip(zip_buf.get_ref()).unwrap();
+    assert_eq!(inspected.phone_resolve_results, 1);
+    let restored = storage
+        .restore_from_backup_zip_safe(zip_buf.get_ref(), None, "admin")
+        .unwrap();
+    assert_eq!(restored.phone_resolve_results, 1);
+    assert_eq!(storage.list_phone_resolve_results("task_bak_pr").unwrap().len(), 1);
+    // Re-restoring same ZIP is idempotent
+    let restored2 = storage
+        .restore_from_backup_zip_safe(zip_buf.get_ref(), None, "admin")
+        .unwrap();
+    assert_eq!(restored2.phone_resolve_results, 0);
+
+    // 3. Build AppState & test precheck CRM/blacklist/history intelligence
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = std::sync::Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = crate::tasks::TaskManager::new(
+        std::sync::Arc::clone(&storage),
+        cfg.uploads_dir(),
+        std::sync::Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = crate::api::AppState {
+        config: cfg,
+        storage: std::sync::Arc::clone(&storage),
+        tasks,
+        phone_logins: std::sync::Arc::new(crate::PhoneLoginManager::new()),
+        login_limiter: std::sync::Arc::new(crate::auth::LoginRateLimiter::new()),
+        token_version: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+
+    let axum::Json(pr_pre) = precheck_phone_resolve_handler(
+        State(state.clone()),
+        axum::Json(PrecheckPhoneResolveReq {
+            phones: vec![
+                "+8613800138001".into(), // in CRM
+                "+8613800138003".into(), // in CRM & blacklisted
+                "+8613800138009".into(), // already resolved historically
+                "+8613800138088".into(), // brand new
+            ],
+            default_country_code: "+86".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pr_pre["valid_unique"], 4);
+    assert_eq!(pr_pre["already_in_crm_count"], 2);
+    assert_eq!(pr_pre["already_resolved_count"], 1);
+    assert_eq!(pr_pre["blacklisted_count"], 1);
+    assert_eq!(pr_pre["fresh_phones"].as_array().unwrap().len(), 1);
+    assert_eq!(pr_pre["fresh_phones"][0], "+8613800138088");
+
+    let axum::Json(inv_pre) = precheck_invite_targets_handler(
+        State(state.clone()),
+        axum::Json(PrecheckInviteTargetsReq {
+            targets: vec![
+                "@crm_alice".into(),
+                "+8613800138002".into(), // ignored in CRM
+                "90003".into(),          // blacklisted
+                "@brand_new_u".into(),
+            ],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(inv_pre["valid_unique"], 4);
+    assert_eq!(inv_pre["already_in_crm_count"], 3);
+    assert_eq!(inv_pre["ignored_crm_count"], 1);
+    assert_eq!(inv_pre["blacklisted_count"], 1);
+    assert_eq!(inv_pre["clean_targets_safe"].as_array().unwrap().len(), 2);
+
+    // 4. Multi-format invite target round-trip & role_ledger_token
+    let parsed_uid = parse_invite_target_entry("uid:555001:ah:-9988:acc:a1").unwrap();
+    assert_eq!(serialize_invite_target_entry(&parsed_uid), "uid:555001:ah:-9988:acc:a1");
+    assert_eq!(parsed_uid.role_ledger_token(), "555001");
+    let parsed_ph = parse_invite_target_entry("+86 138-0013-8000").unwrap();
+    assert_eq!(serialize_invite_target_entry(&parsed_ph), "+8613800138000");
+    assert_eq!(parsed_ph.role_ledger_token(), "+8613800138000");
+
+    // 5. Omnichannel RBAC for support + Batch conversation triage + Dashboard omni_summary + Diagnostics Check #11
+    for (method, path, expected_support) in [
+        ("GET", "/api/omni/inboxes", true),
+        ("POST", "/api/omni/inboxes", false),
+        ("DELETE", "/api/omni/inboxes/i1", false),
+        ("POST", "/api/omni/inboxes/i1/broadcast", false),
+        ("GET", "/api/omni/conversations", true),
+        ("POST", "/api/omni/conversations/batch", true),
+        ("POST", "/api/omni/conversations/c1/messages", true),
+        ("POST", "/api/omni/conversations/c1/summarize", true),
+        ("PATCH", "/api/omni/contacts/k1", true),
+        ("POST", "/api/omni/macros", true),
+    ] {
+        assert_eq!(
+            role_allows_route("support", method, path),
+            expected_support,
+            "support RBAC mismatch for {method} {path}"
+        );
+    }
+
+    storage
+        .upsert_omni_inbox(&OmniInbox {
+            id: "oibx_1".into(),
+            name: "WA Sales".into(),
+            channel_type: OmniChannelType::Whatsapp,
+            enabled: true,
+            config: OmniInboxConfig::default(),
+            tags: vec!["vip".into()],
+            greeting_enabled: false,
+            greeting_message: String::new(),
+            working_hours_enabled: false,
+            working_hours_start: String::new(),
+            working_hours_end: String::new(),
+            out_of_office_message: String::new(),
+            auto_assign_mode: "none".into(),
+            auto_assign_agent: String::new(),
+            ai_auto_reply_enabled: false,
+            ai_prompt: String::new(),
+            kb_categories: Vec::new(),
+            ai_cooldown_secs: 15,
+            status: "connected".into(),
+            last_error: String::new(),
+            last_event_at: String::new(),
+            total_received: 0,
+            total_sent: 0,
+            created_at: "2026-12-30 00:00:00".into(),
+            updated_at: "2026-12-30 00:00:00".into(),
+        })
+        .unwrap();
+    storage
+        .upsert_omni_contact(&OmniContact {
+            id: "oc_1".into(),
+            name: "VIP Customer".into(),
+            phone: "+14155550001".into(),
+            email: String::new(),
+            avatar_url: String::new(),
+            company: String::new(),
+            tags: Vec::new(),
+            note: String::new(),
+            crm_status: "new".into(),
+            custom_attributes: std::collections::HashMap::new(),
+            created_at: "2026-12-30 00:00:00".into(),
+            updated_at: "2026-12-30 00:00:00".into(),
+        })
+        .unwrap();
+    storage
+        .upsert_omni_conversation(&OmniConversation {
+            id: "oconv_1".into(),
+            inbox_id: "oibx_1".into(),
+            contact_id: "oc_1".into(),
+            contact_inbox_id: "oci_1".into(),
+            channel_type: OmniChannelType::Whatsapp,
+            source_id: "wa_1001".into(),
+            status: "open".into(),
+            priority: "medium".into(),
+            assignee: String::new(),
+            labels: Vec::new(),
+            unread_count: 3,
+            snooze_until: String::new(),
+            last_message_preview: "hello".into(),
+            last_message_at: "2026-12-30 00:01:00".into(),
+            last_incoming_at: "2026-12-30 00:01:00".into(),
+            first_reply_at: String::new(),
+            last_ai_replied_at: 0,
+            csat_rating: Some(5),
+            csat_feedback: String::new(),
+            created_at: "2026-12-30 00:00:00".into(),
+            updated_at: "2026-12-30 00:01:00".into(),
+        })
+        .unwrap();
+
+    let admin_p = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: Vec::new(),
+    };
+    let axum::Json(dash) = dashboard_handler(
+        State(state.clone()),
+        Extension(admin_p.clone()),
+        Query(DashboardQuery { days: Some(7) }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dash["omni_summary"]["inboxes_total"], 1);
+    assert_eq!(dash["omni_summary"]["open_conversations"], 1);
+    assert_eq!(dash["omni_summary"]["unassigned_conversations"], 1);
+    assert_eq!(dash["omni_summary"]["unread_messages"], 3);
+    assert_eq!(dash["omni_summary"]["avg_csat"], 5.0);
+    assert!(dash["phone_resolve_summary"]["matched"].as_u64().unwrap() >= 2);
+
+    // Batch assign + resolve via batch_update_omni_conversations_handler
+    let axum::Json(b1) = batch_update_omni_conversations_handler(
+        State(state.clone()),
+        Extension(admin_p.clone()),
+        axum::Json(BatchUpdateOmniConversationsReq {
+            ids: vec!["oconv_1".into()],
+            action: "assign".into(),
+            value: "agent_tom".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(b1["updated"], 1);
+    let axum::Json(b2) = batch_update_omni_conversations_handler(
+        State(state.clone()),
+        Extension(admin_p),
+        axum::Json(BatchUpdateOmniConversationsReq {
+            ids: vec!["oconv_1".into()],
+            action: "resolve".into(),
+            value: String::new(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(b2["updated"], 1);
+    let updated_conv = storage.get_omni_conversation("oconv_1").unwrap().unwrap();
+    assert_eq!(updated_conv.assignee, "agent_tom");
+    assert_eq!(updated_conv.status, "resolved");
+    assert_eq!(updated_conv.unread_count, 0);
+
+    // System diagnostics Check #11 (omni_channels_health)
+    let diag_none = evaluate_system_diagnostics(&SystemDiagnosticsInput::default());
+    assert!(!diag_none.checks.iter().any(|c| c.key == "omni_channels_health"));
+    let diag_err = evaluate_system_diagnostics(&SystemDiagnosticsInput {
+        omni_total_inboxes: 2,
+        omni_error_inboxes: 1,
+        omni_unassigned_open: 2,
+        omni_unread_messages: 4,
+        ..Default::default()
+    });
+    assert_eq!(
+        diag_err
+            .checks
+            .iter()
+            .find(|c| c.key == "omni_channels_health")
+            .unwrap()
+            .level,
+        "error"
+    );
+    let diag_warn = evaluate_system_diagnostics(&SystemDiagnosticsInput {
+        omni_total_inboxes: 2,
+        omni_error_inboxes: 0,
+        omni_unassigned_open: 4,
+        omni_unread_messages: 8,
+        ..Default::default()
+    });
+    assert_eq!(
+        diag_warn
+            .checks
+            .iter()
+            .find(|c| c.key == "omni_channels_health")
+            .unwrap()
+            .level,
+        "warn"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_wave4_executive_report_csv_md_and_prometheus_omni_phone_resolve_parity() {
+    use crate::api::system::logs_backup::{SystemMetricsSnapshot, format_prometheus_metrics};
+    use crate::api::system::{
+        compute_risk_attribution_report, render_executive_report_csv,
+        render_executive_report_markdown,
+    };
+    use crate::models::{ManagedBotRecord, TaskKind, TaskRecord};
+
+    let now = chrono::NaiveDateTime::parse_from_str("2026-12-30 12:00:00", "%Y-%m-%d %H:%M:%S")
+        .unwrap();
+    let tasks = vec![
+        TaskRecord {
+            id: "t_bc".into(),
+            name: "bc".into(),
+            kind: TaskKind::Broadcast,
+            status: "已完成".into(),
+            config: serde_json::json!({}),
+            total: 10,
+            processed: 10,
+            succeeded: 9,
+            failed: 1,
+            skipped: 0,
+            summary: String::new(),
+            countdown: String::new(),
+            hold_until: 0.0,
+            stats: serde_json::Value::Null,
+            created_at: "2026-12-30 10:00:00".into(),
+            updated_at: "2026-12-30 10:05:00".into(),
+        },
+        TaskRecord {
+            id: "t_pr".into(),
+            name: "pr".into(),
+            kind: TaskKind::PhoneResolve,
+            status: "已完成".into(),
+            config: serde_json::json!({}),
+            total: 20,
+            processed: 20,
+            succeeded: 14,
+            failed: 1,
+            skipped: 5,
+            summary: String::new(),
+            countdown: String::new(),
+            hold_until: 0.0,
+            stats: serde_json::Value::Null,
+            created_at: "2026-12-30 11:00:00".into(),
+            updated_at: "2026-12-30 11:05:00".into(),
+        },
+    ];
+    let bots = vec![ManagedBotRecord {
+        id: "b1".into(),
+        name: "B1".into(),
+        status: "正常".into(),
+        ..Default::default()
+    }];
+    let mut rep = compute_risk_attribution_report(&[], &[], &tasks, &[], &bots, &[], None, 7, now);
+    assert_eq!(rep.channel_summary["broadcast_tasks"], 1);
+    assert_eq!(rep.channel_summary["phone_resolve_tasks"], 1);
+    assert_eq!(rep.channel_summary["phone_resolve_succeeded"], 14);
+    assert_eq!(rep.channel_summary["bots_online"], 1);
+
+    if let Some(obj) = rep.channel_summary.as_object_mut() {
+        obj.insert("omni_inboxes_total".into(), serde_json::json!(3));
+        obj.insert("omni_inboxes_active".into(), serde_json::json!(2));
+        obj.insert("omni_inboxes_error".into(), serde_json::json!(1));
+        obj.insert("omni_open_conversations".into(), serde_json::json!(7));
+        obj.insert("omni_unassigned_conversations".into(), serde_json::json!(2));
+        obj.insert("omni_unread_messages".into(), serde_json::json!(9));
+        obj.insert("omni_avg_csat".into(), serde_json::json!(4.8));
+    }
+
+    let md = render_executive_report_markdown(&rep);
+    assert!(md.contains("手机号筛号（转 TG UID）"));
+    assert!(md.contains("全渠道社媒客服"));
+    assert!(md.contains("CSAT 4.8/5"));
+    assert!(md.contains("全渠道社媒客服待办"));
+
+    let csv = render_executive_report_csv(&rep);
+    assert!(csv.contains("channel_kpi,\"broadcast\",1,9,0,1,"));
+    assert!(csv.contains("channel_kpi,\"phone_resolve\",1,14,0,1,"));
+    assert!(csv.contains("channel_kpi,\"bot_matrix\",1,1,0,0,"));
+    assert!(csv.contains("channel_kpi,\"omnichannel\",3,2,0,1,"));
+    assert!(csv.contains("ops_backlog,\"omni_inboxes_error\",1,"));
+
+    let prom = format_prometheus_metrics(&SystemMetricsSnapshot {
+        omni_inboxes_total: 4,
+        omni_inboxes_error: 1,
+        omni_open_conversations: 12,
+        omni_unassigned_conversations: 3,
+        omni_unread_messages: 19,
+        phone_resolve_checked_total: 500,
+        phone_resolve_matched_total: 210,
+        ..Default::default()
+    });
+    assert!(prom.contains("tghub_omni_inboxes_total{state=\"all\"} 4"));
+    assert!(prom.contains("tghub_omni_inboxes_total{state=\"error\"} 1"));
+    assert!(prom.contains("tghub_omni_conversations_open{scope=\"all\"} 12"));
+    assert!(prom.contains("tghub_omni_conversations_open{scope=\"unassigned\"} 3"));
+    assert!(prom.contains("tghub_omni_unread_messages_total 19"));
+    assert!(prom.contains("tghub_phone_resolve_results_total{outcome=\"checked\"} 500"));
+    assert!(prom.contains("tghub_phone_resolve_results_total{outcome=\"matched\"} 210"));
+
+    // Wave 5: OmniInbox::is_error_status 中文「异常」识别 + Daily Digest 全渠道与筛号段落校验
+    let tmp = std::env::temp_dir().join(format!("tghub_w5_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = crate::storage::Storage::open(
+        tmp.join("panel.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("logs.jsonl"),
+    )
+    .unwrap();
+    let err_inbox = crate::models::OmniInbox {
+        id: "oibx_err".into(),
+        name: "WeCom Err".into(),
+        channel_type: crate::models::OmniChannelType::Wecom,
+        enabled: true,
+        config: crate::models::OmniInboxConfig::default(),
+        tags: Vec::new(),
+        greeting_enabled: false,
+        greeting_message: String::new(),
+        working_hours_enabled: false,
+        working_hours_start: String::new(),
+        working_hours_end: String::new(),
+        out_of_office_message: String::new(),
+        auto_assign_mode: "none".into(),
+        auto_assign_agent: String::new(),
+        ai_auto_reply_enabled: false,
+        ai_prompt: String::new(),
+        kb_categories: Vec::new(),
+        ai_cooldown_secs: 15,
+        status: "异常".into(),
+        last_error: String::new(),
+        last_event_at: String::new(),
+        total_received: 0,
+        total_sent: 0,
+        created_at: "2026-12-30 00:00:00".into(),
+        updated_at: "2026-12-30 00:00:00".into(),
+    };
+    assert!(err_inbox.is_error_status());
+    st.upsert_omni_inbox(&err_inbox).unwrap();
+    st.append_phone_resolve_results(
+        "t_dig_pr",
+        &[crate::models::PhoneResolveResultRecord {
+            phone: "+8613800138111".into(),
+            status: "matched".into(),
+            user_id: Some(77001),
+            access_hash: None,
+            username: "dig_u".into(),
+            name: "Dig".into(),
+            is_premium: false,
+            last_seen_label: String::new(),
+            popular_importers: 0,
+            resolved_by_account_id: "a1".into(),
+            resolved_by_account_label: "+1".into(),
+            note: "ok".into(),
+            resolved_at: "2026-12-30 00:00:00".into(),
+        }],
+    )
+    .unwrap();
+    let (_title, body) = crate::notify::build_daily_digest_report(&st).unwrap();
+    assert!(body.contains("全渠道社媒客服：共 1 个渠道（在线 0 / 异常 1）"));
+    assert!(body.contains("手机号筛号留存：已检测 1 个号码，命中 TG 1 个"));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_wave6_omni_filters_contacts_csv_export_and_op_categories() {
+    use crate::api::omnichannel::{
+        ListOmniContactsQuery, ListOmniConversationsQuery, export_omni_contacts_handler,
+        list_omni_contacts_handler, list_omni_conversations_handler,
+    };
+    use crate::auth::{AuthPrincipal, role_allows_route};
+    use crate::models::{
+        OmniChannelType, OmniContact, OmniContactInbox, OmniConversation, OmniInbox,
+        OmniInboxConfig,
+    };
+    use crate::storage::classify_op_category;
+    use axum::extract::{Extension, Query, State};
+
+    // 1. classify_op_category recognizes PhoneResolve & Omnichannel operations cleanly
+    assert_eq!(classify_op_category("手机号转 TG UID"), "手机号筛号");
+    assert_eq!(classify_op_category("批量筛号"), "手机号筛号");
+    assert_eq!(classify_op_category("社媒广播 · WA"), "全渠道社媒");
+    assert_eq!(classify_op_category("全渠道回复"), "全渠道社媒");
+    assert_eq!(classify_op_category("批量拉人进群"), "拉人进群");
+
+    // 2. RBAC for GET /api/omni/contacts/export
+    assert!(role_allows_route("admin", "GET", "/api/omni/contacts/export"));
+    assert!(role_allows_route("operator", "GET", "/api/omni/contacts/export"));
+    assert!(role_allows_route("support", "GET", "/api/omni/contacts/export"));
+
+    // 3. Seed inbox, contacts (including formula-injection name), conversations (read + unread, labeled)
+    let tmp = std::env::temp_dir().join(format!("tghub_w6_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = crate::config::AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18360,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "w6-jwt-secret-0123456789abcdef".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 25,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = std::sync::Arc::new(
+        crate::storage::Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    storage
+        .upsert_omni_inbox(&OmniInbox {
+            id: "oibx_w6".into(),
+            name: "LINE Official".into(),
+            channel_type: OmniChannelType::Line,
+            enabled: true,
+            config: OmniInboxConfig::default(),
+            tags: vec!["jp".into()],
+            greeting_enabled: false,
+            greeting_message: String::new(),
+            working_hours_enabled: false,
+            working_hours_start: String::new(),
+            working_hours_end: String::new(),
+            out_of_office_message: String::new(),
+            auto_assign_mode: "none".into(),
+            auto_assign_agent: String::new(),
+            ai_auto_reply_enabled: false,
+            ai_prompt: String::new(),
+            kb_categories: Vec::new(),
+            ai_cooldown_secs: 15,
+            status: "正常".into(),
+            last_error: String::new(),
+            last_event_at: String::new(),
+            total_received: 0,
+            total_sent: 0,
+            created_at: "2026-12-30 00:00:00".into(),
+            updated_at: "2026-12-30 00:00:00".into(),
+        })
+        .unwrap();
+    storage
+        .upsert_omni_contact(&OmniContact {
+            id: "oc_w6_1".into(),
+            name: "=CMD|'/C calc'!A0".into(),
+            phone: "+819012345678".into(),
+            email: "vip@example.com".into(),
+            avatar_url: String::new(),
+            company: "Tokyo Co".into(),
+            tags: vec!["大单".into()],
+            note: "高意向".into(),
+            crm_status: "converted".into(),
+            custom_attributes: std::collections::HashMap::new(),
+            created_at: "2026-12-30 00:00:00".into(),
+            updated_at: "2026-12-30 00:00:00".into(),
+        })
+        .unwrap();
+    storage
+        .merge_omni_contact_inboxes_batch(vec![OmniContactInbox {
+            id: "oci_w6_1".into(),
+            contact_id: "oc_w6_1".into(),
+            inbox_id: "oibx_w6".into(),
+            channel_type: OmniChannelType::Line,
+            source_id: "line_u1".into(),
+            handle: String::new(),
+            created_at: "2026-12-30 00:00:00".into(),
+            updated_at: "2026-12-30 00:00:00".into(),
+        }])
+        .unwrap();
+    storage
+        .upsert_omni_conversation(&OmniConversation {
+            id: "oconv_w6_unread".into(),
+            inbox_id: "oibx_w6".into(),
+            contact_id: "oc_w6_1".into(),
+            contact_inbox_id: "oci_w6_1".into(),
+            channel_type: OmniChannelType::Line,
+            source_id: "line_u1".into(),
+            status: "open".into(),
+            priority: "urgent".into(),
+            assignee: String::new(),
+            labels: vec!["报价".into(), "大单".into()],
+            unread_count: 2,
+            snooze_until: String::new(),
+            last_message_preview: "urgent".into(),
+            last_message_at: "2026-12-30 01:00:00".into(),
+            last_incoming_at: "2026-12-30 01:00:00".into(),
+            first_reply_at: String::new(),
+            last_ai_replied_at: 0,
+            csat_rating: None,
+            csat_feedback: String::new(),
+            created_at: "2026-12-30 00:00:00".into(),
+            updated_at: "2026-12-30 01:00:00".into(),
+        })
+        .unwrap();
+    storage
+        .upsert_omni_conversation(&OmniConversation {
+            id: "oconv_w6_read".into(),
+            inbox_id: "oibx_w6".into(),
+            contact_id: "oc_w6_1".into(),
+            contact_inbox_id: "oci_w6_1".into(),
+            channel_type: OmniChannelType::Line,
+            source_id: "line_u2".into(),
+            status: "open".into(),
+            priority: "low".into(),
+            assignee: "admin".into(),
+            labels: vec!["售后".into()],
+            unread_count: 0,
+            snooze_until: String::new(),
+            last_message_preview: "done".into(),
+            last_message_at: "2026-12-30 00:30:00".into(),
+            last_incoming_at: "2026-12-30 00:30:00".into(),
+            first_reply_at: "2026-12-30 00:31:00".into(),
+            last_ai_replied_at: 0,
+            csat_rating: None,
+            csat_feedback: String::new(),
+            created_at: "2026-12-30 00:00:00".into(),
+            updated_at: "2026-12-30 00:31:00".into(),
+        })
+        .unwrap();
+
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = std::sync::Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = crate::tasks::TaskManager::new(
+        std::sync::Arc::clone(&storage),
+        cfg.uploads_dir(),
+        std::sync::Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = crate::api::AppState {
+        config: cfg,
+        storage,
+        tasks,
+        phone_logins: std::sync::Arc::new(crate::PhoneLoginManager::new()),
+        login_limiter: std::sync::Arc::new(crate::auth::LoginRateLimiter::new()),
+        token_version: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let admin_p = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: Vec::new(),
+    };
+
+    // Unread-only filter & available_labels returned
+    let axum::Json(conv_res) = list_omni_conversations_handler(
+        State(state.clone()),
+        Extension(admin_p.clone()),
+        Query(ListOmniConversationsQuery {
+            unread_only: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(conv_res["conversations"].as_array().unwrap().len(), 1);
+    assert_eq!(conv_res["conversations"][0]["id"], "oconv_w6_unread");
+    let labels = conv_res["available_labels"].as_array().unwrap();
+    assert_eq!(labels.len(), 3);
+
+    // Contacts filter by crm_status + latest_conversation_id
+    let axum::Json(c_res) = list_omni_contacts_handler(
+        State(state.clone()),
+        Extension(admin_p.clone()),
+        Query(ListOmniContactsQuery {
+            crm_status: "converted".into(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(c_res["contacts"].as_array().unwrap().len(), 1);
+    assert_eq!(c_res["contacts"][0]["latest_conversation_id"], "oconv_w6_unread");
+
+    // Formula-safe UTF-8 BOM CSV export
+    let resp = export_omni_contacts_handler(
+        State(state),
+        Extension(admin_p),
+        Query(ListOmniContactsQuery {
+            crm_status: "converted".into(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let body_str = String::from_utf8(body_bytes.to_vec()).unwrap();
+    assert!(body_str.starts_with("\u{feff}name,crm_status,"));
+    // Formula injection neutralized with leading apostrophe
+    assert!(body_str.contains("'=CMD|'/C calc'!A0"));
+    assert!(body_str.contains("line:line_u1"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_wave8_web_widget_sdk_macro_template_vars_and_personal_macro_isolation() {
+    use crate::api::omnichannel::{
+        RunOmniMacroReq, render_omni_message_template, run_omni_macro_handler,
+    };
+    use crate::auth::AuthPrincipal;
+    use crate::channels::widget::render_web_widget_embed_js;
+    use crate::models::{
+        OmniChannelType, OmniContact, OmniConversation, OmniInbox, OmniInboxConfig, OmniMacro,
+        OmniMacroAction,
+    };
+    use axum::extract::{Extension, Path, State};
+
+    // 1. WebWidget embed JS includes lead-capture, unread badge, window.AspWidget SDK, and safe JSON escaping
+    let inbox = OmniInbox {
+        id: "oibx_w8".into(),
+        name: "官网咨询".into(),
+        channel_type: OmniChannelType::WebWidget,
+        enabled: true,
+        config: OmniInboxConfig {
+            widget_token: "tok_w8_abcdef123456".into(),
+            widget_title: "Asp <script>alert(1)</script>".into(),
+            ..Default::default()
+        },
+        tags: Vec::new(),
+        greeting_enabled: false,
+        greeting_message: String::new(),
+        working_hours_enabled: false,
+        working_hours_start: String::new(),
+        working_hours_end: String::new(),
+        out_of_office_message: String::new(),
+        auto_assign_mode: "none".into(),
+        auto_assign_agent: String::new(),
+        ai_auto_reply_enabled: false,
+        ai_prompt: String::new(),
+        kb_categories: Vec::new(),
+        ai_cooldown_secs: 15,
+        status: "正常".into(),
+        last_error: String::new(),
+        last_event_at: String::new(),
+        total_received: 0,
+        total_sent: 0,
+        created_at: "2026-12-30 00:00:00".into(),
+        updated_at: "2026-12-30 00:00:00".into(),
+    };
+    let js = render_web_widget_embed_js(&inbox, "https://asp.example.com/");
+    assert!(js.contains("window.AspWidget="));
+    assert!(js.contains("setUser:function"));
+    assert!(js.contains("asp_widget_profile_"));
+    assert!(js.contains("badge.className='badge show'"));
+    assert!(js.contains("hdT.textContent=CFG.title"));
+
+    // 2. render_omni_message_template renders dynamic customer/channel/agent vars + Spintax
+    let contact = OmniContact {
+        id: "oc_w8".into(),
+        name: "张总".into(),
+        phone: "+8613800138999".into(),
+        email: "boss@example.com".into(),
+        avatar_url: String::new(),
+        company: String::new(),
+        tags: Vec::new(),
+        note: String::new(),
+        crm_status: "new".into(),
+        custom_attributes: std::collections::HashMap::new(),
+        created_at: "2026-12-30 00:00:00".into(),
+        updated_at: "2026-12-30 00:00:00".into(),
+    };
+    let rendered = render_omni_message_template(
+        "{您好|你好} {{name}}，已收到您在 {{channel}} 的咨询（{{phone}}），专属顾问 {{agent}} 正在为您跟进！",
+        Some(&contact),
+        &inbox,
+        "alice",
+    );
+    assert!(rendered.starts_with("您好 张总") || rendered.starts_with("你好 张总"));
+    assert!(rendered.contains("+8613800138999"));
+    assert!(rendered.contains("专属顾问 alice"));
+    assert!(!rendered.contains("{{"));
+
+    // 3. Personal macro privacy isolation: support_b cannot execute support_a's personal macro
+    let tmp = std::env::temp_dir().join(format!("tghub_w8_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = crate::config::AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18362,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "w8-jwt-secret-0123456789abcdef".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 25,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = std::sync::Arc::new(
+        crate::storage::Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    storage.upsert_omni_inbox(&inbox).unwrap();
+    storage.upsert_omni_contact(&contact).unwrap();
+    storage
+        .upsert_omni_conversation(&OmniConversation {
+            id: "oconv_w8".into(),
+            inbox_id: inbox.id.clone(),
+            contact_id: contact.id.clone(),
+            contact_inbox_id: "oci_w8".into(),
+            channel_type: OmniChannelType::WebWidget,
+            source_id: "wv_1".into(),
+            status: "open".into(),
+            priority: "none".into(),
+            assignee: String::new(),
+            labels: Vec::new(),
+            unread_count: 1,
+            snooze_until: String::new(),
+            last_message_preview: "hi".into(),
+            last_message_at: "2026-12-30 00:00:00".into(),
+            last_incoming_at: "2026-12-30 00:00:00".into(),
+            first_reply_at: String::new(),
+            last_ai_replied_at: 0,
+            csat_rating: None,
+            csat_feedback: String::new(),
+            created_at: "2026-12-30 00:00:00".into(),
+            updated_at: "2026-12-30 00:00:00".into(),
+        })
+        .unwrap();
+    storage
+        .upsert_omni_macro(&OmniMacro {
+            id: "omac_priv_a".into(),
+            name: "Private A".into(),
+            description: String::new(),
+            visibility: "personal".into(),
+            created_by: "support_a".into(),
+            actions: vec![OmniMacroAction {
+                kind: "add_label".into(),
+                value: "secret".into(),
+            }],
+            created_at: "2026-12-30 00:00:00".into(),
+            updated_at: "2026-12-30 00:00:00".into(),
+        })
+        .unwrap();
+
+    let (sse_tx, _rx) = tokio::sync::broadcast::channel(16);
+    let history_pool = std::sync::Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = crate::tasks::TaskManager::new(
+        std::sync::Arc::clone(&storage),
+        cfg.uploads_dir(),
+        std::sync::Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = crate::api::AppState {
+        config: cfg,
+        storage,
+        tasks,
+        phone_logins: std::sync::Arc::new(crate::PhoneLoginManager::new()),
+        login_limiter: std::sync::Arc::new(crate::auth::LoginRateLimiter::new()),
+        token_version: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let support_b = AuthPrincipal {
+        username: "support_b".into(),
+        role: "support".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: Vec::new(),
+    };
+    let err = run_omni_macro_handler(
+        State(state),
+        Extension(support_b),
+        Path("oconv_w8".into()),
+        axum::Json(RunOmniMacroReq {
+            macro_id: "omac_priv_a".into(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("无权执行他人的个人客服宏"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_wave9_direct_list_access_hash_and_e164_phone_support() {
+    use crate::api::direct::evaluate_direct_list_precheck_with_options;
+    use crate::auth::AuthPrincipal;
+    use crate::models::LeadPoolEntry;
+    use crate::tasks::workers::{parse_direct_list_target, parse_direct_list_uid_token};
+
+    // 1. parse_direct_list_target supports uid:...:ah:... & +E164 phones, while still rejecting t.me/+InviteHash
+    assert_eq!(
+        parse_direct_list_target("uid:998877:ah:-123456789:acc:a1").as_deref(),
+        Some("uid:998877:ah:-123456789:acc:a1")
+    );
+    assert_eq!(
+        parse_direct_list_uid_token("uid:998877:ah:-123456789:acc:a1"),
+        Some((998877, Some(-123456789)))
+    );
+    assert_eq!(
+        parse_direct_list_uid_token("123456789"),
+        Some((123456789, None))
+    );
+    assert_eq!(
+        parse_direct_list_target("+86 138-0013-8000").as_deref(),
+        Some("+8613800138000")
+    );
+    assert_eq!(
+        parse_direct_list_target("tel:+1-415-555-2671").as_deref(),
+        Some("+14155552671")
+    );
+    assert_eq!(parse_direct_list_target("https://t.me/+InviteHash"), None);
+    assert_eq!(parse_direct_list_target("+notaphone"), None);
+
+    // 2. evaluate_direct_list_precheck_with_options validates uid:...:ah:... and +phone, cross-checks CRM blacklist
+    let tmp = std::env::temp_dir().join(format!("tghub_w9_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let st = crate::storage::Storage::open(
+        tmp.join("panel.sqlite3"),
+        tmp.join("dedup.sqlite3"),
+        tmp.join("logs.jsonl"),
+    )
+    .unwrap();
+    st.upsert_leads(&[LeadPoolEntry {
+        user_id: 556677,
+        username: String::new(),
+        name: "Phone BL".into(),
+        phone: "+8613800138099".into(),
+        source_group: "pr".into(),
+        source: "phone_resolve".into(),
+        last_seen_label: String::new(),
+        is_premium: false,
+        tag: "手机号筛号".into(),
+        status: "new".into(),
+        note: String::new(),
+        follow_up_count: 0,
+        last_contacted_at: String::new(),
+        last_variant: String::new(),
+        created_at: "2026-12-30 00:00:00".into(),
+        updated_at: "2026-12-30 00:00:00".into(),
+    }])
+    .unwrap();
+    st.dedup_add_blacklist(&[556677]).unwrap();
+
+    let admin_p = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: Vec::new(),
+    };
+    let rep = evaluate_direct_list_precheck_with_options(
+        &st,
+        &admin_p,
+        &[
+            "uid:888001:ah:-445566".into(),
+            "+8613800138000".into(),
+            "+8613800138099".into(), // blacklisted via CRM phone lookup
+            "@alice_ok".into(),
+        ],
+        &[],
+        true,
+        false,
+        false,
+        0,
+    )
+    .unwrap();
+    assert_eq!(rep["invalid_count"], 0);
+    assert_eq!(rep["blacklisted_count"], 1);
+    assert_eq!(
+        crate::tasks::workers::parse_direct_list_uid_token("+8613800138000"),
+        None
+    );
+    let clean: Vec<&str> = rep["clean_targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(clean.len(), 3);
+    assert!(clean.contains(&"uid:888001:ah:-445566"));
+    assert!(clean.contains(&"+8613800138000"));
+    assert!(clean.contains(&"@alice_ok"));
+
+    // 3. Wave 10: Scheduled silent lead follow-up prefers E.164 +phone when username is absent
+    st.upsert_leads(&[LeadPoolEntry {
+        user_id: 667788,
+        username: String::new(),
+        name: "PhoneOnly Silent".into(),
+        phone: "+86 139-0013-9000".into(),
+        source_group: "pr".into(),
+        source: "phone_resolve".into(),
+        last_seen_label: String::new(),
+        is_premium: false,
+        tag: "追单测试".into(),
+        status: "contacted".into(),
+        note: String::new(),
+        follow_up_count: 0,
+        last_contacted_at: "2026-12-20 10:00:00".into(),
+        last_variant: String::new(),
+        created_at: "2026-12-20 09:00:00".into(),
+        updated_at: "2026-12-20 10:00:00".into(),
+    }])
+    .unwrap();
+    let now_dt = chrono::NaiveDateTime::parse_from_str("2026-12-30 12:00:00", "%Y-%m-%d %H:%M:%S")
+        .unwrap();
+    let due_targets = crate::scheduler::select_due_silent_lead_targets_with_options(
+        &st,
+        24,
+        3,
+        "追单测试",
+        50,
+        0,
+        false,
+        "fifo",
+        now_dt,
+    );
+    assert_eq!(due_targets, vec!["+8613900139000".to_string()]);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_wave11_phone_resolve_cascade_delete_and_omni_retry_broadcast_parity() {
+    use crate::api::omnichannel::{
+        BroadcastOmniInboxReq, RunOmniMacroReq, broadcast_omni_inbox_handler,
+        retry_omni_message_handler, run_omni_macro_handler,
+    };
+    use crate::auth::AuthPrincipal;
+    use crate::models::{
+        OmniChannelType, OmniInbox, OmniInboxConfig, OmniMacro, OmniMacroAction, OmniMessage,
+        PhoneResolveResultRecord, TaskKind, TaskRecord,
+    };
+    use axum::extract::{Extension, Path, State};
+    use axum::Json;
+    use std::sync::Arc;
+
+    let tmp = std::env::temp_dir().join(format!("tghub_w11_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = crate::config::AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18371,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "w11-jwt-secret-0123456789abcdef".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 25,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let st = Arc::new(
+        crate::storage::Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _) = tokio::sync::broadcast::channel(32);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = crate::tasks::TaskManager::new(
+        Arc::clone(&st),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = crate::api::AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks: Arc::clone(&tasks),
+        phone_logins: Arc::new(crate::PhoneLoginManager::new()),
+        login_limiter: Arc::new(crate::auth::LoginRateLimiter::new()),
+        token_version: Arc::new(std::sync::atomic::AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+
+    // 1. Task delete & purge_finished_tasks cascade-clean phone_resolve_results_json
+    let mk_pr_task = |id: &str, status: &str| TaskRecord {
+        id: id.into(),
+        name: format!("PR {id}"),
+        kind: TaskKind::PhoneResolve,
+        status: status.into(),
+        total: 1,
+        processed: 1,
+        succeeded: 1,
+        failed: 0,
+        skipped: 0,
+        summary: String::new(),
+        countdown: String::new(),
+        hold_until: 0.0,
+        config: serde_json::json!({}),
+        stats: serde_json::Value::Null,
+        created_at: "2026-12-30 00:00:00".into(),
+        updated_at: "2026-12-30 00:00:00".into(),
+    };
+    let mk_pr_row = |phone: &str| PhoneResolveResultRecord {
+        phone: phone.into(),
+        status: "matched".into(),
+        user_id: Some(901),
+        access_hash: Some("123".into()),
+        username: "u901".into(),
+        name: "U901".into(),
+        is_premium: false,
+        last_seen_label: "近期活跃".into(),
+        popular_importers: 0,
+        resolved_by_account_id: "a1".into(),
+        resolved_by_account_label: "A1".into(),
+        note: String::new(),
+        resolved_at: "2026-12-30 00:00:00".into(),
+    };
+    st.create_task(&mk_pr_task("pr_del_1", "已完成")).unwrap();
+    st.create_task(&mk_pr_task("pr_purge_2", "已完成")).unwrap();
+    st.create_task(&mk_pr_task("pr_keep_3", "已中断，待继续")).unwrap();
+    st.append_phone_resolve_results("pr_del_1", &[mk_pr_row("+8613800138001")])
+        .unwrap();
+    st.append_phone_resolve_results("pr_purge_2", &[mk_pr_row("+8613800138002")])
+        .unwrap();
+    st.append_phone_resolve_results("pr_keep_3", &[mk_pr_row("+8613800138003")])
+        .unwrap();
+
+    tasks.delete_task("pr_del_1").unwrap();
+    assert!(st.list_phone_resolve_results("pr_del_1").unwrap().is_empty());
+
+    let purged_n = tasks.purge_finished_tasks().unwrap();
+    assert_eq!(purged_n, 1);
+    assert!(st.list_phone_resolve_results("pr_purge_2").unwrap().is_empty());
+    assert_eq!(st.list_phone_resolve_results("pr_keep_3").unwrap().len(), 1);
+
+    // 2. Omnichannel failed outgoing message in-place retry + macro stats/unread/audit + broadcast timeline & template rendering
+    let inbox = OmniInbox {
+        id: "inb_w11".into(),
+        name: "官网客服".into(),
+        channel_type: OmniChannelType::WebWidget,
+        enabled: true,
+        config: OmniInboxConfig {
+            widget_token: "w11_tok".into(),
+            ..Default::default()
+        },
+        tags: vec!["vip".into()],
+        greeting_enabled: false,
+        greeting_message: String::new(),
+        working_hours_enabled: false,
+        working_hours_start: "09:00".into(),
+        working_hours_end: "18:00".into(),
+        out_of_office_message: String::new(),
+        auto_assign_mode: "none".into(),
+        auto_assign_agent: String::new(),
+        ai_auto_reply_enabled: false,
+        ai_prompt: String::new(),
+        kb_categories: Vec::new(),
+        ai_cooldown_secs: 30,
+        status: "正常".into(),
+        last_error: String::new(),
+        last_event_at: String::new(),
+        total_received: 0,
+        total_sent: 0,
+        created_at: "2026-12-30 00:00:00".into(),
+        updated_at: "2026-12-30 00:00:00".into(),
+    };
+    st.upsert_omni_inbox(&inbox).unwrap();
+    let (_c, _ci, mut conv, _) = st
+        .resolve_or_create_omni_session(
+            &inbox,
+            "visitor_11",
+            "张总",
+            "",
+            "+8613911112222",
+            "boss@example.com",
+            "",
+        )
+        .unwrap();
+    conv.unread_count = 2;
+    st.upsert_omni_conversation(&conv).unwrap();
+
+    // Seed a failed outgoing message & retry it as support role
+    let failed_msg = OmniMessage {
+        id: "omsg_fail_w11".into(),
+        conversation_id: conv.id.clone(),
+        inbox_id: inbox.id.clone(),
+        message_type: "outgoing".into(),
+        sender_type: "agent".into(),
+        sender_name: "cs_alice".into(),
+        content: "您好，方案已发".into(),
+        attachments: Vec::new(),
+        external_msg_id: String::new(),
+        delivery_status: "failed".into(),
+        error_message: "timeout".into(),
+        created_at: "2026-12-30 00:01:00".into(),
+    };
+    st.append_omni_message(&failed_msg).unwrap();
+
+    let support_p = AuthPrincipal {
+        username: "cs_alice".into(),
+        role: "support".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["vip".into()],
+    };
+    assert!(crate::auth::role_allows_route(
+        "support",
+        "POST",
+        &format!("/api/omni/conversations/{}/messages/{}/retry", conv.id, failed_msg.id)
+    ));
+
+    let Json(retry_res) = retry_omni_message_handler(
+        State(state.clone()),
+        Extension(support_p.clone()),
+        Path((conv.id.clone(), failed_msg.id.clone())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(retry_res["ok"], true);
+    assert_eq!(retry_res["message"]["delivery_status"], "delivered");
+    assert_eq!(retry_res["message"]["error_message"], "");
+    // Re-retrying a delivered message must be rejected
+    assert!(
+        retry_omni_message_handler(
+            State(state.clone()),
+            Extension(support_p.clone()),
+            Path((conv.id.clone(), failed_msg.id.clone())),
+        )
+        .await
+        .is_err()
+    );
+    // Inbox total_sent incremented and conv unread cleared
+    assert_eq!(st.get_omni_inbox(&inbox.id).unwrap().unwrap().total_sent, 1);
+    assert_eq!(st.get_omni_conversation(&conv.id).unwrap().unwrap().unread_count, 0);
+
+    // 3. Macro send_message clears unread, increments inbox.total_sent, and logs audit
+    let mut conv2 = st.get_omni_conversation(&conv.id).unwrap().unwrap();
+    conv2.unread_count = 3;
+    st.upsert_omni_conversation(&conv2).unwrap();
+    st.upsert_omni_macro(&OmniMacro {
+        id: "omac_w11".into(),
+        name: "VIP回访".into(),
+        description: String::new(),
+        visibility: "global".into(),
+        created_by: "admin".into(),
+        actions: vec![OmniMacroAction {
+            kind: "send_message".into(),
+            value: "你好 {{name}}，我是 {{agent}}".into(),
+        }],
+        created_at: "2026-12-30 00:00:00".into(),
+        updated_at: "2026-12-30 00:00:00".into(),
+    })
+    .unwrap();
+    let Json(mac_res) = run_omni_macro_handler(
+        State(state.clone()),
+        Extension(support_p.clone()),
+        Path(conv.id.clone()),
+        Json(RunOmniMacroReq {
+            macro_id: "omac_w11".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mac_res["ok"], true);
+    assert_eq!(st.get_omni_conversation(&conv.id).unwrap().unwrap().unread_count, 0);
+    assert_eq!(st.get_omni_inbox(&inbox.id).unwrap().unwrap().total_sent, 2);
+
+    // 4. Broadcast renders {{name}}, deduplicates target IDs, and logs outgoing bubble into conversation timeline
+    let admin_p = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: Vec::new(),
+    };
+    let Json(bc_res) = broadcast_omni_inbox_handler(
+        State(state.clone()),
+        Extension(admin_p),
+        Path(inbox.id.clone()),
+        Json(BroadcastOmniInboxReq {
+            content: "亲爱的 {{name}}，活动开启".into(),
+            source_ids: vec!["visitor_11".into(), "visitor_11".into()],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bc_res["ok"], true);
+    assert_eq!(bc_res["succeeded"], 1); // deduplicated!
+    assert_eq!(bc_res["timeline_logged"], 1);
+    let msgs = st.list_omni_messages_for_conversation(&conv.id, 50).unwrap();
+    assert!(msgs
+        .iter()
+        .any(|m| m.sender_name.contains("(广播)") && m.content == "亲爱的 张总，活动开启"));
+
+    // 5. Wave 12: WebWidget CSAT submission, list status/rating metadata, embed JS survey + attachment rendering, and Omni SLA overdue detection
+    use crate::api::omnichannel::{
+        WidgetMessagesQuery, WidgetSubmitCsatReq, widget_list_messages_handler,
+        widget_submit_csat_handler,
+    };
+    use axum::extract::Query;
+    use axum::http::HeaderMap;
+
+    let js = crate::channels::widget::render_web_widget_embed_js(&inbox, "https://panel.example.com");
+    assert!(js.contains("/csat"));
+    assert!(js.contains("att-lnk"));
+    assert!(js.contains("conversation_status"));
+
+    let mut conv_done = st.get_omni_conversation(&conv.id).unwrap().unwrap();
+    conv_done.status = "resolved".into();
+    st.upsert_omni_conversation(&conv_done).unwrap();
+
+    let list_resp = widget_list_messages_handler(
+        State(state.clone()),
+        Path("w11_tok".to_string()),
+        Query(WidgetMessagesQuery {
+            source_id: "visitor_11".into(),
+        }),
+        HeaderMap::new(),
+    )
+    .await
+    .unwrap();
+    let list_bytes = axum::body::to_bytes(list_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let list_json: serde_json::Value = serde_json::from_slice(&list_bytes).unwrap();
+    assert_eq!(list_json["conversation_status"], "resolved");
+    assert!(list_json["csat_rating"].is_null());
+
+    // Out-of-range rating rejected
+    assert!(
+        widget_submit_csat_handler(
+            State(state.clone()),
+            Path("w11_tok".to_string()),
+            HeaderMap::new(),
+            Json(WidgetSubmitCsatReq {
+                source_id: "visitor_11".into(),
+                rating: 6,
+                feedback: "invalid".into(),
+            }),
+        )
+        .await
+        .is_err()
+    );
+
+    let csat_resp = widget_submit_csat_handler(
+        State(state.clone()),
+        Path("w11_tok".to_string()),
+        HeaderMap::new(),
+        Json(WidgetSubmitCsatReq {
+            source_id: "visitor_11".into(),
+            rating: 5,
+            feedback: "回复很快很专业".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(csat_resp.status(), axum::http::StatusCode::OK);
+    let conv_after_csat = st.get_omni_conversation(&conv.id).unwrap().unwrap();
+    assert_eq!(conv_after_csat.csat_rating, Some(5));
+    assert_eq!(conv_after_csat.csat_feedback, "回复很快很专业");
+
+    // SLA overdue detection
+    let mut c_overdue = conv_after_csat.clone();
+    c_overdue.id = "oconv_sla_overdue".into();
+    c_overdue.status = "open".into();
+    c_overdue.unread_count = 2;
+    c_overdue.last_incoming_at = "2026-12-30 10:00:00".into();
+    let mut c_fresh = c_overdue.clone();
+    c_fresh.id = "oconv_sla_fresh".into();
+    c_fresh.last_incoming_at = "2026-12-30 10:40:00".into();
+    let now_sla =
+        chrono::NaiveDateTime::parse_from_str("2026-12-30 10:45:00", "%Y-%m-%d %H:%M:%S").unwrap();
+    let overdue_list = crate::scheduler::find_overdue_omni_conversations(
+        &[conv_after_csat, c_overdue.clone(), c_fresh],
+        now_sla,
+        30,
+        &std::collections::HashSet::new(),
+    );
+    assert_eq!(overdue_list.len(), 1);
+    assert_eq!(overdue_list[0].0.id, "oconv_sla_overdue");
+    assert_eq!(overdue_list[0].1, 45);
+    // Dedup suppresses repeated notification for same last_incoming_at
+    let mut seen_sla = std::collections::HashSet::new();
+    seen_sla.insert(crate::scheduler::omni_sla_dedup_key(&c_overdue));
+    let overdue_after = crate::scheduler::find_overdue_omni_conversations(
+        &[c_overdue],
+        now_sla,
+        30,
+        &seen_sla,
+    );
+    assert!(overdue_after.is_empty());
+
+    // 6. Wave 13: Diagnostics Check #11 SLA overdue escalation & Prometheus scope="sla_overdue" metric
+    let diag_sla = crate::api::system::evaluate_system_diagnostics(
+        &crate::api::system::SystemDiagnosticsInput {
+            omni_total_inboxes: 1,
+            omni_error_inboxes: 0,
+            omni_unassigned_open: 1,
+            omni_unread_messages: 2,
+            omni_sla_overdue: 2,
+            ..Default::default()
+        },
+    );
+    let chk_sla = diag_sla
+        .checks
+        .iter()
+        .find(|c| c.key == "omni_channels_health")
+        .unwrap();
+    assert_eq!(chk_sla.level, "warn");
+    assert!(chk_sla.summary.contains("超 30 分钟未回复"));
+
+    let prom_sla = crate::api::system::logs_backup::format_prometheus_metrics(
+        &crate::api::system::logs_backup::SystemMetricsSnapshot {
+            omni_open_conversations: 5,
+            omni_unassigned_conversations: 2,
+            omni_sla_overdue_conversations: 3,
+            ..Default::default()
+        },
+    );
+    assert!(prom_sla.contains("tghub_omni_conversations_open{scope=\"sla_overdue\"} 3"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_wave15_omnichannel_webhook_security_and_qq_wecom_protocol_parity() {
+    use crate::channels::verify_and_parse_webhook;
+    use crate::models::{OmniChannelType, OmniInbox, OmniInboxConfig};
+    use axum::http::{HeaderMap, HeaderValue};
+    use std::collections::HashMap;
+
+    let mk_inbox = |ct: OmniChannelType, verify_token: &str| OmniInbox {
+        id: "inb_w15".into(),
+        name: "W15".into(),
+        channel_type: ct,
+        enabled: true,
+        config: OmniInboxConfig {
+            verify_token: verify_token.into(),
+            widget_token: "secret_widget_tok".into(),
+            ..Default::default()
+        },
+        tags: Vec::new(),
+        greeting_enabled: false,
+        greeting_message: String::new(),
+        working_hours_enabled: false,
+        working_hours_start: "09:00".into(),
+        working_hours_end: "18:00".into(),
+        out_of_office_message: String::new(),
+        auto_assign_mode: "none".into(),
+        auto_assign_agent: String::new(),
+        ai_auto_reply_enabled: false,
+        ai_prompt: String::new(),
+        kb_categories: Vec::new(),
+        ai_cooldown_secs: 30,
+        status: "正常".into(),
+        last_error: String::new(),
+        last_event_at: String::new(),
+        total_received: 0,
+        total_sent: 0,
+        created_at: "2026-12-30 00:00:00".into(),
+        updated_at: "2026-12-30 00:00:00".into(),
+    };
+
+    // 1. WebWidget MUST be rejected on generic /webhooks/channels/{id}
+    let widget_inb = mk_inbox(OmniChannelType::WebWidget, "");
+    let w_body = br#"{"source_id":"attacker","content":"spoof"}"#;
+    assert!(verify_and_parse_webhook(&widget_inb, &HeaderMap::new(), &HashMap::new(), w_body).is_err());
+
+    // 2. WeCom JSON bridge MUST enforce verify_token when configured (prevents XML signature bypass)
+    let wecom_inb = mk_inbox(OmniChannelType::Wecom, "wecom_sec_123");
+    let wc_json = br#"{"userid":"u1","content":"hello"}"#;
+    assert!(verify_and_parse_webhook(&wecom_inb, &HeaderMap::new(), &HashMap::new(), wc_json).is_err());
+    let mut hdrs = HeaderMap::new();
+    hdrs.insert("x-inbox-token", HeaderValue::from_static("wecom_sec_123"));
+    let parsed_wc = verify_and_parse_webhook(&wecom_inb, &hdrs, &HashMap::new(), wc_json).unwrap();
+    assert_eq!(parsed_wc.len(), 1);
+    assert_eq!(parsed_wc[0].source_id, "u1");
+
+    // 2b. WeCom XML location & link parsing
+    let wecom_xml_inb = mk_inbox(OmniChannelType::Wecom, "");
+    let xml_loc = r#"<xml><FromUserName><![CDATA[wx_u2]]></FromUserName><MsgType><![CDATA[location]]></MsgType><Label><![CDATA[深圳市南山区]]></Label><MsgId>88</MsgId></xml>"#.as_bytes();
+    let parsed_loc =
+        verify_and_parse_webhook(&wecom_xml_inb, &HeaderMap::new(), &HashMap::new(), xml_loc)
+            .unwrap();
+    assert_eq!(parsed_loc[0].content, "[位置] 深圳市南山区");
+
+    // 3. QQ OneBot v11 JSON array-segment format (NapCat/LLOneBot default) without raw_message
+    let ob_inb = mk_inbox(OmniChannelType::QqOnebot, "");
+    let ob_body = r#"{
+        "post_type": "message",
+        "message_type": "group",
+        "group_id": 998877,
+        "user_id": 12345,
+        "message_id": 555,
+        "sender": {"nickname": "小王"},
+        "message": [
+            {"type": "at", "data": {"qq": "10001"}},
+            {"type": "text", "data": {"text": "帮查一下订单"}},
+            {"type": "image", "data": {"url": "https://img.example.com/a.png", "file": "a.png"}}
+        ]
+    }"#.as_bytes();
+    let parsed_ob =
+        verify_and_parse_webhook(&ob_inb, &HeaderMap::new(), &HashMap::new(), ob_body).unwrap();
+    assert_eq!(parsed_ob.len(), 1);
+    assert_eq!(parsed_ob[0].source_id, "group:998877");
+    assert!(parsed_ob[0].content.contains("小王: @10001 帮查一下订单"));
+    assert_eq!(parsed_ob[0].attachments.len(), 1);
+    assert_eq!(parsed_ob[0].attachments[0].kind, "image");
+    assert_eq!(parsed_ob[0].attachments[0].url, "https://img.example.com/a.png");
+
+    // 4. QQ Official Bot inbound attachments parsing (image-only message with protocol-relative URL)
+    let qq_inb = mk_inbox(OmniChannelType::QqOfficial, "");
+    let qq_body = r#"{
+        "t": "C2C_MESSAGE_CREATE",
+        "d": {
+            "id": "qq_msg_1",
+            "content": "",
+            "author": {"user_openid": "OPENID_ABC12345"},
+            "attachments": [
+                {"content_type": "image/png", "filename": "receipt.png", "url": "//cdn.qq.com/receipt.png"}
+            ]
+        }
+    }"#.as_bytes();
+    let parsed_qq =
+        verify_and_parse_webhook(&qq_inb, &HeaderMap::new(), &HashMap::new(), qq_body).unwrap();
+    assert_eq!(parsed_qq.len(), 1);
+    assert_eq!(parsed_qq[0].source_id, "OPENID_ABC12345");
+    assert_eq!(parsed_qq[0].content, "[QQ 图片]");
+    assert_eq!(parsed_qq[0].attachments.len(), 1);
+    assert_eq!(parsed_qq[0].attachments[0].url, "https://cdn.qq.com/receipt.png");
+
+    // 5. Wave 16: Invite fallback DM template rendering ({{group}} / {{group_url}})
+    let dm_rendered = crate::tasks::workers::render_invite_fallback_dm_text(
+        "欢迎加入 {{group}}：{{group_url}}",
+        "@vip_club",
+    );
+    assert_eq!(dm_rendered, "欢迎加入 @vip_club：https://t.me/vip_club");
+}
+
+#[tokio::test]
+async fn test_wave17_omni_analytics_and_global_phone_resolve_directory() {
+    use crate::api::growth::{SearchPhoneResolveDirQuery, search_phone_resolve_directory_handler};
+    use crate::api::omnichannel::omni_analytics_handler;
+    use crate::auth::{AuthPrincipal, role_allows_route};
+    use crate::models::{
+        OmniChannelType, OmniConversation, OmniInbox, OmniInboxConfig, PhoneResolveResultRecord,
+    };
+    use axum::extract::{Extension, Query, State};
+    use axum::Json;
+    use std::sync::Arc;
+
+    assert!(role_allows_route("support", "GET", "/api/omni/analytics"));
+    assert!(role_allows_route("operator", "GET", "/api/growth/phone-resolve/search"));
+
+    let tmp = std::env::temp_dir().join(format!("tghub_w17_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = crate::config::AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18377,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "w17-jwt-secret-0123456789abcdef".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 25,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let st = Arc::new(
+        crate::storage::Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = crate::tasks::TaskManager::new(
+        Arc::clone(&st),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = crate::api::AppState {
+        config: cfg,
+        storage: Arc::clone(&st),
+        tasks,
+        phone_logins: Arc::new(crate::PhoneLoginManager::new()),
+        login_limiter: Arc::new(crate::auth::LoginRateLimiter::new()),
+        token_version: Arc::new(std::sync::atomic::AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+
+    // 1. Seed 2 omnichannel conversations with FRT & CSAT for analytics
+    let inbox = OmniInbox {
+        id: "inb_w17".into(),
+        name: "WhatsApp 销售".into(),
+        channel_type: OmniChannelType::Whatsapp,
+        enabled: true,
+        config: OmniInboxConfig::default(),
+        tags: vec!["sales".into()],
+        greeting_enabled: false,
+        greeting_message: String::new(),
+        working_hours_enabled: false,
+        working_hours_start: "09:00".into(),
+        working_hours_end: "18:00".into(),
+        out_of_office_message: String::new(),
+        auto_assign_mode: "none".into(),
+        auto_assign_agent: String::new(),
+        ai_auto_reply_enabled: false,
+        ai_prompt: String::new(),
+        kb_categories: Vec::new(),
+        ai_cooldown_secs: 30,
+        status: "正常".into(),
+        last_error: String::new(),
+        last_event_at: String::new(),
+        total_received: 12,
+        total_sent: 10,
+        created_at: "2026-12-30 09:00:00".into(),
+        updated_at: "2026-12-30 09:00:00".into(),
+    };
+    st.upsert_omni_inbox(&inbox).unwrap();
+    st.upsert_omni_conversation(&OmniConversation {
+        id: "c_w17_1".into(),
+        inbox_id: "inb_w17".into(),
+        channel_type: OmniChannelType::Whatsapp,
+        contact_id: "ct_1".into(),
+        contact_inbox_id: "ci_1".into(),
+        source_id: "8613800001111".into(),
+        status: "resolved".into(),
+        priority: "high".into(),
+        assignee: "alice".into(),
+        labels: Vec::new(),
+        unread_count: 0,
+        snooze_until: String::new(),
+        first_reply_at: "2026-12-30 10:02:00".into(), // 120s FRT
+        last_incoming_at: "2026-12-30 10:00:00".into(),
+        last_message_at: "2026-12-30 10:05:00".into(),
+        last_message_preview: "ok".into(),
+        last_ai_replied_at: 0,
+        csat_rating: Some(5),
+        csat_feedback: String::new(),
+        created_at: "2026-12-30 10:00:00".into(),
+        updated_at: "2026-12-30 10:05:00".into(),
+    })
+    .unwrap();
+    st.upsert_omni_conversation(&OmniConversation {
+        id: "c_w17_2".into(),
+        inbox_id: "inb_w17".into(),
+        channel_type: OmniChannelType::Whatsapp,
+        contact_id: "ct_2".into(),
+        contact_inbox_id: "ci_2".into(),
+        source_id: "8613800002222".into(),
+        status: "open".into(),
+        priority: "none".into(),
+        assignee: "alice".into(),
+        labels: Vec::new(),
+        unread_count: 1,
+        snooze_until: String::new(),
+        first_reply_at: "2026-12-30 10:04:00".into(), // 240s FRT -> avg = 180s
+        last_incoming_at: "2026-12-30 10:00:00".into(),
+        last_message_at: "2026-12-30 10:04:00".into(),
+        last_message_preview: "hi".into(),
+        last_ai_replied_at: 0,
+        csat_rating: Some(4),
+        csat_feedback: String::new(),
+        created_at: "2026-12-30 10:00:00".into(),
+        updated_at: "2026-12-30 10:04:00".into(),
+    })
+    .unwrap();
+
+    let admin_p = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: Vec::new(),
+    };
+    let Json(an) = omni_analytics_handler(State(state.clone()), Extension(admin_p.clone()))
+        .await
+        .unwrap();
+    assert_eq!(an["summary"]["total_conversations"], 2);
+    assert_eq!(an["summary"]["resolved_conversations"], 1);
+    assert_eq!(an["summary"]["resolution_rate_pct"], 50.0);
+    assert_eq!(an["summary"]["avg_first_reply_secs"], 180);
+    assert_eq!(an["summary"]["avg_csat"], 4.5);
+    assert_eq!(an["agents"][0]["agent"], "alice");
+    assert_eq!(an["agents"][0]["resolved"], 1);
+
+    // 2. Global PhoneResolve cross-task directory deduplication (matched beats failed/not_found)
+    let mk_row = |phone: &str, status: &str, uid: Option<i64>, uname: &str, ts: &str| {
+        PhoneResolveResultRecord {
+            phone: phone.into(),
+            status: status.into(),
+            user_id: uid,
+            access_hash: uid.map(|_| "999".into()),
+            username: uname.into(),
+            name: if uid.is_some() { "Alice".into() } else { String::new() },
+            is_premium: false,
+            last_seen_label: "在线".into(),
+            popular_importers: 0,
+            resolved_by_account_id: "a1".into(),
+            resolved_by_account_label: "A1".into(),
+            note: String::new(),
+            resolved_at: ts.into(),
+        }
+    };
+    st.append_phone_resolve_results(
+        "pr_t1",
+        &[
+            mk_row("+8613800138001", "failed", None, "", "2026-12-30 09:00:00"),
+            mk_row("+8613800138002", "not_found", None, "", "2026-12-30 09:00:00"),
+        ],
+    )
+    .unwrap();
+    st.append_phone_resolve_results(
+        "pr_t2",
+        &[
+            mk_row("+8613800138001", "matched", Some(777001), "alice_tg", "2026-12-30 10:00:00"),
+        ],
+    )
+    .unwrap();
+
+    let Json(dir_all) = search_phone_resolve_directory_handler(
+        State(state.clone()),
+        Extension(admin_p.clone()),
+        Query(SearchPhoneResolveDirQuery::default()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dir_all["summary"]["total"], 2);
+    assert_eq!(dir_all["summary"]["matched"], 1);
+    assert_eq!(dir_all["summary"]["not_found"], 1);
+    assert_eq!(dir_all["summary"]["failed"], 0); // failed superseded by matched!
+
+    let Json(dir_q) = search_phone_resolve_directory_handler(
+        State(state),
+        Extension(admin_p),
+        Query(SearchPhoneResolveDirQuery {
+            q: "alice_tg".into(),
+            filter: "matched".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dir_q["results"].as_array().unwrap().len(), 1);
+    assert_eq!(dir_q["results"][0]["user_id"], 777001);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_wave18_global_phone_dir_crm_sync_and_omni_intent_triage() {
+    use crate::api::growth::{
+        export_phone_resolve_results_handler, save_phone_resolve_to_leads_handler,
+        ExportPhoneResolveQuery, SavePhoneResolveLeadsReq,
+    };
+    use crate::auth::AuthPrincipal;
+    use crate::channels::{
+        classify_omni_inbound_intent, ingest_inbound_messages, ParsedInboundMessage,
+    };
+    use crate::models::{
+        OmniChannelType, OmniInbox, OmniInboxConfig, PhoneResolveResultRecord,
+    };
+    use axum::extract::{Extension, Path, Query, State};
+    use axum::response::IntoResponse;
+    use axum::Json;
+    use std::sync::Arc;
+
+    // 1. 纯函数意向/投诉分类器边界校验（含英文词边界防误报）
+    assert_eq!(
+        classify_omni_inbound_intent("请问这个套餐多少钱，支持 USDT 支付吗？"),
+        Some(("high", "高意向"))
+    );
+    assert_eq!(
+        classify_omni_inbound_intent("我要投诉退款，一直没收到货！"),
+        Some(("urgent", "投诉退款"))
+    );
+    assert_eq!(
+        classify_omni_inbound_intent("Please send me the pricing and invoice"),
+        Some(("high", "高意向"))
+    );
+    assert_eq!(
+        classify_omni_inbound_intent("This is a scam, I want a refund now"),
+        Some(("urgent", "投诉退款"))
+    );
+    assert_eq!(classify_omni_inbound_intent("你好，今天天气不错"), None);
+    assert_eq!(
+        classify_omni_inbound_intent("His capricious mood passed by the buoy"),
+        None
+    );
+
+    let tmp = std::env::temp_dir().join(format!("tg_wave18_test_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = crate::config::AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18378,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "w18-jwt-secret-0123456789abcdef".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 25,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        crate::storage::Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _) = tokio::sync::broadcast::channel(32);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = crate::tasks::TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = crate::api::AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(crate::PhoneLoginManager::new()),
+        login_limiter: Arc::new(crate::auth::LoginRateLimiter::new()),
+        token_version: Arc::new(std::sync::atomic::AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+
+    // 2. 全局历史筛号库 __ALL__ 导出（CSV/UIDs + q 关键词过滤）与跨任务一键入 CRM
+    let now = now_str();
+    let mk_row = |phone: &str, status: &str, uid: Option<i64>, uname: &str, ts: &str| {
+        PhoneResolveResultRecord {
+            phone: phone.into(),
+            status: status.into(),
+            user_id: uid,
+            access_hash: uid.map(|u| (u * 7).to_string()),
+            username: uname.into(),
+            name: format!("User {uname}"),
+            is_premium: false,
+            last_seen_label: "近期活跃".into(),
+            popular_importers: 0,
+            resolved_by_account_id: "acc1".into(),
+            resolved_by_account_label: "号1".into(),
+            note: String::new(),
+            resolved_at: ts.into(),
+        }
+    };
+    storage
+        .append_phone_resolve_results(
+            "pr_w18_a",
+            &[
+                mk_row("+8613900001111", "failed", None, "", "2026-12-30 08:00:00"),
+                mk_row("+8613900002222", "matched", Some(888002), "bob_tg", "2026-12-30 08:01:00"),
+            ],
+        )
+        .unwrap();
+    storage
+        .append_phone_resolve_results(
+            "pr_w18_b",
+            &[mk_row(
+                "+8613900001111",
+                "matched",
+                Some(888001),
+                "alice_vip",
+                "2026-12-30 09:00:00",
+            )],
+        )
+        .unwrap();
+
+    let admin_p = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: Vec::new(),
+    };
+
+    // __ALL__ 导出纯 UID（带关键字 q=alice 过滤）
+    let resp_uids = export_phone_resolve_results_handler(
+        State(state.clone()),
+        Extension(admin_p.clone()),
+        Path("__ALL__".to_string()),
+        Query(ExportPhoneResolveQuery {
+            format: Some("uids".into()),
+            filter: Some("matched".into()),
+            q: Some("alice".into()),
+        }),
+    )
+    .await
+    .unwrap()
+    .into_response();
+    let uids_bytes = axum::body::to_bytes(resp_uids.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&uids_bytes).trim(), "888001");
+
+    // __ALL__ 一键同步去重匹配档案至 CRM（两批合计 2 个去重已注册用户）
+    let Json(crm_res) = save_phone_resolve_to_leads_handler(
+        State(state.clone()),
+        Extension(admin_p),
+        Path("__ALL__".to_string()),
+        Json(SavePhoneResolveLeadsReq {
+            tag: "全局历史筛号".into(),
+            phones: Vec::new(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(crm_res["saved"], 2);
+    let leads = storage.list_leads(None, None, None, 100).unwrap();
+    assert_eq!(leads.len(), 2);
+
+    // 3. 全渠道入站智能分诊：普通消息不提权 -> 报价消息升 high + 高意向 -> 投诉消息升 urgent + 投诉退款 -> 后续报价不降级
+    let inbox = OmniInbox {
+        id: "inb_w18".into(),
+        name: "官网客服".into(),
+        channel_type: OmniChannelType::CustomApi,
+        enabled: true,
+        config: OmniInboxConfig::default(),
+        greeting_enabled: false,
+        greeting_message: String::new(),
+        ai_auto_reply_enabled: false,
+        ai_prompt: String::new(),
+        ai_cooldown_secs: 60,
+        kb_categories: Vec::new(),
+        auto_assign_mode: "none".into(),
+        auto_assign_agent: String::new(),
+        working_hours_enabled: false,
+        working_hours_start: "09:00".into(),
+        working_hours_end: "18:00".into(),
+        out_of_office_message: String::new(),
+        tags: Vec::new(),
+        status: "正常".into(),
+        last_error: String::new(),
+        last_event_at: String::new(),
+        total_received: 0,
+        total_sent: 0,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    storage.upsert_omni_inbox(&inbox).unwrap();
+
+    let (_n, conv_id) = ingest_inbound_messages(
+        &state,
+        &inbox,
+        vec![ParsedInboundMessage {
+            source_id: "cust_w18".into(),
+            display_name: "王先生".into(),
+            content: "你好，在吗？".into(),
+            external_msg_id: "m1".into(),
+            ..Default::default()
+        }],
+    )
+    .await
+    .unwrap();
+    let cid = conv_id.unwrap();
+    let c1 = storage.get_omni_conversation(&cid).unwrap().unwrap();
+    assert_eq!(c1.priority, "none");
+    assert!(c1.labels.is_empty());
+
+    let _ = ingest_inbound_messages(
+        &state,
+        &inbox,
+        vec![ParsedInboundMessage {
+            source_id: "cust_w18".into(),
+            display_name: "王先生".into(),
+            content: "请问企业版多少钱，发一下报价".into(),
+            external_msg_id: "m2".into(),
+            ..Default::default()
+        }],
+    )
+    .await
+    .unwrap();
+    let c2 = storage.get_omni_conversation(&cid).unwrap().unwrap();
+    assert_eq!(c2.priority, "high");
+    assert!(c2.labels.iter().any(|l| l == "高意向"));
+
+    let _ = ingest_inbound_messages(
+        &state,
+        &inbox,
+        vec![ParsedInboundMessage {
+            source_id: "cust_w18".into(),
+            display_name: "王先生".into(),
+            content: "怎么扣款了没开通，我要申请退款投诉！".into(),
+            external_msg_id: "m3".into(),
+            ..Default::default()
+        }],
+    )
+    .await
+    .unwrap();
+    let c3 = storage.get_omni_conversation(&cid).unwrap().unwrap();
+    assert_eq!(c3.priority, "urgent");
+    assert!(c3.labels.iter().any(|l| l == "投诉退款"));
+
+    // 再次发送询价不应把 urgent 降回 high
+    let _ = ingest_inbound_messages(
+        &state,
+        &inbox,
+        vec![ParsedInboundMessage {
+            source_id: "cust_w18".into(),
+            display_name: "王先生".into(),
+            content: "另外顺便问一下续费价格".into(),
+            external_msg_id: "m4".into(),
+            ..Default::default()
+        }],
+    )
+    .await
+    .unwrap();
+    let c4 = storage.get_omni_conversation(&cid).unwrap().unwrap();
+    assert_eq!(c4.priority, "urgent");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_wave19_omni_snooze_validation_mark_unread_and_inviter_spread_mode() {
+    use crate::api::omnichannel::{
+        batch_update_omni_conversations_handler, normalize_omni_snooze_until,
+        update_omni_conversation_handler, BatchUpdateOmniConversationsReq,
+        UpdateOmniConversationReq,
+    };
+    use crate::auth::AuthPrincipal;
+    use crate::channels::{ingest_inbound_messages, ParsedInboundMessage};
+    use crate::models::{
+        AccountConnection, AccountRecord, AccountRoleProfile, BroadcastTarget, OmniChannelType,
+        OmniInbox, OmniInboxConfig,
+    };
+    use crate::tasks::workers::role_tasks::start_account_role_task;
+    use axum::extract::{Extension, Path, State};
+    use axum::Json;
+    use std::sync::Arc;
+
+    // 1. snooze_until 格式校验与 ISO-8601 'T' 归一化
+    assert_eq!(normalize_omni_snooze_until("").unwrap(), "");
+    assert_eq!(
+        normalize_omni_snooze_until("2026-12-30 09:30").unwrap(),
+        "2026-12-30 09:30"
+    );
+    assert_eq!(
+        normalize_omni_snooze_until("2026-12-30T09:30").unwrap(),
+        "2026-12-30 09:30"
+    );
+    assert_eq!(
+        normalize_omni_snooze_until("2026-12-30T09:30:45").unwrap(),
+        "2026-12-30 09:30"
+    );
+    assert!(normalize_omni_snooze_until("tomorrow morning").is_err());
+    assert!(normalize_omni_snooze_until("2026-99-99 25:99").is_err());
+
+    let tmp = std::env::temp_dir().join(format!("tg_wave19_test_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = crate::config::AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18379,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "w19-jwt-secret-0123456789abcdef".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 25,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        crate::storage::Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _) = tokio::sync::broadcast::channel(32);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = crate::tasks::TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = crate::api::AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks: Arc::clone(&tasks),
+        phone_logins: Arc::new(crate::PhoneLoginManager::new()),
+        login_limiter: Arc::new(crate::auth::LoginRateLimiter::new()),
+        token_version: Arc::new(std::sync::atomic::AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+
+    let now = now_str();
+    let inbox = OmniInbox {
+        id: "inb_w19".into(),
+        name: "客服中心".into(),
+        channel_type: OmniChannelType::CustomApi,
+        enabled: true,
+        config: OmniInboxConfig::default(),
+        greeting_enabled: false,
+        greeting_message: String::new(),
+        ai_auto_reply_enabled: false,
+        ai_prompt: String::new(),
+        ai_cooldown_secs: 60,
+        kb_categories: Vec::new(),
+        auto_assign_mode: "none".into(),
+        auto_assign_agent: String::new(),
+        working_hours_enabled: false,
+        working_hours_start: "09:00".into(),
+        working_hours_end: "18:00".into(),
+        out_of_office_message: String::new(),
+        tags: Vec::new(),
+        status: "正常".into(),
+        last_error: String::new(),
+        last_event_at: String::new(),
+        total_received: 0,
+        total_sent: 0,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    storage.upsert_omni_inbox(&inbox).unwrap();
+    let (_n, conv_id) = ingest_inbound_messages(
+        &state,
+        &inbox,
+        vec![ParsedInboundMessage {
+            source_id: "cust_w19".into(),
+            display_name: "李小姐".into(),
+            content: "你好".into(),
+            external_msg_id: "w19_m1".into(),
+            ..Default::default()
+        }],
+    )
+    .await
+    .unwrap();
+    let cid = conv_id.unwrap();
+    let admin_p = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: Vec::new(),
+    };
+
+    // 2. 非法 snooze_until 拒绝；ISO 'T' 格式规范化并能被到期唤醒器立即唤醒
+    let bad_snooze = update_omni_conversation_handler(
+        State(state.clone()),
+        Extension(admin_p.clone()),
+        Path(cid.clone()),
+        Json(UpdateOmniConversationReq {
+            status: Some("snoozed".into()),
+            priority: None,
+            assignee: None,
+            labels: None,
+            snooze_until: Some("not-a-date".into()),
+            mark_read: None,
+            csat_rating: None,
+            csat_feedback: None,
+        }),
+    )
+    .await;
+    assert!(bad_snooze.is_err());
+
+    let _ = update_omni_conversation_handler(
+        State(state.clone()),
+        Extension(admin_p.clone()),
+        Path(cid.clone()),
+        Json(UpdateOmniConversationReq {
+            status: Some("snoozed".into()),
+            priority: None,
+            assignee: None,
+            labels: None,
+            snooze_until: Some("2020-01-01T08:00".into()),
+            mark_read: Some(true),
+            csat_rating: None,
+            csat_feedback: None,
+        }),
+    )
+    .await
+    .unwrap();
+    let c_snoozed = storage.get_omni_conversation(&cid).unwrap().unwrap();
+    assert_eq!(c_snoozed.snooze_until, "2020-01-01 08:00");
+    assert_eq!(c_snoozed.unread_count, 0);
+    let woken = storage.reopen_due_snoozed_omni_conversations();
+    assert_eq!(woken.len(), 1);
+    assert_eq!(woken[0].1, cid);
+
+    // 3. 手动标为未读（单条 + 批量 mark_unread / mark_read）
+    let _ = update_omni_conversation_handler(
+        State(state.clone()),
+        Extension(admin_p.clone()),
+        Path(cid.clone()),
+        Json(UpdateOmniConversationReq {
+            status: None,
+            priority: None,
+            assignee: None,
+            labels: None,
+            snooze_until: None,
+            mark_read: Some(false),
+            csat_rating: None,
+            csat_feedback: None,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(storage.get_omni_conversation(&cid).unwrap().unwrap().unread_count, 1);
+
+    let Json(br_read) = batch_update_omni_conversations_handler(
+        State(state.clone()),
+        Extension(admin_p.clone()),
+        Json(BatchUpdateOmniConversationsReq {
+            ids: vec![cid.clone()],
+            action: "mark_read".into(),
+            value: String::new(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(br_read["updated"], 1);
+    assert_eq!(storage.get_omni_conversation(&cid).unwrap().unwrap().unread_count, 0);
+
+    let Json(br_unread) = batch_update_omni_conversations_handler(
+        State(state.clone()),
+        Extension(admin_p),
+        Json(BatchUpdateOmniConversationsReq {
+            ids: vec![cid.clone()],
+            action: "mark_unread".into(),
+            value: String::new(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(br_unread["updated"], 1);
+    assert_eq!(storage.get_omni_conversation(&cid).unwrap().unwrap().unread_count, 1);
+
+    // 4. 拉群专员角色 spread（单轮多群均分）模式 + 跨群 30 日账本去重
+    let acc = AccountRecord {
+        id: "acc_w19".into(),
+        session_path: tmp.join("acc_w19.session").to_string_lossy().into_owned(),
+        json_path: tmp.join("acc_w19.json").to_string_lossy().into_owned(),
+        phone: "+8613800001919".into(),
+        fingerprint: "fp_w19".into(),
+        name: "W19 Inviter".into(),
+        username: "u_w19".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: Vec::new(),
+        is_master: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    storage.upsert_account(&acc).unwrap();
+
+    let role = AccountRoleProfile {
+        id: "role_w19_spread".into(),
+        name: "多群均分拉群号".into(),
+        role_type: "inviter".into(),
+        enabled: true,
+        account_ids: vec!["acc_w19".into()],
+        invite_multi_group_mode: "spread".into(),
+        invite_skip_already_invited: true,
+        target_groups: vec![
+            BroadcastTarget {
+                account_id: "acc_w19".into(),
+                account_label: acc.display_label(),
+                group_id: -1001111111,
+                group_title: "交流一群".into(),
+                group_type: "超级群".into(),
+                access_hash: Some(11),
+                peer_kind: "channel".into(),
+                topic_id: None,
+            },
+            BroadcastTarget {
+                account_id: "acc_w19".into(),
+                account_label: acc.display_label(),
+                group_id: -1002222222,
+                group_title: "交流二群".into(),
+                group_type: "超级群".into(),
+                access_hash: Some(22),
+                peer_kind: "channel".into(),
+                topic_id: None,
+            },
+        ],
+        invite_targets: vec!["@already_in_g2".into(), "@fresh_target".into()],
+        ..Default::default()
+    };
+    storage.upsert_account_role(&role).unwrap();
+    // 已在二群拉过的用户在 spread 模式下应被联合账本自动过滤
+    storage
+        .record_role_invite_attempt(&role.id, "-1002222222", "already_in_g2")
+        .unwrap();
+
+    let task = start_account_role_task(&storage, &tasks, &role, "manual", None).unwrap();
+    let _ = tasks.stop_task(&task.id);
+    assert!(task.name.contains("多群均分(2群)"));
+    let gls = task.config["group_links"].as_array().unwrap();
+    assert_eq!(gls.len(), 2);
+    assert_eq!(gls[0], "-1001111111");
+    assert_eq!(gls[1], "-1002222222");
+    let tgts = task.config["targets"].as_array().unwrap();
+    assert_eq!(tgts.len(), 1);
+    assert_eq!(tgts[0], "@fresh_target");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_wave20_omni_delete_cascade_rbac_and_tg_identity_bridge() {
+    use crate::api::omnichannel::{
+        batch_update_omni_conversations_handler, delete_omni_contact_handler,
+        delete_omni_conversation_handler, get_omni_conversation_messages_handler,
+        BatchUpdateOmniConversationsReq,
+    };
+    use crate::auth::{role_allows_route, AuthPrincipal};
+    use crate::channels::{ingest_inbound_messages, ParsedInboundMessage};
+    use crate::models::{
+        LeadPoolEntry, OmniChannelType, OmniInbox, OmniInboxConfig, PhoneResolveResultRecord,
+    };
+    use axum::extract::{Extension, Path, State};
+    use axum::Json;
+    use std::sync::Arc;
+
+    // 1. RBAC 校验：support 严禁 DELETE 全渠道会话与联系人，admin/operator 允许
+    assert!(!role_allows_route("support", "DELETE", "/omni/conversations/c1"));
+    assert!(!role_allows_route("support", "DELETE", "/omni/contacts/ct1"));
+    assert!(role_allows_route("operator", "DELETE", "/omni/conversations/c1"));
+    assert!(role_allows_route("admin", "DELETE", "/omni/contacts/ct1"));
+
+    let tmp = std::env::temp_dir().join(format!("tg_wave20_test_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = crate::config::AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18380,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "w20-jwt-secret-0123456789abcdef".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 25,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        crate::storage::Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let (sse_tx, _) = tokio::sync::broadcast::channel(32);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = crate::tasks::TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = crate::api::AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(crate::PhoneLoginManager::new()),
+        login_limiter: Arc::new(crate::auth::LoginRateLimiter::new()),
+        token_version: Arc::new(std::sync::atomic::AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+
+    let now = now_str();
+    let inbox = OmniInbox {
+        id: "inb_w20".into(),
+        name: "WhatsApp 销售".into(),
+        channel_type: OmniChannelType::Whatsapp,
+        enabled: true,
+        config: OmniInboxConfig::default(),
+        greeting_enabled: false,
+        greeting_message: String::new(),
+        ai_auto_reply_enabled: false,
+        ai_prompt: String::new(),
+        ai_cooldown_secs: 60,
+        kb_categories: Vec::new(),
+        auto_assign_mode: "none".into(),
+        auto_assign_agent: String::new(),
+        working_hours_enabled: false,
+        working_hours_start: "09:00".into(),
+        working_hours_end: "18:00".into(),
+        out_of_office_message: String::new(),
+        tags: Vec::new(),
+        status: "正常".into(),
+        last_error: String::new(),
+        last_event_at: String::new(),
+        total_received: 0,
+        total_sent: 0,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    storage.upsert_omni_inbox(&inbox).unwrap();
+
+    // 预置一条手机号筛号命中记录 + CRM 线索，验证 WhatsApp 会话打开时自动关联 TG 身份
+    storage
+        .append_phone_resolve_results(
+            "pr_w20",
+            &[PhoneResolveResultRecord {
+                phone: "+8613800138999".into(),
+                status: "matched".into(),
+                user_id: Some(9090901),
+                access_hash: Some("555666777".into()),
+                username: "wa_vip_tg".into(),
+                name: "周总".into(),
+                is_premium: true,
+                last_seen_label: "在线".into(),
+                popular_importers: 0,
+                resolved_by_account_id: "acc_w20".into(),
+                resolved_by_account_label: "号W20".into(),
+                note: String::new(),
+                resolved_at: now.clone(),
+            }],
+        )
+        .unwrap();
+    storage
+        .upsert_leads(&[LeadPoolEntry {
+            user_id: 9090901,
+            username: "wa_vip_tg".into(),
+            name: "周总".into(),
+            phone: "+8613800138999".into(),
+            source_group: "手机号筛号".into(),
+            source: "phone_resolve".into(),
+            last_seen_label: "在线".into(),
+            is_premium: true,
+            tag: "大客户".into(),
+            status: "replied".into(),
+            note: String::new(),
+            follow_up_count: 1,
+            last_contacted_at: now.clone(),
+            last_variant: String::new(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        }])
+        .unwrap();
+
+    let (_, conv1_opt) = ingest_inbound_messages(
+        &state,
+        &inbox,
+        vec![ParsedInboundMessage {
+            source_id: "8613800138999".into(),
+            display_name: "周总 WhatsApp".into(),
+            content: "您好，我们聊聊合作".into(),
+            external_msg_id: "wa_m1".into(),
+            ..Default::default()
+        }],
+    )
+    .await
+    .unwrap();
+    let cid1 = conv1_opt.unwrap();
+
+    let (_, conv2_opt) = ingest_inbound_messages(
+        &state,
+        &inbox,
+        vec![ParsedInboundMessage {
+            source_id: "8613900000002".into(),
+            display_name: "测试垃圾号".into(),
+            content: "spam test".into(),
+            external_msg_id: "wa_m2".into(),
+            ..Default::default()
+        }],
+    )
+    .await
+    .unwrap();
+    let cid2 = conv2_opt.unwrap();
+    let contact2_id = storage
+        .get_omni_conversation(&cid2)
+        .unwrap()
+        .unwrap()
+        .contact_id;
+
+    let admin_p = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: Vec::new(),
+    };
+    let support_p = AuthPrincipal {
+        username: "cs1".into(),
+        role: "support".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: Vec::new(),
+    };
+
+    // 2. 验证 WhatsApp 客户无需手工填写 phone 也能通过 source_id 自动关联 Telegram 身份 + CRM 状态
+    let Json(detail) = get_omni_conversation_messages_handler(
+        State(state.clone()),
+        Extension(admin_p.clone()),
+        Path(cid1.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(detail["linked_tg_profile"]["user_id"], 9090901);
+    assert_eq!(detail["linked_tg_profile"]["username"], "wa_vip_tg");
+    assert_eq!(detail["linked_tg_profile"]["access_hash"], "555666777");
+    assert_eq!(detail["linked_tg_profile"]["crm_status"], "replied");
+    assert_eq!(detail["linked_tg_profile"]["source"], "both");
+
+    // 3. support 不能单删或批量删会话/联系人
+    assert!(
+        delete_omni_conversation_handler(
+            State(state.clone()),
+            Extension(support_p.clone()),
+            Path(cid1.clone()),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        batch_update_omni_conversations_handler(
+            State(state.clone()),
+            Extension(support_p.clone()),
+            Json(BatchUpdateOmniConversationsReq {
+                ids: vec![cid1.clone()],
+                action: "delete".into(),
+                value: String::new(),
+            }),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        delete_omni_contact_handler(
+            State(state.clone()),
+            Extension(support_p),
+            Path(contact2_id.clone()),
+        )
+        .await
+        .is_err()
+    );
+
+    // 4. admin 删除单条会话并验证消息级联清空
+    let _ = delete_omni_conversation_handler(
+        State(state.clone()),
+        Extension(admin_p.clone()),
+        Path(cid1.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(storage.get_omni_conversation(&cid1).unwrap().is_none());
+    assert!(storage.list_omni_messages_for_conversation(&cid1, 20).unwrap().is_empty());
+
+    // 5. admin 删除联系人并验证关联会话/渠道身份/消息全部级联清空
+    let _ = delete_omni_contact_handler(
+        State(state.clone()),
+        Extension(admin_p),
+        Path(contact2_id.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(storage.get_omni_contact(&contact2_id).unwrap().is_none());
+    assert!(storage.get_omni_conversation(&cid2).unwrap().is_none());
+    assert!(storage.list_omni_messages_for_conversation(&cid2, 20).unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+

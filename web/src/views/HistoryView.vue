@@ -67,6 +67,7 @@ import {
   type UnifiedInboxItem,
 } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
+import EntityAvatar from '../components/EntityAvatar.vue'
 import ChatComposer from '../components/history/ChatComposer.vue'
 import DialogCrmPanel from '../components/history/DialogCrmPanel.vue'
 import DialogListSidebar from '../components/history/DialogListSidebar.vue'
@@ -74,13 +75,11 @@ import MediaLightbox, { type LightboxPayload } from '../components/history/Media
 import MessageForwardModal from '../components/history/MessageForwardModal.vue'
 import { useEscapeKey } from '../composables/useEscapeKey'
 import { askConfirm, store, toast } from '../stores/app'
+import { resolveDialogAvatarKind } from '../utils/avatarAssets'
 import {
-  avatarTone,
-  dialogAvatarClass,
   dialogTypeLabel,
   extractOtpCode as extractOtpFromMsg,
   formatDayDivider,
-  initialsOf,
   msgClock,
 } from '../utils/chatFormat'
 
@@ -959,12 +958,22 @@ function handoffActiveCustomerToRoleInviter() {
   const uname = (activeDialog.value.username || activeLead.value?.username || '')
     .trim()
     .replace(/^@+/, '')
-  if (!uname) {
-    toast('当前客户未公开 @username，暂无法直接转交拉群专员', 'info')
+  const phoneRaw = (activeLead.value?.phone || '').trim()
+  const target = uname
+    ? `@${uname}`
+    : phoneRaw
+      ? phoneRaw.startsWith('+')
+        ? phoneRaw
+        : `+${phoneRaw}`
+      : activeDialog.value.dialog_id > 0
+        ? String(activeDialog.value.dialog_id)
+        : ''
+  if (!target) {
+    toast('当前会话不是可拉入的个人客户目标', 'info')
     return
   }
   store.rolesDraftInvite = {
-    targets: [`@${uname}`],
+    targets: [target],
     leadTag: activeLead.value?.tag || '',
   }
   emit('navigate', 'roles')
@@ -1003,7 +1012,7 @@ async function jumpToOtherAccountDialog(payload: {
   }
   if (fallbackUsername) {
     try {
-      const res = await api.resolveDialog(accountId, fallbackUsername)
+      const res = await api.resolveAccountDialog(accountId, fallbackUsername)
       if (!isUnmounted && selectedAccountId.value === accountId) {
         await onDialogResolved(res.dialog)
         return
@@ -2812,13 +2821,15 @@ onBeforeUnmount(() => {
 
     <!-- Right Column: Recessed Chat Window + Inline Images + Collapsible Search + Composer -->
     <section class="card flex min-h-[540px] flex-col overflow-hidden lg:col-span-8 lg:h-full">
-      <!-- Clean Empty State -->
+      <!-- Clean Empty State with Studio Avatar Constellation -->
       <div
         v-if="!activeDialog"
         class="flex flex-1 flex-col items-center justify-center bg-[var(--chat-canvas)] p-8 text-center"
       >
-        <div class="flex h-12 w-12 items-center justify-center rounded-[6px] bg-[var(--surface)] text-[var(--ink)]">
-          <MessageSquare class="h-5 w-5" />
+        <div class="flex items-center -space-x-2.5">
+          <EntityAvatar kind="user" seed="inbox-preview-a" size="lg" shape="circle" class="ring-2 ring-[var(--surface)] shadow-sm" />
+          <EntityAvatar kind="official" size="xl" shape="circle" class="z-10 ring-2 ring-[var(--surface)] shadow-md" />
+          <EntityAvatar kind="group" size="lg" shape="circle" class="ring-2 ring-[var(--surface)] shadow-sm" />
         </div>
         <h3 class="mt-4 text-[15px] font-semibold text-[var(--ink)]">选择一个对话开始阅读与回复</h3>
         <p class="mt-1.5 max-w-md text-xs leading-relaxed text-[var(--muted)]">
@@ -2830,14 +2841,12 @@ onBeforeUnmount(() => {
         <!-- Crisp Compact Conversation Header -->
         <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line-subtle)] px-4 py-3">
           <div class="flex min-w-0 items-center gap-3">
-            <div
-              class="flex h-9 w-9 shrink-0 items-center justify-center rounded-[6px] text-[12px] font-bold"
-              :class="dialogAvatarClass(activeDialog)"
-            >
-              <Shield v-if="activeDialog.is_official" class="h-4 w-4" />
-              <Bookmark v-else-if="activeDialog.is_self" class="h-4 w-4" />
-              <span v-else>{{ initialsOf(activeDialog.title) }}</span>
-            </div>
+            <EntityAvatar
+              :kind="resolveDialogAvatarKind(activeDialog)"
+              :seed="activeDialog.dialog_id"
+              :alt="activeDialog.title"
+              size="md"
+            />
             <div class="min-w-0">
               <div class="flex flex-wrap items-center gap-2">
                 <h3 class="truncate text-[14.5px] font-bold tracking-[-0.015em] text-[var(--ink)]">
@@ -3578,20 +3587,17 @@ onBeforeUnmount(() => {
                   :checked="selectedMsgIds.has(entry.msg.id)"
                   @click.stop="toggleSelectMsg(entry.msg.id)"
                 />
-                <!-- Incoming Sender Monogram Avatar (only on first message in turn, spacer otherwise) -->
+                <!-- Incoming Sender Studio Avatar (only on first message in turn, spacer otherwise) -->
                 <template v-if="!entry.msg.outgoing">
-                  <div
+                  <EntityAvatar
                     v-if="entry.showSender"
-                    class="mb-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-[5px] text-[10.5px] font-bold"
-                    :class="
-                      entry.msg.sender_id === 777000
-                        ? 'bg-[#0b0c0e] text-white dark:bg-[#2a3142]'
-                        : avatarTone(entry.msg.sender_id || entry.msg.id)
-                    "
+                    :kind="entry.msg.sender_id === 777000 ? 'official' : 'user'"
+                    :seed="entry.msg.sender_id || entry.msg.sender_name || entry.msg.id"
+                    :alt="entry.msg.sender_name"
                     :title="entry.msg.sender_name"
-                  >
-                    {{ initialsOf(entry.msg.sender_name) }}
-                  </div>
+                    size="sm"
+                    class="mb-0.5"
+                  />
                   <div v-else class="w-7 shrink-0"></div>
                 </template>
 

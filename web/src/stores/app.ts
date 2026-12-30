@@ -196,17 +196,30 @@ export const store = reactive({
   historyJumpTarget: null as { accountId: string; dialogId: number; username?: string } | null,
   /** 由「线索采集」页一键带入「指定名单私发」的草稿目标列表 */
   directListDraftTargets: '' as string,
+  directListDraftAccountIds: [] as string[],
   /** 由「拉群隐私受限救单」等流程一键带入「指定名单私发」的正文邀请话术草稿 */
   directListDraftText: '' as string,
   /** 若由「线索 CRM → 沉默待追单」一键带入，则自动在名单私发页开启受控二次追单模式 */
   directListDraftFollowup: false as boolean,
   /** 由「线索 CRM」一键带入「批量拉人进群」的 @用户名/手机号/UID 草稿列表 */
   inviteGroupDraftTargets: '' as string,
-  /** 由「手机号转 TG UID」一键带入「批量拉人进群」时建议优先复用的操作账号 ID */
+  /** 由「群组资产库」一键带入「批量拉人进群」的目标群组列表（@群用户名或群 ID） */
+  inviteGroupDraftGroups: '' as string,
+  /** 由「手机号转 TG UID / 账号管理 / 群组资产库」一键带入「批量拉人进群」时建议优先复用的操作账号 ID */
   inviteGroupDraftAccountIds: [] as string[],
+  /** 由「账号管理」勾选批量账号一键带入「手机号转 TG UID」筛号的查号账号 ID */
+  phoneResolveDraftAccountIds: [] as string[],
   /** 「筛号与拉群」工作台的一次性子标签/结果任务跳转指令 */
   phoneInviteOpenTab: '' as '' | 'resolve' | 'invite',
   phoneInviteTaskId: '' as string,
+  /** 由「全渠道社媒客服」等模块一键带入「筛号与拉群 → 手机号转 TG UID」的手机号文本 */
+  phoneResolveDraftPhones: '' as string,
+  /** 由「运营驾驶舱 / ⌘K」跳转至「全渠道社媒客服」的一次性预置视图与筛选条件 */
+  omniPresetFilter: null as {
+    subTab?: 'inbox' | 'channels' | 'crm_macros'
+    status?: 'open' | 'pending' | 'snoozed' | 'resolved' | 'all'
+    scope?: 'all' | 'mine' | 'unassigned'
+  } | null,
   /** 由「群组资产库」一键带入「批量群发」的防撞车目标列表 */
   broadcastDraftTargets: [] as import('../api/client').BroadcastTarget[],
   /** 由「账号角色 · 信息收集简报草稿箱」一键复用带入「批量群发」的正文与排版模式 */
@@ -255,9 +268,9 @@ export const store = reactive({
   rolesDraftAccountIds: [] as string[],
   /** 由「CRM 线索池」一键转交高意向线索给「账号角色矩阵 · 拉群专员」的一次性载体 */
   rolesDraftInvite: null as { targets: string[]; leadTag?: string } | null,
-  /** 由「群组资产库」防撞车一键带入「账号角色矩阵 · 气氛活跃员 / 每日信息收集员」的目标群载体 */
+  /** 由「群组资产库」防撞车一键带入「账号角色矩阵 · 拉群专员 / 气氛活跃员 / 每日信息收集员」的目标群载体 */
   rolesDraftTargetGroups: null as {
-    roleType: 'engager' | 'collector'
+    roleType: 'inviter' | 'engager' | 'collector'
     targets: import('../api/client').BroadcastTarget[]
   } | null,
   /** 由「运营驾驶舱」点击「立即审核日报草稿」直达「账号角色矩阵」并自动打开草稿箱弹窗 */
@@ -347,9 +360,17 @@ export function clearSessionState() {
   store.historyResolveUsername = ''
   store.historyJumpTarget = null
   store.directListDraftTargets = ''
+  store.directListDraftAccountIds = []
   store.directListDraftText = ''
   store.directListDraftFollowup = false
   store.inviteGroupDraftTargets = ''
+  store.inviteGroupDraftGroups = ''
+  store.inviteGroupDraftAccountIds = []
+  store.phoneResolveDraftAccountIds = []
+  store.phoneResolveDraftPhones = ''
+  store.phoneInviteOpenTab = ''
+  store.phoneInviteTaskId = ''
+  store.omniPresetFilter = null
   store.broadcastDraftTargets = []
   store.broadcastDraftText = ''
   store.broadcastDraftParseMode = ''

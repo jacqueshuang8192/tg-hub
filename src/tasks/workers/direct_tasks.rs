@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use crate::models::{
     AccountRecord, DailyQuotaKind, DirectRecipient, LeadPoolEntry, TaskKind, TaskRecord,
 };
+use grammers_tl_types as tl;
 use crate::scheduler::{is_within_active_window, seconds_until_window_start};
 use crate::storage::now_str;
 use crate::tasks::TaskManager;
@@ -492,6 +493,34 @@ pub(crate) fn parse_direct_list_target(raw: &str) -> Option<String> {
             None
         }
     }
+    // 支持筛号结果一键交接的带 access_hash 令牌：`uid:<uid>:ah:<access_hash>[:acc:<acc_id>]`
+    if strip_ci(s, "uid:").is_some() {
+        if let Some(super::phone_resolve_tasks::InviteTargetKind::UserId {
+            uid,
+            access_hash,
+            preferred_account_id,
+        }) = super::phone_resolve_tasks::parse_invite_target_entry(s)
+        {
+            return Some(super::phone_resolve_tasks::serialize_invite_target_entry(
+                &super::phone_resolve_tasks::InviteTargetKind::UserId {
+                    uid,
+                    access_hash,
+                    preferred_account_id,
+                },
+            ));
+        }
+    }
+    // 支持独立国际手机号（`+8613800138000` / `tel:+86...` / `phone:+86...`），严格排除 `t.me/+InviteHash` 等链接
+    if !s.contains("://")
+        && (s.starts_with('+') || strip_ci(s, "tel:").is_some() || strip_ci(s, "phone:").is_some())
+    {
+        if let Ok(e164) =
+            super::phone_resolve_tasks::normalize_e164_phone_with_default_cc(s, "")
+        {
+            return Some(e164);
+        }
+        return None;
+    }
     // 支持 `tg://resolve?domain=alice` 深链
     if let Some(rest) = strip_ci(s, "tg://resolve") {
         let query = rest.trim_start_matches('/').trim_start_matches('?');
@@ -565,6 +594,24 @@ pub(crate) fn parse_direct_list_target(raw: &str) -> Option<String> {
     } else {
         Some(token.to_string())
     }
+}
+
+/// 解析 `parse_direct_list_target` 返回的纯正整数 UID 或 `uid:<uid>:ah:<access_hash>[:acc:...]` 令牌。
+pub(crate) fn parse_direct_list_uid_token(token: &str) -> Option<(i64, Option<i64>)> {
+    if !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(uid) = token.parse::<i64>() {
+            return (uid > 0).then_some((uid, None));
+        }
+    }
+    if token.len() > 4 && token[..4].eq_ignore_ascii_case("uid:") {
+        if let Some(super::phone_resolve_tasks::InviteTargetKind::UserId {
+            uid, access_hash, ..
+        }) = super::phone_resolve_tasks::parse_invite_target_entry(token)
+        {
+            return (uid > 0).then_some((uid, access_hash));
+        }
+    }
+    None
 }
 
 // ---------- 9. Direct Messages (Batch Members / Multi-Group Chat Watch / Keyword Watch / Sender Pool) ----------
@@ -982,7 +1029,7 @@ pub(crate) async fn run_direct(
                     continue;
                 };
                 let token = token_owned.as_str();
-                if let Ok(uid) = token.parse::<i64>() {
+                if let Some((uid, access_hash)) = parse_direct_list_uid_token(token) {
                     if uid <= 0 || uid == reader_uid || !seen_uid.insert(uid) {
                         prog.duplicate += 1;
                         continue;
@@ -993,9 +1040,178 @@ pub(crate) async fn run_direct(
                     }
                     let rec = DirectRecipient {
                         user_id: uid,
-                        access_hash: None,
+                        access_hash,
                         name: format!("用户 {uid}"),
                         username: String::new(),
+                        min: false,
+                        source_group_title: String::new(),
+                        matched_keyword: String::new(),
+                    };
+                    let sent = tokio::select! {
+                        biased;
+                        _ = p_cancel.cancelled() => false,
+                        res = tx_clone.send(rec) => res.is_ok(),
+                    };
+                    if !sent {
+                        break;
+                    }
+                } else if token.starts_with('+') {
+                    let item_key = format!("list_phone:{list_idx}:{token}");
+                    if skip_keys_prod.contains(&item_key) {
+                        prog.duplicate += 1;
+                        continue;
+                    }
+                    if resolve_calls > 0 {
+                        tokio::select! {
+                            biased;
+                            _ = p_cancel.cancelled() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                        }
+                    }
+                    resolve_calls += 1;
+                    let phone_no_plus = token.trim_start_matches('+').to_string();
+                    // 优先零写入直查 contacts.resolvePhone，失败时回退单条 contacts.importContacts 并立刻清理临时联系人
+                    let resolve_req = tl::functions::contacts::ResolvePhone {
+                        phone: phone_no_plus,
+                    };
+                    let mut resolved_user: Option<tl::types::User> = None;
+                    let direct_res = tokio::select! {
+                        biased;
+                        _ = p_cancel.cancelled() => None,
+                        r = tokio::time::timeout(
+                            Duration::from_secs(15),
+                            reader_client_clone.invoke(&resolve_req),
+                        ) => Some(r),
+                    };
+                    let Some(direct_res) = direct_res else {
+                        break;
+                    };
+                    if let Ok(Ok(tl::enums::contacts::ResolvedPeer::Peer(rp))) = direct_res {
+                        for u in rp.users {
+                            if let tl::enums::User::User(tu) = u {
+                                if !tu.is_self {
+                                    resolved_user = Some(tu);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if resolved_user.is_none() {
+                        let imp_req = tl::functions::contacts::ImportContacts {
+                            contacts: vec![tl::enums::InputContact::InputPhoneContact(
+                                tl::types::InputPhoneContact {
+                                    client_id: (list_idx as i64).saturating_add(1),
+                                    phone: token.to_string(),
+                                    first_name: "Lead".to_string(),
+                                    last_name: String::new(),
+                                    note: None,
+                                },
+                            )],
+                        };
+                        let imp_res = tokio::select! {
+                            biased;
+                            _ = p_cancel.cancelled() => None,
+                            r = tokio::time::timeout(
+                                Duration::from_secs(15),
+                                reader_client_clone.invoke(&imp_req),
+                            ) => Some(r),
+                        };
+                        let Some(imp_res) = imp_res else {
+                            break;
+                        };
+                        if let Ok(Ok(tl::enums::contacts::ImportedContacts::Contacts(ic))) = imp_res
+                        {
+                            for u in ic.users {
+                                if let tl::enums::User::User(tu) = u {
+                                    if !tu.is_self {
+                                        if let Some(ah) = tu.access_hash {
+                                            let del_req = tl::functions::contacts::DeleteContacts {
+                                                id: vec![tl::enums::InputUser::User(
+                                                    tl::types::InputUser {
+                                                        user_id: tu.id,
+                                                        access_hash: ah,
+                                                    },
+                                                )],
+                                            };
+                                            let _ = tokio::time::timeout(
+                                                Duration::from_secs(8),
+                                                reader_client_clone.invoke(&del_req),
+                                            )
+                                            .await;
+                                        }
+                                        let del_phone_req = tl::functions::contacts::DeleteByPhones {
+                                            phones: vec![token.to_string()],
+                                        };
+                                        let _ = tokio::time::timeout(
+                                            Duration::from_secs(8),
+                                            reader_client_clone.invoke(&del_phone_req),
+                                        )
+                                        .await;
+                                        resolved_user = Some(tu);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let Some(tu) = resolved_user else {
+                        prog.unavailable += 1;
+                        prog.filtered += 1;
+                        mgr_prod.record_item(
+                            &task_id_prod,
+                            &item_key,
+                            (list_idx + 1) as i64,
+                            &reader_label_prod,
+                            token,
+                            "失败",
+                            "该手机号未注册 Telegram 或用户已隐藏手机号查找",
+                        );
+                        continue;
+                    };
+                    if tu.bot || tu.deleted {
+                        prog.filtered += 1;
+                        mgr_prod.record_item(
+                            &task_id_prod,
+                            &item_key,
+                            (list_idx + 1) as i64,
+                            &reader_label_prod,
+                            token,
+                            "跳过",
+                            if tu.bot {
+                                "目标是机器人账号，已自动跳过"
+                            } else {
+                                "目标账号已注销，已自动跳过"
+                            },
+                        );
+                        continue;
+                    }
+                    let uid = tu.id;
+                    if uid <= 0
+                        || uid == reader_uid
+                        || !seen_uid.insert(uid)
+                        || skip_keys_prod.contains(&format!("user:{uid}"))
+                    {
+                        prog.duplicate += 1;
+                        continue;
+                    }
+                    let full_name = [
+                        tu.first_name.as_deref().unwrap_or(""),
+                        tu.last_name.as_deref().unwrap_or(""),
+                    ]
+                    .into_iter()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                    let rec = DirectRecipient {
+                        user_id: uid,
+                        access_hash: tu.access_hash,
+                        name: if full_name.is_empty() {
+                            token.to_string()
+                        } else {
+                            full_name
+                        },
+                        username: tu.username.unwrap_or_default(),
                         min: false,
                         source_group_title: String::new(),
                         matched_keyword: String::new(),

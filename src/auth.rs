@@ -874,6 +874,17 @@ pub fn role_allows_route(role: &str, method: &str, raw_path: &str) -> bool {
         || (path == "/templates/batch-delete" && method == "POST")
         || (path.starts_with("/templates/") && method == "DELETE")
         || (path.starts_with("/tasks") && method == "GET")
+        || (path == "/omni/inboxes" && method == "GET")
+        || (path == "/omni/conversations" && method == "GET")
+        || (path.starts_with("/omni/conversations/")
+            && matches!(method, "GET" | "POST" | "PATCH"))
+        || (path == "/omni/contacts" && method == "GET")
+        || (path == "/omni/contacts/export" && method == "GET")
+        || (path == "/omni/contacts/merge" && method == "POST")
+        || (path.starts_with("/omni/contacts/") && method == "PATCH")
+        || (path == "/omni/macros" && (method == "GET" || method == "POST"))
+        || (path.starts_with("/omni/macros/") && method == "DELETE")
+        || (path == "/omni/analytics" && method == "GET")
     {
         return true;
     }

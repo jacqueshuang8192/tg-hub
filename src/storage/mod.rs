@@ -113,6 +113,8 @@ pub struct SqliteMigrationReport {
     pub omni_conversations: usize,
     #[serde(default)]
     pub omni_messages: usize,
+    #[serde(default)]
+    pub phone_resolve_results: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -165,6 +167,8 @@ pub struct BackupRestoreReport {
     pub omni_conversations: usize,
     #[serde(default)]
     pub omni_messages: usize,
+    #[serde(default)]
+    pub phone_resolve_results: usize,
 }
 
 /// 数据库在线整理与碎片压缩报告（SQLite 执行 WAL 截断 + VACUUM + optimize；MySQL 执行核心表 ANALYZE TABLE）。
@@ -224,6 +228,8 @@ pub struct BackupInspectReport {
     pub omni_conversations: usize,
     #[serde(default)]
     pub omni_messages: usize,
+    #[serde(default)]
+    pub phone_resolve_results: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -898,6 +904,13 @@ impl Storage {
                     .get_meta_value(omni_store::OMNI_MACROS_META_KEY)?
                     .and_then(|s| serde_json::from_str(&s).ok())
                     .unwrap_or_default();
+                let phone_resolve_results: HashMap<
+                    String,
+                    Vec<crate::models::PhoneResolveResultRecord>,
+                > = mysql
+                    .get_meta_value(omni_store::PHONE_RESOLVE_RESULTS_META_KEY)?
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
 
                 let meta = serde_json::json!({
                     "engine": "mysql",
@@ -930,6 +943,7 @@ impl Storage {
                         "omni_inboxes": omni_inboxes.len(),
                         "omni_conversations": omni_conversations.len(),
                         "omni_messages": omni_messages.len(),
+                        "phone_resolve_results": phone_resolve_results.values().map(|v| v.len()).sum::<usize>(),
                         "logs": logs.len(),
                     }
                 });
@@ -1009,6 +1023,12 @@ impl Storage {
                     write_json(&mut zw, opts, "omni_conversations.json", &omni_conversations)?;
                     write_json(&mut zw, opts, "omni_messages.json", &omni_messages)?;
                     write_json(&mut zw, opts, "omni_macros.json", &omni_macros)?;
+                    write_json(
+                        &mut zw,
+                        opts,
+                        "phone_resolve_results.json",
+                        &phone_resolve_results,
+                    )?;
                     write_json(&mut zw, opts, "warmup_runs.json", &warmup_runs)?;
                     write_json(
                         &mut zw,
@@ -2369,6 +2389,13 @@ impl Storage {
                 count_json_array(read_entry(&mut archive, "omni_conversations.json")?);
             report.omni_messages =
                 count_json_array(read_entry(&mut archive, "omni_messages.json")?);
+            if let Some(bytes) = read_entry(&mut archive, "phone_resolve_results.json")? {
+                if let Ok(map) =
+                    serde_json::from_slice::<HashMap<String, Vec<serde_json::Value>>>(&bytes)
+                {
+                    report.phone_resolve_results = map.values().map(|v| v.len()).sum();
+                }
+            }
             report.total_uncompressed_bytes = total_extracted;
             return Ok(report);
         }
@@ -2435,6 +2462,7 @@ impl Storage {
         report.omni_inboxes = snap.omni_inboxes.len();
         report.omni_conversations = snap.omni_conversations.len();
         report.omni_messages = snap.omni_messages.len();
+        report.phone_resolve_results = snap.phone_resolve_results.values().map(|v| v.len()).sum();
         Ok(report)
     }
 
@@ -2795,6 +2823,15 @@ impl Storage {
                     let _ = self.merge_omni_macros_batch(list);
                 }
             }
+            if let Some(bytes) = read_entry(&mut archive, "phone_resolve_results.json")? {
+                if let Ok(map) = serde_json::from_slice::<
+                    HashMap<String, Vec<crate::models::PhoneResolveResultRecord>>,
+                >(&bytes)
+                {
+                    report.phone_resolve_results +=
+                        self.merge_phone_resolve_results_map(map).unwrap_or(0);
+                }
+            }
             if let Some(bytes) = read_entry(&mut archive, "auto_reply_unmatched.json")? {
                 if let Ok(list) = serde_json::from_slice::<
                     Vec<crate::models::AutoReplyUnmatchedEntry>,
@@ -3139,6 +3176,11 @@ impl Storage {
         }
         if !snap.omni_macros.is_empty() {
             let _ = self.merge_omni_macros_batch(snap.omni_macros);
+        }
+        if !snap.phone_resolve_results.is_empty() {
+            report.phone_resolve_results += self
+                .merge_phone_resolve_results_map(snap.phone_resolve_results)
+                .unwrap_or(0);
         }
         if !snap.auto_reply_unmatched.is_empty() {
             let _ = self.merge_auto_reply_unmatched(snap.auto_reply_unmatched);
@@ -8225,7 +8267,9 @@ impl Storage {
                 if is_ok
                     && (entry.op.contains("在线回复")
                         || entry.op.contains("在线发附件")
-                        || entry.op.contains("自动回复"))
+                        || entry.op.contains("自动回复")
+                        || entry.op.contains("社媒回复")
+                        || entry.op.contains("全渠道回复"))
                 {
                     slot.1 += 1;
                 }
@@ -8358,9 +8402,11 @@ impl Storage {
             "批量群发",
             "私信触达",
             "私聊自动回复",
+            "全渠道社媒",
             "频道搬运",
             "加群/退群",
             "拉人进群",
+            "手机号筛号",
             "自动养号",
             "帖子互动",
             "检测与资料",
@@ -8869,13 +8915,17 @@ pub fn strip_broadcast_round_prefix(label: &str) -> &str {
     trimmed
 }
 
-fn classify_op_category(op: &str) -> &'static str {
+pub(crate) fn classify_op_category(op: &str) -> &'static str {
     if op.contains("群发") {
         "批量群发"
     } else if op.contains("搬运") {
         "频道搬运"
     } else if op.contains("自动回复") {
         "私聊自动回复"
+    } else if op.contains("全渠道") || op.contains("社媒") {
+        "全渠道社媒"
+    } else if op.contains("手机号转") || op.contains("筛号") {
+        "手机号筛号"
     } else if op.contains("单发")
         || op.contains("私发")
         || op.contains("关键词")

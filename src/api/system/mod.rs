@@ -408,6 +408,160 @@ pub async fn dashboard_handler(
                 "top_accounts": top_json,
             }))
         };
+        let omni_summary = {
+            let vis_inboxes: Vec<_> = storage
+                .list_omni_inboxes()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|i| {
+                    crate::api::omnichannel::inbox_visible_to_principal(&principal_for_dash, i)
+                })
+                .collect();
+            let vis_inbox_ids: std::collections::HashSet<&str> =
+                vis_inboxes.iter().map(|i| i.id.as_str()).collect();
+            let inboxes_active = vis_inboxes
+                .iter()
+                .filter(|i| i.enabled && !i.is_error_status())
+                .count();
+            let inboxes_error = vis_inboxes
+                .iter()
+                .filter(|i| i.enabled && i.is_error_status())
+                .count();
+            let mut open_convs = 0usize;
+            let mut pending_convs = 0usize;
+            let mut snoozed_convs = 0usize;
+            let mut unassigned_convs = 0usize;
+            let mut unread_msgs = 0u64;
+            let mut csat_sum = 0u64;
+            let mut csat_cnt = 0usize;
+            let mut by_channel: std::collections::HashMap<
+                crate::models::OmniChannelType,
+                (usize, usize, u64),
+            > = std::collections::HashMap::new();
+            for inbox in &vis_inboxes {
+                by_channel.entry(inbox.channel_type).or_default().0 += 1;
+            }
+            let inbox_ch_map: std::collections::HashMap<&str, crate::models::OmniChannelType> =
+                vis_inboxes
+                    .iter()
+                    .map(|i| (i.id.as_str(), i.channel_type))
+                    .collect();
+            let mut contact_ids = std::collections::HashSet::new();
+            let mut visible_convs = Vec::new();
+            for c in storage.list_omni_conversations().unwrap_or_default() {
+                if !vis_inbox_ids.contains(c.inbox_id.as_str()) {
+                    continue;
+                }
+                contact_ids.insert(c.contact_id.clone());
+                unread_msgs = unread_msgs.saturating_add(u64::from(c.unread_count));
+                match c.status.as_str() {
+                    "open" => {
+                        open_convs += 1;
+                        if c.assignee.trim().is_empty() {
+                            unassigned_convs += 1;
+                        }
+                    }
+                    "pending" => pending_convs += 1,
+                    "snoozed" => snoozed_convs += 1,
+                    _ => {}
+                }
+                if let Some(r) = c.csat_rating {
+                    if (1..=5).contains(&r) {
+                        csat_sum += u64::from(r);
+                        csat_cnt += 1;
+                    }
+                }
+                if let Some(&ct) = inbox_ch_map.get(c.inbox_id.as_str()) {
+                    let e = by_channel.entry(ct).or_default();
+                    if c.status != "resolved" {
+                        e.1 += 1;
+                    }
+                    e.2 = e.2.saturating_add(u64::from(c.unread_count));
+                }
+                visible_convs.push(c);
+            }
+            let sla_overdue_convs = crate::scheduler::find_overdue_omni_conversations(
+                &visible_convs,
+                chrono::Local::now().naive_local(),
+                30,
+                &std::collections::HashSet::new(),
+            )
+            .len();
+            let mut channels_vec: Vec<_> = by_channel.into_iter().collect();
+            channels_vec.sort_by(|a, b| b.1.2.cmp(&a.1.2).then_with(|| b.1.1.cmp(&a.1.1)));
+            let channels_json: Vec<serde_json::Value> = channels_vec
+                .into_iter()
+                .map(|(ct, (ibx, opn, unr))| {
+                    json!({
+                        "channel_type": ct,
+                        "label": ct.display_name(),
+                        "inboxes": ibx,
+                        "open": opn,
+                        "unread": unr,
+                    })
+                })
+                .collect();
+            let avg_csat = if csat_cnt > 0 {
+                Some(((csat_sum as f64) / (csat_cnt as f64) * 10.0).round() / 10.0)
+            } else {
+                None
+            };
+            json!({
+                "inboxes_total": vis_inboxes.len(),
+                "inboxes_active": inboxes_active,
+                "inboxes_error": inboxes_error,
+                "open_conversations": open_convs,
+                "pending_conversations": pending_convs,
+                "snoozed_conversations": snoozed_convs,
+                "unassigned_conversations": unassigned_convs,
+                "sla_overdue_conversations": sla_overdue_convs,
+                "unread_messages": unread_msgs,
+                "avg_csat": avg_csat,
+                "csat_count": csat_cnt,
+                "contacts_total": contact_ids.len(),
+                "channels": channels_json,
+            })
+        };
+        let phone_resolve_summary = if is_support {
+            None
+        } else {
+            let all_res = storage
+                .list_all_phone_resolve_results()
+                .unwrap_or_default();
+            let mut tasks_count = 0usize;
+            let mut total_checked = 0usize;
+            let mut matched = 0usize;
+            let mut with_username = 0usize;
+            let mut popular_contacts = 0usize;
+            for (tid, rows) in all_res {
+                if is_scoped_non_admin && !allowed_task_ids.contains(&tid) {
+                    continue;
+                }
+                if rows.is_empty() {
+                    continue;
+                }
+                tasks_count += 1;
+                total_checked += rows.len();
+                for r in rows {
+                    if r.status == "matched" {
+                        matched += 1;
+                        if !r.username.trim().is_empty() {
+                            with_username += 1;
+                        }
+                    }
+                    if r.popular_importers > 0 {
+                        popular_contacts += 1;
+                    }
+                }
+            }
+            Some(json!({
+                "tasks_count": tasks_count,
+                "total_checked": total_checked,
+                "matched": matched,
+                "with_username": with_username,
+                "popular_contacts": popular_contacts,
+            }))
+        };
 
         Ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
@@ -442,6 +596,8 @@ pub async fn dashboard_handler(
             "top_auto_reply_rules": top_auto_reply_rules,
             "bots_summary": bots_summary,
             "warmup_summary": warmup_summary,
+            "omni_summary": omni_summary,
+            "phone_resolve_summary": phone_resolve_summary,
             "data_dir": if is_admin { cfg.data_dir.to_string_lossy().to_string() } else { String::new() },
             "db_backend": if storage.is_mysql() { "mysql" } else { "sqlite" },
             "db_label": if is_admin { cfg.db_backend_label() } else { String::new() },
@@ -1273,6 +1429,11 @@ pub struct SystemDiagnosticsInput {
     pub quota_exhausted_accounts: usize,
     pub depleted_standby_pools: usize,
     pub depleted_standby_tags: Vec<String>,
+    pub omni_total_inboxes: usize,
+    pub omni_error_inboxes: usize,
+    pub omni_unassigned_open: usize,
+    pub omni_unread_messages: usize,
+    pub omni_sla_overdue: usize,
 }
 
 /// 纯函数：根据运行态快照生成 8 维企业级运维健康体检报告与 0–100 综合健康分。
@@ -1774,6 +1935,77 @@ pub fn evaluate_system_diagnostics(input: &SystemDiagnosticsInput) -> SystemDiag
                 suggestion: suggestion.into(),
                 action_tab: action_tab.into(),
                 action_label: action_label.into(),
+            });
+        }
+    }
+
+    // 11. 全渠道社媒收件箱连通与客服积压（仅已接入至少 1 个全渠道收件箱时纳入巡检，零常态噪音）
+    if input.omni_total_inboxes > 0 {
+        if input.omni_error_inboxes > 0 {
+            score -= 8;
+            checks.push(DiagnosticCheckItem {
+                key: "omni_channels_health".into(),
+                title: "全渠道社媒收件箱连通与接待".into(),
+                level: "error".into(),
+                summary: format!(
+                    "共接入 {} 个社媒渠道，其中 {} 个收件箱凭证或连通异常（当前积压 {} 条未读 / {} 个未认领 / {} 个超 30m 未回复）",
+                    input.omni_total_inboxes,
+                    input.omni_error_inboxes,
+                    input.omni_unread_messages,
+                    input.omni_unassigned_open,
+                    input.omni_sla_overdue
+                ),
+                suggestion: "请前往「全渠道社媒 → 渠道接入」核对 Token/Webhook 配置并执行连通测试".into(),
+                action_tab: "omnichannel".into(),
+                action_label: "修复社媒渠道".into(),
+            });
+        } else if input.omni_sla_overdue > 0 {
+            score -= 6;
+            checks.push(DiagnosticCheckItem {
+                key: "omni_channels_health".into(),
+                title: "全渠道社媒收件箱连通与接待".into(),
+                level: "warn".into(),
+                summary: format!(
+                    "全部 {} 个社媒渠道连通正常，但有 {} 个客户会话已等待超 30 分钟未回复（累计未读 {} 条 / 未认领 {} 个）",
+                    input.omni_total_inboxes,
+                    input.omni_sla_overdue,
+                    input.omni_unread_messages,
+                    input.omni_unassigned_open
+                ),
+                suggestion: "请立即前往「全渠道社媒收件箱」点击「认领下一条」或用 AI 拟稿/快捷宏优先响应超时客户".into(),
+                action_tab: "omnichannel".into(),
+                action_label: "响应超时客户".into(),
+            });
+        } else if input.omni_unassigned_open >= 3 || input.omni_unread_messages >= 5 {
+            score -= 4;
+            checks.push(DiagnosticCheckItem {
+                key: "omni_channels_health".into(),
+                title: "全渠道社媒收件箱连通与接待".into(),
+                level: "warn".into(),
+                summary: format!(
+                    "全部 {} 个社媒渠道连通正常，但当前积压 {} 条未读消息与 {} 个未认领待处理会话",
+                    input.omni_total_inboxes,
+                    input.omni_unread_messages,
+                    input.omni_unassigned_open
+                ),
+                suggestion: "建议立即进入「全渠道社媒收件箱」认领未分配会话或使用批量处置/快捷宏清零积压".into(),
+                action_tab: "omnichannel".into(),
+                action_label: "进入全渠道客服".into(),
+            });
+        } else {
+            checks.push(DiagnosticCheckItem {
+                key: "omni_channels_health".into(),
+                title: "全渠道社媒收件箱连通与接待".into(),
+                level: "ok".into(),
+                summary: format!(
+                    "已接入 {} 个社媒渠道均运行正常，未读 {} 条 / 未认领 {} 个",
+                    input.omni_total_inboxes,
+                    input.omni_unread_messages,
+                    input.omni_unassigned_open
+                ),
+                suggestion: "支持 AI 知识库拟稿、会话摘要与一键多动作客服宏提效".into(),
+                action_tab: "omnichannel".into(),
+                action_label: "查看全渠道".into(),
             });
         }
     }
@@ -2393,6 +2625,47 @@ pub async fn system_diagnostics_handler(
         };
         let depleted_standby_pools = depleted_standby_tags.len();
 
+        let (
+            omni_total_inboxes,
+            omni_error_inboxes,
+            omni_unassigned_open,
+            omni_unread_messages,
+            omni_sla_overdue,
+        ) = {
+            let vis_inboxes: Vec<_> = storage
+                .list_omni_inboxes()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|i| crate::api::omnichannel::inbox_visible_to_principal(&principal_b, i))
+                .collect();
+            let vis_ids: HashSet<&str> = vis_inboxes.iter().map(|i| i.id.as_str()).collect();
+            let err_ibx = vis_inboxes
+                .iter()
+                .filter(|i| i.enabled && i.is_error_status())
+                .count();
+            let mut unass = 0usize;
+            let mut unrd = 0usize;
+            let mut vis_convs = Vec::new();
+            for c in storage.list_omni_conversations().unwrap_or_default() {
+                if !vis_ids.contains(c.inbox_id.as_str()) {
+                    continue;
+                }
+                unrd = unrd.saturating_add(c.unread_count as usize);
+                if c.status == "open" && c.assignee.trim().is_empty() {
+                    unass += 1;
+                }
+                vis_convs.push(c);
+            }
+            let sla_over = crate::scheduler::find_overdue_omni_conversations(
+                &vis_convs,
+                chrono::Local::now().naive_local(),
+                30,
+                &HashSet::new(),
+            )
+            .len();
+            (vis_inboxes.len(), err_ibx, unass, unrd, sla_over)
+        };
+
         let input = SystemDiagnosticsInput {
             is_admin,
             is_default_password: is_admin
@@ -2439,6 +2712,11 @@ pub async fn system_diagnostics_handler(
             quota_exhausted_accounts,
             depleted_standby_pools,
             depleted_standby_tags,
+            omni_total_inboxes,
+            omni_error_inboxes,
+            omni_unassigned_open,
+            omni_unread_messages,
+            omni_sla_overdue,
         };
         Ok(evaluate_system_diagnostics(&input))
     })
@@ -2688,12 +2966,18 @@ pub fn compute_risk_attribution_report(
     tag_survival_risk.truncate(20);
 
     // 3. 聚合周期内各业务渠道执行产出
+    let mut broadcast_tasks = 0usize;
     let mut broadcast_ok = 0usize;
     let mut broadcast_fail = 0usize;
+    let mut direct_tasks = 0usize;
     let mut direct_ok = 0usize;
     let mut direct_fail = 0usize;
+    let mut invite_tasks = 0usize;
     let mut invite_ok = 0usize;
     let mut invite_fail = 0usize;
+    let mut phone_resolve_tasks = 0usize;
+    let mut phone_resolve_ok = 0usize;
+    let mut phone_resolve_fail = 0usize;
     let mut role_runs = 0usize;
     let mut role_ok = 0usize;
     let mut role_fail = 0usize;
@@ -2709,6 +2993,7 @@ pub fn compute_risk_attribution_report(
         }
         match t.kind {
             crate::models::TaskKind::Broadcast => {
+                broadcast_tasks += 1;
                 broadcast_ok += t.succeeded;
                 broadcast_fail += t.failed;
             }
@@ -2716,12 +3001,19 @@ pub fn compute_risk_attribution_report(
             | crate::models::TaskKind::DirectList
             | crate::models::TaskKind::DirectWatch
             | crate::models::TaskKind::DirectKeyword => {
+                direct_tasks += 1;
                 direct_ok += t.succeeded;
                 direct_fail += t.failed;
             }
             crate::models::TaskKind::InviteGroup => {
+                invite_tasks += 1;
                 invite_ok += t.succeeded;
                 invite_fail += t.failed;
+            }
+            crate::models::TaskKind::PhoneResolve => {
+                phone_resolve_tasks += 1;
+                phone_resolve_ok += t.succeeded;
+                phone_resolve_fail += t.failed;
             }
             crate::models::TaskKind::RoleEngage | crate::models::TaskKind::RoleDigest => {
                 role_runs += 1;
@@ -2732,6 +3024,7 @@ pub fn compute_risk_attribution_report(
         }
     }
 
+    let bots_online = bots.iter().filter(|b| b.status == "正常").count();
     let bot_sent: u64 = bots.iter().map(|b| b.total_sent).sum();
     let bot_recv: u64 = bots.iter().map(|b| b.total_received).sum();
     let bot_subs_active = bot_subscribers.iter().filter(|s| !s.blocked).count();
@@ -2742,17 +3035,24 @@ pub fn compute_risk_attribution_report(
     };
 
     let channel_summary = json!({
+        "broadcast_tasks": broadcast_tasks,
         "broadcast_succeeded": broadcast_ok,
         "broadcast_failed": broadcast_fail,
+        "direct_tasks": direct_tasks,
         "direct_succeeded": direct_ok,
         "direct_failed": direct_fail,
+        "invite_tasks": invite_tasks,
         "invite_succeeded": invite_ok,
         "invite_failed": invite_fail,
+        "phone_resolve_tasks": phone_resolve_tasks,
+        "phone_resolve_succeeded": phone_resolve_ok,
+        "phone_resolve_failed": phone_resolve_fail,
         "role_total_profiles": roles.len(),
         "role_runs": role_runs,
         "role_succeeded": role_ok,
         "role_failed": role_fail,
         "bots_total": bots.len(),
+        "bots_online": bots_online,
         "bots_active_subscribers": bot_subs_active,
         "bots_total_sent": bot_sent,
         "bots_total_received": bot_recv,
@@ -2811,6 +3111,12 @@ pub fn render_executive_report_markdown(r: &RiskAttributionReport) -> String {
         cs["invite_failed"].as_u64().unwrap_or(0)
     ));
     md.push_str(&format!(
+        "| 手机号筛号（转 TG UID） | {} | {} | 周期运行 {} 批筛号任务 |\n",
+        cs["phone_resolve_succeeded"].as_u64().unwrap_or(0),
+        cs["phone_resolve_failed"].as_u64().unwrap_or(0),
+        cs["phone_resolve_tasks"].as_u64().unwrap_or(0)
+    ));
+    md.push_str(&format!(
         "| 角色矩阵（活跃/收集） | {} | {} | 共 {} 套方案，周期运行 {} 次 |\n",
         cs["role_succeeded"].as_u64().unwrap_or(0),
         cs["role_failed"].as_u64().unwrap_or(0),
@@ -2818,12 +3124,35 @@ pub fn render_executive_report_markdown(r: &RiskAttributionReport) -> String {
         cs["role_runs"].as_u64().unwrap_or(0)
     ));
     md.push_str(&format!(
-        "| 多 Bot 矩阵 | {} 发出 | {} 收到 | {} 个 Bot，{} 活跃订阅者 |\n\n",
+        "| 多 Bot 矩阵 | {} 发出 | {} 收到 | {} 个 Bot（{} 在线），{} 活跃订阅者 |\n",
         cs["bots_total_sent"].as_u64().unwrap_or(0),
         cs["bots_total_received"].as_u64().unwrap_or(0),
         cs["bots_total"].as_u64().unwrap_or(0),
+        cs["bots_online"].as_u64().unwrap_or(0),
         cs["bots_active_subscribers"].as_u64().unwrap_or(0)
     ));
+    let omni_ibx_total = cs["omni_inboxes_total"].as_u64().unwrap_or(0);
+    if omni_ibx_total > 0 {
+        let omni_sla_txt = match cs["omni_sla_overdue_conversations"].as_u64().unwrap_or(0) {
+            0 => String::new(),
+            n => format!(" / 超30m未回 {n}"),
+        };
+        let omni_csat_txt = cs["omni_avg_csat"]
+            .as_f64()
+            .map(|v| format!(" · CSAT {v:.1}/5"))
+            .unwrap_or_default();
+        md.push_str(&format!(
+            "| 全渠道社媒客服 | {} 在线渠道 | {} 异常 | 待处理 {} / 未认领 {} / 未读 {}{}{} |\n",
+            cs["omni_inboxes_active"].as_u64().unwrap_or(0),
+            cs["omni_inboxes_error"].as_u64().unwrap_or(0),
+            cs["omni_open_conversations"].as_u64().unwrap_or(0),
+            cs["omni_unassigned_conversations"].as_u64().unwrap_or(0),
+            cs["omni_unread_messages"].as_u64().unwrap_or(0),
+            omni_sla_txt,
+            omni_csat_txt
+        ));
+    }
+    md.push('\n');
 
     if let Some(f) = cs.get("lead_funnel").filter(|v| !v.is_null()) {
         md.push_str("### CRM 线索转化漏斗\n");
@@ -2851,6 +3180,9 @@ pub fn render_executive_report_markdown(r: &RiskAttributionReport) -> String {
     let role_gaps = cs["role_membership_gaps"].as_u64().unwrap_or(0);
     let sched_cb = cs["schedules_circuit_broken"].as_u64().unwrap_or(0);
     let role_degraded_src = cs["degraded_role_sources"].as_u64().unwrap_or(0);
+    let omni_err = cs["omni_inboxes_error"].as_u64().unwrap_or(0);
+    let omni_unass = cs["omni_unassigned_conversations"].as_u64().unwrap_or(0);
+    let omni_unread = cs["omni_unread_messages"].as_u64().unwrap_or(0);
     let patrol_last = cs.get("proxy_patrol_last").filter(|v| v.is_object());
     if bot_unread > 0
         || pending_drafts > 0
@@ -2863,9 +3195,17 @@ pub fn render_executive_report_markdown(r: &RiskAttributionReport) -> String {
         || role_gaps > 0
         || sched_cb > 0
         || role_degraded_src > 0
+        || omni_err > 0
+        || omni_unass > 0
+        || omni_unread > 0
         || patrol_last.is_some()
     {
         md.push_str("### 实时运维待办与盲区提示\n");
+        if omni_err > 0 || omni_unass > 0 || omni_unread > 0 {
+            md.push_str(&format!(
+                "- 全渠道社媒客服待办：异常渠道 **{omni_err}** 个 · 未认领会话 **{omni_unass}** 个 · 未读消息 **{omni_unread}** 条\n"
+            ));
+        }
         if bot_unread > 0 {
             md.push_str(&format!("- 托管 Bot 双向客服待回未读消息：**{bot_unread}** 条\n"));
         }
@@ -3005,6 +3345,7 @@ pub fn render_executive_report_csv(r: &RiskAttributionReport) -> String {
         ("broadcast", "broadcast_tasks", "broadcast_succeeded", "broadcast_failed", ""),
         ("direct", "direct_tasks", "direct_succeeded", "direct_failed", ""),
         ("invite", "invite_tasks", "invite_succeeded", "invite_failed", ""),
+        ("phone_resolve", "phone_resolve_tasks", "phone_resolve_succeeded", "phone_resolve_failed", ""),
         ("account_roles", "role_runs", "role_succeeded", "role_failed", ""),
     ] {
         let runs = u64_val(total_k);
@@ -3037,7 +3378,34 @@ pub fn render_executive_report_csv(r: &RiskAttributionReport) -> String {
             u64_val("bots_total_sent")
         )),
     ));
+    let omni_ibx_tot = u64_val("omni_inboxes_total");
+    let omni_ibx_act = u64_val("omni_inboxes_active");
+    let omni_ibx_err = u64_val("omni_inboxes_error");
+    let omni_rate = if omni_ibx_tot > 0 {
+        (omni_ibx_act as f64 * 100.0) / (omni_ibx_tot as f64)
+    } else {
+        100.0
+    };
+    out.push_str(&format!(
+        "channel_kpi,{},{},{},0,{},{:.1}%,{}\n",
+        csv_cell("omnichannel"),
+        omni_ibx_tot,
+        omni_ibx_act,
+        omni_ibx_err,
+        omni_rate,
+        csv_cell(&format!(
+            "open={} unassigned={} sla_overdue={} unread={}",
+            u64_val("omni_open_conversations"),
+            u64_val("omni_unassigned_conversations"),
+            u64_val("omni_sla_overdue_conversations"),
+            u64_val("omni_unread_messages")
+        )),
+    ));
     for (backlog_key, count) in [
+        ("omni_inboxes_error", omni_ibx_err),
+        ("omni_sla_overdue_conversations", u64_val("omni_sla_overdue_conversations")),
+        ("omni_unassigned_conversations", u64_val("omni_unassigned_conversations")),
+        ("omni_unread_messages", u64_val("omni_unread_messages")),
         ("bot_inbox_unread", u64_val("bot_inbox_unread")),
         ("pending_role_drafts", u64_val("pending_role_drafts")),
         ("unmatched_high_freq_queries", u64_val("unmatched_high_freq_queries")),
@@ -3318,7 +3686,89 @@ pub(crate) fn build_scoped_risk_report(
         } else {
             None
         };
+    let (
+        omni_inboxes_total,
+        omni_inboxes_active,
+        omni_inboxes_error,
+        omni_open_conversations,
+        omni_unassigned_conversations,
+        omni_sla_overdue_conversations,
+        omni_unread_messages,
+        omni_avg_csat,
+    ) = {
+        let vis_inboxes: Vec<_> = storage
+            .list_omni_inboxes()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|i| crate::api::omnichannel::inbox_visible_to_principal(principal, i))
+            .collect();
+        let vis_ids: std::collections::HashSet<&str> =
+            vis_inboxes.iter().map(|i| i.id.as_str()).collect();
+        let act = vis_inboxes
+            .iter()
+            .filter(|i| i.enabled && !i.is_error_status())
+            .count();
+        let err = vis_inboxes
+            .iter()
+            .filter(|i| i.enabled && i.is_error_status())
+            .count();
+        let mut open_c = 0usize;
+        let mut unass_c = 0usize;
+        let mut unread_m = 0u64;
+        let mut csat_sum = 0u64;
+        let mut csat_cnt = 0usize;
+        let mut vis_convs = Vec::new();
+        for c in storage.list_omni_conversations().unwrap_or_default() {
+            if !vis_ids.contains(c.inbox_id.as_str()) {
+                continue;
+            }
+            unread_m = unread_m.saturating_add(u64::from(c.unread_count));
+            if c.status == "open" {
+                open_c += 1;
+                if c.assignee.trim().is_empty() {
+                    unass_c += 1;
+                }
+            }
+            if let Some(r) = c.csat_rating {
+                if (1..=5).contains(&r) {
+                    csat_sum += u64::from(r);
+                    csat_cnt += 1;
+                }
+            }
+            vis_convs.push(c);
+        }
+        let sla_over = crate::scheduler::find_overdue_omni_conversations(
+            &vis_convs,
+            chrono::Local::now().naive_local(),
+            30,
+            &std::collections::HashSet::new(),
+        )
+        .len();
+        let avg_csat = if csat_cnt > 0 {
+            Some(((csat_sum as f64) / (csat_cnt as f64) * 10.0).round() / 10.0)
+        } else {
+            None
+        };
+        (
+            vis_inboxes.len(),
+            act,
+            err,
+            open_c,
+            unass_c,
+            sla_over,
+            unread_m,
+            avg_csat,
+        )
+    };
     if let Some(obj) = report.channel_summary.as_object_mut() {
+        obj.insert("omni_inboxes_total".into(), json!(omni_inboxes_total));
+        obj.insert("omni_inboxes_active".into(), json!(omni_inboxes_active));
+        obj.insert("omni_inboxes_error".into(), json!(omni_inboxes_error));
+        obj.insert("omni_open_conversations".into(), json!(omni_open_conversations));
+        obj.insert("omni_unassigned_conversations".into(), json!(omni_unassigned_conversations));
+        obj.insert("omni_sla_overdue_conversations".into(), json!(omni_sla_overdue_conversations));
+        obj.insert("omni_unread_messages".into(), json!(omni_unread_messages));
+        obj.insert("omni_avg_csat".into(), json!(omni_avg_csat));
         obj.insert("bot_inbox_unread".into(), json!(bot_inbox_unread));
         obj.insert("pending_role_drafts".into(), json!(pending_role_drafts));
         obj.insert("unmatched_high_freq_queries".into(), json!(unmatched_high_freq));

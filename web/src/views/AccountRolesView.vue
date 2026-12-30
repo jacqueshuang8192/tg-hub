@@ -63,7 +63,9 @@ import {
   type TaskRecord,
 } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
+import EntityAvatar from '../components/EntityAvatar.vue'
 import TargetPickerModal from '../components/TargetPickerModal.vue'
+import { resolveRoleAvatarKind } from '../utils/avatarAssets'
 import { useEscapeKey } from '../composables/useEscapeKey'
 import { askConfirm, refreshAccountRoles, store, toast } from '../stores/app'
 
@@ -110,10 +112,11 @@ interface RoleFormState {
   invite_lead_statuses: string[]
   invite_skip_already_invited: boolean
   invite_mark_lead_tag: string
-  invite_multi_group_mode: 'round_robin' | 'first'
+  invite_multi_group_mode: 'round_robin' | 'spread' | 'first'
   invite_daily_limit: number
   invite_interval_secs: number
   invite_standby_tag: string
+  invite_fallback_dm_text: string
   // Engager
   engage_use_ai: boolean
   engage_reply_to_recent: boolean
@@ -191,6 +194,7 @@ function makeDefaultForm(roleType: AccountRoleType = 'engager'): RoleFormState {
     invite_daily_limit: 12,
     invite_interval_secs: 45,
     invite_standby_tag: '',
+    invite_fallback_dm_text: '',
     engage_use_ai: true,
     engage_reply_to_recent: true,
     engage_persona_pool_text: '',
@@ -533,7 +537,7 @@ const botNotifyOptions = computed(() => [
   { value: '', label: '不联动托管 Bot（仅发目标群）' },
   ...(store.managedBots || []).map((b) => ({
     value: b.id,
-    label: `${b.name}${b.username ? ` (@${b.username})` : ''} · ${b.subscribers_active ?? 0} 活跃订阅`,
+    label: `${b.name}${b.username ? ` (@${b.username})` : ''} · ${b.active_subscriber_count ?? 0} 活跃订阅`,
   })),
 ])
 
@@ -1096,7 +1100,7 @@ async function generateAiEngageScripts() {
   try {
     const existing = splitLines(form.value.engage_scripts_text)
     const res = await api.generateRoleEngageScripts({
-      persona: form.value.engage_persona.trim(),
+      persona: (form.value.persona_prompt || '').trim(),
       existing_scripts: existing,
       count: 8,
     })
@@ -1321,10 +1325,16 @@ function openEditModal(r: AccountRoleProfile) {
     invite_lead_statuses: [...(r.invite_lead_statuses || [])],
     invite_skip_already_invited: r.invite_skip_already_invited ?? true,
     invite_mark_lead_tag: r.invite_mark_lead_tag || '',
-    invite_multi_group_mode: r.invite_multi_group_mode === 'first' ? 'first' : 'round_robin',
+    invite_multi_group_mode:
+      r.invite_multi_group_mode === 'first'
+        ? 'first'
+        : r.invite_multi_group_mode === 'spread'
+          ? 'spread'
+          : 'round_robin',
     invite_daily_limit: r.invite_daily_limit || 12,
     invite_interval_secs: r.invite_interval_secs || 45,
     invite_standby_tag: r.invite_standby_tag || '',
+    invite_fallback_dm_text: r.invite_fallback_dm_text || '',
     engage_use_ai: r.engage_use_ai ?? true,
     engage_reply_to_recent: r.engage_reply_to_recent ?? true,
     engage_persona_pool_text: (r.engage_persona_pool || []).join('\n'),
@@ -1559,7 +1569,15 @@ async function submitRoleForm() {
   if (!name) return toast('请填写角色方案名称', 'error')
   if (f.account_ids.length === 0) return toast('请至少绑定 1 个 Telegram 执行账号', 'error')
 
-  const inviteTargets = splitTokens(f.invite_targets_text)
+  const inviteTargets = f.invite_targets_text
+    .split(/\r?\n/)
+    .flatMap((line) => {
+      const trimmed = line.trim()
+      if (!trimmed) return []
+      // 国际手机号内部可能带空格/横杠（如 +86 138 0013 8000），按整行保留
+      if (/^(\+|00|tel:|phone:)/i.test(trimmed)) return [trimmed]
+      return trimmed.split(/[\s,，;；]+/).filter(Boolean)
+    })
   const rssUrls = splitLines(f.collector_rss_text)
   const webUrls = splitLines(f.collector_web_text)
   const tgChannels = splitLines(f.collector_tg_text)
@@ -1569,7 +1587,7 @@ async function submitRoleForm() {
       return toast('拉群专员请选择目标群组或填写目标群链接', 'error')
     }
     if (inviteTargets.length === 0 && !f.invite_lead_tag.trim()) {
-      return toast('请填写至少 1 个待拉 @用户名，或指定一个 CRM 线索标签', 'error')
+      return toast('请填写至少 1 个待拉目标（@用户名 / +手机号 / TG UID），或指定一个 CRM 线索标签', 'error')
     }
   } else if (f.role_type === 'engager') {
     if (f.target_groups.length === 0) {
@@ -1622,6 +1640,7 @@ async function submitRoleForm() {
     invite_daily_limit: Number(f.invite_daily_limit) || 12,
     invite_interval_secs: Number(f.invite_interval_secs) || 45,
     invite_standby_tag: f.invite_standby_tag.trim(),
+    invite_fallback_dm_text: f.invite_fallback_dm_text.trim(),
     engage_use_ai: f.engage_use_ai,
     engage_reply_to_recent: f.engage_reply_to_recent,
     engage_persona_pool: splitLines(f.engage_persona_pool_text),
@@ -1906,7 +1925,12 @@ function consumeDraftTargetGroups() {
   )
   openCreateModal(payload.roleType, uniqueAccIds)
   form.value.target_groups = payload.targets.map((t) => ({ ...t }))
-  const roleLabel = payload.roleType === 'engager' ? '气氛活跃员' : '每日信息收集员'
+  const roleLabel =
+    payload.roleType === 'inviter'
+      ? '拉群专员'
+      : payload.roleType === 'engager'
+        ? '气氛活跃员'
+        : '每日信息收集员'
   toast(
     `已从群组资产库带入 ${payload.targets.length} 个防撞车目标群与 ${uniqueAccIds.length} 个执行账号（${roleLabel}）`,
     'success',
@@ -2482,8 +2506,10 @@ onBeforeUnmount(() => {
     <!-- 空状态：三大角色快速引导模板 -->
     <div v-if="store.accountRoles.length === 0" class="card p-6">
       <div class="mx-auto max-w-3xl text-center">
-        <div class="mx-auto flex h-11 w-11 items-center justify-center rounded-[10px] bg-[var(--ink-field)] text-[var(--ink-field-text)]">
-          <UserCheck class="h-5 w-5" />
+        <div class="flex items-center justify-center -space-x-2">
+          <EntityAvatar kind="role_inviter" size="lg" shape="circle" class="ring-2 ring-[var(--surface)] shadow-sm" />
+          <EntityAvatar kind="role_engager" size="xl" shape="circle" class="z-10 ring-2 ring-[var(--surface)] shadow-md" />
+          <EntityAvatar kind="role_collector" size="lg" shape="circle" class="ring-2 ring-[var(--surface)] shadow-sm" />
         </div>
         <h3 class="mt-3 text-[15px] font-semibold text-[var(--ink)]">尚未配置任何账号角色方案</h3>
         <p class="mt-1 text-xs leading-relaxed text-[var(--muted)]">
@@ -2494,10 +2520,8 @@ onBeforeUnmount(() => {
       <div class="mt-5 grid grid-cols-1 gap-3 md:grid-cols-3">
         <div class="flex flex-col justify-between rounded-[12px] border border-[var(--line)] bg-[var(--surface-alt)]/50 p-4">
           <div>
-            <div class="flex items-center gap-2">
-              <span class="flex h-8 w-8 items-center justify-center rounded-[8px] bg-blue-500/15 text-blue-600 dark:text-blue-400">
-                <UserPlus class="h-4 w-4" />
-              </span>
+            <div class="flex items-center gap-2.5">
+              <EntityAvatar kind="role_inviter" alt="拉群专员" size="lg" />
               <div>
                 <div class="text-sm font-semibold text-[var(--ink)]">拉群专员</div>
                 <div class="text-[11px] text-[var(--muted)]">自动引流建群</div>
@@ -2515,10 +2539,8 @@ onBeforeUnmount(() => {
 
         <div class="flex flex-col justify-between rounded-[12px] border border-[var(--line)] bg-[var(--surface-alt)]/50 p-4">
           <div>
-            <div class="flex items-center gap-2">
-              <span class="flex h-8 w-8 items-center justify-center rounded-[8px] bg-amber-500/15 text-amber-600 dark:text-amber-400">
-                <Sparkles class="h-4 w-4" />
-              </span>
+            <div class="flex items-center gap-2.5">
+              <EntityAvatar kind="role_engager" alt="气氛活跃员" size="lg" />
               <div>
                 <div class="text-sm font-semibold text-[var(--ink)]">气氛活跃员</div>
                 <div class="text-[11px] text-[var(--muted)]">AI 拟人暖群 + 表态互动</div>
@@ -2536,10 +2558,8 @@ onBeforeUnmount(() => {
 
         <div class="flex flex-col justify-between rounded-[12px] border border-[var(--line)] bg-[var(--surface-alt)]/50 p-4">
           <div>
-            <div class="flex items-center gap-2">
-              <span class="flex h-8 w-8 items-center justify-center rounded-[8px] bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
-                <Newspaper class="h-4 w-4" />
-              </span>
+            <div class="flex items-center gap-2.5">
+              <EntityAvatar kind="role_collector" alt="每日信息收集员" size="lg" />
               <div>
                 <div class="text-sm font-semibold text-[var(--ink)]">每日信息收集员</div>
                 <div class="text-[11px] text-[var(--muted)]">多源抓取 + AI 日报发群</div>
@@ -2580,6 +2600,15 @@ onBeforeUnmount(() => {
         <div class="space-y-3">
           <!-- 卡片头部：角色类型、名称、状态 -->
           <div class="flex items-start justify-between gap-2.5">
+            <EntityAvatar
+              :kind="resolveRoleAvatarKind(r.role_type)"
+              :seed="r.id"
+              :alt="r.name"
+              size="md"
+              :status-dot="r.enabled ? (runningTaskByRoleId.get(r.id) || isRoleCurrentlyRunning(r.id) ? 'blue' : 'green') : 'gray'"
+              :pulse-dot="Boolean(runningTaskByRoleId.get(r.id) || isRoleCurrentlyRunning(r.id))"
+              class="mt-0.5"
+            />
             <div class="min-w-0 flex-1">
               <div class="flex flex-wrap items-center gap-1.5">
                 <span class="badge" :class="accountRoleTypeMeta(r.role_type).badgeClass">
@@ -2744,7 +2773,13 @@ onBeforeUnmount(() => {
                   CRM 标签 #{{ r.invite_lead_tag }}
                 </span>
                 <span v-if="r.target_groups.length > 1" class="rounded bg-blue-500/12 px-1.5 py-0.5 text-blue-700 dark:text-blue-300">
-                  {{ r.invite_multi_group_mode === 'first' ? '固定首群' : `多群轮换 (${r.target_groups.length}群)` }}
+                  {{
+                    r.invite_multi_group_mode === 'first'
+                      ? '固定首群'
+                      : r.invite_multi_group_mode === 'spread'
+                        ? `多群均分 (${r.target_groups.length}群)`
+                        : `多群轮换 (${r.target_groups.length}群)`
+                  }}
                 </span>
                 <span class="rounded bg-[var(--surface)] px-1.5 py-0.5 tabular-nums">
                   单号日限 {{ r.invite_daily_limit }} · 间隔 {{ r.invite_interval_secs }}s
@@ -3396,13 +3431,13 @@ onBeforeUnmount(() => {
 
               <div>
                 <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
-                  固定待拉 @用户名名单（每行或空格分隔，可与 CRM 标签叠加去重）
+                  固定待拉目标名单（每行一条，支持 @用户名 / t.me / +国际手机号 / TG UID，可与 CRM 线索标签叠加去重）
                 </label>
                 <textarea
                   v-model="form.invite_targets_text"
                   rows="3"
                   class="input mono w-full text-xs"
-                  placeholder="@alice&#10;@bob&#10;charlie"
+                  placeholder="@alice&#10;+8613800138000&#10;123456789"
                 ></textarea>
               </div>
 
@@ -3454,7 +3489,8 @@ onBeforeUnmount(() => {
                   <AppSelect
                     v-model="form.invite_multi_group_mode"
                     :options="[
-                      { value: 'round_robin', label: '自动轮换所有已选目标群（推荐）' },
+                      { value: 'round_robin', label: '每次轮换 1 个目标群（推荐）' },
+                      { value: 'spread', label: '单轮多群均分（一次分散拉入全部已选群）' },
                       { value: 'first', label: '仅固定拉入第 1 个目标群' },
                     ]"
                   />
@@ -3489,6 +3525,17 @@ onBeforeUnmount(() => {
                   />
                   <span>{{ st.label }}</span>
                 </label>
+              </div>
+              <div>
+                <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">
+                  隐私拦截自动降级私信邀请语（可选，支持 <code class="mono">{A|B}</code> Spintax）
+                </label>
+                <textarea
+                  v-model="form.invite_fallback_dm_text"
+                  rows="2"
+                  class="input w-full text-xs"
+                  placeholder="留空则不降级（自动遵循全局黑名单）；支持 {{group}} / {{group_url}} 与 {A|B} Spintax，例：{你好|Hi}，诚邀加入核心群：{{group_url}}"
+                ></textarea>
               </div>
             </template>
 

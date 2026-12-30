@@ -578,6 +578,10 @@ pub fn build_router(state: AppState) -> Router {
             post(growth::start_phone_resolve_task),
         )
         .route(
+            "/growth/phone-resolve/search",
+            get(growth::search_phone_resolve_directory_handler),
+        )
+        .route(
             "/growth/phone-resolve/{task_id}/results",
             get(growth::get_phone_resolve_results_handler),
         )
@@ -824,8 +828,13 @@ pub fn build_router(state: AppState) -> Router {
             get(omnichannel::list_omni_conversations_handler),
         )
         .route(
+            "/omni/conversations/batch",
+            post(omnichannel::batch_update_omni_conversations_handler),
+        )
+        .route(
             "/omni/conversations/{id}",
-            patch(omnichannel::update_omni_conversation_handler),
+            patch(omnichannel::update_omni_conversation_handler)
+                .delete(omnichannel::delete_omni_conversation_handler),
         )
         .route(
             "/omni/conversations/{id}/messages",
@@ -833,8 +842,16 @@ pub fn build_router(state: AppState) -> Router {
                 .post(omnichannel::send_omni_message_handler),
         )
         .route(
+            "/omni/conversations/{id}/messages/{msg_id}/retry",
+            post(omnichannel::retry_omni_message_handler),
+        )
+        .route(
             "/omni/conversations/{id}/ai-draft",
             post(omnichannel::omni_ai_draft_handler),
+        )
+        .route(
+            "/omni/conversations/{id}/summarize",
+            post(omnichannel::omni_ai_summarize_handler),
         )
         .route(
             "/omni/conversations/{id}/translate",
@@ -849,12 +866,17 @@ pub fn build_router(state: AppState) -> Router {
             get(omnichannel::list_omni_contacts_handler),
         )
         .route(
+            "/omni/contacts/export",
+            get(omnichannel::export_omni_contacts_handler),
+        )
+        .route(
             "/omni/contacts/merge",
             post(omnichannel::merge_omni_contacts_handler),
         )
         .route(
             "/omni/contacts/{id}",
-            patch(omnichannel::update_omni_contact_handler),
+            patch(omnichannel::update_omni_contact_handler)
+                .delete(omnichannel::delete_omni_contact_handler),
         )
         .route(
             "/omni/macros",
@@ -864,6 +886,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/omni/macros/{id}",
             delete(omnichannel::delete_omni_macro_handler),
+        )
+        .route(
+            "/omni/analytics",
+            get(omnichannel::omni_analytics_handler),
         )
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -889,6 +915,12 @@ pub fn build_router(state: AppState) -> Router {
                 .post(omnichannel::widget_send_message_handler)
                 .options(omnichannel::widget_messages_options_handler)
                 .layer(RequestBodyLimitLayer::new(64 * 1024)),
+        )
+        .route(
+            "/widget/{token}/csat",
+            post(omnichannel::widget_submit_csat_handler)
+                .options(omnichannel::widget_messages_options_handler)
+                .layer(RequestBodyLimitLayer::new(16 * 1024)),
         )
         .with_state(state.clone());
 

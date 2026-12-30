@@ -811,7 +811,7 @@ async function submit() {
               v-model="greetingMessage"
               rows="2"
               class="input text-xs"
-              placeholder="首次收到新客户咨询时自动发送欢迎语…"
+              placeholder="首次收到新客户咨询时自动发送欢迎语（支持 {{name}} / {{channel}} / {A|B} Spintax）…"
             ></textarea>
 
             <label class="flex cursor-pointer items-center gap-2 pt-1 text-xs font-semibold text-[var(--ink)]">
@@ -829,7 +829,7 @@ async function submit() {
                 v-model="outOfOfficeMessage"
                 rows="2"
                 class="input text-xs"
-                placeholder="非值守时段收到客户消息时自动回复…"
+                placeholder="非值守时段自动回复（同样支持 {{name}} / {{channel}} / {A|B} Spintax）…"
               ></textarea>
             </div>
           </div>

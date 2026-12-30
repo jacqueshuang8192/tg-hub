@@ -19,7 +19,9 @@ import {
   FileText,
   Flame,
   FolderKanban,
+  Globe,
   Inbox,
+  Phone,
   Radio,
   Repeat,
   Send,
@@ -254,10 +256,17 @@ function jumpFromRiskReportBacklog(
     | 'write_blocked_groups'
     | 'depleted_standby'
     | 'role_gaps'
-    | 'proxy_patrol',
+    | 'proxy_patrol'
+    | 'omni_backlog',
 ) {
   closeRiskModal()
-  if (kind === 'bot_unread') {
+  if (kind === 'omni_backlog') {
+    const hasErr = (riskReport.value?.channel_summary?.omni_inboxes_error || 0) > 0
+    store.omniPresetFilter = hasErr
+      ? { subTab: 'channels' }
+      : { subTab: 'inbox', status: 'open', scope: 'unassigned' }
+    emit('navigate', 'omnichannel')
+  } else if (kind === 'bot_unread') {
     store.botsPresetAction = { openChatInbox: true, chatInboxAllUnread: true }
     emit('navigate', 'bots')
   } else if (kind === 'role_drafts') {
@@ -325,6 +334,17 @@ const proxyOverloads = computed(() => store.dashboard?.proxy_overloads || [])
 const topAutoReplyRules = computed(() => store.dashboard?.top_auto_reply_rules || [])
 const botsSummary = computed(() => store.dashboard?.bots_summary || null)
 const botInboxUnread = computed(() => botsSummary.value?.inbox_unread_count || 0)
+const omniSummary = computed(() => store.dashboard?.omni_summary || null)
+const phoneResolveSummary = computed(() => store.dashboard?.phone_resolve_summary || null)
+
+function openOmnichannelPreset(preset: {
+  subTab?: 'inbox' | 'channels' | 'crm_macros'
+  status?: 'open' | 'pending' | 'snoozed' | 'resolved' | 'all'
+  scope?: 'all' | 'mine' | 'unassigned'
+}) {
+  store.omniPresetFilter = preset
+  emit('navigate', 'omnichannel')
+}
 
 function openBotChatInbox() {
   store.botsPresetAction = { openChatInbox: true, chatInboxAllUnread: botInboxUnread.value > 0 }
@@ -365,10 +385,13 @@ const quickLinks = computed(() => {
   if (isSupportRole.value) {
     return [
       { key: 'history', label: '聚合收件箱', icon: Inbox },
+      { key: 'omnichannel', label: '全渠道客服', icon: Globe },
       { key: 'auto_reply', label: 'AI 自动回复', icon: Bot },
     ]
   }
   return [
+    { key: 'omnichannel', label: '全渠道社媒', icon: Globe },
+    { key: 'phone_invite', label: '筛号与拉群', icon: Phone },
     { key: 'bots', label: 'Bot 矩阵', icon: Bot },
     { key: 'warmup', label: '自动养号', icon: Flame },
     { key: 'join', label: '批量加群', icon: UserPlus },
@@ -498,6 +521,76 @@ async function rebalanceOverloadedProxies() {
     </div>
 
     <div
+      v-if="
+        omniSummary &&
+        (omniSummary.inboxes_error > 0 ||
+          (omniSummary.sla_overdue_conversations || 0) > 0 ||
+          omniSummary.unassigned_conversations > 0 ||
+          omniSummary.unread_messages > 0)
+      "
+      class="flex flex-wrap items-center justify-between gap-3 rounded-[11px] border px-4 py-2.5 text-xs"
+      :class="
+        omniSummary.inboxes_error > 0 || (omniSummary.sla_overdue_conversations || 0) > 0
+          ? 'border-rose-300/70 bg-rose-500/[0.08] text-rose-900 dark:border-rose-400/35 dark:bg-rose-500/10 dark:text-rose-200'
+          : 'border-sky-300/70 bg-sky-500/[0.08] text-sky-900 dark:border-sky-400/35 dark:bg-sky-500/10 dark:text-sky-200'
+      "
+    >
+      <div class="flex flex-wrap items-center gap-2.5">
+        <Globe class="h-4 w-4 shrink-0" />
+        <span>
+          <strong class="font-semibold">
+            全渠道社媒客服：
+            <template v-if="omniSummary.inboxes_error > 0">
+              {{ omniSummary.inboxes_error }} 个渠道异常
+            </template>
+            <template v-else-if="(omniSummary.sla_overdue_conversations || 0) > 0">
+              {{ omniSummary.sla_overdue_conversations }} 条会话超 30 分钟未回复
+            </template>
+            <template v-else-if="omniSummary.unassigned_conversations > 0">
+              {{ omniSummary.unassigned_conversations }} 个会话待认领
+            </template>
+            <template v-else>
+              {{ omniSummary.unread_messages }} 条未读客户消息
+            </template>
+          </strong>
+          <span class="ml-1.5 opacity-80">
+            待处理 {{ omniSummary.open_conversations }} · 未读 {{ omniSummary.unread_messages }}
+            <template v-if="(omniSummary.sla_overdue_conversations || 0) > 0 && omniSummary.inboxes_error > 0">
+              · SLA 超时 {{ omniSummary.sla_overdue_conversations }}
+            </template>
+            <template v-if="omniSummary.avg_csat !== null">
+              · CSAT {{ omniSummary.avg_csat }}/5
+            </template>
+          </span>
+        </span>
+      </div>
+      <div class="flex items-center gap-1.5">
+        <button
+          v-if="omniSummary.inboxes_error > 0 && !isSupportRole"
+          type="button"
+          class="btn btn-xs !border-rose-500/60 !bg-rose-600 !text-white hover:!bg-rose-700"
+          @click="openOmnichannelPreset({ subTab: 'channels' })"
+        >
+          排查异常渠道
+        </button>
+        <button
+          type="button"
+          class="btn btn-xs !border-sky-500/60 !bg-sky-600 !text-white hover:!bg-sky-700"
+          @click="
+            openOmnichannelPreset({
+              subTab: 'inbox',
+              status: 'open',
+              scope: omniSummary.unassigned_conversations > 0 ? 'unassigned' : 'all',
+            })
+          "
+        >
+          <Globe class="h-3.5 w-3.5" />
+          进入全渠道收件箱
+        </button>
+      </div>
+    </div>
+
+    <div
       v-if="!isSupportRole && (pendingRoleDrafts > 0 || highRiskRoleConflicts > 0)"
       class="flex flex-wrap items-center justify-between gap-3 rounded-[11px] border border-amber-300/70 bg-amber-500/[0.08] px-4 py-2.5 text-xs text-amber-900 dark:border-amber-400/35 dark:bg-amber-500/10 dark:text-amber-200"
     >
@@ -620,6 +713,26 @@ async function rebalanceOverloadedProxies() {
               @click="emit('navigate', 'bots')"
             >
               Bot {{ botsSummary.polling + (botsSummary.webhook_hosted || 0) }}/{{ botsSummary.total }} 托管中 ({{ botsSummary.subscribers }} 订阅)
+            </button>
+          </template>
+          <template v-if="omniSummary && omniSummary.inboxes_total > 0">
+            ·
+            <button
+              type="button"
+              class="cursor-pointer font-medium text-[var(--accent)] hover:underline"
+              @click="openOmnichannelPreset({ subTab: 'inbox', status: 'open' })"
+            >
+              全渠道 {{ omniSummary.inboxes_active }}/{{ omniSummary.inboxes_total }} 在线 ({{ omniSummary.open_conversations }} 待办)
+            </button>
+          </template>
+          <template v-if="!isSupportRole && phoneResolveSummary && phoneResolveSummary.total_checked > 0">
+            ·
+            <button
+              type="button"
+              class="cursor-pointer font-medium text-[var(--accent)] hover:underline"
+              @click="store.phoneInviteOpenTab = 'resolve'; emit('navigate', 'phone_invite')"
+            >
+              筛号命中 {{ phoneResolveSummary.matched }}/{{ phoneResolveSummary.total_checked }}
             </button>
           </template>
         </span>
@@ -1162,12 +1275,12 @@ async function rebalanceOverloadedProxies() {
                 </div>
               </div>
               <div class="rounded-[9px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/55 p-3">
-                <div class="text-[11px] text-[var(--muted)]">拉群引流 / 角色矩阵产出</div>
+                <div class="text-[11px] text-[var(--muted)]">拉群 / 筛号 / 角色产出</div>
                 <div class="mt-1 text-lg font-bold tabular-nums text-[var(--ink)]">
-                  {{ (riskReport.channel_summary.invite_succeeded || 0) + (riskReport.channel_summary.role_succeeded || 0) }}
+                  {{ (riskReport.channel_summary.invite_succeeded || 0) + (riskReport.channel_summary.phone_resolve_succeeded || 0) + (riskReport.channel_summary.role_succeeded || 0) }}
                 </div>
                 <div class="text-[10.5px] text-[var(--muted)] tabular-nums">
-                  拉群 {{ riskReport.channel_summary.invite_succeeded || 0 }} · 角色 {{ riskReport.channel_summary.role_runs || 0 }} 次
+                  拉群 {{ riskReport.channel_summary.invite_succeeded || 0 }} · 筛号 {{ riskReport.channel_summary.phone_resolve_succeeded || 0 }} · 角色 {{ riskReport.channel_summary.role_runs || 0 }} 次
                 </div>
               </div>
               <div class="rounded-[9px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/55 p-3">
@@ -1184,6 +1297,9 @@ async function rebalanceOverloadedProxies() {
             <!-- 实时运维待办与盲区直达条（存在待办时自动高亮） -->
             <div
               v-if="
+                (riskReport.channel_summary.omni_inboxes_error || 0) > 0 ||
+                (riskReport.channel_summary.omni_unassigned_conversations || 0) > 0 ||
+                (riskReport.channel_summary.omni_unread_messages || 0) > 0 ||
                 (riskReport.channel_summary.bot_inbox_unread || 0) > 0 ||
                 (riskReport.channel_summary.pending_role_drafts || 0) > 0 ||
                 (riskReport.channel_summary.unmatched_high_freq_queries || 0) > 0 ||
@@ -1201,6 +1317,18 @@ async function rebalanceOverloadedProxies() {
             >
               <span class="font-semibold">实时待办与盲区快跳：</span>
               <div class="flex flex-wrap items-center gap-2">
+                <button
+                  v-if="
+                    (riskReport.channel_summary.omni_inboxes_error || 0) > 0 ||
+                    (riskReport.channel_summary.omni_unassigned_conversations || 0) > 0 ||
+                    (riskReport.channel_summary.omni_unread_messages || 0) > 0
+                  "
+                  type="button"
+                  class="btn btn-xs !bg-white/85 dark:!bg-amber-950/45"
+                  @click="jumpFromRiskReportBacklog('omni_backlog')"
+                >
+                  全渠道待办 (异常 {{ riskReport.channel_summary.omni_inboxes_error || 0 }} / 未认领 {{ riskReport.channel_summary.omni_unassigned_conversations || 0 }} / 未读 {{ riskReport.channel_summary.omni_unread_messages || 0 }}) →
+                </button>
                 <button
                   v-if="(riskReport.channel_summary.bot_inbox_unread || 0) > 0"
                   type="button"

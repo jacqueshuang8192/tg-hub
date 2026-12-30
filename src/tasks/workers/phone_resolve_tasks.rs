@@ -246,6 +246,40 @@ impl InviteTargetKind {
             Self::UserId { uid, .. } => format!("UID:{uid}"),
         }
     }
+
+    pub fn role_ledger_token(&self) -> String {
+        match self {
+            Self::Username(u) => u.to_ascii_lowercase(),
+            Self::Phone(p) => p.to_ascii_lowercase(),
+            Self::UserId { uid, .. } => uid.to_string(),
+        }
+    }
+}
+
+/// 将解析后的全格式拉群目标序列化为标准存储字符串（保留带 `access_hash`/`acc` 的直拉交接令牌）。
+pub fn serialize_invite_target_entry(kind: &InviteTargetKind) -> String {
+    match kind {
+        InviteTargetKind::Username(u) => format!("@{u}"),
+        InviteTargetKind::Phone(p) => p.clone(),
+        InviteTargetKind::UserId {
+            uid,
+            access_hash,
+            preferred_account_id,
+        } => {
+            if access_hash.is_none() && preferred_account_id.is_none() {
+                uid.to_string()
+            } else {
+                let mut out = format!("uid:{uid}");
+                if let Some(ah) = access_hash {
+                    out.push_str(&format!(":ah:{ah}"));
+                }
+                if let Some(acc) = preferred_account_id {
+                    out.push_str(&format!(":acc:{acc}"));
+                }
+                out
+            }
+        }
+    }
 }
 
 /// 解析单条拉群目标，兼容：
@@ -549,14 +583,15 @@ pub(crate) async fn run_phone_resolve(
         }
 
         let Some(pidx) = chosen_idx else {
+            mgr.recount_task_from_items(task);
             let any_capped = pool.iter().any(|s| s.retired.is_none());
             if any_capped {
                 mgr.finish_worker(
                     task,
                     "已达每日上限",
                     &format!(
-                        "所有存活查询号均已达单号上限：已匹配 {matched_total} / 未注册或隐藏 {not_found_total} / 失败 {}",
-                        task.failed
+                        "所有存活查询号均已达单号上限：已匹配 {} / 未注册或隐藏 {} / 失败 {}",
+                        task.succeeded, task.skipped, task.failed
                     ),
                 );
             } else {
@@ -567,7 +602,10 @@ pub(crate) async fn run_phone_resolve(
                 mgr.finish_worker(
                     task,
                     "账号受限暂停",
-                    &format!("所有查询号均已受限隔离（{first_err}）：已匹配 {matched_total} / 失败 {}", task.failed),
+                    &format!(
+                        "所有查询号均已受限隔离（{first_err}）：已匹配 {} / 未注册或隐藏 {} / 失败 {}",
+                        task.succeeded, task.skipped, task.failed
+                    ),
                 );
             }
             return;
@@ -609,7 +647,7 @@ pub(crate) async fn run_phone_resolve(
                 || {
                     let c = client.clone();
                     let req = tl::functions::contacts::ResolvePhone {
-                        phone: phone.clone(),
+                        phone: phone.trim_start_matches('+').to_string(),
                     };
                     async move { c.invoke(&req).await }
                 },

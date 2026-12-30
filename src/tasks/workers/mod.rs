@@ -34,6 +34,7 @@ pub(crate) use direct_tasks::{
 pub(crate) use growth_ops_tasks::{
     apply_invite_skip_crm_feedback, is_invite_group_write_block_rpc,
     is_invite_privacy_dm_fallback_rpc, record_invite_crm_outcome,
+    render_invite_fallback_dm_text,
 };
 #[cfg(test)]
 pub(crate) use group_tasks::{
@@ -75,7 +76,7 @@ pub(crate) use broadcast_tasks::{
     is_target_assigned_in_round_with_exclusions, quota_pause_item_state,
     resolve_broadcast_auto_leave_guard, run_broadcast,
 };
-pub(crate) use direct_tasks::parse_direct_list_target;
+pub(crate) use direct_tasks::{parse_direct_list_target, parse_direct_list_uid_token};
 #[cfg(test)]
 pub(crate) use direct_tasks::{
     BoundedSeenSet, DirectSendGate, direct_task_final_status, evaluate_direct_send_gate,
@@ -87,12 +88,13 @@ pub use growth_ops_tasks::{
     CleanDialogsTaskConfig, InviteGroupTaskConfig, PostEngageTaskConfig, SpamAppealTaskConfig,
 };
 pub use phone_resolve_tasks::{
-    InviteTargetKind, PhoneResolveTaskConfig, normalize_phone_resolve_lookup_mode,
-    parse_batch_phone_targets, parse_invite_target_entry,
+    InviteTargetKind, PhoneResolveTaskConfig, normalize_e164_phone_with_default_cc,
+    normalize_phone_resolve_lookup_mode, parse_batch_phone_targets, parse_invite_target_entry,
+    serialize_invite_target_entry,
 };
 #[cfg(test)]
 pub(crate) use phone_resolve_tasks::{
-    classify_resolve_phone_rpc_not_found, normalize_e164_phone_with_default_cc,
+    classify_resolve_phone_rpc_not_found,
 };
 pub(crate) use growth_ops_tasks::{dedup_account_ids_ordered, extract_clean_username, parse_invite_group_id};
 #[cfg(test)]

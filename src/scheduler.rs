@@ -384,6 +384,46 @@ pub fn find_due_dialog_follow_ups(
         .collect()
 }
 
+/// 生成单条全渠道 SLA 超时告警的幂等去重键（客户发出新来信时会更新 `last_incoming_at`，允许新一轮超时告警）。
+pub fn omni_sla_dedup_key(conv: &crate::models::OmniConversation) -> String {
+    let ts = if !conv.last_incoming_at.trim().is_empty() {
+        conv.last_incoming_at.trim()
+    } else {
+        conv.last_message_at.trim()
+    };
+    format!("{}:{ts}", conv.id)
+}
+
+/// 筛选当前处于开放状态（`open`）、仍有未读客户来信（`unread_count > 0`）且等待回复时长超过 `threshold_mins` 分钟的超时全渠道会话。
+pub fn find_overdue_omni_conversations(
+    convs: &[crate::models::OmniConversation],
+    now_dt: NaiveDateTime,
+    threshold_mins: i64,
+    notified_keys: &HashSet<String>,
+) -> Vec<(crate::models::OmniConversation, i64)> {
+    let min_wait = threshold_mins.max(5);
+    let mut out = Vec::new();
+    for c in convs {
+        if c.status != "open" || c.unread_count == 0 {
+            continue;
+        }
+        let ts_raw = if !c.last_incoming_at.trim().is_empty() {
+            c.last_incoming_at.trim()
+        } else {
+            c.last_message_at.trim()
+        };
+        let Some(dt) = parse_follow_up_at(ts_raw) else {
+            continue;
+        };
+        let waited_mins = (now_dt - dt).num_minutes();
+        if waited_mins >= min_wait && !notified_keys.contains(&omni_sla_dedup_key(c)) {
+            out.push((c.clone(), waited_mins));
+        }
+    }
+    out.sort_by(|a, b| b.1.cmp(&a.1));
+    out
+}
+
 /// 持久化存储的群发定时自毁（发后 N 秒自动撤回）条目，确保容器重启后仍按期撤回不丢失。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingAutoDelete {
@@ -2335,9 +2375,10 @@ pub fn spawn_scheduler(
                                         "以下客服会话已到达预约回访时间，请前往「聚合收件箱 → 待回访」跟进：\n{}",
                                         summary_lines.join("\n")
                                     );
+                                    let sets_fu_notify = sets_fu.clone();
                                     tokio::spawn(async move {
                                         if let Err(e) = crate::notify::send_notification(
-                                            &sets_fu,
+                                            &sets_fu_notify,
                                             "follow_up_due",
                                             &title,
                                             &body,
@@ -2386,6 +2427,121 @@ pub fn spawn_scheduler(
                                     conversation_id: conv_id,
                                     inbox_tags: tags,
                                 });
+                            }
+                        }
+                        // 全渠道客服 SLA 超时未回复巡检（默认 30 分钟，幂等去重并推送告警与出站 JSON 业务事件）
+                        if let Ok(all_omni_convs) = st_fu.list_omni_conversations() {
+                            const OMNI_SLA_THRESHOLD_MINS: i64 = 30;
+                            let now_dt = Local::now().naive_local();
+                            let mut notified_sla: HashSet<String> = st_fu
+                                .get_meta_value("notified_omni_sla_json")
+                                .ok()
+                                .flatten()
+                                .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+                                .map(|v| v.into_iter().collect())
+                                .unwrap_or_default();
+                            let active_sla_keys: HashSet<String> = all_omni_convs
+                                .iter()
+                                .filter(|c| c.status == "open" && c.unread_count > 0)
+                                .map(omni_sla_dedup_key)
+                                .collect();
+                            let orig_sla_len = notified_sla.len();
+                            notified_sla.retain(|k| active_sla_keys.contains(k));
+                            let sla_pruned = notified_sla.len() != orig_sla_len;
+
+                            let overdue = find_overdue_omni_conversations(
+                                &all_omni_convs,
+                                now_dt,
+                                OMNI_SLA_THRESHOLD_MINS,
+                                &notified_sla,
+                            );
+                            if !overdue.is_empty() {
+                                for (c, _) in &overdue {
+                                    notified_sla.insert(omni_sla_dedup_key(c));
+                                }
+                                if let Ok(raw) = serde_json::to_string(
+                                    &notified_sla.iter().cloned().collect::<Vec<String>>(),
+                                ) {
+                                    let _ = st_fu.set_meta_value("notified_omni_sla_json", &raw);
+                                }
+                                let inbox_names: HashMap<String, String> = st_fu
+                                    .list_omni_inboxes()
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .map(|i| (i.id, i.name))
+                                    .collect();
+                                let contact_names: HashMap<String, String> = st_fu
+                                    .list_omni_contacts()
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .map(|c| (c.id, c.name))
+                                    .collect();
+                                let mut lines = Vec::new();
+                                for (idx, (c, waited)) in overdue.iter().enumerate() {
+                                    let ib_name = inbox_names
+                                        .get(&c.inbox_id)
+                                        .cloned()
+                                        .unwrap_or_else(|| c.channel_type.display_name().to_string());
+                                    let ct_name = contact_names
+                                        .get(&c.contact_id)
+                                        .filter(|s| !s.trim().is_empty())
+                                        .cloned()
+                                        .unwrap_or_else(|| c.source_id.clone());
+                                    let who = if c.assignee.trim().is_empty() {
+                                        "未认领"
+                                    } else {
+                                        c.assignee.trim()
+                                    };
+                                    if idx < 15 {
+                                        lines.push(format!(
+                                            "- [{}] {} · 负责人 {} · 已等待 {} 分钟（未读 {}）",
+                                            ib_name, ct_name, who, waited, c.unread_count
+                                        ));
+                                    }
+                                    crate::notify::emit_business_event_async(
+                                        Arc::clone(&st_fu),
+                                        "omni_sla_overdue",
+                                        json!({
+                                            "conversation_id": c.id,
+                                            "inbox_id": c.inbox_id,
+                                            "inbox_name": ib_name,
+                                            "channel_type": c.channel_type.as_str(),
+                                            "contact_name": ct_name,
+                                            "assignee": c.assignee,
+                                            "unread_count": c.unread_count,
+                                            "waited_minutes": waited,
+                                        }),
+                                    );
+                                }
+                                let title = format!(
+                                    "全渠道客服超时未回复告警（{} 条超 {} 分钟）",
+                                    overdue.len(),
+                                    OMNI_SLA_THRESHOLD_MINS
+                                );
+                                let body = lines.join("\n");
+                                tasks_fu.append_log("-", "全渠道SLA超时告警", "警告", &body);
+                                if sets_fu.notify_enabled
+                                    && (!sets_fu.notify_webhook_url.trim().is_empty()
+                                        || (!sets_fu.notify_tg_bot_token.trim().is_empty()
+                                            && !sets_fu.notify_tg_chat_id.trim().is_empty()))
+                                {
+                                    let sets_sla = sets_fu.clone();
+                                    tokio::spawn(async move {
+                                        let _ = crate::notify::send_notification(
+                                            &sets_sla,
+                                            "omni_sla_overdue",
+                                            &title,
+                                            &body,
+                                        )
+                                        .await;
+                                    });
+                                }
+                            } else if sla_pruned {
+                                if let Ok(raw) = serde_json::to_string(
+                                    &notified_sla.iter().cloned().collect::<Vec<String>>(),
+                                ) {
+                                    let _ = st_fu.set_meta_value("notified_omni_sla_json", &raw);
+                                }
                             }
                         }
                     })
@@ -3125,11 +3281,18 @@ pub fn select_due_silent_lead_targets_with_options(
             continue;
         }
         let uname = e.username.trim().trim_start_matches('@');
-        if uname.is_empty() && e.user_id <= 0 {
+        let e164_phone = if uname.is_empty() && !e.phone.trim().is_empty() {
+            crate::tasks::workers::normalize_e164_phone_with_default_cc(&e.phone, "").ok()
+        } else {
+            None
+        };
+        if uname.is_empty() && e164_phone.is_none() && e.user_id <= 0 {
             continue;
         }
         let target = if !uname.is_empty() {
             format!("@{uname}")
+        } else if let Some(phone) = e164_phone {
+            phone
         } else {
             e.user_id.to_string()
         };

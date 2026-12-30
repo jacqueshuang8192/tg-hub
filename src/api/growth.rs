@@ -5,7 +5,7 @@
 //! - `POST /api/accounts/appeal-restriction`：创建并启动受限号向 `@SpamBot` 一键申诉解封任务
 //! - `POST /api/accounts/clean-dialogs`：创建并启动回收号批量清理私聊/机器人/已注销会话任务
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
@@ -29,8 +29,9 @@ use crate::tasks::workers::{
     PhoneResolveTaskConfig, PostEngageTaskConfig, SpamAppealTaskConfig, TextReplacementRule,
     apply_relay_body_pipeline, combine_relay_affixes, extract_clean_username,
     find_bot_relay_self_loop_with_storage, fit_relay_text_with_affixes,
-    normalize_bot_relay_targets, normalize_phone_resolve_lookup_mode, parse_batch_phone_targets,
-    parse_invite_target_entry, render_relay_footer, should_skip_relay_content_ext,
+    normalize_bot_relay_targets, normalize_e164_phone_with_default_cc,
+    normalize_phone_resolve_lookup_mode, parse_batch_phone_targets, parse_invite_target_entry,
+    render_relay_footer, serialize_invite_target_entry, should_skip_relay_content_ext,
     validate_relay_replacements,
 };
 use crate::telegram::bot_ops::validate_inline_buttons;
@@ -1156,52 +1157,62 @@ fn default_inv_limit_20() -> usize {
     20
 }
 
-fn serialize_invite_target_entry(kind: &InviteTargetKind) -> String {
-    match kind {
-        InviteTargetKind::Username(u) => format!("@{u}"),
-        InviteTargetKind::Phone(p) => p.clone(),
-        InviteTargetKind::UserId {
-            uid,
-            access_hash,
-            preferred_account_id,
-        } => {
-            if access_hash.is_none() && preferred_account_id.is_none() {
-                uid.to_string()
-            } else {
-                let mut out = format!("uid:{uid}");
-                if let Some(ah) = access_hash {
-                    out.push_str(&format!(":ah:{ah}"));
-                }
-                if let Some(acc) = preferred_account_id {
-                    out.push_str(&format!(":acc:{acc}"));
-                }
-                out
-            }
-        }
-    }
-}
-
 #[derive(Debug, Deserialize)]
 pub struct PrecheckInviteTargetsReq {
     #[serde(default)]
     pub targets: Vec<String>,
 }
 
-/// 离线预检批量拉群目标名单：自动识别 `@username` / `t.me/...` / `+国际手机号` / `TG UID`（含 `uid:...:ah:...:acc:...` 令牌）并去重统计。
+/// 离线预检批量拉群目标名单：自动识别 `@username` / `t.me/...` / `+国际手机号` / `TG UID`（含 `uid:...:ah:...:acc:...` 令牌），
+/// 并交叉核对本地 CRM 线索池与全局防重黑名单，给出可一键剔除风险目标的清洗结果。
 pub async fn precheck_invite_targets_handler(
+    State(state): State<AppState>,
     Json(req): Json<PrecheckInviteTargetsReq>,
 ) -> AppResult<Json<serde_json::Value>> {
     if req.targets.len() > 20_000 {
         return Err(AppError::bad_request("单次预检拉群目标最多支持 20000 行"));
     }
+    let blacklist_uids: HashSet<i64> = state
+        .storage
+        .dedup_list_filtered(None, Some("blacklist"), 20_000)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|d| d.user_id)
+        .collect();
+    let crm_leads = state
+        .storage
+        .list_leads(None, None, None, 20_000)
+        .unwrap_or_default();
+    let mut crm_by_uid: HashMap<i64, String> = HashMap::with_capacity(crm_leads.len());
+    let mut crm_by_username: HashMap<String, (i64, String)> = HashMap::new();
+    let mut crm_by_phone: HashMap<String, (i64, String)> = HashMap::new();
+    for lead in crm_leads {
+        let st = lead.status.trim().to_ascii_lowercase();
+        if lead.user_id > 0 {
+            crm_by_uid.insert(lead.user_id, st.clone());
+        }
+        if let Some(u) = extract_clean_username(&lead.username) {
+            crm_by_username.insert(u.to_ascii_lowercase(), (lead.user_id, st.clone()));
+        }
+        if !lead.phone.trim().is_empty() {
+            if let Ok(p) = normalize_e164_phone_with_default_cc(&lead.phone, "") {
+                crm_by_phone.insert(p, (lead.user_id, st));
+            }
+        }
+    }
+
     let mut seen = HashSet::new();
     let mut clean_targets = Vec::new();
+    let mut clean_targets_safe = Vec::new();
     let mut usernames = 0usize;
     let mut phones = 0usize;
     let mut uids = 0usize;
     let mut uids_with_hash = 0usize;
     let mut duplicates = 0usize;
     let mut invalid_count = 0usize;
+    let mut already_in_crm_count = 0usize;
+    let mut blacklisted_count = 0usize;
+    let mut ignored_crm_count = 0usize;
     let mut invalid_samples = Vec::new();
     let mut non_empty_lines = 0usize;
 
@@ -1221,17 +1232,51 @@ pub async fn precheck_invite_targets_handler(
                 if clean_targets.len() >= 5_000 {
                     continue;
                 }
+                let mut matched_uid: Option<i64> = None;
+                let mut crm_status: Option<&str> = None;
                 match &parsed {
-                    InviteTargetKind::Username(_) => usernames += 1,
-                    InviteTargetKind::Phone(_) => phones += 1,
-                    InviteTargetKind::UserId { access_hash, .. } => {
+                    InviteTargetKind::Username(u) => {
+                        usernames += 1;
+                        if let Some((uid, st)) = crm_by_username.get(&u.to_ascii_lowercase()) {
+                            matched_uid = Some(*uid);
+                            crm_status = Some(st.as_str());
+                        }
+                    }
+                    InviteTargetKind::Phone(p) => {
+                        phones += 1;
+                        if let Some((uid, st)) = crm_by_phone.get(p) {
+                            matched_uid = Some(*uid);
+                            crm_status = Some(st.as_str());
+                        }
+                    }
+                    InviteTargetKind::UserId { uid, access_hash, .. } => {
                         uids += 1;
                         if access_hash.is_some() {
                             uids_with_hash += 1;
                         }
+                        matched_uid = Some(*uid);
+                        if let Some(st) = crm_by_uid.get(uid) {
+                            crm_status = Some(st.as_str());
+                        }
                     }
                 }
-                clean_targets.push(serialize_invite_target_entry(&parsed));
+                let is_in_crm = crm_status.is_some();
+                let is_ignored = crm_status == Some("ignored");
+                let is_blacklisted = matched_uid.is_some_and(|id| blacklist_uids.contains(&id));
+                if is_in_crm {
+                    already_in_crm_count += 1;
+                }
+                if is_ignored {
+                    ignored_crm_count += 1;
+                }
+                if is_blacklisted {
+                    blacklisted_count += 1;
+                }
+                let serialized = serialize_invite_target_entry(&parsed);
+                if !is_blacklisted && !is_ignored {
+                    clean_targets_safe.push(serialized.clone());
+                }
+                clean_targets.push(serialized);
             }
             None => {
                 invalid_count += 1;
@@ -1255,8 +1300,12 @@ pub async fn precheck_invite_targets_handler(
         "uids_with_hash": uids_with_hash,
         "duplicates": duplicates,
         "invalid_count": invalid_count,
+        "already_in_crm_count": already_in_crm_count,
+        "blacklisted_count": blacklisted_count,
+        "ignored_crm_count": ignored_crm_count,
         "invalid_samples": invalid_samples,
         "clean_targets": clean_targets,
+        "clean_targets_safe": clean_targets_safe,
     })))
 }
 
@@ -1443,8 +1492,10 @@ pub struct PrecheckPhoneResolveReq {
     pub default_country_code: String,
 }
 
-/// 离线预检国际手机号名单：执行 E.164 清洗、自动补齐默认区号、CSV 首列提取与去重，返回汇总统计。
+/// 离线预检国际手机号名单：执行 E.164 清洗、自动补齐默认区号、CSV 首列提取与去重，
+/// 并交叉核对本地 CRM 线索池、历史筛号结果库与全局黑名单，支持一键剔除已筛/黑名单号码省配额。
 pub async fn precheck_phone_resolve_handler(
+    State(state): State<AppState>,
     Json(req): Json<PrecheckPhoneResolveReq>,
 ) -> AppResult<Json<serde_json::Value>> {
     if req.phones.len() > 20_000 {
@@ -1458,14 +1509,83 @@ pub async fn precheck_phone_resolve_handler(
         .take(15)
         .map(|(raw, reason)| json!({ "raw": raw, "reason": reason }))
         .collect();
+
+    let blacklist_uids: HashSet<i64> = state
+        .storage
+        .dedup_list_filtered(None, Some("blacklist"), 20_000)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|d| d.user_id)
+        .collect();
+    let crm_leads = state
+        .storage
+        .list_leads(None, None, None, 20_000)
+        .unwrap_or_default();
+    let mut crm_phones: HashSet<String> = HashSet::new();
+    let mut blacklisted_phones: HashSet<String> = HashSet::new();
+    for lead in crm_leads {
+        if lead.phone.trim().is_empty() {
+            continue;
+        }
+        if let Ok(p) = normalize_e164_phone_with_default_cc(&lead.phone, "") {
+            crm_phones.insert(p.clone());
+            if lead.user_id > 0 && blacklist_uids.contains(&lead.user_id) {
+                blacklisted_phones.insert(p);
+            }
+        }
+    }
+    let mut resolved_phones: HashSet<String> = HashSet::new();
+    if let Ok(all_resolved) = state.storage.list_all_phone_resolve_results() {
+        for rows in all_resolved.values() {
+            for r in rows {
+                if r.status == "matched" || r.status == "not_found" {
+                    resolved_phones.insert(r.phone.clone());
+                    if r.user_id.is_some_and(|uid| blacklist_uids.contains(&uid)) {
+                        blacklisted_phones.insert(r.phone.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut already_in_crm_count = 0usize;
+    let mut already_resolved_count = 0usize;
+    let mut blacklisted_count = 0usize;
+    let mut fresh_phones: Vec<String> = Vec::with_capacity(clean_phones.len());
+    let mut non_blacklisted_phones: Vec<String> = Vec::with_capacity(clean_phones.len());
+    for phone in &clean_phones {
+        let in_crm = crm_phones.contains(phone);
+        let in_hist = resolved_phones.contains(phone);
+        let is_bl = blacklisted_phones.contains(phone);
+        if in_crm {
+            already_in_crm_count += 1;
+        }
+        if in_hist {
+            already_resolved_count += 1;
+        }
+        if is_bl {
+            blacklisted_count += 1;
+        } else {
+            non_blacklisted_phones.push(phone.clone());
+        }
+        if !in_crm && !in_hist && !is_bl {
+            fresh_phones.push(phone.clone());
+        }
+    }
+
     Ok(Json(json!({
         "ok": true,
         "total_lines": total_lines,
         "valid_unique": clean_phones.len(),
         "duplicate_count": duplicate_count,
         "invalid_count": invalid_list.len(),
+        "already_in_crm_count": already_in_crm_count,
+        "already_resolved_count": already_resolved_count,
+        "blacklisted_count": blacklisted_count,
         "invalid_samples": invalid_samples,
         "clean_phones": clean_phones,
+        "fresh_phones": fresh_phones,
+        "non_blacklisted_phones": non_blacklisted_phones,
     })))
 }
 
@@ -1739,28 +1859,180 @@ pub async fn get_phone_resolve_results_handler(
 }
 
 #[derive(Debug, Default, Deserialize)]
+pub struct SearchPhoneResolveDirQuery {
+    #[serde(default)]
+    pub q: String,
+    #[serde(default)]
+    pub filter: String,
+}
+
+/// 跨全部历史「手机号转 TG UID」任务收集 RBAC 权限范围内的去重档案（按手机号保留最高价值/最新记录：`matched` > `not_found` > `failed`）。
+fn collect_scoped_phone_resolve_directory(
+    state: &AppState,
+    principal: &AuthPrincipal,
+) -> AppResult<Vec<PhoneResolveResultRecord>> {
+    let allowed_task_ids: Option<HashSet<String>> = if principal.is_account_scoped() {
+        let tasks = state.storage.list_tasks(Some(&[TaskKind::PhoneResolve]))?;
+        Some(
+            tasks
+                .into_iter()
+                .filter(|t| ensure_task_record_allowed(state, principal, t).is_ok())
+                .map(|t| t.id)
+                .collect(),
+        )
+    } else {
+        None
+    };
+
+    let all_map = state.storage.list_all_phone_resolve_results()?;
+    let status_rank = |s: &str| match s {
+        "matched" => 3u8,
+        "not_found" => 2u8,
+        _ => 1u8,
+    };
+    let mut dedup_by_phone: HashMap<String, PhoneResolveResultRecord> = HashMap::new();
+    for (tid, rows) in all_map {
+        if let Some(ref allowed) = allowed_task_ids {
+            if !allowed.contains(&tid) {
+                continue;
+            }
+        }
+        for row in rows {
+            let p = row.phone.trim().to_string();
+            if p.is_empty() {
+                continue;
+            }
+            let replace = match dedup_by_phone.get(&p) {
+                None => true,
+                Some(prev) => {
+                    let r_new = status_rank(&row.status);
+                    let r_old = status_rank(&prev.status);
+                    r_new > r_old
+                        || (r_new == r_old && row.resolved_at >= prev.resolved_at)
+                }
+            };
+            if replace {
+                dedup_by_phone.insert(p, row);
+            }
+        }
+    }
+
+    let mut all_unique: Vec<PhoneResolveResultRecord> = dedup_by_phone.into_values().collect();
+    all_unique.sort_by(|a, b| {
+        status_rank(&b.status)
+            .cmp(&status_rank(&a.status))
+            .then_with(|| b.resolved_at.cmp(&a.resolved_at))
+    });
+    Ok(all_unique)
+}
+
+/// 跨全部历史「手机号转 TG UID」任务聚合检索去重档案库（`GET /api/growth/phone-resolve/search`，严守多租户任务权限隔离；按手机号保留最高价值/最新记录）。
+pub async fn search_phone_resolve_directory_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Query(q): Query<SearchPhoneResolveDirQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    let state_clone = state.clone();
+    let principal_b = principal.clone();
+    let kw = q.q.trim().to_ascii_lowercase();
+    let filter = q.filter.trim().to_string();
+
+    let res = tokio::task::spawn_blocking(move || -> AppResult<serde_json::Value> {
+        let all_unique = collect_scoped_phone_resolve_directory(&state_clone, &principal_b)?;
+
+        let mut matched = 0usize;
+        let mut with_username = 0usize;
+        let mut uid_only = 0usize;
+        let mut not_found = 0usize;
+        let mut popular_not_found = 0usize;
+        let mut failed = 0usize;
+        for r in &all_unique {
+            match r.status.as_str() {
+                "matched" => {
+                    matched += 1;
+                    if r.username.trim().is_empty() {
+                        uid_only += 1;
+                    } else {
+                        with_username += 1;
+                    }
+                }
+                "not_found" => {
+                    not_found += 1;
+                    if r.popular_importers > 0 {
+                        popular_not_found += 1;
+                    }
+                }
+                _ => failed += 1,
+            }
+        }
+
+        let total_unique = all_unique.len();
+        let mut filtered = filter_phone_resolve_rows(all_unique, &filter);
+        if !kw.is_empty() {
+            filtered.retain(|r| {
+                r.phone.to_ascii_lowercase().contains(&kw)
+                    || r.user_id.map(|u| u.to_string().contains(&kw)).unwrap_or(false)
+                    || r.username.to_ascii_lowercase().contains(&kw)
+                    || r.name.to_ascii_lowercase().contains(&kw)
+                    || r.resolved_by_account_label.to_ascii_lowercase().contains(&kw)
+            });
+        }
+        filtered.truncate(1000);
+
+        Ok(json!({
+            "ok": true,
+            "task_id": "__ALL__",
+            "task_name": "全部历史筛号库（跨任务去重）",
+            "task_status": "汇总档案",
+            "summary": {
+                "total": total_unique,
+                "matched": matched,
+                "with_username": with_username,
+                "uid_only": uid_only,
+                "not_found": not_found,
+                "popular_not_found": popular_not_found,
+                "failed": failed,
+            },
+            "results": filtered,
+        }))
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("检索全局筛号档案库失败: {e}")))??;
+
+    Ok(Json(res))
+}
+
+#[derive(Debug, Default, Deserialize)]
 pub struct ExportPhoneResolveQuery {
     #[serde(default)]
     pub format: Option<String>,
     #[serde(default)]
     pub filter: Option<String>,
+    #[serde(default)]
+    pub q: Option<String>,
 }
 
-/// 导出手机号转 UID 任务结果（`GET /api/growth/phone-resolve/{task_id}/export?format=csv|uids&filter=...`）。
+/// 导出手机号转 UID 任务结果（`GET /api/growth/phone-resolve/{task_id}/export?format=csv|uids&filter=...&q=...`，支持 `task_id=__ALL__` 导出全量跨任务去重档案库）。
 pub async fn export_phone_resolve_results_handler(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
     Path(task_id): Path<String>,
     Query(q): Query<ExportPhoneResolveQuery>,
 ) -> AppResult<impl IntoResponse> {
-    let task = state
-        .storage
-        .get_task(&task_id)?
-        .ok_or_else(|| AppError::not_found("任务不存在"))?;
-    ensure_task_record_allowed(&state, &principal, &task)?;
-    if task.kind != TaskKind::PhoneResolve {
-        return Err(AppError::bad_request("该任务不是「手机号转 TG UID」任务"));
-    }
+    let is_global_dir = task_id == "__ALL__";
+    let task_label = if is_global_dir {
+        "全部历史筛号库（跨任务去重）".to_string()
+    } else {
+        let task = state
+            .storage
+            .get_task(&task_id)?
+            .ok_or_else(|| AppError::not_found("任务不存在"))?;
+        ensure_task_record_allowed(&state, &principal, &task)?;
+        if task.kind != TaskKind::PhoneResolve {
+            return Err(AppError::bad_request("该任务不是「手机号转 TG UID」任务"));
+        }
+        task.name
+    };
     let fmt = q
         .format
         .as_deref()
@@ -1768,12 +2040,34 @@ pub async fn export_phone_resolve_results_handler(
         .trim()
         .to_ascii_lowercase();
     let filter = q.filter.unwrap_or_else(|| "all".to_string());
-    let storage = state.storage.clone();
+    let kw = q
+        .q
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let state_clone = state.clone();
+    let principal_b = principal.clone();
     let tid = task_id.clone();
-    let rows = tokio::task::spawn_blocking(move || storage.list_phone_resolve_results(&tid))
-        .await
-        .map_err(|e| AppError::internal(format!("导出筛号结果线程异常: {e}")))??;
-    let filtered = filter_phone_resolve_rows(rows, &filter);
+    let rows = tokio::task::spawn_blocking(move || -> AppResult<Vec<PhoneResolveResultRecord>> {
+        if is_global_dir {
+            collect_scoped_phone_resolve_directory(&state_clone, &principal_b)
+        } else {
+            state_clone.storage.list_phone_resolve_results(&tid)
+        }
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("导出筛号结果线程异常: {e}")))??;
+    let mut filtered = filter_phone_resolve_rows(rows, &filter);
+    if !kw.is_empty() {
+        filtered.retain(|r| {
+            r.phone.to_ascii_lowercase().contains(&kw)
+                || r.user_id.map(|u| u.to_string().contains(&kw)).unwrap_or(false)
+                || r.username.to_ascii_lowercase().contains(&kw)
+                || r.name.to_ascii_lowercase().contains(&kw)
+                || r.resolved_by_account_label.to_ascii_lowercase().contains(&kw)
+        });
+    }
 
     if fmt == "uids" {
         let mut out = String::new();
@@ -1789,7 +2083,7 @@ pub async fn export_phone_resolve_results_handler(
             "-",
             "导出筛号纯UID",
             "成功",
-            &format!("任务「{}」导出 {count} 条 TG UID", task.name),
+            &format!("任务「{task_label}」导出 {count} 条 TG UID"),
             &principal.username,
         );
         return Ok((
@@ -1831,7 +2125,7 @@ pub async fn export_phone_resolve_results_handler(
         "-",
         "导出筛号结果CSV",
         "成功",
-        &format!("任务「{}」导出 {count} 条筛号记录", task.name),
+        &format!("任务「{task_label}」导出 {count} 条筛号记录"),
         &principal.username,
     );
     Ok((
@@ -1854,21 +2148,27 @@ pub struct SavePhoneResolveLeadsReq {
     pub phones: Vec<String>,
 }
 
-/// 将手机号转 UID 任务中已匹配的用户一键写入持久化 CRM 线索池（`POST /api/growth/phone-resolve/{task_id}/save-leads`）。
+/// 将手机号转 UID 任务（或 `task_id=__ALL__` 全部历史去重档案库）中已匹配的用户一键写入持久化 CRM 线索池（`POST /api/growth/phone-resolve/{task_id}/save-leads`）。
 pub async fn save_phone_resolve_to_leads_handler(
     State(state): State<AppState>,
     Extension(principal): Extension<AuthPrincipal>,
     Path(task_id): Path<String>,
     Json(req): Json<SavePhoneResolveLeadsReq>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let task = state
-        .storage
-        .get_task(&task_id)?
-        .ok_or_else(|| AppError::not_found("任务不存在"))?;
-    ensure_task_record_allowed(&state, &principal, &task)?;
-    if task.kind != TaskKind::PhoneResolve {
-        return Err(AppError::bad_request("该任务不是「手机号转 TG UID」任务"));
-    }
+    let is_global_dir = task_id == "__ALL__";
+    let task_label = if is_global_dir {
+        "全部历史筛号库（跨任务去重）".to_string()
+    } else {
+        let task = state
+            .storage
+            .get_task(&task_id)?
+            .ok_or_else(|| AppError::not_found("任务不存在"))?;
+        ensure_task_record_allowed(&state, &principal, &task)?;
+        if task.kind != TaskKind::PhoneResolve {
+            return Err(AppError::bad_request("该任务不是「手机号转 TG UID」任务"));
+        }
+        task.name
+    };
     let clean_tag: String = {
         let t: String = req
             .tag
@@ -1894,11 +2194,16 @@ pub async fn save_phone_resolve_to_leads_handler(
         .filter(|s| !s.is_empty())
         .collect();
 
-    let storage = state.storage.clone();
+    let state_clone = state.clone();
+    let principal_b = principal.clone();
     let tid = task_id.clone();
     let tag_for_blk = clean_tag.clone();
     let saved = tokio::task::spawn_blocking(move || -> AppResult<usize> {
-        let rows = storage.list_phone_resolve_results(&tid)?;
+        let rows = if is_global_dir {
+            collect_scoped_phone_resolve_directory(&state_clone, &principal_b)?
+        } else {
+            state_clone.storage.list_phone_resolve_results(&tid)?
+        };
         let now_s = now_str();
         let mut entries = Vec::new();
         for r in rows {
@@ -1937,7 +2242,7 @@ pub async fn save_phone_resolve_to_leads_handler(
         if entries.is_empty() {
             return Ok(0);
         }
-        storage.upsert_leads(&entries)
+        state_clone.storage.upsert_leads(&entries)
     })
     .await
     .map_err(|e| AppError::internal(format!("写入 CRM 线索池线程异常: {e}")))??;
@@ -1946,7 +2251,7 @@ pub async fn save_phone_resolve_to_leads_handler(
         "-",
         "筛号结果入CRM",
         "成功",
-        &format!("任务「{}」导入 {saved} 条已注册用户至 CRM（标签 #{clean_tag}）", task.name),
+        &format!("任务「{task_label}」导入 {saved} 条已注册用户至 CRM（标签 #{clean_tag}）"),
         &principal.username,
     );
     Ok(Json(json!({

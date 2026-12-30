@@ -17,6 +17,10 @@ import AppSelect from '../components/AppSelect.vue'
 import AccountTagQuickSelect from '../components/accounts/AccountTagQuickSelect.vue'
 import { useEscapeKey } from '../composables/useEscapeKey'
 import { askConfirm, store, toast } from '../stores/app'
+import {
+  BUILTIN_PROFILE_AVATAR_PRESETS,
+  type BuiltinAvatarPreset,
+} from '../utils/avatarAssets'
 
 const selectedIds = ref<Set<string>>(new Set())
 const search = ref('')
@@ -603,6 +607,67 @@ async function onUploadAvatars(e: Event) {
     if (!isUnmounted) {
       uploadingAvatar.value = false
     }
+  }
+}
+
+/** 将内置精工 3D WebP 头像转换为标准 JPEG Blob 并复用官方上传接口加入当前头像分发池。 */
+async function uploadPresetAvatarBlob(preset: BuiltinAvatarPreset): Promise<void> {
+  const resp = await fetch(preset.url)
+  if (!resp.ok) throw new Error(`加载内置头像「${preset.label}」失败`)
+  const blob = await resp.blob()
+  const imgUrl = URL.createObjectURL(blob)
+  let jpegBlob: Blob = blob
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image()
+      el.onload = () => resolve(el)
+      el.onerror = () => reject(new Error('解码内置头像失败'))
+      el.src = imgUrl
+    })
+    const canvas = document.createElement('canvas')
+    canvas.width = img.naturalWidth || 512
+    canvas.height = img.naturalHeight || 512
+    const ctx = canvas.getContext('2d')
+    if (ctx) {
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+      const encoded = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.92),
+      )
+      if (encoded) jpegBlob = encoded
+    }
+  } finally {
+    URL.revokeObjectURL(imgUrl)
+  }
+  const fd = new FormData()
+  fd.append('file', jpegBlob, `${preset.id}.jpg`)
+  const res = await api.uploadAvatar(fd)
+  if (isUnmounted) return
+  uploadedAvatars.value.push({ path: res.path, preview: res.preview_data_url })
+  enableAvatar.value = true
+}
+
+async function importBuiltinAvatarPresets(presets: ReadonlyArray<BuiltinAvatarPreset>) {
+  if (uploadingAvatar.value || presets.length === 0) return
+  const remaining = Math.max(0, 500 - uploadedAvatars.value.length)
+  if (remaining === 0) {
+    return toast('批量轮换头像库已达 500 张上限，请先移除部分旧图', 'info')
+  }
+  const batch = presets.slice(0, remaining)
+  uploadingAvatar.value = true
+  try {
+    let ok = 0
+    for (const p of batch) {
+      if (isUnmounted) break
+      await uploadPresetAvatarBlob(p)
+      ok += 1
+    }
+    if (!isUnmounted && ok > 0) {
+      toast(`已从内置精工头像库导入 ${ok} 张 512×512 高清头像至分发池`, 'success')
+    }
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '导入内置头像失败', 'error')
+  } finally {
+    if (!isUnmounted) uploadingAvatar.value = false
   }
 }
 
@@ -1399,6 +1464,45 @@ async function deleteProfileTask(id: string) {
                 </span>
                 <input type="file" multiple accept="image/*" class="hidden" :disabled="uploadingAvatar" @change="onUploadAvatars" />
               </label>
+            </div>
+
+            <!-- 内置精工 3D 工作室头像素材包（点击即可一键装入分发池，省去外部找图） -->
+            <div class="rounded-[7px] border border-[var(--line-subtle)] bg-[var(--surface)] p-2.5">
+              <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <span class="text-[11px] font-medium text-[var(--ink-secondary)]">
+                  内置精工 3D 工作室头像库（点击单张加入或一键全套导入）
+                </span>
+                <button
+                  type="button"
+                  class="btn btn-xs"
+                  :disabled="uploadingAvatar"
+                  @click="importBuiltinAvatarPresets(BUILTIN_PROFILE_AVATAR_PRESETS)"
+                >
+                  <Sparkles class="h-3 w-3 text-[var(--accent)]" />
+                  一键导入全部 {{ BUILTIN_PROFILE_AVATAR_PRESETS.length }} 张
+                </button>
+              </div>
+              <div class="flex flex-wrap gap-2">
+                <button
+                  v-for="preset in BUILTIN_PROFILE_AVATAR_PRESETS"
+                  :key="preset.id"
+                  type="button"
+                  class="group flex flex-col items-center gap-1 rounded-[7px] border border-[var(--line-subtle)] bg-[var(--surface-alt)] p-1.5 transition hover:border-[var(--accent)] disabled:opacity-50"
+                  :disabled="uploadingAvatar"
+                  :title="`点击将「${preset.label}」加入本次头像分发池`"
+                  @click="importBuiltinAvatarPresets([preset])"
+                >
+                  <img
+                    :src="preset.url"
+                    :alt="preset.label"
+                    draggable="false"
+                    class="h-11 w-11 rounded-[6px] object-cover ring-1 ring-black/8 transition-transform group-hover:scale-105 dark:ring-white/10"
+                  />
+                  <span class="max-w-[68px] truncate text-[10px] text-[var(--muted)] group-hover:text-[var(--ink)]">
+                    {{ preset.label.split(' · ')[0] }}
+                  </span>
+                </button>
+              </div>
             </div>
           </div>
         </div>

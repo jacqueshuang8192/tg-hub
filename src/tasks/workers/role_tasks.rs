@@ -31,6 +31,9 @@ use crate::tasks::TaskManager;
 use crate::tasks::workers::growth_ops_tasks::{
     InviteGroupTaskConfig, dedup_account_ids_ordered, extract_clean_username,
 };
+use crate::tasks::workers::phone_resolve_tasks::{
+    normalize_e164_phone_with_default_cc, parse_invite_target_entry, serialize_invite_target_entry,
+};
 use crate::tasks::workers::warmup_tasks::clean_channel_username;
 use crate::telegram::broadcast_ops::{
     apply_message_options, build_formatted_message, send_photo_with_cache,
@@ -1810,35 +1813,64 @@ pub fn start_account_role_task_with_seed(
 
     let task = match role.role_type.as_str() {
         "inviter" => {
-            let (group_link, group_label_note) = if !role.invite_group_link.trim().is_empty() {
-                (role.invite_group_link.trim().to_string(), String::new())
-            } else if !role.target_groups.is_empty() {
-                let pick_idx = if role.invite_multi_group_mode.eq_ignore_ascii_case("first")
-                    || role.target_groups.len() == 1
-                {
-                    0
+            let (group_link, group_links, group_label_note) =
+                if !role.invite_group_link.trim().is_empty() {
+                    (
+                        role.invite_group_link.trim().to_string(),
+                        Vec::new(),
+                        String::new(),
+                    )
+                } else if !role.target_groups.is_empty() {
+                    if role.invite_multi_group_mode.eq_ignore_ascii_case("spread")
+                        && role.target_groups.len() > 1
+                    {
+                        let mut seen_g = HashSet::new();
+                        let mut glinks = Vec::new();
+                        for tg in &role.target_groups {
+                            let s = tg.group_id.to_string();
+                            if seen_g.insert(s.clone()) {
+                                glinks.push(s);
+                            }
+                        }
+                        let primary = glinks.first().cloned().unwrap_or_default();
+                        let note = format!(" · 多群均分({}群)", glinks.len());
+                        (primary, glinks, note)
+                    } else {
+                        let pick_idx = if role.invite_multi_group_mode.eq_ignore_ascii_case("first")
+                            || role.target_groups.len() == 1
+                        {
+                            0
+                        } else {
+                            let cur = role.invite_group_cursor % role.target_groups.len();
+                            next_invite_cursor = Some((cur + 1) % role.target_groups.len());
+                            cur
+                        };
+                        let picked = &role.target_groups[pick_idx];
+                        let note = if role.target_groups.len() > 1 {
+                            format!(" · {}", picked.group_title)
+                        } else {
+                            String::new()
+                        };
+                        (picked.group_id.to_string(), Vec::new(), note)
+                    }
                 } else {
-                    let cur = role.invite_group_cursor % role.target_groups.len();
-                    next_invite_cursor = Some((cur + 1) % role.target_groups.len());
-                    cur
+                    return Err(AppError::bad_request(
+                        "拉群专员缺少目标群组，请先选择负责群组或填写目标群链接",
+                    ));
                 };
-                let picked = &role.target_groups[pick_idx];
-                let note = if role.target_groups.len() > 1 {
-                    format!(" · {}", picked.group_title)
-                } else {
-                    String::new()
-                };
-                (picked.group_id.to_string(), note)
-            } else {
-                return Err(AppError::bad_request(
-                    "拉群专员缺少目标群组，请先选择负责群组或填写目标群链接",
-                ));
-            };
 
             let already_invited: HashSet<String> = if role.invite_skip_already_invited {
-                storage
-                    .get_role_invite_ledger_set(&role.id, &group_link)
-                    .unwrap_or_default()
+                let mut set = HashSet::new();
+                if group_links.len() > 1 {
+                    for gl in &group_links {
+                        if let Ok(s) = storage.get_role_invite_ledger_set(&role.id, gl) {
+                            set.extend(s);
+                        }
+                    }
+                } else if let Ok(s) = storage.get_role_invite_ledger_set(&role.id, &group_link) {
+                    set = s;
+                }
+                set
             } else {
                 HashSet::new()
             };
@@ -1853,20 +1885,24 @@ pub fn start_account_role_task_with_seed(
             let mut seen_u = HashSet::new();
             let mut skipped_already = 0usize;
             for raw in &role.invite_targets {
-                if let Some(u) = extract_clean_username(raw) {
-                    let key = u.to_ascii_lowercase();
-                    if already_invited.contains(&key) {
+                if let Some(parsed) = parse_invite_target_entry(raw) {
+                    let ledger_token = parsed.role_ledger_token();
+                    if already_invited.contains(&ledger_token) {
                         skipped_already += 1;
                         continue;
                     }
-                    if seen_u.insert(key) {
-                        targets.push(format!("@{u}"));
+                    if seen_u.insert(parsed.canonical_key()) {
+                        targets.push(serialize_invite_target_entry(&parsed));
+                        if targets.len() >= 1000 {
+                            break;
+                        }
                     }
                 }
             }
             let lead_tag = role.invite_lead_tag.trim().trim_start_matches('#').trim();
-            if !lead_tag.is_empty() {
-                if let Ok(leads) = storage.list_leads(None, Some(lead_tag), None, 500) {
+            if !lead_tag.is_empty() && targets.len() < 1000 {
+                // 修复历史参数位错乱：list_leads(tag, status, q, limit)
+                if let Ok(leads) = storage.list_leads(Some(lead_tag), None, None, 1000) {
                     for lead in leads {
                         let st_lower = lead.status.trim().to_ascii_lowercase();
                         if !allowed_statuses.is_empty() {
@@ -1876,20 +1912,48 @@ pub fn start_account_role_task_with_seed(
                         } else if st_lower == "ignored" {
                             continue;
                         }
-                        if storage.dedup_is_blacklisted(lead.user_id).unwrap_or(false) {
+                        if lead.user_id > 0
+                            && storage.dedup_is_blacklisted(lead.user_id).unwrap_or(false)
+                        {
                             continue;
                         }
-                        if let Some(u) = extract_clean_username(&lead.username) {
-                            let key = u.to_ascii_lowercase();
-                            if already_invited.contains(&key) {
-                                skipped_already += 1;
-                                continue;
+                        let uid_token = if lead.user_id > 0 {
+                            Some(lead.user_id.to_string())
+                        } else {
+                            None
+                        };
+                        let candidate = if let Some(u) = extract_clean_username(&lead.username) {
+                            let u_key = u.to_ascii_lowercase();
+                            Some((format!("u:{u_key}"), u_key, format!("@{u}")))
+                        } else if !lead.phone.trim().is_empty() {
+                            if let Ok(p) = normalize_e164_phone_with_default_cc(&lead.phone, "") {
+                                let p_key = p.to_ascii_lowercase();
+                                Some((format!("p:{p}"), p_key, p))
+                            } else {
+                                uid_token.as_ref().map(|uid_s| {
+                                    (format!("id:{uid_s}"), uid_s.clone(), uid_s.clone())
+                                })
                             }
-                            if seen_u.insert(key) {
-                                targets.push(format!("@{u}"));
-                                if targets.len() >= 1000 {
-                                    break;
-                                }
+                        } else {
+                            uid_token
+                                .as_ref()
+                                .map(|uid_s| (format!("id:{uid_s}"), uid_s.clone(), uid_s.clone()))
+                        };
+                        let Some((dedup_key, ledger_token, serialized)) = candidate else {
+                            continue;
+                        };
+                        if already_invited.contains(&ledger_token)
+                            || uid_token
+                                .as_ref()
+                                .is_some_and(|uid_s| already_invited.contains(uid_s))
+                        {
+                            skipped_already += 1;
+                            continue;
+                        }
+                        if seen_u.insert(dedup_key) {
+                            targets.push(serialized);
+                            if targets.len() >= 1000 {
+                                break;
                             }
                         }
                     }
@@ -1901,7 +1965,7 @@ pub fn start_account_role_task_with_seed(
                         "目标名单中 {skipped_already} 人均在近 30 天内已尝试拉入此群（已自动跳过防重拉；如需重新尝试可点击「清空已拉记录」）"
                     )
                 } else {
-                    "拉群专员暂无可邀请的有效 @用户名（请填写待拉名单或关联含 @用户名 的 CRM 线索标签）"
+                    "拉群专员暂无可邀请的有效目标（请填写 @用户名/+手机号/TG UID 或关联对应 CRM 线索标签）"
                         .to_string()
                 };
                 return Err(AppError::bad_request(hint));
@@ -1915,14 +1979,14 @@ pub fn start_account_role_task_with_seed(
             let cfg = InviteGroupTaskConfig {
                 account_ids: healthy_ids,
                 group_link,
-                group_links: Vec::new(),
+                group_links,
                 targets,
                 interval: role.invite_interval_secs.clamp(5, 3600),
                 interval_max: None,
                 daily_limit_per_account: role.invite_daily_limit.min(200),
                 standby_tag: effective_inv_standby,
                 cleanup_imported_contacts: true,
-                fallback_dm_text: String::new(),
+                fallback_dm_text: role.invite_fallback_dm_text.trim().to_string(),
             };
             let mut cfg_val = serde_json::to_value(cfg)
                 .map_err(|e| AppError::internal(format!("序列化拉群角色配置失败: {e}")))?;

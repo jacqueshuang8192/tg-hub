@@ -48,6 +48,7 @@ import {
   type ScrapeStats,
 } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
+import EntityAvatar from '../components/EntityAvatar.vue'
 import TargetPickerModal from '../components/TargetPickerModal.vue'
 import LeadFollowupScheduleModal from '../components/leads/LeadFollowupScheduleModal.vue'
 import LeadImportModal from '../components/leads/LeadImportModal.vue'
@@ -948,13 +949,18 @@ function handoffPoolToRoleInviter() {
       ? sortedPoolEntries.value.filter((e) => selectedPoolIds.value.has(e.user_id))
       : sortedPoolEntries.value
   const handles = sourceList
-    .map((e) => (e.username || '').trim().replace(/^@/, ''))
+    .map((e) => {
+      const u = (e.username || '').trim().replace(/^@/, '')
+      if (u) return `@${u}`
+      const p = (e.phone || '').trim()
+      if (p) return p.startsWith('+') ? p : `+${p}`
+      return e.user_id > 0 ? String(e.user_id) : ''
+    })
     .filter(Boolean)
-    .map((u) => `@${u}`)
   const uniqueHandles = Array.from(new Set(handles)).slice(0, 500)
   const tag = poolTagFilter.value.trim().replace(/^#/, '')
   if (uniqueHandles.length === 0 && !tag) {
-    return toast('当前选中/筛选的线索中暂无带 @用户名 的客户，请先勾选或筛选带用户名的线索', 'info')
+    return toast('当前选中/筛选的线索中暂无可拉入目标（@用户名 / +手机号 / TG UID）', 'info')
   }
   store.rolesDraftInvite = {
     targets: uniqueHandles,
@@ -965,12 +971,22 @@ function handoffPoolToRoleInviter() {
 
 function handoffSingleLeadToRoleInviter(e: LeadPoolEntry) {
   const uname = (e.username || '').trim().replace(/^@/, '')
-  if (!uname) {
-    return toast('该线索无 @用户名，暂不支持直接带入拉群专员', 'info')
+  const phone = (e.phone || '').trim()
+  const target = uname
+    ? `@${uname}`
+    : phone
+      ? phone.startsWith('+')
+        ? phone
+        : `+${phone}`
+      : e.user_id > 0
+        ? String(e.user_id)
+        : ''
+  if (!target) {
+    return toast('该线索缺少有效 @用户名、手机号或 TG UID', 'info')
   }
   timelineLead.value = null
   store.rolesDraftInvite = {
-    targets: [`@${uname}`],
+    targets: [target],
     leadTag: e.tag?.trim().replace(/^#/, '') || undefined,
   }
   emit('navigate', 'roles')
@@ -1295,7 +1311,13 @@ function sendPoolToDirectList(followup = false) {
   if (src.length === 0) {
     return toast('所选线索均已回复、已转化或已标记无效，无需二次追单', 'info')
   }
-  const lines = src.map((l) => (l.username ? `@${l.username}` : String(l.user_id)))
+  const lines = src.map((l) => {
+    const u = (l.username || '').trim().replace(/^@/, '')
+    if (u) return `@${u}`
+    const p = (l.phone || '').trim()
+    if (p) return p.startsWith('+') ? p : `+${p}`
+    return String(l.user_id)
+  })
   store.directListDraftTargets = lines.join('\n')
   store.directListDraftFollowup = followup
   toast(
@@ -1350,7 +1372,13 @@ function exportCsv() {
 
 function exportTxt() {
   if (filteredLeads.value.length === 0) return toast('没有可导出的线索', 'info')
-  const lines = filteredLeads.value.map((l) => (l.username ? `@${l.username}` : String(l.user_id)))
+  const lines = filteredLeads.value.map((l) => {
+    const u = (l.username || '').trim().replace(/^@/, '')
+    if (u) return `@${u}`
+    const p = (l.phone || '').trim()
+    if (p) return p.startsWith('+') ? p : `+${p}`
+    return String(l.user_id)
+  })
   downloadBlob(lines.join('\n'), `tg-leads-${Date.now()}.txt`, 'text/plain;charset=utf-8')
 }
 
@@ -1406,7 +1434,13 @@ function sendScrapeToInviteGroup() {
 
 function sendToDirectList() {
   if (filteredLeads.value.length === 0) return toast('当前没有可带入的线索', 'info')
-  const lines = filteredLeads.value.map((l) => (l.username ? `@${l.username}` : String(l.user_id)))
+  const lines = filteredLeads.value.map((l) => {
+    const u = (l.username || '').trim().replace(/^@/, '')
+    if (u) return `@${u}`
+    const p = (l.phone || '').trim()
+    if (p) return p.startsWith('+') ? p : `+${p}`
+    return String(l.user_id)
+  })
   store.directListDraftTargets = lines.join('\n')
   store.directListDraftFollowup = false
   toast(`已带入 ${lines.length} 条目标到「指定名单私发」`, 'success')
@@ -2186,23 +2220,34 @@ function activityBadgeClass(label?: string): string {
                   />
                 </td>
                 <td>
-                  <div class="flex items-center gap-1.5">
-                    <span class="text-xs font-semibold text-[var(--ink)]">{{ e.name || '未命名' }}</span>
-                    <span v-if="e.is_premium" class="badge badge-blue">Premium</span>
-                  </div>
-                  <div class="mono mt-0.5 flex items-center gap-1 text-[11px] text-[var(--muted)]">
-                    <button
-                      v-if="e.username"
-                      type="button"
-                      class="inline-flex cursor-pointer items-center gap-0.5 text-[var(--accent)] hover:underline"
-                      :title="`点击复制 @${e.username}`"
-                      @click="copyLeadHandle(`@${e.username}`)"
-                    >
-                      <span>@{{ e.username }}</span>
-                      <Copy class="h-2.5 w-2.5 opacity-65" />
-                    </button>
-                    <span v-if="e.username">·</span>
-                    <span>ID {{ e.user_id }}</span>
+                  <div class="flex items-center gap-2.5">
+                    <EntityAvatar
+                      kind="user"
+                      :seed="e.user_id"
+                      :alt="e.name || e.username || String(e.user_id)"
+                      size="sm"
+                      shape="circle"
+                    />
+                    <div class="min-w-0">
+                      <div class="flex items-center gap-1.5">
+                        <span class="text-xs font-semibold text-[var(--ink)]">{{ e.name || '未命名' }}</span>
+                        <span v-if="e.is_premium" class="badge badge-blue">Premium</span>
+                      </div>
+                      <div class="mono mt-0.5 flex items-center gap-1 text-[11px] text-[var(--muted)]">
+                        <button
+                          v-if="e.username"
+                          type="button"
+                          class="inline-flex cursor-pointer items-center gap-0.5 text-[var(--accent)] hover:underline"
+                          :title="`点击复制 @${e.username}`"
+                          @click="copyLeadHandle(`@${e.username}`)"
+                        >
+                          <span>@{{ e.username }}</span>
+                          <Copy class="h-2.5 w-2.5 opacity-65" />
+                        </button>
+                        <span v-if="e.username">·</span>
+                        <span>ID {{ e.user_id }}</span>
+                      </div>
+                    </div>
                   </div>
                 </td>
                 <td>

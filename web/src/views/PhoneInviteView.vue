@@ -35,6 +35,7 @@ import {
   canResumeTask,
   canRetryFailedTask,
   countStandbyReserveAccounts,
+  downloadAuthenticatedFile,
   isAccountRestricted,
   isAccountUnavailable,
   isTaskRunning,
@@ -47,6 +48,7 @@ import {
   type PhoneResolveResultsResponse,
 } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
+import EntityAvatar from '../components/EntityAvatar.vue'
 import AccountTagQuickSelect from '../components/accounts/AccountTagQuickSelect.vue'
 import { askConfirm, store, toast } from '../stores/app'
 
@@ -275,6 +277,13 @@ function applyCleanedPhones() {
   toast(`已替换为 ${phonePrecheck.value.clean_phones.length} 个规范 E.164 手机号`, 'success')
 }
 
+function applyFreshPhones() {
+  if (!phonePrecheck.value) return
+  const fresh = phonePrecheck.value.fresh_phones || phonePrecheck.value.clean_phones
+  resolvePhonesRaw.value = fresh.join('\n')
+  toast(`已剔除历史已筛、已入 CRM 及黑名单号码，仅保留 ${fresh.length} 个全新待筛号`, 'success')
+}
+
 async function startPhoneResolve() {
   const ids = Array.from(resolveSelectedIds.value)
   if (ids.length === 0) return toast('请至少选择一个健康的查号账号', 'error')
@@ -354,12 +363,15 @@ const taskActionBusy = ref(false)
 
 const resolveTaskSelectOptions = computed(() => {
   if (resolveTasks.value.length === 0) {
-    return [{ value: '', label: '暂无历史筛号任务' }]
+    return [{ value: '__ALL__', label: '📚 全部历史筛号库（跨任务去重）' }]
   }
-  return resolveTasks.value.slice(0, 30).map((t) => ({
-    value: t.id,
-    label: `${t.name} · ${t.status} (${t.succeeded}/${t.total})`,
-  }))
+  return [
+    { value: '__ALL__', label: '📚 全部历史筛号库（跨任务去重搜索）' },
+    ...resolveTasks.value.slice(0, 30).map((t) => ({
+      value: t.id,
+      label: `${t.name} · ${t.status} (${t.succeeded}/${t.total})`,
+    })),
+  ]
 })
 
 async function loadResolveResults(taskId?: string) {
@@ -370,7 +382,10 @@ async function loadResolveResults(taskId?: string) {
   }
   loadingResults.value = true
   try {
-    const res = await api.getPhoneResolveResults(tid)
+    const res =
+      tid === '__ALL__'
+        ? await api.searchPhoneResolveDirectory()
+        : await api.getPhoneResolveResults(tid)
     if (!isUnmounted && selectedResolveTaskId.value === tid) {
       resolveResultsResp.value = res
     }
@@ -415,6 +430,38 @@ const matchedRowsInResults = computed(() =>
   (resolveResultsResp.value?.results || []).filter((r) => r.status === 'matched' && r.user_id),
 )
 
+const failedRowsInResults = computed(() =>
+  (resolveResultsResp.value?.results || []).filter((r) => r.status === 'failed'),
+)
+
+const popularNotFoundRowsInResults = computed(() =>
+  (resolveResultsResp.value?.results || []).filter(
+    (r) => r.status === 'not_found' && (r.popular_importers || 0) > 0,
+  ),
+)
+
+function requeueFailedPhones() {
+  const phones = Array.from(new Set(failedRowsInResults.value.map((r) => r.phone).filter(Boolean)))
+  if (phones.length === 0) return toast('当前任务没有需要重筛的失败号码', 'info')
+  resolvePhonesRaw.value = phones.join('\n')
+  phonePrecheck.value = null
+  toast(`已将 ${phones.length} 个失败号码回填至筛号输入框，可切换健康账号后重新发起`, 'success')
+}
+
+function requeuePopularWithDirectResolve() {
+  const phones = Array.from(
+    new Set(popularNotFoundRowsInResults.value.map((r) => r.phone).filter(Boolean)),
+  )
+  if (phones.length === 0) return toast('当前任务暂无圈内活跃未命中号码', 'info')
+  resolvePhonesRaw.value = phones.join('\n')
+  resolveLookupMode.value = 'resolve_phone'
+  phonePrecheck.value = null
+  toast(
+    `已将 ${phones.length} 个圈内活跃号码回填并切换为 contacts.resolvePhone 单号直查模式进行复检`,
+    'success',
+  )
+}
+
 async function copyTextSafe(text: string, okMsg: string) {
   if (!text.trim()) return toast('没有可复制的内容', 'info')
   try {
@@ -433,10 +480,33 @@ function copyAllMatchedUids() {
   copyTextSafe(uids.join('\n'), `已复制 ${uids.length} 条 TG UID 到剪贴板`)
 }
 
-function downloadResolveExport(format: 'csv' | 'uids') {
+async function downloadResolveExport(format: 'csv' | 'uids') {
   if (!selectedResolveTaskId.value) return
-  const url = api.exportPhoneResolveUrl(selectedResolveTaskId.value, format, resultsFilter.value)
-  window.open(url, '_blank', 'noopener')
+  const today = new Date().toISOString().slice(0, 10)
+  const isAll = selectedResolveTaskId.value === '__ALL__'
+  const url = api.exportPhoneResolveUrl(
+    selectedResolveTaskId.value,
+    format,
+    resultsFilter.value,
+    resultsSearch.value.trim(),
+  )
+  const filename =
+    format === 'uids'
+      ? isAll
+        ? `asp-tg-uids-directory-${today}.txt`
+        : `asp-tg-uids-${today}.txt`
+      : isAll
+        ? `asp-phone-directory-${today}.csv`
+        : `asp-phone-resolve-${today}.csv`
+  try {
+    await downloadAuthenticatedFile(url, filename)
+    toast(
+      `已导出${isAll ? '全部历史去重档案的' : ''} ${format === 'uids' ? '纯 TG UID 列表 (.txt)' : '筛号完整结果 (.csv)'}`,
+      'success',
+    )
+  } catch (e: any) {
+    toast(e?.message || '导出筛号结果失败', 'error')
+  }
 }
 
 async function saveResultsToCrm() {
@@ -496,11 +566,23 @@ function handoffMatchedToDirectList() {
   const sourceRows = filteredResolveRows.value.filter((r) => r.status === 'matched' && r.user_id)
   const rows = sourceRows.length > 0 ? sourceRows : matchedRowsInResults.value
   if (rows.length === 0) return toast('当前没有已匹配的 TG 用户可带入名单私发', 'info')
-  const lines = rows.map((r) => (r.username.trim() ? `@${r.username.trim().replace(/^@+/, '')}` : String(r.user_id)))
+  const lines = rows.map((r) => {
+    if (r.username.trim()) return `@${r.username.trim().replace(/^@+/, '')}`
+    if (r.user_id && r.access_hash) return `uid:${r.user_id}:ah:${r.access_hash}`
+    if (r.phone.trim()) return r.phone.trim()
+    return String(r.user_id)
+  })
+  const resolverIds = Array.from(
+    new Set(rows.map((r) => r.resolved_by_account_id).filter(Boolean)),
+  )
   store.directListDraftTargets = lines.join('\n')
+  store.directListDraftAccountIds = resolverIds
   store.directListDraftFollowup = false
   emit('navigate', 'direct_list')
-  toast(`已带入 ${lines.length} 位匹配用户至「名单私发」`, 'success')
+  toast(
+    `已带入 ${lines.length} 位匹配用户至「名单私发」（无用户名者已保留 access_hash 直发令牌）`,
+    'success',
+  )
 }
 
 async function runTaskControl(action: 'stop' | 'resume' | 'retry', taskId: string) {
@@ -699,6 +781,13 @@ function applyCleanedInviteTargets() {
   toast(`已清洗保留 ${invitePrecheck.value.clean_targets.length} 条去重目标`, 'success')
 }
 
+function applySafeInviteTargets() {
+  if (!invitePrecheck.value) return
+  const safe = invitePrecheck.value.clean_targets_safe || invitePrecheck.value.clean_targets
+  inviteTargetsRaw.value = safe.join('\n')
+  toast(`已剔除全局黑名单与 CRM 已忽略目标，保留 ${safe.length} 条安全待拉目标`, 'success')
+}
+
 async function pullFromCrmPool() {
   pullingCrm.value = true
   try {
@@ -788,6 +877,93 @@ async function startBatchInvite() {
 // ==================== 生命周期与跨页交接 ====================
 
 function consumeStoreHandoffs() {
+  if (store.taskEditLoad) {
+    const load = store.taskEditLoad
+    const cfg = (load.config || {}) as Record<string, any>
+    const validIds = new Set(store.accounts.map((a) => a.id))
+    if (load.kind === 'phone_resolve') {
+      store.taskEditLoad = null
+      activeTab.value = 'resolve'
+      resolveTaskName.value = load.name ? `${load.name} (复刻)` : ''
+      if (Array.isArray(cfg.account_ids)) {
+        resolveSelectedIds.value = new Set(
+          cfg.account_ids.map(String).filter((id: string) => validIds.has(id)),
+        )
+      }
+      if (Array.isArray(cfg.phones)) {
+        resolvePhonesRaw.value = cfg.phones.map(String).join('\n')
+      }
+      if (typeof cfg.default_country_code === 'string') {
+        resolveDefaultCc.value = cfg.default_country_code
+      }
+      if (Number(cfg.batch_size) > 0) resolveBatchSize.value = Number(cfg.batch_size)
+      if (Number(cfg.interval) > 0) resolveInterval.value = Number(cfg.interval)
+      resolveIntervalMax.value =
+        cfg.interval_max !== undefined && cfg.interval_max !== null && Number(cfg.interval_max) > 0
+          ? Number(cfg.interval_max)
+          : ''
+      if (cfg.daily_limit_per_account !== undefined) {
+        resolveDailyLimit.value = Number(cfg.daily_limit_per_account) || 0
+      }
+      resolveLookupMode.value =
+        cfg.lookup_mode === 'resolve_phone' ? 'resolve_phone' : 'import_contacts'
+      if (typeof cfg.cleanup_contacts === 'boolean') {
+        resolveCleanupContacts.value = cfg.cleanup_contacts
+      }
+      if (typeof cfg.reset_saved_contacts === 'boolean') {
+        resolveResetSaved.value = cfg.reset_saved_contacts
+      }
+      if (typeof cfg.auto_save_leads === 'boolean') {
+        resolveAutoSaveLeads.value = cfg.auto_save_leads
+      }
+      if (typeof cfg.lead_tag === 'string') resolveLeadTag.value = cfg.lead_tag
+      if (typeof cfg.standby_tag === 'string') resolveStandbyTag.value = cfg.standby_tag
+      phonePrecheck.value = null
+      toast('已将历史筛号任务配置回填至编辑器，修改后可直接发起新任务', 'info')
+    } else if (load.kind === 'invite_group') {
+      store.taskEditLoad = null
+      activeTab.value = 'invite'
+      inviteTaskName.value = load.name ? `${load.name} (复刻)` : ''
+      if (Array.isArray(cfg.account_ids)) {
+        inviteSelectedIds.value = new Set(
+          cfg.account_ids.map(String).filter((id: string) => validIds.has(id)),
+        )
+      }
+      const gl: string[] =
+        Array.isArray(cfg.group_links) && cfg.group_links.length > 0
+          ? cfg.group_links.map(String)
+          : cfg.group_link
+            ? [String(cfg.group_link)]
+            : []
+      if (gl.length > 0) inviteGroupLinksRaw.value = gl.join('\n')
+      if (Array.isArray(cfg.targets)) {
+        inviteTargetsRaw.value = cfg.targets.map(String).join('\n')
+      }
+      if (Number(cfg.interval) > 0) inviteInterval.value = Number(cfg.interval)
+      inviteIntervalMax.value =
+        cfg.interval_max !== undefined && cfg.interval_max !== null && Number(cfg.interval_max) > 0
+          ? Number(cfg.interval_max)
+          : ''
+      if (cfg.daily_limit_per_account !== undefined) {
+        inviteDailyLimit.value = Number(cfg.daily_limit_per_account) || 0
+      }
+      if (typeof cfg.standby_tag === 'string') inviteStandbyTag.value = cfg.standby_tag
+      if (typeof cfg.cleanup_imported_contacts === 'boolean') {
+        inviteCleanupContacts.value = cfg.cleanup_imported_contacts
+      }
+      if (typeof cfg.fallback_dm_text === 'string') {
+        inviteFallbackDmText.value = cfg.fallback_dm_text
+      }
+      invitePrecheck.value = null
+      toast('已将历史批量拉群任务配置回填至编辑器，修改后可直接发起新任务', 'info')
+    }
+  }
+  if (store.phoneResolveDraftPhones) {
+    resolvePhonesRaw.value = store.phoneResolveDraftPhones
+    store.phoneResolveDraftPhones = ''
+    phonePrecheck.value = null
+    activeTab.value = 'resolve'
+  }
   if (store.phoneInviteOpenTab) {
     activeTab.value = store.phoneInviteOpenTab
     store.phoneInviteOpenTab = ''
@@ -797,10 +973,21 @@ function consumeStoreHandoffs() {
     store.phoneInviteTaskId = ''
     loadResolveResults(selectedResolveTaskId.value)
   }
+  if (store.phoneResolveDraftAccountIds.length > 0) {
+    const valid = new Set(store.accounts.map((a) => a.id))
+    const picked = store.phoneResolveDraftAccountIds.filter((id) => valid.has(id))
+    if (picked.length > 0) resolveSelectedIds.value = new Set(picked)
+    store.phoneResolveDraftAccountIds = []
+  }
   if (store.inviteGroupDraftTargets) {
     inviteTargetsRaw.value = store.inviteGroupDraftTargets
     store.inviteGroupDraftTargets = ''
     invitePrecheck.value = null
+    activeTab.value = 'invite'
+  }
+  if (store.inviteGroupDraftGroups) {
+    inviteGroupLinksRaw.value = store.inviteGroupDraftGroups
+    store.inviteGroupDraftGroups = ''
     activeTab.value = 'invite'
   }
   if (store.inviteGroupDraftAccountIds.length > 0) {
@@ -835,7 +1022,16 @@ watch(
 )
 
 watch(
-  () => [store.phoneInviteOpenTab, store.phoneInviteTaskId, store.inviteGroupDraftTargets],
+  () => [
+    store.phoneInviteOpenTab,
+    store.phoneInviteTaskId,
+    store.phoneResolveDraftPhones,
+    store.phoneResolveDraftAccountIds.length,
+    store.inviteGroupDraftTargets,
+    store.inviteGroupDraftGroups,
+    store.inviteGroupDraftAccountIds.length,
+    store.taskEditLoad,
+  ],
   () => consumeStoreHandoffs(),
 )
 
@@ -1050,15 +1246,50 @@ onBeforeUnmount(() => {
                 <span v-if="phonePrecheck.invalid_count > 0" class="badge badge-amber tabular-nums">
                   无效 {{ phonePrecheck.invalid_count }}
                 </span>
+                <span
+                  v-if="(phonePrecheck.already_resolved_count || 0) > 0"
+                  class="badge badge-blue tabular-nums"
+                  title="这些号码已在近期筛号任务中检测过"
+                >
+                  历史已筛 {{ phonePrecheck.already_resolved_count }}
+                </span>
+                <span
+                  v-if="(phonePrecheck.already_in_crm_count || 0) > 0"
+                  class="badge badge-blue tabular-nums"
+                  title="这些号码已沉淀在本地 CRM 线索池"
+                >
+                  已入 CRM {{ phonePrecheck.already_in_crm_count }}
+                </span>
+                <span
+                  v-if="(phonePrecheck.blacklisted_count || 0) > 0"
+                  class="badge badge-red tabular-nums"
+                  title="关联 TG UID 已在全局防重黑名单中"
+                >
+                  黑名单 {{ phonePrecheck.blacklisted_count }}
+                </span>
               </div>
-              <button
-                v-if="phonePrecheck.valid_unique > 0"
-                type="button"
-                class="btn btn-xs text-[var(--accent)]"
-                @click="applyCleanedPhones"
-              >
-                回填规范 E.164
-              </button>
+              <div class="flex flex-wrap items-center gap-1.5">
+                <button
+                  v-if="
+                    phonePrecheck.fresh_phones &&
+                    phonePrecheck.fresh_phones.length < phonePrecheck.valid_unique
+                  "
+                  type="button"
+                  class="btn btn-xs text-emerald-700 dark:text-emerald-300"
+                  title="剔除历史已筛、已入 CRM 及黑名单号码，省去重复查号配额"
+                  @click="applyFreshPhones"
+                >
+                  仅保留未筛新号 ({{ phonePrecheck.fresh_phones.length }})
+                </button>
+                <button
+                  v-if="phonePrecheck.valid_unique > 0"
+                  type="button"
+                  class="btn btn-xs text-[var(--accent)]"
+                  @click="applyCleanedPhones"
+                >
+                  回填规范 E.164
+                </button>
+              </div>
             </div>
             <div v-if="phonePrecheck.invalid_samples.length > 0" class="space-y-0.5 text-[11px] text-amber-700 dark:text-amber-300">
               <div v-for="(s, idx) in phonePrecheck.invalid_samples.slice(0, 5)" :key="idx">
@@ -1383,6 +1614,26 @@ onBeforeUnmount(() => {
           </div>
           <div class="flex flex-wrap items-center gap-1.5">
             <button
+              v-if="failedRowsInResults.length > 0"
+              type="button"
+              class="btn btn-xs text-rose-700 dark:text-rose-300"
+              title="将本次因网络/限流失败的号码一键回填左侧重新筛号"
+              @click="requeueFailedPhones"
+            >
+              <RotateCcw class="h-3 w-3" />
+              重筛失败号 ({{ failedRowsInResults.length }})
+            </button>
+            <button
+              v-if="popularNotFoundRowsInResults.length > 0"
+              type="button"
+              class="btn btn-xs text-amber-700 dark:text-amber-300"
+              title="将通讯录未返回但被多位 TG 用户存过的号码切换为 contacts.resolvePhone 直查复检"
+              @click="requeuePopularWithDirectResolve"
+            >
+              <Sparkles class="h-3 w-3" />
+              直查复检圈内号 ({{ popularNotFoundRowsInResults.length }})
+            </button>
+            <button
               type="button"
               class="btn btn-xs"
               :disabled="matchedRowsInResults.length === 0"
@@ -1461,11 +1712,15 @@ onBeforeUnmount(() => {
         <div class="mt-3 min-h-[340px] flex-1 overflow-auto rounded-[8px] border border-[var(--line-subtle)]">
           <div
             v-if="!selectedResolveTaskId"
-            class="flex h-full min-h-[320px] flex-col items-center justify-center gap-2 p-8 text-center text-xs text-[var(--muted)]"
+            class="flex h-full min-h-[320px] flex-col items-center justify-center gap-2.5 p-8 text-center text-xs text-[var(--muted)]"
           >
-            <Phone class="h-8 w-8 opacity-30" />
-            <p class="font-medium text-[var(--ink-secondary)]">尚未选择筛号任务</p>
-            <p>在左侧粘贴国际手机号并启动任务，匹配到的 TG UID、用户名与活跃度将实时显示在这里。</p>
+            <div class="flex items-center -space-x-2">
+              <EntityAvatar kind="user" seed="pr-empty-1" size="lg" shape="circle" class="ring-2 ring-[var(--surface)] shadow-sm" />
+              <EntityAvatar kind="official" size="xl" shape="circle" class="z-10 ring-2 ring-[var(--surface)] shadow-md" />
+              <EntityAvatar kind="group" size="lg" shape="circle" class="ring-2 ring-[var(--surface)] shadow-sm" />
+            </div>
+            <p class="mt-1 font-medium text-[var(--ink-secondary)]">尚未选择筛号任务</p>
+            <p>在左侧粘贴国际手机号（或直接上传 .vcf 通讯录）并启动任务，匹配到的 TG UID、用户名与活跃度将实时显示在这里。</p>
           </div>
           <div
             v-else-if="filteredResolveRows.length === 0"
@@ -1506,16 +1761,28 @@ onBeforeUnmount(() => {
                   </button>
                   <span v-else class="text-[var(--muted)]">-</span>
                 </td>
-                <td class="max-w-[200px] truncate px-3 py-2">
-                  <div class="flex items-center gap-1.5">
-                    <span v-if="r.username" class="mono font-medium text-[var(--ink)]">@{{ r.username }}</span>
-                    <span v-else-if="r.status === 'matched'" class="text-[11px] text-indigo-600 dark:text-indigo-400">
-                      无用户名（纯 UID）
-                    </span>
-                    <span v-else class="text-[var(--muted)]">-</span>
-                    <span v-if="r.is_premium" class="badge badge-blue !px-1.5 !py-0 text-[10px]">Premium</span>
+                <td class="max-w-[220px] truncate px-3 py-2">
+                  <div class="flex items-center gap-2">
+                    <EntityAvatar
+                      v-if="r.status === 'matched'"
+                      kind="user"
+                      :seed="r.user_id || r.phone"
+                      :alt="r.name || r.username || r.phone"
+                      size="xs"
+                      shape="circle"
+                    />
+                    <div class="min-w-0 flex-1">
+                      <div class="flex items-center gap-1.5">
+                        <span v-if="r.username" class="mono font-medium text-[var(--ink)]">@{{ r.username }}</span>
+                        <span v-else-if="r.status === 'matched'" class="text-[11px] text-indigo-600 dark:text-indigo-400">
+                          无用户名（纯 UID）
+                        </span>
+                        <span v-else class="text-[var(--muted)]">-</span>
+                        <span v-if="r.is_premium" class="badge badge-blue !px-1.5 !py-0 text-[10px]">Premium</span>
+                      </div>
+                      <div v-if="r.name" class="truncate text-[11px] text-[var(--muted)]">{{ r.name }}</div>
+                    </div>
                   </div>
-                  <div v-if="r.name" class="truncate text-[11px] text-[var(--muted)]">{{ r.name }}</div>
                 </td>
                 <td class="whitespace-nowrap px-3 py-2 text-[11px] text-[var(--ink-secondary)]">
                   {{ r.last_seen_label || '-' }}
@@ -1749,7 +2016,7 @@ onBeforeUnmount(() => {
                   { value: 'new', label: '新采集' },
                   { value: 'contacted', label: '已触达' },
                   { value: 'replied', label: '已回复' },
-                  { value: 'qualified', label: '高意向' },
+                  { value: 'converted', label: '已转化' },
                 ]"
               />
             </div>
@@ -1804,15 +2071,49 @@ onBeforeUnmount(() => {
                 <span v-if="invitePrecheck.invalid_count > 0" class="badge badge-amber tabular-nums">
                   无效 {{ invitePrecheck.invalid_count }}
                 </span>
+                <span
+                  v-if="(invitePrecheck.already_in_crm_count || 0) > 0"
+                  class="badge badge-blue tabular-nums"
+                  title="命中本地 CRM 线索池客户，拉群成功后将自动回写跟进时间线"
+                >
+                  命中 CRM {{ invitePrecheck.already_in_crm_count }}
+                </span>
+                <span
+                  v-if="(invitePrecheck.ignored_crm_count || 0) > 0"
+                  class="badge badge-amber tabular-nums"
+                  title="在 CRM 中已标记为「已忽略」的目标"
+                >
+                  CRM 已忽略 {{ invitePrecheck.ignored_crm_count }}
+                </span>
+                <span
+                  v-if="(invitePrecheck.blacklisted_count || 0) > 0"
+                  class="badge badge-red tabular-nums"
+                  title="命中全局防重黑名单，建议一键剔除"
+                >
+                  全局黑名单 {{ invitePrecheck.blacklisted_count }}
+                </span>
               </div>
-              <button
-                v-if="invitePrecheck.valid_unique > 0"
-                type="button"
-                class="btn btn-xs text-[var(--accent)]"
-                @click="applyCleanedInviteTargets"
-              >
-                回填去重名单
-              </button>
+              <div class="flex flex-wrap items-center gap-1.5">
+                <button
+                  v-if="
+                    invitePrecheck.clean_targets_safe &&
+                    invitePrecheck.clean_targets_safe.length < invitePrecheck.valid_unique
+                  "
+                  type="button"
+                  class="btn btn-xs text-emerald-700 dark:text-emerald-300"
+                  @click="applySafeInviteTargets"
+                >
+                  剔除黑名单/忽略 ({{ invitePrecheck.clean_targets_safe.length }})
+                </button>
+                <button
+                  v-if="invitePrecheck.valid_unique > 0"
+                  type="button"
+                  class="btn btn-xs text-[var(--accent)]"
+                  @click="applyCleanedInviteTargets"
+                >
+                  回填去重名单
+                </button>
+              </div>
             </div>
             <div
               v-if="invitePrecheck.invalid_samples.length > 0"
@@ -1879,7 +2180,7 @@ onBeforeUnmount(() => {
               v-model="inviteFallbackDmText"
               rows="2"
               class="input w-full resize-y text-xs"
-              placeholder="留空则不补发私信；例：{你好|Hi}，系统提示你开启了防拉群隐私，欢迎点击邀请链接进群交流：https://t.me/+YourInviteHash"
+              placeholder="留空则不补发私信（自动遵循全局黑名单）；支持 {{group}} / {{group_url}} 与 {A|B} Spintax，例：{你好|Hi}，欢迎点击加入交流群：{{group_url}}"
             />
           </div>
 

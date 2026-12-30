@@ -1250,6 +1250,22 @@ pub struct SystemMetricsSnapshot {
     pub standby_pools_depleted: usize,
     pub role_membership_gaps_total: usize,
     pub degraded_role_sources_total: usize,
+    #[serde(default)]
+    pub omni_inboxes_total: usize,
+    #[serde(default)]
+    pub omni_inboxes_error: usize,
+    #[serde(default)]
+    pub omni_open_conversations: usize,
+    #[serde(default)]
+    pub omni_unassigned_conversations: usize,
+    #[serde(default)]
+    pub omni_sla_overdue_conversations: usize,
+    #[serde(default)]
+    pub omni_unread_messages: u64,
+    #[serde(default)]
+    pub phone_resolve_checked_total: usize,
+    #[serde(default)]
+    pub phone_resolve_matched_total: usize,
 }
 
 /// 将运行时监控快照格式化为标准 Prometheus / OpenMetrics 文本格式（0 第三方依赖）。
@@ -1378,7 +1394,23 @@ pub(crate) fn format_prometheus_metrics(m: &SystemMetricsSnapshot) -> String {
          tghub_role_membership_gaps_total {}\n\
          # HELP tghub_role_degraded_sources_total Collector role RSS/Web/TG sources with consecutive fetch failures (>= 2).\n\
          # TYPE tghub_role_degraded_sources_total gauge\n\
-         tghub_role_degraded_sources_total {}\n",
+         tghub_role_degraded_sources_total {}\n\
+         # HELP tghub_omni_inboxes_total Omnichannel social media inboxes by health state.\n\
+         # TYPE tghub_omni_inboxes_total gauge\n\
+         tghub_omni_inboxes_total{{state=\"all\"}} {}\n\
+         tghub_omni_inboxes_total{{state=\"error\"}} {}\n\
+         # HELP tghub_omni_conversations_open Open and unassigned omnichannel support conversations.\n\
+         # TYPE tghub_omni_conversations_open gauge\n\
+         tghub_omni_conversations_open{{scope=\"all\"}} {}\n\
+         tghub_omni_conversations_open{{scope=\"unassigned\"}} {}\n\
+         tghub_omni_conversations_open{{scope=\"sla_overdue\"}} {}\n\
+         # HELP tghub_omni_unread_messages_total Unread customer messages across all omnichannel social inboxes.\n\
+         # TYPE tghub_omni_unread_messages_total gauge\n\
+         tghub_omni_unread_messages_total {}\n\
+         # HELP tghub_phone_resolve_results_total Retained international phone-to-Telegram-UID resolution counts.\n\
+         # TYPE tghub_phone_resolve_results_total gauge\n\
+         tghub_phone_resolve_results_total{{outcome=\"checked\"}} {}\n\
+         tghub_phone_resolve_results_total{{outcome=\"matched\"}} {}\n",
         m.uptime_seconds,
         m.accounts_total,
         m.accounts_valid,
@@ -1433,6 +1465,14 @@ pub(crate) fn format_prometheus_metrics(m: &SystemMetricsSnapshot) -> String {
         m.standby_pools_depleted,
         m.role_membership_gaps_total,
         m.degraded_role_sources_total,
+        m.omni_inboxes_total,
+        m.omni_inboxes_error,
+        m.omni_open_conversations,
+        m.omni_unassigned_conversations,
+        m.omni_sla_overdue_conversations,
+        m.omni_unread_messages,
+        m.phone_resolve_checked_total,
+        m.phone_resolve_matched_total,
     )
 }
 
@@ -1629,6 +1669,42 @@ pub async fn system_metrics(
             .flat_map(|v| v.iter())
             .filter(|s| s.consecutive_failures >= 2)
             .count();
+        let omni_inboxes_all = storage.list_omni_inboxes().unwrap_or_default();
+        let omni_inboxes_total = omni_inboxes_all.len();
+        let omni_inboxes_error = omni_inboxes_all
+            .iter()
+            .filter(|i| i.enabled && i.is_error_status())
+            .count();
+        let omni_convs_all = storage.list_omni_conversations().unwrap_or_default();
+        let mut omni_open_conversations = 0usize;
+        let mut omni_unassigned_conversations = 0usize;
+        let mut omni_unread_messages = 0u64;
+        for c in &omni_convs_all {
+            omni_unread_messages = omni_unread_messages.saturating_add(u64::from(c.unread_count));
+            if c.status == "open" {
+                omni_open_conversations += 1;
+                if c.assignee.trim().is_empty() {
+                    omni_unassigned_conversations += 1;
+                }
+            }
+        }
+        let omni_sla_overdue_conversations = crate::scheduler::find_overdue_omni_conversations(
+            &omni_convs_all,
+            chrono::Local::now().naive_local(),
+            30,
+            &std::collections::HashSet::new(),
+        )
+        .len();
+        let mut phone_resolve_checked_total = 0usize;
+        let mut phone_resolve_matched_total = 0usize;
+        for rows in storage
+            .list_all_phone_resolve_results()
+            .unwrap_or_default()
+            .values()
+        {
+            phone_resolve_checked_total += rows.len();
+            phone_resolve_matched_total += rows.iter().filter(|r| r.status == "matched").count();
+        }
 
         Ok(SystemMetricsSnapshot {
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -1691,6 +1767,14 @@ pub async fn system_metrics(
             standby_pools_depleted,
             role_membership_gaps_total,
             degraded_role_sources_total,
+            omni_inboxes_total,
+            omni_inboxes_error,
+            omni_open_conversations,
+            omni_unassigned_conversations,
+            omni_sla_overdue_conversations,
+            omni_unread_messages,
+            phone_resolve_checked_total,
+            phone_resolve_matched_total,
         })
     })
     .await

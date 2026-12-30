@@ -82,6 +82,7 @@ import {
   checkTelegramHtmlTagBalance,
 } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
+import EntityAvatar from '../components/EntityAvatar.vue'
 import BotChatInboxPanel from '../components/bots/BotChatInboxPanel.vue'
 import { renderQrSvg } from '../utils/qrSvg'
 import MessageTemplateBar from '../components/MessageTemplateBar.vue'
@@ -6068,9 +6069,9 @@ async function copyText(val: string, label = '内容') {
           </div>
           <div
             v-else-if="filteredBots.length === 0"
-            class="flex flex-col items-center justify-center gap-2 px-4 py-12 text-center text-xs text-[var(--muted)]"
+            class="flex flex-col items-center justify-center gap-2.5 px-4 py-12 text-center text-xs text-[var(--muted)]"
           >
-            <Bot class="h-7 w-7 opacity-40" />
+            <EntityAvatar kind="bot" seed="empty-bot-sidebar" size="xl" shape="circle" class="shadow-sm" />
             <span>{{ bots.length === 0 ? '尚未添加任何 Telegram Bot' : '当前筛选下暂无匹配的 Bot' }}</span>
             <button
               v-if="bots.length === 0"
@@ -6102,21 +6103,25 @@ async function copyText(val: string, label = '内容') {
                   :checked="checkedBotIds.has(b.id)"
                   @click.stop="toggleCheckBot(b.id)"
                 />
-                <span
-                  class="h-2 w-2 shrink-0 rounded-full"
-                  :class="
-                    b.status === 'Token异常'
-                      ? 'bg-rose-500'
-                      : b.status === '连接异常' || b.last_error
-                        ? 'bg-amber-500'
-                        : b.polling_running
-                          ? 'animate-pulse bg-emerald-500'
-                          : b.webhook_url
-                            ? 'bg-sky-500'
-                            : 'bg-zinc-400'
-                  "
+                <EntityAvatar
+                  kind="bot"
+                  :seed="b.id || b.bot_user_id"
+                  :alt="b.name || 'Bot'"
                   :title="b.last_error ? `${b.status}：${b.last_error}` : b.status"
-                ></span>
+                  size="sm"
+                  :status-dot="
+                    b.status === 'Token异常'
+                      ? 'red'
+                      : b.status === '连接异常' || b.last_error
+                        ? 'amber'
+                        : b.polling_running
+                          ? 'green'
+                          : b.webhook_url
+                            ? 'blue'
+                            : 'gray'
+                  "
+                  :pulse-dot="b.polling_running && b.status !== 'Token异常' && !b.last_error"
+                />
                 <span class="truncate text-[13px] font-semibold text-[var(--ink)]">
                   {{ b.name || '未命名 Bot' }}
                 </span>
@@ -6170,9 +6175,12 @@ async function copyText(val: string, label = '内容') {
       <div class="card flex min-w-0 flex-col overflow-hidden">
         <div
           v-if="!selectedBot"
-          class="flex flex-1 flex-col items-center justify-center gap-2 py-24 text-center text-xs text-[var(--muted)]"
+          class="flex flex-1 flex-col items-center justify-center gap-3 py-24 text-center text-xs text-[var(--muted)]"
         >
-          <Bot class="h-9 w-9 opacity-35" />
+          <div class="flex items-center -space-x-2">
+            <EntityAvatar kind="bot" seed="bot-showcase-1" size="xl" shape="circle" class="ring-2 ring-[var(--surface)] shadow-sm" />
+            <EntityAvatar kind="bot" seed="bot-showcase-2" size="xl" shape="circle" class="ring-2 ring-[var(--surface)] shadow-md" />
+          </div>
           <span>请在左侧选择一个 Telegram Bot，或点击右上角添加 / 批量导入 Bot Token</span>
         </div>
 
@@ -6180,11 +6188,14 @@ async function copyText(val: string, label = '内容') {
           <!-- Bot 身份顶栏 -->
           <div class="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line-subtle)] px-5 py-3.5">
             <div class="flex min-w-0 items-center gap-3">
-              <div
-                class="flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] border border-[var(--line-subtle)] bg-[var(--accent-soft)] text-[var(--accent)]"
-              >
-                <Bot class="h-4.5 w-4.5" />
-              </div>
+              <EntityAvatar
+                kind="bot"
+                :seed="selectedBot.id || selectedBot.bot_user_id"
+                :alt="selectedBot.name || 'Bot'"
+                size="lg"
+                :status-dot="selectedBot.polling_running ? 'green' : selectedBot.webhook_url ? 'blue' : 'gray'"
+                :pulse-dot="selectedBot.polling_running"
+              />
               <div class="min-w-0">
                 <div class="flex flex-wrap items-center gap-2">
                   <h3 class="truncate text-[15px] font-semibold text-[var(--ink)]">

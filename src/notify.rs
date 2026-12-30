@@ -2193,6 +2193,84 @@ pub fn build_daily_digest_report(storage: &Storage) -> AppResult<(String, String
         lines.push(role_line);
     }
 
+    // 全渠道社媒客服收件箱与筛号留存概况（零常态噪音：仅接入后才展示）
+    let omni_inboxes = storage.list_omni_inboxes().unwrap_or_default();
+    if !omni_inboxes.is_empty() {
+        let omni_total = omni_inboxes.len();
+        let omni_err = omni_inboxes
+            .iter()
+            .filter(|i| i.enabled && i.is_error_status())
+            .count();
+        let omni_ok = omni_inboxes
+            .iter()
+            .filter(|i| i.enabled && !i.is_error_status())
+            .count();
+        let omni_convs_all = storage.list_omni_conversations().unwrap_or_default();
+        let mut omni_open = 0usize;
+        let mut omni_unass = 0usize;
+        let mut omni_unread = 0u64;
+        let mut csat_sum = 0u64;
+        let mut csat_cnt = 0usize;
+        for c in &omni_convs_all {
+            omni_unread = omni_unread.saturating_add(u64::from(c.unread_count));
+            if c.status == "open" {
+                omni_open += 1;
+                if c.assignee.trim().is_empty() {
+                    omni_unass += 1;
+                }
+            }
+            if let Some(r) = c.csat_rating {
+                if (1..=5).contains(&r) {
+                    csat_sum += u64::from(r);
+                    csat_cnt += 1;
+                }
+            }
+        }
+        let omni_sla_overdue = crate::scheduler::find_overdue_omni_conversations(
+            &omni_convs_all,
+            chrono::Local::now().naive_local(),
+            30,
+            &std::collections::HashSet::new(),
+        )
+        .len();
+        let mut omni_line = format!(
+            "13. 全渠道社媒客服：共 {omni_total} 个渠道（在线 {omni_ok} / 异常 {omni_err}），待处理 {omni_open} · 未认领 {omni_unass} · 未读 {omni_unread}"
+        );
+        if omni_sla_overdue > 0 {
+            omni_line.push_str(&format!(" · 超30m未回 {omni_sla_overdue}"));
+        }
+        if csat_cnt > 0 {
+            let avg = ((csat_sum as f64) / (csat_cnt as f64) * 10.0).round() / 10.0;
+            omni_line.push_str(&format!(" · CSAT {avg:.1}/5 ({csat_cnt}评)"));
+        }
+        lines.push(omni_line);
+    }
+    let all_pr_results = storage
+        .list_all_phone_resolve_results()
+        .unwrap_or_default();
+    if !all_pr_results.is_empty() {
+        let mut pr_checked = 0usize;
+        let mut pr_matched = 0usize;
+        let mut pr_with_u = 0usize;
+        for rows in all_pr_results.values() {
+            pr_checked += rows.len();
+            for r in rows {
+                if r.status == "matched" {
+                    pr_matched += 1;
+                    if !r.username.trim().is_empty() {
+                        pr_with_u += 1;
+                    }
+                }
+            }
+        }
+        if pr_checked > 0 {
+            let pct = ((pr_matched as f64) * 1000.0 / (pr_checked as f64)).round() / 10.0;
+            lines.push(format!(
+                "14. 手机号筛号留存：已检测 {pr_checked} 个号码，命中 TG {pr_matched} 个（命中率 {pct:.1}%，含 @用户名 {pr_with_u} 个）"
+            ));
+        }
+    }
+
     // 实时盲区雷达（未命中高频私信问题 + 7×24 频道搬运报错 + 配额触顶 + 冷却高意向线索 + 跨模块禁言拒发群）
     let unmatched_high_freq = storage
         .list_auto_reply_unmatched()

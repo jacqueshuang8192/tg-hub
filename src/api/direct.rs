@@ -5175,8 +5175,8 @@ pub fn evaluate_direct_list_precheck_with_options(
     let mut invalid_count = 0usize;
     let mut duplicate_count = 0usize;
     let mut seen_keys: HashSet<String> = HashSet::new();
-    // (canonical_display, Option<numeric_uid>, Option<lower_username>)
-    let mut parsed_unique: Vec<(String, Option<i64>, Option<String>)> = Vec::new();
+    // (canonical_display, Option<numeric_uid>, Option<lower_username>, Option<e164_phone>)
+    let mut parsed_unique: Vec<(String, Option<i64>, Option<String>, Option<String>)> = Vec::new();
     let mut issues: Vec<DirectListPrecheckIssue> = Vec::new();
 
     for raw_line in targets {
@@ -5191,29 +5191,25 @@ pub fn evaluate_direct_list_precheck_with_options(
                 issues.push(DirectListPrecheckIssue {
                     raw: trimmed.chars().take(80).collect(),
                     code: "invalid".into(),
-                    reason: "无法识别为有效的 @username 或正整数用户 ID".into(),
+                    reason: "无法识别为有效的 @username、+国际手机号或正整数用户 ID".into(),
                 });
             }
             continue;
         };
-        if let Ok(uid) = tok.parse::<i64>() {
-            if uid <= 0 {
-                invalid_count += 1;
-                if issues.len() < 80 {
-                    issues.push(DirectListPrecheckIssue {
-                        raw: trimmed.chars().take(80).collect(),
-                        code: "invalid".into(),
-                        reason: "数字用户 ID 必须为正整数".into(),
-                    });
-                }
-                continue;
-            }
+        if let Some((uid, _ah)) = crate::tasks::workers::parse_direct_list_uid_token(&tok) {
             let key = format!("id:{uid}");
             if !seen_keys.insert(key) {
                 duplicate_count += 1;
                 continue;
             }
-            parsed_unique.push((uid.to_string(), Some(uid), None));
+            parsed_unique.push((tok, Some(uid), None, None));
+        } else if tok.starts_with('+') {
+            let key = format!("p:{tok}");
+            if !seen_keys.insert(key) {
+                duplicate_count += 1;
+                continue;
+            }
+            parsed_unique.push((tok.clone(), None, None, Some(tok)));
         } else {
             let valid_uname = tok.len() >= 4
                 && tok.len() <= 32
@@ -5236,7 +5232,7 @@ pub fn evaluate_direct_list_precheck_with_options(
                 duplicate_count += 1;
                 continue;
             }
-            parsed_unique.push((format!("@{tok}"), None, Some(lower)));
+            parsed_unique.push((format!("@{tok}"), None, Some(lower), None));
         }
     }
 
@@ -5272,10 +5268,18 @@ pub fn evaluate_direct_list_precheck_with_options(
     let all_leads = storage.list_leads(None, None, None, 20_000).unwrap_or_default();
     let mut lead_by_uid: HashMap<i64, LeadPoolEntry> = HashMap::new();
     let mut lead_by_uname: HashMap<String, LeadPoolEntry> = HashMap::new();
+    let mut lead_by_phone: HashMap<String, LeadPoolEntry> = HashMap::new();
     for l in all_leads {
         let u = l.username.trim().trim_start_matches('@').to_ascii_lowercase();
         if !u.is_empty() {
             lead_by_uname.insert(u, l.clone());
+        }
+        if !l.phone.trim().is_empty() {
+            if let Ok(p) =
+                crate::tasks::workers::normalize_e164_phone_with_default_cc(&l.phone, "")
+            {
+                lead_by_phone.insert(p, l.clone());
+            }
         }
         if l.user_id > 0 {
             lead_by_uid.insert(l.user_id, l);
@@ -5283,11 +5287,17 @@ pub fn evaluate_direct_list_precheck_with_options(
     }
 
     let mut lookup_uids: Vec<i64> = Vec::new();
-    for (_, maybe_uid, maybe_uname) in &parsed_unique {
+    for (_, maybe_uid, maybe_uname, maybe_phone) in &parsed_unique {
         if let Some(uid) = *maybe_uid {
             lookup_uids.push(uid);
         } else if let Some(uname) = maybe_uname {
             if let Some(lead) = lead_by_uname.get(uname) {
+                if lead.user_id > 0 {
+                    lookup_uids.push(lead.user_id);
+                }
+            }
+        } else if let Some(phone) = maybe_phone {
+            if let Some(lead) = lead_by_phone.get(phone) {
                 if lead.user_id > 0 {
                     lookup_uids.push(lead.user_id);
                 }
@@ -5313,7 +5323,7 @@ pub fn evaluate_direct_list_precheck_with_options(
         .collect();
     let mut seen_resolved_uids: HashSet<i64> = HashSet::new();
 
-    for (display, maybe_uid, maybe_uname) in parsed_unique {
+    for (display, maybe_uid, maybe_uname, maybe_phone) in parsed_unique {
         // 拦截面板自有账号（防止导入群采集名单时向自己的矩阵号自发私信，白烧配额并触发关联风控）
         if maybe_uname
             .as_ref()
@@ -5331,7 +5341,8 @@ pub fn evaluate_direct_list_precheck_with_options(
         }
         let matched_lead = maybe_uid
             .and_then(|uid| lead_by_uid.get(&uid))
-            .or_else(|| maybe_uname.as_ref().and_then(|u| lead_by_uname.get(u)));
+            .or_else(|| maybe_uname.as_ref().and_then(|u| lead_by_uname.get(u)))
+            .or_else(|| maybe_phone.as_ref().and_then(|p| lead_by_phone.get(p)));
         let resolved_uid = maybe_uid.or_else(|| matched_lead.map(|l| l.user_id).filter(|&u| u > 0));
         // 跨格式去重：若名单同时粘贴了某客户的 `user_id` 与 `@username`（CRM 可归并到同一 UID），只保留首条
         if let Some(uid) = resolved_uid {

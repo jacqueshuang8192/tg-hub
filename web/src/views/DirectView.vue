@@ -520,18 +520,28 @@ function consumeDirectListDraft() {
   const hasTargets = Boolean(store.directListDraftTargets)
   const hasText = Boolean(store.directListDraftText)
   const hasFollowup = Boolean(store.directListDraftFollowup)
-  if (!hasTargets && !hasText && !hasFollowup) return
+  const draftAccIds = store.directListDraftAccountIds || []
+  if (!hasTargets && !hasText && !hasFollowup && draftAccIds.length === 0) return
   if (hasTargets) {
     customTargetsText.value = store.directListDraftTargets
     followupMode.value = hasFollowup
   } else if (hasFollowup) {
     followupMode.value = true
   }
+  if (draftAccIds.length > 0) {
+    const valid = new Set(store.accounts.map((a) => a.id))
+    const picked = draftAccIds.filter((id) => valid.has(id))
+    if (picked.length > 0) {
+      senderPoolIds.value = new Set(picked)
+      listReaderAccountId.value = picked[0]
+    }
+  }
   if (hasText) {
     contentMode.value = 'text'
     text.value = store.directListDraftText
   }
   store.directListDraftTargets = ''
+  store.directListDraftAccountIds = []
   store.directListDraftText = ''
   store.directListDraftFollowup = false
 }
@@ -1918,7 +1928,7 @@ async function del(id: string) {
           v-model="customTargetsText"
           rows="4"
           class="textarea mono text-xs"
-          placeholder="@alice&#10;https://t.me/bob_trader&#10;123456789"
+          placeholder="@alice&#10;https://t.me/bob_trader&#10;+8613800138000&#10;123456789&#10;uid:123456789:ah:-99887766"
         ></textarea>
         <div
           class="rounded-[8px] border px-3.5 py-2.5 text-xs transition"

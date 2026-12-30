@@ -177,6 +177,29 @@ const items = computed<PaletteEntry[]>(() => {
     }
   }
 
+  // 全渠道社媒客服（所有含客服权限角色均可直达）
+  {
+    const omni = store.dashboard?.omni_summary
+    const badgeParts: string[] = []
+    if (omni && (omni.sla_overdue_conversations || 0) > 0) badgeParts.push(`超时 ${omni.sla_overdue_conversations}`)
+    if (omni && omni.unassigned_conversations > 0) badgeParts.push(`${omni.unassigned_conversations} 未认领`)
+    if (omni && omni.unread_messages > 0) badgeParts.push(`${omni.unread_messages} 未读`)
+    list.push({
+      id: 'sub:omnichannel_inbox',
+      group: '子模块直达',
+      title: `全渠道社媒客服收件箱${badgeParts.length > 0 ? `（${badgeParts.join(' · ')}）` : ''}`,
+      desc: '统一接待 WhatsApp / Messenger / Instagram / LINE / 企微 / QQ / 官网组件消息，支持批量处置、AI 摘要与 / 快捷话术',
+      run: () => {
+        store.omniPresetFilter = {
+          subTab: 'inbox',
+          status: 'open',
+          scope: omni && omni.unassigned_conversations > 0 ? 'unassigned' : 'all',
+        }
+        emit('select-tab', 'omnichannel')
+      },
+    })
+  }
+
   // 高频子模块直达
   if (store.role !== 'support') {
     const circuitBrokenCount = store.schedules.filter(
@@ -200,8 +223,8 @@ const items = computed<PaletteEntry[]>(() => {
     const degradedRolesCount = store.accountRoles.filter((r) => {
       if (!r.enabled) return false
       if ((r.last_status || '').includes('失败') || (r.last_status || '').includes('异常')) return true
-      if ((r.degraded_sources || 0) > 0) return true
-      if ((r.membership_gap_count || 0) > 0) return true
+      if ((store.roleSourceHealthMap[r.id] || []).some((s) => s.consecutive_failures >= 2)) return true
+      if ((store.roleMembershipGaps[r.id] || []).length > 0) return true
       return false
     }).length
     list.push({
@@ -240,13 +263,23 @@ const items = computed<PaletteEntry[]>(() => {
         run: () => emit('select-tab', 'channel_relay'),
       },
       {
+        id: 'sub:phone_resolve',
+        group: '子模块直达',
+        title: '批量手机号转 TG UID 筛号工作台（通讯录 / 直查双模式 + .vcf 导入）',
+        desc: '直达「筛号与拉群」批量清洗 E.164/vCard、查询 TG UID 与圈内热度、一键入 CRM 或带入拉群',
+        run: () => {
+          store.phoneInviteOpenTab = 'resolve'
+          emit('select-tab', 'phone_invite')
+        },
+      },
+      {
         id: 'sub:invite',
         group: '子模块直达',
-        title: '批量拉人进群（多号轮询池）',
-        desc: '直达「批量加群 → 批量拉人进群」将采集线索分批拉入营销大群',
+        title: '批量拉人进群（全格式 @用户名 / +手机号 / TG UID + 多群轮询）',
+        desc: '直达「筛号与拉群 → 批量拉人进群」支持混合目标格式、CRM/黑名单预检与隐私拦截降级私信',
         run: () => {
-          store.joinOpenTab = 'invite'
-          emit('select-tab', 'join')
+          store.phoneInviteOpenTab = 'invite'
+          emit('select-tab', 'phone_invite')
         },
       },
       {

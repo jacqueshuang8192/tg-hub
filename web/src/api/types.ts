@@ -650,6 +650,13 @@ export interface SystemMetricsSnapshot {
   standby_pools_depleted?: number
   role_membership_gaps_total?: number
   degraded_role_sources_total?: number
+  omni_inboxes_total?: number
+  omni_inboxes_error?: number
+  omni_open_conversations?: number
+  omni_unassigned_conversations?: number
+  omni_unread_messages?: number
+  phone_resolve_checked_total?: number
+  phone_resolve_matched_total?: number
   webhook_recent_ok: number
   webhook_recent_failed: number
 }
@@ -1382,6 +1389,34 @@ export interface DashboardData {
       tags: string[]
     }[]
   } | null
+  omni_summary?: {
+    inboxes_total: number
+    inboxes_active: number
+    inboxes_error: number
+    open_conversations: number
+    pending_conversations: number
+    snoozed_conversations: number
+    unassigned_conversations: number
+    sla_overdue_conversations?: number
+    unread_messages: number
+    avg_csat: number | null
+    csat_count: number
+    contacts_total: number
+    channels: {
+      channel_type: OmniChannelType | string
+      label: string
+      inboxes: number
+      open: number
+      unread: number
+    }[]
+  } | null
+  phone_resolve_summary?: {
+    tasks_count: number
+    total_checked: number
+    matched: number
+    with_username: number
+    popular_contacts: number
+  } | null
   data_dir: string
   db_backend?: 'sqlite' | 'mysql'
   db_label?: string
@@ -1882,11 +1917,12 @@ export interface AccountRoleProfile {
   invite_lead_statuses?: string[]
   invite_skip_already_invited?: boolean
   invite_mark_lead_tag?: string
-  invite_multi_group_mode?: 'round_robin' | 'first' | string
+  invite_multi_group_mode?: 'round_robin' | 'spread' | 'first' | string
   invite_group_cursor?: number
   invite_daily_limit: number
   invite_interval_secs: number
   invite_standby_tag: string
+  invite_fallback_dm_text?: string
   // Engager
   engage_use_ai: boolean
   engage_reply_to_recent: boolean
@@ -1960,6 +1996,7 @@ export interface SaveAccountRolePayload {
   invite_daily_limit?: number
   invite_interval_secs?: number
   invite_standby_tag?: string
+  invite_fallback_dm_text?: string
   engage_use_ai?: boolean
   engage_reply_to_recent?: boolean
   engage_persona_pool?: string[]
@@ -2597,6 +2634,17 @@ export interface OmniMacro {
   updated_at: string
 }
 
+export interface OmniAiSummaryResult {
+  ok: boolean
+  summary: string
+  intent_level: 'high' | 'medium' | 'low' | string
+  suggested_status: string
+  suggested_tags: string[]
+  next_action: string
+  model: string
+  note_saved: boolean
+}
+
 export interface PhoneResolveResultRecord {
   phone: string
   status: 'matched' | 'not_found' | 'failed' | string
@@ -2619,8 +2667,13 @@ export interface PhoneResolvePrecheckResult {
   valid_unique: number
   duplicate_count: number
   invalid_count: number
+  already_in_crm_count?: number
+  already_resolved_count?: number
+  blacklisted_count?: number
   invalid_samples: Array<{ raw: string; reason: string }>
   clean_phones: string[]
+  fresh_phones?: string[]
+  non_blacklisted_phones?: string[]
 }
 
 export interface PhoneResolveResultsResponse {
@@ -2650,8 +2703,12 @@ export interface InviteTargetsPrecheckResult {
   uids_with_hash: number
   duplicates: number
   invalid_count: number
+  already_in_crm_count?: number
+  blacklisted_count?: number
+  ignored_crm_count?: number
   invalid_samples: Array<{ raw: string; reason: string }>
   clean_targets: string[]
+  clean_targets_safe?: string[]
 }
 
 

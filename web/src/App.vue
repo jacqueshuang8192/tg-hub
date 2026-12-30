@@ -46,6 +46,7 @@ import {
 import { api, roleLabel, type UserRole } from './api/client'
 import { hasActiveEscapeHandler } from './composables/useEscapeKey'
 import ConfirmDialog from './components/ConfirmDialog.vue'
+import EntityAvatar from './components/EntityAvatar.vue'
 import TaskDetailModal from './components/TaskDetailModal.vue'
 import AspLogoMark from './components/layout/AspLogoMark.vue'
 import CommandPalette from './components/layout/CommandPalette.vue'
@@ -724,18 +725,17 @@ onBeforeUnmount(() => {
         >
           <div
             class="flex min-w-0 items-center gap-2.5"
-            :title="store.sseConnected ? 'SSE 实时通道已连接' : 'SSE 重连中'"
+            :title="`${store.username} · ${store.sseConnected ? 'SSE 实时通道已连接' : 'SSE 重连中'}`"
           >
-            <span class="relative flex h-2.5 w-2.5 shrink-0">
-              <span
-                v-if="store.sseConnected"
-                class="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-50"
-              ></span>
-              <span
-                class="relative inline-flex h-2.5 w-2.5 rounded-full"
-                :class="store.sseConnected ? 'bg-emerald-500' : 'bg-amber-500'"
-              ></span>
-            </span>
+            <EntityAvatar
+              kind="admin"
+              :seed="store.username || 'admin'"
+              :alt="store.username || '管理员'"
+              size="sm"
+              shape="circle"
+              :status-dot="store.sseConnected ? 'green' : 'amber'"
+              :pulse-dot="store.sseConnected"
+            />
             <div class="min-w-0" :class="railCollapsed ? 'lg:hidden' : ''">
               <div class="flex items-center gap-1.5">
                 <span class="truncate text-xs font-semibold text-[var(--ink)]">{{ store.username }}</span>

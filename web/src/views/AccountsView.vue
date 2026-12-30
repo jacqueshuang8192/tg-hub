@@ -52,6 +52,7 @@ import {
   type ProxyTestResult,
 } from '../api/client'
 import AppSelect from '../components/AppSelect.vue'
+import EntityAvatar from '../components/EntityAvatar.vue'
 import AccountImportModal from '../components/accounts/AccountImportModal.vue'
 import AccountSecurityModal from '../components/accounts/AccountSecurityModal.vue'
 import AccountTagsModal from '../components/accounts/AccountTagsModal.vue'
@@ -143,7 +144,16 @@ function closeAccountOtp() {
 }
 
 function handoffSelectedTo(
-  target: 'warmup' | 'profile' | 'join' | 'auto_reply' | 'direct_list' | 'direct_batch' | 'roles',
+  target:
+    | 'warmup'
+    | 'profile'
+    | 'join'
+    | 'auto_reply'
+    | 'direct_list'
+    | 'direct_batch'
+    | 'phone_resolve'
+    | 'invite_group'
+    | 'roles',
 ) {
   const ids = Array.from(selectedIds.value)
   if (ids.length === 0) return toast('请先勾选至少一个账号', 'info')
@@ -151,6 +161,20 @@ function handoffSelectedTo(
   if (target === 'roles') {
     store.rolesDraftAccountIds = ids
     emit('navigate', 'roles')
+    return
+  }
+  if (target === 'phone_resolve') {
+    store.phoneResolveDraftAccountIds = ids
+    store.phoneInviteOpenTab = 'resolve'
+    toast(`已带入 ${ids.length} 个账号至「手机号转 TG UID」查号池`, 'success')
+    emit('navigate', 'phone_invite')
+    return
+  }
+  if (target === 'invite_group') {
+    store.inviteGroupDraftAccountIds = ids
+    store.phoneInviteOpenTab = 'invite'
+    toast(`已带入 ${ids.length} 个账号至「批量拉人进群」操作号池`, 'success')
+    emit('navigate', 'phone_invite')
     return
   }
   store.preselectedAccounts = { target, ids }
@@ -1606,6 +1630,22 @@ function openJoinedGroups(a: AccountRecord) {
               </button>
               <button
                 type="button"
+                class="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                @click="handoffSelectedTo('phone_resolve')"
+              >
+                <span>带入手机号筛 UID</span>
+                <ArrowUpRight class="h-3 w-3 text-[var(--muted)]" />
+              </button>
+              <button
+                type="button"
+                class="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left text-[var(--ink)] hover:bg-[var(--surface-alt)]"
+                @click="handoffSelectedTo('invite_group')"
+              >
+                <span>带入批量拉人进群</span>
+                <ArrowUpRight class="h-3 w-3 text-[var(--muted)]" />
+              </button>
+              <button
+                type="button"
                 class="flex w-full cursor-pointer items-center justify-between rounded-[6px] px-2.5 py-1.5 text-left font-medium text-[var(--accent)] hover:bg-[var(--surface-alt)]"
                 @click="handoffSelectedTo('roles')"
               >
@@ -1843,8 +1883,10 @@ function openJoinedGroups(a: AccountRecord) {
         v-if="store.accounts.length === 0"
         class="flex flex-col items-center justify-center px-6 py-16 text-center"
       >
-        <div class="flex h-11 w-11 items-center justify-center rounded-[6px] bg-[var(--ink-field)] text-[var(--ink-field-text)]">
-          <Users class="h-5 w-5" />
+        <div class="flex items-center -space-x-2.5">
+          <EntityAvatar kind="user" seed="acc-empty-1" size="lg" shape="circle" class="ring-2 ring-[var(--surface)] shadow-sm" />
+          <EntityAvatar kind="admin" size="xl" shape="circle" class="z-10 ring-2 ring-[var(--surface)] shadow-md" />
+          <EntityAvatar kind="user" seed="acc-empty-2" size="lg" shape="circle" class="ring-2 ring-[var(--surface)] shadow-sm" />
         </div>
         <h3 class="mt-4 text-[15px] font-semibold text-[var(--ink)]">还没有接入 Telegram 账号</h3>
         <p class="mt-1.5 max-w-md text-[13px] leading-relaxed text-[var(--muted)]">
@@ -1900,65 +1942,85 @@ function openJoinedGroups(a: AccountRecord) {
                   <input type="checkbox" :checked="selectedIds.has(a.id)" :disabled="deletingAccounts" @change="toggleSelect(a.id)" />
                 </td>
                 <td>
-                  <div class="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      class="mono inline-flex cursor-pointer items-center gap-1 text-[13px] font-semibold text-[var(--ink)] transition hover:text-[var(--accent)]"
-                      :title="`点击复制手机号 ${a.phone}`"
-                      @click="copyAccountValue(a.phone, '手机号')"
-                    >
-                      <span>{{ a.phone }}</span>
-                      <Copy class="h-2.5 w-2.5 opacity-45" />
-                    </button>
-                    <span v-if="a.is_master" class="badge badge-blue">主号</span>
-                  </div>
-                  <button
-                    class="mt-0.5 inline-flex items-center gap-1 text-[11.5px] text-[var(--muted)] hover:text-[var(--accent)]"
-                    @click="openRemark(a)"
-                  >
-                    <span>{{ a.remark || '添加备注' }}</span>
-                    <Pencil class="h-2.5 w-2.5 opacity-60" />
-                  </button>
-                  <div class="mt-1 flex flex-wrap items-center gap-1">
-                    <button
-                      v-for="tg in a.tags || []"
-                      :key="tg"
-                      type="button"
-                      class="cursor-pointer rounded-[4px] bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--accent)] hover:opacity-80"
-                      title="点击编辑该账号分组标签"
-                      @click="openSingleTags(a)"
-                    >
-                      #{{ tg }}
-                    </button>
-                    <button
-                      type="button"
-                      class="cursor-pointer rounded-[4px] bg-[var(--surface-alt)] px-1.5 py-0.5 text-[10.5px] text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
-                      title="为该账号添加或编辑标签"
-                      @click="openSingleTags(a)"
-                    >
-                      + 标签
-                    </button>
-                    <button
-                      v-for="rb in store.accountRolesMap[a.id] || []"
-                      :key="rb.id"
-                      type="button"
-                      class="badge cursor-pointer !px-1.5 !py-0 !text-[10px] hover:opacity-80"
-                      :class="rb.enabled ? accountRoleTypeMeta(rb.role_type).badgeClass : 'badge-gray'"
-                      :title="`已分配角色「${rb.name}」（${accountRoleTypeMeta(rb.role_type).label}），点击前往账号角色矩阵管理`"
-                      @click="emit('navigate', 'roles')"
-                    >
-                      {{ accountRoleTypeMeta(rb.role_type).label }}
-                    </button>
-                    <button
-                      v-if="roleConflictByAccountId.get(a.id)"
-                      type="button"
-                      class="badge cursor-pointer !px-1.5 !py-0 !text-[10px]"
-                      :class="roleConflictByAccountId.get(a.id)!.severity === 'high' ? 'badge-red' : 'badge-amber'"
-                      :title="`角色风控预警：${roleConflictByAccountId.get(a.id)!.reason}`"
-                      @click="emit('navigate', 'roles')"
-                    >
-                      角色冲突
-                    </button>
+                  <div class="flex items-start gap-2.5">
+                    <EntityAvatar
+                      :kind="a.is_master ? 'admin' : 'user'"
+                      :seed="a.id || a.phone"
+                      :alt="a.name || a.phone"
+                      size="md"
+                      :status-dot="
+                        isAccountUnavailable(a.status)
+                          ? 'red'
+                          : isAccountRestricted(a.restriction_status)
+                            ? 'amber'
+                            : a.status === '可用'
+                              ? 'green'
+                              : 'gray'
+                      "
+                      class="mt-0.5"
+                    />
+                    <div class="min-w-0 flex-1">
+                      <div class="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          class="mono inline-flex cursor-pointer items-center gap-1 text-[13px] font-semibold text-[var(--ink)] transition hover:text-[var(--accent)]"
+                          :title="`点击复制手机号 ${a.phone}`"
+                          @click="copyAccountValue(a.phone, '手机号')"
+                        >
+                          <span>{{ a.phone }}</span>
+                          <Copy class="h-2.5 w-2.5 opacity-45" />
+                        </button>
+                        <span v-if="a.is_master" class="badge badge-blue">主号</span>
+                      </div>
+                      <button
+                        class="mt-0.5 inline-flex items-center gap-1 text-[11.5px] text-[var(--muted)] hover:text-[var(--accent)]"
+                        @click="openRemark(a)"
+                      >
+                        <span>{{ a.remark || '添加备注' }}</span>
+                        <Pencil class="h-2.5 w-2.5 opacity-60" />
+                      </button>
+                      <div class="mt-1 flex flex-wrap items-center gap-1">
+                        <button
+                          v-for="tg in a.tags || []"
+                          :key="tg"
+                          type="button"
+                          class="cursor-pointer rounded-[4px] bg-[var(--accent-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--accent)] hover:opacity-80"
+                          title="点击编辑该账号分组标签"
+                          @click="openSingleTags(a)"
+                        >
+                          #{{ tg }}
+                        </button>
+                        <button
+                          type="button"
+                          class="cursor-pointer rounded-[4px] bg-[var(--surface-alt)] px-1.5 py-0.5 text-[10.5px] text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
+                          title="为该账号添加或编辑标签"
+                          @click="openSingleTags(a)"
+                        >
+                          + 标签
+                        </button>
+                        <button
+                          v-for="rb in store.accountRolesMap[a.id] || []"
+                          :key="rb.id"
+                          type="button"
+                          class="badge cursor-pointer !px-1.5 !py-0 !text-[10px] hover:opacity-80"
+                          :class="rb.enabled ? accountRoleTypeMeta(rb.role_type).badgeClass : 'badge-gray'"
+                          :title="`已分配角色「${rb.name}」（${accountRoleTypeMeta(rb.role_type).label}），点击前往账号角色矩阵管理`"
+                          @click="emit('navigate', 'roles')"
+                        >
+                          {{ accountRoleTypeMeta(rb.role_type).label }}
+                        </button>
+                        <button
+                          v-if="roleConflictByAccountId.get(a.id)"
+                          type="button"
+                          class="badge cursor-pointer !px-1.5 !py-0 !text-[10px]"
+                          :class="roleConflictByAccountId.get(a.id)!.severity === 'high' ? 'badge-red' : 'badge-amber'"
+                          :title="`角色风控预警：${roleConflictByAccountId.get(a.id)!.reason}`"
+                          @click="emit('navigate', 'roles')"
+                        >
+                          角色冲突
+                        </button>
+                      </div>
+                    </div>
                   </div>
                 </td>
                 <td>

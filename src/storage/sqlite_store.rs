@@ -81,6 +81,7 @@ pub struct SqliteSnapshot {
     pub omni_conversations: Vec<crate::models::OmniConversation>,
     pub omni_messages: Vec<crate::models::OmniMessage>,
     pub omni_macros: Vec<crate::models::OmniMacro>,
+    pub phone_resolve_results: HashMap<String, Vec<crate::models::PhoneResolveResultRecord>>,
 }
 
 /// 逐行宽容读取 JSONL 日志（使用字节级 `read_until(b'\n')` + `from_utf8_lossy`）：
@@ -640,6 +641,7 @@ impl SqliteStore {
             omni_conversations: Vec::new(),
             omni_messages: Vec::new(),
             omni_macros: Vec::new(),
+            phone_resolve_results: HashMap::new(),
         };
 
         if db_path.is_file() {
@@ -1379,6 +1381,21 @@ impl SqliteStore {
                 {
                     if let Ok(list) = serde_json::from_str::<Vec<crate::models::OmniMacro>>(&raw) {
                         snap.omni_macros = list;
+                    }
+                }
+                if let Ok(Some(raw)) = conn
+                    .query_row(
+                        "SELECT value FROM settings WHERE key = 'phone_resolve_results_json'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                {
+                    if let Ok(map) = serde_json::from_str::<
+                        HashMap<String, Vec<crate::models::PhoneResolveResultRecord>>,
+                    >(&raw)
+                    {
+                        snap.phone_resolve_results = map;
                     }
                 }
                 if let Ok(Some(raw_unm)) = conn

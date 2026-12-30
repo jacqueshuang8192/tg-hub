@@ -4530,6 +4530,57 @@ impl MysqlStore {
                 }
             }
         }
+        if !snap.phone_resolve_results.is_empty() {
+            let _guard = Storage::phone_resolve_results_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut merged: HashMap<String, Vec<crate::models::PhoneResolveResultRecord>> = self
+                .get_meta_value(super::omni_store::PHONE_RESOLVE_RESULTS_META_KEY)?
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            let mut added = 0usize;
+            for (tid, rows) in snap.phone_resolve_results {
+                let clean_tid = tid.trim();
+                if clean_tid.is_empty() || rows.is_empty() {
+                    continue;
+                }
+                let entry = merged.entry(clean_tid.to_string()).or_default();
+                for row in rows {
+                    if row.phone.trim().is_empty() || entry.iter().any(|x| x.phone == row.phone) {
+                        continue;
+                    }
+                    if entry.len() < 5_000 {
+                        entry.push(row);
+                        added += 1;
+                    }
+                }
+            }
+            if merged.len() > 30 {
+                let mut keys: Vec<(String, String)> = merged
+                    .iter()
+                    .map(|(k, v)| {
+                        let latest = v
+                            .iter()
+                            .map(|r| r.resolved_at.as_str())
+                            .max()
+                            .unwrap_or("")
+                            .to_string();
+                        (k.clone(), latest)
+                    })
+                    .collect();
+                keys.sort_by(|a, b| b.1.cmp(&a.1));
+                let keep: std::collections::HashSet<String> =
+                    keys.into_iter().take(30).map(|(k, _)| k).collect();
+                merged.retain(|k, _| keep.contains(k));
+            }
+            if added > 0 {
+                if let Ok(raw) = serde_json::to_string(&merged) {
+                    let _ = self
+                        .set_meta_value(super::omni_store::PHONE_RESOLVE_RESULTS_META_KEY, &raw);
+                    report.phone_resolve_results += added;
+                }
+            }
+        }
         if !snap.lead_timeline.is_empty() {
             let _guard = Storage::lead_timeline_lock()
                 .lock()
