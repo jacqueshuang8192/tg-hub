@@ -88455,6 +88455,7 @@ async fn test_trendradar_collector_hotlist_rules_ranking_modes_and_omni_validati
         collector_followup_delay_secs: None,
         collector_review_timeout_mins: None,
         collector_review_timeout_action: None,
+        ..Default::default()
     };
 
     let built = validate_and_build_role_profile(base_req.clone(), None, &admin_p, &storage).unwrap();
@@ -88509,5 +88510,491 @@ async fn test_trendradar_collector_hotlist_rules_ranking_modes_and_omni_validati
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn test_trendradar_combo_b_ai_filter_search_trajectory_slots_display_and_intel_archive() {
+    use crate::api::roles::{
+        SaveAccountRoleReq, SearchRoleIntelQuery, SummarizeRoleIntelReq,
+        export_account_roles_handler, list_account_roles_handler, search_role_intel_handler,
+        summarize_role_intel_handler, validate_and_build_role_profile,
+    };
+    use crate::auth::AuthPrincipal;
+    use crate::models::{
+        AccountConnection, AccountRecord, AccountRoleProfile, BroadcastTarget, CollectedInfoItem,
+    };
+    use crate::storage::{Storage, now_str};
+    use crate::tasks::workers::role_tasks::{
+        build_web_search_rss_url, canonicalize_collected_url, collected_item_fingerprint,
+        compute_intel_topic_trend, find_due_role_schedule_slot_spec, format_fallback_digest_text_ex,
+        parse_role_schedule_slot_specs, parse_serper_search_response, parse_tavily_search_response,
+        rank_and_filter_collected_items, select_collector_report_items,
+    };
+    use axum::Json;
+    use axum::extract::{Extension, Query, State};
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
+
+    // 1. URL 归一化剔除微博 band_rank / B站 vd_source / 百度 rsv_idx 动态参数
+    let u1 = canonicalize_collected_url(
+        "https://s.weibo.com/weibo?q=%23AI%23&band_rank=3&t=31&refer=top&is_all=1",
+    );
+    let u2 = canonicalize_collected_url(
+        "https://s.weibo.com/weibo?q=%23AI%23&band_rank=12&t=99&refer=hot",
+    );
+    assert_eq!(u1, u2);
+    let b1 = canonicalize_collected_url(
+        "https://www.bilibili.com/video/BV1xx411c7mD?vd_source=abc&spm_id_from=333.1007",
+    );
+    assert_eq!(b1, "https://www.bilibili.com/video/bv1xx411c7md");
+
+    // 2. TrendRadar frequency_words.txt 全语法：[GLOBAL_FILTER] / [WORD_GROUPS] / pattern => 别名
+    let mut role_rules = AccountRoleProfile {
+        id: "r_combo_b".into(),
+        name: "全能情报员".into(),
+        role_type: "collector".into(),
+        collector_keyword_rules: "[GLOBAL_FILTER]\n抽奖\n软文广告\n\n[WORD_GROUPS]\n/deepseek|claude/ => 大模型前沿\n+发布\n@5\n"
+            .into(),
+        collector_max_items: 10,
+        collector_rank_threshold: 5,
+        ..Default::default()
+    };
+    let now_ts = chrono::Utc::now().timestamp();
+    let sample_raw = vec![
+        CollectedInfoItem {
+            source_kind: "hotlist".into(),
+            source_label: "微博热搜".into(),
+            title: "DeepSeek 新版本今日正式发布".into(),
+            url: "https://s.weibo.com/weibo?q=deepseek&band_rank=2".into(),
+            published_ts: now_ts,
+            rank: Some(2),
+            ..Default::default()
+        },
+        CollectedInfoItem {
+            source_kind: "hotlist".into(),
+            source_label: "知乎热榜".into(),
+            title: "DeepSeek 转发抽奖活动来了".into(),
+            url: "https://zhihu.com/question/999".into(),
+            published_ts: now_ts,
+            rank: Some(1),
+            ..Default::default()
+        },
+    ];
+    let filtered = rank_and_filter_collected_items(sample_raw, &role_rules, &HashMap::new());
+    assert_eq!(filtered.len(), 1, "GLOBAL_FILTER 应过滤抽奖条目");
+    assert_eq!(
+        filtered[0].topic_group, "大模型前沿",
+        "=> 显示别名应自动写入 topic_group"
+    );
+
+    // 3. 联网搜索 URL 构造 + Tavily / Serper 响应解析
+    assert!(build_web_search_rss_url("google_news", "OpenAI 模型").contains("news.google.com/rss/search?q="));
+    assert!(build_web_search_rss_url("bing_news", "Rust 1.90").contains("bing.com/news/search?q="));
+    let tavily_items = parse_tavily_search_response(
+        &serde_json::json!({
+            "results": [
+                { "title": "Tavily Hit", "url": "https://example.com/t1", "content": "Details here" }
+            ]
+        }),
+        "AI Agent",
+        5,
+    );
+    assert_eq!(tavily_items.len(), 1);
+    assert_eq!(tavily_items[0].source_kind, "search");
+    let serper_items = parse_serper_search_response(
+        &serde_json::json!({
+            "news": [
+                { "title": "Serper Hit", "link": "https://example.com/s1", "snippet": "News snippet", "source": "Reuters" }
+            ]
+        }),
+        "Fed Rate",
+        5,
+    );
+    assert_eq!(serper_items.len(), 1);
+    assert!(serper_items[0].source_label.contains("Reuters"));
+
+    // 4. 分时段差异化排班解析与到期覆盖判定
+    let specs = parse_role_schedule_slot_specs(
+        "08:30@daily, 12:00@incremental, 21:00@daily:sentiment",
+    )
+    .unwrap();
+    assert_eq!(specs.len(), 3);
+    assert_eq!(specs[0].canonical_token(), "08:30@daily");
+    assert_eq!(specs[1].canonical_token(), "12:00@incremental");
+    assert_eq!(specs[2].canonical_token(), "21:00@daily:sentiment");
+    assert!(parse_role_schedule_slot_specs("09:00@bogus_mode").is_err());
+    assert!(parse_role_schedule_slot_specs("09:00@daily:bad_ai").is_err());
+    assert!(parse_role_schedule_slot_specs("09:00@").is_err());
+
+    role_rules.enabled = true;
+    role_rules.schedule_enabled = true;
+    role_rules.schedule_time = "08:30@daily,21:00@daily:sentiment".into();
+    let evening_dt =
+        chrono::NaiveDateTime::parse_from_str("2026-06-10 21:05:00", "%Y-%m-%d %H:%M:%S").unwrap();
+    let (slot_key, due_spec) =
+        find_due_role_schedule_slot_spec(&role_rules, evening_dt).expect("21:05 应命中 21:00 槽位");
+    assert_eq!(slot_key, "2026-06-10 21:00");
+    assert_eq!(due_spec.report_mode_override.as_deref(), Some("daily"));
+    assert_eq!(due_spec.ai_analysis_mode_override.as_deref(), Some("sentiment"));
+
+    // 5. 多轮排名演化轨迹（prev_rank / rank_delta / appearances）+ 双维度展示 + 大盘风向标渲染
+    let tmp = std::env::temp_dir().join(format!("tg_combo_b_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = crate::config::AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18382,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "cb-jwt-secret-0123456789abcdef01".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 25,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+
+    let mut role_traj = AccountRoleProfile {
+        id: "r_traj".into(),
+        name: "轨迹监控员".into(),
+        role_type: "collector".into(),
+        collector_report_mode: "daily".into(),
+        collector_display_mode: "platform".into(),
+        collector_show_new_section: true,
+        collector_max_items: 10,
+        collector_rank_threshold: 5,
+        ..Default::default()
+    };
+    let round1 = vec![CollectedInfoItem {
+        source_kind: "hotlist".into(),
+        source_label: "微博热搜".into(),
+        title: "AI 芯片重磅突破".into(),
+        url: "https://example.com/ai-chip".into(),
+        published_ts: now_ts,
+        rank: Some(12),
+        topic_group: "芯片".into(),
+        ..Default::default()
+    }];
+    let (sel1, _, _) = select_collector_report_items(&role_traj, &storage, round1, &HashSet::new(), true);
+    assert_eq!(sel1.len(), 1);
+    assert_eq!(sel1[0].rank, Some(12));
+    assert_eq!(sel1[0].rank_delta, None);
+
+    // 第 2 轮名次从 #12 飙升至 #3 -> delta = +9 (🚀↑9)
+    let mut seen_r2 = HashSet::new();
+    seen_r2.insert(collected_item_fingerprint(&sel1[0]));
+    let round2 = vec![
+        CollectedInfoItem {
+            source_kind: "hotlist".into(),
+            source_label: "微博热搜".into(),
+            title: "AI 芯片重磅突破".into(),
+            url: "https://example.com/ai-chip".into(),
+            published_ts: now_ts,
+            rank: Some(3),
+            topic_group: "芯片".into(),
+            ..Default::default()
+        },
+        CollectedInfoItem {
+            source_kind: "search".into(),
+            source_label: "Google新闻 · AI".into(),
+            title: "开源大模型新基准发布".into(),
+            url: "https://example.com/new-bench".into(),
+            published_ts: now_ts,
+            rank: None,
+            topic_group: "大模型".into(),
+            ai_relevance_score: Some(0.92),
+            ..Default::default()
+        },
+    ];
+    let (sel2, new_cnt2, _) =
+        select_collector_report_items(&role_traj, &storage, round2, &seen_r2, true);
+    assert_eq!(new_cnt2, 1);
+    let chip_item = sel2.iter().find(|i| i.title.contains("AI 芯片")).unwrap();
+    assert_eq!(chip_item.prev_rank, Some(12));
+    assert_eq!(chip_item.rank_delta, Some(9));
+    assert_eq!(chip_item.appearances, 2);
+
+    let standalone = vec![CollectedInfoItem {
+        source_kind: "hotlist".into(),
+        source_label: "知乎热榜".into(),
+        title: "全网热议大盘事件".into(),
+        url: "https://zhihu.com/question/1".into(),
+        rank: Some(1),
+        is_standalone: true,
+        ..Default::default()
+    }];
+    let rendered = format_fallback_digest_text_ex(
+        "每日情报",
+        "plain",
+        "platform",
+        true,
+        &sel2,
+        &standalone,
+    );
+    assert!(rendered.contains("🆕 【本轮新增热点"), "混合新旧时应置顶新增专区");
+    assert!(rendered.contains("📡 【微博热搜】"), "platform 维度应按平台名分栏");
+    assert!(rendered.contains("🚀↑9"), "飙升 ≥5 名应展示 🚀↑9 徽章");
+    assert!(rendered.contains("在榜×2"), "多次上榜应展示在榜次数");
+    assert!(rendered.contains("AI 0.92"), "带 AI 语义分应渲染 AI 分数");
+    assert!(rendered.contains("🌍 【全网大盘风向标"), "底部应附独立大盘风向标");
+    assert!(rendered.contains("全网热议大盘事件"));
+
+    // 6. Secret Hygiene（脱敏 / 导出清空 / ****** 保留原 Key）+ 30 日历史情报归档 + RBAC + 专题周报存草稿
+    let now_s = now_str();
+    let acc_a = AccountRecord {
+        id: "acc_cb_a".into(),
+        session_path: tmp.join("acc_cb_a.session").to_string_lossy().into_owned(),
+        json_path: tmp.join("acc_cb_a.json").to_string_lossy().into_owned(),
+        phone: "+15551110001".into(),
+        fingerprint: "fp_cb_a".into(),
+        name: "A组账号".into(),
+        username: "cb_a".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec!["teamA".into()],
+        is_master: false,
+        created_at: now_s.clone(),
+        updated_at: now_s.clone(),
+    };
+    let acc_b = AccountRecord {
+        id: "acc_cb_b".into(),
+        session_path: tmp.join("acc_cb_b.session").to_string_lossy().into_owned(),
+        json_path: tmp.join("acc_cb_b.json").to_string_lossy().into_owned(),
+        phone: "+15551110002".into(),
+        fingerprint: "fp_cb_b".into(),
+        name: "B组账号".into(),
+        username: "cb_b".into(),
+        status: "可用".into(),
+        tags: vec!["teamB".into()],
+        ..acc_a.clone()
+    };
+    storage.upsert_account(&acc_a).unwrap();
+    storage.upsert_account(&acc_b).unwrap();
+
+    let admin_p = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: Vec::new(),
+    };
+    let op_b = AuthPrincipal {
+        username: "op_b".into(),
+        role: "operator".into(),
+        is_primary_admin: false,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: vec!["teamB".into()],
+    };
+
+    let req_a = SaveAccountRoleReq {
+        name: "A组联网情报员".into(),
+        role_type: "collector".into(),
+        enabled: true,
+        account_ids: vec!["acc_cb_a".into()],
+        target_groups: vec![BroadcastTarget {
+            account_id: "acc_cb_a".into(),
+            account_label: acc_a.display_label(),
+            group_id: -100111222,
+            group_title: "A组情报群".into(),
+            group_type: "超级群".into(),
+            access_hash: Some(11),
+            peer_kind: "channel".into(),
+            topic_id: None,
+        }],
+        schedule_enabled: true,
+        schedule_time: "08:30@daily,21:00@daily:sentiment".into(),
+        collector_search_queries: vec!["Rust Async".into()],
+        collector_search_engine: "tavily".into(),
+        collector_search_api_key: "tvly-super-secret-key-999".into(),
+        collector_filter_method: "ai".into(),
+        collector_ai_interests: "重点关注 Rust 生态与 AI 推理框架发布".into(),
+        collector_ai_min_score: Some(0.72),
+        collector_display_mode: "platform".into(),
+        collector_show_new_section: Some(true),
+        collector_standalone_platforms: vec!["weibo".into(), "zhihu".into()],
+        collector_standalone_top_n: Some(4),
+        ..Default::default()
+    };
+    let built_a = validate_and_build_role_profile(req_a.clone(), None, &admin_p, &storage).unwrap();
+    assert_eq!(built_a.collector_search_api_key, "tvly-super-secret-key-999");
+    assert_eq!(built_a.schedule_time, "08:30@daily,21:00@daily:sentiment");
+    assert_eq!(built_a.collector_standalone_platforms, vec!["weibo", "zhihu"]);
+    storage.upsert_account_role(&built_a).unwrap();
+
+    // 提交 ****** 更新时应保留数据库里的真实 Key
+    let mut update_masked = req_a;
+    update_masked.id = Some(built_a.id.clone());
+    update_masked.collector_search_api_key = "******".into();
+    let updated_a =
+        validate_and_build_role_profile(update_masked, Some(&built_a), &admin_p, &storage).unwrap();
+    assert_eq!(updated_a.collector_search_api_key, "tvly-super-secret-key-999");
+
+    // 启用 AI 筛选但未写兴趣画像应报错
+    let mut bad_ai = SaveAccountRoleReq {
+        name: "缺画像".into(),
+        role_type: "collector".into(),
+        enabled: true,
+        account_ids: vec!["acc_cb_a".into()],
+        target_groups: built_a.target_groups.clone(),
+        collector_search_queries: vec!["test".into()],
+        collector_filter_method: "ai".into(),
+        ..Default::default()
+    };
+    assert!(validate_and_build_role_profile(bad_ai.clone(), None, &admin_p, &storage).is_err());
+    bad_ai.collector_filter_method = "keyword".into();
+    bad_ai.collector_search_engine = "serper".into();
+    assert!(
+        validate_and_build_role_profile(bad_ai, None, &admin_p, &storage).is_err(),
+        "Serper 缺少 API Key 应被拦截"
+    );
+
+    // 写入近 3 天历史情报归档
+    let today = chrono::Local::now().date_naive();
+    let d0 = today.format("%Y-%m-%d").to_string();
+    let d1 = (today - chrono::Duration::days(1)).format("%Y-%m-%d").to_string();
+    let mut arch_item1 = chip_item.clone();
+    arch_item1.rank = Some(2);
+    let mut arch_item2 = sel2[0].clone();
+    arch_item2.title = "AI 芯片供应链升温".into();
+    storage
+        .record_role_intel_archive(
+            &built_a.id,
+            &built_a.name,
+            &d1,
+            &[("fp_chip_d1".into(), arch_item1.clone())],
+        )
+        .unwrap();
+    storage
+        .record_role_intel_archive(
+            &built_a.id,
+            &built_a.name,
+            &d0,
+            &[
+                ("fp_chip_d0".into(), arch_item1),
+                ("fp_chip_d0_b".into(), arch_item2),
+            ],
+        )
+        .unwrap();
+
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = crate::tasks::TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = crate::api::AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(crate::PhoneLoginManager::new()),
+        login_limiter: Arc::new(crate::auth::LoginRateLimiter::new()),
+        token_version: Arc::new(std::sync::atomic::AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+
+    // GET /api/roles 必须脱敏为 ******；GET /api/roles/export 必须彻底清空 Key
+    let Json(listed) = list_account_roles_handler(State(state.clone()), Extension(admin_p.clone()))
+        .await
+        .unwrap();
+    assert_eq!(listed["roles"][0]["collector_search_api_key"], "******");
+    let Json(exported) =
+        export_account_roles_handler(State(state.clone()), Extension(admin_p.clone()))
+            .await
+            .unwrap();
+    assert_eq!(exported["roles"][0]["collector_search_api_key"], "");
+
+    // GET /api/roles/intel/search：Admin 搜 "AI 芯片" 命中 3 条且带生命周期趋势；teamB 运营员严格隔离返回 0 条且直指 role_id 返回 403
+    let Json(search_admin) = search_role_intel_handler(
+        State(state.clone()),
+        Extension(admin_p.clone()),
+        Query(SearchRoleIntelQuery {
+            q: Some("AI 芯片".into()),
+            days: Some(7),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(search_admin["count"], 3);
+    assert_eq!(search_admin["trend"]["best_rank"], 2);
+    assert_eq!(search_admin["trend"]["daily_series"].as_array().unwrap().len(), 7);
+
+    let Json(search_op_b) = search_role_intel_handler(
+        State(state.clone()),
+        Extension(op_b.clone()),
+        Query(SearchRoleIntelQuery {
+            q: Some("AI 芯片".into()),
+            days: Some(7),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(search_op_b["count"], 0, "多租户隔离：B组运营员不可见A组情报归档");
+    assert!(
+        search_role_intel_handler(
+            State(state.clone()),
+            Extension(op_b),
+            Query(SearchRoleIntelQuery {
+                role_id: Some(built_a.id.clone()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .is_err(),
+        "显式查询越权 role_id 必须拒绝"
+    );
+
+    // POST /api/roles/intel/summarize：未开 AI 时优雅降级为结构化专题周报并支持一键存入待审草稿箱
+    let Json(summary_res) = summarize_role_intel_handler(
+        State(state.clone()),
+        Extension(admin_p),
+        Json(SummarizeRoleIntelReq {
+            q: "AI 芯片".into(),
+            days: Some(7),
+            parse_mode: "plain".into(),
+            save_as_draft_role_id: built_a.id.clone(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary_res["used_ai"], false);
+    assert!(summary_res["report_text"].as_str().unwrap().contains("AI 芯片"));
+    let draft_id = summary_res["saved_draft_id"].as_str().unwrap();
+    assert!(storage.get_role_digest_draft(draft_id).unwrap().is_some());
+
+    // 趋势纯函数空输入安全
+    let empty_trend = compute_intel_topic_trend(&[], 14);
+    assert_eq!(empty_trend["lifecycle"], "暂无数据");
+
+    // 删除角色时必须级联清理 30 日历史情报归档
+    assert!(storage.delete_account_role(&built_a.id).unwrap());
+    let after_del = storage
+        .query_role_intel_archive(None, Some(&built_a.id), None, None, None, 30, 50)
+        .unwrap();
+    assert!(after_del.is_empty());
+
+    role_traj.enabled = false;
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 
 

@@ -4149,6 +4149,38 @@ export const api = {
     }),
   getRoleScheduleTimeline: () =>
     request<RoleScheduleTimelineResponse>('/api/roles/schedule-timeline'),
+  searchRoleIntel: (params?: {
+    q?: string
+    role_id?: string
+    source_kind?: string
+    topic_group?: string
+    days?: number
+    limit?: number
+  }) => {
+    const qs = new URLSearchParams()
+    if (params?.q?.trim()) qs.set('q', params.q.trim())
+    if (params?.role_id?.trim()) qs.set('role_id', params.role_id.trim())
+    if (params?.source_kind?.trim() && params.source_kind !== 'all') qs.set('source_kind', params.source_kind.trim())
+    if (params?.topic_group?.trim() && params.topic_group !== 'all') qs.set('topic_group', params.topic_group.trim())
+    if (params?.days) qs.set('days', String(params.days))
+    if (params?.limit) qs.set('limit', String(params.limit))
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return request<import('./types').RoleIntelSearchResponse>(`/api/roles/intel/search${suffix}`)
+  },
+  summarizeRoleIntel: (payload: {
+    q?: string
+    role_id?: string
+    source_kind?: string
+    topic_group?: string
+    days?: number
+    parse_mode?: string
+    custom_prompt?: string
+    save_as_draft_role_id?: string
+  }) =>
+    request<import('./types').RoleIntelSummarizeResponse>('/api/roles/intel/summarize', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
   clearRoleWriteBlocks: (id: string) =>
     request<{ ok: boolean; cleared: number }>(
       `/api/roles/${encodeURIComponent(id)}/write-blocks`,

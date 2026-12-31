@@ -267,6 +267,11 @@ pub fn build_router(state: AppState) -> Router {
             "/roles/schedule-timeline",
             get(roles::role_schedule_timeline_handler),
         )
+        .route("/roles/intel/search", get(roles::search_role_intel_handler))
+        .route(
+            "/roles/intel/summarize",
+            post(roles::summarize_role_intel_handler),
+        )
         .route("/roles/import", post(roles::import_account_roles_handler))
         .route("/roles/drafts", get(roles::list_role_digest_drafts_handler))
         .route(

@@ -2249,6 +2249,8 @@ const EXTRA_OPENAPI_OPERATIONS: &[(&str, &str, &str, &str)] = &[
     ("/roles/{id}/engage-memory", "delete", "Account Roles", "Clear the 5-day per-group anti-repetition line memory for an engager role"),
     ("/roles/{id}/write-blocks", "delete", "Account Roles", "Clear the 7-day account x group muted/banned write-block skip records for an engager role"),
     ("/roles/schedule-timeline", "get", "Account Roles", "Get the rolling 24h account role schedule timeline with jittered trigger times, blocked off-window slots and shared-account collisions"),
+    ("/roles/intel/search", "get", "Account Roles", "Search the 30-day collector intelligence archive with RBAC scoping and topic lifecycle trend analytics"),
+    ("/roles/intel/summarize", "post", "Account Roles", "Generate an AI thematic intelligence report from archived multi-day collector entries with optional save to pending drafts"),
     ("/roles/ai-scripts", "post", "Account Roles", "Generate deduplicated natural group-chat engagement scripts for an engager role using the configured AI LLM"),
     ("/accounts/warmup", "post", "Accounts", "Start automated account warmup & graduation task"),
     ("/accounts/nurture/run-check", "post", "Accounts", "Run progressive new-account nurture graduation check and optional staged warmup"),

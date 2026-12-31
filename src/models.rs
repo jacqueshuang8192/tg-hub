@@ -2494,12 +2494,42 @@ pub struct AccountRoleProfile {
     /// 可选：自定义 NewsNow 兼容热榜 API 根地址（留空使用内置默认公共地址，支持自建防限流）
     #[serde(default)]
     pub collector_hotlist_api_url: String,
+    /// 主动定时联网搜索主题词列表（TrendRadar v6.12 web_search 理念：主动全网检索垂直主题）
+    #[serde(default)]
+    pub collector_search_queries: Vec<String>,
+    /// 联网搜索引擎：`"google_news"`（免Key默认）| `"bing_news"`（免Key）| `"tavily"` | `"serper"`
+    #[serde(default = "default_role_collector_search_engine")]
+    pub collector_search_engine: String,
+    /// 可选：Tavily / Serper 联网搜索 API Key（返回给前端和导出时自动脱敏）
+    #[serde(default)]
+    pub collector_search_api_key: String,
     /// 报告推送模式：`"incremental"`（增量监控快讯，零新增静默）| `"current"`（当前在榜热点）| `"daily"`（当日全量汇总日报）
     #[serde(default = "default_role_collector_report_mode")]
     pub collector_report_mode: String,
-    /// TrendRadar 风格高级关键词规则（支持 `[主题分组]`、`+必选词`、`!排除词`、`/正则/`、`@单组上限`）
+    /// 信息筛选方式：`"keyword"`（静态词法）| `"ai"`（自然语言 AI 语义打分筛选）| `"hybrid"`（词法初筛 + AI 语义精评）
+    #[serde(default = "default_role_collector_filter_method")]
+    pub collector_filter_method: String,
+    /// AI 语义兴趣画像（自然语言描述关注方向与排除偏好，配合 `collector_ai_min_score` 过滤）
+    #[serde(default)]
+    pub collector_ai_interests: String,
+    /// AI 语义筛选最低相关度阈值（0.0–1.0，默认 0.65）
+    #[serde(default = "default_role_collector_ai_min_score")]
+    pub collector_ai_min_score: f64,
+    /// TrendRadar 风格高级关键词规则（支持 `[GLOBAL_FILTER]`、`[WORD_GROUPS]`、`[主题分组]`、`+必选词`、`!排除词`、`/正则/ => 别名`、`@单组上限`）
     #[serde(default)]
     pub collector_keyword_rules: String,
+    /// 简报展示维度：`"keyword"`（按主题关键词分组）| `"platform"`（按来源平台分组）
+    #[serde(default = "default_role_collector_display_mode")]
+    pub collector_display_mode: String,
+    /// 在 `daily` / `current` 模式下是否置顶独立展示「🆕 本轮新增热点」专区（默认 true）
+    #[serde(default = "default_true_role")]
+    pub collector_show_new_section: bool,
+    /// 独立大盘风向标热榜平台（不受关键词/AI 过滤，固定附在简报底部防信息茧房，最多 3 站）
+    #[serde(default)]
+    pub collector_standalone_platforms: Vec<String>,
+    /// 独立大盘风向标每个平台展示的前 N 条（默认 3，范围 1–10）
+    #[serde(default = "default_role_collector_standalone_top_n")]
+    pub collector_standalone_top_n: usize,
     #[serde(default)]
     pub collector_keywords: Vec<String>,
     /// 排除关键词黑名单（命中标题或摘要即剔除，如 广告 / 招聘 / 抽奖）
@@ -2630,8 +2660,18 @@ impl Default for AccountRoleProfile {
             collector_tg_channels: Vec::new(),
             collector_hotlist_platforms: Vec::new(),
             collector_hotlist_api_url: String::new(),
+            collector_search_queries: Vec::new(),
+            collector_search_engine: default_role_collector_search_engine(),
+            collector_search_api_key: String::new(),
             collector_report_mode: default_role_collector_report_mode(),
+            collector_filter_method: default_role_collector_filter_method(),
+            collector_ai_interests: String::new(),
+            collector_ai_min_score: default_role_collector_ai_min_score(),
             collector_keyword_rules: String::new(),
+            collector_display_mode: default_role_collector_display_mode(),
+            collector_show_new_section: true,
+            collector_standalone_platforms: Vec::new(),
+            collector_standalone_top_n: default_role_collector_standalone_top_n(),
             collector_keywords: Vec::new(),
             collector_exclude_keywords: Vec::new(),
             collector_rank_threshold: default_role_collector_rank_threshold(),
@@ -2711,10 +2751,10 @@ pub struct RoleSourceHealthRecord {
     pub last_item_count: usize,
 }
 
-/// 信息收集员单条抓取摘要（供预览、多维热度排序与 AI 日报合成共用）。
+/// 信息收集员单条抓取摘要（供预览、多维热度排序、演化追踪与 AI 日报合成共用）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CollectedInfoItem {
-    /// `"rss"` | `"web"` | `"telegram"` | `"hotlist"`
+    /// `"rss"` | `"web"` | `"telegram"` | `"hotlist"` | `"search"`
     pub source_kind: String,
     pub source_label: String,
     pub title: String,
@@ -2722,19 +2762,31 @@ pub struct CollectedInfoItem {
     pub url: String,
     pub published_at: String,
     pub published_ts: i64,
-    /// 命中的主题分组名称（来自 TrendRadar `[主题]` 规则，留空表示未分组）
+    /// 命中的主题分组名称（来自 TrendRadar `[主题]` / `=> 别名` 或 AI 语义分类，留空表示未分组）
     #[serde(default)]
     pub topic_group: String,
     /// 热榜平台上的当前名次（1-based，非榜单源为 `None`）
     #[serde(default)]
     pub rank: Option<usize>,
+    /// 上一轮抓取时的名次（用于计算名次飙升/回落趋势）
+    #[serde(default)]
+    pub prev_rank: Option<usize>,
+    /// 排名变化值（`prev_rank - rank`，正数表示上升/飙升，负数表示回落）
+    #[serde(default)]
+    pub rank_delta: Option<i32>,
+    /// 当日首次发现时间（`HH:MM`）
+    #[serde(default)]
+    pub first_seen_at: String,
+    /// 当日累计上榜/出现轮次
+    #[serde(default)]
+    pub appearances: usize,
     /// 原始热度展示文本（如 `328万热度` / `1420 stars`）
     #[serde(default)]
     pub hot_value: String,
     /// 多维加权综合热度分（0.0–100.0+，按排名/跨源频次/热度时效综合计算）
     #[serde(default)]
     pub hot_score: f64,
-    /// 跨平台/跨轮次出现共振次数（≥2 表示多个信源或连续多轮同时在榜）
+    /// 跨平台/跨轮次出现共振次数（≥2 表示多个信源同时在榜）
     #[serde(default)]
     pub cross_source_count: usize,
     /// 本轮是否为首次出现的新增热点（`🆕`）
@@ -2743,9 +2795,18 @@ pub struct CollectedInfoItem {
     /// 是否命中高位排名高亮阈值（`rank <= rank_threshold`，`🔥`）
     #[serde(default)]
     pub is_top_rank: bool,
+    /// AI 语义筛选打分（0.0–1.0，仅 `ai`/`hybrid` 筛选模式填充）
+    #[serde(default)]
+    pub ai_relevance_score: Option<f64>,
+    /// AI 语义筛选简评理由
+    #[serde(default)]
+    pub ai_reason: String,
+    /// 是否属于底部无过滤「🌍 全网大盘风向标」专区条目
+    #[serde(default)]
+    pub is_standalone: bool,
 }
 
-/// 信息收集员当日累计快照条目（支撑 TrendRadar `daily` 汇总模式与跨轮次在榜频次权重）。
+/// 信息收集员当日累计快照条目（支撑 TrendRadar `daily` 汇总模式、频次权重与排名演化轨迹）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoleDailyPoolEntry {
     pub fingerprint: String,
@@ -2753,6 +2814,15 @@ pub struct RoleDailyPoolEntry {
     pub appearances: usize,
     #[serde(default)]
     pub best_rank: Option<usize>,
+    #[serde(default)]
+    pub prev_rank: Option<usize>,
+    #[serde(default)]
+    pub last_rank: Option<usize>,
+    #[serde(default)]
+    pub first_seen_at: String,
+    /// 当日最近最多 12 个 `(HH:MM, rank)` 排名轨迹点
+    #[serde(default)]
+    pub rank_history: Vec<(String, usize)>,
     pub item: CollectedInfoItem,
 }
 
@@ -2764,8 +2834,68 @@ pub struct RoleDailyPoolBucket {
     pub entries: Vec<RoleDailyPoolEntry>,
 }
 
+/// 历史情报归档记录（保留近 14–30 天，支撑站内全文检索、话题生命周期走势图与 AI 专题周报）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RoleIntelArchiveEntry {
+    pub id: String,
+    pub role_id: String,
+    pub role_name: String,
+    /// 采集归档日期（`YYYY-MM-DD`）
+    pub date: String,
+    pub fingerprint: String,
+    pub source_kind: String,
+    pub source_label: String,
+    #[serde(default)]
+    pub topic_group: String,
+    pub title: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub best_rank: Option<usize>,
+    #[serde(default)]
+    pub last_rank: Option<usize>,
+    #[serde(default)]
+    pub rank_delta: Option<i32>,
+    #[serde(default)]
+    pub hot_value: String,
+    #[serde(default)]
+    pub hot_score: f64,
+    #[serde(default)]
+    pub cross_source_count: usize,
+    #[serde(default = "default_one_usize")]
+    pub appearances: usize,
+    #[serde(default)]
+    pub ai_relevance_score: Option<f64>,
+    #[serde(default)]
+    pub first_seen_at: String,
+    #[serde(default)]
+    pub last_seen_at: String,
+}
+
 fn default_one_usize() -> usize {
     1
+}
+
+fn default_role_collector_search_engine() -> String {
+    "google_news".to_string()
+}
+
+fn default_role_collector_filter_method() -> String {
+    "keyword".to_string()
+}
+
+fn default_role_collector_ai_min_score() -> f64 {
+    0.65
+}
+
+fn default_role_collector_display_mode() -> String {
+    "keyword".to_string()
+}
+
+fn default_role_collector_standalone_top_n() -> usize {
+    3
 }
 
 fn default_role_collector_report_mode() -> String {

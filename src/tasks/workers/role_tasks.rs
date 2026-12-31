@@ -60,6 +60,12 @@ pub struct RoleTaskConfig {
     /// 可选：当由每日信息收集员接力触发暖群时，注入刚发出的日报核心要点供 AI 顺势发起讨论
     #[serde(default)]
     pub seed_context: Option<String>,
+    /// 可选：分时段差异化推送模式覆盖（`"incremental"` | `"current"` | `"daily"`）
+    #[serde(default)]
+    pub report_mode_override: Option<String>,
+    /// 可选：分时段差异化 AI 研判风格覆盖（`"digest"` | `"sentiment"` | `"trend"` | `"translate_zh"`）
+    #[serde(default)]
+    pub ai_analysis_mode_override: Option<String>,
 }
 
 fn default_role_trigger() -> String {
@@ -67,30 +73,109 @@ fn default_role_trigger() -> String {
 }
 
 // ============================================================================
-// 1. 每日定时槽位解析与触发判定
+// 1. 每日定时槽位解析与触发判定（支持 TrendRadar timeline.yaml 风格分时段差异化策略）
 // ============================================================================
 
-/// 解析逗号/空格分隔的每日执行时间槽（支持 `"09:00"` 或 `"09:00,15:00,21:00"`，去重排序，上限 12 个）。
-pub fn parse_role_schedule_slots(raw: &str) -> AppResult<Vec<String>> {
+/// 单个定时槽位规格（支持纯时间 `"09:00"` 或带差异化覆盖 `"08:30@daily"` / `"21:00@daily:sentiment"`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleScheduleSlotSpec {
+    pub hm: String,
+    #[serde(default)]
+    pub report_mode_override: Option<String>,
+    #[serde(default)]
+    pub ai_analysis_mode_override: Option<String>,
+}
+
+impl RoleScheduleSlotSpec {
+    pub fn canonical_token(&self) -> String {
+        match (
+            self.report_mode_override.as_deref(),
+            self.ai_analysis_mode_override.as_deref(),
+        ) {
+            (None, None) => self.hm.clone(),
+            (Some(rm), None) => format!("{}@{rm}", self.hm),
+            (Some(rm), Some(am)) => format!("{}@{rm}:{am}", self.hm),
+            (None, Some(am)) => format!("{}@:{am}", self.hm),
+        }
+    }
+}
+
+/// 解析逗号/空格分隔的每日执行时间槽与分时段覆盖策略（如 `"08:30@daily,12:00@incremental,21:00@daily:sentiment"`，去重排序，上限 12 个）。
+pub fn parse_role_schedule_slot_specs(raw: &str) -> AppResult<Vec<RoleScheduleSlotSpec>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
-    let mut parsed: Vec<(u32, String)> = Vec::new();
+    let mut parsed: Vec<(u32, RoleScheduleSlotSpec)> = Vec::new();
     let mut seen = HashSet::new();
     for part in trimmed.split([',', '，', ';', '；', ' ']) {
         let tok = part.trim();
         if tok.is_empty() {
             continue;
         }
-        let Ok(t) = NaiveTime::parse_from_str(tok, "%H:%M") else {
+        let (hm_part, override_part) = match tok.split_once('@') {
+            Some((left, right)) => (left.trim(), Some(right.trim())),
+            None => (tok, None),
+        };
+        let Ok(t) = NaiveTime::parse_from_str(hm_part, "%H:%M") else {
             return Err(AppError::bad_request(format!(
-                "每日定时时间「{tok}」格式无效，请使用 24 小时制 HH:MM（如 09:00 或 09:00,15:00,21:00）"
+                "每日定时时间「{tok}」格式无效，请使用 24 小时制 HH:MM（可附带 @模式:AI风格，如 08:30@daily 或 21:00@daily:sentiment）"
             )));
         };
+        let mut report_mode_override: Option<String> = None;
+        let mut ai_analysis_mode_override: Option<String> = None;
+        if let Some(ov) = override_part {
+            if ov.is_empty() {
+                return Err(AppError::bad_request(format!(
+                    "时段「{tok}」@ 后缺少策略覆盖参数（示例：08:30@daily 或 21:00@daily:sentiment）"
+                )));
+            }
+            let (rm_raw, am_raw) = match ov.split_once(':') {
+                Some((r, a)) => (r.trim().to_ascii_lowercase(), Some(a.trim().to_ascii_lowercase())),
+                None => (ov.to_ascii_lowercase(), None),
+            };
+            if !rm_raw.is_empty() {
+                match rm_raw.as_str() {
+                    "incremental" | "current" | "daily" => {
+                        report_mode_override = Some(rm_raw);
+                    }
+                    other => {
+                        return Err(AppError::bad_request(format!(
+                            "时段「{tok}」推送模式覆盖「{other}」无效，仅支持 incremental / current / daily"
+                        )));
+                    }
+                }
+            }
+            if let Some(am) = am_raw {
+                if !am.is_empty() {
+                    match am.as_str() {
+                        "digest" | "sentiment" | "trend" | "translate_zh" => {
+                            ai_analysis_mode_override = Some(am);
+                        }
+                        other => {
+                            return Err(AppError::bad_request(format!(
+                                "时段「{tok}」AI 研判风格覆盖「{other}」无效，仅支持 digest / sentiment / trend / translate_zh"
+                            )));
+                        }
+                    }
+                }
+            }
+            if report_mode_override.is_none() && ai_analysis_mode_override.is_none() {
+                return Err(AppError::bad_request(format!(
+                    "时段「{tok}」@ 后未提供有效的模式或 AI 风格"
+                )));
+            }
+        }
         let norm = t.format("%H:%M").to_string();
         if seen.insert(norm.clone()) {
-            parsed.push((t.num_seconds_from_midnight(), norm));
+            parsed.push((
+                t.num_seconds_from_midnight(),
+                RoleScheduleSlotSpec {
+                    hm: norm,
+                    report_mode_override,
+                    ai_analysis_mode_override,
+                },
+            ));
             if parsed.len() > 12 {
                 return Err(AppError::bad_request("单个角色每日最多配置 12 个定时执行时段"));
             }
@@ -98,6 +183,14 @@ pub fn parse_role_schedule_slots(raw: &str) -> AppResult<Vec<String>> {
     }
     parsed.sort_by_key(|(secs, _)| *secs);
     Ok(parsed.into_iter().map(|(_, s)| s).collect())
+}
+
+/// 解析逗号/空格分隔的每日执行时间槽（返回去重排序后的标准化 `"HH:MM"` 列表，兼容带 `@模式` 后缀的时间表达式）。
+pub fn parse_role_schedule_slots(raw: &str) -> AppResult<Vec<String>> {
+    Ok(parse_role_schedule_slot_specs(raw)?
+        .into_iter()
+        .map(|s| s.hm)
+        .collect())
 }
 
 fn fnv1a_64(input: &str) -> u64 {
@@ -158,11 +251,11 @@ pub fn compute_effective_role_slot_secs(
     raw_eff
 }
 
-/// 判断给定角色在 `now_dt` 时刻是否有尚未执行过的到期时间槽（15 分钟宽容触发窗口，遵循星期排班、活跃窗口与可选随机抖动偏移）。
-pub fn find_due_role_schedule_slot(
+/// 判断给定角色在 `now_dt` 时刻是否有尚未执行过的到期时间槽及其可选差异化覆盖策略（15 分钟宽容触发窗口）。
+pub fn find_due_role_schedule_slot_spec(
     role: &AccountRoleProfile,
     now_dt: NaiveDateTime,
-) -> Option<String> {
+) -> Option<(String, RoleScheduleSlotSpec)> {
     if !role.enabled || !role.schedule_enabled {
         return None;
     }
@@ -179,33 +272,42 @@ pub fn find_due_role_schedule_slot(
     ) {
         return None;
     }
-    let slots = parse_role_schedule_slots(&role.schedule_time).ok()?;
-    if slots.is_empty() {
+    let specs = parse_role_schedule_slot_specs(&role.schedule_time).ok()?;
+    if specs.is_empty() {
         return None;
     }
     let today = now_dt.format("%Y-%m-%d").to_string();
     let now_secs = now_dt.time().num_seconds_from_midnight() as i64;
-    let mut best: Option<(i64, String)> = None;
-    for hm in slots {
-        let Ok(slot_t) = NaiveTime::parse_from_str(&hm, "%H:%M") else {
+    let mut best: Option<(i64, String, RoleScheduleSlotSpec)> = None;
+    for spec in specs {
+        let Ok(slot_t) = NaiveTime::parse_from_str(&spec.hm, "%H:%M") else {
             continue;
         };
-        let eff_secs = compute_effective_role_slot_secs(role, &today, &hm, slot_t) as i64;
+        let eff_secs = compute_effective_role_slot_secs(role, &today, &spec.hm, slot_t) as i64;
         let diff = now_secs - eff_secs;
         if (0..900).contains(&diff) {
-            let slot_key = format!("{today} {hm}");
+            let slot_key = format!("{today} {}", spec.hm);
             if role.last_run_slot != slot_key {
                 match &best {
-                    Some((prev_s, _)) if *prev_s >= eff_secs => {}
-                    _ => best = Some((eff_secs, slot_key)),
+                    Some((prev_s, _, _)) if *prev_s >= eff_secs => {}
+                    _ => best = Some((eff_secs, slot_key, spec)),
                 }
             }
         }
     }
-    best.map(|(_, key)| key)
+    best.map(|(_, key, spec)| (key, spec))
 }
 
-/// 排班时间轴中的单个定时槽位（含确定性抖动后的实际触发时刻与状态）。
+/// 判断给定角色在 `now_dt` 时刻是否有尚未执行过的到期时间槽（15 分钟宽容触发窗口，遵循星期排班、活跃窗口与可选随机抖动偏移）。
+#[cfg(test)]
+pub fn find_due_role_schedule_slot(
+    role: &AccountRoleProfile,
+    now_dt: NaiveDateTime,
+) -> Option<String> {
+    find_due_role_schedule_slot_spec(role, now_dt).map(|(key, _)| key)
+}
+
+/// 排班时间轴中的单个定时槽位（含确定性抖动后的实际触发时刻、分时段覆盖策略与状态）。
 #[derive(Debug, Clone, Serialize)]
 pub struct RoleTimelineSlot {
     pub role_id: String,
@@ -219,6 +321,10 @@ pub struct RoleTimelineSlot {
     /// `done`（已执行）| `due`（触发窗口内）| `pending`（待执行）| `missed`（已过未跑）| `blocked`（落在活跃时段外永不触发）
     pub state: String,
     pub account_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_mode_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai_analysis_mode_override: Option<String>,
 }
 
 /// 共享账号的两个角色在相近时刻排班的撞车预警。
@@ -245,10 +351,10 @@ pub fn build_role_schedule_timeline(
     let horizon_end = now_dt + chrono::Duration::hours(24);
     let mut slots: Vec<(NaiveDateTime, RoleTimelineSlot)> = Vec::new();
     for role in roles.iter().filter(|r| r.enabled && r.schedule_enabled) {
-        let Ok(hms) = parse_role_schedule_slots(&role.schedule_time) else {
+        let Ok(specs) = parse_role_schedule_slot_specs(&role.schedule_time) else {
             continue;
         };
-        if hms.is_empty() {
+        if specs.is_empty() {
             continue;
         }
         let acc_ids: Vec<String> = dedup_account_ids_ordered(&role.account_ids);
@@ -261,7 +367,8 @@ pub fn build_role_schedule_timeline(
                 }
             }
             let date_str = date.format("%Y-%m-%d").to_string();
-            for hm in &hms {
+            for spec in &specs {
+                let hm = &spec.hm;
                 let Ok(slot_t) = NaiveTime::parse_from_str(hm, "%H:%M") else {
                     continue;
                 };
@@ -306,6 +413,8 @@ pub fn build_role_schedule_timeline(
                         offset_mins: (eff_dt - now_dt).num_minutes(),
                         state: state.to_string(),
                         account_ids: acc_ids.clone(),
+                        report_mode_override: spec.report_mode_override.clone(),
+                        ai_analysis_mode_override: spec.ai_analysis_mode_override.clone(),
                     },
                 ));
             }
@@ -854,7 +963,8 @@ pub fn extract_web_page_item(html: &str, page_url: &str) -> Option<CollectedInfo
     })
 }
 
-/// 归一化资讯链接用于跨源去重：剔除 `#fragment`、常见推广追踪参数（`utm_*` / `fbclid` / `gclid` / `ref` / `spm` / `si` / `share` / `from`）与路径尾部多余斜杠，并按参数名稳定排序。
+/// 归一化资讯链接用于跨源去重：剔除 `#fragment`、常见推广追踪参数（`utm_*` / `fbclid` / `gclid` / `ref` / `spm` / `si` / `share` / `from`）
+/// 以及微博（`band_rank` / `t` / `refer`）、B站（`vd_source` / `spm_id_from`）、百度/知乎/头条动态榜单参数，并按参数名稳定排序。
 pub fn canonicalize_collected_url(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -884,6 +994,23 @@ pub fn canonicalize_collected_url(raw: &str) -> String {
                         | "share"
                         | "from"
                         | "source"
+                        | "band_rank"
+                        | "t"
+                        | "refer"
+                        | "is_all"
+                        | "cate"
+                        | "vid"
+                        | "vd_source"
+                        | "spm_id_from"
+                        | "sa"
+                        | "rsv_idx"
+                        | "rsv_spt"
+                        | "wid"
+                        | "hybrid_search_source"
+                        | "hybrid_search_extra"
+                        | "timestamp"
+                        | "share_id"
+                        | "share_token"
                 ))
         })
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
@@ -1129,10 +1256,44 @@ impl KeywordMatcher {
 }
 
 #[derive(Debug, Clone)]
+struct KeywordEntry {
+    matcher: KeywordMatcher,
+    alias: Option<String>,
+}
+
+impl KeywordEntry {
+    fn parse(raw: &str) -> AppResult<Self> {
+        let trimmed = raw.trim();
+        let (pat_part, alias_opt) = if let Some((left, right)) = trimmed.rsplit_once("=>") {
+            let left_clean = left.trim();
+            let right_clean: String = right
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(36)
+                .collect::<String>()
+                .trim()
+                .to_string();
+            if !left_clean.is_empty() && !right_clean.is_empty() {
+                (left_clean, Some(right_clean))
+            } else {
+                (trimmed, None)
+            }
+        } else {
+            (trimmed, None)
+        };
+        Ok(Self {
+            matcher: KeywordMatcher::compile(pat_part)?,
+            alias: alias_opt,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct CollectorKeywordGroup {
     pub name: String,
-    normal: Vec<KeywordMatcher>,
-    required: Vec<KeywordMatcher>,
+    normal: Vec<KeywordEntry>,
+    required: Vec<KeywordEntry>,
     exclude: Vec<KeywordMatcher>,
     pub max_items: Option<usize>,
 }
@@ -1142,17 +1303,39 @@ impl CollectorKeywordGroup {
         !self.normal.is_empty() || !self.required.is_empty()
     }
 
-    fn matches(&self, haystack_lower: &str, haystack_orig: &str) -> bool {
+    /// 若命中返回 `Some(display_topic)`（优先使用命中词条的 `=> 别名`，否则使用分组名）。
+    fn match_with_topic(&self, haystack_lower: &str, haystack_orig: &str) -> Option<String> {
         if self.exclude.iter().any(|m| m.matches(haystack_lower, haystack_orig)) {
-            return false;
+            return None;
         }
-        if !self.required.iter().all(|m| m.matches(haystack_lower, haystack_orig)) {
-            return false;
+        let mut req_alias: Option<&str> = None;
+        for entry in &self.required {
+            if !entry.matcher.matches(haystack_lower, haystack_orig) {
+                return None;
+            }
+            if req_alias.is_none() {
+                req_alias = entry.alias.as_deref();
+            }
         }
         if !self.normal.is_empty() {
-            self.normal.iter().any(|m| m.matches(haystack_lower, haystack_orig))
+            let matched = self
+                .normal
+                .iter()
+                .find(|e| e.matcher.matches(haystack_lower, haystack_orig))?;
+            let topic = matched
+                .alias
+                .as_deref()
+                .or(req_alias)
+                .or(if self.name.is_empty() { None } else { Some(self.name.as_str()) })
+                .unwrap_or("");
+            Some(topic.to_string())
+        } else if !self.required.is_empty() {
+            let topic = req_alias
+                .or(if self.name.is_empty() { None } else { Some(self.name.as_str()) })
+                .unwrap_or("");
+            Some(topic.to_string())
         } else {
-            !self.required.is_empty()
+            None
         }
     }
 }
@@ -1163,9 +1346,11 @@ pub struct ParsedCollectorRules {
     pub groups: Vec<CollectorKeywordGroup>,
 }
 
-/// 解析 TrendRadar 风格多行高级关键词规则，并与旧版 `collector_keywords` / `collector_exclude_keywords` 无缝合并：
+/// 解析 TrendRadar `frequency_words.txt` 全兼容多行高级关键词规则，并与旧版 `collector_keywords` / `collector_exclude_keywords` 无缝合并：
+/// - `[GLOBAL_FILTER]` 区块：区内所有词条均作为全局排除黑名单（可省去 `!` 前缀）；
+/// - `[WORD_GROUPS]` 区块标记：结束 `[GLOBAL_FILTER]` 并开始正常词组；
 /// - `[主题分组]` 或空行分段；`#` 开头为注释；
-/// - `+必选词`（AND）、`!排除词`（组前出现为全局排除，组内出现为组内排除）、`/正则/`（安全有界大小写无关正则）、`@N`（单组上限 1–50）。
+/// - `+必选词`（AND）、`!排除词`（组前出现为全局排除，组内出现为组内排除）、`/正则/`（安全有界大小写无关正则）、`词或正则 => 显示别名`、`@N`（单组上限 1–50）。
 pub fn parse_collector_keyword_rules(
     raw_rules: &str,
     legacy_keywords: &[String],
@@ -1182,6 +1367,7 @@ pub fn parse_collector_keyword_rules(
     let mut groups: Vec<CollectorKeywordGroup> = Vec::new();
     let mut current: Option<CollectorKeywordGroup> = None;
     let mut seen_any_group_or_positive = false;
+    let mut in_global_filter_section = false;
 
     let flush_current = |cur: &mut Option<CollectorKeywordGroup>, out: &mut Vec<CollectorKeywordGroup>| {
         if let Some(g) = cur.take() {
@@ -1194,7 +1380,9 @@ pub fn parse_collector_keyword_rules(
     for raw_line in raw_rules.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
-            flush_current(&mut current, &mut groups);
+            if !in_global_filter_section {
+                flush_current(&mut current, &mut groups);
+            }
             continue;
         }
         if line.starts_with('#') {
@@ -1202,8 +1390,17 @@ pub fn parse_collector_keyword_rules(
         }
         if line.starts_with('[') && line.ends_with(']') && line.len() >= 3 {
             flush_current(&mut current, &mut groups);
-            let gname: String = line[1..line.len() - 1]
-                .trim()
+            let inner = line[1..line.len() - 1].trim();
+            if inner.eq_ignore_ascii_case("GLOBAL_FILTER") {
+                in_global_filter_section = true;
+                continue;
+            }
+            if inner.eq_ignore_ascii_case("WORD_GROUPS") {
+                in_global_filter_section = false;
+                continue;
+            }
+            in_global_filter_section = false;
+            let gname: String = inner
                 .chars()
                 .filter(|c| !c.is_control())
                 .take(40)
@@ -1217,6 +1414,13 @@ pub fn parse_collector_keyword_rules(
                     exclude: Vec::new(),
                     max_items: None,
                 });
+            }
+            continue;
+        }
+        if in_global_filter_section {
+            let clean = line.strip_prefix('!').unwrap_or(line).trim();
+            if !clean.is_empty() {
+                global_excludes.push(KeywordMatcher::compile(clean)?);
             }
             continue;
         }
@@ -1264,7 +1468,7 @@ pub fn parse_collector_keyword_rules(
                 continue;
             }
             seen_any_group_or_positive = true;
-            let m = KeywordMatcher::compile(clean)?;
+            let entry = KeywordEntry::parse(clean)?;
             let g = current.get_or_insert_with(|| CollectorKeywordGroup {
                 name: String::new(),
                 normal: Vec::new(),
@@ -1272,12 +1476,12 @@ pub fn parse_collector_keyword_rules(
                 exclude: Vec::new(),
                 max_items: None,
             });
-            g.required.push(m);
+            g.required.push(entry);
             continue;
         }
 
         seen_any_group_or_positive = true;
-        let m = KeywordMatcher::compile(line)?;
+        let entry = KeywordEntry::parse(line)?;
         let g = current.get_or_insert_with(|| CollectorKeywordGroup {
             name: String::new(),
             normal: Vec::new(),
@@ -1285,7 +1489,7 @@ pub fn parse_collector_keyword_rules(
             exclude: Vec::new(),
             max_items: None,
         });
-        g.normal.push(m);
+        g.normal.push(entry);
     }
     flush_current(&mut current, &mut groups);
 
@@ -1294,7 +1498,7 @@ pub fn parse_collector_keyword_rules(
     for kw in legacy_keywords {
         let clean = kw.trim();
         if !clean.is_empty() {
-            legacy_matchers.push(KeywordMatcher::compile(clean)?);
+            legacy_matchers.push(KeywordEntry::parse(clean)?);
         }
     }
     if !legacy_matchers.is_empty() {
@@ -1320,6 +1524,110 @@ pub fn parse_collector_keyword_rules(
         global_excludes,
         groups,
     })
+}
+
+/// 构造免 Key 联网新闻搜索 RSS 地址（支持 `google_news` / `bing_news`）。
+pub fn build_web_search_rss_url(engine: &str, query: &str) -> String {
+    let encoded: String = url::form_urlencoded::byte_serialize(query.trim().as_bytes()).collect();
+    if engine.trim().eq_ignore_ascii_case("bing_news") {
+        format!("https://www.bing.com/news/search?q={encoded}&format=rss")
+    } else {
+        format!("https://news.google.com/rss/search?q={encoded}&hl=zh-CN&gl=CN&ceid=CN:zh-Hans")
+    }
+}
+
+/// 解析 Tavily Search API 响应为标准 `CollectedInfoItem` 列表。
+pub fn parse_tavily_search_response(
+    val: &serde_json::Value,
+    query: &str,
+    max_items: usize,
+) -> Vec<CollectedInfoItem> {
+    let Some(arr) = val.get("results").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let now_ts = chrono::Utc::now().timestamp();
+    let now_label = Local::now().format("%Y-%m-%d %H:%M").to_string();
+    let label = format!("Tavily · {}", query.trim().chars().take(28).collect::<String>());
+    let mut out = Vec::new();
+    for entry in arr.iter().take(max_items.clamp(1, 20)) {
+        let title = entry.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let url = entry.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let content = entry.get("content").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if title.is_empty() && content.is_empty() {
+            continue;
+        }
+        let pub_ts = entry
+            .get("published_date")
+            .and_then(|v| v.as_str())
+            .and_then(parse_feed_timestamp)
+            .unwrap_or(now_ts);
+        let published_at = chrono::DateTime::from_timestamp(pub_ts, 0)
+            .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
+            .unwrap_or_else(|| now_label.clone());
+        out.push(CollectedInfoItem {
+            source_kind: "search".to_string(),
+            source_label: label.clone(),
+            title: title.chars().take(180).collect(),
+            summary: content.chars().take(420).collect(),
+            url: url.chars().take(500).collect(),
+            published_at,
+            published_ts: pub_ts,
+            ..Default::default()
+        });
+    }
+    out
+}
+
+/// 解析 Serper News API 响应为标准 `CollectedInfoItem` 列表。
+pub fn parse_serper_search_response(
+    val: &serde_json::Value,
+    query: &str,
+    max_items: usize,
+) -> Vec<CollectedInfoItem> {
+    let Some(arr) = val
+        .get("news")
+        .and_then(|v| v.as_array())
+        .or_else(|| val.get("organic").and_then(|v| v.as_array()))
+    else {
+        return Vec::new();
+    };
+    let now_ts = chrono::Utc::now().timestamp();
+    let now_label = Local::now().format("%Y-%m-%d %H:%M").to_string();
+    let label = format!("Serper · {}", query.trim().chars().take(28).collect::<String>());
+    let mut out = Vec::new();
+    for entry in arr.iter().take(max_items.clamp(1, 20)) {
+        let title = entry.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let url = entry.get("link").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let snippet = entry.get("snippet").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let src_site = entry.get("source").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if title.is_empty() && snippet.is_empty() {
+            continue;
+        }
+        let pub_ts = entry
+            .get("date")
+            .and_then(|v| v.as_str())
+            .and_then(parse_feed_timestamp)
+            .unwrap_or(now_ts);
+        let published_at = chrono::DateTime::from_timestamp(pub_ts, 0)
+            .map(|dt| dt.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string())
+            .unwrap_or_else(|| now_label.clone());
+        let final_label = if src_site.is_empty() {
+            label.clone()
+        } else {
+            format!("Serper({src_site}) · {}", query.trim().chars().take(20).collect::<String>())
+        };
+        out.push(CollectedInfoItem {
+            source_kind: "search".to_string(),
+            source_label: final_label,
+            title: title.chars().take(180).collect(),
+            summary: snippet.chars().take(420).collect(),
+            url: url.chars().take(500).collect(),
+            published_at,
+            published_ts: pub_ts,
+            ..Default::default()
+        });
+    }
+    out
 }
 
 /// 校验 TrendRadar 高级关键词规则语法（在保存角色配置时即时拦截语法错误）。
@@ -1393,6 +1701,23 @@ pub fn rank_and_filter_collected_items(
     role: &AccountRoleProfile,
     daily_history: &HashMap<String, (usize, Option<usize>)>,
 ) -> Vec<CollectedInfoItem> {
+    rank_and_filter_collected_items_ex(
+        items,
+        role,
+        daily_history,
+        false,
+        role.collector_max_items.clamp(1, 50),
+    )
+}
+
+/// 可配置是否跳过正向关键词筛选（供 `ai` 纯语义模式先保留全量候选集再交由大模型打分）以及自定义候选截断上限。
+pub fn rank_and_filter_collected_items_ex(
+    items: Vec<CollectedInfoItem>,
+    role: &AccountRoleProfile,
+    daily_history: &HashMap<String, (usize, Option<usize>)>,
+    skip_positive_keyword_filter: bool,
+    max_total_override: usize,
+) -> Vec<CollectedInfoItem> {
     let rules = parse_collector_keyword_rules(
         &role.collector_keyword_rules,
         &role.collector_keywords,
@@ -1420,15 +1745,15 @@ pub fn rank_and_filter_collected_items(
         let mut matched_group_idx: Option<usize> = None;
         if !rules.groups.is_empty() {
             for (gidx, grp) in rules.groups.iter().enumerate() {
-                if grp.matches(&haystack_lower, &haystack_orig) {
+                if let Some(topic) = grp.match_with_topic(&haystack_lower, &haystack_orig) {
                     matched_group_idx = Some(gidx);
-                    if !grp.name.is_empty() {
-                        item.topic_group = grp.name.clone();
+                    if !topic.is_empty() {
+                        item.topic_group = topic;
                     }
                     break;
                 }
             }
-            if matched_group_idx.is_none() {
+            if matched_group_idx.is_none() && !skip_positive_keyword_filter {
                 continue;
             }
         }
@@ -1494,6 +1819,7 @@ pub fn rank_and_filter_collected_items(
                 (None, None) => None,
             };
             item.cross_source_count = cross_cnt.max(1);
+            item.appearances = hist_apps.max(1);
             item.is_top_rank = effective_rank.is_some_and(|r| r >= 1 && r <= rank_threshold);
             item.hot_score = compute_trend_weighted_score(
                 effective_rank,
@@ -1520,21 +1846,23 @@ pub fn rank_and_filter_collected_items(
             .then_with(|| b.published_ts.cmp(&a.published_ts))
     });
 
-    // 3. 应用单组 @N 限额与全局 collector_max_items 上限
-    let max_total = role.collector_max_items.clamp(1, 50);
+    // 3. 应用单组 @N 限额与全局上限
+    let max_total = max_total_override.clamp(1, 120);
     let mut group_counts: HashMap<usize, usize> = HashMap::new();
     let mut out = Vec::new();
     for (item, gidx) in scored {
         if out.len() >= max_total {
             break;
         }
-        if let Some(gi) = gidx {
-            if let Some(cap) = rules.groups.get(gi).and_then(|g| g.max_items) {
-                let cnt = group_counts.entry(gi).or_insert(0);
-                if *cnt >= cap {
-                    continue;
+        if !skip_positive_keyword_filter {
+            if let Some(gi) = gidx {
+                if let Some(cap) = rules.groups.get(gi).and_then(|g| g.max_items) {
+                    let cnt = group_counts.entry(gi).or_insert(0);
+                    if *cnt >= cap {
+                        continue;
+                    }
+                    *cnt += 1;
                 }
-                *cnt += 1;
             }
         }
         out.push(item);
@@ -1542,7 +1870,8 @@ pub fn rank_and_filter_collected_items(
     out
 }
 
-/// 按 TrendRadar 三种推送模式（`incremental` 增量 / `current` 当前在榜 / `daily` 当日汇总）挑选最终输出条目并标注 `is_new`。
+/// 按 TrendRadar 三种推送模式（`incremental` 增量 / `current` 当前在榜 / `daily` 当日汇总）挑选最终输出条目，
+/// 并从当日累计池注入排名演化轨迹（`prev_rank` / `rank_delta` / `first_seen_at` / `appearances`）与 `is_new`。
 ///
 /// 返回 `(待发布条目列表, 本轮首次出现的新增条数, 因已发跳过条数)`。
 pub fn select_collector_report_items(
@@ -1553,6 +1882,7 @@ pub fn select_collector_report_items(
     commit_daily_pool: bool,
 ) -> (Vec<CollectedInfoItem>, usize, usize) {
     let today = Local::now().format("%Y-%m-%d").to_string();
+    let now_hm = Local::now().format("%H:%M").to_string();
     let mode = role.collector_report_mode.trim().to_ascii_lowercase();
     let max_total = role.collector_max_items.clamp(1, 50);
     let rank_threshold = role.collector_rank_threshold.clamp(1, 50);
@@ -1578,21 +1908,39 @@ pub fn select_collector_report_items(
         let mut merged = storage.get_role_daily_pool_entries(&role.id, &today);
         for (fp, it) in &items_with_fp {
             if let Some(pos) = merged.iter().position(|e| e.fingerprint == *fp) {
-                merged[pos].appearances = merged[pos].appearances.saturating_add(1);
-                if let Some(r) = it.rank {
-                    merged[pos].best_rank = Some(match merged[pos].best_rank {
-                        Some(old) => old.min(r),
-                        None => r,
+                let ent = &mut merged[pos];
+                ent.appearances = ent.appearances.saturating_add(1);
+                if let Some(r_new) = it.rank {
+                    ent.prev_rank = ent.last_rank;
+                    ent.last_rank = Some(r_new);
+                    ent.best_rank = Some(match ent.best_rank {
+                        Some(old) => old.min(r_new),
+                        None => r_new,
                     });
+                    if ent.rank_history.last().map(|(_, r)| *r) != Some(r_new) {
+                        ent.rank_history.push((now_hm.clone(), r_new));
+                        if ent.rank_history.len() > 12 {
+                            let drop_n = ent.rank_history.len() - 12;
+                            ent.rank_history.drain(0..drop_n);
+                        }
+                    }
                 }
-                if it.hot_score >= merged[pos].item.hot_score {
-                    merged[pos].item = it.clone();
+                if ent.first_seen_at.is_empty() {
+                    ent.first_seen_at = now_hm.clone();
+                }
+                if it.hot_score >= ent.item.hot_score {
+                    ent.item = it.clone();
                 }
             } else {
+                let rank_history = it.rank.map(|r| vec![(now_hm.clone(), r)]).unwrap_or_default();
                 merged.push(crate::models::RoleDailyPoolEntry {
                     fingerprint: fp.clone(),
                     appearances: 1,
                     best_rank: it.rank,
+                    prev_rank: None,
+                    last_rank: it.rank,
+                    first_seen_at: now_hm.clone(),
+                    rank_history,
                     item: it.clone(),
                 });
             }
@@ -1605,10 +1953,37 @@ pub fn select_collector_report_items(
                 fingerprint: fp.clone(),
                 appearances: 1,
                 best_rank: it.rank,
+                prev_rank: None,
+                last_rank: it.rank,
+                first_seen_at: now_hm.clone(),
+                rank_history: it.rank.map(|r| vec![(now_hm.clone(), r)]).unwrap_or_default(),
                 item: it.clone(),
             })
             .collect()
     };
+
+    // 将当日池计算好的排名演化轨迹回灌至 current_ranked，使 incremental / current 模式也能显示 🚀↑N / 在榜×N / 首见时间
+    let entry_by_fp: HashMap<&str, &crate::models::RoleDailyPoolEntry> = daily_entries
+        .iter()
+        .map(|e| (e.fingerprint.as_str(), e))
+        .collect();
+    for (it, (fp, _)) in current_ranked.iter_mut().zip(items_with_fp.iter()) {
+        if let Some(ent) = entry_by_fp.get(fp.as_str()) {
+            it.appearances = ent.appearances.max(1);
+            it.first_seen_at = ent.first_seen_at.clone();
+            it.prev_rank = ent.prev_rank;
+            if let (Some(pr), Some(cr)) = (ent.prev_rank, it.rank.or(ent.last_rank)) {
+                it.rank_delta = Some(pr as i32 - cr as i32);
+            }
+        } else {
+            if it.appearances == 0 {
+                it.appearances = 1;
+            }
+            if it.first_seen_at.is_empty() {
+                it.first_seen_at = now_hm.clone();
+            }
+        }
+    }
 
     match mode.as_str() {
         "current" => {
@@ -1622,6 +1997,12 @@ pub fn select_collector_report_items(
                     let mut it = ent.item;
                     let eff_rank = ent.best_rank.or(it.rank);
                     it.rank = eff_rank;
+                    it.prev_rank = ent.prev_rank;
+                    if let (Some(pr), Some(cr)) = (ent.prev_rank, ent.last_rank.or(eff_rank)) {
+                        it.rank_delta = Some(pr as i32 - cr as i32);
+                    }
+                    it.first_seen_at = ent.first_seen_at;
+                    it.appearances = ent.appearances.max(1);
                     it.is_new = !seen_set.contains(&ent.fingerprint);
                     it.is_top_rank = eff_rank.is_some_and(|r| r >= 1 && r <= rank_threshold);
                     it.hot_score = compute_trend_weighted_score(
@@ -1636,6 +2017,9 @@ pub fn select_collector_report_items(
                         role.collector_weight_frequency,
                         role.collector_weight_hotness,
                     );
+                    if let Some(ai_s) = it.ai_relevance_score {
+                        it.hot_score = ((it.hot_score * 0.55 + ai_s * 100.0 * 0.45) * 10.0).round() / 10.0;
+                    }
                     it
                 })
                 .collect();
@@ -1730,11 +2114,29 @@ pub fn filter_and_dedup_collected_items(
     filter_and_dedup_collected_items_ex(items, keywords, &[], max_items)
 }
 
-/// 渲染非 AI 降级模式下的结构化每日资讯简报（支持 TrendRadar 主题分栏、🔥高位排名、🆕新增标记与跨源共振徽章，并安全转义 HTML/Markdown）。
+/// 渲染非 AI 降级模式下的结构化每日资讯简报（兼容旧签名，默认按关键词主题分组）。
+#[cfg(test)]
 pub fn format_fallback_digest_text(
     header_title: &str,
     parse_mode: &str,
     items: &[CollectedInfoItem],
+) -> String {
+    format_fallback_digest_text_ex(header_title, parse_mode, "keyword", false, items, &[])
+}
+
+/// 渲染非 AI 降级模式下的全功能结构化简报：
+/// - 支持双展示维度：`keyword`（按主题分组）| `platform`（按来源平台分组）；
+/// - 支持 `show_new_section`：混合新旧热点时置顶「🆕 本轮新增热点」专区；
+/// - 完整渲染排名演化徽章（`🚀↑N` / `📈↑N` / `📉↓N`）、`🔥#N`、`在榜×N`、`多源×N`、`AI 0.xx`；
+/// - 支持文末附带不受过滤的「🌍 全网大盘风向标」防信息茧房专区；
+/// - 严格按整条原子预算（11,000 UTF-16）与安全 HTML 转义输出。
+pub fn format_fallback_digest_text_ex(
+    header_title: &str,
+    parse_mode: &str,
+    display_mode: &str,
+    show_new_section: bool,
+    items: &[CollectedInfoItem],
+    standalone_items: &[CollectedInfoItem],
 ) -> String {
     let today = Local::now().format("%Y-%m-%d").to_string();
     let time_now = Local::now().format("%H:%M").to_string();
@@ -1747,6 +2149,7 @@ pub fn format_fallback_digest_text(
             .replace("{{time}}", &time_now)
     };
     let mode = parse_mode.trim().to_ascii_lowercase();
+    let by_platform = display_mode.trim().eq_ignore_ascii_case("platform");
     let escape_html = |s: &str| {
         s.replace('&', "&amp;")
             .replace('<', "&lt;")
@@ -1759,128 +2162,251 @@ pub fn format_fallback_digest_text(
     } else {
         header_raw
     };
-    let mut total_u16 = header_line.encode_utf16().count() + 1; // +1 for blank separator line
+    let mut total_u16 = header_line.encode_utf16().count() + 1;
     lines.push(header_line);
     lines.push(String::new());
 
-    // 若存在主题分组，则按首次出现顺序分板块输出，同板块内保持热度加权顺序
-    let has_groups = items.iter().any(|i| !i.topic_group.trim().is_empty());
-    let ordered_groups: Vec<(String, Vec<&CollectedInfoItem>)> = if has_groups {
-        let mut group_order: Vec<String> = Vec::new();
-        let mut by_group: HashMap<String, Vec<&CollectedInfoItem>> = HashMap::new();
-        for it in items.iter().take(30) {
-            let gname = if it.topic_group.trim().is_empty() {
+    const FALLBACK_MAX_UTF16: usize = 11_000;
+    let mut global_idx = 0usize;
+
+    let build_item_lines = |idx: usize, it: &CollectedInfoItem| -> Vec<String> {
+        let title_str = if it.title.trim().is_empty() {
+            it.summary.chars().take(60).collect::<String>()
+        } else {
+            it.title.trim().to_string()
+        };
+        let snippet: String = it.summary.trim().chars().take(140).collect();
+        let show_snippet = !snippet.is_empty()
+            && !snippet.eq_ignore_ascii_case(&title_str)
+            && !title_str.contains(&snippet);
+
+        let mut badges = Vec::new();
+        if let Some(r) = it.rank {
+            if it.is_top_rank {
+                badges.push(format!("🔥#{r}"));
+            } else {
+                badges.push(format!("#{r}"));
+            }
+        }
+        if let Some(delta) = it.rank_delta {
+            if delta >= 5 {
+                badges.push(format!("🚀↑{delta}"));
+            } else if delta > 0 {
+                badges.push(format!("📈↑{delta}"));
+            } else if delta < 0 {
+                badges.push(format!("📉↓{}", delta.abs()));
+            }
+        }
+        if it.is_new {
+            badges.push("🆕".to_string());
+        }
+        if it.appearances >= 2 {
+            badges.push(format!("在榜×{}", it.appearances));
+        }
+        if it.cross_source_count >= 2 {
+            badges.push(format!("多源×{}", it.cross_source_count));
+        }
+        if let Some(ai_s) = it.ai_relevance_score {
+            badges.push(format!("AI {ai_s:.2}"));
+        }
+        let badge_prefix = if badges.is_empty() {
+            String::new()
+        } else {
+            format!("{} ", badges.join(" "))
+        };
+
+        let mut item_lines = Vec::new();
+        if mode == "html" {
+            let safe_title = escape_html(&title_str);
+            let safe_src = escape_html(&it.source_label);
+            let safe_badge = escape_html(&badge_prefix);
+            if !it.url.trim().is_empty() && it.url.trim().starts_with("http") {
+                item_lines.push(format!(
+                    "{idx}. {safe_badge}<a href=\"{}\">{safe_title}</a> [{safe_src}]",
+                    escape_html(it.url.trim())
+                ));
+            } else {
+                item_lines.push(format!(
+                    "{idx}. {safe_badge}<b>{safe_title}</b> [{safe_src}]"
+                ));
+            }
+            if show_snippet {
+                item_lines.push(format!("   {}", escape_html(&snippet)));
+            }
+        } else {
+            item_lines.push(format!(
+                "{idx}. {badge_prefix}{title_str} [{}]",
+                it.source_label
+            ));
+            if show_snippet {
+                item_lines.push(format!("   {snippet}"));
+            }
+            if !it.url.trim().is_empty() {
+                item_lines.push(format!("   🔗 {}", it.url.trim()));
+            }
+        }
+        item_lines
+    };
+
+    let capped_items: Vec<&CollectedInfoItem> = items.iter().take(30).collect();
+    let has_new = capped_items.iter().any(|i| i.is_new);
+    let has_old = capped_items.iter().any(|i| !i.is_new);
+    let split_new_top = show_new_section && has_new && has_old;
+
+    let mut budget_hit = false;
+    if split_new_top {
+        let new_items: Vec<&CollectedInfoItem> =
+            capped_items.iter().copied().filter(|i| i.is_new).collect();
+        let sec_hdr = if mode == "html" {
+            format!("<b>🆕 本轮新增热点（{} 条）</b>", new_items.len())
+        } else {
+            format!("🆕 【本轮新增热点（{} 条）】", new_items.len())
+        };
+        let hu16 = sec_hdr.encode_utf16().count() + 1;
+        if total_u16 + hu16 <= FALLBACK_MAX_UTF16 {
+            total_u16 += hu16;
+            lines.push(sec_hdr);
+            for it in new_items {
+                global_idx += 1;
+                let item_lines = build_item_lines(global_idx, it);
+                let block_u16: usize = item_lines
+                    .iter()
+                    .map(|l| l.encode_utf16().count() + 1)
+                    .sum();
+                if total_u16 + block_u16 > FALLBACK_MAX_UTF16 {
+                    budget_hit = true;
+                    break;
+                }
+                total_u16 += block_u16;
+                lines.extend(item_lines);
+            }
+        }
+    }
+
+    let main_items: Vec<&CollectedInfoItem> = if split_new_top {
+        capped_items.into_iter().filter(|i| !i.is_new).collect()
+    } else {
+        capped_items
+    };
+
+    let ordered_groups: Vec<(String, Vec<&CollectedInfoItem>)> = if by_platform {
+        let mut order: Vec<String> = Vec::new();
+        let mut by_g: HashMap<String, Vec<&CollectedInfoItem>> = HashMap::new();
+        for it in main_items {
+            let key = if it.source_label.trim().is_empty() {
+                "其他来源".to_string()
+            } else {
+                it.source_label.trim().to_string()
+            };
+            if !by_g.contains_key(&key) {
+                order.push(key.clone());
+            }
+            by_g.entry(key).or_default().push(it);
+        }
+        order
+            .into_iter()
+            .filter_map(|g| by_g.remove(&g).map(|v| (g, v)))
+            .collect()
+    } else if main_items.iter().any(|i| !i.topic_group.trim().is_empty()) {
+        let mut order: Vec<String> = Vec::new();
+        let mut by_g: HashMap<String, Vec<&CollectedInfoItem>> = HashMap::new();
+        for it in main_items {
+            let key = if it.topic_group.trim().is_empty() {
                 "其他热点".to_string()
             } else {
                 it.topic_group.trim().to_string()
             };
-            if !by_group.contains_key(&gname) {
-                group_order.push(gname.clone());
+            if !by_g.contains_key(&key) {
+                order.push(key.clone());
             }
-            by_group.entry(gname).or_default().push(it);
+            by_g.entry(key).or_default().push(it);
         }
-        group_order
+        order
             .into_iter()
-            .filter_map(|g| by_group.remove(&g).map(|v| (g, v)))
+            .filter_map(|g| by_g.remove(&g).map(|v| (g, v)))
             .collect()
     } else {
-        vec![(String::new(), items.iter().take(30).collect())]
+        vec![(String::new(), main_items)]
     };
 
-    const FALLBACK_MAX_UTF16: usize = 11_000;
-    let mut global_idx = 0usize;
-    'outer: for (gname, group_items) in ordered_groups {
-        if !gname.is_empty() {
-            let g_line = if mode == "html" {
-                format!("\n<b>📌 {}</b>", escape_html(&gname))
-            } else {
-                format!("\n📌 【{gname}】")
-            };
-            let gu16 = g_line.encode_utf16().count() + 1;
-            if total_u16 + gu16 > FALLBACK_MAX_UTF16 {
-                break;
-            }
-            total_u16 += gu16;
-            lines.push(g_line);
-        }
-        for it in group_items {
-            global_idx += 1;
-            let title_str = if it.title.trim().is_empty() {
-                it.summary.chars().take(60).collect::<String>()
-            } else {
-                it.title.trim().to_string()
-            };
-            let snippet: String = it.summary.trim().chars().take(140).collect();
-            let show_snippet = !snippet.is_empty()
-                && !snippet.eq_ignore_ascii_case(&title_str)
-                && !title_str.contains(&snippet);
-
-            let mut badges = Vec::new();
-            if let Some(r) = it.rank {
-                if it.is_top_rank {
-                    badges.push(format!("🔥#{r}"));
+    if !budget_hit {
+        'outer: for (gname, group_items) in ordered_groups {
+            if !gname.is_empty() {
+                let icon = if by_platform { "📡" } else { "📌" };
+                let g_line = if mode == "html" {
+                    format!("\n<b>{icon} {}</b>", escape_html(&gname))
                 } else {
-                    badges.push(format!("#{r}"));
+                    format!("\n{icon} 【{gname}】")
+                };
+                let gu16 = g_line.encode_utf16().count() + 1;
+                if total_u16 + gu16 > FALLBACK_MAX_UTF16 {
+                    budget_hit = true;
+                    break;
                 }
+                total_u16 += gu16;
+                lines.push(g_line);
             }
-            if it.is_new {
-                badges.push("🆕".to_string());
-            }
-            if it.cross_source_count >= 2 {
-                badges.push(format!("多源×{}", it.cross_source_count));
-            }
-            let badge_prefix = if badges.is_empty() {
-                String::new()
-            } else {
-                format!("{} ", badges.join(" "))
-            };
-
-            let mut item_lines = Vec::new();
-            if mode == "html" {
-                let safe_title = escape_html(&title_str);
-                let safe_src = escape_html(&it.source_label);
-                let safe_badge = escape_html(&badge_prefix);
-                if !it.url.trim().is_empty() && it.url.trim().starts_with("http") {
-                    item_lines.push(format!(
-                        "{}. {safe_badge}<a href=\"{}\">{}</a> [{}]",
-                        global_idx,
-                        escape_html(it.url.trim()),
-                        safe_title,
-                        safe_src
-                    ));
-                } else {
-                    item_lines.push(format!(
-                        "{}. {safe_badge}<b>{}</b> [{}]",
-                        global_idx, safe_title, safe_src
-                    ));
+            for it in group_items {
+                global_idx += 1;
+                let item_lines = build_item_lines(global_idx, it);
+                let block_u16: usize = item_lines
+                    .iter()
+                    .map(|l| l.encode_utf16().count() + 1)
+                    .sum();
+                if total_u16 + block_u16 > FALLBACK_MAX_UTF16 {
+                    budget_hit = true;
+                    break 'outer;
                 }
-                if show_snippet {
-                    item_lines.push(format!("   {}", escape_html(&snippet)));
-                }
-            } else {
-                item_lines.push(format!(
-                    "{}. {badge_prefix}{} [{}]",
-                    global_idx, title_str, it.source_label
-                ));
-                if show_snippet {
-                    item_lines.push(format!("   {snippet}"));
-                }
-                if !it.url.trim().is_empty() {
-                    item_lines.push(format!("   🔗 {}", it.url.trim()));
-                }
+                total_u16 += block_u16;
+                lines.extend(item_lines);
             }
-            // 按整条资讯原子控制 11,000 UTF-16 预算，绝不在 HTML <a>/<b> 标签中间硬截断
-            let block_u16: usize = item_lines
-                .iter()
-                .map(|l| l.encode_utf16().count() + 1)
-                .sum();
-            if total_u16 + block_u16 > FALLBACK_MAX_UTF16 {
-                break 'outer;
-            }
-            total_u16 += block_u16;
-            lines.extend(item_lines);
         }
     }
+
+    // 文末附加：🌍 全网大盘风向标（不受关键词/AI 过滤，防信息茧房）
+    if !budget_hit && !standalone_items.is_empty() {
+        let st_hdr = if mode == "html" {
+            "\n<b>🌍 全网大盘风向标（不受过滤）</b>".to_string()
+        } else {
+            "\n🌍 【全网大盘风向标（不受过滤）】".to_string()
+        };
+        let hu16 = st_hdr.encode_utf16().count() + 1;
+        if total_u16 + hu16 <= FALLBACK_MAX_UTF16 {
+            total_u16 += hu16;
+            lines.push(st_hdr);
+            for it in standalone_items.iter().take(20) {
+                let rank_str = it.rank.map(|r| format!("#{r} ")).unwrap_or_default();
+                let title_str = it.title.trim();
+                let line = if mode == "html" {
+                    let safe_title = escape_html(title_str);
+                    let safe_src = escape_html(&it.source_label);
+                    if !it.url.trim().is_empty() && it.url.trim().starts_with("http") {
+                        format!(
+                            "• [{safe_src} {rank_str}] <a href=\"{}\">{safe_title}</a>",
+                            escape_html(it.url.trim())
+                        )
+                    } else {
+                        format!("• [{safe_src} {rank_str}] {safe_title}")
+                    }
+                } else if !it.url.trim().is_empty() {
+                    format!(
+                        "• [{} {rank_str}] {title_str} ({})",
+                        it.source_label,
+                        it.url.trim()
+                    )
+                } else {
+                    format!("• [{} {rank_str}] {title_str}", it.source_label)
+                };
+                let lu16 = line.encode_utf16().count() + 1;
+                if total_u16 + lu16 > FALLBACK_MAX_UTF16 {
+                    break;
+                }
+                total_u16 += lu16;
+                lines.push(line);
+            }
+        }
+    }
+
     let joined = lines.join("\n");
     if mode == "html" {
         joined
@@ -2078,7 +2604,17 @@ pub fn split_digest_text_smart(text: &str, max_utf16: usize) -> Vec<String> {
     split_digest_text_smart_for_mode(text, max_utf16, "plain")
 }
 
-/// 采集一个信息收集员角色配置的全部来源（RSS / Atom + 网页链接 + Telegram 源频道/源群）。
+/// 全源采集结果（含经规则/AI 排序精选的主列表 + 底部无过滤「全网大盘风向标」专区 + 告警信息）。
+#[derive(Debug, Clone, Default)]
+pub struct CollectSourcesOutcome {
+    pub items: Vec<CollectedInfoItem>,
+    pub standalone_items: Vec<CollectedInfoItem>,
+    pub warnings: Vec<String>,
+}
+
+/// 采集一个信息收集员角色配置的全部来源（兼容旧签名，仅返回主列表与告警）。
+#[cfg(test)]
+#[allow(dead_code)]
 pub async fn collect_role_sources(
     role: &AccountRoleProfile,
     settings: &AppSettings,
@@ -2086,6 +2622,20 @@ pub async fn collect_role_sources(
     history_pool: &Arc<HistoryClientPool>,
     cancel: &CancellationToken,
 ) -> (Vec<CollectedInfoItem>, Vec<String>) {
+    let out = collect_role_sources_ex(role, settings, storage, history_pool, cancel).await;
+    (out.items, out.warnings)
+}
+
+/// 采集一个信息收集员角色配置的全部来源：
+/// RSS / Atom + 公网网页 + 全网热榜（含独立大盘风向标去重只抓一次）+ 主动联网搜索（Google News / Bing News / Tavily / Serper）+ Telegram 源频道/源群，
+/// 并支持静态词法 / 纯 AI 语义兴趣筛选 / 混合精评（`keyword` | `ai` | `hybrid`）。
+pub async fn collect_role_sources_ex(
+    role: &AccountRoleProfile,
+    settings: &AppSettings,
+    storage: &Arc<Storage>,
+    history_pool: &Arc<HistoryClientPool>,
+    cancel: &CancellationToken,
+) -> CollectSourcesOutcome {
     let lookback_hours = role.collector_lookback_hours.clamp(1, 168);
     let cutoff_ts = chrono::Utc::now().timestamp() - i64::from(lookback_hours) * 3600;
     let max_per_source = role.collector_max_items.clamp(1, 30);
@@ -2093,8 +2643,9 @@ pub async fn collect_role_sources(
     let mut raw_items: Vec<CollectedInfoItem> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut health_outcomes: Vec<(String, String, Result<usize, String>)> = Vec::new();
+    let mut raw_hotlist_by_pid: HashMap<String, Vec<CollectedInfoItem>> = HashMap::new();
 
-    // 1 & 2. 限流并发抓取 RSS / Atom 订阅源与公网网页（最多 4 并发，避免单个慢源拖慢全局）
+    // 1 & 2. 限流并发抓取 RSS / Atom 订阅源、公网网页、全网热榜（主热榜与大盘风向标合并去重只抓一次）及主动联网搜索
     let sem = Arc::new(tokio::sync::Semaphore::new(4));
     let mut join_set: tokio::task::JoinSet<(
         String,
@@ -2197,13 +2748,36 @@ pub async fn collect_role_sources(
         });
     }
 
-    // 2.5 全网热榜源并发抓取（TrendRadar / NewsNow 兼容协议，每平台至多取前 30 条带 1-based 排名）
+    // 2.5 全网热榜源并发抓取（合并主热榜与独立大盘风向标，同平台绝不重复请求）
     let hotlist_api_base = role.collector_hotlist_api_url.trim().to_string();
-    for raw_pid in role.collector_hotlist_platforms.iter().take(16) {
-        let pid = raw_pid.trim().to_string();
-        if pid.is_empty() {
-            continue;
+    let main_hotlist_set: HashSet<String> = role
+        .collector_hotlist_platforms
+        .iter()
+        .take(16)
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| !p.is_empty())
+        .collect();
+    let standalone_pids: Vec<String> = role
+        .collector_standalone_platforms
+        .iter()
+        .take(3)
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| !p.is_empty())
+        .collect();
+    let mut all_hotlist_pids: Vec<String> = Vec::new();
+    let mut seen_all_pids: HashSet<String> = HashSet::new();
+    for pid in role
+        .collector_hotlist_platforms
+        .iter()
+        .take(16)
+        .chain(role.collector_standalone_platforms.iter().take(3))
+    {
+        let clean = pid.trim().to_ascii_lowercase();
+        if !clean.is_empty() && seen_all_pids.insert(clean.clone()) {
+            all_hotlist_pids.push(clean);
         }
+    }
+    for pid in all_hotlist_pids {
         let sem_c = Arc::clone(&sem);
         let settings_c = settings.clone();
         let cancel_c = cancel.clone();
@@ -2258,13 +2832,201 @@ pub async fn collect_role_sources(
         });
     }
 
+    // 2.6 主动定时联网搜索源（Google News RSS / Bing News RSS 免 Key，或 Tavily / Serper API）
+    let search_engine = role.collector_search_engine.trim().to_ascii_lowercase();
+    let search_api_key = role.collector_search_api_key.trim().to_string();
+    for raw_q in role.collector_search_queries.iter().take(12) {
+        let q = raw_q.trim().to_string();
+        if q.is_empty() {
+            continue;
+        }
+        let sem_c = Arc::clone(&sem);
+        let settings_c = settings.clone();
+        let cancel_c = cancel.clone();
+        let eng_c = search_engine.clone();
+        let key_c = search_api_key.clone();
+        join_set.spawn(async move {
+            let permit_res = tokio::select! {
+                biased;
+                _ = cancel_c.cancelled() => return (q, "search".into(), Vec::new(), None, Ok(0)),
+                p = sem_c.acquire_owned() => p,
+            };
+            let Ok(_permit) = permit_res else {
+                return (q, "search".into(), Vec::new(), None, Ok(0));
+            };
+            if cancel_c.is_cancelled() {
+                return (q, "search".into(), Vec::new(), None, Ok(0));
+            }
+            match eng_c.as_str() {
+                "tavily" => {
+                    if key_c.is_empty() {
+                        return (
+                            q.clone(),
+                            "search".into(),
+                            Vec::new(),
+                            Some(format!("联网搜索「{q}」缺少 Tavily API Key")),
+                            Err("缺少 Tavily API Key".into()),
+                        );
+                    }
+                    let body = serde_json::json!({
+                        "api_key": key_c,
+                        "query": q,
+                        "search_depth": "basic",
+                        "topic": "news",
+                        "max_results": max_per_source.min(12),
+                    });
+                    match crate::notify::post_public_json_bounded(
+                        &settings_c,
+                        "https://api.tavily.com/search",
+                        &[],
+                        &body,
+                        20,
+                        "Tavily 搜索",
+                    )
+                    .await
+                    {
+                        Ok(val) => {
+                            let parsed = parse_tavily_search_response(&val, &q, max_per_source.min(12));
+                            let cnt = parsed.len();
+                            let warn = if cnt == 0 {
+                                Some(format!("Tavily 搜索「{q}」未返回结果"))
+                            } else {
+                                None
+                            };
+                            (q, "search".into(), parsed, warn, Ok(cnt))
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            (
+                                q.clone(),
+                                "search".into(),
+                                Vec::new(),
+                                Some(format!("Tavily 搜索「{q}」失败: {msg}")),
+                                Err(msg),
+                            )
+                        }
+                    }
+                }
+                "serper" => {
+                    if key_c.is_empty() {
+                        return (
+                            q.clone(),
+                            "search".into(),
+                            Vec::new(),
+                            Some(format!("联网搜索「{q}」缺少 Serper API Key")),
+                            Err("缺少 Serper API Key".into()),
+                        );
+                    }
+                    let body = serde_json::json!({
+                        "q": q,
+                        "num": max_per_source.min(12),
+                        "hl": "zh-cn",
+                    });
+                    match crate::notify::post_public_json_bounded(
+                        &settings_c,
+                        "https://google.serper.dev/news",
+                        &[("X-API-KEY", key_c.as_str())],
+                        &body,
+                        20,
+                        "Serper 新闻搜索",
+                    )
+                    .await
+                    {
+                        Ok(val) => {
+                            let parsed = parse_serper_search_response(&val, &q, max_per_source.min(12));
+                            let cnt = parsed.len();
+                            let warn = if cnt == 0 {
+                                Some(format!("Serper 搜索「{q}」未返回结果"))
+                            } else {
+                                None
+                            };
+                            (q, "search".into(), parsed, warn, Ok(cnt))
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            (
+                                q.clone(),
+                                "search".into(),
+                                Vec::new(),
+                                Some(format!("Serper 搜索「{q}」失败: {msg}")),
+                                Err(msg),
+                            )
+                        }
+                    }
+                }
+                _ => {
+                    let rss_url = build_web_search_rss_url(&eng_c, &q);
+                    let eng_label = if eng_c == "bing_news" {
+                        "Bing新闻"
+                    } else {
+                        "Google新闻"
+                    };
+                    match crate::notify::fetch_public_url_text_bounded(&settings_c, &rss_url, 1_500_000).await {
+                        Ok((final_url, xml)) => {
+                            let mut parsed = parse_rss_or_atom_feed(
+                                &xml,
+                                &final_url,
+                                cutoff_ts,
+                                max_per_source.min(12),
+                            );
+                            let short_q: String = q.chars().take(24).collect();
+                            for it in &mut parsed {
+                                it.source_kind = "search".to_string();
+                                it.source_label = format!("{eng_label} · {short_q}");
+                            }
+                            let cnt = parsed.len();
+                            let warn = if cnt == 0 {
+                                Some(format!("{eng_label} 检索「{q}」近 {lookback_hours}h 无结果"))
+                            } else {
+                                None
+                            };
+                            (q, "search".into(), parsed, warn, Ok(cnt))
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            (
+                                q.clone(),
+                                "search".into(),
+                                Vec::new(),
+                                Some(format!("{eng_label} 检索「{q}」失败: {msg}")),
+                                Err(msg),
+                            )
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     while let Some(res) = join_set.join_next().await {
         if let Ok((src_key, src_kind, items_part, warn_opt, health_res)) = res {
-            raw_items.extend(items_part);
+            if src_kind == "hotlist" {
+                let key_lower = src_key.to_ascii_lowercase();
+                if main_hotlist_set.contains(&key_lower) {
+                    raw_items.extend(items_part.clone());
+                }
+                raw_hotlist_by_pid.insert(key_lower, items_part);
+            } else {
+                raw_items.extend(items_part);
+            }
             if let Some(w) = warn_opt {
                 warnings.push(w);
             }
             health_outcomes.push((src_key, src_kind, health_res));
+        }
+    }
+
+    // 组装底部「🌍 全网大盘风向标」（按配置顺序提取各平台前 N 条，不受任何关键词/AI 过滤）
+    let standalone_top_n = role.collector_standalone_top_n.clamp(1, 10);
+    let mut standalone_items: Vec<CollectedInfoItem> = Vec::new();
+    for pid in &standalone_pids {
+        if let Some(list) = raw_hotlist_by_pid.get(pid) {
+            for raw_it in list.iter().take(standalone_top_n) {
+                let mut st_it = raw_it.clone();
+                st_it.is_standalone = true;
+                st_it.is_top_rank = st_it.rank.is_some_and(|r| r >= 1 && r <= 3);
+                standalone_items.push(st_it);
+            }
         }
     }
 
@@ -2494,15 +3256,105 @@ pub async fn collect_role_sources(
         HashMap::new()
     };
 
-    let final_items = rank_and_filter_collected_items(raw_items, role, &daily_history);
-    (final_items, warnings)
+    let filter_method = role.collector_filter_method.trim().to_ascii_lowercase();
+    let ai_interests = role.collector_ai_interests.trim();
+    let min_ai_score = role.collector_ai_min_score.clamp(0.0, 1.0);
+    let max_final = role.collector_max_items.clamp(1, 50);
+
+    let final_items = if matches!(filter_method.as_str(), "ai" | "hybrid")
+        && !ai_interests.is_empty()
+        && !cancel.is_cancelled()
+    {
+        let skip_pos_kw = filter_method == "ai";
+        let candidate_cap = if skip_pos_kw { 90 } else { 60 };
+        let mut candidates = rank_and_filter_collected_items_ex(
+            raw_items,
+            role,
+            &daily_history,
+            skip_pos_kw,
+            candidate_cap,
+        );
+        if candidates.is_empty() {
+            candidates
+        } else {
+            match crate::notify::score_collected_items_with_ai(
+                settings,
+                ai_interests,
+                min_ai_score,
+                &candidates,
+            )
+            .await
+            {
+                Ok(scores) => {
+                    let score_map: HashMap<usize, crate::notify::AiFilterScore> =
+                        scores.into_iter().map(|s| (s.idx, s)).collect();
+                    let mut kept: Vec<CollectedInfoItem> = Vec::new();
+                    for (idx, mut it) in candidates.into_iter().enumerate() {
+                        if let Some(sc) = score_map.get(&idx) {
+                            if sc.score >= min_ai_score {
+                                it.ai_relevance_score = Some(sc.score);
+                                it.ai_reason = sc.reason.clone();
+                                if it.topic_group.is_empty() && !sc.topic.is_empty() {
+                                    it.topic_group = sc.topic.clone();
+                                }
+                                it.hot_score =
+                                    ((it.hot_score * 0.55 + sc.score * 100.0 * 0.45) * 10.0).round()
+                                        / 10.0;
+                                kept.push(it);
+                            }
+                        }
+                    }
+                    kept.sort_by(|a, b| {
+                        b.hot_score
+                            .partial_cmp(&a.hot_score)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| {
+                                b.ai_relevance_score
+                                    .unwrap_or(0.0)
+                                    .partial_cmp(&a.ai_relevance_score.unwrap_or(0.0))
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                            .then_with(|| b.published_ts.cmp(&a.published_ts))
+                    });
+                    kept.truncate(max_final);
+                    kept
+                }
+                Err(e) => {
+                    warnings.push(format!("AI 语义兴趣筛选暂不可用，已回退常规热度排序: {e}"));
+                    candidates.truncate(max_final);
+                    candidates
+                }
+            }
+        }
+    } else {
+        rank_and_filter_collected_items(raw_items, role, &daily_history)
+    };
+
+    CollectSourcesOutcome {
+        items: final_items,
+        standalone_items,
+        warnings,
+    }
 }
 
-/// 根据采集到的素材合成最终可发布的日报正文：优先 AI 整理（支持 4 种 TrendRadar 研判风格），失败或未启用 AI 时平滑回退为结构化模板。
+/// 根据采集到的素材合成最终可发布的日报正文（兼容旧签名）。
+#[cfg(test)]
+#[allow(dead_code)]
 pub async fn compose_role_digest_text(
     role: &AccountRoleProfile,
     settings: &AppSettings,
     items: &[CollectedInfoItem],
+) -> (String, bool, Option<String>) {
+    compose_role_digest_text_ex(role, settings, items, &[]).await
+}
+
+/// 根据采集到的主精选素材与独立大盘风向标合成最终可发布的日报正文：
+/// 优先 AI 整理（支持 4 种 TrendRadar 研判风格与排名演化信号），失败或未启用 AI 时平滑回退为双维度结构化模板。
+pub async fn compose_role_digest_text_ex(
+    role: &AccountRoleProfile,
+    settings: &AppSettings,
+    items: &[CollectedInfoItem],
+    standalone_items: &[CollectedInfoItem],
 ) -> (String, bool, Option<String>) {
     let today = Local::now().format("%Y-%m-%d").to_string();
     let time_now = Local::now().format("%H:%M").to_string();
@@ -2524,24 +3376,265 @@ pub async fn compose_role_digest_text(
             &role.collector_parse_mode,
             &role.collector_ai_analysis_mode,
             items,
+            standalone_items,
         )
         .await
         {
             Ok(text) => return (text, true, None),
             Err(e) => {
-                let fallback = format_fallback_digest_text(
+                let fallback = format_fallback_digest_text_ex(
                     &rendered_header,
                     &role.collector_parse_mode,
+                    &role.collector_display_mode,
+                    role.collector_show_new_section,
                     items,
+                    standalone_items,
                 );
                 return (fallback, false, Some(format!("AI 整理失败已自动改用模板直发: {e}")));
             }
         }
     }
 
-    let fallback =
-        format_fallback_digest_text(&rendered_header, &role.collector_parse_mode, items);
+    let fallback = format_fallback_digest_text_ex(
+        &rendered_header,
+        &role.collector_parse_mode,
+        &role.collector_display_mode,
+        role.collector_show_new_section,
+        items,
+        standalone_items,
+    );
     (fallback, false, None)
+}
+
+/// 纯函数：基于历史情报归档记录计算近 `days` 日的话题走势序列、生命周期状态与高发平台分布。
+pub fn compute_intel_topic_trend(
+    entries: &[crate::models::RoleIntelArchiveEntry],
+    days: u32,
+) -> serde_json::Value {
+    let span = days.clamp(1, 30) as i64;
+    let today = Local::now().date_naive();
+    let mut bucket_order: Vec<String> = Vec::with_capacity(span as usize);
+    let mut by_date: HashMap<String, (usize, Option<usize>, f64, f64)> = HashMap::new();
+    for i in (0..span).rev() {
+        let d = (today - chrono::Duration::days(i)).format("%Y-%m-%d").to_string();
+        by_date.insert(d.clone(), (0, None, 0.0, 0.0));
+        bucket_order.push(d);
+    }
+
+    let mut platform_counts: HashMap<String, usize> = HashMap::new();
+    let mut topic_counts: HashMap<String, usize> = HashMap::new();
+    let mut overall_best_rank: Option<usize> = None;
+
+    for e in entries {
+        if let Some((cnt, br, sum_sc, max_sc)) = by_date.get_mut(&e.date) {
+            *cnt += 1;
+            if let Some(r) = e.best_rank {
+                *br = Some(match *br {
+                    Some(old) => old.min(r),
+                    None => r,
+                });
+            }
+            *sum_sc += e.hot_score;
+            if e.hot_score > *max_sc {
+                *max_sc = e.hot_score;
+            }
+        }
+        if let Some(r) = e.best_rank {
+            overall_best_rank = Some(match overall_best_rank {
+                Some(old) => old.min(r),
+                None => r,
+            });
+        }
+        if !e.source_label.trim().is_empty() {
+            *platform_counts.entry(e.source_label.trim().to_string()).or_insert(0) += 1;
+        }
+        if !e.topic_group.trim().is_empty() {
+            *topic_counts.entry(e.topic_group.trim().to_string()).or_insert(0) += 1;
+        }
+    }
+
+    let mut daily_series = Vec::with_capacity(bucket_order.len());
+    let mut active_days = 0usize;
+    let mut peak_date = String::new();
+    let mut peak_count = 0usize;
+    for d in &bucket_order {
+        let (cnt, br, sum_sc, max_sc) = by_date.get(d).copied().unwrap_or((0, None, 0.0, 0.0));
+        if cnt > 0 {
+            active_days += 1;
+            if cnt >= peak_count {
+                peak_count = cnt;
+                peak_date = d.clone();
+            }
+        }
+        let avg_score = if cnt > 0 {
+            ((sum_sc / cnt as f64) * 10.0).round() / 10.0
+        } else {
+            0.0
+        };
+        daily_series.push(serde_json::json!({
+            "date": d,
+            "short_date": &d[5..],
+            "count": cnt,
+            "best_rank": br,
+            "avg_score": avg_score,
+            "max_score": (max_sc * 10.0).round() / 10.0,
+        }));
+    }
+
+    let recent_len = (bucket_order.len() / 3).clamp(1, 3);
+    let split_idx = bucket_order.len().saturating_sub(recent_len);
+    let recent_sum: usize = bucket_order[split_idx..]
+        .iter()
+        .map(|d| by_date.get(d).map(|v| v.0).unwrap_or(0))
+        .sum();
+    let earlier_days = split_idx.max(1);
+    let earlier_sum: usize = bucket_order[..split_idx]
+        .iter()
+        .map(|d| by_date.get(d).map(|v| v.0).unwrap_or(0))
+        .sum();
+    let recent_avg = recent_sum as f64 / recent_len as f64;
+    let earlier_avg = earlier_sum as f64 / earlier_days as f64;
+
+    let lifecycle = if entries.is_empty() {
+        "暂无数据"
+    } else if active_days == 1 && recent_sum == entries.len() {
+        "突发新热点"
+    } else if recent_sum >= 2 && recent_avg >= (earlier_avg * 1.5).max(0.8) {
+        "爆发上升"
+    } else if active_days >= 3 && recent_avg >= earlier_avg * 0.7 {
+        "持续发酵"
+    } else if earlier_sum > 0 && recent_avg < earlier_avg * 0.5 {
+        "热度回落"
+    } else if entries.len() >= 3 {
+        "高热趋稳"
+    } else {
+        "偶发提及"
+    };
+
+    let mut top_platforms: Vec<(String, usize)> = platform_counts.into_iter().collect();
+    top_platforms.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    top_platforms.truncate(6);
+
+    let mut top_topics: Vec<(String, usize)> = topic_counts.into_iter().collect();
+    top_topics.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    top_topics.truncate(6);
+
+    let summary_text = if entries.is_empty() {
+        format!("近 {days} 日暂无匹配归档情报")
+    } else {
+        let rank_desc = overall_best_rank
+            .map(|r| format!("，最高曾登顶热榜 #{r}"))
+            .unwrap_or_default();
+        let peak_desc = if !peak_date.is_empty() {
+            format!("，峰值日 {peak_date}（{peak_count} 条）")
+        } else {
+            String::new()
+        };
+        format!(
+            "近 {days} 日共归档 {} 条相关情报，覆盖 {active_days} 天，当前趋势「{lifecycle}」{peak_desc}{rank_desc}",
+            entries.len()
+        )
+    };
+
+    serde_json::json!({
+        "days": days.clamp(1, 30),
+        "total_entries": entries.len(),
+        "active_days": active_days,
+        "lifecycle": lifecycle,
+        "peak_date": peak_date,
+        "peak_count": peak_count,
+        "best_rank": overall_best_rank,
+        "summary_text": summary_text,
+        "daily_series": daily_series,
+        "top_platforms": top_platforms
+            .into_iter()
+            .map(|(label, count)| serde_json::json!({ "label": label, "count": count }))
+            .collect::<Vec<_>>(),
+        "top_topics": top_topics
+            .into_iter()
+            .map(|(topic, count)| serde_json::json!({ "topic": topic, "count": count }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// 当未启用 AI 时，为历史情报归档专题周报生成结构化纯文本/HTML 降级汇总报告。
+pub fn format_fallback_intel_report(
+    topic_query: &str,
+    days: u32,
+    parse_mode: &str,
+    trend: &serde_json::Value,
+    entries: &[crate::models::RoleIntelArchiveEntry],
+) -> String {
+    let is_html = parse_mode.trim().eq_ignore_ascii_case("html");
+    let esc = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    };
+    let heading = if topic_query.trim().is_empty() {
+        format!("📊 近 {days} 日历史情报专题复盘")
+    } else {
+        format!("📊 「{}」近 {days} 日专题情报周报", topic_query.trim())
+    };
+    let summary_line = trend
+        .get("summary_text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let mut lines = Vec::new();
+    lines.push(if is_html {
+        format!("<b>{}</b>", esc(&heading))
+    } else {
+        heading
+    });
+    if !summary_line.is_empty() {
+        lines.push(if is_html {
+            format!("<i>{}</i>", esc(summary_line))
+        } else {
+            format!("🧭 {summary_line}")
+        });
+    }
+    lines.push(String::new());
+    for (idx, e) in entries.iter().take(25).enumerate() {
+        let rank_tag = e.best_rank.map(|r| format!("🔥#{r} ")).unwrap_or_default();
+        let topic_tag = if e.topic_group.is_empty() {
+            String::new()
+        } else {
+            format!("[{}] ", e.topic_group)
+        };
+        if is_html {
+            let safe_t = esc(&e.title);
+            let line = if e.url.starts_with("http") {
+                format!(
+                    "{}. [{}] {rank_tag}{topic_tag}<a href=\"{}\">{safe_t}</a> ({})",
+                    idx + 1,
+                    esc(&e.date),
+                    esc(&e.url),
+                    esc(&e.source_label)
+                )
+            } else {
+                format!(
+                    "{}. [{}] {rank_tag}{topic_tag}<b>{safe_t}</b> ({})",
+                    idx + 1,
+                    esc(&e.date),
+                    esc(&e.source_label)
+                )
+            };
+            lines.push(line);
+        } else {
+            lines.push(format!(
+                "{}. [{}] {rank_tag}{topic_tag}{} ({})",
+                idx + 1,
+                e.date,
+                e.title,
+                e.source_label
+            ));
+            if !e.url.trim().is_empty() {
+                lines.push(format!("   🔗 {}", e.url.trim()));
+            }
+        }
+    }
+    truncate_telegram_text(&lines.join("\n"), 3800).into_owned()
 }
 
 // ============================================================================
@@ -2649,7 +3742,7 @@ pub fn start_account_role_task(
     trigger: &str,
     slot_key: Option<&str>,
 ) -> AppResult<TaskRecord> {
-    start_account_role_task_with_seed(storage, tasks, role, trigger, slot_key, None)
+    start_account_role_task_with_options(storage, tasks, role, trigger, slot_key, None, None, None)
 }
 
 /// 统一启动账号角色任务（支持由信息收集员接力传入 `seed_context` 供气氛活跃员围绕早报内容暖场）。
@@ -2660,6 +3753,30 @@ pub fn start_account_role_task_with_seed(
     trigger: &str,
     slot_key: Option<&str>,
     seed_context: Option<String>,
+) -> AppResult<TaskRecord> {
+    start_account_role_task_with_options(
+        storage,
+        tasks,
+        role,
+        trigger,
+        slot_key,
+        seed_context,
+        None,
+        None,
+    )
+}
+
+/// 统一启动账号角色任务（完整参数入口：支持接力上下文 `seed_context` 及按定时槽位覆盖 `report_mode` / `ai_analysis_mode`）。
+#[allow(clippy::too_many_arguments)]
+pub fn start_account_role_task_with_options(
+    storage: &Storage,
+    tasks: &Arc<TaskManager>,
+    role: &AccountRoleProfile,
+    trigger: &str,
+    slot_key: Option<&str>,
+    seed_context: Option<String>,
+    report_mode_override: Option<String>,
+    ai_analysis_mode_override: Option<String>,
 ) -> AppResult<TaskRecord> {
     if is_role_task_running(storage, &role.id) {
         return Err(AppError::bad_request(format!(
@@ -2907,6 +4024,8 @@ pub fn start_account_role_task_with_seed(
                 trigger: trigger.to_string(),
                 draft_id: None,
                 seed_context,
+                report_mode_override: None,
+                ai_analysis_mode_override: None,
             };
             let cfg_val = serde_json::to_value(cfg)
                 .map_err(|e| AppError::internal(format!("序列化活跃角色配置失败: {e}")))?;
@@ -2921,22 +4040,32 @@ pub fn start_account_role_task_with_seed(
                 && role.collector_web_urls.is_empty()
                 && role.collector_tg_channels.is_empty()
                 && role.collector_hotlist_platforms.is_empty()
+                && role.collector_search_queries.is_empty()
+                && role.collector_standalone_platforms.is_empty()
             {
                 return Err(AppError::bad_request(
-                    "每日信息收集员至少需要配置 1 个信息来源（全网热榜 / RSS / 网页或 Telegram 源频道）",
+                    "每日信息收集员至少需要配置 1 个信息来源（全网热榜 / 主动联网搜索 / RSS / 网页或 Telegram 源频道）",
                 ));
             }
             let total = role.target_groups.len();
+            let mode_badge = match report_mode_override.as_deref() {
+                Some("daily") => "·日汇总",
+                Some("current") => "·热榜",
+                Some("incremental") => "·增量",
+                _ => "",
+            };
             let cfg = RoleTaskConfig {
                 role_id: role.id.clone(),
                 account_ids: healthy_ids,
                 trigger: trigger.to_string(),
                 draft_id: None,
                 seed_context: None,
+                report_mode_override,
+                ai_analysis_mode_override,
             };
             let cfg_val = serde_json::to_value(cfg)
                 .map_err(|e| AppError::internal(format!("序列化信息收集角色配置失败: {e}")))?;
-            let name = format!("{prefix} 简报·{}", role.name);
+            let name = format!("{prefix} 简报·{}{mode_badge}", role.name);
             tasks.start_task(name, TaskKind::RoleDigest, cfg_val, total)?
         }
         other => {
@@ -3126,6 +4255,8 @@ pub fn start_publish_digest_draft_task(
         trigger: "draft_publish".to_string(),
         draft_id: Some(draft.id.clone()),
         seed_context: None,
+        report_mode_override: None,
+        ai_analysis_mode_override: None,
     };
     let cfg_val = serde_json::to_value(cfg)
         .map_err(|e| AppError::internal(format!("序列化草稿发布任务失败: {e}")))?;
@@ -4173,10 +5304,27 @@ pub(super) async fn run_role_digest(
             return;
         }
     };
-    let Some(role) = mgr.storage.get_account_role(&cfg.role_id).ok().flatten() else {
+    let Some(mut role) = mgr.storage.get_account_role(&cfg.role_id).ok().flatten() else {
         mgr.finish_worker(task, "异常结束", "关联的信息收集角色方案已不存在或被删除");
         return;
     };
+    // 应用分时段差异化覆盖策略（如早报 @daily、盘中 @incremental、晚间 @daily:sentiment）
+    if let Some(rm) = cfg
+        .report_mode_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| matches!(*s, "incremental" | "current" | "daily"))
+    {
+        role.collector_report_mode = rm.to_string();
+    }
+    if let Some(am) = cfg
+        .ai_analysis_mode_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| matches!(*s, "digest" | "sentiment" | "trend" | "translate_zh"))
+    {
+        role.collector_ai_analysis_mode = am.to_string();
+    }
 
     let settings = mgr.storage.get_settings().unwrap_or_default();
     let all_accounts = mgr.storage.list_accounts().unwrap_or_default();
@@ -4227,7 +5375,7 @@ pub(super) async fn run_role_digest(
             task.total = target_groups.len();
             mgr.save_task_snapshot(task);
 
-            let (raw_items, warnings) = collect_role_sources(
+            let outcome = collect_role_sources_ex(
                 &role,
                 &settings,
                 &mgr.storage,
@@ -4235,11 +5383,14 @@ pub(super) async fn run_role_digest(
                 cancel,
             )
             .await;
+            let raw_items = outcome.items;
+            let standalone_items = outcome.standalone_items;
+            let warnings = outcome.warnings;
             if cancel.is_cancelled() {
                 mgr.finish_worker(task, "已停止", "信息收集在采集阶段已手动停止");
                 return;
             }
-            if raw_items.is_empty() {
+            if raw_items.is_empty() && standalone_items.is_empty() {
                 let warn_hint = if warnings.is_empty() {
                     String::new()
                 } else {
@@ -4258,15 +5409,43 @@ pub(super) async fn run_role_digest(
                 return;
             }
 
-            // 按 TrendRadar 三种推送模式（incremental 增量 / current 当前在榜 / daily 当日汇总）挑选待发资讯
+            // 按 TrendRadar 三种推送模式（incremental 增量 / current 当前在榜 / daily 当日汇总）挑选待发资讯，并注入排名演化轨迹
             let seen_set = mgr
                 .storage
                 .get_role_digest_seen_set(&role.id)
                 .unwrap_or_default();
             let total_collected = raw_items.len();
             let (items, new_cnt, dedup_skipped) =
-                select_collector_report_items(&role, &mgr.storage, raw_items, &seen_set, true);
-            if items.is_empty() {
+                select_collector_report_items(&role, &mgr.storage, raw_items.clone(), &seen_set, true);
+
+            // 将本轮当日池中的最新高热记录沉淀至 30 日历史情报归档库（即使 incremental 跳过群发也完整沉淀趋势数据）
+            let archive_today = Local::now().format("%Y-%m-%d").to_string();
+            let archive_pairs: Vec<(String, CollectedInfoItem)> = mgr
+                .storage
+                .get_role_daily_pool_entries(&role.id, &archive_today)
+                .into_iter()
+                .map(|ent| {
+                    let mut it = ent.item;
+                    it.rank = ent.best_rank.or(it.rank);
+                    it.prev_rank = ent.prev_rank;
+                    if let (Some(pr), Some(cr)) = (ent.prev_rank, ent.last_rank.or(it.rank)) {
+                        it.rank_delta = Some(pr as i32 - cr as i32);
+                    }
+                    it.appearances = ent.appearances.max(1);
+                    it.first_seen_at = ent.first_seen_at;
+                    (ent.fingerprint, it)
+                })
+                .collect();
+            if !archive_pairs.is_empty() {
+                let _ = mgr.storage.record_role_intel_archive(
+                    &role.id,
+                    &role.name,
+                    &archive_today,
+                    &archive_pairs,
+                );
+            }
+
+            if items.is_empty() && standalone_items.is_empty() {
                 let msg = format!(
                     "增量监控模式：本轮采集到 {total_collected} 条资讯均已在近 7 日简报中发布，静默跳过防刷屏"
                 );
@@ -4278,6 +5457,20 @@ pub(super) async fn run_role_digest(
                 mgr.finish_worker(task, "已完成", &msg);
                 return;
             }
+            // incremental 模式下若主关注零新增，仍保持静默跳过（不因底部大盘风向标无谓刷屏）
+            if items.is_empty() && role.collector_report_mode.trim().eq_ignore_ascii_case("incremental") {
+                let msg = format!(
+                    "增量监控模式：本轮主关注主题采集 {total_collected} 条均已发送（历史趋势已归档），静默跳过防刷屏"
+                );
+                let _ = mgr.storage.update_account_role_in_place(&role.id, |r| {
+                    r.last_status = msg.clone();
+                    r.updated_at = now_str();
+                });
+                mgr.append_log("-", "每日信息收集", "跳过", &format!("角色「{}」：{msg}", role.name));
+                mgr.finish_worker(task, "已完成", &msg);
+                return;
+            }
+
             let fps: Vec<String> = items.iter().map(collected_item_fingerprint).collect();
             let icnt = items.len();
             let mode_zh = match role.collector_report_mode.trim() {
@@ -4293,7 +5486,8 @@ pub(super) async fn run_role_digest(
             };
             mgr.save_task_snapshot(task);
 
-            let (dtext, uai, anote) = compose_role_digest_text(&role, &settings, &items).await;
+            let (dtext, uai, anote) =
+                compose_role_digest_text_ex(&role, &settings, &items, &standalone_items).await;
             if cancel.is_cancelled() {
                 mgr.finish_worker(task, "已停止", "信息收集在整理阶段已手动停止");
                 return;

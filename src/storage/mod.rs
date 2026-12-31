@@ -3310,6 +3310,13 @@ impl Storage {
         ROLE_DAILY_POOL_LOCK.get_or_init(|| std::sync::Mutex::new(()))
     }
 
+    /// 全局互斥锁：协调 30 日历史情报归档库（站内检索 / 话题热度走势 / AI 专题周报）。
+    pub(crate) fn role_intel_archive_lock() -> &'static std::sync::Mutex<()> {
+        static ROLE_INTEL_ARCHIVE_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        ROLE_INTEL_ARCHIVE_LOCK.get_or_init(|| std::sync::Mutex::new(()))
+    }
+
     /// 全局互斥锁：协调持久化 Bot 双向客服对话消息读写与清理。
     pub(crate) fn bot_chat_messages_lock() -> &'static std::sync::Mutex<()> {
         static BOT_CHAT_MESSAGES_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
@@ -5060,6 +5067,7 @@ impl Storage {
         if deleted {
             let _ = self.clear_role_digest_seen(want);
             let _ = self.clear_role_daily_pool(want);
+            let _ = self.clear_role_intel_archive(want);
             let _ = self.clear_role_engage_memory(want);
             let _ = self.clear_role_invite_ledger(want);
             let _ = self.delete_role_digest_drafts_for_role(want);
@@ -5253,27 +5261,66 @@ impl Storage {
             bucket.date = today.to_string();
             bucket.entries.clear();
         }
+        let now_hm = chrono::Local::now().format("%H:%M").to_string();
         for (fp, it) in items_with_fp {
             if fp.trim().is_empty() {
                 continue;
             }
             if let Some(pos) = bucket.entries.iter().position(|e| e.fingerprint == *fp) {
-                bucket.entries[pos].appearances = bucket.entries[pos].appearances.saturating_add(1);
+                let ent = &mut bucket.entries[pos];
+                ent.appearances = ent.appearances.saturating_add(1);
                 if let Some(r_new) = it.rank {
-                    bucket.entries[pos].best_rank = Some(match bucket.entries[pos].best_rank {
+                    ent.prev_rank = ent.last_rank;
+                    ent.last_rank = Some(r_new);
+                    ent.best_rank = Some(match ent.best_rank {
                         Some(r_old) => r_old.min(r_new),
                         None => r_new,
                     });
+                    if ent.rank_history.last().map(|(_, r)| *r) != Some(r_new)
+                        || ent.rank_history.is_empty()
+                    {
+                        ent.rank_history.push((now_hm.clone(), r_new));
+                        if ent.rank_history.len() > 12 {
+                            let drop_n = ent.rank_history.len() - 12;
+                            ent.rank_history.drain(0..drop_n);
+                        }
+                    }
                 }
-                if it.hot_score >= bucket.entries[pos].item.hot_score {
-                    bucket.entries[pos].item = it.clone();
+                if ent.first_seen_at.is_empty() {
+                    ent.first_seen_at = now_hm.clone();
+                }
+                if it.hot_score >= ent.item.hot_score || ent.item.summary.is_empty() {
+                    let mut updated = it.clone();
+                    updated.first_seen_at = ent.first_seen_at.clone();
+                    updated.appearances = ent.appearances;
+                    updated.prev_rank = ent.prev_rank;
+                    if let (Some(pr), Some(cr)) = (ent.prev_rank, it.rank) {
+                        updated.rank_delta = Some(pr as i32 - cr as i32);
+                    }
+                    ent.item = updated;
                 }
             } else {
+                let mut stored_item = it.clone();
+                let first_hm = if stored_item.first_seen_at.trim().is_empty() {
+                    now_hm.clone()
+                } else {
+                    stored_item.first_seen_at.clone()
+                };
+                stored_item.first_seen_at = first_hm.clone();
+                stored_item.appearances = stored_item.appearances.max(1);
+                let rank_history = it
+                    .rank
+                    .map(|r| vec![(first_hm.clone(), r)])
+                    .unwrap_or_default();
                 bucket.entries.push(crate::models::RoleDailyPoolEntry {
                     fingerprint: fp.clone(),
                     appearances: 1,
                     best_rank: it.rank,
-                    item: it.clone(),
+                    prev_rank: None,
+                    last_rank: it.rank,
+                    first_seen_at: first_hm,
+                    rank_history,
+                    item: stored_item,
                 });
             }
         }
@@ -5309,6 +5356,231 @@ impl Storage {
             let raw = serde_json::to_string(&map)
                 .map_err(|e| AppError::internal(format!("序列化每日资讯快照池失败: {e}")))?;
             self.set_meta_value("role_digest_daily_pool_json", &raw)?;
+        }
+        Ok(removed)
+    }
+
+    // ---- 信息收集员 30 日历史情报归档库（站内检索 / 话题趋势 / AI 专题周报） ----
+    const ROLE_INTEL_ARCHIVE_RETENTION_DAYS: i64 = 30;
+    const MAX_ROLE_INTEL_ARCHIVE_ENTRIES: usize = 1_500;
+
+    fn load_role_intel_archive_unlocked(&self) -> Vec<crate::models::RoleIntelArchiveEntry> {
+        let Some(raw) = self
+            .get_meta_value("role_intel_archive_json")
+            .ok()
+            .flatten()
+        else {
+            return Vec::new();
+        };
+        serde_json::from_str::<Vec<crate::models::RoleIntelArchiveEntry>>(&raw).unwrap_or_default()
+    }
+
+    /// 归档一轮信息收集条目至 30 日历史情报库（按 `role_id + date + fingerprint` 幂等合并累计在榜次数与最佳名次）。
+    pub fn record_role_intel_archive(
+        &self,
+        role_id: &str,
+        role_name: &str,
+        date: &str,
+        items_with_fp: &[(String, crate::models::CollectedInfoItem)],
+    ) -> AppResult<usize> {
+        let rid = role_id.trim();
+        if rid.is_empty() || items_with_fp.is_empty() {
+            return Ok(0);
+        }
+        let _guard = Self::role_intel_archive_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cutoff_date = (chrono::Local::now()
+            - chrono::Duration::days(Self::ROLE_INTEL_ARCHIVE_RETENTION_DAYS))
+        .format("%Y-%m-%d")
+        .to_string();
+        let now_s = now_str();
+        let mut list = self.load_role_intel_archive_unlocked();
+        list.retain(|e| e.date.as_str() >= cutoff_date.as_str());
+
+        let mut upserted = 0usize;
+        for (fp, it) in items_with_fp {
+            if fp.trim().is_empty() || it.title.trim().is_empty() {
+                continue;
+            }
+            if let Some(pos) = list
+                .iter()
+                .position(|e| e.role_id == rid && e.date == date && e.fingerprint == *fp)
+            {
+                let ent = &mut list[pos];
+                ent.role_name = role_name.to_string();
+                ent.appearances = ent.appearances.saturating_add(1).max(it.appearances);
+                if let Some(r) = it.rank {
+                    ent.best_rank = Some(match ent.best_rank {
+                        Some(old) => old.min(r),
+                        None => r,
+                    });
+                    ent.last_rank = Some(r);
+                }
+                if it.rank_delta.is_some() {
+                    ent.rank_delta = it.rank_delta;
+                }
+                if it.hot_score > ent.hot_score {
+                    ent.hot_score = it.hot_score;
+                }
+                if it.cross_source_count > ent.cross_source_count {
+                    ent.cross_source_count = it.cross_source_count;
+                }
+                if ent.topic_group.is_empty() && !it.topic_group.is_empty() {
+                    ent.topic_group = it.topic_group.clone();
+                }
+                if ent.summary.is_empty() && !it.summary.is_empty() {
+                    ent.summary = it.summary.chars().take(280).collect();
+                }
+                if it.ai_relevance_score.is_some() {
+                    ent.ai_relevance_score = it.ai_relevance_score;
+                }
+                ent.last_seen_at = now_s.clone();
+            } else {
+                list.push(crate::models::RoleIntelArchiveEntry {
+                    id: format!("intel_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+                    role_id: rid.to_string(),
+                    role_name: role_name.to_string(),
+                    date: date.to_string(),
+                    fingerprint: fp.clone(),
+                    source_kind: it.source_kind.clone(),
+                    source_label: it.source_label.chars().take(64).collect(),
+                    topic_group: it.topic_group.chars().take(48).collect(),
+                    title: it.title.chars().take(180).collect(),
+                    summary: it.summary.chars().take(280).collect(),
+                    url: it.url.chars().take(400).collect(),
+                    best_rank: it.rank,
+                    last_rank: it.rank,
+                    rank_delta: it.rank_delta,
+                    hot_value: it.hot_value.chars().take(40).collect(),
+                    hot_score: it.hot_score,
+                    cross_source_count: it.cross_source_count.max(1),
+                    appearances: it.appearances.max(1),
+                    ai_relevance_score: it.ai_relevance_score,
+                    first_seen_at: now_s.clone(),
+                    last_seen_at: now_s.clone(),
+                });
+            }
+            upserted += 1;
+        }
+
+        if list.len() > Self::MAX_ROLE_INTEL_ARCHIVE_ENTRIES {
+            list.sort_by(|a, b| {
+                b.date
+                    .cmp(&a.date)
+                    .then_with(|| {
+                        b.hot_score
+                            .partial_cmp(&a.hot_score)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .then_with(|| b.last_seen_at.cmp(&a.last_seen_at))
+            });
+            list.truncate(Self::MAX_ROLE_INTEL_ARCHIVE_ENTRIES);
+        }
+        let raw = serde_json::to_string(&list)
+            .map_err(|e| AppError::internal(format!("序列化历史情报归档库失败: {e}")))?;
+        self.set_meta_value("role_intel_archive_json", &raw)?;
+        Ok(upserted)
+    }
+
+    /// 检索近 `days` 天内的历史情报归档记录（支持 RBAC 角色隔离 + 关键词/角色/来源/主题多维筛选）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_role_intel_archive(
+        &self,
+        allowed_role_ids: Option<&HashSet<String>>,
+        role_id: Option<&str>,
+        q: Option<&str>,
+        source_kind: Option<&str>,
+        topic_group: Option<&str>,
+        days: u32,
+        limit: usize,
+    ) -> AppResult<Vec<crate::models::RoleIntelArchiveEntry>> {
+        let _guard = Self::role_intel_archive_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cutoff_date = (chrono::Local::now()
+            - chrono::Duration::days(i64::from(days.clamp(1, 30).saturating_sub(1))))
+        .format("%Y-%m-%d")
+        .to_string();
+        let rid_filter = role_id.map(str::trim).filter(|s| !s.is_empty());
+        let kw_lower = q
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        let sk_filter = source_kind
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+        let tg_filter = topic_group
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+
+        let mut list = self.load_role_intel_archive_unlocked();
+        list.retain(|e| {
+            if e.date.as_str() < cutoff_date.as_str() {
+                return false;
+            }
+            if let Some(allowed) = allowed_role_ids {
+                if !allowed.contains(&e.role_id) {
+                    return false;
+                }
+            }
+            if let Some(rid) = rid_filter {
+                if e.role_id != rid {
+                    return false;
+                }
+            }
+            if let Some(sk) = sk_filter {
+                if !e.source_kind.eq_ignore_ascii_case(sk) {
+                    return false;
+                }
+            }
+            if let Some(tg) = tg_filter {
+                if !e.topic_group.eq_ignore_ascii_case(tg) {
+                    return false;
+                }
+            }
+            if let Some(ref kw) = kw_lower {
+                let hit = e.title.to_ascii_lowercase().contains(kw)
+                    || e.summary.to_ascii_lowercase().contains(kw)
+                    || e.topic_group.to_ascii_lowercase().contains(kw)
+                    || e.source_label.to_ascii_lowercase().contains(kw)
+                    || e.role_name.to_ascii_lowercase().contains(kw);
+                if !hit {
+                    return false;
+                }
+            }
+            true
+        });
+        list.sort_by(|a, b| {
+            b.date
+                .cmp(&a.date)
+                .then_with(|| {
+                    b.hot_score
+                        .partial_cmp(&a.hot_score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| b.last_seen_at.cmp(&a.last_seen_at))
+        });
+        list.truncate(limit.clamp(1, 500));
+        Ok(list)
+    }
+
+    pub fn clear_role_intel_archive(&self, role_id: &str) -> AppResult<usize> {
+        let want = role_id.trim();
+        if want.is_empty() {
+            return Ok(0);
+        }
+        let _guard = Self::role_intel_archive_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut list = self.load_role_intel_archive_unlocked();
+        let before = list.len();
+        list.retain(|e| e.role_id != want);
+        let removed = before.saturating_sub(list.len());
+        if removed > 0 {
+            let raw = serde_json::to_string(&list)
+                .map_err(|e| AppError::internal(format!("序列化历史情报归档库失败: {e}")))?;
+            self.set_meta_value("role_intel_archive_json", &raw)?;
         }
         Ok(removed)
     }

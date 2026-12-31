@@ -3662,6 +3662,203 @@ pub async fn fetch_public_url_text_bounded(
     Ok((final_url, String::from_utf8_lossy(&buf).into_owned()))
 }
 
+/// 带 SSRF 校验与有界响应读取的公网 JSON POST 请求（供 Tavily / Serper 等外部联网搜索引擎复用）。
+pub async fn post_public_json_bounded(
+    settings: &AppSettings,
+    raw_url: &str,
+    extra_headers: &[(&str, &str)],
+    payload: &serde_json::Value,
+    timeout_secs: u64,
+    label: &str,
+) -> AppResult<serde_json::Value> {
+    let url = raw_url.trim();
+    validate_webhook_url(url)?;
+    validate_webhook_resolved_ips(url).await?;
+    let client = build_http_client_for_url(settings, url)?;
+    let mut req = client.post(url).json(payload);
+    for (k, v) in extra_headers {
+        if k.chars().any(|c| c.is_control()) || v.chars().any(|c| c.is_control()) {
+            return Err(AppError::bad_request(format!("{label} 请求头包含非法控制字符")));
+        }
+        req = req.header(*k, *v);
+    }
+    let secs = timeout_secs.clamp(5, 45);
+    let resp = tokio::time::timeout(Duration::from_secs(secs), req.send())
+        .await
+        .map_err(|_| AppError::bad_request(format!("{label} 请求超时 ({secs}s)")))?
+        .map_err(|e| AppError::bad_request(format!("{label} 请求失败: {}", e.without_url())))?;
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let snippet = read_bounded_error_snippet(resp, 140).await;
+        return Err(AppError::bad_request(format!("{label} HTTP {code}: {snippet}")));
+    }
+    read_bounded_json(resp, label, 15).await
+}
+
+/// AI 语义兴趣筛选对单条资讯的打分结果。
+#[derive(Debug, Clone)]
+pub struct AiFilterScore {
+    pub idx: usize,
+    pub score: f64,
+    pub topic: String,
+    pub reason: String,
+}
+
+/// 借助 OpenAI 兼容大模型按自然语言「AI 兴趣画像」对候选资讯批量语义打分（分块每批 30 条，最多 120 条）。
+pub async fn score_collected_items_with_ai(
+    settings: &AppSettings,
+    interests: &str,
+    min_score: f64,
+    items: &[crate::models::CollectedInfoItem],
+) -> AppResult<Vec<AiFilterScore>> {
+    if !settings.translate_enabled {
+        return Err(AppError::bad_request("系统设置未启用 AI 大模型引擎"));
+    }
+    if settings.translate_provider.trim().eq_ignore_ascii_case("deepl") {
+        return Err(AppError::bad_request("AI 语义兴趣筛选需配置 OpenAI 兼容模型"));
+    }
+    let clean_interests: String = interests.trim().chars().take(2000).collect();
+    if clean_interests.is_empty() || items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let api_url_owned = resolve_openai_chat_completions_url(settings.translate_api_url.trim());
+    let api_url = api_url_owned.as_str();
+    if api_url.is_empty() {
+        return Err(AppError::bad_request("未配置 OpenAI 兼容 API 地址"));
+    }
+    validate_webhook_url(api_url)?;
+    let api_key = settings.translate_api_key.trim();
+    if api_key.chars().any(|c| c.is_control()) {
+        return Err(AppError::bad_request("AI API Key 不能包含换行或控制字符"));
+    }
+    validate_webhook_resolved_ips(api_url).await?;
+
+    let model = if settings.translate_model.trim().is_empty() {
+        "gpt-4o-mini"
+    } else {
+        settings.translate_model.trim()
+    };
+    let threshold = min_score.clamp(0.0, 1.0);
+    let client = build_http_client_for_url(settings, api_url)?;
+    let mut results: Vec<AiFilterScore> = Vec::new();
+    let capped = &items[..items.len().min(120)];
+
+    for (chunk_idx, chunk) in capped.chunks(30).enumerate() {
+        let base_offset = chunk_idx * 30;
+        let mut lines = String::new();
+        for (local_i, it) in chunk.iter().enumerate() {
+            let t: String = it.title.trim().chars().take(140).collect();
+            let s: String = it.summary.trim().chars().take(160).collect();
+            let src: String = it.source_label.trim().chars().take(36).collect();
+            if s.is_empty() || s.eq_ignore_ascii_case(&t) {
+                lines.push_str(&format!("[{}] ({}) {}\n", local_i, src, t));
+            } else {
+                lines.push_str(&format!("[{}] ({}) {} — {}\n", local_i, src, t, s));
+            }
+        }
+        let sys_prompt = format!(
+            "你是资深情报筛选编辑。请根据用户的【自然语言兴趣画像】，对下方编号 0..{} 的候选资讯逐条评估语义相关度（0.00 到 1.00）。\n\
+评分标准：\n\
+- 0.85–1.00：核心直接命中用户高度关注方向或突发重大动态；\n\
+- 0.60–0.84：明确相关且有参考价值；\n\
+- 0.30–0.59：弱相关或泛行业背景；\n\
+- 0.00–0.29：无关、软广、营销噪音或命中用户明确排除偏好。\n\
+输出要求：仅输出严格 JSON 数组，严禁任何解释文字或 Markdown 围栏；只需输出相关度 >= {:.2} 的条目，每项格式为：\n\
+{{\"idx\": 编号整数, \"score\": 0.0到1.0小数, \"topic\": \"2-8字简短主题分类\", \"reason\": \"20字内命中理由\"}}。\n\
+若本批均不相关，输出空数组 []。",
+            chunk.len().saturating_sub(1),
+            (threshold - 0.05).max(0.0)
+        );
+        let user_prompt = format!(
+            "【用户兴趣画像】\n{clean_interests}\n\n【候选资讯列表】\n{lines}"
+        );
+        let payload = json!({
+            "model": model,
+            "temperature": 0.15,
+            "max_tokens": 1400,
+            "messages": [
+                { "role": "system", "content": sys_prompt },
+                { "role": "user", "content": user_prompt }
+            ]
+        });
+        let mut req = client.post(api_url).json(&payload);
+        if !api_key.is_empty() {
+            req = req.bearer_auth(api_key);
+        }
+        let resp = tokio::time::timeout(Duration::from_secs(30), req.send())
+            .await
+            .map_err(|_| AppError::bad_request("AI 语义筛选请求超时 (30s)"))?
+            .map_err(|e| AppError::bad_request(format!("AI 语义筛选请求失败: {}", e.without_url())))?;
+        if !resp.status().is_success() {
+            let code = resp.status().as_u16();
+            let snippet = read_bounded_error_snippet(resp, 120).await;
+            return Err(AppError::bad_request(format!(
+                "AI 语义筛选返回 HTTP {code}: {snippet}"
+            )));
+        }
+        let val = read_bounded_json(resp, "AI 语义筛选响应", 15).await?;
+        let Some(text) = extract_openai_message_text(&val) else {
+            continue;
+        };
+        let mut scan_offset = 0usize;
+        let mut parsed_arr: Option<Vec<serde_json::Value>> = None;
+        for _ in 0..8 {
+            let Some((slice, next_off)) = extract_balanced_json_array_from(&text, scan_offset)
+            else {
+                break;
+            };
+            scan_offset = next_off;
+            if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(slice) {
+                parsed_arr = Some(arr);
+                break;
+            }
+        }
+        let Some(arr) = parsed_arr else {
+            continue;
+        };
+        for entry in arr {
+            let Some(local_idx) = entry.get("idx").and_then(|v| v.as_u64()).map(|n| n as usize) else {
+                continue;
+            };
+            if local_idx >= chunk.len() {
+                continue;
+            }
+            let Some(raw_score) = entry.get("score").and_then(|v| v.as_f64()) else {
+                continue;
+            };
+            if !raw_score.is_finite() {
+                continue;
+            }
+            let score = (raw_score.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+            let topic: String = entry
+                .get("topic")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(24)
+                .collect();
+            let reason: String = entry
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(64)
+                .collect();
+            results.push(AiFilterScore {
+                idx: base_offset + local_idx,
+                score,
+                topic,
+                reason,
+            });
+        }
+    }
+    Ok(results)
+}
+
 /// 借助 OpenAI 兼容大模型为「气氛活跃员」生成贴合群聊近期上下文的拟人接话内容（严格规避 AI 腔与重复话术）。
 pub async fn generate_role_group_chat_reply(
     settings: &AppSettings,
@@ -3774,7 +3971,8 @@ pub async fn generate_role_group_chat_reply(
     Ok(trimmed.chars().take(600).collect())
 }
 
-/// 借助 OpenAI 兼容大模型将「每日信息收集员」抓取的 RSS / 网页 / 热榜 / Telegram 源频道素材提炼整理成可直接发布的群日报或舆情研判报告。
+/// 借助 OpenAI 兼容大模型将「每日信息收集员」抓取的 RSS / 网页 / 热榜 / 联网搜索 / Telegram 源频道素材提炼整理成可直接发布的群日报或舆情研判报告。
+#[allow(clippy::too_many_arguments)]
 pub async fn generate_role_daily_digest(
     settings: &AppSettings,
     persona_prompt: &str,
@@ -3783,6 +3981,7 @@ pub async fn generate_role_daily_digest(
     parse_mode: &str,
     analysis_mode: &str,
     items: &[crate::models::CollectedInfoItem],
+    standalone_items: &[crate::models::CollectedInfoItem],
 ) -> AppResult<String> {
     if !settings.translate_enabled {
         return Err(AppError::bad_request("系统设置未启用 AI 大模型引擎"));
@@ -3790,7 +3989,7 @@ pub async fn generate_role_daily_digest(
     if settings.translate_provider.trim().eq_ignore_ascii_case("deepl") {
         return Err(AppError::bad_request("AI 每日简报整理需配置 OpenAI 兼容模型"));
     }
-    if items.is_empty() {
+    if items.is_empty() && standalone_items.is_empty() {
         return Err(AppError::bad_request("暂无可整理的采集素材"));
     }
     let api_url_owned = resolve_openai_chat_completions_url(settings.translate_api_url.trim());
@@ -3819,13 +4018,13 @@ pub async fn generate_role_daily_digest(
 
     let mode_instruction = match analysis_mode.trim().to_ascii_lowercase().as_str() {
         "sentiment" => "【研判模式：舆情情绪与影响分析】\n\
-请按主题分板块输出，并在每条核心动态后附带情绪与影响标签（如「🟢 利好」「🔴 利空」「⚪ 中性」及 1 句简明影响判断），文末增加「📊 整体舆情风向」2–3 句总结；优先突出高热度、多源共振与 🆕 新增异动事件。",
+请按主题分板块输出，并在每条核心动态后附带情绪与影响标签（如「🟢 利好」「🔴 利空」「⚪ 中性」及 1 句简明影响判断），文末增加「📊 整体舆情风向」2–3 句总结；优先突出高热度、名次飙升（🚀）、多源共振与 🆕 新增异动事件。",
         "trend" => "【研判模式：趋势脉络与跨源共振】\n\
-请提炼今日最值得关注的核心主线（按主题分板块），重点标出在多个平台/渠道同时出现的「跨源共振」大事件与榜首高位热点（🔥），给出「🔎 趋势观察与后续关注点」，避免流水账式罗列。",
+请提炼今日最值得关注的核心主线（按主题分板块），重点标出在多个平台/渠道同时出现的「跨源共振」大事件、名次急速飙升（🚀）与持续在榜热点，给出「🔎 趋势观察与后续关注点」，避免流水账式罗列。",
         "translate_zh" => "【研判模式：外文情报精译中文】\n\
 请将所有英文/外文资讯标题与核心要点精准、地道地翻译为简体中文（关键专有名词可在括号内保留原文），保留原文链接，按重要性与主题分组排版，便于中文社群快速阅读。",
         _ => "【研判模式：标准早报精选】\n\
-请去重合并同类资讯，若素材包含主题分组（[主题]）则按主题分栏排版，重点突出榜首高位（🔥）、跨源共振与 🆕 新增动态，每条附简短精炼要点点评。",
+请去重合并同类资讯，若素材包含主题分组（[主题]）则按主题分栏排版，重点突出榜首高位（🔥）、名次飙升（🚀）、跨源共振与 🆕 新增动态，每条附简短精炼要点点评。",
     };
 
     let mut sys_parts = vec![format!(
@@ -3868,11 +4067,29 @@ pub async fn generate_role_daily_digest(
                 format!("榜#{r}")
             });
         }
+        if let Some(delta) = it.rank_delta {
+            if delta >= 5 {
+                meta_tags.push(format!("🚀飙升↑{delta}"));
+            } else if delta > 0 {
+                meta_tags.push(format!("📈↑{delta}"));
+            } else if delta < 0 {
+                meta_tags.push(format!("📉↓{}", delta.abs()));
+            }
+        }
         if it.is_new {
             meta_tags.push("🆕新增".to_string());
         }
+        if it.appearances >= 2 {
+            meta_tags.push(format!("在榜×{}", it.appearances));
+        }
+        if !it.first_seen_at.trim().is_empty() {
+            meta_tags.push(format!("首见{}", it.first_seen_at.trim()));
+        }
         if it.cross_source_count >= 2 {
             meta_tags.push(format!("跨源×{}", it.cross_source_count));
+        }
+        if let Some(ai_s) = it.ai_relevance_score {
+            meta_tags.push(format!("AI相关:{ai_s:.2}"));
         }
         if it.hot_score > 0.0 {
             meta_tags.push(format!("综合分:{:.1}", it.hot_score));
@@ -3893,6 +4110,9 @@ pub async fn generate_role_daily_digest(
             meta_suffix,
             if title.is_empty() { "无标题动态" } else { &title }
         ));
+        if !it.ai_reason.trim().is_empty() {
+            material.push_str(&format!("   AI筛选注记: {}\n", it.ai_reason.trim()));
+        }
         if !summary.is_empty() {
             material.push_str(&format!("   摘要: {summary}\n"));
         }
@@ -3904,13 +4124,34 @@ pub async fn generate_role_daily_digest(
         }
     }
 
+    if !standalone_items.is_empty() {
+        material.push_str(
+            "\n---\n【独立全网大盘风向标（不受关键词/AI 过滤，请在简报末尾附「🌍 全网大盘风向标」简短速览防信息茧房）】\n",
+        );
+        for (idx, it) in standalone_items.iter().take(15).enumerate() {
+            let r_tag = it.rank.map(|r| format!("#{r} ")).unwrap_or_default();
+            let title: String = it.title.trim().chars().take(140).collect();
+            let link_part = if !it.url.trim().is_empty() {
+                format!(" ({})", it.url.trim())
+            } else {
+                String::new()
+            };
+            material.push_str(&format!(
+                "{}. [{}] {r_tag}{}{link_part}\n",
+                idx + 1,
+                it.source_label.trim(),
+                title
+            ));
+        }
+    }
+
     let payload = json!({
         "model": model,
         "temperature": 0.4,
         "max_tokens": 1600,
         "messages": [
             { "role": "system", "content": sys_parts.join("\n\n") },
-            { "role": "user", "content": format!("今天采集到的原始素材如下（共 {} 条）：\n\n{material}", items.len().min(30)) }
+            { "role": "user", "content": format!("今天采集到的原始素材如下（主精选 {} 条，大盘风向标 {} 条）：\n\n{material}", items.len().min(30), standalone_items.len().min(15)) }
         ]
     });
 
@@ -3936,6 +4177,157 @@ pub async fn generate_role_daily_digest(
     let trimmed = content.trim();
     if trimmed.is_empty() {
         return Err(AppError::bad_request("AI 返回了空白日报内容"));
+    }
+    Ok(crate::telegram::parser::truncate_telegram_text(trimmed, 3800).into_owned())
+}
+
+/// 借助 OpenAI 兼容大模型基于近 N 日历史情报归档库与话题生命周期统计，一键生成跨天专题周报/深度复盘报告。
+#[allow(clippy::too_many_arguments)]
+pub async fn summarize_role_intel_archive_with_ai(
+    settings: &AppSettings,
+    topic_query: &str,
+    days: u32,
+    parse_mode: &str,
+    custom_prompt: &str,
+    trend_summary: &str,
+    entries: &[crate::models::RoleIntelArchiveEntry],
+) -> AppResult<String> {
+    if !settings.translate_enabled {
+        return Err(AppError::bad_request("系统设置未启用 AI 大模型引擎"));
+    }
+    if settings.translate_provider.trim().eq_ignore_ascii_case("deepl") {
+        return Err(AppError::bad_request("AI 专题研报生成需配置 OpenAI 兼容模型"));
+    }
+    if entries.is_empty() {
+        return Err(AppError::bad_request("暂无可用于生成专题研报的历史情报记录"));
+    }
+    let api_url_owned = resolve_openai_chat_completions_url(settings.translate_api_url.trim());
+    let api_url = api_url_owned.as_str();
+    if api_url.is_empty() {
+        return Err(AppError::bad_request("未配置 OpenAI 兼容 API 地址"));
+    }
+    validate_webhook_url(api_url)?;
+    let api_key = settings.translate_api_key.trim();
+    if api_key.chars().any(|c| c.is_control()) {
+        return Err(AppError::bad_request("AI API Key 不能包含换行或控制字符"));
+    }
+    validate_webhook_resolved_ips(api_url).await?;
+
+    let model = if settings.translate_model.trim().is_empty() {
+        "gpt-4o-mini"
+    } else {
+        settings.translate_model.trim()
+    };
+    let format_hint = match parse_mode.trim().to_ascii_lowercase().as_str() {
+        "html" => "Telegram HTML 格式（仅可使用 <b>、<i>、<code>、<a href=\"...\">）",
+        "markdown" => "简洁 Markdown 格式（仅使用 *粗体* 与列表）",
+        _ => "清晰纯文本格式（使用 Emoji 图标、分节标题与编号，不要输出 Markdown 星号或 HTML 标签）",
+    };
+    let topic_title = if topic_query.trim().is_empty() {
+        format!("近 {days} 日全量热点专题复盘")
+    } else {
+        format!("「{}」近 {days} 日专题情报周报", topic_query.trim())
+    };
+    let mut sys = format!(
+        "你是资深行业情报分析师。请根据下方跨天归档的历史热点数据，撰写一篇高密度的《{topic_title}》，适合在 Telegram 社群与团队内部直接发布。\n\
+建议结构：\n\
+1. 🧭 一句话核心结论与周期生命周期判断；\n\
+2. 🗓️ 关键事件时间线演进（按日期串起转折节点，突出最高排名与跨源共振）；\n\
+3. 🔥 高频核心议题拆解（合并同类项，提炼实质变化，保留关键原文链接）；\n\
+4. 🔮 后续走势预判与实操关注点。\n\
+要求：篇幅控制在 2800 字以内；输出采用{format_hint}；严禁编造归档中不存在的事实与数字。"
+    );
+    if !custom_prompt.trim().is_empty() {
+        sys.push_str(&format!(
+            "\n\n【附加定制指令】\n{}",
+            custom_prompt.trim().chars().take(1200).collect::<String>()
+        ));
+    }
+
+    let mut material = String::new();
+    if !trend_summary.trim().is_empty() {
+        material.push_str(&format!("【统计生命周期摘要】\n{}\n\n", trend_summary.trim()));
+    }
+    material.push_str("【历史情报归档明细】\n");
+    for (idx, e) in entries.iter().take(45).enumerate() {
+        let rank_tag = e
+            .best_rank
+            .map(|r| format!("最高榜#{r}"))
+            .unwrap_or_default();
+        let topic_tag = if e.topic_group.is_empty() {
+            String::new()
+        } else {
+            format!("主题:{}", e.topic_group)
+        };
+        let meta: Vec<String> = [
+            rank_tag,
+            topic_tag,
+            format!("综合分:{:.1}", e.hot_score),
+            if e.appearances >= 2 {
+                format!("在榜×{}", e.appearances)
+            } else {
+                String::new()
+            },
+            if e.cross_source_count >= 2 {
+                format!("跨源×{}", e.cross_source_count)
+            } else {
+                String::new()
+            },
+        ]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect();
+        material.push_str(&format!(
+            "{}. [{} | {} · {}] ({}) {}\n",
+            idx + 1,
+            e.date,
+            e.source_kind,
+            e.source_label,
+            meta.join(" · "),
+            e.title.chars().take(160).collect::<String>()
+        ));
+        if !e.summary.trim().is_empty() {
+            material.push_str(&format!(
+                "   摘要: {}\n",
+                e.summary.trim().chars().take(240).collect::<String>()
+            ));
+        }
+        if !e.url.trim().is_empty() {
+            material.push_str(&format!("   链接: {}\n", e.url.trim()));
+        }
+    }
+
+    let payload = json!({
+        "model": model,
+        "temperature": 0.35,
+        "max_tokens": 1800,
+        "messages": [
+            { "role": "system", "content": sys },
+            { "role": "user", "content": material }
+        ]
+    });
+    let client = build_http_client_for_url(settings, api_url)?;
+    let mut req = client.post(api_url).json(&payload);
+    if !api_key.is_empty() {
+        req = req.bearer_auth(api_key);
+    }
+    let resp = tokio::time::timeout(Duration::from_secs(40), req.send())
+        .await
+        .map_err(|_| AppError::bad_request("AI 专题周报生成超时 (40s)"))?
+        .map_err(|e| AppError::bad_request(format!("AI 专题周报接口请求失败: {}", e.without_url())))?;
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let snippet = read_bounded_error_snippet(resp, 140).await;
+        return Err(AppError::bad_request(format!(
+            "AI 专题周报接口 HTTP {code}: {snippet}"
+        )));
+    }
+    let val = read_bounded_json(resp, "AI 专题周报响应", 20).await?;
+    let content = extract_openai_message_text(&val)
+        .ok_or_else(|| AppError::bad_request("AI 专题周报接口未返回有效正文"))?;
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::bad_request("AI 返回了空白专题周报内容"));
     }
     Ok(crate::telegram::parser::truncate_telegram_text(trimmed, 3800).into_owned())
 }

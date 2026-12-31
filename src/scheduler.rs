@@ -1858,17 +1858,20 @@ pub fn spawn_scheduler(
                             if cancel_jobs.is_cancelled() || tasks_jobs.is_shutting_down() {
                                 break;
                             }
-                            if let Some(slot_key) =
-                                crate::tasks::workers::role_tasks::find_due_role_schedule_slot(
+                            if let Some((slot_key, slot_spec)) =
+                                crate::tasks::workers::role_tasks::find_due_role_schedule_slot_spec(
                                     &role, now_dt,
                                 )
                             {
-                                match crate::tasks::workers::role_tasks::start_account_role_task(
+                                match crate::tasks::workers::role_tasks::start_account_role_task_with_options(
                                     &st_jobs,
                                     &tasks_jobs,
                                     &role,
                                     "schedule",
                                     Some(&slot_key),
+                                    None,
+                                    slot_spec.report_mode_override,
+                                    slot_spec.ai_analysis_mode_override,
                                 ) {
                                     Ok(t) => {
                                         info!(

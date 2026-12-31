@@ -1944,8 +1944,18 @@ export interface AccountRoleProfile {
   collector_tg_channels: string[]
   collector_hotlist_platforms?: string[]
   collector_hotlist_api_url?: string
+  collector_search_queries?: string[]
+  collector_search_engine?: 'google_news' | 'bing_news' | 'tavily' | 'serper' | string
+  collector_search_api_key?: string
   collector_report_mode?: 'incremental' | 'current' | 'daily' | string
+  collector_filter_method?: 'keyword' | 'ai' | 'hybrid' | string
+  collector_ai_interests?: string
+  collector_ai_min_score?: number
   collector_keyword_rules?: string
+  collector_display_mode?: 'keyword' | 'platform' | string
+  collector_show_new_section?: boolean
+  collector_standalone_platforms?: string[]
+  collector_standalone_top_n?: number
   collector_keywords: string[]
   collector_exclude_keywords?: string[]
   collector_rank_threshold?: number
@@ -2026,8 +2036,18 @@ export interface SaveAccountRolePayload {
   collector_tg_channels?: string[]
   collector_hotlist_platforms?: string[]
   collector_hotlist_api_url?: string
+  collector_search_queries?: string[]
+  collector_search_engine?: string
+  collector_search_api_key?: string
   collector_report_mode?: string
+  collector_filter_method?: string
+  collector_ai_interests?: string
+  collector_ai_min_score?: number
   collector_keyword_rules?: string
+  collector_display_mode?: string
+  collector_show_new_section?: boolean
+  collector_standalone_platforms?: string[]
+  collector_standalone_top_n?: number
   collector_keywords?: string[]
   collector_exclude_keywords?: string[]
   collector_rank_threshold?: number
@@ -2271,7 +2291,7 @@ export interface AccountRolesListResponse {
 }
 
 export interface CollectedInfoItem {
-  source_kind: 'rss' | 'web' | 'telegram' | 'hotlist' | string
+  source_kind: 'rss' | 'web' | 'telegram' | 'hotlist' | 'search' | string
   source_label: string
   title: string
   summary: string
@@ -2280,16 +2300,26 @@ export interface CollectedInfoItem {
   published_ts: number
   topic_group?: string
   rank?: number | null
+  prev_rank?: number | null
+  rank_delta?: number | null
+  first_seen_at?: string
+  appearances?: number
   hot_value?: string
   hot_score?: number
   cross_source_count?: number
   is_new?: boolean
   is_top_rank?: boolean
+  ai_relevance_score?: number | null
+  ai_reason?: string
+  is_standalone?: boolean
 }
 
 export interface RoleDigestPreviewResult {
   ok: boolean
   report_mode?: string
+  filter_method?: string
+  display_mode?: string
+  show_new_section?: boolean
   ai_analysis_mode?: string
   item_count: number
   new_item_count?: number
@@ -2297,10 +2327,78 @@ export interface RoleDigestPreviewResult {
   already_sent_indices?: number[]
   seen_history_count?: number
   items: CollectedInfoItem[]
+  standalone_items?: CollectedInfoItem[]
   digest_text: string
   used_ai: boolean
   ai_note?: string | null
   warnings: string[]
+}
+
+export interface RoleIntelArchiveEntry {
+  id: string
+  role_id: string
+  role_name: string
+  date: string
+  fingerprint: string
+  source_kind: string
+  source_label: string
+  topic_group?: string
+  title: string
+  summary?: string
+  url?: string
+  best_rank?: number | null
+  last_rank?: number | null
+  rank_delta?: number | null
+  hot_value?: string
+  hot_score?: number
+  cross_source_count?: number
+  appearances?: number
+  ai_relevance_score?: number | null
+  first_seen_at?: string
+  last_seen_at?: string
+}
+
+export interface RoleIntelDailyBucket {
+  date: string
+  short_date: string
+  count: number
+  best_rank?: number | null
+  avg_score: number
+  max_score: number
+}
+
+export interface RoleIntelTrendAnalytics {
+  days: number
+  total_entries: number
+  active_days: number
+  lifecycle: string
+  peak_date: string
+  peak_count: number
+  best_rank?: number | null
+  summary_text: string
+  daily_series: RoleIntelDailyBucket[]
+  top_platforms: Array<{ label: string; count: number }>
+  top_topics: Array<{ topic: string; count: number }>
+}
+
+export interface RoleIntelSearchResponse {
+  ok: boolean
+  days: number
+  count: number
+  trend: RoleIntelTrendAnalytics
+  entries: RoleIntelArchiveEntry[]
+  available_topics: string[]
+}
+
+export interface RoleIntelSummarizeResponse {
+  ok: boolean
+  days: number
+  source_count: number
+  used_ai: boolean
+  ai_note?: string | null
+  trend: RoleIntelTrendAnalytics
+  report_text: string
+  saved_draft_id?: string | null
 }
 
 export interface RoleEngagePreviewResult {
@@ -2326,6 +2424,8 @@ export interface RoleTimelineSlot {
   offset_mins: number
   state: RoleTimelineSlotState
   account_ids: string[]
+  report_mode_override?: string | null
+  ai_analysis_mode_override?: string | null
 }
 
 export interface RoleTimelineCollision {

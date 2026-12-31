@@ -8,6 +8,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   AlertTriangle,
+  BarChart3,
   CheckCircle2,
   Clock,
   Copy,
@@ -36,6 +37,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Trash2,
+  TrendingUp,
   Upload,
   UserCheck,
   UserPlus,
@@ -58,6 +60,8 @@ import {
   type RoleDigestDraft,
   type RoleDigestPreviewResult,
   type RoleEngagePreviewResult,
+  type RoleIntelSearchResponse,
+  type RoleIntelSummarizeResponse,
   type RoleScheduleTimelineResponse,
   type RoleTimelineSlot,
   type RoleSourceHealthRecord,
@@ -140,8 +144,18 @@ interface RoleFormState {
   collector_tg_text: string
   collector_hotlist_platforms: string[]
   collector_hotlist_api_url: string
+  collector_search_queries_text: string
+  collector_search_engine: 'google_news' | 'bing_news' | 'tavily' | 'serper'
+  collector_search_api_key: string
   collector_report_mode: 'incremental' | 'current' | 'daily'
+  collector_filter_method: 'keyword' | 'ai' | 'hybrid'
+  collector_ai_interests: string
+  collector_ai_min_score: number
   collector_keyword_rules: string
+  collector_display_mode: 'keyword' | 'platform'
+  collector_show_new_section: boolean
+  collector_standalone_platforms: string[]
+  collector_standalone_top_n: number
   collector_keywords_text: string
   collector_exclude_keywords_text: string
   collector_rank_threshold: number
@@ -227,8 +241,18 @@ function makeDefaultForm(roleType: AccountRoleType = 'engager'): RoleFormState {
     collector_tg_text: '',
     collector_hotlist_platforms: [],
     collector_hotlist_api_url: '',
+    collector_search_queries_text: '',
+    collector_search_engine: 'google_news',
+    collector_search_api_key: '',
     collector_report_mode: 'incremental',
+    collector_filter_method: 'keyword',
+    collector_ai_interests: '',
+    collector_ai_min_score: 0.65,
     collector_keyword_rules: '',
+    collector_display_mode: 'keyword',
+    collector_show_new_section: true,
+    collector_standalone_platforms: [],
+    collector_standalone_top_n: 3,
     collector_keywords_text: '',
     collector_exclude_keywords_text: '广告, 推广, 抽奖, Giveaway',
     collector_rank_threshold: 5,
@@ -318,6 +342,16 @@ function applyHotlistPack(category: string | 'clear') {
   ).slice(0, 16)
 }
 
+function toggleStandalonePlatform(pid: string) {
+  const idx = form.value.collector_standalone_platforms.indexOf(pid)
+  if (idx >= 0) form.value.collector_standalone_platforms.splice(idx, 1)
+  else if (form.value.collector_standalone_platforms.length < 3) {
+    form.value.collector_standalone_platforms.push(pid)
+  } else {
+    toast('独立大盘风向标最多选择 3 个热榜平台，防止刷屏', 'info')
+  }
+}
+
 function toggleOmniNotifyInbox(id: string) {
   const idx = form.value.collector_notify_omni_inbox_ids.indexOf(id)
   if (idx >= 0) form.value.collector_notify_omni_inbox_ids.splice(idx, 1)
@@ -369,6 +403,106 @@ function collectorAiModeLabel(mode?: string): string {
   if (mode === 'trend') return '趋势共振'
   if (mode === 'translate_zh') return '外文精译'
   return '标准早报'
+}
+
+function collectorFilterMethodLabel(method?: string): string {
+  if (method === 'ai') return 'AI语义筛选'
+  if (method === 'hybrid') return '词法+AI精评'
+  return '静态词法'
+}
+
+// 30 日历史情报归档检索 & 话题生命周期趋势 & AI 专题周报弹窗
+const showIntelModal = ref(false)
+const intelLoading = ref(false)
+const intelQuery = ref('')
+const intelRoleId = ref('')
+const intelSourceKind = ref('all')
+const intelTopicGroup = ref('all')
+const intelDays = ref<7 | 14 | 30>(14)
+const intelData = ref<RoleIntelSearchResponse | null>(null)
+const intelSummarizing = ref(false)
+const intelReport = ref<RoleIntelSummarizeResponse | null>(null)
+const intelSaveDraftRoleId = ref('')
+
+const collectorRolesList = computed(() =>
+  store.accountRoles.filter((r) => r.role_type === 'collector'),
+)
+
+const intelMaxBucketCount = computed(() => {
+  const series = intelData.value?.trend?.daily_series || []
+  return Math.max(1, ...series.map((d) => d.count))
+})
+
+function intelLifecycleBadgeClass(lc?: string): string {
+  if (lc === '爆发上升' || lc === '突发新热点') return 'badge-red'
+  if (lc === '持续发酵' || lc === '高热趋稳') return 'badge-amber'
+  if (lc === '热度回落') return 'badge-blue'
+  return 'badge-gray'
+}
+
+async function openIntelModal(presetRoleId = '') {
+  intelRoleId.value = presetRoleId
+  intelReport.value = null
+  showIntelModal.value = true
+  await loadIntelArchive()
+}
+
+async function loadIntelArchive() {
+  intelLoading.value = true
+  try {
+    const res = await api.searchRoleIntel({
+      q: intelQuery.value,
+      role_id: intelRoleId.value,
+      source_kind: intelSourceKind.value,
+      topic_group: intelTopicGroup.value,
+      days: intelDays.value,
+      limit: 150,
+    })
+    if (!isUnmounted) intelData.value = res
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '检索历史情报归档库失败', 'error')
+  } finally {
+    if (!isUnmounted) intelLoading.value = false
+  }
+}
+
+async function runIntelSummarize() {
+  if (intelSummarizing.value) return
+  intelSummarizing.value = true
+  try {
+    const res = await api.summarizeRoleIntel({
+      q: intelQuery.value.trim(),
+      role_id: intelRoleId.value,
+      source_kind: intelSourceKind.value === 'all' ? '' : intelSourceKind.value,
+      topic_group: intelTopicGroup.value === 'all' ? '' : intelTopicGroup.value,
+      days: intelDays.value,
+      parse_mode: 'plain',
+      save_as_draft_role_id: intelSaveDraftRoleId.value,
+    })
+    if (isUnmounted) return
+    intelReport.value = res
+    if (res.saved_draft_id) {
+      await refreshAccountRoles()
+      toast('专题周报已生成并存入对应收集员待审草稿箱', 'success')
+    } else {
+      toast(res.used_ai ? 'AI 专题情报周报已生成' : '已按结构化模板生成专题汇总', 'success')
+    }
+  } catch (e: any) {
+    if (!isUnmounted) toast(e?.message || '生成专题情报周报失败', 'error')
+  } finally {
+    if (!isUnmounted) intelSummarizing.value = false
+  }
+}
+
+async function copyIntelReportText() {
+  const txt = intelReport.value?.report_text || ''
+  if (!txt) return
+  try {
+    await navigator.clipboard.writeText(txt)
+    toast('专题周报正文已复制到剪贴板', 'success')
+  } catch {
+    toast('复制失败，请手动选中文本复制', 'error')
+  }
 }
 
 const form = ref<RoleFormState>(makeDefaultForm('engager'))
@@ -509,15 +643,36 @@ async function pruneSourcesFromHealthModal(keysToRemove: string[]) {
   const nextHotlist = (r.collector_hotlist_platforms || []).filter(
     (u) => !dropSet.has(u.trim().toLowerCase()),
   )
-  if (nextRss.length + nextWeb.length + nextTg.length + nextHotlist.length === 0) {
+  const nextStandalone = (r.collector_standalone_platforms || []).filter(
+    (u) => !dropSet.has(u.trim().toLowerCase()),
+  )
+  const nextSearch = (r.collector_search_queries || []).filter(
+    (u) => !dropSet.has(u.trim().toLowerCase()),
+  )
+  if (
+    nextRss.length +
+      nextWeb.length +
+      nextTg.length +
+      nextHotlist.length +
+      nextStandalone.length +
+      nextSearch.length ===
+    0
+  ) {
     return toast('剔除后该收集员将无任何剩余信息源，请点击「去编辑信息源」替换为新源后再保存', 'error')
   }
   const removedCount =
     (r.collector_rss_urls?.length || 0) +
     (r.collector_web_urls?.length || 0) +
     (r.collector_tg_channels?.length || 0) +
-    (r.collector_hotlist_platforms?.length || 0) -
-    (nextRss.length + nextWeb.length + nextTg.length + nextHotlist.length)
+    (r.collector_hotlist_platforms?.length || 0) +
+    (r.collector_standalone_platforms?.length || 0) +
+    (r.collector_search_queries?.length || 0) -
+    (nextRss.length +
+      nextWeb.length +
+      nextTg.length +
+      nextHotlist.length +
+      nextStandalone.length +
+      nextSearch.length)
   if (removedCount <= 0) {
     return toast('该异常源已不在当前角色配置中', 'info')
   }
@@ -551,8 +706,18 @@ async function pruneSourcesFromHealthModal(keysToRemove: string[]) {
       collector_tg_channels: nextTg,
       collector_hotlist_platforms: nextHotlist,
       collector_hotlist_api_url: r.collector_hotlist_api_url,
+      collector_search_queries: nextSearch,
+      collector_search_engine: r.collector_search_engine,
+      collector_search_api_key: r.collector_search_api_key,
       collector_report_mode: r.collector_report_mode,
+      collector_filter_method: r.collector_filter_method,
+      collector_ai_interests: r.collector_ai_interests,
+      collector_ai_min_score: r.collector_ai_min_score,
       collector_keyword_rules: r.collector_keyword_rules,
+      collector_display_mode: r.collector_display_mode,
+      collector_show_new_section: r.collector_show_new_section,
+      collector_standalone_platforms: nextStandalone,
+      collector_standalone_top_n: r.collector_standalone_top_n,
       collector_keywords: r.collector_keywords,
       collector_exclude_keywords: r.collector_exclude_keywords,
       collector_rank_threshold: r.collector_rank_threshold,
@@ -991,11 +1156,14 @@ useEscapeKey(
         previewRole.value ||
         engagePreviewRole.value ||
         showDraftsModal.value ||
+        showIntelModal.value ||
         healthModalRole.value,
     ),
   () => {
     if (healthModalRole.value) {
       healthModalRole.value = null
+    } else if (showIntelModal.value && !intelSummarizing.value) {
+      showIntelModal.value = false
     } else if (showDraftsModal.value && !draftActionBusy.value) {
       showDraftsModal.value = false
     } else if (engagePreviewRole.value && !engagePreviewLoading.value) {
@@ -1504,13 +1672,35 @@ function openEditModal(r: AccountRoleProfile) {
     collector_tg_text: (r.collector_tg_channels || []).join('\n'),
     collector_hotlist_platforms: [...(r.collector_hotlist_platforms || [])],
     collector_hotlist_api_url: r.collector_hotlist_api_url || '',
+    collector_search_queries_text: (r.collector_search_queries || []).join('\n'),
+    collector_search_engine:
+      r.collector_search_engine === 'bing_news'
+        ? 'bing_news'
+        : r.collector_search_engine === 'tavily'
+          ? 'tavily'
+          : r.collector_search_engine === 'serper'
+            ? 'serper'
+            : 'google_news',
+    collector_search_api_key: r.collector_search_api_key || '',
     collector_report_mode:
       r.collector_report_mode === 'daily'
         ? 'daily'
         : r.collector_report_mode === 'current'
           ? 'current'
           : 'incremental',
+    collector_filter_method:
+      r.collector_filter_method === 'ai'
+        ? 'ai'
+        : r.collector_filter_method === 'hybrid'
+          ? 'hybrid'
+          : 'keyword',
+    collector_ai_interests: r.collector_ai_interests || '',
+    collector_ai_min_score: r.collector_ai_min_score ?? 0.65,
     collector_keyword_rules: r.collector_keyword_rules || '',
+    collector_display_mode: r.collector_display_mode === 'platform' ? 'platform' : 'keyword',
+    collector_show_new_section: r.collector_show_new_section ?? true,
+    collector_standalone_platforms: [...(r.collector_standalone_platforms || [])],
+    collector_standalone_top_n: r.collector_standalone_top_n || 3,
     collector_keywords_text: (r.collector_keywords || []).join(', '),
     collector_exclude_keywords_text: (r.collector_exclude_keywords || []).join(', '),
     collector_rank_threshold: r.collector_rank_threshold || 5,
@@ -1753,6 +1943,7 @@ async function submitRoleForm() {
   const rssUrls = splitLines(f.collector_rss_text)
   const webUrls = splitLines(f.collector_web_text)
   const tgChannels = splitLines(f.collector_tg_text)
+  const searchQueries = splitLines(f.collector_search_queries_text)
 
   if (f.role_type === 'inviter') {
     if (!f.invite_group_link.trim() && f.target_groups.length === 0) {
@@ -1773,9 +1964,24 @@ async function submitRoleForm() {
       rssUrls.length === 0 &&
       webUrls.length === 0 &&
       tgChannels.length === 0 &&
-      f.collector_hotlist_platforms.length === 0
+      f.collector_hotlist_platforms.length === 0 &&
+      searchQueries.length === 0 &&
+      f.collector_standalone_platforms.length === 0
     ) {
-      return toast('请至少配置 1 个信息来源（全网热榜 / RSS / 网页链接 / Telegram 源频道）', 'error')
+      return toast('请至少配置 1 个信息来源（全网热榜 / 主动联网搜索 / RSS / 网页 / Telegram 源频道）', 'error')
+    }
+    if (
+      searchQueries.length > 0 &&
+      (f.collector_search_engine === 'tavily' || f.collector_search_engine === 'serper') &&
+      !f.collector_search_api_key.trim()
+    ) {
+      return toast('使用 Tavily / Serper 联网搜索时请填写 API Key（免 Key 可改用 Google/Bing 新闻）', 'error')
+    }
+    if (
+      (f.collector_filter_method === 'ai' || f.collector_filter_method === 'hybrid') &&
+      !f.collector_ai_interests.trim()
+    ) {
+      return toast('启用 AI 语义筛选或混合筛选时，请填写自然语言「AI 兴趣画像」', 'error')
     }
   }
 
@@ -1837,8 +2043,18 @@ async function submitRoleForm() {
     collector_tg_channels: tgChannels,
     collector_hotlist_platforms: [...f.collector_hotlist_platforms],
     collector_hotlist_api_url: f.collector_hotlist_api_url.trim(),
+    collector_search_queries: searchQueries,
+    collector_search_engine: f.collector_search_engine,
+    collector_search_api_key: f.collector_search_api_key.trim(),
     collector_report_mode: f.collector_report_mode,
+    collector_filter_method: f.collector_filter_method,
+    collector_ai_interests: f.collector_ai_interests.trim(),
+    collector_ai_min_score: Math.max(0, Math.min(1, Number(f.collector_ai_min_score) || 0.65)),
     collector_keyword_rules: f.collector_keyword_rules.trim(),
+    collector_display_mode: f.collector_display_mode,
+    collector_show_new_section: f.collector_show_new_section,
+    collector_standalone_platforms: [...f.collector_standalone_platforms],
+    collector_standalone_top_n: Math.max(1, Math.min(10, Math.round(Number(f.collector_standalone_top_n) || 3))),
     collector_keywords: splitTokens(f.collector_keywords_text),
     collector_exclude_keywords: splitTokens(f.collector_exclude_keywords_text),
     collector_rank_threshold: Math.max(1, Math.min(50, Math.round(Number(f.collector_rank_threshold) || 5))),
@@ -2075,6 +2291,7 @@ function sourceKindLabel(kind: string): string {
   if (kind === 'web') return '网页'
   if (kind === 'telegram') return 'TG 频道'
   if (kind === 'hotlist') return '全网热榜'
+  if (kind === 'search') return '联网搜索'
   return kind || '来源'
 }
 
@@ -2343,6 +2560,15 @@ onBeforeUnmount(() => {
             导入 JSON
           </button>
           <button
+            type="button"
+            class="btn btn-sm"
+            title="检索近 30 日历史情报归档、查看话题生命周期走势图并一键生成 AI 专题周报"
+            @click="openIntelModal()"
+          >
+            <BarChart3 class="h-3.5 w-3.5 text-indigo-500" />
+            情报库 &amp; 趋势
+          </button>
+          <button
             v-if="kpi.scheduled > 0"
             type="button"
             class="btn btn-sm"
@@ -2465,7 +2691,7 @@ onBeforeUnmount(() => {
                   class="absolute top-1/2 h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full ring-2 ring-[var(--surface)]"
                   :class="timelineStateMeta[s.state]?.dot"
                   :style="{ left: `${hmToPct(s.eff_hm)}%` }"
-                  :title="`${s.slot_hm} → 实际 ${s.eff_hm} · ${timelineStateMeta[s.state]?.label}`"
+                  :title="`${s.slot_hm}${s.report_mode_override ? `@${s.report_mode_override}` : ''}${s.ai_analysis_mode_override ? `:${s.ai_analysis_mode_override}` : ''} → 实际 ${s.eff_hm} · ${timelineStateMeta[s.state]?.label}`"
                 />
               </div>
             </div>
@@ -3074,6 +3300,13 @@ onBeforeUnmount(() => {
                   <Flame class="h-3 w-3" />
                   热榜 {{ r.collector_hotlist_platforms!.length }} 站
                 </span>
+                <span
+                  v-if="(r.collector_search_queries || []).length > 0"
+                  class="inline-flex items-center gap-1 rounded bg-sky-500/12 px-1.5 py-0.5 font-medium text-sky-700 tabular-nums dark:text-sky-300"
+                >
+                  <Search class="h-3 w-3" />
+                  联网搜索 {{ r.collector_search_queries!.length }} 词
+                </span>
                 <span v-if="r.collector_rss_urls.length > 0" class="inline-flex items-center gap-1 rounded bg-[var(--surface)] px-1.5 py-0.5 tabular-nums">
                   <Rss class="h-3 w-3 text-orange-500" />
                   RSS {{ r.collector_rss_urls.length }}
@@ -3088,6 +3321,19 @@ onBeforeUnmount(() => {
                 </span>
                 <span class="rounded bg-[var(--accent-soft)] px-1.5 py-0.5 text-[var(--accent)]">
                   {{ collectorReportModeLabel(r.collector_report_mode) }}
+                </span>
+                <span
+                  v-if="r.collector_filter_method === 'ai' || r.collector_filter_method === 'hybrid'"
+                  class="inline-flex items-center gap-1 rounded bg-violet-500/12 px-1.5 py-0.5 font-medium text-violet-700 dark:text-violet-300"
+                >
+                  <Sparkles class="h-3 w-3" />
+                  {{ collectorFilterMethodLabel(r.collector_filter_method) }}
+                </span>
+                <span
+                  v-if="(r.collector_standalone_platforms || []).length > 0"
+                  class="rounded bg-teal-500/12 px-1.5 py-0.5 text-teal-700 tabular-nums dark:text-teal-300"
+                >
+                  大盘风向标 {{ r.collector_standalone_platforms!.length }} 站
                 </span>
                 <span class="rounded px-1.5 py-0.5" :class="r.collector_use_ai ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : 'bg-[var(--surface)]'">
                   {{ r.collector_use_ai ? `AI · ${collectorAiModeLabel(r.collector_ai_analysis_mode)}` : '模板直出' }}
@@ -4044,6 +4290,51 @@ onBeforeUnmount(() => {
                 </div>
               </div>
 
+              <!-- 主动定时联网搜索源（Google News / Bing News 免 Key，或 Tavily / Serper API） -->
+              <div class="space-y-2 rounded-[10px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/35 p-3">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex items-center gap-1.5 text-xs font-semibold text-[var(--ink)]">
+                    <Search class="h-3.5 w-3.5 text-sky-500" />
+                    <span>主动定时联网搜索（突破热榜/RSS 局限，按垂直主题自动全网检索）</span>
+                  </div>
+                  <span class="text-[11px] text-[var(--muted)]">每行 1 个检索词，最多 12 个</span>
+                </div>
+                <div class="grid grid-cols-1 gap-2.5 lg:grid-cols-3">
+                  <div class="lg:col-span-2">
+                    <textarea
+                      v-model="form.collector_search_queries_text"
+                      rows="2"
+                      class="input !bg-[var(--surface)] w-full text-xs"
+                      placeholder="例如（每行一个搜索主题）：&#10;OpenAI 新模型发布&#10;Telegram Bot 生态更新"
+                    ></textarea>
+                  </div>
+                  <div class="space-y-2">
+                    <div>
+                      <label class="mb-1 block text-[11px] text-[var(--muted)]">联网搜索引擎</label>
+                      <AppSelect
+                        v-model="form.collector_search_engine"
+                        :options="[
+                          { value: 'google_news', label: 'Google News RSS（免 Key）' },
+                          { value: 'bing_news', label: 'Bing News RSS（免 Key）' },
+                          { value: 'tavily', label: 'Tavily AI News API（需 Key）' },
+                          { value: 'serper', label: 'Serper Google News API（需 Key）' },
+                        ]"
+                      />
+                    </div>
+                    <div v-if="form.collector_search_engine === 'tavily' || form.collector_search_engine === 'serper'">
+                      <label class="mb-1 block text-[11px] text-[var(--muted)]">搜索引擎 API Key（已保存将自动脱敏）</label>
+                      <input
+                        v-model="form.collector_search_api_key"
+                        type="password"
+                        autocomplete="off"
+                        class="input mono !bg-[var(--surface)] w-full text-xs"
+                        placeholder="tvly-... 或 Serper API Key"
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+
               <!-- 推送模式 + AI 研判风格 + 回溯/条数 -->
               <div class="grid grid-cols-1 gap-3 sm:grid-cols-4">
                 <div>
@@ -4083,24 +4374,89 @@ onBeforeUnmount(() => {
                 </div>
               </div>
 
-              <!-- TrendRadar 高级主题词法规则（向后兼容简单词表） -->
-              <div class="space-y-2 rounded-[10px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/35 p-3">
+              <!-- TrendRadar 高级主题词法规则 + AI 自然语言语义兴趣筛选 -->
+              <div class="space-y-2.5 rounded-[10px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/35 p-3">
                 <div class="flex flex-wrap items-center justify-between gap-2">
-                  <label class="text-xs font-semibold text-[var(--ink)]">
-                    主题分组与高级关键词规则（支持 <code class="mono">[主题]</code> · <code class="mono">+必选</code> · <code class="mono">!排除</code> · <code class="mono">/正则/</code> · <code class="mono">@条数上限</code>）
-                  </label>
+                  <div class="flex items-center gap-2">
+                    <span class="text-xs font-semibold text-[var(--ink)]">智能筛选引擎</span>
+                    <div class="inline-flex rounded-[7px] border border-[var(--line)] bg-[var(--surface)] p-0.5 text-[11px]">
+                      <button
+                        type="button"
+                        class="cursor-pointer rounded-[5px] px-2 py-0.5 font-medium transition"
+                        :class="form.collector_filter_method === 'keyword' ? 'bg-[var(--accent)] text-white' : 'text-[var(--muted)] hover:text-[var(--ink)]'"
+                        @click="form.collector_filter_method = 'keyword'"
+                      >
+                        静态词法
+                      </button>
+                      <button
+                        type="button"
+                        class="cursor-pointer rounded-[5px] px-2 py-0.5 font-medium transition"
+                        :class="form.collector_filter_method === 'hybrid' ? 'bg-violet-600 text-white' : 'text-[var(--muted)] hover:text-[var(--ink)]'"
+                        @click="form.collector_filter_method = 'hybrid'"
+                      >
+                        词法+AI精评
+                      </button>
+                      <button
+                        type="button"
+                        class="cursor-pointer rounded-[5px] px-2 py-0.5 font-medium transition"
+                        :class="form.collector_filter_method === 'ai' ? 'bg-violet-600 text-white' : 'text-[var(--muted)] hover:text-[var(--ink)]'"
+                        @click="form.collector_filter_method = 'ai'"
+                      >
+                        纯AI语义筛选
+                      </button>
+                    </div>
+                  </div>
                   <div class="flex flex-wrap items-center gap-1">
                     <button type="button" class="cursor-pointer rounded bg-[var(--surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--accent)] ring-1 ring-[var(--line)] hover:bg-[var(--accent-soft)]" @click="applyKeywordRuleTemplate('ai')">模板：AI 科技</button>
                     <button type="button" class="cursor-pointer rounded bg-[var(--surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--accent)] ring-1 ring-[var(--line)] hover:bg-[var(--accent-soft)]" @click="applyKeywordRuleTemplate('finance')">模板：财经币圈</button>
                     <button type="button" class="cursor-pointer rounded bg-[var(--surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--accent)] ring-1 ring-[var(--line)] hover:bg-[var(--accent-soft)]" @click="applyKeywordRuleTemplate('ecom')">模板：跨境出海</button>
                   </div>
                 </div>
-                <textarea
-                  v-model="form.collector_keyword_rules"
-                  rows="4"
-                  class="input mono w-full !bg-[var(--surface)] text-xs"
-                  placeholder="# 组前 !词 为全局排除；空行或 [主题名] 分组&#10;[AI 大模型]&#10;OpenAI&#10;DeepSeek&#10;+发布&#10;@5"
-                ></textarea>
+
+                <!-- AI 语义兴趣画像（仅 ai / hybrid 模式展开） -->
+                <div
+                  v-if="form.collector_filter_method === 'ai' || form.collector_filter_method === 'hybrid'"
+                  class="space-y-2 rounded-[8px] border border-violet-500/30 bg-violet-500/6 p-2.5"
+                >
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <label class="inline-flex items-center gap-1 text-xs font-medium text-violet-800 dark:text-violet-200">
+                      <Sparkles class="h-3.5 w-3.5" />
+                      AI 自然语言兴趣画像（用大白话写清你真正想看和想过滤的内容）
+                    </label>
+                    <div class="flex items-center gap-1.5 text-[11px]">
+                      <span class="text-[var(--muted)]">最低相关度</span>
+                      <input
+                        v-model.number="form.collector_ai_min_score"
+                        type="number"
+                        step="0.05"
+                        min="0"
+                        max="1"
+                        class="input !bg-[var(--surface)] w-16 py-0.5 text-center text-xs tabular-nums"
+                      />
+                      <button type="button" class="cursor-pointer rounded bg-[var(--surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--muted)] hover:text-violet-600" @click="form.collector_ai_min_score = 0.55">宽松</button>
+                      <button type="button" class="cursor-pointer rounded bg-[var(--surface)] px-1.5 py-0.5 text-[10.5px] text-violet-600" @click="form.collector_ai_min_score = 0.65">标准</button>
+                      <button type="button" class="cursor-pointer rounded bg-[var(--surface)] px-1.5 py-0.5 text-[10.5px] text-[var(--muted)] hover:text-violet-600" @click="form.collector_ai_min_score = 0.8">精选</button>
+                    </div>
+                  </div>
+                  <textarea
+                    v-model="form.collector_ai_interests"
+                    rows="3"
+                    class="input !bg-[var(--surface)] w-full text-xs"
+                    placeholder="例如：重点关注大模型新品发布、开源项目重大更新、跨境支付政策变化与 AI 基础设施融资；自动过滤明星八卦、软文推广、标题党和水文。"
+                  ></textarea>
+                </div>
+
+                <div>
+                  <label class="mb-1 block text-[11px] text-[var(--muted)]">
+                    TrendRadar <code class="mono">frequency_words.txt</code> 兼容规则（支持 <code class="mono">[GLOBAL_FILTER]</code> · <code class="mono">[主题]</code> · <code class="mono">+必选</code> · <code class="mono">!排除</code> · <code class="mono">/正则/ =&gt; 别名</code> · <code class="mono">@上限</code>）
+                  </label>
+                  <textarea
+                    v-model="form.collector_keyword_rules"
+                    rows="4"
+                    class="input mono w-full !bg-[var(--surface)] text-xs"
+                    placeholder="[GLOBAL_FILTER]&#10;抽奖&#10;招聘&#10;&#10;[AI 大模型]&#10;/openai|claude|deepseek/ => 头部大模型&#10;+发布&#10;@5"
+                  ></textarea>
+                </div>
                 <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <div>
                     <label class="mb-1 block text-[11px] text-[var(--muted)]">简单正向关键词（可选，逗号分隔，与上方规则并集生效）</label>
@@ -4121,7 +4477,7 @@ onBeforeUnmount(() => {
                 </div>
               </div>
 
-              <!-- 排序权重与自建热榜 API（可折叠保持清爽） -->
+              <!-- 排序权重、双展示维度、独立大盘风向标与自建热榜 API（可折叠保持清爽） -->
               <div class="rounded-[9px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/30 px-3 py-2">
                 <button
                   type="button"
@@ -4130,13 +4486,69 @@ onBeforeUnmount(() => {
                 >
                   <span class="inline-flex items-center gap-1.5">
                     <SlidersHorizontal class="h-3.5 w-3.5 text-[var(--accent)]" />
-                    多维热度权重、Top {{ form.collector_rank_threshold }} 高亮阈值与自建 NewsNow 热榜接口
+                    展示维度、全网大盘风向标、三维热度权重与自建 NewsNow 接口
                   </span>
                   <span class="text-[11px] text-[var(--muted)]">
-                    权重 {{ form.collector_weight_rank }}/{{ form.collector_weight_frequency }}/{{ form.collector_weight_hotness }} · {{ showCollectorAdvanced ? '收起' : '展开微调' }}
+                    {{ form.collector_display_mode === 'platform' ? '按平台分栏' : '按主题分栏' }} · 大盘 {{ form.collector_standalone_platforms.length }} 站 · 权重 {{ form.collector_weight_rank }}/{{ form.collector_weight_frequency }}/{{ form.collector_weight_hotness }} · {{ showCollectorAdvanced ? '收起' : '展开微调' }}
                   </span>
                 </button>
                 <div v-if="showCollectorAdvanced" class="mt-3 space-y-3 border-t border-[var(--line-subtle)] pt-3 text-xs">
+                  <!-- 双展示维度与新增专区 -->
+                  <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label class="mb-1 block text-[11px] text-[var(--muted)]">简报主分组展示维度</label>
+                      <AppSelect
+                        v-model="form.collector_display_mode"
+                        :options="[
+                          { value: 'keyword', label: '📌 按主题关键词分栏（默认）' },
+                          { value: 'platform', label: '📡 按来源平台分栏（微博/知乎/HN…）' },
+                        ]"
+                      />
+                    </div>
+                    <div class="flex items-end pb-1">
+                      <label class="flex cursor-pointer items-center gap-2 text-xs text-[var(--ink)]">
+                        <input v-model="form.collector_show_new_section" type="checkbox" />
+                        <span>混合新旧热点时，置顶独立展示「🆕 本轮新增热点」专区</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  <!-- 独立大盘风向标专区（不受任何关键词/AI 过滤，最多 3 站） -->
+                  <div class="space-y-1.5 rounded-[8px] border border-teal-500/25 bg-teal-500/5 p-2.5">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <span class="text-[11.5px] font-medium text-teal-800 dark:text-teal-200">
+                        🌍 独立「全网大盘风向标」防信息茧房（不受关键词/AI 过滤，最多选 3 站 · 已选 {{ form.collector_standalone_platforms.length }}/3）
+                      </span>
+                      <div class="flex items-center gap-1.5 text-[11px]">
+                        <span class="text-[var(--muted)]">每站取前</span>
+                        <input
+                          v-model.number="form.collector_standalone_top_n"
+                          type="number"
+                          min="1"
+                          max="10"
+                          class="input !bg-[var(--surface)] w-14 py-0.5 text-center text-xs tabular-nums"
+                        />
+                        <span class="text-[var(--muted)]">条</span>
+                      </div>
+                    </div>
+                    <div class="flex flex-wrap gap-1.5">
+                      <button
+                        v-for="p in hotlistCatalog"
+                        :key="`st_${p.id}`"
+                        type="button"
+                        class="cursor-pointer rounded-full px-2 py-0.5 text-[10.5px] font-medium transition"
+                        :class="
+                          form.collector_standalone_platforms.includes(p.id)
+                            ? 'bg-teal-600 text-white shadow-xs'
+                            : 'border border-[var(--line)] bg-[var(--surface)] text-[var(--ink-secondary)] hover:border-teal-400/60'
+                        "
+                        @click="toggleStandalonePlatform(p.id)"
+                      >
+                        {{ p.label }}
+                      </button>
+                    </div>
+                  </div>
+
                   <div class="flex flex-wrap items-center justify-between gap-2">
                     <span class="text-[11px] text-[var(--muted)]">一键应用排序偏好档位：</span>
                     <div class="flex flex-wrap gap-1.5">
@@ -4387,7 +4799,19 @@ onBeforeUnmount(() => {
                   >
                     早晚双更
                   </button>
+                  <button
+                    v-if="form.role_type === 'collector'"
+                    type="button"
+                    class="cursor-pointer rounded bg-indigo-500/12 px-1.5 py-0.5 text-[10.5px] font-medium text-indigo-700 hover:bg-indigo-500/20 dark:text-indigo-300"
+                    title="早报当日汇总 + 盘中增量监控 + 晚间舆情复盘（TrendRadar 分时段策略）"
+                    @click="form.schedule_time = '08:30@daily,12:00@incremental,16:00@incremental,21:00@daily:sentiment'"
+                  >
+                    🎯 分时段早中晚
+                  </button>
                 </div>
+                <p v-if="form.role_type === 'collector'" class="mt-1 text-[10.5px] text-[var(--muted)]">
+                  支持分时段策略覆盖：<code class="mono">HH:MM@模式:AI风格</code>（如 <code class="mono">08:30@daily,12:00@incremental,21:00@daily:sentiment</code>）
+                </p>
               </div>
               <div>
                 <label class="mb-1 block text-xs font-medium text-[var(--ink-secondary)]">随机抖动 (±分钟, 0–60)</label>
@@ -4669,7 +5093,20 @@ onBeforeUnmount(() => {
                     >
                       {{ it.is_top_rank ? `🔥#${it.rank}` : `#${it.rank}` }}
                     </span>
+                    <span
+                      v-if="it.rank_delta != null && it.rank_delta !== 0"
+                      class="badge tabular-nums"
+                      :class="it.rank_delta > 0 ? 'badge-green' : 'badge-gray'"
+                    >
+                      {{ it.rank_delta >= 5 ? `🚀↑${it.rank_delta}` : it.rank_delta > 0 ? `📈↑${it.rank_delta}` : `📉↓${Math.abs(it.rank_delta)}` }}
+                    </span>
                     <span v-if="it.is_new" class="badge badge-green">🆕 新增</span>
+                    <span v-if="(it.appearances || 0) >= 2" class="badge badge-gray tabular-nums">
+                      在榜×{{ it.appearances }}
+                    </span>
+                    <span v-if="it.ai_relevance_score != null" class="badge badge-blue tabular-nums">
+                      AI {{ it.ai_relevance_score.toFixed(2) }}
+                    </span>
                     <span v-if="it.topic_group" class="badge badge-blue">{{ it.topic_group }}</span>
                     <span class="badge badge-gray">{{ sourceKindLabel(it.source_kind) }}</span>
                     <span class="font-medium text-[var(--muted)]">{{ it.source_label }}</span>
@@ -4700,6 +5137,9 @@ onBeforeUnmount(() => {
                   </span>
                 </div>
                 <div class="mt-1.5 font-semibold text-[var(--ink)]">{{ it.title }}</div>
+                <p v-if="it.ai_reason" class="mt-0.5 text-[11px] text-violet-700 dark:text-violet-300">
+                  ✨ AI 筛选理由：{{ it.ai_reason }}
+                </p>
                 <p v-if="it.summary" class="mt-1 line-clamp-2 text-[11.5px] leading-relaxed text-[var(--ink-secondary)]">
                   {{ it.summary }}
                 </p>
@@ -4713,6 +5153,36 @@ onBeforeUnmount(() => {
                   <ExternalLink class="h-3 w-3" />
                   <span class="max-w-md truncate">{{ it.url }}</span>
                 </a>
+              </div>
+
+              <!-- 底部独立全网大盘风向标（不受过滤） -->
+              <div
+                v-if="(previewData.standalone_items || []).length > 0"
+                class="mt-3 rounded-[9px] border border-teal-500/30 bg-teal-500/6 p-3 text-xs"
+              >
+                <div class="mb-2 flex items-center justify-between font-semibold text-teal-800 dark:text-teal-200">
+                  <span>🌍 全网大盘风向标（不受过滤 · {{ previewData.standalone_items!.length }} 条）</span>
+                </div>
+                <ul class="space-y-1.5">
+                  <li
+                    v-for="(st, sidx) in previewData.standalone_items"
+                    :key="`st_prev_${sidx}`"
+                    class="flex flex-wrap items-center gap-1.5 text-[11.5px]"
+                  >
+                    <span class="badge badge-gray shrink-0">{{ st.source_label }}</span>
+                    <span v-if="st.rank" class="font-semibold tabular-nums text-teal-700 dark:text-teal-300">#{{ st.rank }}</span>
+                    <a
+                      v-if="st.url"
+                      :href="st.url"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="text-[var(--ink)] hover:text-[var(--accent)] hover:underline"
+                    >
+                      {{ st.title }}
+                    </a>
+                    <span v-else class="text-[var(--ink)]">{{ st.title }}</span>
+                  </li>
+                </ul>
               </div>
             </div>
           </template>
@@ -5245,6 +5715,250 @@ onBeforeUnmount(() => {
               去编辑信息源
             </button>
           </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 30 日历史情报归档库 · 话题趋势走势图 & AI 专题周报弹窗 -->
+    <div
+      v-if="showIntelModal"
+      class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[2px]"
+      @click.self="!intelSummarizing && (showIntelModal = false)"
+    >
+      <div class="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-[14px] border border-[var(--line)] bg-[var(--surface)] shadow-2xl">
+        <div class="flex items-center justify-between gap-3 border-b border-[var(--line-subtle)] px-5 py-3.5">
+          <div class="flex items-center gap-2.5">
+            <BarChart3 class="h-4.5 w-4.5 text-indigo-500" />
+            <div>
+              <h3 class="text-sm font-semibold text-[var(--ink)]">历史情报归档库 · 话题生命周期走势 &amp; AI 专题周报</h3>
+              <p class="text-[11px] text-[var(--muted)]">自动留存收集员近 30 日高热情报，支持全文检索、趋势研判与一键生成专题报告</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            class="cursor-pointer rounded-md p-1 text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
+            :disabled="intelSummarizing"
+            @click="showIntelModal = false"
+          >
+            <X class="h-4 w-4" />
+          </button>
+        </div>
+
+        <!-- 检索与筛选栏 -->
+        <div class="flex flex-wrap items-center gap-2 border-b border-[var(--line-subtle)] bg-[var(--surface-alt)]/45 px-5 py-3">
+          <div class="relative min-w-[180px] flex-1">
+            <Search class="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--muted)]" />
+            <input
+              v-model="intelQuery"
+              class="input !bg-[var(--surface)] w-full pl-8 text-xs"
+              placeholder="输入话题关键词（如 DeepSeek / BTC / 降息）回车检索…"
+              @keyup.enter="loadIntelArchive"
+            />
+          </div>
+          <select
+            v-model="intelRoleId"
+            class="input !bg-[var(--surface)] w-36 text-xs"
+            @change="loadIntelArchive"
+          >
+            <option value="">全部收集员</option>
+            <option v-for="cr in collectorRolesList" :key="cr.id" :value="cr.id">{{ cr.name }}</option>
+          </select>
+          <select
+            v-model="intelSourceKind"
+            class="input !bg-[var(--surface)] w-28 text-xs"
+            @change="loadIntelArchive"
+          >
+            <option value="all">全部来源</option>
+            <option value="hotlist">全网热榜</option>
+            <option value="search">联网搜索</option>
+            <option value="rss">RSS</option>
+            <option value="web">网页</option>
+            <option value="telegram">TG 频道</option>
+          </select>
+          <div class="inline-flex rounded-[7px] border border-[var(--line)] bg-[var(--surface)] p-0.5 text-[11px]">
+            <button
+              v-for="d in ([7, 14, 30] as const)"
+              :key="d"
+              type="button"
+              class="cursor-pointer rounded-[5px] px-2 py-0.5 font-medium transition"
+              :class="intelDays === d ? 'bg-[var(--accent)] text-white' : 'text-[var(--muted)] hover:text-[var(--ink)]'"
+              @click="intelDays = d; loadIntelArchive()"
+            >
+              近{{ d }}天
+            </button>
+          </div>
+          <button type="button" class="btn btn-primary btn-xs" :disabled="intelLoading" @click="loadIntelArchive">
+            <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': intelLoading }" />
+            查询
+          </button>
+        </div>
+
+        <div class="flex-1 space-y-4 overflow-y-auto px-5 py-4">
+          <!-- 话题生命周期走势图卡 -->
+          <div
+            v-if="intelData?.trend"
+            class="rounded-[10px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/35 p-3.5"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-2 text-xs">
+                <TrendingUp class="h-4 w-4 text-indigo-500" />
+                <span class="font-semibold text-[var(--ink)]">话题生命周期趋势</span>
+                <span class="badge" :class="intelLifecycleBadgeClass(intelData.trend.lifecycle)">
+                  {{ intelData.trend.lifecycle }}
+                </span>
+                <span class="text-[var(--muted)] tabular-nums">
+                  共 {{ intelData.trend.total_entries }} 条 · 活跃 {{ intelData.trend.active_days }}/{{ intelData.trend.days }} 天
+                </span>
+                <span v-if="intelData.trend.best_rank" class="badge badge-red tabular-nums">
+                  最高登顶 #{{ intelData.trend.best_rank }}
+                </span>
+              </div>
+              <div v-if="intelData.trend.top_platforms.length > 0" class="flex flex-wrap items-center gap-1 text-[10.5px]">
+                <span
+                  v-for="p in intelData.trend.top_platforms.slice(0, 4)"
+                  :key="p.label"
+                  class="rounded bg-[var(--surface)] px-1.5 py-0.5 text-[var(--ink-secondary)] ring-1 ring-[var(--line-subtle)] tabular-nums"
+                >
+                  {{ p.label }} ×{{ p.count }}
+                </span>
+              </div>
+            </div>
+            <p class="mt-1.5 text-[11.5px] text-[var(--ink-secondary)]">{{ intelData.trend.summary_text }}</p>
+
+            <!-- 按日热度柱状图 -->
+            <div
+              v-if="intelData.trend.daily_series.length > 0"
+              class="mt-3 flex h-24 items-end gap-1 rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface)] px-2.5 pt-3 pb-2"
+            >
+              <div
+                v-for="b in intelData.trend.daily_series"
+                :key="b.date"
+                class="group flex h-full flex-1 flex-col items-center justify-end gap-1"
+                :title="`${b.date} · ${b.count} 条${b.best_rank ? ` · 最高榜 #${b.best_rank}` : ''}${b.avg_score > 0 ? ` · 均分 ${b.avg_score}` : ''}`"
+              >
+                <div
+                  class="w-full max-w-[22px] rounded-t transition-all"
+                  :class="b.count > 0 ? 'bg-indigo-500/80 group-hover:bg-indigo-500' : 'bg-[var(--line-subtle)]'"
+                  :style="{ height: b.count > 0 ? `${Math.max(12, Math.round((b.count / intelMaxBucketCount) * 100))}%` : '3px' }"
+                />
+                <span class="hidden text-[9px] tabular-nums text-[var(--muted)] sm:block">
+                  {{ intelData.trend.daily_series.length <= 14 ? b.short_date : b.short_date.slice(3) }}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 一键生成 AI 专题情报周报操作条 -->
+          <div class="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-indigo-500/25 bg-indigo-500/6 px-3.5 py-2.5 text-xs">
+            <div class="flex flex-wrap items-center gap-2">
+              <Sparkles class="h-4 w-4 text-indigo-500" />
+              <span class="font-medium text-[var(--ink)]">一键基于当前检索结果生成跨天 AI 专题周报</span>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <select
+                v-model="intelSaveDraftRoleId"
+                class="input !bg-[var(--surface)] w-44 text-xs"
+                title="可选：生成后同步存入该收集员的待审草稿箱，方便直接审发到群"
+              >
+                <option value="">仅弹窗预览（不存草稿箱）</option>
+                <option v-for="cr in collectorRolesList" :key="`sv_${cr.id}`" :value="cr.id">
+                  同步存入：{{ cr.name }}
+                </option>
+              </select>
+              <button
+                type="button"
+                class="btn btn-primary btn-xs"
+                :disabled="intelSummarizing || !intelData || intelData.entries.length === 0"
+                @click="runIntelSummarize"
+              >
+                <Sparkles class="h-3 w-3" />
+                {{ intelSummarizing ? 'AI 汇总中…' : '✨ AI 生成专题周报' }}
+              </button>
+            </div>
+          </div>
+
+          <!-- 生成的专题周报展示 -->
+          <div
+            v-if="intelReport"
+            class="space-y-2 rounded-[10px] border border-indigo-500/35 bg-[var(--surface-alt)]/55 p-3.5"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2 text-xs font-semibold text-[var(--ink)]">
+                <span>📝 跨天专题情报报告（基于 {{ intelReport.source_count }} 条归档）</span>
+                <span class="badge" :class="intelReport.used_ai ? 'badge-green' : 'badge-gray'">
+                  {{ intelReport.used_ai ? 'AI 深度提炼' : '结构化模板' }}
+                </span>
+                <span v-if="intelReport.saved_draft_id" class="badge badge-amber">已存入待审草稿箱</span>
+              </div>
+              <button type="button" class="btn btn-xs" @click="copyIntelReportText">
+                <Copy class="h-3 w-3" />
+                复制全文
+              </button>
+            </div>
+            <p v-if="intelReport.ai_note" class="text-[11px] text-amber-700 dark:text-amber-300">
+              {{ intelReport.ai_note }}
+            </p>
+            <pre class="max-h-60 overflow-y-auto whitespace-pre-wrap break-words rounded-[8px] border border-[var(--line-subtle)] bg-[var(--surface)] p-3 font-sans text-xs leading-relaxed text-[var(--ink)]">{{ intelReport.report_text }}</pre>
+          </div>
+
+          <!-- 归档情报明细列表 -->
+          <div v-if="intelLoading && !intelData" class="py-10 text-center text-xs text-[var(--muted)]">
+            正在检索历史情报归档库…
+          </div>
+          <div
+            v-else-if="!intelData || intelData.entries.length === 0"
+            class="rounded-[10px] border border-dashed border-[var(--line)] py-10 text-center text-xs text-[var(--muted)]"
+          >
+            当前筛选条件下暂无历史情报归档（每次运行每日信息收集员后会自动归档留存近 30 天高热动态）
+          </div>
+          <div v-else class="space-y-2">
+            <div
+              v-for="e in intelData.entries"
+              :key="e.id"
+              class="rounded-[9px] border border-[var(--line-subtle)] bg-[var(--surface-alt)]/35 p-3 text-xs"
+            >
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="rounded bg-[var(--surface)] px-1.5 py-0.5 text-[10.5px] font-medium tabular-nums text-[var(--muted)]">{{ e.date }}</span>
+                  <span v-if="e.best_rank" class="badge badge-red tabular-nums">🔥#{{ e.best_rank }}</span>
+                  <span
+                    v-if="e.rank_delta != null && e.rank_delta !== 0"
+                    class="badge tabular-nums"
+                    :class="e.rank_delta > 0 ? 'badge-green' : 'badge-gray'"
+                  >
+                    {{ e.rank_delta >= 5 ? `🚀↑${e.rank_delta}` : e.rank_delta > 0 ? `📈↑${e.rank_delta}` : `📉↓${Math.abs(e.rank_delta)}` }}
+                  </span>
+                  <span v-if="e.topic_group" class="badge badge-blue">{{ e.topic_group }}</span>
+                  <span class="badge badge-gray">{{ sourceKindLabel(e.source_kind) }}</span>
+                  <span class="font-medium text-[var(--muted)]">{{ e.source_label }}</span>
+                  <span v-if="(e.appearances || 0) >= 2" class="text-[10.5px] text-[var(--muted)] tabular-nums">在榜×{{ e.appearances }}</span>
+                  <span v-if="e.ai_relevance_score != null" class="badge badge-blue tabular-nums">AI {{ e.ai_relevance_score.toFixed(2) }}</span>
+                  <span v-if="(e.hot_score || 0) > 0" class="text-[10.5px] text-[var(--muted)] tabular-nums">分 {{ e.hot_score?.toFixed(1) }}</span>
+                </div>
+                <span class="text-[10.5px] text-[var(--muted)]">{{ e.role_name }}</span>
+              </div>
+              <div class="mt-1.5 font-semibold text-[var(--ink)]">
+                <a
+                  v-if="e.url"
+                  :href="e.url"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="hover:text-[var(--accent)] hover:underline"
+                >
+                  {{ e.title }}
+                </a>
+                <span v-else>{{ e.title }}</span>
+              </div>
+              <p v-if="e.summary" class="mt-1 line-clamp-2 text-[11px] leading-relaxed text-[var(--ink-secondary)]">
+                {{ e.summary }}
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <div class="flex items-center justify-between border-t border-[var(--line-subtle)] bg-[var(--surface-alt)]/45 px-5 py-3 text-xs text-[var(--muted)]">
+          <span>留存周期：近 30 天（按角色多租户权限自动隔离）</span>
+          <button type="button" class="btn btn-sm" :disabled="intelSummarizing" @click="showIntelModal = false">关闭</button>
         </div>
       </div>
     </div>

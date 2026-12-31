@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 
 use axum::Json;
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Extension, Path, Query, State};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -24,11 +24,26 @@ use crate::tasks::workers::{
     parse_invite_group_id, parse_invite_target_entry, serialize_invite_target_entry,
 };
 use crate::tasks::workers::role_tasks::{
-    HOTLIST_PLATFORM_CATALOG, collect_role_sources, collected_item_fingerprint,
-    compose_role_digest_text, is_role_task_running, parse_role_schedule_slots,
+    HOTLIST_PLATFORM_CATALOG, collect_role_sources_ex, collected_item_fingerprint,
+    compose_role_digest_text_ex, compute_intel_topic_trend, format_fallback_intel_report,
+    is_role_task_running, parse_role_schedule_slot_specs, parse_role_schedule_slots,
     preview_role_engage_reply, select_collector_report_items, start_account_role_task,
     start_publish_digest_draft_task, validate_collector_keyword_rules,
 };
+
+const MASKED_SEARCH_API_KEY: &str = "******";
+
+fn mask_role_secrets(mut role: AccountRoleProfile) -> AccountRoleProfile {
+    if !role.collector_search_api_key.trim().is_empty() {
+        role.collector_search_api_key = MASKED_SEARCH_API_KEY.to_string();
+    }
+    role
+}
+
+fn strip_role_secrets_for_export(mut role: AccountRoleProfile) -> AccountRoleProfile {
+    role.collector_search_api_key.clear();
+    role
+}
 
 /// 判定给定角色方案是否在当前操作主体的多租户标签隔离范围内（fail-closed：方案绑定的全部账号均须授权可见）。
 pub(crate) fn role_visible_to_principal(
@@ -229,9 +244,29 @@ pub struct SaveAccountRoleReq {
     #[serde(default)]
     pub collector_hotlist_api_url: String,
     #[serde(default)]
+    pub collector_search_queries: Vec<String>,
+    #[serde(default)]
+    pub collector_search_engine: String,
+    #[serde(default)]
+    pub collector_search_api_key: String,
+    #[serde(default)]
     pub collector_report_mode: String,
     #[serde(default)]
+    pub collector_filter_method: String,
+    #[serde(default)]
+    pub collector_ai_interests: String,
+    #[serde(default)]
+    pub collector_ai_min_score: Option<f64>,
+    #[serde(default)]
     pub collector_keyword_rules: String,
+    #[serde(default)]
+    pub collector_display_mode: String,
+    #[serde(default)]
+    pub collector_show_new_section: Option<bool>,
+    #[serde(default)]
+    pub collector_standalone_platforms: Vec<String>,
+    #[serde(default)]
+    pub collector_standalone_top_n: Option<usize>,
     #[serde(default)]
     pub collector_keywords: Vec<String>,
     #[serde(default)]
@@ -652,8 +687,11 @@ pub async fn list_account_roles_handler(
         })
         .collect();
 
+    let masked_roles: Vec<AccountRoleProfile> =
+        roles.iter().cloned().map(mask_role_secrets).collect();
+
     Ok(Json(json!({
-        "roles": roles,
+        "roles": masked_roles,
         "running_role_ids": running_ids,
         "account_roles_map": account_roles_map,
         "invite_ledger_counts": invite_ledger_counts,
@@ -747,13 +785,17 @@ pub(crate) fn validate_and_build_role_profile(
         }
     }
 
-    let slots = parse_role_schedule_slots(&req.schedule_time)?;
-    if req.schedule_enabled && slots.is_empty() {
+    let slot_specs = parse_role_schedule_slot_specs(&req.schedule_time)?;
+    if req.schedule_enabled && slot_specs.is_empty() {
         return Err(AppError::bad_request(
-            "开启每日自动定时执行时，请填写至少一个触发时间（如 09:00 或 09:00,15:00,21:00）",
+            "开启每日自动定时执行时，请填写至少一个触发时间（如 09:00 或 08:30@daily,12:00@incremental,21:00@daily:sentiment）",
         ));
     }
-    let schedule_time = slots.join(",");
+    let schedule_time = slot_specs
+        .iter()
+        .map(crate::tasks::workers::role_tasks::RoleScheduleSlotSpec::canonical_token)
+        .collect::<Vec<_>>()
+        .join(",");
     let active_start = clean_hhmm_opt(&req.active_start, "活跃开始时间")?;
     let active_end = clean_hhmm_opt(&req.active_end, "活跃结束时间")?;
     if active_start.is_empty() != active_end.is_empty() {
@@ -932,6 +974,37 @@ pub(crate) fn validate_and_build_role_profile(
         let probe_url = collector_hotlist_api_url.replace("{id}", "weibo");
         crate::notify::validate_webhook_url(&probe_url)?;
     }
+    let collector_search_queries = sanitize_string_list(&req.collector_search_queries, 12, 120);
+    let collector_search_engine = match req
+        .collector_search_engine
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" | "google_news" => "google_news".to_string(),
+        "bing_news" => "bing_news".to_string(),
+        "tavily" => "tavily".to_string(),
+        "serper" => "serper".to_string(),
+        other => {
+            return Err(AppError::bad_request(format!(
+                "不支持的联网搜索引擎「{other}」，仅支持 google_news / bing_news / tavily / serper"
+            )));
+        }
+    };
+    let raw_search_key = req.collector_search_api_key.trim();
+    if raw_search_key.chars().any(|c| c.is_control()) {
+        return Err(AppError::bad_request("联网搜索 API Key 不能包含换行或控制字符"));
+    }
+    if raw_search_key.len() > 256 {
+        return Err(AppError::bad_request("联网搜索 API Key 长度不能超过 256 字符"));
+    }
+    let collector_search_api_key = if raw_search_key == MASKED_SEARCH_API_KEY {
+        existing
+            .map(|e| e.collector_search_api_key.clone())
+            .unwrap_or_default()
+    } else {
+        raw_search_key.to_string()
+    };
     let collector_report_mode = match req.collector_report_mode.trim().to_ascii_lowercase().as_str()
     {
         "" | "incremental" => "incremental".to_string(),
@@ -941,6 +1014,37 @@ pub(crate) fn validate_and_build_role_profile(
             return Err(AppError::bad_request(format!(
                 "不支持的信息收集推送模式「{other}」，仅支持 incremental / current / daily"
             )));
+        }
+    };
+    let collector_filter_method = match req
+        .collector_filter_method
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" | "keyword" => "keyword".to_string(),
+        "ai" => "ai".to_string(),
+        "hybrid" => "hybrid".to_string(),
+        other => {
+            return Err(AppError::bad_request(format!(
+                "不支持的信息筛选方式「{other}」，仅支持 keyword / ai / hybrid"
+            )));
+        }
+    };
+    let collector_ai_interests: String = req
+        .collector_ai_interests
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .take(2000)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    let collector_ai_min_score = {
+        let raw = req.collector_ai_min_score.unwrap_or(0.65);
+        if raw.is_finite() {
+            (raw.clamp(0.0, 1.0) * 100.0).round() / 100.0
+        } else {
+            0.65
         }
     };
     let collector_keyword_rules: String = req
@@ -954,6 +1058,47 @@ pub(crate) fn validate_and_build_role_profile(
     if !collector_keyword_rules.is_empty() {
         validate_collector_keyword_rules(&collector_keyword_rules)?;
     }
+    let collector_display_mode = match req
+        .collector_display_mode
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" | "keyword" => "keyword".to_string(),
+        "platform" => "platform".to_string(),
+        other => {
+            return Err(AppError::bad_request(format!(
+                "不支持的简报展示维度「{other}」，仅支持 keyword / platform"
+            )));
+        }
+    };
+    let collector_show_new_section = req.collector_show_new_section.unwrap_or(true);
+    let mut collector_standalone_platforms = Vec::new();
+    {
+        let mut seen_sp = HashSet::new();
+        for raw_pid in req.collector_standalone_platforms.iter().take(6) {
+            let clean = raw_pid.trim().to_ascii_lowercase();
+            if clean.is_empty() {
+                continue;
+            }
+            if clean.len() > 48
+                || !clean
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return Err(AppError::bad_request(format!(
+                    "独立大盘风向标平台标识「{raw_pid}」格式无效，仅允许字母、数字、- 或 _"
+                )));
+            }
+            if seen_sp.insert(clean.clone()) {
+                collector_standalone_platforms.push(clean);
+                if collector_standalone_platforms.len() >= 3 {
+                    break;
+                }
+            }
+        }
+    }
+    let collector_standalone_top_n = req.collector_standalone_top_n.unwrap_or(3).clamp(1, 10);
     let collector_keywords = sanitize_string_list(&req.collector_keywords, 50, 48);
     let collector_rank_threshold = req.collector_rank_threshold.unwrap_or(5).clamp(1, 50);
     let sanitize_weight = |v: Option<f64>, default_val: f64| -> f64 {
@@ -1049,9 +1194,26 @@ pub(crate) fn validate_and_build_role_profile(
                 && collector_web_urls.is_empty()
                 && collector_tg_channels.is_empty()
                 && collector_hotlist_platforms.is_empty()
+                && collector_search_queries.is_empty()
+                && collector_standalone_platforms.is_empty()
             {
                 return Err(AppError::bad_request(
-                    "每日信息收集员至少需要配置 1 个信息来源（全网热榜 / RSS 订阅源 / 网页链接 / Telegram 源频道）",
+                    "每日信息收集员至少需要配置 1 个信息来源（全网热榜 / 主动联网搜索 / RSS 订阅源 / 网页链接 / Telegram 源频道）",
+                ));
+            }
+            if !collector_search_queries.is_empty()
+                && matches!(collector_search_engine.as_str(), "tavily" | "serper")
+                && collector_search_api_key.is_empty()
+            {
+                return Err(AppError::bad_request(
+                    "使用 Tavily / Serper 联网搜索时请填写对应的 API Key（免 Key 可直接选用 Google News 或 Bing News）",
+                ));
+            }
+            if matches!(collector_filter_method.as_str(), "ai" | "hybrid")
+                && collector_ai_interests.is_empty()
+            {
+                return Err(AppError::bad_request(
+                    "启用 AI 语义兴趣筛选或混合筛选时，请填写自然语言「AI 兴趣画像」描述",
                 ));
             }
             if !collector_tg_channels.is_empty() {
@@ -1340,8 +1502,18 @@ pub(crate) fn validate_and_build_role_profile(
         collector_tg_channels,
         collector_hotlist_platforms,
         collector_hotlist_api_url,
+        collector_search_queries,
+        collector_search_engine,
+        collector_search_api_key,
         collector_report_mode,
+        collector_filter_method,
+        collector_ai_interests,
+        collector_ai_min_score,
         collector_keyword_rules,
+        collector_display_mode,
+        collector_show_new_section,
+        collector_standalone_platforms,
+        collector_standalone_top_n,
         collector_keywords,
         collector_exclude_keywords,
         collector_rank_threshold,
@@ -1409,6 +1581,9 @@ pub async fn save_account_role_handler(
                 .iter()
                 .chain(profile.collector_web_urls.iter())
                 .chain(profile.collector_tg_channels.iter())
+                .chain(profile.collector_hotlist_platforms.iter())
+                .chain(profile.collector_standalone_platforms.iter())
+                .chain(profile.collector_search_queries.iter())
                 .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| !s.is_empty())
                 .collect()
@@ -1432,7 +1607,7 @@ pub async fn save_account_role_handler(
         ),
         &principal.username,
     );
-    Ok(Json(json!({ "ok": true, "role": profile })))
+    Ok(Json(json!({ "ok": true, "role": mask_role_secrets(profile) })))
 }
 
 /// 删除指定账号角色方案。
@@ -1490,7 +1665,7 @@ pub async fn toggle_account_role_handler(
             r.updated_at = now_str();
         })?
         .ok_or_else(|| AppError::not_found("未找到指定的账号角色方案"))?;
-    Ok(Json(json!({ "ok": true, "role": updated })))
+    Ok(Json(json!({ "ok": true, "role": mask_role_secrets(updated) })))
 }
 
 /// 一键立即执行指定账号角色（启动后台任务并返回 `TaskRecord`）。
@@ -1525,7 +1700,7 @@ pub async fn preview_role_digest_handler(
         return Err(AppError::bad_request("仅「每日信息收集员」角色支持抓取与日报预览"));
     }
     let settings = state.storage.get_settings()?;
-    let (items_raw, mut warnings) = collect_role_sources(
+    let outcome = collect_role_sources_ex(
         &role,
         &settings,
         &state.storage,
@@ -1533,6 +1708,9 @@ pub async fn preview_role_digest_handler(
         &state.shutdown_cancel,
     )
     .await;
+    let items_raw = outcome.items;
+    let standalone_items = outcome.standalone_items;
+    let mut warnings = outcome.warnings;
     let seen_set = state
         .storage
         .get_role_digest_seen_set(&role.id)
@@ -1563,14 +1741,17 @@ pub async fn preview_role_digest_handler(
             already_sent_indices.push(idx);
         }
     }
-    let (digest_text, used_ai, ai_note) = if display_items.is_empty() {
+    let (digest_text, used_ai, ai_note) = if display_items.is_empty() && standalone_items.is_empty() {
         (String::new(), false, None)
     } else {
-        compose_role_digest_text(&role, &settings, &display_items).await
+        compose_role_digest_text_ex(&role, &settings, &display_items, &standalone_items).await
     };
     Ok(Json(json!({
         "ok": true,
         "report_mode": role.collector_report_mode,
+        "filter_method": role.collector_filter_method,
+        "display_mode": role.collector_display_mode,
+        "show_new_section": role.collector_show_new_section,
         "ai_analysis_mode": role.collector_ai_analysis_mode,
         "item_count": display_items.len(),
         "new_item_count": new_item_count,
@@ -1578,6 +1759,7 @@ pub async fn preview_role_digest_handler(
         "already_sent_indices": already_sent_indices,
         "seen_history_count": seen_history_count,
         "items": display_items,
+        "standalone_items": standalone_items,
         "digest_text": digest_text,
         "used_ai": used_ai,
         "ai_note": ai_note,
@@ -2044,6 +2226,7 @@ pub async fn export_account_roles_handler(
         .list_account_roles()?
         .into_iter()
         .filter(|r| role_visible_to_principal(r, &principal, &allowed))
+        .map(strip_role_secrets_for_export)
         .collect();
     Ok(Json(json!({
         "ok": true,
@@ -2273,5 +2456,237 @@ pub async fn generate_role_engage_scripts_handler(
         "ok": true,
         "count": scripts.len(),
         "scripts": scripts,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct SearchRoleIntelQuery {
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub role_id: Option<String>,
+    #[serde(default)]
+    pub source_kind: Option<String>,
+    #[serde(default)]
+    pub topic_group: Option<String>,
+    #[serde(default)]
+    pub days: Option<u32>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// 检索近 30 日历史情报归档库并返回话题生命周期趋势分析（严格多租户隔离）。
+pub async fn search_role_intel_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Query(query): Query<SearchRoleIntelQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    let allowed = load_allowed_account_ids(&state.storage, &principal)?;
+    let visible_role_ids: HashSet<String> = state
+        .storage
+        .list_account_roles()?
+        .into_iter()
+        .filter(|r| role_visible_to_principal(r, &principal, &allowed))
+        .map(|r| r.id)
+        .collect();
+    if let Some(rid) = query.role_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if principal.is_account_scoped() && !visible_role_ids.contains(rid) {
+            return Err(AppError::forbidden("当前账号无权查询其他分组收集员的历史情报归档"));
+        }
+    }
+    let days = query.days.unwrap_or(14).clamp(1, 30);
+    let limit = query.limit.unwrap_or(120).clamp(1, 300);
+    let scoped_opt = if principal.is_account_scoped() {
+        Some(&visible_role_ids)
+    } else {
+        None
+    };
+    let entries = state.storage.query_role_intel_archive(
+        scoped_opt,
+        query.role_id.as_deref(),
+        query.q.as_deref(),
+        query.source_kind.as_deref(),
+        query.topic_group.as_deref(),
+        days,
+        limit,
+    )?;
+    let trend = compute_intel_topic_trend(&entries, days);
+    let mut topic_set: HashSet<String> = HashSet::new();
+    let mut available_topics: Vec<String> = Vec::new();
+    for e in &entries {
+        let tg = e.topic_group.trim();
+        if !tg.is_empty() && topic_set.insert(tg.to_string()) {
+            available_topics.push(tg.to_string());
+        }
+    }
+    available_topics.sort();
+
+    Ok(Json(json!({
+        "ok": true,
+        "days": days,
+        "count": entries.len(),
+        "trend": trend,
+        "entries": entries,
+        "available_topics": available_topics,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct SummarizeRoleIntelReq {
+    #[serde(default)]
+    pub q: String,
+    #[serde(default)]
+    pub role_id: String,
+    #[serde(default)]
+    pub source_kind: String,
+    #[serde(default)]
+    pub topic_group: String,
+    #[serde(default)]
+    pub days: Option<u32>,
+    #[serde(default)]
+    pub parse_mode: String,
+    #[serde(default)]
+    pub custom_prompt: String,
+    /// 可选：一键将生成的专题周报直接存入指定收集员角色的「待审草稿箱」便于群发
+    #[serde(default)]
+    pub save_as_draft_role_id: String,
+}
+
+/// 基于近 N 日历史情报归档库一键生成跨天 AI 专题周报（无 AI 时优雅降级为结构化模板，可选直存待审草稿箱）。
+pub async fn summarize_role_intel_handler(
+    State(state): State<AppState>,
+    Extension(principal): Extension<AuthPrincipal>,
+    Json(req): Json<SummarizeRoleIntelReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let allowed = load_allowed_account_ids(&state.storage, &principal)?;
+    let visible_role_ids: HashSet<String> = state
+        .storage
+        .list_account_roles()?
+        .into_iter()
+        .filter(|r| role_visible_to_principal(r, &principal, &allowed))
+        .map(|r| r.id)
+        .collect();
+    let rid_opt = {
+        let s = req.role_id.trim();
+        if s.is_empty() { None } else { Some(s) }
+    };
+    if let Some(rid) = rid_opt {
+        if principal.is_account_scoped() && !visible_role_ids.contains(rid) {
+            return Err(AppError::forbidden("当前账号无权汇总其他分组收集员的历史情报归档"));
+        }
+    }
+    let save_role = if !req.save_as_draft_role_id.trim().is_empty() {
+        let r = load_authorized_role(&state, &principal, &req.save_as_draft_role_id)?;
+        if r.role_type != "collector" {
+            return Err(AppError::bad_request("仅支持将专题周报存入「每日信息收集员」的待审草稿箱"));
+        }
+        Some(r)
+    } else {
+        None
+    };
+
+    let days = req.days.unwrap_or(14).clamp(1, 30);
+    let scoped_opt = if principal.is_account_scoped() {
+        Some(&visible_role_ids)
+    } else {
+        None
+    };
+    let entries = state.storage.query_role_intel_archive(
+        scoped_opt,
+        rid_opt,
+        Some(req.q.trim()).filter(|s| !s.is_empty()),
+        Some(req.source_kind.trim()).filter(|s| !s.is_empty()),
+        Some(req.topic_group.trim()).filter(|s| !s.is_empty()),
+        days,
+        100,
+    )?;
+    if entries.is_empty() {
+        return Err(AppError::bad_request(format!(
+            "近 {days} 日内暂无匹配的历史情报归档记录，请先执行采集或放宽筛选条件"
+        )));
+    }
+    let trend = compute_intel_topic_trend(&entries, days);
+    let trend_summary = trend
+        .get("summary_text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let parse_mode = match req.parse_mode.trim().to_ascii_lowercase().as_str() {
+        "html" => "html",
+        "markdown" => "markdown",
+        _ => "plain",
+    };
+
+    let settings = state.storage.get_settings()?;
+    let (report_text, used_ai, ai_note) = if settings.translate_enabled
+        && !settings.translate_provider.trim().eq_ignore_ascii_case("deepl")
+    {
+        match crate::notify::summarize_role_intel_archive_with_ai(
+            &settings,
+            req.q.trim(),
+            days,
+            parse_mode,
+            req.custom_prompt.trim(),
+            trend_summary,
+            &entries,
+        )
+        .await
+        {
+            Ok(txt) => (txt, true, None),
+            Err(e) => (
+                format_fallback_intel_report(req.q.trim(), days, parse_mode, &trend, &entries),
+                false,
+                Some(format!("AI 专题研报调用失败，已自动降级为结构化模板: {e}")),
+            ),
+        }
+    } else {
+        (
+            format_fallback_intel_report(req.q.trim(), days, parse_mode, &trend, &entries),
+            false,
+            Some("全局 AI 大模型未启用，已生成结构化专题汇总模板".to_string()),
+        )
+    };
+
+    let mut saved_draft_id: Option<String> = None;
+    if let Some(target_role) = save_role {
+        let draft = crate::models::RoleDigestDraft {
+            id: uuid::Uuid::new_v4().to_string(),
+            role_id: target_role.id.clone(),
+            role_name: format!("{} · 专题周报", target_role.name),
+            digest_text: report_text.clone(),
+            parse_mode: parse_mode.to_string(),
+            item_count: entries.len(),
+            used_ai,
+            warnings: ai_note.iter().cloned().collect(),
+            target_groups: target_role.target_groups.clone(),
+            sent_fingerprints: Vec::new(),
+            status: "pending".to_string(),
+            created_at: now_str(),
+            published_at: String::new(),
+            auto_action_at: String::new(),
+        };
+        state.storage.upsert_role_digest_draft(&draft)?;
+        saved_draft_id = Some(draft.id.clone());
+        state.tasks.append_audit_log(
+            "-",
+            "生成情报专题周报草稿",
+            "成功",
+            &format!(
+                "已基于近 {days} 日 {} 条历史情报生成专题周报并存入「{}」待审草稿箱",
+                entries.len(),
+                target_role.name
+            ),
+            &principal.username,
+        );
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "days": days,
+        "source_count": entries.len(),
+        "used_ai": used_ai,
+        "ai_note": ai_note,
+        "trend": trend,
+        "report_text": report_text,
+        "saved_draft_id": saved_draft_id,
     })))
 }
