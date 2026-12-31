@@ -21,6 +21,7 @@ import {
   type AppSettings,
   type AutoReplyRule,
   type DashboardData,
+  type HotlistPlatformMeta,
   type LogEntry,
   type ManagedBotView,
   type MessageTemplate,
@@ -30,6 +31,7 @@ import {
   type RoleMatrixAnalytics7d,
   type RoleEngageWriteBlock,
   type RoleMembershipGap,
+  type RoleOmniNotifyInboxOption,
   type RoleSourceHealthRecord,
   type ScheduledJob,
   type TargetPreset,
@@ -175,6 +177,8 @@ export const store = reactive({
   omniEventSeq: 0,
   roleSourceHealthMap: {} as Record<string, RoleSourceHealthRecord[]>,
   roleDigestDrafts: [] as RoleDigestDraft[],
+  roleHotlistCatalog: [] as HotlistPlatformMeta[],
+  roleOmniNotifyInboxes: [] as RoleOmniNotifyInboxOption[],
   roleAnalytics7d: null as RoleMatrixAnalytics7d | null,
   managedBots: [] as ManagedBotView[],
   panelUsers: [] as PanelUser[],
@@ -347,6 +351,8 @@ export function clearSessionState() {
   store.roleConflicts = []
   store.roleSourceHealthMap = {}
   store.roleDigestDrafts = []
+  store.roleHotlistCatalog = []
+  store.roleOmniNotifyInboxes = []
   store.roleAnalytics7d = null
   store.managedBots = []
   store.panelUsers = []
@@ -583,6 +589,8 @@ export async function refreshAll() {
     store.roleConflicts = accountRolesRes.conflicts || []
     store.roleSourceHealthMap = accountRolesRes.source_health_map || {}
     store.roleDigestDrafts = accountRolesRes.drafts || []
+    store.roleHotlistCatalog = accountRolesRes.hotlist_catalog || []
+    store.roleOmniNotifyInboxes = accountRolesRes.omni_notify_inboxes || []
     store.roleAnalytics7d = accountRolesRes.analytics_7d || null
   }
   if (managedBots !== null) store.managedBots = managedBots
@@ -677,6 +685,8 @@ export async function refreshAccountRoles() {
     store.roleConflicts = []
     store.roleSourceHealthMap = {}
     store.roleDigestDrafts = []
+    store.roleHotlistCatalog = []
+    store.roleOmniNotifyInboxes = []
     store.roleAnalytics7d = null
     return
   }
@@ -695,6 +705,8 @@ export async function refreshAccountRoles() {
     store.roleConflicts = next.conflicts || []
     store.roleSourceHealthMap = next.source_health_map || {}
     store.roleDigestDrafts = next.drafts || []
+    store.roleHotlistCatalog = next.hotlist_catalog || []
+    store.roleOmniNotifyInboxes = next.omni_notify_inboxes || []
     store.roleAnalytics7d = next.analytics_7d || null
   }
 }

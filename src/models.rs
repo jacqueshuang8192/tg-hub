@@ -2488,17 +2488,44 @@ pub struct AccountRoleProfile {
     pub collector_web_urls: Vec<String>,
     #[serde(default)]
     pub collector_tg_channels: Vec<String>,
+    /// 全网热榜平台 ID 列表（TrendRadar / NewsNow 兼容协议，如 weibo / zhihu / baidu / hackernews）
+    #[serde(default)]
+    pub collector_hotlist_platforms: Vec<String>,
+    /// 可选：自定义 NewsNow 兼容热榜 API 根地址（留空使用内置默认公共地址，支持自建防限流）
+    #[serde(default)]
+    pub collector_hotlist_api_url: String,
+    /// 报告推送模式：`"incremental"`（增量监控快讯，零新增静默）| `"current"`（当前在榜热点）| `"daily"`（当日全量汇总日报）
+    #[serde(default = "default_role_collector_report_mode")]
+    pub collector_report_mode: String,
+    /// TrendRadar 风格高级关键词规则（支持 `[主题分组]`、`+必选词`、`!排除词`、`/正则/`、`@单组上限`）
+    #[serde(default)]
+    pub collector_keyword_rules: String,
     #[serde(default)]
     pub collector_keywords: Vec<String>,
     /// 排除关键词黑名单（命中标题或摘要即剔除，如 广告 / 招聘 / 抽奖）
     #[serde(default)]
     pub collector_exclude_keywords: Vec<String>,
+    /// 热点高位排名高亮阈值（名次 ≤ 此值自动标注 🔥，默认 5）
+    #[serde(default = "default_role_collector_rank_threshold")]
+    pub collector_rank_threshold: usize,
+    /// 多维排序权重：排名分权重（默认 0.6）
+    #[serde(default = "default_role_collector_weight_rank")]
+    pub collector_weight_rank: f64,
+    /// 多维排序权重：跨源/多轮频次分权重（默认 0.3）
+    #[serde(default = "default_role_collector_weight_frequency")]
+    pub collector_weight_frequency: f64,
+    /// 多维排序权重：高位热度/时效分权重（默认 0.1）
+    #[serde(default = "default_role_collector_weight_hotness")]
+    pub collector_weight_hotness: f64,
     #[serde(default = "default_role_collector_lookback_hours")]
     pub collector_lookback_hours: u32,
     #[serde(default = "default_role_collector_max_items")]
     pub collector_max_items: usize,
     #[serde(default = "default_true_role")]
     pub collector_use_ai: bool,
+    /// AI 研判分析风格：`"digest"`（标准早报精选）| `"sentiment"`（舆情利好/利空情绪研判）| `"trend"`（趋势脉络与跨源共振）| `"translate_zh"`（外文热点精译中文）
+    #[serde(default = "default_role_collector_ai_analysis_mode")]
+    pub collector_ai_analysis_mode: String,
     #[serde(default)]
     pub collector_digest_prompt: String,
     #[serde(default)]
@@ -2520,6 +2547,9 @@ pub struct AccountRoleProfile {
     /// 可选：发布后同步转发给指定托管 Telegram Bot 的活跃订阅者（留空不启用）
     #[serde(default)]
     pub collector_notify_bot_id: String,
+    /// 可选：发布后同步推送至指定的全渠道社媒收件箱 ID 列表（企微群机器人 / QQ / WhatsApp / LINE 等）
+    #[serde(default)]
+    pub collector_notify_omni_inbox_ids: Vec<String>,
     /// 可选：每日简报附带的公网 HTTPS 封面头图 URL（留空发纯文）
     #[serde(default)]
     pub collector_cover_image_url: String,
@@ -2598,11 +2628,20 @@ impl Default for AccountRoleProfile {
             collector_rss_urls: Vec::new(),
             collector_web_urls: Vec::new(),
             collector_tg_channels: Vec::new(),
+            collector_hotlist_platforms: Vec::new(),
+            collector_hotlist_api_url: String::new(),
+            collector_report_mode: default_role_collector_report_mode(),
+            collector_keyword_rules: String::new(),
             collector_keywords: Vec::new(),
             collector_exclude_keywords: Vec::new(),
+            collector_rank_threshold: default_role_collector_rank_threshold(),
+            collector_weight_rank: default_role_collector_weight_rank(),
+            collector_weight_frequency: default_role_collector_weight_frequency(),
+            collector_weight_hotness: default_role_collector_weight_hotness(),
             collector_lookback_hours: default_role_collector_lookback_hours(),
             collector_max_items: default_role_collector_max_items(),
             collector_use_ai: true,
+            collector_ai_analysis_mode: default_role_collector_ai_analysis_mode(),
             collector_digest_prompt: String::new(),
             collector_header_title: String::new(),
             collector_parse_mode: default_role_collector_parse_mode(),
@@ -2612,6 +2651,7 @@ impl Default for AccountRoleProfile {
             collector_review_mode: false,
             collector_notify_webhook: false,
             collector_notify_bot_id: String::new(),
+            collector_notify_omni_inbox_ids: Vec::new(),
             collector_cover_image_url: String::new(),
             collector_followup_role_id: String::new(),
             collector_followup_delay_secs: default_role_collector_followup_delay(),
@@ -2671,10 +2711,10 @@ pub struct RoleSourceHealthRecord {
     pub last_item_count: usize,
 }
 
-/// 信息收集员单条抓取摘要（供预览与 AI 日报合成共用）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// 信息收集员单条抓取摘要（供预览、多维热度排序与 AI 日报合成共用）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CollectedInfoItem {
-    /// `"rss"` | `"web"` | `"telegram"`
+    /// `"rss"` | `"web"` | `"telegram"` | `"hotlist"`
     pub source_kind: String,
     pub source_label: String,
     pub title: String,
@@ -2682,6 +2722,74 @@ pub struct CollectedInfoItem {
     pub url: String,
     pub published_at: String,
     pub published_ts: i64,
+    /// 命中的主题分组名称（来自 TrendRadar `[主题]` 规则，留空表示未分组）
+    #[serde(default)]
+    pub topic_group: String,
+    /// 热榜平台上的当前名次（1-based，非榜单源为 `None`）
+    #[serde(default)]
+    pub rank: Option<usize>,
+    /// 原始热度展示文本（如 `328万热度` / `1420 stars`）
+    #[serde(default)]
+    pub hot_value: String,
+    /// 多维加权综合热度分（0.0–100.0+，按排名/跨源频次/热度时效综合计算）
+    #[serde(default)]
+    pub hot_score: f64,
+    /// 跨平台/跨轮次出现共振次数（≥2 表示多个信源或连续多轮同时在榜）
+    #[serde(default)]
+    pub cross_source_count: usize,
+    /// 本轮是否为首次出现的新增热点（`🆕`）
+    #[serde(default)]
+    pub is_new: bool,
+    /// 是否命中高位排名高亮阈值（`rank <= rank_threshold`，`🔥`）
+    #[serde(default)]
+    pub is_top_rank: bool,
+}
+
+/// 信息收集员当日累计快照条目（支撑 TrendRadar `daily` 汇总模式与跨轮次在榜频次权重）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoleDailyPoolEntry {
+    pub fingerprint: String,
+    #[serde(default = "default_one_usize")]
+    pub appearances: usize,
+    #[serde(default)]
+    pub best_rank: Option<usize>,
+    pub item: CollectedInfoItem,
+}
+
+/// 单个信息收集员当日快照桶。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RoleDailyPoolBucket {
+    pub date: String,
+    #[serde(default)]
+    pub entries: Vec<RoleDailyPoolEntry>,
+}
+
+fn default_one_usize() -> usize {
+    1
+}
+
+fn default_role_collector_report_mode() -> String {
+    "incremental".to_string()
+}
+
+fn default_role_collector_rank_threshold() -> usize {
+    5
+}
+
+fn default_role_collector_weight_rank() -> f64 {
+    0.6
+}
+
+fn default_role_collector_weight_frequency() -> f64 {
+    0.3
+}
+
+fn default_role_collector_weight_hotness() -> f64 {
+    0.1
+}
+
+fn default_role_collector_ai_analysis_mode() -> String {
+    "digest".to_string()
 }
 
 fn default_role_collector_followup_delay() -> u64 {

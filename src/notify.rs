@@ -3774,13 +3774,14 @@ pub async fn generate_role_group_chat_reply(
     Ok(trimmed.chars().take(600).collect())
 }
 
-/// 借助 OpenAI 兼容大模型将「每日信息收集员」抓取的 RSS / 网页 / Telegram 源频道素材提炼整理成可直接发布的群日报。
+/// 借助 OpenAI 兼容大模型将「每日信息收集员」抓取的 RSS / 网页 / 热榜 / Telegram 源频道素材提炼整理成可直接发布的群日报或舆情研判报告。
 pub async fn generate_role_daily_digest(
     settings: &AppSettings,
     persona_prompt: &str,
     digest_prompt: &str,
     header_title: &str,
     parse_mode: &str,
+    analysis_mode: &str,
     items: &[crate::models::CollectedInfoItem],
 ) -> AppResult<String> {
     if !settings.translate_enabled {
@@ -3816,12 +3817,24 @@ pub async fn generate_role_daily_digest(
         _ => "输出格式：清晰易读的纯文本排版（使用 Emoji 图标与编号，不要输出 Markdown 星号或 HTML 标签）",
     };
 
+    let mode_instruction = match analysis_mode.trim().to_ascii_lowercase().as_str() {
+        "sentiment" => "【研判模式：舆情情绪与影响分析】\n\
+请按主题分板块输出，并在每条核心动态后附带情绪与影响标签（如「🟢 利好」「🔴 利空」「⚪ 中性」及 1 句简明影响判断），文末增加「📊 整体舆情风向」2–3 句总结；优先突出高热度、多源共振与 🆕 新增异动事件。",
+        "trend" => "【研判模式：趋势脉络与跨源共振】\n\
+请提炼今日最值得关注的核心主线（按主题分板块），重点标出在多个平台/渠道同时出现的「跨源共振」大事件与榜首高位热点（🔥），给出「🔎 趋势观察与后续关注点」，避免流水账式罗列。",
+        "translate_zh" => "【研判模式：外文情报精译中文】\n\
+请将所有英文/外文资讯标题与核心要点精准、地道地翻译为简体中文（关键专有名词可在括号内保留原文），保留原文链接，按重要性与主题分组排版，便于中文社群快速阅读。",
+        _ => "【研判模式：标准早报精选】\n\
+请去重合并同类资讯，若素材包含主题分组（[主题]）则按主题分栏排版，重点突出榜首高位（🔥）、跨源共振与 🆕 新增动态，每条附简短精炼要点点评。",
+    };
+
     let mut sys_parts = vec![format!(
-        "你是一名专业、高效的 Telegram 社群每日情报编辑。请将下方采集到的多源最新资讯整理成一篇精炼、有条理、适合直接在 Telegram 群组发布的「每日资讯简报」。\n\
-要求：\n\
-1. 去重合并同类资讯，提炼核心要点与简短点评，篇幅控制在 2500 字以内（绝不超过 3600 字符）；\n\
+        "你是一名专业、高效的 Telegram 社群情报编辑与舆情分析师。请将下方采集到的多源最新资讯整理成一篇精炼、有条理、适合直接在 Telegram 群组与全渠道社群发布的简报。\n\
+{mode_instruction}\n\
+通用要求：\n\
+1. 篇幅控制在 2500 字以内（绝不超过 3600 字符）；\n\
 2. {format_hint}；\n\
-3. 若素材为外文请自然翻译为中文；保留关键原文链接或来源标注；严禁凭空编造素材中不存在的数据或新闻。"
+3. 若素材为外文请自然翻译为中文；保留关键原文链接或来源标注；严禁凭空编造素材中不存在的数据、名次或新闻。"
     )];
     if !header_title.trim().is_empty() {
         sys_parts.push(format!("【建议顶部标题】\n{}", header_title.trim()));
@@ -3844,11 +3857,40 @@ pub async fn generate_role_daily_digest(
         let title: String = it.title.trim().chars().take(180).collect();
         let summary: String = it.summary.trim().chars().take(420).collect();
         let src: String = it.source_label.trim().chars().take(80).collect();
+        let mut meta_tags = Vec::new();
+        if !it.topic_group.trim().is_empty() {
+            meta_tags.push(format!("主题:{}", it.topic_group.trim()));
+        }
+        if let Some(r) = it.rank {
+            meta_tags.push(if it.is_top_rank {
+                format!("🔥榜#{r}")
+            } else {
+                format!("榜#{r}")
+            });
+        }
+        if it.is_new {
+            meta_tags.push("🆕新增".to_string());
+        }
+        if it.cross_source_count >= 2 {
+            meta_tags.push(format!("跨源×{}", it.cross_source_count));
+        }
+        if it.hot_score > 0.0 {
+            meta_tags.push(format!("综合分:{:.1}", it.hot_score));
+        }
+        if !it.hot_value.trim().is_empty() {
+            meta_tags.push(it.hot_value.trim().chars().take(32).collect());
+        }
+        let meta_suffix = if meta_tags.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", meta_tags.join(" | "))
+        };
         material.push_str(&format!(
-            "{}. [{} · {}] {}\n",
+            "{}. [{} · {}]{} {}\n",
             idx + 1,
             it.source_kind,
             src,
+            meta_suffix,
             if title.is_empty() { "无标题动态" } else { &title }
         ));
         if !summary.is_empty() {

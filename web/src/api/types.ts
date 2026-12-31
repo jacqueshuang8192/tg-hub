@@ -1942,11 +1942,20 @@ export interface AccountRoleProfile {
   collector_rss_urls: string[]
   collector_web_urls: string[]
   collector_tg_channels: string[]
+  collector_hotlist_platforms?: string[]
+  collector_hotlist_api_url?: string
+  collector_report_mode?: 'incremental' | 'current' | 'daily' | string
+  collector_keyword_rules?: string
   collector_keywords: string[]
   collector_exclude_keywords?: string[]
+  collector_rank_threshold?: number
+  collector_weight_rank?: number
+  collector_weight_frequency?: number
+  collector_weight_hotness?: number
   collector_lookback_hours: number
   collector_max_items: number
   collector_use_ai: boolean
+  collector_ai_analysis_mode?: 'digest' | 'sentiment' | 'trend' | 'translate_zh' | string
   collector_digest_prompt: string
   collector_header_title: string
   collector_parse_mode: 'html' | 'markdown' | 'plain' | string
@@ -1956,6 +1965,7 @@ export interface AccountRoleProfile {
   collector_review_mode?: boolean
   collector_notify_webhook?: boolean
   collector_notify_bot_id?: string
+  collector_notify_omni_inbox_ids?: string[]
   collector_cover_image_url?: string
   collector_followup_role_id?: string
   collector_followup_delay_secs?: number
@@ -2014,11 +2024,20 @@ export interface SaveAccountRolePayload {
   collector_rss_urls?: string[]
   collector_web_urls?: string[]
   collector_tg_channels?: string[]
+  collector_hotlist_platforms?: string[]
+  collector_hotlist_api_url?: string
+  collector_report_mode?: string
+  collector_keyword_rules?: string
   collector_keywords?: string[]
   collector_exclude_keywords?: string[]
+  collector_rank_threshold?: number
+  collector_weight_rank?: number
+  collector_weight_frequency?: number
+  collector_weight_hotness?: number
   collector_lookback_hours?: number
   collector_max_items?: number
   collector_use_ai?: boolean
+  collector_ai_analysis_mode?: string
   collector_digest_prompt?: string
   collector_header_title?: string
   collector_parse_mode?: string
@@ -2028,6 +2047,7 @@ export interface SaveAccountRolePayload {
   collector_review_mode?: boolean
   collector_notify_webhook?: boolean
   collector_notify_bot_id?: string
+  collector_notify_omni_inbox_ids?: string[]
   collector_cover_image_url?: string
   collector_followup_role_id?: string
   collector_followup_delay_secs?: number
@@ -2218,6 +2238,19 @@ export interface AccountRolesSummary {
   scheduled: number
 }
 
+export interface HotlistPlatformMeta {
+  id: string
+  label: string
+  category: string
+}
+
+export interface RoleOmniNotifyInboxOption {
+  id: string
+  name: string
+  channel_type: string
+  channel_label: string
+}
+
 export interface AccountRolesListResponse {
   roles: AccountRoleProfile[]
   running_role_ids: string[]
@@ -2231,22 +2264,33 @@ export interface AccountRolesListResponse {
   source_health_map?: Record<string, RoleSourceHealthRecord[]>
   drafts?: RoleDigestDraft[]
   pending_drafts_count?: number
+  hotlist_catalog?: HotlistPlatformMeta[]
+  omni_notify_inboxes?: RoleOmniNotifyInboxOption[]
   analytics_7d?: RoleMatrixAnalytics7d
   summary: AccountRolesSummary
 }
 
 export interface CollectedInfoItem {
-  source_kind: 'rss' | 'web' | 'telegram' | string
+  source_kind: 'rss' | 'web' | 'telegram' | 'hotlist' | string
   source_label: string
   title: string
   summary: string
   url: string
   published_at: string
   published_ts: number
+  topic_group?: string
+  rank?: number | null
+  hot_value?: string
+  hot_score?: number
+  cross_source_count?: number
+  is_new?: boolean
+  is_top_rank?: boolean
 }
 
 export interface RoleDigestPreviewResult {
   ok: boolean
+  report_mode?: string
+  ai_analysis_mode?: string
   item_count: number
   new_item_count?: number
   already_sent_count?: number

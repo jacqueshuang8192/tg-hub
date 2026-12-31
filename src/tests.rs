@@ -74188,6 +74188,7 @@ fn test_round485_account_roles_storage_rss_web_parser_schedule_rbac_and_cascade(
             url: "https://blog.example.com/a?x=1&y=2".into(),
             published_at: "2026-12-26 10:00".into(),
             published_ts: 1798250400,
+            ..Default::default()
         }],
     );
     assert!(html_digest.contains("&lt;script&gt;"));
@@ -74344,6 +74345,7 @@ async fn test_round486_role_active_window_digest_seen_dedup_engage_preview_and_r
         url: "  HTTPS://Example.COM/News/1 ".into(),
         published_at: "2026-12-26 09:00".into(),
         published_ts: 1798250400,
+        ..Default::default()
     };
     assert_eq!(collected_item_fingerprint(&item_url), "u:https://example.com/news/1");
     let item_no_url = CollectedInfoItem {
@@ -74464,6 +74466,7 @@ fn test_round487_wave236_role_jitter_web_hash_exclude_kw_invite_ledger_drafts_an
         url: "https://example.com/announcements".into(),
         published_at: "2026-12-26 09:00".into(),
         published_ts: 1798250400,
+        ..Default::default()
     };
     let web_v2 = CollectedInfoItem {
         title: "Notice v2".into(),
@@ -74484,6 +74487,7 @@ fn test_round487_wave236_role_jitter_web_hash_exclude_kw_invite_ledger_drafts_an
         url: "https://example.com/ad".into(),
         published_at: "2026-12-26 09:00".into(),
         published_ts: 1798250500,
+        ..Default::default()
     };
     let clean_item = CollectedInfoItem {
         source_kind: "rss".into(),
@@ -74493,6 +74497,7 @@ fn test_round487_wave236_role_jitter_web_hash_exclude_kw_invite_ledger_drafts_an
         url: "https://example.com/real".into(),
         published_at: "2026-12-26 09:00".into(),
         published_ts: 1798250400,
+        ..Default::default()
     };
     let filtered = filter_and_dedup_collected_items_ex(
         vec![ad_item, clean_item],
@@ -82467,6 +82472,7 @@ fn test_round552_wave352_collector_rss_atom_html_and_canonical_url_dedup() {
         url: "https://example.com/news/1/?utm_source=rss&utm_medium=feed#sec".into(),
         published_at: String::new(),
         published_ts: 100,
+        ..Default::default()
     };
     let b = CollectedInfoItem {
         url: "https://example.com/news/1?ref=twitter".into(),
@@ -84443,6 +84449,7 @@ fn test_round571_wave401_to_405_role_standby_html_split_bot_fallback_and_tag_col
             url: format!("https://example.com/articles/{i}/{}", "a".repeat(380)),
             published_at: "2026-12-27 10:00".into(),
             published_ts: 1_700_000_000 + i,
+            ..Default::default()
         })
         .collect();
     let fb_html = format_fallback_digest_text("每日简报", "html", &many_items);
@@ -88071,6 +88078,434 @@ async fn test_wave20_omni_delete_cascade_rbac_and_tg_identity_bridge() {
     assert!(storage.get_omni_contact(&contact2_id).unwrap().is_none());
     assert!(storage.get_omni_conversation(&cid2).unwrap().is_none());
     assert!(storage.list_omni_messages_for_conversation(&cid2, 20).unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn test_trendradar_collector_hotlist_rules_ranking_modes_and_omni_validation() {
+    use crate::api::roles::{
+        list_account_roles_handler, validate_and_build_role_profile, SaveAccountRoleReq,
+    };
+    use crate::auth::AuthPrincipal;
+    use crate::models::{
+        AccountConnection, AccountRecord, AccountRoleProfile, BroadcastTarget, CollectedInfoItem,
+        OmniChannelType, OmniInbox, OmniInboxConfig,
+    };
+    use crate::tasks::workers::role_tasks::{
+        build_hotlist_fetch_url, collected_item_fingerprint, format_fallback_digest_text,
+        parse_newsnow_hotlist_response, rank_and_filter_collected_items,
+        select_collector_report_items, strip_telegram_html_for_plain_push,
+        validate_collector_keyword_rules,
+    };
+    use axum::extract::{Extension, State};
+    use axum::Json;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
+
+    // 1. NewsNow 热榜 URL 构造与 JSON 解析（带 1-based 排名与热度值）
+    assert_eq!(
+        build_hotlist_fetch_url("", "weibo"),
+        "https://newsnow.busiyi.world/api/s?id=weibo"
+    );
+    assert_eq!(
+        build_hotlist_fetch_url("https://my.newsnow.dev/api/{id}.json", "zhihu"),
+        "https://my.newsnow.dev/api/zhihu.json"
+    );
+    assert_eq!(
+        build_hotlist_fetch_url("https://my.newsnow.dev/api/s?token=abc", "36kr"),
+        "https://my.newsnow.dev/api/s?token=abc&id=36kr"
+    );
+    let sample_json = r#"{
+        "status": "success",
+        "items": [
+            {
+                "id": "1",
+                "title": "DeepSeek 发布新一代开源大模型",
+                "url": "https://weibo.com/hot/1",
+                "pubDate": 1798600000000,
+                "extra": { "info": "380万热度", "hover": "开源权重引发全球开发者热议" }
+            },
+            {
+                "id": "2",
+                "title": "某明星八卦抽奖活动",
+                "url": "https://weibo.com/hot/2",
+                "extra": { "info": "120万热度" }
+            }
+        ]
+    }"#;
+    let parsed_hot = parse_newsnow_hotlist_response(sample_json, "weibo", 10).unwrap();
+    assert_eq!(parsed_hot.len(), 2);
+    assert_eq!(parsed_hot[0].source_kind, "hotlist");
+    assert_eq!(parsed_hot[0].source_label, "微博热搜");
+    assert_eq!(parsed_hot[0].rank, Some(1));
+    assert_eq!(parsed_hot[0].hot_value, "380万热度");
+    assert!(parsed_hot[0].summary.contains("开源权重"));
+
+    // 2. TrendRadar 高级关键词规则校验（正则/上限合法性）
+    assert!(
+        validate_collector_keyword_rules("!抽奖\n[AI]\nDeepSeek\n+开源\n/gpt-[45]/\n@3").is_ok()
+    );
+    assert!(validate_collector_keyword_rules("[AI]\n/[unclosed/").is_err());
+    assert!(validate_collector_keyword_rules("[AI]\n@0").is_err());
+    assert!(validate_collector_keyword_rules("[AI]\n@99").is_err());
+
+    // 3. 主题分组 + 跨源共振 + 三维权重排序 + @N 单组限额
+    let now_ts = chrono::Utc::now().timestamp();
+    let role_rules = AccountRoleProfile {
+        id: "role_tr_1".into(),
+        name: "TrendRadar 科技日报".into(),
+        role_type: "collector".into(),
+        collector_keyword_rules: "!抽奖\n\n[AI 大模型]\nDeepSeek\nGPT\n+开源\n@1\n\n[财经市场]\n/美联储|降息/\n@2".into(),
+        collector_rank_threshold: 5,
+        collector_weight_rank: 0.6,
+        collector_weight_frequency: 0.3,
+        collector_weight_hotness: 0.1,
+        collector_max_items: 10,
+        ..Default::default()
+    };
+    let raw_pool = vec![
+        CollectedInfoItem {
+            source_kind: "hotlist".into(),
+            source_label: "微博热搜".into(),
+            title: "DeepSeek 发布新一代开源大模型".into(),
+            url: "https://weibo.com/1".into(),
+            published_ts: now_ts,
+            rank: Some(1),
+            ..Default::default()
+        },
+        CollectedInfoItem {
+            source_kind: "hotlist".into(),
+            source_label: "知乎热榜".into(),
+            title: "DeepSeek发布新一代开源大模型！".into(),
+            url: "https://zhihu.com/1".into(),
+            published_ts: now_ts,
+            rank: Some(3),
+            ..Default::default()
+        },
+        CollectedInfoItem {
+            source_kind: "hotlist".into(),
+            source_label: "百度热搜".into(),
+            title: "DeepSeek 开源抽奖活动送礼".into(), // 被全局 !抽奖 剔除
+            url: "https://baidu.com/ad".into(),
+            published_ts: now_ts,
+            rank: Some(2),
+            ..Default::default()
+        },
+        CollectedInfoItem {
+            source_kind: "hotlist".into(),
+            source_label: "36氪热榜".into(),
+            title: "GPT 闭源商业模型更新".into(), // 缺少 +开源 必选词，不命中 AI 组
+            url: "https://36kr.com/2".into(),
+            published_ts: now_ts,
+            rank: Some(4),
+            ..Default::default()
+        },
+        CollectedInfoItem {
+            source_kind: "hotlist".into(),
+            source_label: "华尔街见闻".into(),
+            title: "美联储暗示下季度开启降息周期".into(),
+            url: "https://wscn.com/1".into(),
+            published_ts: now_ts,
+            rank: Some(2),
+            ..Default::default()
+        },
+    ];
+    let ranked = rank_and_filter_collected_items(raw_pool, &role_rules, &HashMap::new());
+    // AI 组 @1 仅保留 1 条（微博 #1 跨源×2 胜出），财经组保留 1 条，广告与缺必选词条目全部过滤
+    assert_eq!(ranked.len(), 2);
+    assert_eq!(ranked[0].topic_group, "AI 大模型");
+    assert!(ranked[0].is_top_rank);
+    assert_eq!(ranked[0].cross_source_count, 2);
+    assert_eq!(ranked[1].topic_group, "财经市场");
+    assert!(ranked[0].hot_score > ranked[1].hot_score);
+
+    // 4. 分组 HTML 渲染与全渠道纯文本转译
+    let mut render_items = ranked.clone();
+    render_items[0].is_new = true;
+    let html_out = format_fallback_digest_text("每日热点 {{date}}", "html", &render_items);
+    assert!(html_out.contains("📌 AI 大模型"));
+    assert!(html_out.contains("🔥#1"));
+    assert!(html_out.contains("🆕"));
+    assert!(html_out.contains("多源×2"));
+    assert!(html_out.contains("📌 财经市场"));
+    let plain_out = strip_telegram_html_for_plain_push(&html_out, "html");
+    assert!(!plain_out.contains("<b>"));
+    assert!(!plain_out.contains("<a href"));
+    assert!(plain_out.contains("https://weibo.com/1"));
+
+    // 5. 三大报告模式（incremental / current / daily）与当日快照池持久化
+    let tmp = std::env::temp_dir().join(format!("tg_trendradar_test_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = crate::config::AppConfig {
+        host: "127.0.0.1".into(),
+        port: 18381,
+        data_dir: tmp.clone(),
+        database_url: None,
+        admin_username: "admin".into(),
+        admin_password: "secret".into(),
+        is_default_password: false,
+        jwt_secret: "tr-jwt-secret-0123456789abcdef01".into(),
+        session_ttl_hours: 24,
+        upload_limit_mb: 25,
+        cookie_secure: false,
+        trust_proxy: false,
+    };
+    let storage = Arc::new(
+        crate::storage::Storage::open(cfg.db_path(), cfg.dedup_db_path(), cfg.logs_path()).unwrap(),
+    );
+    let mut seen = HashSet::new();
+    seen.insert(collected_item_fingerprint(&ranked[0]));
+
+    // incremental: 跳过已发过的 ranked[0]，只输出新的 ranked[1]
+    let (inc_items, inc_new, inc_skip) =
+        select_collector_report_items(&role_rules, &storage, ranked.clone(), &seen, true);
+    assert_eq!(inc_items.len(), 1);
+    assert_eq!(inc_new, 1);
+    assert_eq!(inc_skip, 1);
+    assert_eq!(inc_items[0].topic_group, "财经市场");
+    assert!(inc_items[0].is_new);
+
+    // current: 返回当前全部 2 条（老条 is_new=false，新条 is_new=true）
+    let mut role_current = role_rules.clone();
+    role_current.collector_report_mode = "current".into();
+    let (cur_items, cur_new, _) =
+        select_collector_report_items(&role_current, &storage, ranked.clone(), &seen, false);
+    assert_eq!(cur_items.len(), 2);
+    assert_eq!(cur_new, 1);
+    assert!(!cur_items[0].is_new);
+    assert!(cur_items[1].is_new);
+
+    // daily: 本轮只抓到第 3 条新热点，仍自动合并今日前序轮次快照池中的所有重点条目（共 3 条）
+    let mut role_daily = role_rules.clone();
+    role_daily.collector_report_mode = "daily".into();
+    let round2_only = vec![CollectedInfoItem {
+        source_kind: "hotlist".into(),
+        source_label: "GitHub Trending".into(),
+        title: "Rust 新引擎开源发布".into(),
+        url: "https://github.com/example/rust-engine".into(),
+        published_ts: now_ts,
+        rank: Some(1),
+        is_top_rank: true,
+        hot_score: 92.0,
+        ..Default::default()
+    }];
+    let (daily_items, daily_new, _) =
+        select_collector_report_items(&role_daily, &storage, round2_only, &seen, true);
+    assert_eq!(daily_items.len(), 3);
+    assert_eq!(daily_new, 2); // ranked[1] + round2_only 均不在 seen 中
+
+    // 清理去重历史时级联清理当日快照池
+    let _ = storage.clear_role_digest_seen(&role_rules.id).unwrap();
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    assert!(storage.get_role_daily_pool_entries(&role_rules.id, &today).is_empty());
+
+    // 6. API 校验：纯热榜源可保存；非法热榜 ID/模式/WebWidget/跨租户全渠道收件箱均被严格拦截；GET /api/roles 返回目录
+    let now = now_str();
+    let acc = AccountRecord {
+        id: "acc_tr_1".into(),
+        session_path: tmp.join("acc_tr_1.session").to_string_lossy().into_owned(),
+        json_path: tmp.join("acc_tr_1.json").to_string_lossy().into_owned(),
+        phone: "+8613800008888".into(),
+        fingerprint: "fp_tr1".into(),
+        name: "TR Acc".into(),
+        username: "tr_acc".into(),
+        status: "可用".into(),
+        about: None,
+        restriction_status: String::new(),
+        restriction_checked_at: String::new(),
+        restriction_note: String::new(),
+        restriction_raw: String::new(),
+        restriction_until: String::new(),
+        connection: AccountConnection::default(),
+        remark: String::new(),
+        tags: vec!["team_a".into()],
+        is_master: false,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    storage.upsert_account(&acc).unwrap();
+
+    let wecom_inb = OmniInbox {
+        id: "inb_tr_wecom".into(),
+        name: "企微早报群".into(),
+        channel_type: OmniChannelType::Wecom,
+        enabled: true,
+        config: OmniInboxConfig {
+            webhook_url: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=demo".into(),
+            ..Default::default()
+        },
+        tags: vec!["team_a".into()],
+        greeting_enabled: false,
+        greeting_message: String::new(),
+        working_hours_enabled: false,
+        working_hours_start: "09:00".into(),
+        working_hours_end: "18:00".into(),
+        out_of_office_message: String::new(),
+        auto_assign_mode: "none".into(),
+        auto_assign_agent: String::new(),
+        ai_auto_reply_enabled: false,
+        ai_prompt: String::new(),
+        kb_categories: Vec::new(),
+        ai_cooldown_secs: 30,
+        status: "正常".into(),
+        last_error: String::new(),
+        last_event_at: String::new(),
+        total_received: 0,
+        total_sent: 0,
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+    let widget_inb = OmniInbox {
+        id: "inb_tr_widget".into(),
+        name: "官网组件".into(),
+        channel_type: OmniChannelType::WebWidget,
+        ..wecom_inb.clone()
+    };
+    storage.upsert_omni_inbox(&wecom_inb).unwrap();
+    storage.upsert_omni_inbox(&widget_inb).unwrap();
+
+    let admin_p = AuthPrincipal {
+        username: "admin".into(),
+        role: "admin".into(),
+        is_primary_admin: true,
+        token_version: 1,
+        api_key_id: None,
+        allowed_tags: Vec::new(),
+    };
+    let base_req = SaveAccountRoleReq {
+        id: None,
+        name: "纯热榜监控员".into(),
+        role_type: "collector".into(),
+        enabled: true,
+        account_ids: vec!["acc_tr_1".into()],
+        persona_prompt: String::new(),
+        target_groups: vec![BroadcastTarget {
+            account_id: "acc_tr_1".into(),
+            account_label: acc.display_label(),
+            group_id: -100999888,
+            group_title: "核心资讯群".into(),
+            group_type: "超级群".into(),
+            access_hash: Some(77),
+            peer_kind: "channel".into(),
+            topic_id: None,
+        }],
+        remark: String::new(),
+        standby_tag: String::new(),
+        schedule_enabled: false,
+        schedule_time: String::new(),
+        schedule_jitter_mins: None,
+        schedule_weekdays: Vec::new(),
+        active_start: String::new(),
+        active_end: String::new(),
+        invite_group_link: String::new(),
+        invite_targets: Vec::new(),
+        invite_lead_tag: String::new(),
+        invite_lead_statuses: Vec::new(),
+        invite_skip_already_invited: None,
+        invite_mark_lead_tag: String::new(),
+        invite_multi_group_mode: String::new(),
+        invite_daily_limit: None,
+        invite_interval_secs: None,
+        invite_standby_tag: String::new(),
+        invite_fallback_dm_text: String::new(),
+        engage_use_ai: None,
+        engage_reply_to_recent: None,
+        engage_persona_pool: Vec::new(),
+        engage_duo_mode: None,
+        engage_skip_if_self_last_n: None,
+        engage_skip_if_recent_busy_mins: None,
+        engage_min_silent_mins: None,
+        engage_scripts: Vec::new(),
+        engage_reaction_emojis: Vec::new(),
+        engage_reaction_probability: None,
+        engage_messages_per_run: None,
+        engage_interval_min: None,
+        engage_interval_max: None,
+        engage_context_messages: None,
+        collector_rss_urls: Vec::new(),
+        collector_web_urls: Vec::new(),
+        collector_tg_channels: Vec::new(),
+        collector_hotlist_platforms: vec!["weibo".into(), "hackernews".into()],
+        collector_hotlist_api_url: String::new(),
+        collector_report_mode: "daily".into(),
+        collector_keyword_rules: "[AI]\nOpenAI\n@5".into(),
+        collector_keywords: Vec::new(),
+        collector_exclude_keywords: Vec::new(),
+        collector_rank_threshold: Some(3),
+        collector_weight_rank: Some(0.5),
+        collector_weight_frequency: Some(0.3),
+        collector_weight_hotness: Some(0.2),
+        collector_lookback_hours: Some(24),
+        collector_max_items: Some(15),
+        collector_use_ai: Some(true),
+        collector_ai_analysis_mode: "sentiment".into(),
+        collector_digest_prompt: String::new(),
+        collector_header_title: String::new(),
+        collector_parse_mode: "html".into(),
+        collector_silent: false,
+        collector_no_webpage: Some(true),
+        collector_pin_after_send: false,
+        collector_review_mode: Some(false),
+        collector_notify_webhook: Some(false),
+        collector_notify_bot_id: String::new(),
+        collector_notify_omni_inbox_ids: vec!["inb_tr_wecom".into()],
+        collector_cover_image_url: String::new(),
+        collector_followup_role_id: String::new(),
+        collector_followup_delay_secs: None,
+        collector_review_timeout_mins: None,
+        collector_review_timeout_action: None,
+    };
+
+    let built = validate_and_build_role_profile(base_req.clone(), None, &admin_p, &storage).unwrap();
+    assert_eq!(built.collector_hotlist_platforms, vec!["weibo", "hackernews"]);
+    assert_eq!(built.collector_report_mode, "daily");
+    assert_eq!(built.collector_ai_analysis_mode, "sentiment");
+    assert_eq!(built.collector_rank_threshold, 3);
+    assert_eq!(built.collector_notify_omni_inbox_ids, vec!["inb_tr_wecom"]);
+
+    // WebWidget 不能绑定为推送通道
+    let mut bad_widget = base_req.clone();
+    bad_widget.collector_notify_omni_inbox_ids = vec!["inb_tr_widget".into()];
+    assert!(validate_and_build_role_profile(bad_widget, None, &admin_p, &storage).is_err());
+
+    // 非法推送模式与非法热榜平台 ID 被拒绝
+    let mut bad_mode = base_req.clone();
+    bad_mode.collector_report_mode = "weekly".into();
+    assert!(validate_and_build_role_profile(bad_mode, None, &admin_p, &storage).is_err());
+
+    let mut bad_pid = base_req;
+    bad_pid.collector_hotlist_platforms = vec!["../etc/passwd".into()];
+    assert!(validate_and_build_role_profile(bad_pid, None, &admin_p, &storage).is_err());
+
+    // GET /api/roles 返回热榜目录与可选同步全渠道收件箱（自动过滤掉 WebWidget）
+    let (sse_tx, _) = tokio::sync::broadcast::channel(16);
+    let history_pool = Arc::new(crate::telegram::history_ops::HistoryClientPool::new());
+    let tasks = crate::tasks::TaskManager::new(
+        Arc::clone(&storage),
+        cfg.uploads_dir(),
+        Arc::clone(&history_pool),
+        sse_tx.clone(),
+    );
+    let state = crate::api::AppState {
+        config: cfg,
+        storage: Arc::clone(&storage),
+        tasks,
+        phone_logins: Arc::new(crate::PhoneLoginManager::new()),
+        login_limiter: Arc::new(crate::auth::LoginRateLimiter::new()),
+        token_version: Arc::new(std::sync::atomic::AtomicI64::new(1)),
+        history_pool,
+        sse_tx,
+        shutdown_cancel: tokio_util::sync::CancellationToken::new(),
+        started_at: std::time::Instant::now(),
+    };
+    let Json(listed) = list_account_roles_handler(State(state), Extension(admin_p))
+        .await
+        .unwrap();
+    assert!(listed["hotlist_catalog"].as_array().unwrap().len() >= 16);
+    let omni_opts = listed["omni_notify_inboxes"].as_array().unwrap();
+    assert_eq!(omni_opts.len(), 1);
+    assert_eq!(omni_opts[0]["id"], "inb_tr_wecom");
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

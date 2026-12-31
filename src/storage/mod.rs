@@ -3303,6 +3303,13 @@ impl Storage {
         ROLE_SOURCE_HEALTH_LOCK.get_or_init(|| std::sync::Mutex::new(()))
     }
 
+    /// 全局互斥锁：协调信息收集员当日累计热榜/资讯快照池（供 TrendRadar `daily` 模式与频次加权）。
+    pub(crate) fn role_daily_pool_lock() -> &'static std::sync::Mutex<()> {
+        static ROLE_DAILY_POOL_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+            std::sync::OnceLock::new();
+        ROLE_DAILY_POOL_LOCK.get_or_init(|| std::sync::Mutex::new(()))
+    }
+
     /// 全局互斥锁：协调持久化 Bot 双向客服对话消息读写与清理。
     pub(crate) fn bot_chat_messages_lock() -> &'static std::sync::Mutex<()> {
         static BOT_CHAT_MESSAGES_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
@@ -5052,6 +5059,7 @@ impl Storage {
         };
         if deleted {
             let _ = self.clear_role_digest_seen(want);
+            let _ = self.clear_role_daily_pool(want);
             let _ = self.clear_role_engage_memory(want);
             let _ = self.clear_role_invite_ledger(want);
             let _ = self.delete_role_digest_drafts_for_role(want);
@@ -5176,6 +5184,131 @@ impl Storage {
             let raw = serde_json::to_string(&map)
                 .map_err(|e| AppError::internal(format!("序列化资讯去重指纹失败: {e}")))?;
             self.set_meta_value("role_digest_seen_json", &raw)?;
+        }
+        let _ = self.clear_role_daily_pool(want);
+        Ok(removed)
+    }
+
+    // ---- 信息收集员当日累计快照池（TrendRadar `daily` 模式与频次追踪） ----
+    const MAX_ROLE_DAILY_POOL_PER_ROLE: usize = 80;
+
+    fn load_role_daily_pool_map(
+        &self,
+    ) -> HashMap<String, crate::models::RoleDailyPoolBucket> {
+        let Some(raw) = self
+            .get_meta_value("role_digest_daily_pool_json")
+            .ok()
+            .flatten()
+        else {
+            return HashMap::new();
+        };
+        serde_json::from_str::<HashMap<String, crate::models::RoleDailyPoolBucket>>(&raw)
+            .unwrap_or_default()
+    }
+
+    /// 读取指定角色今日的累计资讯快照条目（自动忽略昨日及更早过期数据）。
+    pub fn get_role_daily_pool_entries(
+        &self,
+        role_id: &str,
+        today: &str,
+    ) -> Vec<crate::models::RoleDailyPoolEntry> {
+        let want = role_id.trim();
+        if want.is_empty() {
+            return Vec::new();
+        }
+        let _guard = Self::role_daily_pool_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let map = self.load_role_daily_pool_map();
+        match map.get(want) {
+            Some(bucket) if bucket.date == today => bucket.entries.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// 将本轮抓取结果合并写入角色当日快照池（累计出现频次与最佳名次），返回合并后的今日全量池。
+    pub fn upsert_role_daily_pool(
+        &self,
+        role_id: &str,
+        today: &str,
+        items_with_fp: &[(String, crate::models::CollectedInfoItem)],
+    ) -> AppResult<Vec<crate::models::RoleDailyPoolEntry>> {
+        let want = role_id.trim();
+        if want.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _guard = Self::role_daily_pool_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut map = self.load_role_daily_pool_map();
+        // 自动淘汰所有非今日的历史桶，保持持久化体积极小
+        map.retain(|_, b| b.date == today && !b.entries.is_empty());
+        let bucket = map
+            .entry(want.to_string())
+            .or_insert_with(|| crate::models::RoleDailyPoolBucket {
+                date: today.to_string(),
+                entries: Vec::new(),
+            });
+        if bucket.date != today {
+            bucket.date = today.to_string();
+            bucket.entries.clear();
+        }
+        for (fp, it) in items_with_fp {
+            if fp.trim().is_empty() {
+                continue;
+            }
+            if let Some(pos) = bucket.entries.iter().position(|e| e.fingerprint == *fp) {
+                bucket.entries[pos].appearances = bucket.entries[pos].appearances.saturating_add(1);
+                if let Some(r_new) = it.rank {
+                    bucket.entries[pos].best_rank = Some(match bucket.entries[pos].best_rank {
+                        Some(r_old) => r_old.min(r_new),
+                        None => r_new,
+                    });
+                }
+                if it.hot_score >= bucket.entries[pos].item.hot_score {
+                    bucket.entries[pos].item = it.clone();
+                }
+            } else {
+                bucket.entries.push(crate::models::RoleDailyPoolEntry {
+                    fingerprint: fp.clone(),
+                    appearances: 1,
+                    best_rank: it.rank,
+                    item: it.clone(),
+                });
+            }
+        }
+        if bucket.entries.len() > Self::MAX_ROLE_DAILY_POOL_PER_ROLE {
+            bucket.entries.sort_by(|a, b| {
+                b.item
+                    .hot_score
+                    .partial_cmp(&a.item.hot_score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| b.appearances.cmp(&a.appearances))
+                    .then_with(|| b.item.published_ts.cmp(&a.item.published_ts))
+            });
+            bucket.entries.truncate(Self::MAX_ROLE_DAILY_POOL_PER_ROLE);
+        }
+        let result = bucket.entries.clone();
+        let raw = serde_json::to_string(&map)
+            .map_err(|e| AppError::internal(format!("序列化每日资讯快照池失败: {e}")))?;
+        self.set_meta_value("role_digest_daily_pool_json", &raw)?;
+        Ok(result)
+    }
+
+    pub fn clear_role_daily_pool(&self, role_id: &str) -> AppResult<usize> {
+        let want = role_id.trim();
+        if want.is_empty() {
+            return Ok(0);
+        }
+        let _guard = Self::role_daily_pool_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut map = self.load_role_daily_pool_map();
+        let removed = map.remove(want).map(|b| b.entries.len()).unwrap_or(0);
+        if removed > 0 {
+            let raw = serde_json::to_string(&map)
+                .map_err(|e| AppError::internal(format!("序列化每日资讯快照池失败: {e}")))?;
+            self.set_meta_value("role_digest_daily_pool_json", &raw)?;
         }
         Ok(removed)
     }

@@ -24,9 +24,10 @@ use crate::tasks::workers::{
     parse_invite_group_id, parse_invite_target_entry, serialize_invite_target_entry,
 };
 use crate::tasks::workers::role_tasks::{
-    collect_role_sources, collected_item_fingerprint, compose_role_digest_text,
-    is_role_task_running, parse_role_schedule_slots, preview_role_engage_reply,
-    start_account_role_task, start_publish_digest_draft_task,
+    HOTLIST_PLATFORM_CATALOG, collect_role_sources, collected_item_fingerprint,
+    compose_role_digest_text, is_role_task_running, parse_role_schedule_slots,
+    preview_role_engage_reply, select_collector_report_items, start_account_role_task,
+    start_publish_digest_draft_task, validate_collector_keyword_rules,
 };
 
 /// 判定给定角色方案是否在当前操作主体的多租户标签隔离范围内（fail-closed：方案绑定的全部账号均须授权可见）。
@@ -134,7 +135,7 @@ fn sanitize_url_list(raw: &[String], max_items: usize, label: &str) -> AppResult
     Ok(out)
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct SaveAccountRoleReq {
     #[serde(default)]
     pub id: Option<String>,
@@ -224,15 +225,33 @@ pub struct SaveAccountRoleReq {
     #[serde(default)]
     pub collector_tg_channels: Vec<String>,
     #[serde(default)]
+    pub collector_hotlist_platforms: Vec<String>,
+    #[serde(default)]
+    pub collector_hotlist_api_url: String,
+    #[serde(default)]
+    pub collector_report_mode: String,
+    #[serde(default)]
+    pub collector_keyword_rules: String,
+    #[serde(default)]
     pub collector_keywords: Vec<String>,
     #[serde(default)]
     pub collector_exclude_keywords: Vec<String>,
+    #[serde(default)]
+    pub collector_rank_threshold: Option<usize>,
+    #[serde(default)]
+    pub collector_weight_rank: Option<f64>,
+    #[serde(default)]
+    pub collector_weight_frequency: Option<f64>,
+    #[serde(default)]
+    pub collector_weight_hotness: Option<f64>,
     #[serde(default)]
     pub collector_lookback_hours: Option<u32>,
     #[serde(default)]
     pub collector_max_items: Option<usize>,
     #[serde(default)]
     pub collector_use_ai: Option<bool>,
+    #[serde(default)]
+    pub collector_ai_analysis_mode: String,
     #[serde(default)]
     pub collector_digest_prompt: String,
     #[serde(default)]
@@ -251,6 +270,8 @@ pub struct SaveAccountRoleReq {
     pub collector_notify_webhook: Option<bool>,
     #[serde(default)]
     pub collector_notify_bot_id: String,
+    #[serde(default)]
+    pub collector_notify_omni_inbox_ids: Vec<String>,
     #[serde(default)]
     pub collector_cover_image_url: String,
     #[serde(default)]
@@ -601,6 +622,36 @@ pub async fn list_account_roles_handler(
         100.0
     };
 
+    let hotlist_catalog: Vec<serde_json::Value> = HOTLIST_PLATFORM_CATALOG
+        .iter()
+        .map(|m| {
+            json!({
+                "id": m.id,
+                "label": m.label,
+                "category": m.category,
+            })
+        })
+        .collect();
+    let omni_notify_inboxes: Vec<serde_json::Value> = state
+        .storage
+        .list_omni_inboxes()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|ib| {
+            ib.enabled
+                && ib.channel_type != crate::models::OmniChannelType::WebWidget
+                && crate::api::omnichannel::inbox_visible_to_principal(&principal, ib)
+        })
+        .map(|ib| {
+            json!({
+                "id": ib.id,
+                "name": ib.name,
+                "channel_type": ib.channel_type.as_str(),
+                "channel_label": ib.channel_type.display_name(),
+            })
+        })
+        .collect();
+
     Ok(Json(json!({
         "roles": roles,
         "running_role_ids": running_ids,
@@ -614,6 +665,8 @@ pub async fn list_account_roles_handler(
         "source_health_map": source_health_map,
         "drafts": drafts,
         "pending_drafts_count": pending_drafts_count,
+        "hotlist_catalog": hotlist_catalog,
+        "omni_notify_inboxes": omni_notify_inboxes,
         "analytics_7d": {
             "total_runs": total_runs_7d,
             "total_succeeded": total_succeeded_7d,
@@ -849,10 +902,86 @@ pub(crate) fn validate_and_build_role_profile(
     let collector_rss_urls = sanitize_url_list(&req.collector_rss_urls, 20, "RSS 订阅源")?;
     let collector_web_urls = sanitize_url_list(&req.collector_web_urls, 15, "网页链接")?;
     let collector_tg_channels = sanitize_string_list(&req.collector_tg_channels, 15, 160);
+    let mut collector_hotlist_platforms = Vec::new();
+    {
+        let mut seen_hp = HashSet::new();
+        for raw_pid in req.collector_hotlist_platforms.iter().take(20) {
+            let clean = raw_pid.trim().to_ascii_lowercase();
+            if clean.is_empty() {
+                continue;
+            }
+            if clean.len() > 48
+                || !clean
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return Err(AppError::bad_request(format!(
+                    "热榜平台标识「{raw_pid}」格式无效，仅允许字母、数字、- 或 _"
+                )));
+            }
+            if seen_hp.insert(clean.clone()) {
+                collector_hotlist_platforms.push(clean);
+                if collector_hotlist_platforms.len() >= 16 {
+                    break;
+                }
+            }
+        }
+    }
+    let collector_hotlist_api_url = req.collector_hotlist_api_url.trim().to_string();
+    if !collector_hotlist_api_url.is_empty() {
+        let probe_url = collector_hotlist_api_url.replace("{id}", "weibo");
+        crate::notify::validate_webhook_url(&probe_url)?;
+    }
+    let collector_report_mode = match req.collector_report_mode.trim().to_ascii_lowercase().as_str()
+    {
+        "" | "incremental" => "incremental".to_string(),
+        "current" => "current".to_string(),
+        "daily" => "daily".to_string(),
+        other => {
+            return Err(AppError::bad_request(format!(
+                "不支持的信息收集推送模式「{other}」，仅支持 incremental / current / daily"
+            )));
+        }
+    };
+    let collector_keyword_rules: String = req
+        .collector_keyword_rules
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+        .take(8_000)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if !collector_keyword_rules.is_empty() {
+        validate_collector_keyword_rules(&collector_keyword_rules)?;
+    }
     let collector_keywords = sanitize_string_list(&req.collector_keywords, 50, 48);
+    let collector_rank_threshold = req.collector_rank_threshold.unwrap_or(5).clamp(1, 50);
+    let sanitize_weight = |v: Option<f64>, default_val: f64| -> f64 {
+        let raw = v.unwrap_or(default_val);
+        if raw.is_finite() {
+            raw.clamp(0.0, 10.0)
+        } else {
+            default_val
+        }
+    };
+    let collector_weight_rank = sanitize_weight(req.collector_weight_rank, 0.6);
+    let collector_weight_frequency = sanitize_weight(req.collector_weight_frequency, 0.3);
+    let collector_weight_hotness = sanitize_weight(req.collector_weight_hotness, 0.1);
     let collector_lookback_hours = req.collector_lookback_hours.unwrap_or(24).clamp(1, 168);
-    let collector_max_items = req.collector_max_items.unwrap_or(10).clamp(1, 30);
+    let collector_max_items = req.collector_max_items.unwrap_or(12).clamp(1, 50);
     let collector_use_ai = req.collector_use_ai.unwrap_or(true);
+    let collector_ai_analysis_mode =
+        match req.collector_ai_analysis_mode.trim().to_ascii_lowercase().as_str() {
+            "" | "digest" => "digest".to_string(),
+            "sentiment" => "sentiment".to_string(),
+            "trend" => "trend".to_string(),
+            "translate_zh" => "translate_zh".to_string(),
+            other => {
+                return Err(AppError::bad_request(format!(
+                    "不支持的 AI 研判分析风格「{other}」，仅支持 digest / sentiment / trend / translate_zh"
+                )));
+            }
+        };
     let collector_digest_prompt: String = req
         .collector_digest_prompt
         .trim()
@@ -919,9 +1048,10 @@ pub(crate) fn validate_and_build_role_profile(
             if collector_rss_urls.is_empty()
                 && collector_web_urls.is_empty()
                 && collector_tg_channels.is_empty()
+                && collector_hotlist_platforms.is_empty()
             {
                 return Err(AppError::bad_request(
-                    "每日信息收集员至少需要配置 1 个信息来源（RSS 订阅源 / 网页链接 / Telegram 源频道）",
+                    "每日信息收集员至少需要配置 1 个信息来源（全网热榜 / RSS 订阅源 / 网页链接 / Telegram 源频道）",
                 ));
             }
             if !collector_tg_channels.is_empty() {
@@ -1071,6 +1201,35 @@ pub(crate) fn validate_and_build_role_profile(
             ));
         }
     }
+    let mut collector_notify_omni_inbox_ids = Vec::new();
+    {
+        let mut seen_oi = HashSet::new();
+        for raw_iid in req.collector_notify_omni_inbox_ids.iter().take(12) {
+            let clean = raw_iid.trim().to_string();
+            if clean.is_empty() || !seen_oi.insert(clean.clone()) {
+                continue;
+            }
+            let Some(ib) = storage.get_omni_inbox(&clean)? else {
+                return Err(AppError::bad_request(format!(
+                    "指定的同步推送全渠道收件箱「{clean}」不存在"
+                )));
+            };
+            if ib.channel_type == crate::models::OmniChannelType::WebWidget {
+                return Err(AppError::bad_request(
+                    "官网在线客服小组件不支持作为收集员广播推送目标，请选择企业微信/QQ/社媒/API 通道",
+                ));
+            }
+            if !crate::api::omnichannel::inbox_visible_to_principal(principal, &ib) {
+                return Err(AppError::forbidden(
+                    "当前账号受分组标签隔离约束，无权绑定未授权分组下的全渠道收件箱",
+                ));
+            }
+            collector_notify_omni_inbox_ids.push(clean);
+            if collector_notify_omni_inbox_ids.len() >= 10 {
+                break;
+            }
+        }
+    }
     let collector_cover_image_url = req.collector_cover_image_url.trim().to_string();
     if !collector_cover_image_url.is_empty() {
         crate::notify::validate_webhook_url(&collector_cover_image_url)?;
@@ -1179,11 +1338,20 @@ pub(crate) fn validate_and_build_role_profile(
         collector_rss_urls,
         collector_web_urls,
         collector_tg_channels,
+        collector_hotlist_platforms,
+        collector_hotlist_api_url,
+        collector_report_mode,
+        collector_keyword_rules,
         collector_keywords,
         collector_exclude_keywords,
+        collector_rank_threshold,
+        collector_weight_rank,
+        collector_weight_frequency,
+        collector_weight_hotness,
         collector_lookback_hours,
         collector_max_items,
         collector_use_ai,
+        collector_ai_analysis_mode,
         collector_digest_prompt,
         collector_header_title,
         collector_parse_mode,
@@ -1193,6 +1361,7 @@ pub(crate) fn validate_and_build_role_profile(
         collector_review_mode,
         collector_notify_webhook,
         collector_notify_bot_id,
+        collector_notify_omni_inbox_ids,
         collector_cover_image_url,
         collector_followup_role_id,
         collector_followup_delay_secs,
@@ -1356,7 +1525,7 @@ pub async fn preview_role_digest_handler(
         return Err(AppError::bad_request("仅「每日信息收集员」角色支持抓取与日报预览"));
     }
     let settings = state.storage.get_settings()?;
-    let (items, mut warnings) = collect_role_sources(
+    let (items_raw, mut warnings) = collect_role_sources(
         &role,
         &settings,
         &state.storage,
@@ -1369,40 +1538,46 @@ pub async fn preview_role_digest_handler(
         .get_role_digest_seen_set(&role.id)
         .unwrap_or_default();
     let seen_history_count = seen_set.len();
-    let mut new_items = Vec::new();
+    let (selected_items, new_item_count, skipped_seen_count) = select_collector_report_items(
+        &role,
+        &state.storage,
+        items_raw.clone(),
+        &seen_set,
+        false,
+    );
+    let display_items = if !selected_items.is_empty() {
+        selected_items
+    } else {
+        if skipped_seen_count > 0 {
+            warnings.push(format!(
+                "当前处于「增量监控」模式，抓取到的 {skipped_seen_count} 条资讯均已在近 7 日发群过；正式执行时将静默跳过防刷屏，下方仍展示排版预览（也可切换为「当前热榜」或「当日汇总」模式）"
+            ));
+        }
+        items_raw
+    };
     let mut already_sent_count = 0usize;
     let mut already_sent_indices: Vec<usize> = Vec::new();
-    for (idx, it) in items.iter().enumerate() {
+    for (idx, it) in display_items.iter().enumerate() {
         if seen_set.contains(&collected_item_fingerprint(it)) {
             already_sent_count += 1;
             already_sent_indices.push(idx);
-        } else {
-            new_items.push(it.clone());
         }
     }
-    let compose_source = if !new_items.is_empty() {
-        new_items.as_slice()
-    } else {
-        if already_sent_count > 0 {
-            warnings.push(format!(
-                "当前抓取到的 {already_sent_count} 条资讯均已在近 7 日发群过；正式执行时会自动跳过防刷屏，下方仍展示排版预览（如需强制重发可先清空去重历史）"
-            ));
-        }
-        items.as_slice()
-    };
-    let (digest_text, used_ai, ai_note) = if compose_source.is_empty() {
+    let (digest_text, used_ai, ai_note) = if display_items.is_empty() {
         (String::new(), false, None)
     } else {
-        compose_role_digest_text(&role, &settings, compose_source).await
+        compose_role_digest_text(&role, &settings, &display_items).await
     };
     Ok(Json(json!({
         "ok": true,
-        "item_count": items.len(),
-        "new_item_count": new_items.len(),
+        "report_mode": role.collector_report_mode,
+        "ai_analysis_mode": role.collector_ai_analysis_mode,
+        "item_count": display_items.len(),
+        "new_item_count": new_item_count,
         "already_sent_count": already_sent_count,
         "already_sent_indices": already_sent_indices,
         "seen_history_count": seen_history_count,
-        "items": items,
+        "items": display_items,
         "digest_text": digest_text,
         "used_ai": used_ai,
         "ai_note": ai_note,
@@ -1980,6 +2155,18 @@ pub(crate) fn import_account_roles_inner(
             if !bot_ok {
                 item.collector_notify_bot_id.clear();
             }
+        }
+        if !item.collector_notify_omni_inbox_ids.is_empty() {
+            item.collector_notify_omni_inbox_ids.retain(|iid| {
+                storage
+                    .get_omni_inbox(iid.trim())
+                    .ok()
+                    .flatten()
+                    .is_some_and(|ib| {
+                        ib.channel_type != crate::models::OmniChannelType::WebWidget
+                            && crate::api::omnichannel::inbox_visible_to_principal(principal, &ib)
+                    })
+            });
         }
         let follow_id = item.collector_followup_role_id.trim().to_string();
         if !follow_id.is_empty() {
